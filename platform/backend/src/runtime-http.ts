@@ -160,7 +160,7 @@ function deleteField(object: Record<string, unknown>, field: string) {
 async function forward(request: Request, url: URL, identity: Record<string, string>, rewrittenBody?: string, watch = false): Promise<Response> {
   const headers = new Headers(identity);
   headers.set("accept-encoding", "identity");
-  for (const name of ["content-type", "accept", "if-match", "if-none-match", "last-event-id"]) {
+  for (const name of ["content-type", "accept", "if-match", "if-none-match", "last-event-id", "range"]) {
     const value = request.headers.get(name); if (value) headers.set(name, value);
   }
   if (rewrittenBody === undefined && request.headers.has("content-length")) headers.set("content-length", request.headers.get("content-length")!);
@@ -187,7 +187,7 @@ export async function proxyRuntimeResponse(
   try {
     const upstream = await open(abort.signal);
     const outputHeaders = new Headers({ "x-lightspeed-contract-revision": HTTP_CONTRACT_REVISION });
-    for (const name of ["content-type", "content-length", "cache-control", "etag", "content-disposition", "retry-after"]) {
+    for (const name of ["content-type", "content-length", "cache-control", "etag", "content-disposition", "retry-after", "content-range", "accept-ranges"]) {
       const value = upstream.headers.get(name); if (value) outputHeaders.set(name, value);
     }
     if (watch) { outputHeaders.set("cache-control", "no-store"); outputHeaders.set("x-accel-buffering", "no"); }
