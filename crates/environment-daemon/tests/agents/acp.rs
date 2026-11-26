@@ -1,64 +1,81 @@
-//! Opt-in compatibility trial for an operator-provided ACP v1 agent.
-//! Set LIGHTSPEED_TEST_ACP_ARGV to a JSON array containing its executable and
-//! arguments. The agent inherits the operator's ready-to-use authentication.
+//! Set LIGHTSPEED_TEST_ACP_ARGV to a ready-to-use, authenticated ACP v1
+//! executable and its arguments as a JSON array. This trial drives two turns
+//! through the production driver and a fresh envd journal.
 
 use super::*;
+use harness::external::acp::{AcpCommand, AcpDriver, AcpFact, AcpTextRole, project_text};
 
-/// Minimal ACP v1 client for the compatibility trial. Each request is written
-/// once and the responses are read through the same journal as scripted peers.
-async fn request(
-    daemon: &Daemon,
-    cursor: &mut u64,
-    id: u64,
-    method: &str,
-    params: Value,
-    transcript: &mut String,
-) -> Value {
-    let frame = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+async fn send_command(daemon: &Daemon, command: AcpCommand) {
     assert_eq!(
         daemon
             .send(
-                &format!("request-{id}"),
-                &serde_json::to_vec(&frame).unwrap()
+                &command.operation_id,
+                &serde_json::to_vec(&command.frame).unwrap()
             )
             .await
             .unwrap(),
         AgentSendOutcome::Written,
     );
-    timeout(Duration::from_secs(180), async {
-        loop {
-            let page = daemon.read(*cursor, Some(*cursor), 1_000).await;
-            let mut response = None;
-            for entry in &page.entries {
-                let frame: Value = serde_json::from_slice(message(entry)).expect("ACP frame");
-                if let Some(server_method) = frame["method"].as_str() {
-                    if let Some(server_id) = frame.get("id") {
-                        panic!("unexpected agent request {server_method} ({server_id}) during text-only trial");
+}
+
+struct Peer {
+    driver: AcpDriver,
+    cursor: u64,
+}
+
+impl Peer {
+    async fn until(&mut self, daemon: &Daemon, wanted: impl Fn(&AcpFact) -> bool) -> String {
+        timeout(Duration::from_secs(180), async {
+            let mut text = String::new();
+            loop {
+                let page = daemon.read(self.cursor, Some(self.cursor), 1_000).await;
+                let mut complete = false;
+                for entry in &page.entries {
+                    let line = message(entry);
+                    let step = self.driver.receive(line).expect("valid ACP frame");
+                    for command in step.commands {
+                        send_command(daemon, command).await;
                     }
-                    if server_method == "session/update" {
-                        let update = &frame["params"]["update"];
-                        if update["sessionUpdate"] == "agent_message_chunk" && update["content"]["type"] == "text" {
-                            transcript.push_str(update["content"]["text"].as_str().expect("text chunk"));
+                    for fact in step.facts {
+                        match &fact {
+                            AcpFact::RequestFailed {
+                                method,
+                                code,
+                                message,
+                            } => panic!("ACP {method} failed ({code}): {message}"),
+                            AcpFact::PermissionRequested(_) => {
+                                panic!("unexpected permission request in text-only trial")
+                            }
+                            AcpFact::Update { replay: false } => {
+                                if let Some(chunk) = project_text(line).unwrap()
+                                    && chunk.role == AcpTextRole::Assistant
+                                {
+                                    text.push_str(&chunk.text);
+                                }
+                            }
+                            _ => {}
                         }
+                        complete |= wanted(&fact);
                     }
-                } else if frame["id"] == id {
-                    if let Some(err) = frame.get("error") {
-                        panic!("ACP {method} failed: {}", err["message"]);
-                    }
-                    response = Some(frame.get("result").expect("ACP result").clone());
                 }
+                self.cursor = page.next;
+                if complete {
+                    return text;
+                }
+                assert!(
+                    matches!(page.state, AgentInstanceState::Running {}),
+                    "unexpected agent state {:?}",
+                    page.state
+                );
             }
-            *cursor = page.next;
-            if let Some(result) = response {
-                return result;
-            }
-            assert!(matches!(page.state, AgentInstanceState::Running {}), "agent exited before {method} completed: {:?}", page.state);
-        }
-    }).await.unwrap_or_else(|_| panic!("ACP {method} deadline"))
+        })
+        .await
+        .expect("ACP request deadline")
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "requires an installed, authenticated ACP v1 agent; consumes one model turn"]
+#[ignore = "requires an installed, authenticated ACP v1 agent; consumes two model turns"]
 async fn preinstalled_agent_completes_an_acp_prompt_through_envd() {
     let argv: Vec<String> = serde_json::from_str(
         &std::env::var("LIGHTSPEED_TEST_ACP_ARGV")
@@ -68,7 +85,7 @@ async fn preinstalled_agent_completes_an_acp_prompt_through_envd() {
     assert!(!argv.is_empty(), "at least the executable is required");
     let daemon = Daemon::new(
         json!({
-            "agentId":"trial", "displayName":"Compatibility trial", "driver":"acp", "argv":argv
+            "agentId":"trial","displayName":"Compatibility trial","driver":"acp","argv":argv
         }),
         None,
     )
@@ -80,29 +97,42 @@ async fn preinstalled_agent_completes_an_acp_prompt_through_envd() {
         .start_agent(&start)
         .await
         .expect("launch ACP agent");
-    let mut cursor = 0;
-    let mut transcript = String::new();
-    let init = request(&daemon, &mut cursor, 1, "initialize", json!({
-        "protocolVersion":1, "clientCapabilities":{}, "clientInfo":{"name":"lightspeed-trial","version":"1"}
-    }), &mut transcript).await;
-    assert_eq!(init["protocolVersion"], 1);
-    let new = request(
-        &daemon,
-        &mut cursor,
-        2,
-        "session/new",
-        json!({
-            "cwd":cwd,"mcpServers":[]
-        }),
-        &mut transcript,
-    )
+    let mut peer = Peer {
+        driver: AcpDriver::default(),
+        cursor: 0,
+    };
+    send_command(&daemon, peer.driver.initialize().unwrap()).await;
+    peer.until(&daemon, |fact| matches!(fact, AcpFact::Initialized { .. }))
+        .await;
+    send_command(&daemon, peer.driver.open(&cwd, None).unwrap()).await;
+    peer.until(&daemon, |fact| {
+        matches!(
+            fact,
+            AcpFact::ConversationBound {
+                restored: false,
+                ..
+            }
+        )
+    })
     .await;
-    let session_id = new["sessionId"].as_str().expect("ACP session id");
-    let done = request(&daemon, &mut cursor, 3, "session/prompt", json!({
-        "sessionId":session_id,
-        "prompt":[{"type":"text","text":"Reply with exactly LIGHTSPEED_AGENT_OK as plain text. Use no tools."}]
-    }), &mut transcript).await;
-    assert_eq!(done["stopReason"], "end_turn");
-    assert_eq!(transcript.trim(), "LIGHTSPEED_AGENT_OK");
-    daemon.stop(cursor).await;
+    let token = format!(
+        "LIGHTSPEED_{}",
+        daemon
+            .directory
+            .path()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .trim_start_matches("ls-agent-")
+    );
+    let done = |fact: &AcpFact| matches!(fact,AcpFact::PromptEnded {stop_reason} if stop_reason == "end_turn");
+    let first = format!(
+        "Remember the identifier {token} for my next question. Respond with exactly READY. Use no tools."
+    );
+    send_command(&daemon, peer.driver.prompt(&first).unwrap()).await;
+    assert_eq!(peer.until(&daemon, done).await.trim(), "READY");
+    send_command(&daemon,peer.driver.prompt("What identifier did I ask you to remember? Reply with exactly the identifier and use no tools.").unwrap()).await;
+    assert_eq!(peer.until(&daemon, done).await.trim(), token);
+    daemon.stop(peer.cursor).await;
 }

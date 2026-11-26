@@ -13,6 +13,7 @@ pub use attachments::{Attachment, AttachmentSource, FileAttachment};
 pub mod blob;
 pub mod core;
 pub mod emission;
+pub mod external;
 pub mod media;
 pub mod session;
 pub mod storage;

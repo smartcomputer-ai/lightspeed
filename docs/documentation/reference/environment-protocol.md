@@ -654,8 +654,9 @@ An unknown agent ID returns `notFound` with reason `unknownAgent`.
 
 To verify an installed, authenticated ACP v1 harness from a source checkout,
 run the opt-in compatibility test with its local command. The test starts a
-temporary envd, opens a session in an empty directory, and consumes one text
-prompt through `environment-client`.
+temporary envd and opens a session in an empty directory. The ACP driver
+sends two text prompts through `environment-client`. The second asks the
+harness to recall an identifier supplied in the first.
 
 ```sh
 LIGHTSPEED_TEST_ACP_ARGV='["opencode","acp"]' \
