@@ -1,0 +1,388 @@
+//! External sessions through the gateway, real Temporal worker, Postgres and
+//! envd. The credentialed test consumes two turns with an operator's ACP agent.
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+
+mod support;
+
+use anyhow::{Context, ensure};
+use api::{AgentApiService, SessionEventKindView};
+use environment_daemon::{
+    DaemonRuntime,
+    config::{DaemonConfig, ListenAddr},
+};
+use harness::SessionId;
+use serde_json::json;
+use std::{fs, sync::Arc, time::Duration};
+use support::live::*;
+use temporal_runtime::{
+    environments::gateway::EnvironmentGatewayClientConfig,
+    gateway::{
+        DEFAULT_MAX_REQUEST_BODY_BYTES, GatewayAgentApi, GatewayRoutes, GatewayState,
+        gateway_router,
+    },
+    pg_store_from_env,
+    worker::WorkerActivities,
+};
+
+#[derive(Clone, Copy)]
+enum Trial {
+    Continuation,
+    Permissions,
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires local Postgres, Temporal and an authenticated LIGHTSPEED_TEST_ACP_ARGV; consumes two model turns"]
+async fn two_turns_use_the_same_external_conversation() -> anyhow::Result<()> {
+    let argv = serde_json::from_str::<Vec<String>>(
+        &std::env::var("LIGHTSPEED_TEST_ACP_ARGV")
+            .context("set LIGHTSPEED_TEST_ACP_ARGV to the installed harness launch argv")?,
+    )?;
+    trial(argv, Trial::Continuation).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires local Postgres, Temporal and python3 for the scripted ACP agent"]
+async fn permission_decisions_and_cancellation_reach_the_harness() -> anyhow::Result<()> {
+    trial(
+        vec![
+            "python3".into(),
+            "-u".into(),
+            "-c".into(),
+            include_str!("fixtures/external_acp_permissions.py").into(),
+        ],
+        Trial::Permissions,
+    )
+    .await
+}
+
+async fn trial(argv: Vec<String>, scenario: Trial) -> anyhow::Result<()> {
+    let _lock = LIVE_TEST_LOCK.lock().await;
+    let _ = dotenvy::dotenv();
+    require_storage_live_env()?;
+    let temp = tempfile::Builder::new()
+        .prefix("ls-ext-")
+        .tempdir_in("/tmp")?;
+    let base = temp.path().canonicalize()?;
+    let work = base.join("work");
+    let state_dir = base.join("state");
+    fs::create_dir(&work)?;
+    fs::create_dir(&state_dir)?;
+    fs::write(
+        state_dir.join("agents.json"),
+        serde_json::to_vec(&json!({
+            "agents":[{"agentId":"live","displayName":"Live harness","driver":"acp","argv":argv}]
+        }))?,
+    )?;
+    let socket = base.join("envd.sock");
+    // This in-process envd shares the worker's process environment. Omit
+    // gateway, database and test settings when spawning the external agent.
+    let scrubbed_env = std::env::vars_os()
+        .filter_map(|(name, _)| name.into_string().ok())
+        .filter(|name| name.starts_with("LIGHTSPEED_"))
+        .collect();
+    let daemon = DaemonRuntime::new(DaemonConfig {
+        listen: Some(ListenAddr::Unix(socket.clone())),
+        cwd: work.clone(),
+        fs_root: work,
+        state_dir,
+        read_only_fs: false,
+        registration: None,
+        scrubbed_env,
+    })?;
+    let shutdown = daemon.shutdown().clone();
+    let envd = tokio::spawn(environment_daemon::server::run(daemon));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mut gateway = EnvironmentGatewayClientConfig::new(
+        format!("http://{}", listener.local_addr()?),
+        uuid::Uuid::new_v4().to_string(),
+    );
+    gateway.allow_external_environments = true;
+    let activities = WorkerActivities::for_universe(
+        live_universe_id()?,
+        fake_activity_state()
+            .await?
+            .with_environment_gateway(gateway.clone()),
+    );
+    let result = run_with_live_worker(activities, move |client, queue, id| async move {
+        let api = Arc::new(
+            GatewayAgentApi::builder(client, pg_store_from_env().await?)
+                .with_task_queue(queue)
+                .with_environment_gateway(gateway)
+                .build(),
+        );
+        let router = gateway_router(
+            Arc::new(GatewayState::for_api(api.clone())),
+            DEFAULT_MAX_REQUEST_BODY_BYTES,
+            GatewayRoutes::ENVIRONMENT,
+        );
+        let route = tokio::spawn(async move { axum::serve(listener, router).await });
+        let environment = api
+            .create_external_environment(api::EnvironmentExternalCreateParams {
+                request_id: format!("create-{id}"),
+                environment_id: None,
+                endpoint: format!("unix://{}", socket.display()),
+                display_name: None,
+                metadata: Default::default(),
+            })
+            .await?
+            .environment
+            .environment_id;
+        let result = exercise(&api, &id, &environment, scenario).await;
+        let closed = api
+            .close_session(api::SessionCloseParams {
+                session_id: id.to_string(),
+                force: true,
+            })
+            .await;
+        let retired = api
+            .close_environment(api::EnvironmentCloseParams {
+                environment_id: environment,
+            })
+            .await;
+        route.abort();
+        result?;
+        closed?;
+        retired?;
+        Ok(())
+    })
+    .await;
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(10), envd).await??;
+    result
+}
+
+async fn exercise(
+    api: &GatewayAgentApi,
+    id: &SessionId,
+    environment: &str,
+    scenario: Trial,
+) -> anyhow::Result<()> {
+    let params = api::SessionStartParams {
+        session_id: Some(id.to_string()),
+        engine: Some(api::SessionEngineInput::External {
+            environment_id: environment.into(),
+            agent_id: "live".into(),
+            cwd: None,
+        }),
+        ..Default::default()
+    };
+    api.start_session(params.clone()).await?;
+    api.start_session(params).await?;
+    ensure!(
+        read_session_view(api, id).await?.engine == api::SessionEngine::External,
+        "session/read did not identify the external engine"
+    );
+    match scenario {
+        Trial::Continuation => continue_conversation(api, id).await,
+        Trial::Permissions => decide_or_cancel(api, id).await,
+    }
+}
+
+async fn continue_conversation(api: &GatewayAgentApi, id: &SessionId) -> anyhow::Result<()> {
+    let token = format!("LIGHTSPEED_{}", uuid::Uuid::new_v4().simple());
+    let first = format!(
+        "Remember the identifier {token} for my next question. Respond with exactly READY. Use no tools."
+    );
+    let mut completed = Vec::new();
+    for (input, expected) in [
+        (first.as_str(), "READY"),
+        (
+            "What identifier did I ask you to remember? Reply with exactly the identifier and use no tools.",
+            token.as_str(),
+        ),
+    ] {
+        let submission = api::RunStartParams {
+            session_id: id.to_string(),
+            submission_id: Some(format!("turn-{}", completed.len() + 1)),
+            source: api::RunStartSource::Input {
+                items: vec![api::InputItem::Text {
+                    provenance_ref: None,
+                    origin: None,
+                    text: input.to_owned(),
+                }],
+            },
+            config: None,
+            notify_on_terminal: None,
+        };
+        let started = api.start_run(submission.clone()).await?.run;
+        let run = wait_for_terminal_run_with_timeout(api, id, &started.id, Duration::from_secs(75))
+            .await?;
+        ensure!(
+            run.status == api::RunStatus::Completed,
+            "external run {}: {:?} {:?}",
+            run.id,
+            run.status,
+            run.failure
+        );
+        ensure!(
+            run.output_text.as_deref().map(str::trim) == Some(expected),
+            "run {} returned unexpected terminal text {:?}",
+            started.id,
+            run.output_text
+        );
+        completed.push((submission, started.id, expected));
+    }
+    let before = history(api, id).await?;
+    let (first, first_id, _) = &completed[0];
+    let replay = api.start_run(first.clone()).await?.run;
+    ensure!(
+        replay.id == *first_id && replay.status == api::RunStatus::Completed,
+        "replaying the first submission did not return the original completed run"
+    );
+    let events = history(api, id).await?;
+    let dispatches = |events: &[api::SessionEventView]| {
+        events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event.kind,
+                    SessionEventKindView::ExternalCommandDispatched { .. }
+                )
+            })
+            .count()
+    };
+    ensure!(
+        dispatches(&events) == dispatches(&before),
+        "replaying a submission dispatched an extra command"
+    );
+    ensure!(
+        events
+            .iter()
+            .filter(|event| matches!(event.kind, SessionEventKindView::RunAccepted { .. }))
+            .count()
+            == 2,
+        "expected exactly two accepted runs"
+    );
+    ensure!(
+        events
+            .iter()
+            .filter(|event| matches!(
+                event.kind,
+                SessionEventKindView::ExternalConversationBound { .. }
+            ))
+            .count()
+            == 1,
+        "expected one conversation binding"
+    );
+    for (_, run_id, expected) in completed {
+        let text = projected_run_text(&events, &run_id);
+        ensure!(
+            text.trim() == expected,
+            "run {run_id} projected {text:?}; expected {expected:?}"
+        );
+    }
+    Ok(())
+}
+
+async fn decide_or_cancel(api: &GatewayAgentApi, id: &SessionId) -> anyhow::Result<()> {
+    for cancel in [false, true] {
+        let run = start_text_run(api, id, "Request permission").await?;
+        let approval = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let read = api
+                    .read_run(api::RunReadParams {
+                        session_id: id.to_string(),
+                        run_id: run.id.clone(),
+                    })
+                    .await?
+                    .run;
+                if let Some(approval) = read.pending_approvals.first() {
+                    break anyhow::Ok(approval.approval_id.clone());
+                }
+                ensure!(
+                    !matches!(
+                        read.status,
+                        api::RunStatus::Failed
+                            | api::RunStatus::Cancelled
+                            | api::RunStatus::Completed
+                    ),
+                    "run ended before requesting permission: {:?}",
+                    read.failure
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await??;
+        let expected = if cancel {
+            api.cancel_run(api::RunCancelParams {
+                session_id: id.to_string(),
+                run_id: run.id.clone(),
+            })
+            .await?;
+            api::RunStatus::Cancelled
+        } else {
+            let answer = api
+                .decide_run_approvals(api::RunApprovalsDecideParams {
+                    session_id: id.to_string(),
+                    run_id: run.id.clone(),
+                    decisions: vec![api::ApprovalDecisionInput {
+                        approval_id: approval,
+                        decision: api::ApprovalDecisionKind::Approve,
+                        note: None,
+                    }],
+                })
+                .await?;
+            ensure!(
+                answer.results.len() == 1
+                    && answer.results[0].status == api::ApprovalDecisionStatus::Decided,
+                "permission result {:?}",
+                answer.results
+            );
+            api::RunStatus::Completed
+        };
+        let terminal = wait_for_terminal_run(api, id, &run.id).await?;
+        ensure!(
+            terminal.status == expected,
+            "expected {expected:?}, observed {:?}: {:?}",
+            terminal.status,
+            terminal.failure
+        );
+        ensure!(
+            terminal.pending_approvals.is_empty(),
+            "approval remained pending"
+        );
+        let text = projected_run_text(&history(api, id).await?, &run.id);
+        let expected = if cancel { "cancelled" } else { "approved" };
+        ensure!(
+            text == expected,
+            "expected peer receipt {expected:?}, observed {text:?}"
+        );
+    }
+    Ok(())
+}
+
+fn projected_run_text(events: &[api::SessionEventView], run_id: &str) -> String {
+    events
+        .iter()
+        .filter(|event| event.joins.run_id.as_deref() == Some(run_id))
+        .filter_map(|event| match &event.kind {
+            SessionEventKindView::ExternalUpdatesImported { text, .. } => Some(text.concat()),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn history(
+    api: &GatewayAgentApi,
+    id: &SessionId,
+) -> anyhow::Result<Vec<api::SessionEventView>> {
+    let mut all = Vec::new();
+    let mut after = None;
+    loop {
+        let page = api
+            .read_session_events(api::SessionEventsReadParams {
+                session_id: id.to_string(),
+                direction: api::SessionEventDirection::Forward,
+                after,
+                before: None,
+                limit: Some(64),
+                wait_ms: None,
+            })
+            .await?;
+        all.extend(page.events);
+        if page.complete {
+            return Ok(all);
+        }
+        after = Some(page.next_cursor.context("missing forward cursor")?);
+    }
+}

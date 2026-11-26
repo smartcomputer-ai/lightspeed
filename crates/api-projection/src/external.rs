@@ -473,7 +473,24 @@ impl ExternalRun {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harness::storage::InMemoryBlobStore;
+    use harness::storage::{
+        AppendSessionEvents, CreateSession, InMemoryBlobStore, InMemorySessionStore, SessionEngine,
+    };
+
+    fn text_frame(kind: &str, text: &str) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s",
+                "update": {
+                    "sessionUpdate": kind,
+                    "content": { "type": "text", "text": text }
+                }
+            }
+        }))
+        .unwrap()
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn raw_batch_projects_only_new_assistant_text_and_survives_a_bad_last_frame() {
@@ -484,18 +501,7 @@ mod tests {
             ("user_message_chunk", "question"),
             ("agent_message_chunk", " world"),
         ] {
-            let frame = serde_json::json!({
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {
-                    "sessionId": "s",
-                    "update": {
-                        "sessionUpdate": kind,
-                        "content": { "type": "text", "text": text }
-                    }
-                }
-            });
-            bytes.extend(serde_json::to_vec(&frame).unwrap());
+            bytes.extend(text_frame(kind, text));
             bytes.push(b'\n');
         }
         bytes.extend(b"bad frame\n");
@@ -513,5 +519,95 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(store.read_bytes(&reference).await.unwrap(), bytes);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn long_run_detail_keeps_a_utf8_suffix_and_events_retain_the_full_text() {
+        let blobs = InMemoryBlobStore::new();
+        let sessions = InMemorySessionStore::new();
+        let session_id = SessionId::new("long-transcript");
+        let record = sessions
+            .create_session_with_engine(
+                CreateSession {
+                    session_id: session_id.clone(),
+                    display_name: None,
+                    metadata: Default::default(),
+                    origin: None,
+                    created_at_ms: 1,
+                    delete_after_close_ms: None,
+                },
+                SessionEngine::External,
+            )
+            .await
+            .unwrap();
+        let mut events = vec![
+            ExternalEvent::Opened {
+                environment_id: "devbox".into(),
+                agent_id: "agent".into(),
+                driver: "acp".into(),
+                cwd: Some("/work".into()),
+            },
+            ExternalEvent::RunAccepted {
+                run_id: 1,
+                submission_id: None,
+                source: RunSource::Input { input: vec![] },
+                requested_by: None,
+                notify_on_terminal: vec![],
+            },
+            ExternalEvent::RunStarted { run_id: 1 },
+        ];
+        let chunk = "€".repeat(64 * 1024);
+        let batch_ref = blobs
+            .put_bytes(text_frame("agent_message_chunk", &chunk))
+            .await
+            .unwrap();
+        for cursor in 1..=11 {
+            events.push(ExternalEvent::UpdatesImported {
+                run_id: Some(1),
+                instance_id: "launch".into(),
+                from: cursor,
+                through: cursor,
+                driver: "acp-v1".into(),
+                batch_ref: batch_ref.clone(),
+                replay: false,
+            });
+        }
+        events.push(ExternalEvent::RunCompleted {
+            run_id: 1,
+            stop_reason: "end_turn".into(),
+            output_ref: None,
+        });
+        let entries = sessions
+            .append(AppendSessionEvents {
+                session_id: session_id.clone(),
+                expected_head: None,
+                events: events
+                    .iter()
+                    .map(|event| event.uncommitted(1).unwrap())
+                    .collect(),
+            })
+            .await
+            .unwrap()
+            .entries;
+        let run = external_runs(&entries).unwrap().remove(&1).unwrap();
+        let detail = run.detail(&sessions, &blobs, &record).await.unwrap();
+        assert!(detail.earlier_events_omitted);
+        let output = detail.output_text.unwrap();
+        let full = chunk.repeat(11);
+        let expected_suffix = full.ceil_char_boundary(full.len() - 2 * 1024 * 1024);
+        assert_eq!(output, full[expected_suffix..]);
+
+        let mut transcript = String::new();
+        for entry in &entries {
+            if let SessionEventKindView::ExternalUpdatesImported { text, .. } =
+                project_entry(&blobs, &session_id, entry)
+                    .await
+                    .unwrap()
+                    .kind
+            {
+                transcript.extend(text);
+            }
+        }
+        assert_eq!(transcript, full);
     }
 }

@@ -43,6 +43,51 @@ from the same profile gives you a fresh conversation; workspace attachments may
 still point to the same shared files.
 
 
+## Run an installed agent on an environment
+
+An external session runs the agent that an environment advertises under its
+`agentId`. The environment operator installs and authenticates the harness
+and adds its launch definition to envd. The first supported driver is ACP.
+See [Configured agents](../reference/environment-protocol.md#configured-agents).
+
+An Operator or Owner can create the session through the API. In this
+TypeScript SDK example, replace `devbox` and `codex` with your environment
+and its advertised agent ID. The optional `cwd` selects a directory on that
+environment.
+
+```typescript
+const { session } = await client.call("session/start", {
+  engine: { type: "external", environmentId: "devbox", agentId: "codex" },
+});
+
+const { run } = await client.call("session/runs/start", {
+  sessionId: session.id,
+  submissionId: "first-question",
+  source: { type: "input", items: [{ type: "text", text: "What is in this directory?" }] },
+});
+
+const history = await client.call("session/events/read", {
+  sessionId: session.id,
+  after: { seq: 0 },
+  waitMs: 1000,
+});
+```
+
+Read subsequent pages using `nextCursor`. An `externalUpdatesImported`
+event carries the assistant text projected from a native message batch.
+Once the run finishes, `session/runs/read` with `session.id` and `run.id`
+returns its `outputText`. A long run can set `earlierEventsOmitted` on the
+detail view. Read the event pages for the complete transcript. To continue
+the conversation, submit another run
+with the same session ID and a fresh submission ID.
+
+The harness selects its model and tools. Use `session/runs/cancel` to request
+cancellation and `session/runs/approvals/decide` to answer an ACP permission
+request. Approval selects the offered one-time permission. Rejection declines the
+request. An interrupted prompt reports a failed run with failure kind
+`agentInterrupted`. Inspect its transcript before submitting another run
+because the harness may already have acted.
+
 ## Share a session with the universe
 
 New standalone sessions are private: through the Platform, only their creator

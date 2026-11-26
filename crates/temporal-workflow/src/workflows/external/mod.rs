@@ -341,7 +341,7 @@ async fn finish(
     append(ctx, args, s, vec![event]).await?;
     s.finished.push_back(AgentFinishedRunSummary {
         run_id: id,
-        status: status.clone(),
+        status,
         submission_id: run.submission,
         output: None,
     });
@@ -355,7 +355,7 @@ async fn finish(
             s.head.as_ref().unwrap().seq,
             intent.token,
             harness::RunId::new(id),
-            status.clone(),
+            status,
             None,
             None,
         );

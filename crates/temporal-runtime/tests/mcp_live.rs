@@ -577,6 +577,7 @@ async fn run_matrix_client(
             assert_eq!(server_id, &ids.large);
             assert_eq!(tool_name, "catalog_tool_039");
         }
+        subject => anyhow::bail!("expected an MCP tool approval, got {subject:?}"),
     }
     api.decide_run_approvals(RunApprovalsDecideParams {
         session_id: session_id.as_str().to_owned(),
@@ -2435,6 +2436,7 @@ async fn run_runtime_mcp_live_client(
             assert_eq!(actual_server, &server_id);
             assert_eq!(tool_name, selected_tool);
         }
+        subject => anyhow::bail!("expected an MCP tool approval, got {subject:?}"),
     }
     api.decide_run_approvals(RunApprovalsDecideParams {
         session_id: session_id.as_str().to_owned(),
@@ -3115,6 +3117,7 @@ async fn run_mixed_batch_live_client(
                 assert_eq!(actual_server, &server_id);
                 assert_eq!(tool_name, selected_tool);
             }
+            subject => anyhow::bail!("expected an MCP tool approval, got {subject:?}"),
         }
     }
     api.decide_run_approvals(RunApprovalsDecideParams {
