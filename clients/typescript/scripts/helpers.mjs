@@ -39,6 +39,7 @@ export const HELPERS = [
 
   ["environments/create", "createEnvironment"],
   ["environments/read", "readEnvironment", "environmentId"],
+  ["environments/agents/list", "listEnvironmentAgents", "environmentId"],
   ["environments/list", "listEnvironments"],
   ["environments/close", "closeEnvironment", "environmentId"],
   ["environments/templates/list", "listEnvironmentTemplates"],

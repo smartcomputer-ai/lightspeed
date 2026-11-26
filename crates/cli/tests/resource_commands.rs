@@ -163,6 +163,129 @@ fn session_summary(id: &str) -> Value {
 }
 
 #[test]
+fn environment_agent_catalog_supports_human_and_json_output() {
+    let runtime = Runtime::start(|method, params| {
+        assert_eq!(method, api::METHOD_ENVIRONMENTS_AGENTS_LIST);
+        let agents = match params["environmentId"].as_str().unwrap() {
+            "devbox" => json!([{"agentId":"codex","displayName":"Codex CLI","driver":"acp"}]),
+            "empty" => json!([]),
+            id => panic!("unexpected environment {id}"),
+        };
+        json!({"agents": agents})
+    });
+    let table = runtime.success(&["env", "agents", "devbox"]);
+    for value in ["ID", "NAME", "DRIVER", "codex", "Codex CLI", "acp"] {
+        assert!(table.contains(value), "{table}");
+    }
+    assert_eq!(
+        runtime.json(&["env", "agents", "devbox", "--json"])["agents"][0]["agentId"],
+        "codex"
+    );
+    assert!(
+        runtime
+            .success(&["env", "agents", "empty"])
+            .contains("advertises no agents")
+    );
+}
+
+#[test]
+fn session_and_chat_launch_the_selected_agent_and_chat_projects_its_answer() {
+    let mut answered = false;
+    let runtime = Runtime::start(move |method, params| {
+        let summary = json!({"id":"run_1","status":"completed","acceptedAtMs":1,"source":{"type":"input","preview":"hello"}});
+        match method {
+            "session/start" => {
+                assert_eq!(
+                    params["engine"],
+                    json!({"type":"external","environmentId":"devbox","agentId":"codex","cwd":"/work"})
+                );
+                assert!(params.get("config").is_none() && params.get("profile").is_none());
+                json!({"session":{"id":params["sessionId"],"lifecycleStatus":"open","activity":"idle","configRevision":0,"contextRevision":0}})
+            }
+            "session/read" => {
+                let mut view = session(Value::Null);
+                view["engine"] = json!("external");
+                view["runs"] = if answered {
+                    json!([summary])
+                } else {
+                    json!([])
+                };
+                json!({"session":view,"hasOlderRuns":false})
+            }
+            "session/events/read" => json!({"events":[],"complete":true}),
+            "session/runs/start" => {
+                assert!(params.get("config").is_none());
+                assert_eq!(params["source"]["items"][0]["text"], "hello");
+                answered = true;
+                json!({"run":summary})
+            }
+            "session/runs/read" => {
+                json!({"run":{"id":"run_1","status":"completed","source":{"type":"input","items":[{"type":"text","text":"hello"}]},"outputText":"agent reply","entries":[]}})
+            }
+            _ => panic!("unexpected {method}"),
+        }
+    });
+    let target = ["--env", "devbox", "--agent", "codex", "--cwd", "/work"];
+    let result =
+        runtime.json(&[&["session", "start", "--id", "s1", "--json"][..], &target].concat());
+    assert_eq!(result["session"]["id"], "s1");
+    let turns = runtime.json(
+        &[
+            &["chat", "--session", "s1", "--json"][..],
+            &target,
+            &["hello"],
+        ]
+        .concat(),
+    );
+    assert_eq!(turns[0]["assistant"]["content"], "agent reply");
+}
+
+#[test]
+fn explicit_external_selection_preserves_conflicts_and_rejects_incompatible_flags() {
+    let runtime = Runtime::start_api(|method, _| {
+        assert_eq!(
+            method, "session/start",
+            "an explicit engine conflict must not resume another session"
+        );
+        Err(json!({"kind":"conflict","message":"different agent"}))
+    });
+    let result = runtime.run(&[
+        "chat",
+        "--session",
+        "s1",
+        "--env",
+        "devbox",
+        "--agent",
+        "codex",
+        "--json",
+    ]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("different agent"));
+    for args in [
+        vec!["session", "start", "--agent", "codex"],
+        vec!["session", "start", "--env", "devbox"],
+        vec!["session", "start", "--cwd", "/work"],
+        vec![
+            "session",
+            "start",
+            "--env",
+            "devbox",
+            "--agent",
+            "codex",
+            "--profile",
+            "default",
+        ],
+        vec!["chat", "--env", "devbox", "--agent", "codex", "--resume"],
+        vec!["chat", "--env", "devbox", "--agent", "codex", "--bare"],
+        vec![
+            "chat", "--env", "devbox", "--agent", "codex", "--effort", "high",
+        ],
+    ] {
+        assert_eq!(runtime.run(&args).status.code(), Some(2), "{args:?}");
+    }
+}
+
+#[test]
 fn session_delete_is_permanent_unless_soft_delete_is_requested() {
     for soft_delete in [false, true] {
         let runtime = Runtime::start(move |method, params| {

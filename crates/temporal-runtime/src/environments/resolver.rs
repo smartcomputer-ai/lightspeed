@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use environment_client::{ClientError, DataClient};
+use environment_protocol::data::handshake::InitializeResponse;
 use environments::{
     EnvironmentGoneReason, EnvironmentId, EnvironmentRecord, EnvironmentRegistryError,
     EnvironmentState, EnvironmentStore, EnvironmentUse, EnvironmentWaitReason,
@@ -105,6 +106,18 @@ impl EnvironmentResolver {
         environment_id: &EnvironmentId,
         now_ms: i64,
     ) -> Result<EnvironmentRecord, EnvironmentResolveError> {
+        self.live_handshake(environment_id, now_ms)
+            .await
+            .map(|(environment, _)| environment)
+    }
+
+    /// Inspect this daemon's current data-plane capabilities over its authorized
+    /// worker route, after applying the same use gate as execution.
+    pub(crate) async fn live_handshake(
+        &self,
+        environment_id: &EnvironmentId,
+        now_ms: i64,
+    ) -> Result<(EnvironmentRecord, InitializeResponse), EnvironmentResolveError> {
         let environment = self.resolve_for_connection(environment_id, now_ms).await?;
         let Some(gateway) = &self.gateway else {
             return Err(EnvironmentResolveError::Unreachable {
@@ -116,9 +129,9 @@ impl EnvironmentResolver {
         match DataClient::connect_initialized(&endpoint, gateway.connect_options(READINESS_CLIENT))
             .await
         {
-            Ok((client, _)) => {
+            Ok((client, initialized)) => {
                 let _ = client.close().await;
-                Ok(environment)
+                Ok((environment, initialized))
             }
             Err(ClientError::VersionMismatch { local, remote, .. }) => {
                 Err(EnvironmentResolveError::VersionMismatch {

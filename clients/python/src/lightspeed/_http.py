@@ -1767,6 +1767,46 @@ HTTP_OPERATIONS: dict[str, Any] = {'universe/watch': {'access': {'action': 'read
                        'summary': 'Read an environment',
                        'target': None,
                        'transfer': 'json'},
+ 'environments/agents/list': {'access': {'action': 'useResource',
+                                         'kind': 'universe'},
+                              'description': 'Reads the configured agents '
+                                             'advertised by the live '
+                                             'environment daemon. An '
+                                             'environment without configured '
+                                             'agents returns an empty list. A '
+                                             'powered-down environment can '
+                                             'wake on this handshake.',
+                              'events': None,
+                              'group': 'environments',
+                              'method': 'GET',
+                              'operationId': 'environments/agents/list',
+                              'parameters': [{'in': 'path',
+                                              'name': 'universe',
+                                              'required': True,
+                                              'schema': {'description': 'Universe '
+                                                                        'UUID '
+                                                                        'or '
+                                                                        'active '
+                                                                        'handle.',
+                                                         'type': 'string'}},
+                                             {'in': 'path',
+                                              'name': 'environmentId',
+                                              'required': True,
+                                              'schema': {'type': 'string'}}],
+                              'params': {'schema': {'$ref': 'api.schema.json#/definitions/EnvironmentAgentListParams'},
+                                         'type': 'EnvironmentAgentListParams'},
+                              'path': '/api/v1/universes/{universe}/environments/{environmentId}/agents',
+                              'pathFields': [{'field': 'environmentId',
+                                              'parameter': 'environmentId'}],
+                              'queryFields': [],
+                              'result': {'schema': {'$ref': 'api.schema.json#/definitions/EnvironmentAgentListResponse'},
+                                         'type': 'EnvironmentAgentListResponse'},
+                              'role': 'contributor',
+                              'scope': 'universe',
+                              'success': 'ok',
+                              'summary': 'List environment agents',
+                              'target': None,
+                              'transfer': 'json'},
  'environments/update': {'access': {'action': 'configureResource',
                                     'kind': 'universe'},
                          'description': 'Replaces the display name and caller '

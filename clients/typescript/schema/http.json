@@ -7661,6 +7661,205 @@
     },
     {
       "access": {
+        "action": "useResource",
+        "kind": "universe"
+      },
+      "body": null,
+      "description": "Reads the configured agents advertised by the live environment daemon. An environment without configured agents returns an empty list. A powered-down environment can wake on this handshake.",
+      "events": null,
+      "group": "environments",
+      "method": "GET",
+      "operationId": "environments/agents/list",
+      "parameters": [
+        {
+          "in": "path",
+          "name": "universe",
+          "required": true,
+          "schema": {
+            "description": "Universe UUID or active handle.",
+            "type": "string"
+          }
+        },
+        {
+          "in": "path",
+          "name": "environmentId",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "params": {
+        "schema": {
+          "$ref": "api.schema.json#/definitions/EnvironmentAgentListParams"
+        },
+        "type": "EnvironmentAgentListParams"
+      },
+      "path": "/api/v1/universes/{universe}/environments/{environmentId}/agents",
+      "pathFields": [
+        {
+          "field": "environmentId",
+          "parameter": "environmentId"
+        }
+      ],
+      "queryFields": [],
+      "responses": {
+        "200": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/schemas/EnvironmentAgentListResponse"
+              }
+            }
+          },
+          "description": "Success"
+        },
+        "400": {
+          "content": {
+            "application/problem+json": {
+              "schema": {
+                "$ref": "#/schemas/HttpProblem"
+              }
+            }
+          },
+          "description": "Request or service failure"
+        },
+        "401": {
+          "content": {
+            "application/problem+json": {
+              "schema": {
+                "$ref": "#/schemas/HttpProblem"
+              }
+            }
+          },
+          "description": "Request or service failure"
+        },
+        "403": {
+          "content": {
+            "application/problem+json": {
+              "schema": {
+                "$ref": "#/schemas/HttpProblem"
+              }
+            }
+          },
+          "description": "Request or service failure"
+        },
+        "404": {
+          "content": {
+            "application/problem+json": {
+              "schema": {
+                "$ref": "#/schemas/HttpProblem"
+              }
+            }
+          },
+          "description": "Request or service failure"
+        },
+        "405": {
+          "content": {
+            "application/problem+json": {
+              "schema": {
+                "$ref": "#/schemas/HttpProblem"
+              }
+            }
+          },
+          "description": "Request or service failure"
+        },
+        "409": {
+          "content": {
+            "application/problem+json": {
+              "schema": {
+                "$ref": "#/schemas/HttpProblem"
+              }
+            }
+          },
+          "description": "Request or service failure"
+        },
+        "410": {
+          "content": {
+            "application/problem+json": {
+              "schema": {
+                "$ref": "#/schemas/HttpProblem"
+              }
+            }
+          },
+          "description": "Request or service failure"
+        },
+        "413": {
+          "content": {
+            "application/problem+json": {
+              "schema": {
+                "$ref": "#/schemas/HttpProblem"
+              }
+            }
+          },
+          "description": "Request or service failure"
+        },
+        "415": {
+          "content": {
+            "application/problem+json": {
+              "schema": {
+                "$ref": "#/schemas/HttpProblem"
+              }
+            }
+          },
+          "description": "Request or service failure"
+        },
+        "422": {
+          "content": {
+            "application/problem+json": {
+              "schema": {
+                "$ref": "#/schemas/HttpProblem"
+              }
+            }
+          },
+          "description": "Request or service failure"
+        },
+        "500": {
+          "content": {
+            "application/problem+json": {
+              "schema": {
+                "$ref": "#/schemas/HttpProblem"
+              }
+            }
+          },
+          "description": "Request or service failure"
+        },
+        "503": {
+          "content": {
+            "application/problem+json": {
+              "schema": {
+                "$ref": "#/schemas/HttpProblem"
+              }
+            }
+          },
+          "description": "Request or service failure"
+        },
+        "504": {
+          "content": {
+            "application/problem+json": {
+              "schema": {
+                "$ref": "#/schemas/HttpProblem"
+              }
+            }
+          },
+          "description": "Request or service failure"
+        }
+      },
+      "result": {
+        "schema": {
+          "$ref": "api.schema.json#/definitions/EnvironmentAgentListResponse"
+        },
+        "type": "EnvironmentAgentListResponse"
+      },
+      "role": "contributor",
+      "scope": "universe",
+      "success": "ok",
+      "summary": "List environment agents",
+      "target": null,
+      "transfer": "json"
+    },
+    {
+      "access": {
         "action": "configureResource",
         "kind": "universe"
       },
@@ -36374,6 +36573,57 @@
         "jobs"
       ],
       "type": "string"
+    },
+    "EnvironmentAgentListParams": {
+      "additionalProperties": false,
+      "properties": {
+        "environmentId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "environmentId"
+      ],
+      "type": "object"
+    },
+    "EnvironmentAgentListResponse": {
+      "additionalProperties": false,
+      "properties": {
+        "agents": {
+          "description": "The agents advertised by the environment's current daemon.",
+          "items": {
+            "$ref": "#/schemas/EnvironmentAgentView"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "agents"
+      ],
+      "type": "object"
+    },
+    "EnvironmentAgentView": {
+      "additionalProperties": false,
+      "description": "A configured agent available for external sessions on this environment.",
+      "properties": {
+        "agentId": {
+          "description": "Environment-local identity accepted by external session creation.",
+          "type": "string"
+        },
+        "displayName": {
+          "type": "string"
+        },
+        "driver": {
+          "description": "Protocol driver advertised by the daemon, for example `acp`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "agentId",
+        "displayName",
+        "driver"
+      ],
+      "type": "object"
     },
     "EnvironmentAttachment": {
       "additionalProperties": false,

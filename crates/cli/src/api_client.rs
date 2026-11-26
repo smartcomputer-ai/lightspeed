@@ -91,6 +91,7 @@ impl HttpAgentApi {
             Ok(outcome) => Ok(outcome),
             Err(error)
                 if matches!(error.kind, AgentApiErrorKind::Conflict)
+                    && params.engine.is_none()
                     && params.session_id.is_some() =>
             {
                 self.read_session(SessionReadParams {
@@ -118,6 +119,14 @@ impl HttpAgentApi {
         params: SessionStartParams,
     ) -> Result<SessionStartResponse, AgentApiError> {
         self.request(METHOD_SESSION_START, params).await
+    }
+
+    pub(crate) async fn list_environment_agents(
+        &self,
+        params: api::EnvironmentAgentListParams,
+    ) -> Result<api::EnvironmentAgentListResponse, AgentApiError> {
+        self.request(api::METHOD_ENVIRONMENTS_AGENTS_LIST, params)
+            .await
     }
 
     pub(crate) async fn read_profile(

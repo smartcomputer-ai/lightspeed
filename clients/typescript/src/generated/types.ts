@@ -4026,6 +4026,29 @@ export interface DeploymentUniverseReadParams {
 export interface DeploymentUniverseReadResponse {
   universe: DeploymentUniverseView;
 }
+export interface EnvironmentAgentListParams {
+  environmentId: string;
+}
+export interface EnvironmentAgentListResponse {
+  /**
+   * The agents advertised by the environment's current daemon.
+   */
+  agents: EnvironmentAgentView[];
+}
+/**
+ * A configured agent available for external sessions on this environment.
+ */
+export interface EnvironmentAgentView {
+  /**
+   * Environment-local identity accepted by external session creation.
+   */
+  agentId: string;
+  displayName: string;
+  /**
+   * Protocol driver advertised by the daemon, for example `acp`.
+   */
+  driver: string;
+}
 export interface EnvironmentCloseParams {
   environmentId: string;
 }

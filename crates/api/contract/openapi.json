@@ -6512,6 +6512,57 @@
         ],
         "type": "string"
       },
+      "EnvironmentAgentListParams": {
+        "additionalProperties": false,
+        "properties": {
+          "environmentId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "environmentId"
+        ],
+        "type": "object"
+      },
+      "EnvironmentAgentListResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "agents": {
+            "description": "The agents advertised by the environment's current daemon.",
+            "items": {
+              "$ref": "#/components/schemas/EnvironmentAgentView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "agents"
+        ],
+        "type": "object"
+      },
+      "EnvironmentAgentView": {
+        "additionalProperties": false,
+        "description": "A configured agent available for external sessions on this environment.",
+        "properties": {
+          "agentId": {
+            "description": "Environment-local identity accepted by external session creation.",
+            "type": "string"
+          },
+          "displayName": {
+            "type": "string"
+          },
+          "driver": {
+            "description": "Protocol driver advertised by the daemon, for example `acp`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "agentId",
+          "displayName",
+          "driver"
+        ],
+        "type": "object"
+      },
       "EnvironmentAttachment": {
         "additionalProperties": false,
         "description": "One environment the session may use. Exactly one of `environmentId` and\n`inherit` identifies the machine. `inherit` is valid only in a profile\ndocument applied to a sub-agent: it resolves to the delegating parent's\nactive environment at spawn and is stored on the child as a concrete id.\nIf the parent's environment is also listed explicitly, the explicit\nattachment wins; if the parent has none, the inherit attachment is dropped.",
@@ -32296,6 +32347,189 @@
         "summary": "Update an environment",
         "x-lightspeed-access": {
           "action": "configureResource",
+          "kind": "universe"
+        },
+        "x-lightspeed-scope": "universe",
+        "x-lightspeed-success": {
+          "kind": "fixed",
+          "status": 200
+        },
+        "x-lightspeed-transfer": "json"
+      }
+    },
+    "/api/v1/universes/{universe}/environments/{environmentId}/agents": {
+      "get": {
+        "description": "Reads the configured agents advertised by the live environment daemon. An environment without configured agents returns an empty list. A powered-down environment can wake on this handshake.",
+        "operationId": "environments/agents/list",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "universe",
+            "required": true,
+            "schema": {
+              "description": "Universe UUID or active handle.",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "environmentId",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentAgentListResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "405": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "410": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "504": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          }
+        },
+        "security": [
+          {
+            "runtimeToken": []
+          }
+        ],
+        "summary": "List environment agents",
+        "x-lightspeed-access": {
+          "action": "useResource",
           "kind": "universe"
         },
         "x-lightspeed-scope": "universe",

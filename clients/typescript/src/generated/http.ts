@@ -4843,6 +4843,134 @@ export const HTTP_OPERATIONS = {
       }
     }
   },
+  "environments/agents/list": {
+    "access": {
+      "action": "useResource",
+      "kind": "universe"
+    },
+    "description": "Reads the configured agents advertised by the live environment daemon. An environment without configured agents returns an empty list. A powered-down environment can wake on this handshake.",
+    "events": null,
+    "group": "environments",
+    "method": "GET",
+    "parameters": [
+      {
+        "in": "path",
+        "name": "universe",
+        "required": true,
+        "schema": {
+          "description": "Universe UUID or active handle.",
+          "type": "string"
+        }
+      },
+      {
+        "in": "path",
+        "name": "environmentId",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      }
+    ],
+    "params": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/EnvironmentAgentListParams"
+      },
+      "type": "EnvironmentAgentListParams"
+    },
+    "path": "/api/v1/universes/{universe}/environments/{environmentId}/agents",
+    "pathFields": [
+      {
+        "field": "environmentId",
+        "parameter": "environmentId"
+      }
+    ],
+    "queryFields": [],
+    "result": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/EnvironmentAgentListResponse"
+      },
+      "type": "EnvironmentAgentListResponse"
+    },
+    "role": "contributor",
+    "scope": "universe",
+    "success": "ok",
+    "summary": "List environment agents",
+    "target": null,
+    "transfer": "json",
+    "operationId": "environments/agents/list",
+    "responses": {
+      "200": {
+        "contentTypes": [
+          "application/json"
+        ]
+      },
+      "400": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "401": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "403": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "404": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "405": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "409": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "410": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "413": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "415": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "422": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "500": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "503": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "504": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      }
+    }
+  },
   "environments/update": {
     "access": {
       "action": "configureResource",

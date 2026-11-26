@@ -1282,6 +1282,26 @@ read-only files with commands is deliberately not expressible.
 """
 
 
+class EnvironmentAgentListParams(TypedDict):
+    environmentId: str
+
+
+class EnvironmentAgentView(TypedDict):
+    """
+    A configured agent available for external sessions on this environment.
+    """
+
+    agentId: str
+    """
+    Environment-local identity accepted by external session creation.
+    """
+    displayName: str
+    driver: str
+    """
+    Protocol driver advertised by the daemon, for example `acp`.
+    """
+
+
 class EnvironmentAttachment(TypedDict):
     """
     One environment the session may use. Exactly one of `environmentId` and
@@ -5005,6 +5025,13 @@ class DeploymentProviderBindingPutResponse(TypedDict):
 class DeploymentUniverseDeleteResponse(TypedDict):
     state: UniverseDeletionState
     universeId: str
+
+
+class EnvironmentAgentListResponse(TypedDict):
+    agents: list[EnvironmentAgentView]
+    """
+    The agents advertised by the environment's current daemon.
+    """
 
 
 class EnvironmentCreateParams(TypedDict):

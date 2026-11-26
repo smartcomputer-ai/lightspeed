@@ -46,6 +46,25 @@ fn session_retention_put_requires_an_explicit_nullable_policy() {
 }
 
 #[test]
+fn environment_agent_discovery_requires_resource_use_and_returns_public_descriptors() {
+    assert_eq!(
+        method_access(METHOD_ENVIRONMENTS_AGENTS_LIST),
+        Some(MethodAccess::Universe(UniverseAction::UseResource)),
+    );
+    let response = EnvironmentAgentListResponse {
+        agents: vec![EnvironmentAgentView {
+            agent_id: "codex".into(),
+            display_name: "Codex".into(),
+            driver: "acp".into(),
+        }],
+    };
+    assert_eq!(
+        serde_json::to_value(response).unwrap(),
+        json!({"agents": [{"agentId": "codex", "displayName": "Codex", "driver": "acp"}]}),
+    );
+}
+
+#[test]
 fn external_start_selects_an_advertised_agent_and_keeps_launch_commands_local() {
     let selection =
         json!({"type":"external","environmentId":"devbox","agentId":"codex","cwd":"/work"});

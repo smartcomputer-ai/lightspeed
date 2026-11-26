@@ -38,6 +38,7 @@ export const CLIENT_HELPERS = {
   readModelDefaults: "models/defaults/read",
   createEnvironment: "environments/create",
   readEnvironment: "environments/read",
+  listEnvironmentAgents: "environments/agents/list",
   listEnvironments: "environments/list",
   closeEnvironment: "environments/close",
   listEnvironmentTemplates: "environments/templates/list",
@@ -440,6 +441,15 @@ export abstract class LightspeedHelpers {
    */
   readEnvironment(environmentId: Api.EnvironmentReadParams["environmentId"], options: Omit<Api.EnvironmentReadParams, "environmentId"> & CallOptions = {}): Promise<Api.EnvironmentReadResponse> {
     return this.invoke("environments/read", { environmentId }, options);
+  }
+
+  /**
+   * List environment agents
+   *
+   * Reads the configured agents advertised by the live environment daemon. An environment without configured agents returns an empty list. A powered-down environment can wake on this handshake.
+   */
+  listEnvironmentAgents(environmentId: Api.EnvironmentAgentListParams["environmentId"], options: Omit<Api.EnvironmentAgentListParams, "environmentId"> & CallOptions = {}): Promise<Api.EnvironmentAgentListResponse> {
+    return this.invoke("environments/agents/list", { environmentId }, options);
   }
 
   /**

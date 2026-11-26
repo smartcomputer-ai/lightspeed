@@ -41,6 +41,8 @@ enum EnvCommand {
     List(EnvListArgs),
     /// Read one universe environment.
     Read(EnvironmentResourceArgs),
+    /// List the agents this environment advertises for external sessions.
+    Agents(EnvironmentResourceArgs),
     /// Replace the display name and metadata of one universe environment.
     Update(EnvUpdateArgs),
     /// Close one universe environment.
@@ -349,6 +351,7 @@ pub(crate) async fn handle(args: EnvArgs) -> Result<()> {
         EnvCommand::Ingress(args) => ingress(args).await,
         EnvCommand::List(args) => list(args).await,
         EnvCommand::Read(args) => read(args).await,
+        EnvCommand::Agents(args) => agents(args).await,
         EnvCommand::Update(args) => update(args).await,
         EnvCommand::Close(args) => close(args).await,
         EnvCommand::Power(args) => power(args).await,
@@ -569,6 +572,28 @@ async fn read(args: EnvironmentResourceArgs) -> Result<()> {
         })
         .await?;
     crate::output::show(args.json, &response.environment)
+}
+
+async fn agents(args: EnvironmentResourceArgs) -> Result<()> {
+    let response = HttpAgentApi::from_active()
+        .list_environment_agents(api::EnvironmentAgentListParams {
+            environment_id: args.environment_id,
+        })
+        .await
+        .map_err(crate::api_client::api_error)?;
+    if args.json {
+        crate::output::show(true, &response)
+    } else {
+        crate::output::table(
+            &response.agents,
+            &[
+                ("agentId", "ID"),
+                ("displayName", "NAME"),
+                ("driver", "DRIVER"),
+            ],
+            "This environment advertises no agents.",
+        )
+    }
 }
 
 async fn close(args: EnvironmentResourceArgs) -> Result<()> {

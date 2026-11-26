@@ -197,6 +197,11 @@ pub trait AgentApiService: Send + Sync {
         params: EnvironmentReadParams,
     ) -> Result<EnvironmentReadResponse, AgentApiError>;
 
+    async fn list_environment_agents(
+        &self,
+        params: EnvironmentAgentListParams,
+    ) -> Result<EnvironmentAgentListResponse, AgentApiError>;
+
     async fn update_environment(
         &self,
         params: EnvironmentUpdateParams,

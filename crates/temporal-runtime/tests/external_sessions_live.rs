@@ -90,12 +90,11 @@ async fn trial(argv: Vec<String>, scenario: Trial) -> anyhow::Result<()> {
         scrubbed_env,
     })?;
     let shutdown = daemon.shutdown().clone();
-    let envd = tokio::spawn(environment_daemon::server::run(daemon));
+    let envd = tokio::spawn(environment_daemon::server::run(daemon.clone()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let mut gateway = EnvironmentGatewayClientConfig::new(
-        format!("http://{}", listener.local_addr()?),
-        uuid::Uuid::new_v4().to_string(),
-    );
+    let base_url = format!("http://{}", listener.local_addr()?);
+    let mut gateway =
+        EnvironmentGatewayClientConfig::new(base_url.clone(), uuid::Uuid::new_v4().to_string());
     gateway.allow_external_environments = true;
     let activities = WorkerActivities::for_universe(
         live_universe_id()?,
@@ -113,7 +112,7 @@ async fn trial(argv: Vec<String>, scenario: Trial) -> anyhow::Result<()> {
         let router = gateway_router(
             Arc::new(GatewayState::for_api(api.clone())),
             DEFAULT_MAX_REQUEST_BODY_BYTES,
-            GatewayRoutes::ENVIRONMENT,
+            GatewayRoutes::ALL,
         );
         let route = tokio::spawn(async move { axum::serve(listener, router).await });
         let environment = api
@@ -127,7 +126,11 @@ async fn trial(argv: Vec<String>, scenario: Trial) -> anyhow::Result<()> {
             .await?
             .environment
             .environment_id;
-        let result = exercise(&api, &id, &environment, scenario).await;
+        let catalog_url = format!(
+            "{base_url}/api/v1/universes/{}/environments/{environment}/agents",
+            live_universe_id()?
+        );
+        let result = exercise(&api, &id, &environment, &catalog_url, &daemon, scenario).await;
         let closed = api
             .close_session(api::SessionCloseParams {
                 session_id: id.to_string(),
@@ -155,13 +158,31 @@ async fn exercise(
     api: &GatewayAgentApi,
     id: &SessionId,
     environment: &str,
+    catalog_url: &str,
+    daemon: &DaemonRuntime,
     scenario: Trial,
 ) -> anyhow::Result<()> {
+    let catalog = reqwest::get(catalog_url)
+        .await?
+        .error_for_status()?
+        .json::<api::EnvironmentAgentListResponse>()
+        .await?;
+    let [agent] = catalog.agents.as_slice() else {
+        anyhow::bail!("unexpected advertised agents: {:?}", catalog.agents)
+    };
+    ensure!(
+        agent.agent_id == "live" && agent.display_name == "Live harness" && agent.driver == "acp",
+        "unexpected advertised agent: {agent:?}"
+    );
+    ensure!(
+        daemon.idle_report().await.running_agent_count == 0,
+        "agent discovery started a harness"
+    );
     let params = api::SessionStartParams {
         session_id: Some(id.to_string()),
         engine: Some(api::SessionEngineInput::External {
             environment_id: environment.into(),
-            agent_id: "live".into(),
+            agent_id: agent.agent_id.clone(),
             cwd: None,
         }),
         ..Default::default()

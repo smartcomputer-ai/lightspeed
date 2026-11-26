@@ -6360,6 +6360,54 @@
       ],
       "type": "string"
     },
+    "EnvironmentAgentListParams": {
+      "properties": {
+        "environmentId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "environmentId"
+      ],
+      "type": "object"
+    },
+    "EnvironmentAgentListResponse": {
+      "properties": {
+        "agents": {
+          "description": "The agents advertised by the environment's current daemon.",
+          "items": {
+            "$ref": "#/definitions/EnvironmentAgentView"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "agents"
+      ],
+      "type": "object"
+    },
+    "EnvironmentAgentView": {
+      "description": "A configured agent available for external sessions on this environment.",
+      "properties": {
+        "agentId": {
+          "description": "Environment-local identity accepted by external session creation.",
+          "type": "string"
+        },
+        "displayName": {
+          "type": "string"
+        },
+        "driver": {
+          "description": "Protocol driver advertised by the daemon, for example `acp`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "agentId",
+        "displayName",
+        "driver"
+      ],
+      "type": "object"
+    },
     "EnvironmentAttachment": {
       "additionalProperties": false,
       "description": "One environment the session may use. Exactly one of `environmentId` and\n`inherit` identifies the machine. `inherit` is valid only in a profile\ndocument applied to a sub-agent: it resolves to the delegating parent's\nactive environment at spawn and is stored on the child as a concrete id.\nIf the parent's environment is also listed explicitly, the explicit\nattachment wins; if the parent has none, the inherit attachment is dropped.",

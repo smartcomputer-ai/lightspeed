@@ -351,6 +351,9 @@ macro_rules! for_each_universe_operation {
     $crate::METHOD_ENVIRONMENTS_READ => read_environment($crate::EnvironmentReadParams) -> $crate::EnvironmentReadResponse =>
         ["Read an environment", "Returns one environment: its source, lifecycle state, derived display status, state message, close reason, daemon build, and the latest provider observation."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
         http: (GET, "/api/v1/universes/{universe}/environments/{environmentId}", [("environmentId", "environmentId")], [], Json, Ok),
+    $crate::METHOD_ENVIRONMENTS_AGENTS_LIST => list_environment_agents($crate::EnvironmentAgentListParams) -> $crate::EnvironmentAgentListResponse =>
+        ["List environment agents", "Reads the configured agents advertised by the live environment daemon. An environment without configured agents returns an empty list. A powered-down environment can wake on this handshake."], access: $crate::MethodAccess::Universe($crate::UniverseAction::UseResource),
+        http: (GET, "/api/v1/universes/{universe}/environments/{environmentId}/agents", [("environmentId", "environmentId")], [], Json, Ok),
     $crate::METHOD_ENVIRONMENTS_UPDATE => update_environment($crate::EnvironmentUpdateParams) -> $crate::EnvironmentUpdateResponse =>
         ["Update an environment", "Replaces the display name and caller metadata of an environment of any kind. Refused for a closed environment."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
         http: (PATCH, "/api/v1/universes/{universe}/environments/{environmentId}", [("environmentId", "environmentId")], [], Json, Ok),

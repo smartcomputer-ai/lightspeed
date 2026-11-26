@@ -35,6 +35,7 @@ export const MEMBER_OPERATIONS: ReadonlySet<string> = new Set([
   "environments/credentials/unbind",
   "environments/create",
   "environments/read",
+  "environments/agents/list",
   "environments/update",
   "environments/list",
   "environments/close",

@@ -555,6 +555,22 @@ Returns one environment: its source, lifecycle state, derived display status, st
 - Group: `environments`
 - Role: `viewer`
 
+### `environments/agents/list`
+
+**List environment agents**
+
+Reads the configured agents advertised by the live environment daemon. An environment without configured agents returns an empty list. A powered-down environment can wake on this handshake.
+
+- HTTP: `GET /api/v1/universes/{universe}/environments/{environmentId}/agents`
+- Success: `200`
+- Transfer: `json`
+- Query: none
+- Path input fields: `environmentId` → `environmentId`
+- Request body: none
+- Access: `{"action":"useResource","kind":"universe"}`
+- Group: `environments`
+- Role: `contributor`
+
 ### `environments/update`
 
 **Update an environment**

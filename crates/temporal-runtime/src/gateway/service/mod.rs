@@ -3392,6 +3392,28 @@ impl AgentApiService for GatewayAgentApi {
             .await
     }
 
+    async fn list_environment_agents(
+        &self,
+        params: EnvironmentAgentListParams,
+    ) -> Result<EnvironmentAgentListResponse, AgentApiError> {
+        self.authorize_method(
+            METHOD_ENVIRONMENTS_AGENTS_LIST,
+            Some(ResourceRef::Environment(params.environment_id.clone())),
+        )
+        .await?;
+        let environment_id =
+            environment_lifecycle::parse_registry_environment_id(params.environment_id)?;
+        let (_, initialized) =
+            crate::environments::resolver::EnvironmentResolver::from_pg_store(self.store.clone())
+                .with_gateway(self.environment_gateway.clone())
+                .live_handshake(&environment_id, now_ms()?)
+                .await
+                .map_err(environments::map_environment_resolve_error)?;
+        Ok(environments::advertised_agents(
+            initialized.capabilities.agent,
+        ))
+    }
+
     async fn update_environment(
         &self,
         params: EnvironmentUpdateParams,

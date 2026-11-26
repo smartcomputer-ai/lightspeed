@@ -57,6 +57,21 @@ impl GatewayAgentApi {
     }
 }
 
+pub(super) fn advertised_agents(
+    capability: Option<environment_protocol::data::agent::AgentCapabilities>,
+) -> EnvironmentAgentListResponse {
+    let agents = capability
+        .into_iter()
+        .flat_map(|capability| capability.agents)
+        .map(|agent| EnvironmentAgentView {
+            agent_id: agent.agent_id.into_string(),
+            display_name: agent.display_name.into_string(),
+            driver: agent.driver.into_string(),
+        })
+        .collect();
+    EnvironmentAgentListResponse { agents }
+}
+
 /// One API mapping for resolver failures everywhere the gateway resolves an
 /// environment on a caller's behalf. `NotReady` and `Unreachable` are typed
 /// `environmentNotReady` so a wait is distinguishable from rejection: the
@@ -103,6 +118,11 @@ mod tests {
 
     use super::map_environment_resolve_error;
     use crate::environments::resolver::EnvironmentResolveError;
+
+    #[test]
+    fn disabled_agent_capability_is_an_empty_catalog() {
+        assert!(super::advertised_agents(None).agents.is_empty());
+    }
 
     #[test]
     fn an_unreachable_environment_is_not_ready_and_a_failed_one_is_rejected() {

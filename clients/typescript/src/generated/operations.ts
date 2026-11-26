@@ -39,6 +39,7 @@ export const OPERATIONS = [
   "environments/credentials/unbind",
   "environments/create",
   "environments/read",
+  "environments/agents/list",
   "environments/update",
   "environments/list",
   "environments/close",
@@ -417,6 +418,14 @@ export const OPERATION_INFO = {
     access: {"action":"read","kind":"universe"},
     summary: "Read an environment",
     description: "Returns one environment: its source, lifecycle state, derived display status, state message, close reason, daemon build, and the latest provider observation.",
+  },
+  "environments/agents/list": {
+    scope: "universe",
+    streaming: false,
+    notifications: [],
+    access: {"action":"useResource","kind":"universe"},
+    summary: "List environment agents",
+    description: "Reads the configured agents advertised by the live environment daemon. An environment without configured agents returns an empty list. A powered-down environment can wake on this handshake.",
   },
   "environments/update": {
     scope: "universe",
@@ -1573,6 +1582,15 @@ export interface OperationMap {
   "environments/read": {
     params: Api.EnvironmentReadParams;
     result: Api.EnvironmentReadResponse;
+  };
+  /**
+   * List environment agents
+   *
+   * Reads the configured agents advertised by the live environment daemon. An environment without configured agents returns an empty list. A powered-down environment can wake on this handshake.
+   */
+  "environments/agents/list": {
+    params: Api.EnvironmentAgentListParams;
+    result: Api.EnvironmentAgentListResponse;
   };
   /**
    * Update an environment

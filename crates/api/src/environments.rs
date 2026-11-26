@@ -68,6 +68,30 @@ pub struct EnvironmentReadResponse {
     pub environment: EnvironmentView,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentAgentListParams {
+    pub environment_id: EnvironmentId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentAgentListResponse {
+    /// The agents advertised by the environment's current daemon.
+    pub agents: Vec<EnvironmentAgentView>,
+}
+
+/// A configured agent available for external sessions on this environment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentAgentView {
+    /// Environment-local identity accepted by external session creation.
+    pub agent_id: String,
+    pub display_name: String,
+    /// Protocol driver advertised by the daemon, for example `acp`.
+    pub driver: String,
+}
+
 /// Replace an environment's display name and caller metadata.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]

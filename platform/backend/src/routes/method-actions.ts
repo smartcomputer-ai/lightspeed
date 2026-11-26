@@ -46,6 +46,7 @@ export const METHOD_ACTIONS: Readonly<Record<string, CoreUniverseAction>> = {
   "credentials/providers/list": "read",
   "credentials/providers/put": "configureResource",
   "credentials/providers/read": "read",
+  "environments/agents/list": "useResource",
   "environments/close": "configureResource",
   "environments/create": "configureResource",
   "environments/credentials/bind": "configureResource",

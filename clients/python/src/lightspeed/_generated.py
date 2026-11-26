@@ -44,6 +44,7 @@ OPERATIONS = (
     'environments/credentials/unbind',
     'environments/create',
     'environments/read',
+    'environments/agents/list',
     'environments/update',
     'environments/list',
     'environments/close',
@@ -197,6 +198,7 @@ OPERATION_INFO = {
     'environments/credentials/unbind': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Unbind an environment credential', 'description': 'Removes one variable-to-credential mapping without deleting the underlying grant or provider credential.', 'streaming': False, 'notifications': []},
     'environments/create': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Create an environment', 'description': "Creates a provisioned environment, attributed to the caller, from a template of a provider enabled for the universe. Idempotent per requestId: same inputs, same environment; others conflict. Provisioning until the target's first envd handshake, then open; idle overrides the template default.", 'streaming': False, 'notifications': []},
     'environments/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read an environment', 'description': 'Returns one environment: its source, lifecycle state, derived display status, state message, close reason, daemon build, and the latest provider observation.', 'streaming': False, 'notifications': []},
+    'environments/agents/list': {'scope': 'universe', 'access': {'action': 'useResource', 'kind': 'universe'}, 'summary': 'List environment agents', 'description': 'Reads the configured agents advertised by the live environment daemon. An environment without configured agents returns an empty list. A powered-down environment can wake on this handshake.', 'streaming': False, 'notifications': []},
     'environments/update': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Update an environment', 'description': 'Replaces the display name and caller metadata of an environment of any kind. Refused for a closed environment.', 'streaming': False, 'notifications': []},
     'environments/list': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'List environments', 'description': 'Lists the universe environments in id order, one page at a time, optionally filtered by provider, registration key, state, or metadata. Closed environments are omitted unless includeClosed is set or state is closed. Continue from nextAfter.', 'streaming': False, 'notifications': []},
     'environments/close': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Close an environment', 'description': 'Closes an environment; idempotent. A provisioned environment moves to closing while Lightspeed asks its provider to remove the target, retrying until it is gone, then closed. External and registered environments close at once, and a connected registered daemon is told its environment closed.', 'streaming': False, 'notifications': []},
@@ -334,6 +336,7 @@ CLIENT_HELPERS = {
     'read_model_defaults': 'models/defaults/read',
     'create_environment': 'environments/create',
     'read_environment': 'environments/read',
+    'list_environment_agents': 'environments/agents/list',
     'list_environments': 'environments/list',
     'close_environment': 'environments/close',
     'list_environment_templates': 'environments/templates/list',
@@ -563,6 +566,9 @@ class GeneratedClient:
     @overload
     async def call(self, method: Literal['environments/read'], params: Api.EnvironmentReadParams,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.EnvironmentReadResponse: ...
+    @overload
+    async def call(self, method: Literal['environments/agents/list'], params: Api.EnvironmentAgentListParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.EnvironmentAgentListResponse: ...
     @overload
     async def call(self, method: Literal['environments/update'], params: Api.EnvironmentUpdateParams,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.EnvironmentUpdateResponse: ...
@@ -1477,6 +1483,17 @@ class GeneratedClient:
         params: dict[str, Any] = {}
         params['environmentId'] = environment_id
         return cast(Api.EnvironmentReadResponse, await self._invoke('environments/read', params, headers))
+
+    async def list_environment_agents(self, environment_id: str, *, headers: HeadersInput | None = None) -> Api.EnvironmentAgentListResponse:
+        """List environment agents
+
+        Reads the configured agents advertised by the live environment daemon. An environment
+        without configured agents returns an empty list. A powered-down environment can wake on this
+        handshake.
+        """
+        params: dict[str, Any] = {}
+        params['environmentId'] = environment_id
+        return cast(Api.EnvironmentAgentListResponse, await self._invoke('environments/agents/list', params, headers))
 
     async def list_environments(self, *, after: str | None | Unset = UNSET, include_closed: bool | Unset = UNSET, limit: int | None | Unset = UNSET, metadata: dict[str, str] | Unset = UNSET, provider_id: str | None | Unset = UNSET, registration_key_id: str | None | Unset = UNSET, state: Api.EnvironmentStateView | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.EnvironmentListResponse:
         """List environments

@@ -95,6 +95,7 @@ pub const METHOD_MCP_SERVERS_DELETE: &str = "mcp/servers/delete";
 
 pub const METHOD_ENVIRONMENTS_CREATE: &str = "environments/create";
 pub const METHOD_ENVIRONMENTS_READ: &str = "environments/read";
+pub const METHOD_ENVIRONMENTS_AGENTS_LIST: &str = "environments/agents/list";
 pub const METHOD_ENVIRONMENTS_UPDATE: &str = "environments/update";
 pub const METHOD_ENVIRONMENTS_LIST: &str = "environments/list";
 pub const METHOD_ENVIRONMENTS_CLOSE: &str = "environments/close";

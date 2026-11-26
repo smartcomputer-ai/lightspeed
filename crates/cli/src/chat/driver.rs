@@ -30,19 +30,25 @@ use crate::chat::protocol::{
 use crate::chat::session::{new_session_id, new_submission_id, validate_session_id};
 
 #[derive(Args, Debug, Clone)]
+#[command(group(clap::ArgGroup::new("core_chat_settings")
+    .args(["provider", "api_kind", "model", "effort", "max_tokens", "no_web_search",
+           "no_web_fetch", "bare", "profile_json", "upload", "workspace"])
+    .multiple(true).conflicts_with("agent")))]
 pub(crate) struct ChatArgs {
     /// Session ID to open or create through the configured Lightspeed API.
     #[arg(short = 's', long, conflicts_with_all = ["new", "resume", "list"])]
     session: Option<String>,
     /// List the 10 most recently updated root sessions no controller owns, then exit.
-    #[arg(long, conflicts_with_all = ["new", "resume", "message", "workspace_source", "workspace_path", "workspace_access", "profile", "profile_json", "provider", "api_kind", "model", "no_web_search", "no_web_fetch", "bare", "show_tool_details", "show_stats"])]
+    #[arg(long, conflicts_with_all = ["new", "resume", "message", "workspace_source", "workspace_path", "workspace_access", "profile", "profile_json", "provider", "api_kind", "model", "no_web_search", "no_web_fetch", "bare", "show_tool_details", "show_stats", "agent"])]
     list: bool,
     /// Continue the most recently updated root session no controller owns that is not closed.
-    #[arg(long, visible_alias = "continue", conflicts_with_all = ["new", "profile", "profile_json", "bare", "no_web_search", "no_web_fetch"])]
+    #[arg(long, visible_alias = "continue", conflicts_with_all = ["new", "profile", "profile_json", "bare", "no_web_search", "no_web_fetch", "agent"])]
     resume: bool,
     /// Start with a fresh session ID.
     #[arg(long)]
     new: bool,
+    #[command(flatten)]
+    launch: crate::session_cli::AgentLaunchArgs,
     /// Provider ID for the model adapter. With --api-kind and --model;
     /// omit all three for the deployment default.
     #[arg(long, requires_all = ["api_kind", "model"])]
@@ -53,11 +59,11 @@ pub(crate) struct ChatArgs {
     /// Model name.
     #[arg(long, requires_all = ["provider", "api_kind"])]
     model: Option<String>,
-    /// Reasoning effort: low, medium, high, or none.
-    #[arg(long, env = "LIGHTSPEED_CHAT_REASONING_EFFORT", default_value = "high")]
+    /// Core model reasoning effort: low, medium, high, or none. Defaults to LIGHTSPEED_CHAT_REASONING_EFFORT or high.
+    #[arg(long)]
     effort: Option<String>,
-    /// Max output token limit.
-    #[arg(long, env = "LIGHTSPEED_CHAT_MAX_TOKENS")]
+    /// Core model output token limit. Defaults to LIGHTSPEED_CHAT_MAX_TOKENS.
+    #[arg(long)]
     max_tokens: Option<u32>,
     /// Disable provider-hosted web search for this session.
     #[arg(long = "no-web-search")]
@@ -109,7 +115,16 @@ pub(crate) async fn handle(args: ChatArgs) -> Result<()> {
     if args.list {
         return super::recent::list(&HttpAgentApi::from_active(), args.json).await;
     }
-    let draft = draft_settings(&args)?;
+    let external_engine = args.launch.clone().into_engine();
+    let draft = if external_engine.is_some() {
+        ChatDraftSettings {
+            reasoning_effort: None,
+            max_tokens: None,
+            ..Default::default()
+        }
+    } else {
+        draft_settings(&args)?
+    };
     let profile = profile_source_from_args(args.profile.as_deref(), args.profile_json.as_deref())?;
     let session_id = if args.resume {
         super::recent::resume_id(&HttpAgentApi::from_active()).await?
@@ -127,6 +142,7 @@ pub(crate) async fn handle(args: ChatArgs) -> Result<()> {
         draft_settings: draft,
         api: Arc::new(HttpAgentApi::from_active()),
         profile,
+        external_engine,
     };
     let (mut driver, mut initial_events) = if args.resume {
         ChatSessionDriver::open_with_mode(options, true).await?
@@ -229,6 +245,7 @@ pub(crate) struct ChatSessionDriverOptions {
     pub draft_settings: ChatDraftSettings,
     pub api: ChatAgentApi,
     pub profile: Option<ProfileSource>,
+    pub external_engine: Option<api::SessionEngineInput>,
 }
 
 pub(crate) struct ChatSessionDriver {
@@ -249,6 +266,7 @@ pub(crate) struct ChatSessionDriver {
     /// Stored model route; provider identity and API kind are immutable.
     session_model: Option<ModelConfig>,
     engine: api::SessionEngine,
+    external_engine: Option<api::SessionEngineInput>,
     transcript_errors: BTreeMap<String, String>,
     /// Model calls and last prompt size per run id, from observed
     /// `turnGenerationCompleted` events; the run views do not carry them.
@@ -310,11 +328,14 @@ impl ChatSessionDriver {
         } else {
             let started = api
                 .open_or_start_session(SessionStartParams {
-                    engine: None,
+                    engine: options.external_engine.clone(),
                     metadata: Default::default(),
                     session_id: Some(session_id.clone()),
                     display_name: None,
-                    config: Some(session_start_config(&options.draft_settings)),
+                    config: options
+                        .external_engine
+                        .is_none()
+                        .then(|| session_start_config(&options.draft_settings)),
                     profile: options.profile.clone(),
                     delete_after_close_ms: None,
                     access: None,
@@ -337,6 +358,7 @@ impl ChatSessionDriver {
             finished_turns: BTreeMap::new(),
             session_model: None,
             engine: api::SessionEngine::Core,
+            external_engine: options.external_engine,
             transcript_errors: BTreeMap::new(),
             generation_stats: BTreeMap::new(),
             observed_failures: BTreeSet::new(),
@@ -1330,6 +1352,21 @@ impl ChatSessionDriver {
                 })
                 .await
                 .map_err(api_error)?;
+            for event in &page.events {
+                if let SessionEventKindView::ExternalSessionOpened {
+                    environment_id,
+                    agent_id,
+                    cwd,
+                    ..
+                } = &event.kind
+                {
+                    self.external_engine = Some(api::SessionEngineInput::External {
+                        environment_id: environment_id.clone(),
+                        agent_id: agent_id.clone(),
+                        cwd: cwd.clone(),
+                    });
+                }
+            }
             self.event_cursor = page.next_cursor.or(page.head_cursor);
             if page.complete {
                 return Ok(());
@@ -1345,6 +1382,18 @@ impl ChatSessionDriver {
             })]);
         }
         let session_id = new_session_id();
+        self.api
+            .start_session(SessionStartParams {
+                engine: self.external_engine.clone(),
+                session_id: Some(session_id.clone()),
+                config: self
+                    .external_engine
+                    .is_none()
+                    .then(|| session_start_config(&self.settings)),
+                ..Default::default()
+            })
+            .await
+            .map_err(api_error)?;
         self.session_id = session_id.clone();
         self.event_cursor = None;
         self.turns.clear();
@@ -1356,20 +1405,6 @@ impl ChatSessionDriver {
         self.active_tool_chains.clear();
         self.observed_tool_chains.clear();
         self.run_states.clear();
-        self.api
-            .start_session(SessionStartParams {
-                engine: None,
-                metadata: Default::default(),
-                session_id: Some(session_id.clone()),
-                display_name: None,
-                config: Some(session_start_config(&self.settings)),
-                profile: None,
-                delete_after_close_ms: None,
-                access: None,
-                integration: None,
-            })
-            .await
-            .map_err(api_error)?;
         let mut events = vec![ChatEvent::HistoryReset { session_id }];
         events.extend(self.refresh().await?);
         Ok(events)
@@ -1402,6 +1437,7 @@ impl ChatSessionDriver {
             }
         };
         self.settings.route_requested = false;
+        self.external_engine = None;
         self.session_id = session_id.clone();
         self.event_cursor = None;
         self.turns.clear();
@@ -2063,7 +2099,8 @@ fn session_view_lifecycle(session: &SessionView) -> ChatSessionLifecycle {
 }
 
 fn draft_settings(args: &ChatArgs) -> Result<ChatDraftSettings> {
-    let reasoning_effort = match args.effort.as_deref() {
+    let configured_effort = std::env::var("LIGHTSPEED_CHAT_REASONING_EFFORT").ok();
+    let reasoning_effort = match args.effort.as_deref().or(configured_effort.as_deref()) {
         Some(value) => crate::chat::protocol::parse_reasoning_effort(value)?,
         None => Some(DEFAULT_CHAT_REASONING_EFFORT),
     };
@@ -2074,7 +2111,14 @@ fn draft_settings(args: &ChatArgs) -> Result<ChatDraftSettings> {
         model: args.model.clone().unwrap_or_default(),
         route_requested: args.model.is_some(),
         reasoning_effort,
-        max_tokens: args.max_tokens,
+        max_tokens: match args.max_tokens {
+            Some(tokens) => Some(tokens),
+            None => std::env::var("LIGHTSPEED_CHAT_MAX_TOKENS")
+                .ok()
+                .map(|tokens| tokens.parse())
+                .transpose()
+                .context("invalid LIGHTSPEED_CHAT_MAX_TOKENS")?,
+        },
         web_search: args.no_web_search.then_some(false),
         web_fetch: args.no_web_fetch.then_some(false),
         bare: args.bare,
@@ -2366,6 +2410,7 @@ mod tests {
             finished_turns: BTreeMap::new(),
             session_model: None,
             engine: api::SessionEngine::Core,
+            external_engine: None,
             transcript_errors: BTreeMap::new(),
             generation_stats: BTreeMap::new(),
             observed_failures: BTreeSet::new(),
@@ -2578,6 +2623,7 @@ mod tests {
                     },
                 )),
                 profile: None,
+                external_engine: None,
                 draft_settings: ChatDraftSettings {
                     provider: provider.into(),
                     api_kind: kind.into(),
@@ -2591,6 +2637,42 @@ mod tests {
             assert_eq!(result.is_ok(), accepted, "{provider} / {kind}");
             server.await.unwrap();
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn new_chat_reuses_the_agent_and_cwd_of_a_reopened_external_session() {
+        use serde_json::json;
+        let mut session = session_fixture("fixture", "fixture", "fixture");
+        session.engine = api::SessionEngine::External;
+        session.config = None;
+        let session = json!({"session":session,"hasOlderRuns":false});
+        let opened = tool_event(SessionEventKindView::ExternalSessionOpened {
+            environment_id: "box".into(),
+            agent_id: "codex".into(),
+            driver: "acp".into(),
+            cwd: Some("/work".into()),
+        });
+        let (endpoint, server) = mock_api(vec![
+            ("session/read", session.clone()),
+            ("session/events/read", json!({"events":[opened],"complete":true})),
+            ("session/read", session.clone()),
+            ("session/start", json!({"session":{"id":"next","lifecycleStatus":"open","activity":"idle","configRevision":0,"contextRevision":0}})),
+            ("session/events/read", json!({"events":[],"complete":true})),
+            ("session/read", session),
+        ]).await;
+        let mut driver = driver_fixture(&endpoint, "fixture", "fixture", "fixture");
+        driver
+            .switch_session("session_target".into())
+            .await
+            .unwrap();
+        driver.new_session().await.unwrap();
+        let requests = server.await.unwrap();
+        let start = &requests[3]["params"];
+        assert_eq!(
+            start["engine"],
+            json!({"type":"external","environmentId":"box","agentId":"codex","cwd":"/work"})
+        );
+        assert!(start.get("config").is_none());
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -3207,6 +3289,7 @@ mod tests {
 
     fn chat_args_with_effort(effort: Option<&str>) -> ChatArgs {
         ChatArgs {
+            launch: Default::default(),
             session: None,
             list: false,
             resume: false,

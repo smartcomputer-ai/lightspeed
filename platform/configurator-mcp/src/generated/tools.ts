@@ -5228,6 +5228,27 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
     }
   },
   {
+    "name": "lightspeed_environments_agents_list",
+    "method": "environments/agents/list",
+    "group": "environments",
+    "summary": "List environment agents",
+    "description": "Reads the configured agents advertised by the live environment daemon. An environment without configured agents returns an empty list. A powered-down environment can wake on this handshake.",
+    "paramsType": "EnvironmentAgentListParams",
+    "resultType": "EnvironmentAgentListResponse",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "environmentId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "environmentId"
+      ],
+      "type": "object"
+    }
+  },
+  {
     "name": "lightspeed_environments_update",
     "method": "environments/update",
     "group": "environments",
