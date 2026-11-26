@@ -231,6 +231,26 @@ pub async fn handle_request(
         JobStart::NAME => answer::<JobStart, _, _>(params, |p| jobs.start(ctx, p)).await,
         JobRead::NAME => answer::<JobRead, _, _>(params, |p| jobs.read(ctx, p)).await,
         JobCancel::NAME => answer::<JobCancel, _, _>(params, |p| jobs.cancel(ctx, p)).await,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        manifest::AgentStart::NAME => {
+            let agents = runtime.agents()?;
+            answer::<manifest::AgentStart, _, _>(params, |p| agents.start(ctx, p)).await
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        manifest::AgentSend::NAME => {
+            let agents = runtime.agents()?;
+            answer::<manifest::AgentSend, _, _>(params, |p| agents.send(ctx, p)).await
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        manifest::AgentRead::NAME => {
+            let agents = runtime.agents()?;
+            answer::<manifest::AgentRead, _, _>(params, |p| agents.read(ctx, p)).await
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        manifest::AgentStop::NAME => {
+            let agents = runtime.agents()?;
+            answer::<manifest::AgentStop, _, _>(params, |p| agents.stop(ctx, p)).await
+        }
         _ => Err(ProtocolError::method_not_found(method)),
     }
 }

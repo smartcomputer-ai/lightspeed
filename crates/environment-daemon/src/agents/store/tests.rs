@@ -1,0 +1,288 @@
+use environment_protocol::{
+    bytes::ByteChunk,
+    data::agent::{AgentGapReason, AgentJournalEntry, AgentMessage, ReadAgentParams},
+    error::{ErrorData, ProtocolErrorKind},
+    ids::AgentId,
+};
+use tempfile::TempDir;
+
+use super::*;
+
+fn limits() -> AgentLimits {
+    AgentLimits {
+        max_message_bytes: 6,
+        max_read_entries: 4,
+        max_read_bytes: 6,
+        max_unacknowledged_bytes: 7,
+        max_stderr_bytes: 4,
+        stop_grace_ms: 100,
+    }
+}
+
+fn start() -> StartAgentParams {
+    StartAgentParams {
+        agent_id: AgentId::new("peer").unwrap(),
+        instance_id: AgentInstanceId::new("instance-1").unwrap(),
+        cwd: None,
+    }
+}
+
+fn line(data: &[u8]) -> AgentMessage {
+    AgentMessage::new(ByteChunk::from(data)).unwrap()
+}
+
+fn read(id: &AgentInstanceId) -> ReadAgentParams {
+    ReadAgentParams {
+        instance_id: id.clone(),
+        after: 0,
+        ack: None,
+        max_entries: 4,
+        wait_ms: 0,
+        stderr_tail_bytes: 0,
+    }
+}
+
+async fn running(dir: &Path) -> (AgentStore, StartAgentParams) {
+    let store = AgentStore::open(dir, limits()).unwrap();
+    let request = start();
+    assert_eq!(
+        store.reserve_start(&request, true).await.unwrap(),
+        StartReservation::New
+    );
+    store
+        .set_state(&request.instance_id, AgentInstanceState::Running {})
+        .await
+        .unwrap();
+    (store, request)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn reservations_and_receipts_survive_restart() {
+    let dir = TempDir::new().unwrap();
+    let (store, request) = running(dir.path()).await;
+    let id = &request.instance_id;
+    let send = SendAgentParams {
+        instance_id: id.clone(),
+        operation_id: AgentOperationId::new("written").unwrap(),
+        data: line(b"task"),
+    };
+    assert_eq!(
+        store.reserve_send(&send, true).await.unwrap(),
+        SendReservation::New
+    );
+    assert_eq!(
+        store.reserve_send(&send, true).await.unwrap(),
+        SendReservation::Pending
+    );
+    store
+        .finish_send(id, &send.operation_id, AgentSendOutcome::Written)
+        .await
+        .unwrap();
+    let pending = SendAgentParams {
+        operation_id: AgentOperationId::new("pending").unwrap(),
+        ..send.clone()
+    };
+    assert_eq!(
+        store.reserve_send(&pending, true).await.unwrap(),
+        SendReservation::New
+    );
+    assert!(store.append(id, line(b"done")).await.unwrap());
+    assert!(
+        AgentStore::open(dir.path(), limits()).is_err(),
+        "only one daemon can own this database"
+    );
+    drop(store);
+
+    let store = AgentStore::open(dir.path(), limits()).unwrap();
+    assert_eq!(
+        store.reserve_start(&request, false).await.unwrap(),
+        StartReservation::Existing(AgentInstanceState::Interrupted {})
+    );
+    assert_eq!(
+        store.reserve_send(&send, false).await.unwrap(),
+        SendReservation::Recorded(AgentSendOutcome::Written)
+    );
+    assert_eq!(
+        store.reserve_send(&pending, false).await.unwrap(),
+        SendReservation::Recorded(AgentSendOutcome::Unknown)
+    );
+    let changed = SendAgentParams {
+        data: line(b"other"),
+        ..pending.clone()
+    };
+    assert_eq!(
+        store.reserve_send(&changed, false).await.unwrap_err().data,
+        ErrorData::FailedPrecondition {
+            reason: PreconditionReason::OperationIdInUse
+        }
+    );
+    let different_start = StartAgentParams {
+        agent_id: AgentId::new("another").unwrap(),
+        ..request.clone()
+    };
+    assert_eq!(
+        store
+            .reserve_start(&different_start, false)
+            .await
+            .unwrap_err()
+            .data,
+        ErrorData::FailedPrecondition {
+            reason: PreconditionReason::AgentInstanceIdInUse
+        }
+    );
+    let page = store.read(&read(id)).await.unwrap();
+    assert_eq!(page.end, 1);
+    assert_eq!(
+        page.entries,
+        vec![AgentJournalEntry::Message {
+            seq: 1,
+            data: line(b"done")
+        }]
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ack_releases_backpressure_and_preserves_exact_bounded_diagnostics() {
+    let dir = TempDir::new().unwrap();
+    let (store, request) = running(dir.path()).await;
+    let id = &request.instance_id;
+    assert!(store.append(id, line(b"123456")).await.unwrap());
+    assert!(!store.append(id, line(b"")).await.unwrap());
+    let mut page = read(id);
+    page.ack = Some(1);
+    assert_eq!(
+        store.read(&page).await.unwrap_err().kind(),
+        ProtocolErrorKind::InvalidParams
+    );
+    assert!(!store.append(id, line(b"")).await.unwrap());
+    page.after = 1;
+    store.read(&page).await.unwrap();
+    store.read(&page).await.unwrap();
+    assert!(store.append(id, line(b"ab")).await.unwrap());
+    assert!(store.append(id, line(b"cd")).await.unwrap());
+    for bytes in [b"012345".as_slice(), b"6", b"78"] {
+        store.append_stderr(id, bytes.to_vec()).await.unwrap();
+    }
+
+    drop(store);
+    let store = AgentStore::open(dir.path(), limits()).unwrap();
+    let params = ReadAgentParams {
+        stderr_tail_bytes: 4,
+        ..read(id)
+    };
+    let result = store.read(&params).await.unwrap();
+    result.validate_for(&params, &limits()).unwrap();
+    assert_eq!(
+        result.entries[0],
+        AgentJournalEntry::Gap {
+            from: 1,
+            through: 1,
+            reason: AgentGapReason::Acknowledged
+        }
+    );
+    let stderr = result.stderr.unwrap();
+    assert_eq!(stderr.end, 9);
+    assert_eq!(stderr.data.as_slice(), b"5678");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn failed_appends_roll_back_and_missing_ranges_are_explicit() {
+    let dir = TempDir::new().unwrap();
+    let (store, request) = running(dir.path()).await;
+    let id = &request.instance_id;
+    // Fail between inserting a line and advancing its journal sequence.
+    {
+        let inner = store.0.lock().await;
+        inner.connection.execute_batch("CREATE TRIGGER fail_head BEFORE UPDATE OF head ON instances BEGIN SELECT RAISE(ABORT, 'injected failure'); END").unwrap();
+    }
+    assert_eq!(
+        store.append(id, line(b"bad")).await.unwrap_err().kind(),
+        ProtocolErrorKind::Internal
+    );
+    store
+        .0
+        .lock()
+        .await
+        .connection
+        .execute_batch("DROP TRIGGER fail_head")
+        .unwrap();
+    assert_eq!(store.read(&read(id)).await.unwrap().end, 0);
+    for _ in 0..3 {
+        assert!(store.append(id, line(b"x")).await.unwrap());
+    }
+    store
+        .0
+        .lock()
+        .await
+        .connection
+        .execute("DELETE FROM messages WHERE id=?1 AND seq=2", [id.as_str()])
+        .unwrap();
+    let result = store.read(&read(id)).await.unwrap();
+    assert_eq!(
+        result.entries[1],
+        AgentJournalEntry::Gap {
+            from: 2,
+            through: 2,
+            reason: AgentGapReason::Lost
+        }
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn smaller_message_limit_must_still_serve_retained_entries() {
+    let dir = TempDir::new().unwrap();
+    let (store, request) = running(dir.path()).await;
+    let id = &request.instance_id;
+    assert!(store.append(id, line(b"123456")).await.unwrap());
+    drop(store);
+    let smaller = AgentLimits {
+        max_message_bytes: 5,
+        ..limits()
+    };
+    assert!(AgentStore::open(dir.path(), smaller.clone()).is_err());
+    let store = AgentStore::open(dir.path(), limits()).unwrap();
+    store
+        .read(&ReadAgentParams {
+            after: 1,
+            ack: Some(1),
+            ..read(id)
+        })
+        .await
+        .unwrap();
+    drop(store);
+    assert!(AgentStore::open(dir.path(), smaller).is_ok());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn concurrent_writers_share_one_operation_and_one_backlog_budget() {
+    let dir = TempDir::new().unwrap();
+    let (store, request) = running(dir.path()).await;
+    let id = &request.instance_id;
+    let send = SendAgentParams {
+        instance_id: id.clone(),
+        operation_id: AgentOperationId::new("one-send").unwrap(),
+        data: line(b"task"),
+    };
+    let (a, b) = tokio::join!(
+        store.reserve_send(&send, true),
+        store.reserve_send(&send, true)
+    );
+    assert!(matches!(
+        (a.unwrap(), b.unwrap()),
+        (SendReservation::New, SendReservation::Pending)
+            | (SendReservation::Pending, SendReservation::New)
+    ));
+
+    let (a, b) = tokio::join!(
+        store.append(id, line(b"one")),
+        store.append(id, line(b"two"))
+    );
+    assert_ne!(
+        a.unwrap(),
+        b.unwrap(),
+        "two four-byte frames exceed the seven-byte journal cap"
+    );
+    let page = store.read(&read(id)).await.unwrap();
+    assert_eq!(page.end, 1);
+    assert_eq!(page.entries.len(), 1);
+}

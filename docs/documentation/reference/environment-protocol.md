@@ -616,13 +616,52 @@ A daemon that serves `agent/*` advertises environment-local launch definitions i
 `capabilities.agent.agents`. Each descriptor contains a unique `agentId`, a
 `displayName`, and a `driver` such as `acp`. The environment operator installs the
 harness and configures its executable, arguments, and credentials locally.
-The bundled envd currently omits this capability and returns
-`capabilityUnavailable` for all four methods.
+On Linux and macOS, envd loads `agents.json` from its private state directory
+at startup. For example, an environment with OpenCode installed can use this file.
+
+```json
+{
+  "agents": [
+    {
+      "agentId": "opencode",
+      "displayName": "OpenCode",
+      "driver": "acp",
+      "argv": ["opencode", "acp"]
+    }
+  ]
+}
+```
+
+Use an absolute executable path or a program name on the daemon's `PATH`.
+The operator can supply a string map named `env` on a definition to adjust
+the harness's environment. envd resolves the executable at startup. Only the
+public descriptor is sent to clients. After changing the file, restart envd.
+Removing a definition prevents new launches of that agent. Previously
+reserved instances stay available to drain through `agent/read`.
+
+Optional top-level `maxMessageBytes` and `maxUnacknowledgedBytes` default
+to 8 MiB per line and 1 GiB per instance respectively. The backlog must fit
+at least one maximum-size message plus its LF. The daemon keeps its journal
+in SQLite under the state directory. Acknowledgements release stdout storage
+for reuse. Disk use also includes database overhead and retained operation
+receipts. With a fresh state directory and no launch file,
+envd omits the capability. Windows currently omits it as well.
 
 To launch, a caller supplies the advertised `agentId`, a fresh `instanceId`, and
 an optional absolute `cwd`. Each instance ID identifies one process tree and its
 journal across connections. Repeating an identical start observes that instance.
 An unknown agent ID returns `notFound` with reason `unknownAgent`.
+
+To verify an installed, authenticated ACP v1 harness from a source checkout,
+run the opt-in compatibility test with its local command. The test starts a
+temporary envd, opens a session in an empty directory, and consumes one text
+prompt through `environment-client`.
+
+```sh
+LIGHTSPEED_TEST_ACP_ARGV='["opencode","acp"]' \
+  cargo test -p environment-daemon --test agents \
+  acp::preinstalled_agent_completes_an_acp_prompt_through_envd -- --ignored --exact
+```
 
 Each `agent/send` carries the bytes of one line as padded base64. The daemon
 appends the framing LF. Retrying with the same operation ID and bytes returns

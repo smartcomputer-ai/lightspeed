@@ -554,6 +554,7 @@ impl Outbound {
             installed.protocol_version,
             restart.executable.display()
         ));
+        self.runtime.shutdown_agents().await;
         let error = exec_replacement(
             restart,
             installed.protocol_version,

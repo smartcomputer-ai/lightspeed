@@ -35,6 +35,9 @@ webpki-roots = "1.0"
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rusqlite = { version = "0.39", features = ["bundled", "fallible_uint"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Wdk_Foundation",

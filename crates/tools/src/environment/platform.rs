@@ -50,6 +50,17 @@ pub fn describe(id: &str, facts: &InitializeResponse, cwd: &EnvironmentPath) -> 
     } else {
         "Durable jobs are unavailable.\n"
     });
+    if let Some(catalog) = &facts.capabilities.agent
+        && !catalog.agents.is_empty()
+    {
+        text.push_str("Configured agents on this environment\n");
+        for agent in &catalog.agents {
+            text.push_str(&format!(
+                "- {} (id {}, driver {})\n",
+                agent.display_name, agent.agent_id, agent.driver
+            ));
+        }
+    }
     if !facts
         .capabilities
         .filesystem
@@ -68,5 +79,25 @@ fn shell_name(kind: environment_protocol::data::platform::ShellKind) -> &'static
         PowerShell => "powerShell",
         WindowsPowerShell => "windowsPowerShell",
         GitBash => "gitBash",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    #[test]
+    fn active_environment_names_its_own_configured_agents() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../environment-protocol/fixtures/data/initialize.json"
+        ))
+        .unwrap();
+        let mut facts: InitializeResponse =
+            serde_json::from_value(fixture["response"].clone()).unwrap();
+        let description = describe("devbox", &facts, &facts.default_cwd);
+        assert!(description.contains("OpenCode (id opencode, driver acp)"));
+        facts.capabilities.agent = None;
+        assert!(!describe("devbox", &facts, &facts.default_cwd).contains("Configured agents"));
     }
 }

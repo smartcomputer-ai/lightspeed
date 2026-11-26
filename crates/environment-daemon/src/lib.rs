@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod agents;
 pub mod config;
 pub mod dispatch;
 mod exec;
@@ -74,8 +76,10 @@ struct RuntimeInner {
     filesystem: LocalFileSystem,
     processes: ProcessManager,
     jobs: JobManager,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    agents: Option<agents::AgentManager>,
     next_connection_id: AtomicU64,
-    activity: ActivityClock,
+    activity: Arc<ActivityClock>,
     shutdown: CancellationToken,
 }
 
@@ -132,6 +136,7 @@ impl DaemonRuntime {
         let default_cwd = environment_path(&config.cwd).context("cwd")?;
         let home_directory = home_directory(&config);
         let instance_id = mint_instance_id()?;
+        let activity = Arc::new(ActivityClock::new());
         let capabilities = data_capabilities(&config);
         let limits = data_limits();
         // File operations reach whatever the filesystem root holds, and
@@ -147,6 +152,37 @@ impl DaemonRuntime {
         let confinement = Arc::new(
             Confinement::protecting(config.fs_root.clone(), config.state_dir.clone(), protected)
                 .map_err(|error| anyhow::anyhow!("filesystem confinement: {error}"))?,
+        );
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let (agents, capabilities, limits) = {
+            let mut capabilities = capabilities;
+            let mut limits = limits;
+            let manager = match config::agents::AgentSettings::load(&config.state_dir)? {
+                Some(settings) => {
+                    let manager = agents::AgentManager::new(agents::AgentConfig {
+                        definitions: settings.definitions,
+                        cwd: config.cwd.clone(),
+                        state_dir: config.state_dir.clone(),
+                        confinement: confinement.clone(),
+                        scrubbed_env: config.scrubbed_env.clone(),
+                        instance_id: instance_id.clone(),
+                        limits: settings.limits.clone(),
+                        max_wait_ms: limits.max_wait_ms,
+                        activity: activity.clone(),
+                    })
+                    .context("agent manager")?;
+                    capabilities.agent = Some(settings.capabilities);
+                    limits.agent = Some(settings.limits);
+                    Some(manager)
+                }
+                None => None,
+            };
+            (manager, capabilities, limits)
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        anyhow::ensure!(
+            !config.state_dir.join("agents.json").try_exists()?,
+            "configured agent supervision requires Linux or macOS"
         );
         let filesystem = LocalFileSystem::new(FilesystemConfig {
             confinement: confinement.clone(),
@@ -190,8 +226,10 @@ impl DaemonRuntime {
                 filesystem,
                 processes,
                 jobs,
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                agents,
                 next_connection_id: AtomicU64::new(1),
-                activity: ActivityClock::new(),
+                activity,
                 shutdown: CancellationToken::new(),
             }),
         })
@@ -212,9 +250,19 @@ impl DaemonRuntime {
     pub async fn idle_report(&self) -> GetIdleResponse {
         let running_process_count = self.inner.processes.running_count().await;
         let running_job_count = self.inner.jobs.running_count().await;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let running_agent_count = self
+            .inner
+            .agents
+            .as_ref()
+            .map_or(0, agents::AgentManager::running_count);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let running_agent_count = 0;
         let leftover_process_group_count = self.inner.processes.leftover_group_count();
-        let working =
-            running_process_count > 0 || running_job_count > 0 || leftover_process_group_count > 0;
+        let working = running_process_count > 0
+            || running_job_count > 0
+            || running_agent_count > 0
+            || leftover_process_group_count > 0;
         if working {
             self.inner.activity.touch();
         }
@@ -227,7 +275,7 @@ impl DaemonRuntime {
             idle_for_ms,
             running_process_count,
             running_job_count,
-            running_agent_count: 0,
+            running_agent_count,
             leftover_process_group_count,
         }
     }
@@ -308,6 +356,23 @@ impl DaemonRuntime {
     pub fn jobs(&self) -> &JobManager {
         &self.inner.jobs
     }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn agents(&self) -> Result<&agents::AgentManager, ProtocolError> {
+        self.inner.agents.as_ref().ok_or_else(|| {
+            ProtocolError::capability_unavailable(
+                Capability::Agent,
+                "no agent catalog is configured",
+            )
+        })
+    }
+
+    pub(crate) async fn shutdown_agents(&self) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(manager) = &self.inner.agents {
+            manager.shutdown_and_wait().await;
+        }
+    }
 }
 
 /// Unix portable-pty and the native Windows ConPTY backend.
@@ -342,7 +407,6 @@ fn data_capabilities(config: &DaemonConfig) -> DataCapabilities {
             termination,
         }),
         job: Some(JobCapabilities { tree, termination }),
-        // Advertise agent launches only once the durable journal is implemented.
         agent: None,
     }
 }
