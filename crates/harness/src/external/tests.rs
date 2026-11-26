@@ -1,0 +1,248 @@
+use super::*;
+use crate::{
+    session::{EventSeq, SessionId},
+    storage::{
+        AppendSessionEvents, CreateClonedSession, CreateForkedSession, CreateSession,
+        InMemorySessionStore, SessionActivity, SessionEngine, SessionLifecycleStatus, SessionStore,
+        SessionStoreError, event_blob_roots,
+        summary::{LastRunStatus, project_summary},
+    },
+};
+
+fn create(name: &str) -> CreateSession {
+    CreateSession {
+        session_id: SessionId::new(name),
+        display_name: None,
+        metadata: Default::default(),
+        origin: None,
+        delete_after_close_ms: None,
+        created_at_ms: 1,
+    }
+}
+fn opened() -> ExternalEvent {
+    ExternalEvent::Opened {
+        environment_id: "dev".into(),
+        agent_id: "peer".into(),
+        driver: "acp".into(),
+        cwd: None,
+    }
+}
+
+fn permission(id: &str) -> ExternalEvent {
+    ExternalEvent::InteractionRequested {
+        run_id: 1,
+        interaction_id: id.into(),
+        subject: "tool".into(),
+        options: vec![ExternalInteractionOption {
+            option_id: "once".into(),
+            name: "Allow once".into(),
+            kind: "allow_once".into(),
+        }],
+    }
+}
+
+#[test]
+fn external_codec_checks_kind_version_ranges_and_typed_blob_roots() {
+    let blob = BlobRef::from_bytes(b"{\"jsonrpc\":\"2.0\"}\n");
+    let imported = ExternalEvent::UpdatesImported {
+        run_id: Some(1),
+        instance_id: "launch".into(),
+        from: 2,
+        through: 5,
+        batch_ref: blob.clone(),
+        driver: "acp".into(),
+        replay: false,
+    };
+    let mut encoded = imported.uncommitted(3).unwrap();
+    assert_eq!(encoded.joins.get("run_id").map(String::as_str), Some("1"));
+    assert_eq!(
+        ExternalCodec.decode_event(&encoded.event).unwrap(),
+        imported
+    );
+    assert_eq!(
+        event_blob_roots(&encoded.event).unwrap(),
+        [blob.clone()].into()
+    );
+    encoded.event.payload["from"] = serde_json::json!(6);
+    assert!(event_blob_roots(&encoded.event).is_err());
+    encoded.event.kind = format!("{}unknown", kind::PREFIX);
+    assert!(matches!(
+        ExternalCodec.decode_event(&encoded.event),
+        Err(CodecError::Unsupported { .. })
+    ));
+    let mut encoded = opened().uncommitted(1).unwrap();
+    encoded.event.version += 1;
+    assert!(matches!(
+        ExternalCodec.decode_event(&encoded.event),
+        Err(CodecError::Unsupported { .. })
+    ));
+    let reason = ExternalEvent::InstanceLost {
+        instance_id: "launch".into(),
+        reason: blob.to_string(),
+    };
+    assert!(
+        event_blob_roots(&reason.uncommitted(5).unwrap().event)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn engine_is_immutable_and_cross_domain_appends_are_atomic() {
+    let store = InMemorySessionStore::new();
+    let core = store.create_session(create("core")).await.unwrap();
+    assert_eq!(core.engine, SessionEngine::Core);
+    let mut legacy = serde_json::to_value(&core).unwrap();
+    legacy.as_object_mut().unwrap().remove("engine");
+    assert_eq!(
+        serde_json::from_value::<crate::storage::SessionRecord>(legacy)
+            .unwrap()
+            .engine,
+        SessionEngine::Core
+    );
+    let ext = store
+        .create_session_with_engine(create("external"), SessionEngine::External)
+        .await
+        .unwrap();
+    let external = opened().uncommitted(1).unwrap();
+    let mut native = external.clone();
+    native.event = crate::CoreAgentCodec
+        .encode_event(&crate::CoreAgentEvent::Lifecycle(
+            crate::CoreAgentLifecycleEvent::Closed,
+        ))
+        .unwrap();
+    let mut wrong_join = ExternalEvent::RunStarted { run_id: 1 }
+        .uncommitted(2)
+        .unwrap();
+    wrong_join.joins.insert("run_id".into(), "2".into());
+    for (id, events) in [
+        (&core.session_id, vec![external.clone()]),
+        (&ext.session_id, vec![external.clone(), native]),
+        (&ext.session_id, vec![wrong_join]),
+    ] {
+        assert!(matches!(
+            store
+                .append(AppendSessionEvents {
+                    session_id: id.clone(),
+                    expected_head: None,
+                    events
+                })
+                .await,
+            Err(SessionStoreError::DataRejected { .. })
+        ));
+        assert!(store.head(id).await.unwrap().is_none());
+    }
+    let fork = CreateForkedSession {
+        source_session_id: ext.session_id.clone(),
+        session_id: SessionId::new("fork"),
+        source_seq: EventSeq::new(0),
+        created_at_ms: 3,
+    };
+    assert!(matches!(
+        store.create_forked_session(fork).await,
+        Err(SessionStoreError::ExternalSessionCannotBranch { .. })
+    ));
+    let clone = CreateClonedSession {
+        source_session_id: ext.session_id,
+        session_id: SessionId::new("clone"),
+        created_at_ms: 3,
+        opening_events: vec![],
+    };
+    assert!(matches!(
+        store.create_cloned_session(clone).await,
+        Err(SessionStoreError::ExternalSessionCannotBranch { .. })
+    ));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn catalog_replays_pending_interactions_queued_cancellation_and_interrupted_run() {
+    let store = InMemorySessionStore::new();
+    let original = store
+        .create_session_with_engine(create("external"), SessionEngine::External)
+        .await
+        .unwrap();
+    let accept = |run_id| ExternalEvent::RunAccepted {
+        run_id,
+        submission_id: Some(SubmissionId::new(format!("request-{run_id}"))),
+        source: RunSource::Input { input: vec![] },
+        requested_by: None,
+        notify_on_terminal: vec![],
+    };
+    let events = [
+        opened(),
+        accept(1),
+        ExternalEvent::RunStarted { run_id: 1 },
+        permission("first"),
+        permission("second"),
+        ExternalEvent::InteractionDecided {
+            run_id: 1,
+            interaction_id: "first".into(),
+            option_id: Some("once".into()),
+            decision: crate::ApprovalDecision::Approved,
+            note: None,
+            decided_by: None,
+        },
+        accept(2),
+        ExternalEvent::RunCancelled { run_id: 2 },
+        ExternalEvent::InteractionExpired {
+            run_id: 1,
+            interaction_id: "second".into(),
+        },
+        ExternalEvent::RunInterrupted {
+            run_id: 1,
+            reason: "delivery uncertain".into(),
+        },
+        ExternalEvent::Closed {},
+    ];
+    let request = AppendSessionEvents {
+        session_id: original.session_id.clone(),
+        expected_head: None,
+        events: events
+            .iter()
+            .enumerate()
+            .map(|(i, e)| e.uncommitted(i as u64 + 1).unwrap())
+            .collect(),
+    };
+    let committed = store.append(request).await.unwrap();
+    assert_eq!(
+        store
+            .external_run_submission(&original.session_id, &SubmissionId::new("request-1"))
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&committed.entries[1])
+    );
+    assert!(
+        store
+            .external_run_submission(&original.session_id, &SubmissionId::new("absent"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let mut replay = original.clone();
+    for entry in &committed.entries {
+        project_summary(&mut replay, entry, |_| None);
+        match entry.position.seq.as_u64() {
+            8 => {
+                assert_eq!(replay.activity, SessionActivity::Waiting);
+                assert_eq!(replay.summary.active_external_run_id, Some(1));
+            }
+            9 => assert_eq!(replay.activity, SessionActivity::Working),
+            _ => {}
+        }
+    }
+    let catalog = store
+        .load_session(&original.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(catalog.lifecycle_status, SessionLifecycleStatus::Closed);
+    assert_eq!(catalog.activity, SessionActivity::Idle);
+    assert_eq!(catalog.summary, replay.summary);
+    assert_eq!(catalog.summary.latest_external_run_id, Some(2));
+    assert_eq!(catalog.summary.active_external_run_id, None);
+    assert_eq!(
+        catalog.summary.last_run.unwrap().status,
+        LastRunStatus::Interrupted
+    );
+}

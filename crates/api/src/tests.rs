@@ -46,6 +46,25 @@ fn session_retention_put_requires_an_explicit_nullable_policy() {
 }
 
 #[test]
+fn external_start_selects_an_advertised_agent_and_keeps_launch_commands_local() {
+    let selection =
+        json!({"type":"external","environmentId":"devbox","agentId":"codex","cwd":"/work"});
+    let params: SessionStartParams = serde_json::from_value(json!({"engine":selection})).unwrap();
+    assert_eq!(
+        serde_json::to_value(params.engine.unwrap()).unwrap(),
+        selection
+    );
+    let old: SessionStartParams = serde_json::from_value(json!({})).unwrap();
+    assert!(old.engine.is_none());
+    assert!(serde_json::to_value(old).unwrap().get("engine").is_none());
+    for key in ["argv", "env", "driver"] {
+        let mut requested = selection.clone();
+        requested[key] = json!("override");
+        assert!(serde_json::from_value::<SessionStartParams>(json!({"engine":requested})).is_err());
+    }
+}
+
+#[test]
 fn session_start_retention_distinguishes_inherit_clear_and_override() {
     let decode = |value| {
         serde_json::from_value::<SessionStartParams>(value)
@@ -1040,6 +1059,7 @@ fn session_id_reserves_slash_as_the_workflow_id_separator() {
 fn test_session(id: SessionId, lifecycle_status: SessionLifecycleStatus) -> SessionView {
     let retention = test_session_retention(&id);
     SessionView {
+        engine: SessionEngine::Core,
         execution_failure: None,
         access: test_access_summary(),
         activity: SessionActivity::Idle,

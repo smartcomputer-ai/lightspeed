@@ -23,7 +23,7 @@ pub use session::{
     AdvanceSessionCheckpoint, AppendSessionEvents, AppendSessionEventsResult, CreateClonedSession,
     CreateForkedSession, CreateSession, DeleteClosedSessions, DeleteClosedSessionsResult,
     InMemorySessionStore, ListSessions, ReadRunRecordEntries, ReadSessionEventRange,
-    ReadSessionEvents, RetentionRootCursor, SessionActivity, SessionCheckpoint,
+    ReadSessionEvents, RetentionRootCursor, SessionActivity, SessionCheckpoint, SessionEngine,
     SessionLifecycleStatus, SessionListCursor, SessionListPage, SessionOrigin, SessionOriginKind,
     SessionOriginLimit, SessionPage, SessionRecord, SessionStore, SessionStoreError,
     apply_lifecycle_projection, check_origin_limits, is_terminal_run_entry, largest_safe_fork_seq,

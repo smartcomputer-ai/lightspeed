@@ -466,6 +466,7 @@ export interface DeclaredWorkflowTool {
 }
 
 export interface SessionView {
+  engine?: WireSessionSummary["engine"];
   access: ResourceAccessSummary;
   /// What the session is doing now: idle, working, or waiting for approval.
   activity: SessionActivity;

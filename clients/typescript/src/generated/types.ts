@@ -46,6 +46,7 @@ export type AgentApiErrorKind =
   | "unauthenticated"
   | "forbidden"
   | "modelDefaultUnset"
+  | "sessionCapabilityUnavailable"
   | "sessionBootstrapFailed"
   | "sessionExecutionStopped"
   | "environmentNotReady"
@@ -130,6 +131,7 @@ export type Attribution =
  * a closed session is idle.
  */
 export type SessionActivity = "idle" | "working" | "waiting";
+export type SessionEngine = "core" | "external";
 /**
  * How an open session's workflow execution stopped. A session that closed
  * normally never reports one.
@@ -140,6 +142,7 @@ export type ContextMessageRoleView = "user" | "assistant";
  * Why a run failed, as the harness classified it.
  */
 export type RunFailureKindView =
+  | "agentInterrupted"
   | "contextFailure"
   | "modelFailure"
   | "requestRejected"
@@ -340,14 +343,20 @@ export type ApprovalDecisionFailureKind =
   | "internal";
 export type ApprovalDecisionKind = "approve" | "reject";
 export type ApprovalDecisionStatus = ("decided" | "failed") | "pending";
-export type ApprovalSubjectView = {
-  argumentsPreview: string;
-  argumentsRef: string;
-  kind: "mcpToolCall";
-  serverId: string;
-  serverLabel: string;
-  toolName: string;
-};
+export type ApprovalSubjectView =
+  | {
+      kind: "externalAgent";
+      options: string[];
+      title: string;
+    }
+  | {
+      argumentsPreview: string;
+      argumentsRef: string;
+      kind: "mcpToolCall";
+      serverId: string;
+      serverLabel: string;
+      toolName: string;
+    };
 export type BotControllerStatus =
   | "initializing"
   | "degraded"
@@ -1143,8 +1152,75 @@ export type RunStartSource = {
   items: InputItem[];
   type: "input";
 };
+/**
+ * The external launch is owned and advertised by the selected environment.
+ */
+export type SessionEngineInput =
+  | {
+      type: "core";
+    }
+  | {
+      agentId: string;
+      /**
+       * Absolute path in the environment. Omit to use envd's working directory.
+       */
+      cwd?: string | null;
+      environmentId: string;
+      type: "external";
+    };
 export type SessionEventDirection = "forward" | "backward";
 export type SessionEventKindView =
+  | {
+      agentId: string;
+      cwd?: string | null;
+      driver: string;
+      environmentId: string;
+      type: "externalSessionOpened";
+    }
+  | {
+      batchRef: string;
+      driver: string;
+      from: number;
+      instanceId: string;
+      text: string[];
+      through: number;
+      type: "externalUpdatesImported";
+    }
+  | {
+      instanceId: string;
+      type: "externalInstanceStarted";
+    }
+  | {
+      instanceId: string;
+      type: "externalInstanceStopped";
+    }
+  | {
+      instanceId: string;
+      reason: string;
+      type: "externalInstanceLost";
+    }
+  | {
+      instanceId: string;
+      loadSession: boolean;
+      type: "externalCapabilitiesNegotiated";
+    }
+  | {
+      conversationId: string;
+      instanceId: string;
+      restored: boolean;
+      type: "externalConversationBound";
+    }
+  | {
+      instanceId: string;
+      operationId: string;
+      type: "externalCommandDispatched";
+    }
+  | {
+      from: number;
+      instanceId: string;
+      through: number;
+      type: "externalJournalGap";
+    }
   | {
       model?: ModelConfig | null;
       type: "sessionOpened";
@@ -1564,6 +1640,7 @@ export interface SessionSummaryView {
   closedAtMs?: number | null;
   createdAtMs: number;
   displayName?: string | null;
+  engine?: SessionEngine & string;
   /**
    * Last observed stopped workflow execution, cleared on recovery.
    */
@@ -4941,6 +5018,7 @@ export interface SessionView {
   configRevision: number;
   createdAtMs: number;
   displayName?: string | null;
+  engine?: SessionEngine & string;
   /**
    * Set by `session/read` when the session is still open but its workflow
    * execution has stopped. Nothing is running and the rest of the view is
@@ -5624,6 +5702,11 @@ export interface SessionStartParams {
    * Cannot contain NUL.
    */
   displayName?: string | null;
+  /**
+   * Immutable engine selection. A new session defaults to the Lightspeed core.
+   * A named retry may omit the engine to observe the existing session.
+   */
+  engine?: SessionEngineInput | null;
   /**
    * Immutable lifecycle controller and workflow tools connecting this session
    * to outside workflows, admitted only when it is first created, with bound

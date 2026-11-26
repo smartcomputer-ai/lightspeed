@@ -825,6 +825,7 @@ async fn start_subagent_parent_with_features(
     script: &str,
 ) -> anyhow::Result<String> {
     api.start_session(SessionStartParams {
+        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
@@ -1666,6 +1667,7 @@ async fn run_agent_run_inherit_environment_live_client(
         .environment;
     // Parent selects an independently created environment and may run the child.
     api.start_session(SessionStartParams {
+        engine: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
         display_name: None,

@@ -43,6 +43,33 @@ const event = <T extends EventKind["type"]>(
   } as unknown as Extract<EventKind, { type: T }>,
 });
 
+it("folds imported assistant chunks once across overlapping event pages", () => {
+  const imported = (seq: number, text: string[]) => ({
+    ...event(seq, { type: "externalUpdatesImported", text }), joins: { runId: "run-1" },
+  });
+  const first = imported(2, ["He", "ll"]);
+  const state = applyEvents(emptyTranscript(), [first]);
+  const next = applyEvents(state, [first, imported(3, []), imported(4, ["o"])]);
+  expect(next.entries).toEqual([{ kind: "message", key: "evt-2", role: "assistant", runId: "run-1", text: "Hello" }]);
+  expect(state.entries[0]).toMatchObject({ text: "Hell" });
+});
+
+it("shows an external prompt at run start on reload and keeps queued prompts out of history", () => {
+  const window = new TranscriptWindow("external");
+  const accepted = event(1, { type: "runAccepted", runId: "run-1", source: { type: "input", entries: [{
+    kind: { type: "message", role: "user" }, preview: "Check the build", content: { blobRef: "sha256:input" },
+  }] } });
+  window.append([event(2, { type: "runStarted", runId: "run-1" })]);
+  window.prepend([accepted]);
+  expect(window.state.entries).toEqual([expect.objectContaining({
+    kind: "message", role: "user", runId: "run-1", text: "Check the build", contentRef: "sha256:input",
+  })]);
+  const queued = new TranscriptWindow("external");
+  queued.append([accepted, event(2, { type: "runCancelled", runId: "run-1" })]);
+  expect(queued.state.entries).toEqual([]);
+  expect(queued.state.pendingExternalInputs.size).toBe(0);
+});
+
 const item = (
   id: string,
   kind: SessionItem["kind"],

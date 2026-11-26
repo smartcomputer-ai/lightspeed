@@ -11,8 +11,54 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 use thiserror::Error;
 
+/// The immutable event domain of a session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionEngine {
+    #[default]
+    Core,
+    External,
+}
+
+impl SessionEngine {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Core => "core",
+            Self::External => "external",
+        }
+    }
+
+    pub fn validate_event(self, entry: &UncommittedStoredEvent) -> Result<(), SessionStoreError> {
+        let is_external = entry.event.kind.starts_with(crate::external::kind::PREFIX);
+        if is_external != (self == Self::External) {
+            return Err(SessionStoreError::DataRejected {
+                message: format!(
+                    "session engine {} cannot accept {}",
+                    self.as_str(),
+                    entry.event.kind
+                ),
+            });
+        }
+        if is_external {
+            let event = crate::external::ExternalCodec
+                .decode_event(&entry.event)
+                .map_err(|error| SessionStoreError::DataRejected {
+                    message: error.to_string(),
+                })?;
+            if event.run_id().map(|run| run.to_string()).as_ref() != entry.joins.get("run_id") {
+                return Err(SessionStoreError::DataRejected {
+                    message: "external event and run join disagree".into(),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionRecord {
+    #[serde(default)]
+    pub engine: SessionEngine,
     #[serde(default)]
     pub revision: u64,
     #[serde(default)]
@@ -70,6 +116,27 @@ pub struct SessionRecord {
     pub created_at_ms: u64,
     #[serde(default)]
     pub updated_at_ms: u64,
+}
+
+impl SessionRecord {
+    pub fn ensure_core_fork_history(&self) -> Result<(), SessionStoreError> {
+        if self.engine == SessionEngine::External {
+            return Err(SessionStoreError::ExternalSessionCannotBranch {
+                session_id: self.session_id.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn ensure_branchable(&self) -> Result<(), SessionStoreError> {
+        self.ensure_core_fork_history()?;
+        if self.lifecycle_controlled {
+            return Err(SessionStoreError::LifecycleControlledSessionCannotBranch {
+                session_id: self.session_id.clone(),
+            });
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -432,6 +499,9 @@ pub enum SessionStoreError {
         lifecycle_status: SessionLifecycleStatus,
     },
 
+    #[error("external session cannot be cloned or forked: {session_id}")]
+    ExternalSessionCannotBranch { session_id: SessionId },
+
     #[error("lifecycle-controlled session cannot be cloned or forked: {session_id}")]
     LifecycleControlledSessionCannotBranch { session_id: SessionId },
 
@@ -468,6 +538,14 @@ pub trait SessionStore: Send + Sync {
     async fn create_session(
         &self,
         request: CreateSession,
+    ) -> Result<SessionRecord, SessionStoreError> {
+        self.create_session_with_engine(request, SessionEngine::Core)
+            .await
+    }
+    async fn create_session_with_engine(
+        &self,
+        request: CreateSession,
+        engine: SessionEngine,
     ) -> Result<SessionRecord, SessionStoreError>;
 
     async fn load_session(
@@ -618,6 +696,13 @@ pub trait SessionStore: Send + Sync {
         request: ReadRunRecordEntries,
     ) -> Result<Vec<StoredSessionEntry>, SessionStoreError>;
 
+    /// Look up the original external run admission for a caller's submission.
+    async fn external_run_submission(
+        &self,
+        session_id: &SessionId,
+        submission_id: &crate::SubmissionId,
+    ) -> Result<Option<StoredSessionEntry>, SessionStoreError>;
+
     async fn load_checkpoint(
         &self,
         session_id: &SessionId,
@@ -662,9 +747,10 @@ impl InMemorySessionStore {
 
 #[async_trait]
 impl SessionStore for InMemorySessionStore {
-    async fn create_session(
+    async fn create_session_with_engine(
         &self,
         request: CreateSession,
+        engine: SessionEngine,
     ) -> Result<SessionRecord, SessionStoreError> {
         let mut inner = self.inner.write().map_err(|_| SessionStoreError::Store {
             message: "session store write lock poisoned".into(),
@@ -707,6 +793,7 @@ impl SessionStore for InMemorySessionStore {
                 |parent| parent.retention_root_session_id.clone(),
             );
         let record = SessionRecord {
+            engine,
             revision: 1,
             summary: Default::default(),
             session_id: request.session_id.clone(),
@@ -1057,11 +1144,7 @@ impl SessionStore for InMemorySessionStore {
             .ok_or_else(|| SessionStoreError::SessionNotFound {
                 session_id: request.source_session_id.clone(),
             })?;
-        if source.lifecycle_controlled {
-            return Err(SessionStoreError::LifecycleControlledSessionCannotBranch {
-                session_id: request.source_session_id,
-            });
-        }
+        source.ensure_branchable()?;
         if inner.records.contains_key(&request.session_id) {
             return Err(SessionStoreError::SessionAlreadyExists {
                 session_id: request.session_id,
@@ -1069,6 +1152,7 @@ impl SessionStore for InMemorySessionStore {
         }
 
         let mut record = SessionRecord {
+            engine: SessionEngine::Core,
             revision: 1,
             summary: Default::default(),
             metadata: Default::default(),
@@ -1090,6 +1174,7 @@ impl SessionStore for InMemorySessionStore {
             updated_at_ms: request.created_at_ms,
         };
         for event in &request.opening_events {
+            record.engine.validate_event(event)?;
             super::blob_roots::check_typed_walk_sees_every_ref(&event.event)?;
         }
         let committed =
@@ -1114,11 +1199,7 @@ impl SessionStore for InMemorySessionStore {
             .ok_or_else(|| SessionStoreError::SessionNotFound {
                 session_id: request.source_session_id.clone(),
             })?;
-        if source.lifecycle_controlled {
-            return Err(SessionStoreError::LifecycleControlledSessionCannotBranch {
-                session_id: request.source_session_id,
-            });
-        }
+        source.ensure_branchable()?;
         if inner.records.contains_key(&request.session_id) {
             return Err(SessionStoreError::SessionAlreadyExists {
                 session_id: request.session_id,
@@ -1138,6 +1219,7 @@ impl SessionStore for InMemorySessionStore {
             request.source_seq.as_u64(),
         )?;
         let mut record = SessionRecord {
+            engine: SessionEngine::Core,
             revision: 1,
             summary: Default::default(),
             metadata: Default::default(),
@@ -1176,6 +1258,13 @@ impl SessionStore for InMemorySessionStore {
         let inner = self.inner.read().map_err(|_| SessionStoreError::Store {
             message: "session store read lock poisoned".into(),
         })?;
+        inner
+            .records
+            .get(session_id)
+            .ok_or_else(|| SessionStoreError::SessionNotFound {
+                session_id: session_id.clone(),
+            })?
+            .ensure_core_fork_history()?;
         let entries = effective_entries(&inner, session_id)?;
         Ok(largest_safe_fork_seq(
             &entries,
@@ -1219,14 +1308,12 @@ impl SessionStore for InMemorySessionStore {
         let mut inner = self.inner.write().map_err(|_| SessionStoreError::Store {
             message: "session store write lock poisoned".into(),
         })?;
-        let actual_head = inner
-            .records
-            .get(&request.session_id)
-            .ok_or_else(|| SessionStoreError::SessionNotFound {
+        let stored = inner.records.get(&request.session_id).ok_or_else(|| {
+            SessionStoreError::SessionNotFound {
                 session_id: request.session_id.clone(),
-            })?
-            .head
-            .clone();
+            }
+        })?;
+        let actual_head = stored.head.clone();
         if request.expected_head != actual_head {
             return Err(SessionStoreError::ExpectedHeadMismatch {
                 session_id: request.session_id,
@@ -1235,6 +1322,7 @@ impl SessionStore for InMemorySessionStore {
             });
         }
         for event in &request.events {
+            stored.engine.validate_event(event)?;
             super::blob_roots::check_typed_walk_sees_every_ref(&event.event)?;
         }
 
@@ -1306,7 +1394,8 @@ impl SessionStore for InMemorySessionStore {
         let run_ids = request.run_ids();
         let mut entries = effective_entries(&inner, &request.session_id)?;
         entries.retain(|entry| {
-            event_kind::RUN_RECORD_KINDS.contains(&entry.event.kind.as_str())
+            (event_kind::RUN_RECORD_KINDS.contains(&entry.event.kind.as_str())
+                || crate::external::kind::RUN_RECORD_KINDS.contains(&entry.event.kind.as_str()))
                 && entry
                     .joins
                     .get("run_id")
@@ -1314,6 +1403,35 @@ impl SessionStore for InMemorySessionStore {
                     .is_some_and(|run_id| run_ids.contains(&run_id))
         });
         Ok(entries)
+    }
+
+    async fn external_run_submission(
+        &self,
+        session_id: &SessionId,
+        submission_id: &crate::SubmissionId,
+    ) -> Result<Option<StoredSessionEntry>, SessionStoreError> {
+        let inner = self.inner.read().map_err(|_| SessionStoreError::Store {
+            message: "session store read lock poisoned".into(),
+        })?;
+        let entries =
+            inner
+                .entries
+                .get(session_id)
+                .ok_or_else(|| SessionStoreError::SessionNotFound {
+                    session_id: session_id.clone(),
+                })?;
+        Ok(entries
+            .iter()
+            .find(|entry| {
+                entry.event.kind == crate::external::kind::RUN_ACCEPTED
+                    && entry
+                        .event
+                        .payload
+                        .get("submission_id")
+                        .and_then(|id| id.as_str())
+                        == Some(submission_id.as_str())
+            })
+            .cloned())
     }
 
     async fn load_checkpoint(
@@ -1508,6 +1626,10 @@ pub fn is_terminal_run_entry(entry: &StoredSessionEntry) -> bool {
     matches!(
         entry.event.kind.as_str(),
         event_kind::RUN_COMPLETED
+            | crate::external::kind::RUN_COMPLETED
+            | crate::external::kind::RUN_FAILED
+            | crate::external::kind::RUN_CANCELLED
+            | crate::external::kind::RUN_INTERRUPTED
             | event_kind::RUN_FAILED
             | event_kind::RUN_CANCELLED
             | event_kind::RUN_FORCE_CANCELLED
@@ -1547,10 +1669,10 @@ fn commit_uncommitted_events(
 
 pub fn apply_lifecycle_projection(record: &mut SessionRecord, entry: &StoredSessionEntry) {
     match entry.event.kind.as_str() {
-        event_kind::LIFECYCLE_OPENED => {
+        event_kind::LIFECYCLE_OPENED | crate::external::kind::OPENED => {
             record.lifecycle_status = SessionLifecycleStatus::Open;
         }
-        event_kind::LIFECYCLE_CLOSED => {
+        event_kind::LIFECYCLE_CLOSED | crate::external::kind::CLOSED => {
             record.lifecycle_status = SessionLifecycleStatus::Closed;
             record.closed_at_seq = Some(entry.position.seq);
             record.closed_at_ms = Some(entry.observed_at_ms);

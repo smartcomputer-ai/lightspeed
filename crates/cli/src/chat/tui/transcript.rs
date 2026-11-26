@@ -101,19 +101,11 @@ impl TranscriptState {
                 run_id, approvals, ..
             } => {
                 for approval in approvals {
-                    let api::ApprovalSubjectView::McpToolCall {
-                        server_label,
-                        tool_name,
-                        arguments_preview,
-                        ..
-                    } = approval.subject;
                     self.push_committed_cell(Box::new(NoticeCell::new(
                         format!("approval:{}", approval.approval_id),
                         format!(
-                            "approval required: {} on {}\n{}\n/approve {}  or  /reject {} [note]",
-                            tool_name,
-                            server_label,
-                            arguments_preview,
+                            "approval required: {}\n/approve {}  or  /reject {} [note]",
+                            crate::chat::protocol::approval_subject_text(&approval.subject),
                             approval.approval_id,
                             approval.approval_id
                         ),

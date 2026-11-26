@@ -43,7 +43,27 @@ use llm_clients::content::{
 use serde_json::Value;
 
 mod content;
+pub mod external;
 pub use content::{content_ref_to_api, project_content_text};
+
+/// Project a single log position with the codec chosen at session creation.
+pub async fn project_stored_entry(
+    blobs: &dyn BlobStore,
+    engine: harness::storage::SessionEngine,
+    session_id: &SessionId,
+    entry: &StoredSessionEntry,
+) -> Result<SessionEventView, AgentApiError> {
+    match engine {
+        harness::storage::SessionEngine::Core => {
+            CoreAgentProjector::new(blobs)
+                .project_entry(session_id, &decode_stored_entry(&CoreAgentCodec, entry)?)
+                .await
+        }
+        harness::storage::SessionEngine::External => {
+            external::project_entry(blobs, session_id, entry).await
+        }
+    }
+}
 
 pub const DEFAULT_EVENT_PAGE_LIMIT: u32 = 128;
 pub const MAX_EVENT_PAGE_LIMIT: u32 = 512;
@@ -116,6 +136,7 @@ impl<'a> CoreAgentProjector<'a> {
         };
 
         let session = SessionView {
+            engine: api::SessionEngine::Core,
             // Store facts only: session/read adds what Temporal says.
             execution_failure: None,
             access: params.access.clone(),
@@ -2713,7 +2734,8 @@ pub fn map_session_store_error(error: SessionStoreError) -> AgentApiError {
         }
         SessionStoreError::OriginLimitExceeded { .. } => AgentApiError::rejected(error.to_string()),
         SessionStoreError::SessionNotClosed { .. } => AgentApiError::rejected(error.to_string()),
-        SessionStoreError::LifecycleControlledSessionCannotBranch { .. } => {
+        SessionStoreError::ExternalSessionCannotBranch { .. }
+        | SessionStoreError::LifecycleControlledSessionCannotBranch { .. } => {
             AgentApiError::rejected(error.to_string())
         }
         SessionStoreError::SessionHasChildren { .. }
@@ -3501,6 +3523,7 @@ fn llm_usage_to_api(usage: &harness::LlmUsage) -> LlmUsageView {
 pub fn session_summary_details(
     summary: &harness::storage::summary::SessionSummary,
 ) -> api::SessionSummaryDetails {
+    use harness::storage::summary::LastRunStatus;
     api::SessionSummaryDetails {
         activity_phase: summary.activity_phase.clone(),
         activity_since_ms: summary.activity_since_ms,
@@ -3509,8 +3532,16 @@ pub fn session_summary_details(
             .as_ref()
             .map(|run| api::SessionLastRunView {
                 run_id: api_run_id(run.run_id),
-                status: core_run_status_to_api_status(run.status),
-                failure_kind: run.failure_kind.clone().map(run_failure_kind_to_api),
+                status: match run.status {
+                    LastRunStatus::Completed => ApiRunStatus::Completed,
+                    LastRunStatus::Failed | LastRunStatus::Interrupted => ApiRunStatus::Failed,
+                    LastRunStatus::Cancelled => ApiRunStatus::Cancelled,
+                },
+                failure_kind: if run.status == LastRunStatus::Interrupted {
+                    Some(RunFailureKindView::AgentInterrupted)
+                } else {
+                    run.failure_kind.clone().map(run_failure_kind_to_api)
+                },
                 finished_at_ms: run.finished_at_ms,
             }),
         execution_failure: summary.execution_failure.map(|failure| match failure {
@@ -4547,6 +4578,7 @@ mod tests {
         let session_id = SessionId::new("integrated-session");
         let state = CoreAgentState::new();
         let record = SessionRecord {
+            engine: Default::default(),
             revision: 1,
             summary: Default::default(),
             metadata: Default::default(),

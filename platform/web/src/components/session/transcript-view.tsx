@@ -400,14 +400,19 @@ export function ApprovalCards({
             <div className="flex items-start gap-3">
               <ApprovalIcon className="mt-0.5 size-4 shrink-0 text-amber-600" />
               <div className="min-w-0 flex-1">
-                <p className="text-sm font-medium">Approve MCP tool call?</p>
-                <p className="mt-1 text-xs text-muted-foreground">
-                  <span className="font-medium text-foreground">{subject.toolName}</span>
-                  {` on ${subject.serverLabel}`}
-                </p>
-                <pre className="mt-3 max-h-48 overflow-auto whitespace-pre-wrap break-all rounded-md bg-muted/70 p-3 font-mono text-xs">
-                  {subject.argumentsPreview}
-                </pre>
+                {subject.kind === "mcpToolCall" ? <>
+                  <p className="text-sm font-medium">Approve MCP tool call?</p>
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    <span className="font-medium text-foreground">{subject.toolName}</span>
+                    {` on ${subject.serverLabel}`}
+                  </p>
+                  <pre className="mt-3 max-h-48 overflow-auto whitespace-pre-wrap break-all rounded-md bg-muted/70 p-3 font-mono text-xs">
+                    {subject.argumentsPreview}
+                  </pre>
+                </> : <>
+                  <p className="text-sm font-medium">{subject.title}</p>
+                  <p className="mt-1 text-xs text-muted-foreground">{subject.options.join(" / ")}</p>
+                </>}
                 {onDecide ? <div className="mt-3 flex items-center gap-2">
                   <Button
                     size="sm"

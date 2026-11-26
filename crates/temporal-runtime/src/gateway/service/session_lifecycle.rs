@@ -383,6 +383,7 @@ impl GatewayAgentApi {
     ) -> Result<(), AgentApiError> {
         self.start_session_internal(
             SessionStartParams {
+                engine: None,
                 metadata: Default::default(),
                 session_id: Some(session_id.as_str().to_owned()),
                 display_name: None,
@@ -414,6 +415,7 @@ impl GatewayAgentApi {
     ) -> Result<(), AgentApiError> {
         self.start_session_internal(
             SessionStartParams {
+                engine: None,
                 metadata: Default::default(),
                 session_id: Some(session_id.as_str().to_owned()),
                 display_name: None,
@@ -462,6 +464,7 @@ impl GatewayAgentApi {
     ) -> Result<SessionStartResponse, AgentApiError> {
         self.authorize_method(METHOD_SESSION_START, None).await?;
         let SessionStartParams {
+            engine,
             session_id,
             display_name,
             metadata,
@@ -539,6 +542,62 @@ impl GatewayAgentApi {
             return Err(AgentApiError::not_found(format!(
                 "session not found: {session_id}"
             )));
+        }
+        if client_supplied_id
+            && let Some(record) = self
+                .store
+                .load_session(&session_id)
+                .await
+                .map_err(map_session_store_error)?
+        {
+            if record.engine == harness::storage::SessionEngine::External {
+                if admitted.is_some() {
+                    return Err(AgentApiError::conflict(
+                        "external session has no lifecycle integration",
+                    ));
+                }
+                return self
+                    .retry_external_session(&record, engine.as_ref(), visibility)
+                    .await;
+            }
+            if matches!(engine, Some(SessionEngineInput::External { .. })) {
+                return Err(AgentApiError::conflict(
+                    "session already uses the core engine",
+                ));
+            }
+        }
+        if let Some(SessionEngineInput::External {
+            environment_id,
+            agent_id,
+            cwd,
+        }) = engine
+        {
+            if config.is_some()
+                || profile.is_some()
+                || admitted.is_some()
+                || close_on_terminal
+                || auto_reject_approvals
+            {
+                return Err(AgentApiError::new(
+                    AgentApiErrorKind::SessionCapabilityUnavailable,
+                    "external session creation accepts an environment, agent and working directory",
+                ));
+            }
+            let delete_after_close_ms = delete_after_close_ms.flatten();
+            validate_delete_after_close_ms(delete_after_close_ms)?;
+            let target = harness::EnvironmentId::try_new(environment_id)
+                .map_err(|e| AgentApiError::invalid_request(e.to_string()))?;
+            let mut args = temporal_workflow::ExternalSessionArgs::new(
+                self.universe_id(),
+                session_id,
+                target,
+                agent_id,
+                cwd,
+            );
+            args.display_name = display_name;
+            args.metadata = metadata;
+            args.delete_after_close_ms = delete_after_close_ms;
+            return self.create_external_session(args, visibility).await;
         }
         // Recover the original intent before resolving a mutable named profile.
         if client_supplied_id
@@ -994,6 +1053,7 @@ mod tests {
         Box::new(LoadedSession {
             state,
             record: harness::storage::SessionRecord {
+                engine: Default::default(),
                 revision: 1,
                 summary: Default::default(),
                 session_id: session_id.clone(),

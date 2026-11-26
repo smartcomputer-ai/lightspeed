@@ -248,6 +248,7 @@ pub(crate) struct ChatSessionDriver {
     finished_turns: BTreeMap<String, ChatTurn>,
     /// Stored model route; provider identity and API kind are immutable.
     session_model: Option<ModelConfig>,
+    engine: api::SessionEngine,
     transcript_errors: BTreeMap<String, String>,
     /// Model calls and last prompt size per run id, from observed
     /// `turnGenerationCompleted` events; the run views do not carry them.
@@ -309,6 +310,7 @@ impl ChatSessionDriver {
         } else {
             let started = api
                 .open_or_start_session(SessionStartParams {
+                    engine: None,
                     metadata: Default::default(),
                     session_id: Some(session_id.clone()),
                     display_name: None,
@@ -334,6 +336,7 @@ impl ChatSessionDriver {
             run_states: BTreeMap::new(),
             finished_turns: BTreeMap::new(),
             session_model: None,
+            engine: api::SessionEngine::Core,
             transcript_errors: BTreeMap::new(),
             generation_stats: BTreeMap::new(),
             observed_failures: BTreeSet::new(),
@@ -573,7 +576,8 @@ impl ChatSessionDriver {
 
         let api = self.api.clone();
         let session_id = self.session_id.clone();
-        let config = run_start_config(&self.settings);
+        let config =
+            (self.engine == api::SessionEngine::Core).then(|| run_start_config(&self.settings));
         self.pending_run = Some(tokio::spawn(async move {
             api.start_run(RunStartParams {
                 notify_on_terminal: None,
@@ -586,7 +590,7 @@ impl ChatSessionDriver {
                     }],
                 },
                 submission_id: Some(new_submission_id()),
-                config: Some(config),
+                config,
             })
             .await
         }));
@@ -1192,6 +1196,15 @@ impl ChatSessionDriver {
             | SessionEventKindView::ToolBatchParked { .. }
             | SessionEventKindView::ToolBatchUnparked { .. }
             | SessionEventKindView::ActiveEnvironmentChanged { .. }
+            | SessionEventKindView::ExternalSessionOpened { .. }
+            | SessionEventKindView::ExternalUpdatesImported { .. }
+            | SessionEventKindView::ExternalInstanceStarted { .. }
+            | SessionEventKindView::ExternalInstanceStopped { .. }
+            | SessionEventKindView::ExternalInstanceLost { .. }
+            | SessionEventKindView::ExternalCapabilitiesNegotiated { .. }
+            | SessionEventKindView::ExternalConversationBound { .. }
+            | SessionEventKindView::ExternalCommandDispatched { .. }
+            | SessionEventKindView::ExternalJournalGap { .. }
             | SessionEventKindView::CodeToolProgress { .. } => {}
         }
         events
@@ -1345,6 +1358,7 @@ impl ChatSessionDriver {
         self.run_states.clear();
         self.api
             .start_session(SessionStartParams {
+                engine: None,
                 metadata: Default::default(),
                 session_id: Some(session_id.clone()),
                 display_name: None,
@@ -1552,6 +1566,7 @@ impl ChatSessionDriver {
     }
 
     fn sync_session_model(&mut self, session: &SessionView) -> Result<()> {
+        self.engine = session.engine;
         self.session_model = session
             .config
             .as_ref()
@@ -1605,8 +1620,9 @@ impl ChatSessionDriver {
     }
 
     fn settings_view(&self) -> ChatSettingsView {
-        let run_editable = self.is_quiescent();
-        let model_editable = !self.model_locked();
+        let core = self.engine == api::SessionEngine::Core;
+        let run_editable = core && self.is_quiescent();
+        let model_editable = core && !self.model_locked();
         ChatSettingsView {
             provider: self.settings.provider.clone(),
             api_kind: self.settings.api_kind.clone(),
@@ -1666,21 +1682,33 @@ fn apply_run_detail(turn: &mut ChatTurn, run: &api::RunView) {
     {
         user.content = text.clone();
     }
-    turn.assistant = run.entries.iter().rev().find_map(|entry| match entry.kind {
-        ContextEntryKindView::Message {
-            role: ContextMessageRoleView::Assistant,
-        } => Some(ChatMessageView {
-            id: entry.id.clone(),
-            role: "assistant".into(),
-            content: entry
-                .text
-                .clone()
-                .or_else(|| entry.preview.clone())
-                .unwrap_or_else(|| "[media]".to_owned()),
-            ref_: None,
-        }),
-        _ => None,
-    });
+    turn.assistant = run
+        .entries
+        .iter()
+        .rev()
+        .find_map(|entry| match entry.kind {
+            ContextEntryKindView::Message {
+                role: ContextMessageRoleView::Assistant,
+            } => Some(ChatMessageView {
+                id: entry.id.clone(),
+                role: "assistant".into(),
+                content: entry
+                    .text
+                    .clone()
+                    .or_else(|| entry.preview.clone())
+                    .unwrap_or_else(|| "[media]".to_owned()),
+                ref_: None,
+            }),
+            _ => None,
+        })
+        .or_else(|| {
+            run.output_text.as_ref().map(|text| ChatMessageView {
+                id: format!("{}:output", run.id),
+                role: "assistant".into(),
+                content: text.clone(),
+                ref_: None,
+            })
+        });
     turn.tool_chains = project_tool_chains(run);
     if let Some(view) = turn.run.as_mut() {
         let stats = &mut view.stats;
@@ -2195,19 +2223,11 @@ fn print_event(event: &ChatEvent, show_stats: bool) -> Result<()> {
             run_id, approvals, ..
         } => {
             for approval in approvals {
-                let api::ApprovalSubjectView::McpToolCall {
-                    server_label,
-                    tool_name,
-                    arguments_preview,
-                    ..
-                } = &approval.subject;
                 println!(
-                    "approval {} pending for run {}: {} on {}\n{}\n  /approve {}\n  /reject {} [note]",
+                    "approval {} pending for run {}: {}\n  /approve {}\n  /reject {} [note]",
                     approval.approval_id,
                     run_id,
-                    tool_name,
-                    server_label,
-                    arguments_preview,
+                    super::protocol::approval_subject_text(&approval.subject),
                     approval.approval_id,
                     approval.approval_id
                 );
@@ -2345,6 +2365,7 @@ mod tests {
             run_states: BTreeMap::new(),
             finished_turns: BTreeMap::new(),
             session_model: None,
+            engine: api::SessionEngine::Core,
             transcript_errors: BTreeMap::new(),
             generation_stats: BTreeMap::new(),
             observed_failures: BTreeSet::new(),
@@ -2691,6 +2712,33 @@ mod tests {
         let assistant = turn.assistant.expect("assistant message");
         assert_eq!(assistant.id, "item_5");
         assert_eq!(assistant.content, "Hello, world!");
+    }
+
+    #[test]
+    fn external_run_shows_projected_output_without_core_context_entries() {
+        let summary: api::RunSummaryView = serde_json::from_value(serde_json::json!({
+            "id": "run_1", "status": "completed", "acceptedAtMs": 0,
+            "source": {"type": "input", "preview": "hello"}
+        }))
+        .unwrap();
+        let run: api::RunView = serde_json::from_value(serde_json::json!({
+            "id": "run_1", "status": "completed",
+            "source": {"type": "input", "items": [{"type": "text", "text": "hello"}]},
+            "entries": [], "outputText": "hello from the agent"
+        }))
+        .unwrap();
+        let mut turn = turn_from_summary(&summary, &ChatDraftSettings::default());
+        apply_run_detail(&mut turn, &run);
+        assert_eq!(turn.assistant.unwrap().content, "hello from the agent");
+        assert_eq!(
+            super::super::protocol::approval_subject_text(
+                &api::ApprovalSubjectView::ExternalAgent {
+                    title: "Read the repository?".into(),
+                    options: vec!["Allow once".into(), "Reject once".into()]
+                }
+            ),
+            "Read the repository?\nAllow once / Reject once"
+        );
     }
 
     #[test]

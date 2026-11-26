@@ -19,6 +19,8 @@ pub enum AgentApiErrorKind {
     Forbidden,
     /// No model was supplied and this universe has no default for the requested use.
     ModelDefaultUnset,
+    /// The session engine does not support the requested control or input.
+    SessionCapabilityUnavailable,
     AudioBlobTooLarge,
     /// The session's agent workflow exists but failed during bootstrap
     /// (rehydration) and cannot serve runs. Distinct from `NotFound` (no

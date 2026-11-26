@@ -1,4 +1,4 @@
-import type { LlmUsageView, ToolItemStatus } from "@lightspeed-ai/sdk";
+import type { LlmUsageView, SessionEngine, ToolItemStatus } from "@lightspeed-ai/sdk";
 import type { SessionEvent, SessionItem, SessionRunView, ToolCallDisplay, ToolAttachmentView } from "@/api";
 
 /// Folded chat model for a session. The event log is the source of truth;
@@ -191,6 +191,7 @@ export interface TranscriptState {
   /// optimistic send resolve its run before its own POST returns (the tail
   /// is usually faster than the gateway's acceptance poll).
   runBySubmission: Map<string, string>;
+  pendingExternalInputs: Map<string, Extract<TranscriptEntry, { kind: "message" }>[]>;
   /// Client submission id → steering id, from `runSteeringAccepted`.
   steeringBySubmission: Map<string, string>;
   /// Tool event metadata, context items, and results arrive separately.
@@ -232,6 +233,7 @@ export function emptyTranscript(): TranscriptState {
     finishedRuns: new Set(),
     unstartedRuns: new Set(),
     runBySubmission: new Map(),
+    pendingExternalInputs: new Map(),
     steeringBySubmission: new Map(),
     toolCallByCallId: new Map(),
     toolGroupByBatchId: new Map(),
@@ -275,6 +277,7 @@ export function runInProgress(state: TranscriptState): boolean {
 export function applyEvents(
   state: TranscriptState,
   events: SessionEvent[],
+  engine: SessionEngine = "core",
 ): TranscriptState {
   const next: TranscriptState = {
     entries: state.entries.slice(),
@@ -289,6 +292,7 @@ export function applyEvents(
     finishedRuns: state.finishedRuns,
     unstartedRuns: state.unstartedRuns,
     runBySubmission: state.runBySubmission,
+    pendingExternalInputs: state.pendingExternalInputs,
     steeringBySubmission: state.steeringBySubmission,
     toolCallByCallId: state.toolCallByCallId,
     toolGroupByBatchId: state.toolGroupByBatchId,
@@ -307,6 +311,18 @@ export function applyEvents(
         // Retain its event position without inventing a model tool call or
         // transcript entry for work owned by the parked outer invocation.
         break;
+      case "externalUpdatesImported": {
+        const text = kind.text.join("");
+        const runId = event.joins.runId;
+        if (!text || !runId) break;
+        const last = next.entries.at(-1);
+        if (last?.kind === "message" && last.role === "assistant" && last.runId === runId) {
+          next.entries[next.entries.length - 1] = { ...last, text: last.text + text };
+        } else {
+          next.entries.push({ kind: "message", key: `evt-${event.cursor.seq}`, role: "assistant", runId, text });
+        }
+        break;
+      }
       case "contextEntriesApplied":
       case "contextKeyPrefixReplaced":
         applyItems(next, kind.entries);
@@ -315,9 +331,18 @@ export function applyEvents(
         if (kind.submissionId) {
           next.runBySubmission.set(kind.submissionId, String(kind.runId));
         }
+        if (engine === "external") {
+          next.pendingExternalInputs.set(kind.runId, kind.source.entries.flatMap((input, index) =>
+            input.kind.type === "message" && input.kind.role === "user" ? [{
+              kind: "message", key: `evt-${event.cursor.seq}-input-${index}`, role: "user", runId: kind.runId,
+              text: input.preview ?? "", origin: input.origin ?? undefined, contentRef: input.content.blobRef,
+            }] : []));
+        }
         enqueueRun(next, String(kind.runId));
         break;
       case "runStarted":
+        next.entries.push(...next.pendingExternalInputs.get(kind.runId) ?? []);
+        next.pendingExternalInputs.delete(kind.runId);
         next.completeUsageRuns.add(String(kind.runId));
         startRun(next, String(kind.runId), event.observedAtMs);
         break;
@@ -421,6 +446,7 @@ export function applyEvents(
         break;
       }
       case "runFailed": {
+        next.pendingExternalInputs.delete(kind.runId);
         const runId = String(kind.runId);
         next.finishedRuns.add(runId);
         finishRun(next, runId);
@@ -432,6 +458,7 @@ export function applyEvents(
         break;
       }
       case "runCancelled": {
+        next.pendingExternalInputs.delete(kind.runId);
         const runId = String(kind.runId);
         next.finishedRuns.add(runId);
         const wasQueued = next.unstartedRuns.has(runId)
@@ -475,6 +502,7 @@ export function applyEvents(
         break;
       }
       case "sessionClosed":
+        next.pendingExternalInputs.clear();
         if (next.compaction) {
           setCompactionMarker(next, next.compaction.markerKey, "context compaction interrupted", "muted");
           next.compaction = null;

@@ -115,6 +115,7 @@ async fn run_model_scenario(
     model: &harness::ModelSelection,
 ) -> anyhow::Result<()> {
     api.start_session(api::SessionStartParams {
+        engine: None,
         session_id: Some(session_id.to_string()),
         display_name: None,
         access: None,

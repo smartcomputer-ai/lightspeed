@@ -1,3 +1,4 @@
+import type { SessionEngine } from "@lightspeed-ai/sdk";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { SessionEventsPage, SessionRunView } from "@/api";
 import { emptyTranscript, type TranscriptState } from "./transcript";
@@ -36,8 +37,8 @@ const initialState = (): TailState => ({
  * forward long-polls then run independently, sharing only a synchronous merge.
  * No event cap or jump-to-head can discard retained history.
  */
-export function useSessionTail(universeId: string, sessionId: string): SessionTail {
-  const scope = JSON.stringify([universeId, sessionId]);
+export function useSessionTail(universeId: string, sessionId: string, engine: SessionEngine = "core"): SessionTail {
+  const scope = JSON.stringify([universeId, sessionId, engine]);
   const [tail, setTail] = useState<TailState>(initialState);
   const reconcileRef = useRef<(runs: SessionRunView[]) => void>(() => undefined);
   const olderRef = useRef<() => void>(() => undefined);
@@ -47,7 +48,7 @@ export function useSessionTail(universeId: string, sessionId: string): SessionTa
   useEffect(() => {
     const abort = new AbortController();
     const signal = abort.signal;
-    const window = new TranscriptWindow();
+    const window = new TranscriptWindow(engine);
     let cursor = 0;
     let before: number | null = null;
     let live = false;
@@ -154,7 +155,7 @@ export function useSessionTail(universeId: string, sessionId: string): SessionTa
       reconcileRef.current = () => undefined;
       olderRef.current = () => undefined;
     };
-  }, [universeId, sessionId, scope]);
+  }, [universeId, sessionId, scope, engine]);
 
   return { ...(tail.scope === scope ? tail : initialState()), reconcileRuns: reconcile, loadOlder };
 }

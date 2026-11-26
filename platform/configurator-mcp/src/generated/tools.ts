@@ -86,6 +86,17 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
             "null"
           ]
         },
+        "engine": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SessionEngineInput"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Immutable engine selection. A new session defaults to the Lightspeed core.\nA named retry may omit the engine to observe the existing session."
+        },
         "metadata": {
           "additionalProperties": {
             "type": "string"
@@ -886,6 +897,56 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
             }
           },
           "type": "object"
+        },
+        "SessionEngineInput": {
+          "description": "The external launch is owned and advertised by the selected environment.",
+          "oneOf": [
+            {
+              "additionalProperties": {
+                "not": {}
+              },
+              "properties": {
+                "type": {
+                  "const": "core",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": {
+                "not": {}
+              },
+              "properties": {
+                "agentId": {
+                  "type": "string"
+                },
+                "cwd": {
+                  "description": "Absolute path in the environment. Omit to use envd's working directory.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "environmentId": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "external",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "environmentId",
+                "agentId"
+              ],
+              "type": "object"
+            }
+          ]
         },
         "SubagentAgentRef": {
           "additionalProperties": {

@@ -19,6 +19,7 @@ AgentApiErrorKind: TypeAlias = (
     | Literal['unauthenticated']
     | Literal['forbidden']
     | Literal['modelDefaultUnset']
+    | Literal['sessionCapabilityUnavailable']
     | Literal['sessionBootstrapFailed']
     | Literal['sessionExecutionStopped']
     | Literal['environmentNotReady']
@@ -89,7 +90,17 @@ ApprovalDecisionKind: TypeAlias = Literal['approve', 'reject']
 ApprovalDecisionStatus: TypeAlias = Literal['decided', 'failed'] | Literal['pending']
 
 
-class ApprovalSubjectView1(TypedDict):
+class ApprovalSubjectViewExternalAgent(TypedDict):
+    """
+    A permission requested by the environment's external harness.
+    """
+
+    kind: Literal['externalAgent']
+    options: list[str]
+    title: str
+
+
+class ApprovalSubjectViewMcpToolCall(TypedDict):
     argumentsPreview: str
     argumentsRef: str
     kind: Literal['mcpToolCall']
@@ -98,7 +109,9 @@ class ApprovalSubjectView1(TypedDict):
     toolName: str
 
 
-ApprovalSubjectView: TypeAlias = ApprovalSubjectView1
+ApprovalSubjectView: TypeAlias = (
+    ApprovalSubjectViewExternalAgent | ApprovalSubjectViewMcpToolCall
+)
 
 
 class AttachmentSourceView(TypedDict):
@@ -2561,6 +2574,7 @@ class RunCancelParams(TypedDict):
 
 
 RunFailureKindView: TypeAlias = Literal[
+    'agentInterrupted',
     'contextFailure',
     'modelFailure',
     'requestRejected',
@@ -2717,6 +2731,37 @@ class SessionDeleteParams(TypedDict):
     """
 
 
+SessionEngine: TypeAlias = Literal['core', 'external']
+
+
+class SessionEngineInputCore(TypedDict):
+    """
+    The external launch is owned and advertised by the selected environment.
+    """
+
+    type: Literal['core']
+
+
+class SessionEngineInputExternal(TypedDict):
+    """
+    The external launch is owned and advertised by the selected environment.
+    """
+
+    agentId: str
+    cwd: NotRequired[str | None]
+    """
+    Absolute path in the environment. Omit to use envd's working directory.
+    """
+    environmentId: str
+    type: Literal['external']
+
+
+SessionEngineInput: TypeAlias = SessionEngineInputCore | SessionEngineInputExternal
+"""
+The external launch is owned and advertised by the selected environment.
+"""
+
+
 class SessionEnvironmentActivateParams(TypedDict):
     environmentId: str
     sessionId: str
@@ -2727,6 +2772,78 @@ class SessionEnvironmentDeactivateParams(TypedDict):
 
 
 SessionEventDirection: TypeAlias = Literal['forward', 'backward']
+
+
+class SessionEventKindViewExternalSessionOpened(TypedDict):
+    """
+    A supervised harness started a session on an environment.
+    """
+
+    agentId: str
+    cwd: NotRequired[str | None]
+    driver: str
+    environmentId: str
+    type: Literal['externalSessionOpened']
+
+
+SessionEventKindViewExternalUpdatesImported = TypedDict(
+    'SessionEventKindViewExternalUpdatesImported',
+    {
+        'batchRef': str,
+        'driver': str,
+        'from': int,
+        'instanceId': str,
+        'text': list[str],
+        'through': int,
+        'type': Literal['externalUpdatesImported'],
+    },
+)
+
+
+class SessionEventKindViewExternalInstanceStarted(TypedDict):
+    instanceId: str
+    type: Literal['externalInstanceStarted']
+
+
+class SessionEventKindViewExternalInstanceStopped(TypedDict):
+    instanceId: str
+    type: Literal['externalInstanceStopped']
+
+
+class SessionEventKindViewExternalInstanceLost(TypedDict):
+    instanceId: str
+    reason: str
+    type: Literal['externalInstanceLost']
+
+
+class SessionEventKindViewExternalCapabilitiesNegotiated(TypedDict):
+    instanceId: str
+    loadSession: bool
+    type: Literal['externalCapabilitiesNegotiated']
+
+
+class SessionEventKindViewExternalConversationBound(TypedDict):
+    conversationId: str
+    instanceId: str
+    restored: bool
+    type: Literal['externalConversationBound']
+
+
+class SessionEventKindViewExternalCommandDispatched(TypedDict):
+    instanceId: str
+    operationId: str
+    type: Literal['externalCommandDispatched']
+
+
+SessionEventKindViewExternalJournalGap = TypedDict(
+    'SessionEventKindViewExternalJournalGap',
+    {
+        'from': int,
+        'instanceId': str,
+        'through': int,
+        'type': Literal['externalJournalGap'],
+    },
+)
 
 
 class SessionEventKindViewSessionOpened(TypedDict):
@@ -5748,6 +5865,7 @@ class SessionSummaryView(TypedDict):
     closedAtMs: NotRequired[int | None]
     createdAtMs: int
     displayName: NotRequired[str | None]
+    engine: NotRequired[SessionEngine]
     executionFailure: NotRequired[SessionExecutionFailureView | None]
     """
     Last observed stopped workflow execution, cleared on recovery.
@@ -6847,7 +6965,16 @@ class SessionEventKindViewContextKeyPrefixReplaced(TypedDict):
 
 
 SessionEventKindView: TypeAlias = (
-    SessionEventKindViewSessionOpened
+    SessionEventKindViewExternalSessionOpened
+    | SessionEventKindViewExternalUpdatesImported
+    | SessionEventKindViewExternalInstanceStarted
+    | SessionEventKindViewExternalInstanceStopped
+    | SessionEventKindViewExternalInstanceLost
+    | SessionEventKindViewExternalCapabilitiesNegotiated
+    | SessionEventKindViewExternalConversationBound
+    | SessionEventKindViewExternalCommandDispatched
+    | SessionEventKindViewExternalJournalGap
+    | SessionEventKindViewSessionOpened
     | SessionEventKindViewSessionConfigChanged
     | SessionEventKindViewWorkflowToolsConfigured
     | SessionEventKindViewSystemWorkflowToolConfigured
@@ -7236,6 +7363,11 @@ class SessionStartParams(TypedDict):
     """
     Cannot contain NUL.
     """
+    engine: NotRequired[SessionEngineInput | None]
+    """
+    Immutable engine selection. A new session defaults to the Lightspeed core.
+    A named retry may omit the engine to observe the existing session.
+    """
     integration: NotRequired[SessionIntegrationInput | None]
     """
     Immutable lifecycle controller and workflow tools connecting this session
@@ -7292,6 +7424,7 @@ class SessionView(TypedDict):
     configRevision: int
     createdAtMs: int
     displayName: NotRequired[str | None]
+    engine: NotRequired[SessionEngine]
     executionFailure: NotRequired[SessionExecutionFailureView | None]
     """
     Set by `session/read` when the session is still open but its workflow

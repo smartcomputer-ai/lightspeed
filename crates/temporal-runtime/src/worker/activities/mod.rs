@@ -1,4 +1,8 @@
 use std::sync::Arc;
+use temporal_workflow::{
+    ACTIVITY_EXTERNAL_SESSION_IMPORT, ACTIVITY_EXTERNAL_SESSION_OPEN,
+    ACTIVITY_EXTERNAL_SESSION_SUBMISSION_MATCHES, ACTIVITY_EXTERNAL_SESSION_TRANSPORT,
+};
 
 use harness::{
     BlobRef, ContextCompactionResult, LlmGenerationResult, PromiseSourceCheckResult,
@@ -38,6 +42,7 @@ mod common;
 mod compaction;
 mod context_refresh;
 mod environment_jobs;
+mod external_session;
 mod llm;
 mod transcriptions;
 pub use context_refresh::subagent_catalog_snapshot;
@@ -480,6 +485,45 @@ mod tests {
 
 #[activities]
 impl WorkerActivities {
+    #[activity(name = ACTIVITY_EXTERNAL_SESSION_SUBMISSION_MATCHES)]
+    pub async fn external_session_submission_matches(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        request: temporal_workflow::ExternalSubmissionRequest,
+    ) -> Result<Option<bool>, ActivityError> {
+        let state = self.state_for(&ctx).await?;
+        external_session::submission_matches(&state, request).await
+    }
+
+    #[activity(name = ACTIVITY_EXTERNAL_SESSION_OPEN)]
+    pub async fn external_session_open(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        request: temporal_workflow::ExternalOpenRequest,
+    ) -> Result<temporal_workflow::ExternalOpenResult, ActivityError> {
+        let state = self
+            .state_for_request(&ctx, request.args.universe_id)
+            .await?;
+        external_session::open(&state, request).await
+    }
+    #[activity(name = ACTIVITY_EXTERNAL_SESSION_TRANSPORT)]
+    pub async fn external_session_transport(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        request: temporal_workflow::ExternalTransportRequest,
+    ) -> Result<(), ActivityError> {
+        let state = self.state_for(&ctx).await?;
+        external_session::transport(&state, request).await
+    }
+    #[activity(name = ACTIVITY_EXTERNAL_SESSION_IMPORT)]
+    pub async fn external_session_import(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        request: temporal_workflow::ExternalImportRequest,
+    ) -> Result<temporal_workflow::ExternalImportResult, ActivityError> {
+        let state = self.state_for(&ctx).await?;
+        common::cancellable(&ctx, external_session::import(&state, request)).await
+    }
     #[activity(name = "WorkflowActivities::execute_transcription")]
     pub async fn execute_transcription(
         self: Arc<Self>,

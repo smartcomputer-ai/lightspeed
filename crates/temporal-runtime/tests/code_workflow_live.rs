@@ -501,6 +501,7 @@ where
             tokio::pin!(worker_run);
             let body = Box::pin(async {
                 api.start_session(api::SessionStartParams {
+                    engine: None,
                     session_id: Some(session_id.to_string()), display_name: None, access: None,
                     metadata: Default::default(), profile: None, delete_after_close_ms: None,
                     config: Some(api::SessionConfig { features: Some(api::FeaturesConfig {

@@ -1464,7 +1464,6 @@ export function SessionDetail({
   const modelDiscovery = useModelDiscovery(universeId);
   const queryClient = useQueryClient();
   const navigate = useNavigate();
-  const tail = useSessionTail(universeId, sessionId);
   const session = useQuery({
     queryKey: ["session", universeId, sessionId],
     queryFn: () =>
@@ -1474,6 +1473,7 @@ export function SessionDetail({
       ),
     refetchInterval: (query) => sessionMayBeRunning(query.state.data) ? SESSION_LIVENESS_REFRESH_MS : false,
   });
+  const tail = useSessionTail(universeId, sessionId, session.data?.engine);
   const title = session.data?.displayName ?? sessionId.slice(0, 24);
   // Embedded, the surrounding page names what is open.
   useDocumentTitle(embedded ? [] : [title]);
@@ -1508,7 +1508,8 @@ export function SessionDetail({
   const mayClose = useSessionClosePermission(universeId);
   const mayDelete = useSessionDeletePermission(universeId);
   const canControl = permissions.can("controlSession");
-  const canConfigure = permissions.can("configureSession");
+  const coreSession = session.data?.engine !== "external";
+  const canConfigure = coreSession && permissions.can("configureSession");
   const canStop = permissions.can("stopSession");
   const canClose = mayClose(session.data?.access);
   const canDelete = mayDelete(session.data?.access);
@@ -1596,7 +1597,7 @@ export function SessionDetail({
     null;
   const runActive = runInProgress(tail.transcript) || resolvedPending.length > 0;
   const stopping = stoppingRunId !== null && steerTargetRunId === stoppingRunId;
-  const canSteer = canControl && steerTargetRunId !== null && !(activeRun?.cancelling ?? false) && !stopping;
+  const canSteer = coreSession && canControl && steerTargetRunId !== null && !(activeRun?.cancelling ?? false) && !stopping;
   const queuedItems: QueuedRunItem[] = [
     ...submissionView.queuedRuns.map((run) => {
       const sent = resolvedPending.find((message) => message.runId === run.runId);
@@ -2129,8 +2130,8 @@ export function SessionDetail({
               sessionId={sessionId}
               metadata={session.data?.metadata}
               open={owningBotHref ? { label: "Open in bot", href: owningBotHref, icon: <BotIcon /> } : undefined}
-              onSettings={permissions.can("read") ? () => setSettingsOpen(true) : undefined}
-              onCompact={canControl && session.data && !closed ? compaction.compact : undefined}
+              onSettings={coreSession && permissions.can("read") ? () => setSettingsOpen(true) : undefined}
+              onCompact={coreSession && canControl && session.data && !closed ? compaction.compact : undefined}
               compactionLabel={compaction.label}
               onShare={canShare ? () => setShareOpen(true) : undefined}
               lifecycle={((!controlled || permissions.can("administer")) && canClose && !closed) || (canDelete && closed) ? (
@@ -2373,7 +2374,7 @@ export function SessionDetail({
             </span>
           </div>
         ) : undefined}
-        attachments={{ universeId, apiKind: modelFromConfig(session.data?.config)?.apiKind }}
+        attachments={coreSession ? { universeId, apiKind: modelFromConfig(session.data?.config)?.apiKind } : undefined}
         model={canConfigure && session.data?.config ? {
           config: session.data.config,
           models: modelDiscovery.data?.models,

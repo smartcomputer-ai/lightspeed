@@ -1,3 +1,7 @@
+use crate::{
+    ACTIVITY_EXTERNAL_SESSION_IMPORT, ACTIVITY_EXTERNAL_SESSION_OPEN,
+    ACTIVITY_EXTERNAL_SESSION_SUBMISSION_MATCHES, ACTIVITY_EXTERNAL_SESSION_TRANSPORT,
+};
 use harness::{
     BlobRef, ContextCompactionResult, LlmGenerationResult, PromiseSourceCheckResult,
     ToolBatchOutcome,
@@ -66,6 +70,37 @@ pub struct WorkflowActivities;
 
 #[activities]
 impl WorkflowActivities {
+    #[activity(name = ACTIVITY_EXTERNAL_SESSION_SUBMISSION_MATCHES)]
+    pub async fn external_session_submission_matches(
+        _ctx: ActivityContext,
+        _request: crate::ExternalSubmissionRequest,
+    ) -> Result<Option<bool>, ActivityError> {
+        unimplemented!("workflow activity definition only")
+    }
+
+    #[activity(name = ACTIVITY_EXTERNAL_SESSION_OPEN)]
+    pub async fn external_session_open(
+        _ctx: ActivityContext,
+        _request: crate::ExternalOpenRequest,
+    ) -> Result<crate::ExternalOpenResult, ActivityError> {
+        unimplemented!("workflow activity definition only")
+    }
+
+    #[activity(name = ACTIVITY_EXTERNAL_SESSION_TRANSPORT)]
+    pub async fn external_session_transport(
+        _ctx: ActivityContext,
+        _request: crate::ExternalTransportRequest,
+    ) -> Result<(), ActivityError> {
+        unimplemented!("workflow activity definition only")
+    }
+
+    #[activity(name = ACTIVITY_EXTERNAL_SESSION_IMPORT)]
+    pub async fn external_session_import(
+        _ctx: ActivityContext,
+        _request: crate::ExternalImportRequest,
+    ) -> Result<crate::ExternalImportResult, ActivityError> {
+        unimplemented!("workflow activity definition only")
+    }
     #[activity(name = ACTIVITY_CODE_PREPARE)]
     pub async fn code_prepare(
         _ctx: ActivityContext,

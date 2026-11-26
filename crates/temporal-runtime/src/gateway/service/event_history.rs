@@ -1,11 +1,9 @@
 //! Bounded history windows. This path never loads or replays reducer state.
 
 use api::{AgentApiError, EventCursor, SessionEventsReadParams, SessionEventsReadResponse};
-use api_projection::{
-    CoreAgentProjector, decode_stored_entry, event_page_limit, map_session_store_error,
-};
+use api_projection::{event_page_limit, map_session_store_error};
 use harness::{
-    CoreAgentCodec, EventSeq, SessionId,
+    EventSeq, SessionId,
     storage::{BlobStore, ReadSessionEventRange, SessionStore},
 };
 
@@ -58,11 +56,11 @@ pub(super) async fn read(
             "transcript event range is incomplete",
         ));
     }
-    let projector = CoreAgentProjector::new(blobs);
     let mut events = Vec::with_capacity(page.entries.len());
     for stored in &page.entries {
-        let entry = decode_stored_entry(&CoreAgentCodec, stored)?;
-        events.push(projector.project_entry(&session_id, &entry).await?);
+        events.push(
+            api_projection::project_stored_entry(blobs, record.engine, &session_id, stored).await?,
+        );
     }
     Ok(SessionEventsReadResponse {
         events,
@@ -75,6 +73,7 @@ pub(super) async fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use harness::CoreAgentCodec;
     use harness::{
         CoreAgentEvent, CoreAgentJoins, CoreAgentLifecycleEvent, UncommittedCoreAgentEvent,
         storage::{AppendSessionEvents, CreateSession, InMemoryBlobStore, InMemorySessionStore},

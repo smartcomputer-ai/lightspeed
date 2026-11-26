@@ -3,6 +3,8 @@ use super::*;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionView {
+    #[serde(default)]
+    pub engine: SessionEngine,
     pub id: SessionId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
@@ -258,6 +260,9 @@ pub struct PendingApprovalView {
     rename_all_fields = "camelCase"
 )]
 pub enum ApprovalSubjectView {
+    /// A permission requested by the environment's external harness.
+    ExternalAgent { title: String, options: Vec<String> },
+
     McpToolCall {
         server_id: String,
         server_label: String,

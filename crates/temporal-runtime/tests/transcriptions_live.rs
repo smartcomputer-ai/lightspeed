@@ -88,6 +88,7 @@ async fn run_audio_transcription_live_client(
         .build();
 
     api.start_session(SessionStartParams {
+        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
@@ -205,6 +206,7 @@ async fn run_transcodable_audio_transcription_live_client(
         .build();
 
     api.start_session(SessionStartParams {
+        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),

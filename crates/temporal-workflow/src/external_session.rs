@@ -1,0 +1,118 @@
+//! Temporal boundary for an external session. Stream bytes and rendered input
+//! stay inside activities. Workflow history holds CAS references and control facts.
+use std::collections::BTreeMap;
+
+use harness::{
+    EnvironmentId, RunSource, SessionId, SessionPosition,
+    external::{
+        ExternalEvent,
+        acp::{AcpCommand, AcpDriver, AcpFact},
+    },
+};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+pub const ACTIVITY_EXTERNAL_SESSION_OPEN: &str = "external_session_open";
+pub const ACTIVITY_EXTERNAL_SESSION_TRANSPORT: &str = "external_session_transport";
+pub const ACTIVITY_EXTERNAL_SESSION_IMPORT: &str = "external_session_import";
+pub const ACTIVITY_EXTERNAL_SESSION_SUBMISSION_MATCHES: &str =
+    "external_session_submission_matches";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExternalSessionArgs {
+    pub universe_id: Uuid,
+    pub session_id: SessionId,
+    pub environment_id: EnvironmentId,
+    pub agent_id: String,
+    pub working_directory: Option<String>,
+    pub display_name: Option<String>,
+    pub metadata: BTreeMap<String, String>,
+    pub delete_after_close_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) continuation: Option<Box<crate::workflows::external::Snapshot>>,
+}
+impl ExternalSessionArgs {
+    pub fn new(
+        universe_id: Uuid,
+        session_id: SessionId,
+        environment_id: EnvironmentId,
+        agent_id: String,
+        working_directory: Option<String>,
+    ) -> Self {
+        Self {
+            universe_id,
+            session_id,
+            environment_id,
+            agent_id,
+            working_directory,
+            display_name: None,
+            metadata: BTreeMap::new(),
+            delete_after_close_ms: None,
+            continuation: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExternalOpenRequest {
+    pub args: ExternalSessionArgs,
+    pub observed_at_ms: u64,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExternalOpenResult {
+    pub head: SessionPosition,
+    pub cwd: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExternalTransportRequest {
+    pub environment_id: EnvironmentId,
+    pub instance_id: String,
+    pub operation: ExternalTransportOperation,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum ExternalTransportOperation {
+    Start {
+        agent_id: String,
+        cwd: String,
+    },
+    Send {
+        command: AcpCommand,
+        prompt: Option<RunSource>,
+    },
+    Stop,
+    Ack {
+        through: u64,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExternalImportRequest {
+    pub wait_ms: u64,
+    /// A stopping generation can still have output in its pipe. If a restore
+    /// was in progress, that tail belongs to retained conversation history.
+    pub drain_replay: Option<bool>,
+    pub environment_id: EnvironmentId,
+    pub instance_id: String,
+    pub cursor: u64,
+    pub driver: AcpDriver,
+    pub run_id: Option<u64>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExternalImportResult {
+    pub settled: bool,
+    pub driver: AcpDriver,
+    pub cursor: u64,
+    pub events: Vec<ExternalEvent>,
+    pub commands: Vec<AcpCommand>,
+    pub facts: Vec<AcpFact>,
+    pub lost: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExternalSubmissionRequest {
+    pub session_id: SessionId,
+    pub submission_id: harness::SubmissionId,
+    pub source: RunSource,
+    pub notify: Vec<harness::RunTerminalNotifyIntent>,
+}

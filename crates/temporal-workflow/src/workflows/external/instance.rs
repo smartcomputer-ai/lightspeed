@@ -1,0 +1,595 @@
+use super::*;
+use crate::{
+    ExternalImportRequest, ExternalTransportOperation as Operation, ExternalTransportRequest,
+};
+use harness::external::{
+    ExternalInteractionOption,
+    acp::{AcpCommand, AcpFact},
+};
+use sha2::{Digest, Sha256};
+use std::fmt::{Display, Formatter};
+
+#[derive(Debug)]
+pub(super) struct GenerationError(String);
+impl Display for GenerationError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for GenerationError {}
+pub(super) fn generation_error(e: impl Display) -> anyhow::Error {
+    GenerationError(e.to_string()).into()
+}
+
+async fn transport(
+    ctx: &Context,
+    args: &ExternalSessionArgs,
+    s: &Snapshot,
+    operation: Operation,
+) -> anyhow::Result<()> {
+    let retry = if matches!(operation, Operation::Stop | Operation::Ack { .. }) {
+        crate::activity_options()
+    } else {
+        crate::recovery_poll_activity_options()
+    };
+    let request = ExternalTransportRequest {
+        environment_id: args.environment_id.clone(),
+        instance_id: s
+            .instance
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("missing live agent instance"))?,
+        operation,
+    };
+    ctx.execute_activity(
+        WorkflowActivities::external_session_transport,
+        request,
+        retry,
+    )
+    .await
+    .map_err(|e| generation_error(super::super::session::activity_failure_message(&e)))
+}
+
+pub(super) async fn begin(
+    ctx: &Context,
+    args: &ExternalSessionArgs,
+    s: &mut Snapshot,
+) -> anyhow::Result<()> {
+    if s.instance.is_some() {
+        return prompt(ctx, args, s).await;
+    }
+    if s.conversation.is_some() && !s.can_restore {
+        let run = s
+            .active
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("missing active external run"))?;
+        return finish(
+            ctx,
+            args,
+            s,
+            run,
+            Terminal::Failed("external agent cannot restore the lost conversation".into()),
+        )
+        .await;
+    }
+    s.generation = s
+        .generation
+        .checked_add(1)
+        .ok_or_else(|| anyhow::anyhow!("agent generations exhausted"))?;
+    let digest = hex::encode(Sha256::digest(ctx.workflow_id().as_bytes()));
+    let instance_id = format!("ls-{digest}-{}", s.generation);
+    s.instance = Some(instance_id.clone());
+    s.cursor = 0;
+    s.restoring = false;
+    s.driver = AcpDriver::default();
+    transport(
+        ctx,
+        args,
+        s,
+        Operation::Start {
+            agent_id: args.agent_id.clone(),
+            cwd: s.cwd.clone(),
+        },
+    )
+    .await?;
+    append(
+        ctx,
+        args,
+        s,
+        vec![ExternalEvent::InstanceStarted { instance_id }],
+    )
+    .await?;
+    let command = s.driver.initialize().map_err(generation_error)?;
+    send(ctx, args, s, command, None).await
+}
+
+pub(super) async fn send(
+    ctx: &Context,
+    args: &ExternalSessionArgs,
+    s: &mut Snapshot,
+    command: AcpCommand,
+    prompt: Option<RunSource>,
+) -> anyhow::Result<()> {
+    append(
+        ctx,
+        args,
+        s,
+        vec![ExternalEvent::CommandDispatched {
+            run_id: s.active.as_ref().map(|r| r.id),
+            operation_id: command.operation_id.clone(),
+            instance_id: s
+                .instance
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("command has no external generation"))?,
+        }],
+    )
+    .await?;
+    transport(ctx, args, s, Operation::Send { command, prompt }).await
+}
+
+async fn prompt(ctx: &Context, args: &ExternalSessionArgs, s: &mut Snapshot) -> anyhow::Result<()> {
+    let run = s
+        .active
+        .as_mut()
+        .ok_or_else(|| anyhow::anyhow!("external prompt without an active run"))?;
+    let source = run.source.clone();
+    let command = s.driver.prompt("").map_err(generation_error)?;
+    run.prompted = true;
+    send(ctx, args, s, command, Some(source)).await
+}
+
+pub(super) async fn poll(
+    ctx: &Context,
+    args: &ExternalSessionArgs,
+    s: &mut Snapshot,
+) -> anyhow::Result<()> {
+    if s.active
+        .as_ref()
+        .and_then(|r| r.cancel_at)
+        .is_some_and(|started| now(ctx).saturating_sub(started) >= 10_000)
+    {
+        return cancel_and_stop(ctx, args, s).await;
+    }
+    let instance_id = s
+        .instance
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("external run missing its generation"))?;
+    let wait_ms = s
+        .active
+        .as_ref()
+        .and_then(|r| r.cancel_at)
+        .map_or(20_000, |started| {
+            10_000u64.saturating_sub(now(ctx).saturating_sub(started))
+        });
+    let request = ExternalImportRequest {
+        wait_ms,
+        drain_replay: None,
+        environment_id: args.environment_id.clone(),
+        instance_id: instance_id.clone(),
+        cursor: s.cursor,
+        driver: s.driver.clone(),
+        run_id: s.active.as_ref().map(|r| r.id),
+    };
+    let activity = ctx.execute_activity(
+        WorkflowActivities::external_session_import,
+        request,
+        crate::activity_options(),
+    );
+    let pending = ctx.wait_for_state(|w| !w.inbox.is_empty());
+    let cancelled = ctx.cancelled().fuse();
+    pin_mut!(activity, pending, cancelled);
+    // The read acknowledges only the previous committed cursor. A preempted
+    // read leaves this new prefix available when the admission completes.
+    let result=select_biased!{
+        result=activity.as_mut().fuse()=>result,
+        _=pending=>{temporalio_sdk::CancellableFuture::cancel(activity.as_ref().get_ref());return Ok(());},
+        _=cancelled=>{temporalio_sdk::CancellableFuture::cancel(activity.as_ref().get_ref());return Ok(());},
+    }.map_err(|e|generation_error(super::super::session::activity_failure_message(&e)))?;
+    append(ctx, args, s, result.events).await?;
+    s.cursor = result.cursor;
+    s.driver = result.driver;
+    for fact in result.facts {
+        match fact {
+            AcpFact::Initialized { load_session, .. } => {
+                s.can_restore = load_session;
+                append(
+                    ctx,
+                    args,
+                    s,
+                    vec![ExternalEvent::CapabilitiesNegotiated {
+                        instance_id: instance_id.clone(),
+                        load_session,
+                    }],
+                )
+                .await?;
+                s.restoring = s.conversation.is_some();
+                let command = s
+                    .driver
+                    .open(&s.cwd, s.conversation.as_deref())
+                    .map_err(generation_error)?;
+                send(ctx, args, s, command, None).await?;
+            }
+            AcpFact::Authenticated => {
+                s.restoring = s.conversation.is_some();
+                let command = s
+                    .driver
+                    .open(&s.cwd, s.conversation.as_deref())
+                    .map_err(generation_error)?;
+                send(ctx, args, s, command, None).await?;
+            }
+            AcpFact::ConversationBound {
+                session_id,
+                restored,
+            } => {
+                s.restoring = false;
+                s.conversation = Some(session_id.clone());
+                append(
+                    ctx,
+                    args,
+                    s,
+                    vec![ExternalEvent::ConversationBound {
+                        instance_id: instance_id.clone(),
+                        conversation_id: session_id,
+                        restored,
+                    }],
+                )
+                .await?;
+                prompt(ctx, args, s).await?;
+            }
+            AcpFact::PermissionRequested(permission) => {
+                let run = s.active.as_ref().ok_or_else(|| {
+                    generation_error("unexpected permission without an active run")
+                })?;
+                s.next_permission = s
+                    .next_permission
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow::anyhow!("external approval IDs exhausted"))?;
+                let id = format!("approval_{}", s.next_permission);
+                let event = ExternalEvent::InteractionRequested {
+                    run_id: run.id,
+                    interaction_id: id.clone(),
+                    subject: permission
+                        .title
+                        .clone()
+                        .unwrap_or_else(|| permission.tool_call_id.clone()),
+                    options: permission
+                        .options
+                        .iter()
+                        .map(|o| ExternalInteractionOption {
+                            option_id: o.option_id.clone(),
+                            name: o.name.clone(),
+                            kind: o.kind.clone(),
+                        })
+                        .collect(),
+                };
+                s.permissions.insert(id, permission.into());
+                append(ctx, args, s, vec![event]).await?;
+            }
+            AcpFact::PermissionExpired { .. } => expire(ctx, args, s, vec![fact]).await?,
+            AcpFact::PromptEnded { stop_reason } => {
+                let run = s
+                    .active
+                    .take()
+                    .ok_or_else(|| generation_error("prompt completion without an active run"))?;
+                let outcome = if stop_reason == "cancelled" {
+                    Terminal::Cancelled
+                } else {
+                    Terminal::Completed(stop_reason)
+                };
+                finish(ctx, args, s, run, outcome).await?;
+            }
+            AcpFact::RequestFailed {
+                method,
+                code,
+                message,
+            } => {
+                let reason = format!("{method}: {message} ({code})");
+                if method == "session/prompt"
+                    && let Some(run) = s.active.take()
+                {
+                    finish(ctx, args, s, run, Terminal::Failed(reason)).await?;
+                } else {
+                    return Err(generation_error(reason));
+                }
+            }
+            AcpFact::Interrupted { .. } => {
+                return Err(generation_error("external agent interrupted"));
+            }
+            AcpFact::Update { .. } => {}
+        }
+    }
+    for command in result.commands {
+        send(ctx, args, s, command, None).await?;
+    }
+    if let Some(reason) = result.lost {
+        return Err(generation_error(reason));
+    }
+    Ok(())
+}
+
+pub(super) async fn expire(
+    ctx: &Context,
+    args: &ExternalSessionArgs,
+    s: &mut Snapshot,
+    facts: Vec<AcpFact>,
+) -> anyhow::Result<()> {
+    let events = expire_events(s, facts);
+    append(ctx, args, s, events).await
+}
+fn expire_events(s: &mut Snapshot, facts: Vec<AcpFact>) -> Vec<ExternalEvent> {
+    let mut events = Vec::new();
+    for fact in facts {
+        if let AcpFact::PermissionExpired { request_id } = fact
+            && let Some(id) = s
+                .permissions
+                .iter()
+                .find_map(|(id, p)| (p.request_id == request_id).then(|| id.clone()))
+            && let Some(run) = &s.active
+        {
+            s.permissions.remove(&id);
+            events.push(ExternalEvent::InteractionExpired {
+                run_id: run.id,
+                interaction_id: id,
+            });
+        }
+    }
+    events
+}
+
+pub(super) async fn cancel_and_stop(
+    ctx: &Context,
+    args: &ExternalSessionArgs,
+    s: &mut Snapshot,
+) -> anyhow::Result<()> {
+    let transition = s.driver.interrupt();
+    expire(ctx, args, s, transition.facts).await?;
+    stop(ctx, args, s).await?;
+    if let Some(run) = s.active.take() {
+        finish(ctx, args, s, run, Terminal::Cancelled).await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn stop_process(
+    ctx: &Context,
+    args: &ExternalSessionArgs,
+    s: &Snapshot,
+) -> anyhow::Result<()> {
+    transport(ctx, args, s, Operation::Stop).await
+}
+pub(super) async fn stop(
+    ctx: &Context,
+    args: &ExternalSessionArgs,
+    s: &mut Snapshot,
+) -> anyhow::Result<()> {
+    if let Some(instance_id) = s.instance.clone() {
+        transport(ctx, args, s, Operation::Stop).await?;
+        let run_id = s.active.as_ref().map(|r| r.id);
+        drain(ctx, args, s, &instance_id, run_id).await?;
+        append(
+            ctx,
+            args,
+            s,
+            vec![ExternalEvent::InstanceStopped { instance_id }],
+        )
+        .await?;
+        s.instance = None;
+        s.driver = AcpDriver::default();
+    }
+    Ok(())
+}
+pub(super) async fn lost(
+    ctx: &Context,
+    args: &ExternalSessionArgs,
+    s: &mut Snapshot,
+    reason: String,
+) -> anyhow::Result<()> {
+    let run_id = s.active.as_ref().map(|r| r.id);
+    let (events, run) = fence(s, &reason);
+    append(ctx, args, s, events).await?;
+    if let Some((run, outcome)) = run {
+        finish(ctx, args, s, run, outcome).await?;
+    }
+    if let Some(instance_id) = s.instance.clone() {
+        let cleanup = async {
+            stop_process(ctx, args, s).await?;
+            drain(ctx, args, s, &instance_id, run_id).await
+        }
+        .await;
+        if let Err(error) = cleanup {
+            if !error.is::<GenerationError>() {
+                return Err(error);
+            }
+            s.warning = Some(error.to_string());
+        }
+        s.instance = None;
+    }
+    Ok(())
+}
+
+// A generation with an uncertain write may have executed the prompt.
+// Remove that run permanently and retain only its terminal observation.
+fn fence(s: &mut Snapshot, reason: &str) -> (Vec<ExternalEvent>, Option<(Run, Terminal)>) {
+    let transition = s.driver.interrupt();
+    let mut events = expire_events(s, transition.facts);
+    if let Some(instance_id) = s.instance.clone() {
+        events.push(ExternalEvent::InstanceLost {
+            instance_id,
+            reason: reason.to_owned(),
+        });
+    }
+    let run = s.active.take().map(|run| {
+        let outcome = if run.prompted {
+            Terminal::Interrupted(reason.to_owned())
+        } else {
+            Terminal::Failed(reason.to_owned())
+        };
+        (run, outcome)
+    });
+    (events, run)
+}
+
+// Stop takes effect asynchronously at envd. Keep releasing only committed
+// output until the terminal tree and its journal end have both settled.
+async fn drain(
+    ctx: &Context,
+    args: &ExternalSessionArgs,
+    s: &mut Snapshot,
+    instance_id: &str,
+    run_id: Option<u64>,
+) -> anyhow::Result<()> {
+    loop {
+        let request = ExternalImportRequest {
+            environment_id: args.environment_id.clone(),
+            instance_id: instance_id.to_owned(),
+            cursor: s.cursor,
+            driver: AcpDriver::default(),
+            run_id,
+            wait_ms: 5_000,
+            drain_replay: Some(s.restoring),
+        };
+        let result = ctx
+            .execute_activity(
+                WorkflowActivities::external_session_import,
+                request,
+                crate::activity_options(),
+            )
+            .await
+            .map_err(|e| generation_error(super::super::session::activity_failure_message(&e)))?;
+        append(ctx, args, s, result.events).await?;
+        let advanced = result.cursor > s.cursor;
+        s.cursor = result.cursor;
+        if result.settled {
+            if advanced {
+                transport(ctx, args, s, Operation::Ack { through: s.cursor }).await?;
+            }
+            return Ok(());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn receive(
+        driver: &mut AcpDriver,
+        frame: serde_json::Value,
+    ) -> harness::external::acp::AcpTransition {
+        driver
+            .receive(&serde_json::to_vec(&frame).unwrap())
+            .unwrap()
+    }
+
+    fn outstanding() -> Snapshot {
+        let mut driver = AcpDriver::default();
+        let init = driver.initialize().unwrap();
+        receive(
+            &mut driver,
+            json!({
+                "jsonrpc": "2.0",
+                "id": init.frame["id"],
+                "result": {
+                    "protocolVersion": 1,
+                    "agentCapabilities": {"loadSession": true}
+                }
+            }),
+        );
+        let open = driver.open("/work", None).unwrap();
+        receive(
+            &mut driver,
+            json!({
+                "jsonrpc": "2.0",
+                "id": open.frame["id"],
+                "result": {"sessionId": "s"}
+            }),
+        );
+        driver.prompt("first prompt").unwrap();
+        let transition = receive(
+            &mut driver,
+            json!({
+                "jsonrpc": "2.0",
+                "id": "callback",
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "s",
+                    "toolCall": {"toolCallId": "edit", "title": "Edit file"},
+                    "options": [{"kind": "allow_once", "optionId": "go", "name": "Allow once"}]
+                }
+            }),
+        );
+        let AcpFact::PermissionRequested(permission) = transition.facts.into_iter().next().unwrap()
+        else {
+            panic!("missing callback")
+        };
+        Snapshot {
+            instance: Some("generation-1".into()),
+            conversation: Some("s".into()),
+            can_restore: true,
+            active: Some(Run {
+                id: 7,
+                submission: None,
+                source: RunSource::Input { input: vec![] },
+                notify: vec![],
+                prompted: true,
+                cancel_at: None,
+            }),
+            permissions: BTreeMap::from([("approval_2".into(), permission.into())]),
+            driver,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn uncertain_prompt_fences_the_generation_and_never_requeues_the_run() {
+        let mut s = outstanding();
+        let (events, terminal) = fence(&mut s, "send outcome unknown");
+        assert_eq!(
+            events,
+            [
+                ExternalEvent::InteractionExpired {
+                    run_id: 7,
+                    interaction_id: "approval_2".into()
+                },
+                ExternalEvent::InstanceLost {
+                    instance_id: "generation-1".into(),
+                    reason: "send outcome unknown".into()
+                }
+            ]
+        );
+        let (run, outcome) = terminal.unwrap();
+        assert!(matches!(
+            outcome.event(run.id).0,
+            ExternalEvent::RunInterrupted { run_id: 7, .. }
+        ));
+        assert!(s.active.is_none() && s.queued.is_empty() && s.permissions.is_empty());
+        assert!(s.driver.prompt("retry").is_err());
+        let mut rolled: Snapshot =
+            serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+        assert!(fence(&mut rolled, "retry").1.is_none());
+        assert_eq!(rolled.conversation.as_deref(), Some("s"));
+    }
+
+    #[test]
+    fn cancelling_expires_the_scoped_permission_and_answers_the_callback() {
+        let mut s = outstanding();
+        let transition = s.driver.cancel().unwrap();
+        let events = expire_events(&mut s, transition.facts);
+        assert_eq!(
+            events,
+            [ExternalEvent::InteractionExpired {
+                run_id: 7,
+                interaction_id: "approval_2".into(),
+            }]
+        );
+        assert!(s.permissions.is_empty());
+        assert_eq!(transition.commands.len(), 2);
+        assert_eq!(transition.commands[0].frame["method"], "session/cancel");
+        assert_eq!(transition.commands[1].frame["id"], "callback");
+        assert_eq!(
+            transition.commands[1].frame["result"]["outcome"]["outcome"],
+            "cancelled"
+        );
+        assert!(s.driver.cancel().unwrap().commands.is_empty());
+    }
+}

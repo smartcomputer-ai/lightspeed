@@ -1002,7 +1002,7 @@ class GeneratedClient:
         params: dict[str, Any] = {}
         return cast(ClientConnectionResponse, await self._invoke('initialize', params, headers))
 
-    async def start_session(self, *, access: Api.AccessInput | None | Unset = UNSET, config: Api.SessionConfig | None | Unset = UNSET, delete_after_close_ms: int | None | Unset = UNSET, display_name: str | None | Unset = UNSET, integration: Api.SessionIntegrationInput | None | Unset = UNSET, metadata: dict[str, str] | Unset = UNSET, profile: Api.ProfileSource | None | Unset = UNSET, session_id: str | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.SessionStartResponse:
+    async def start_session(self, *, access: Api.AccessInput | None | Unset = UNSET, config: Api.SessionConfig | None | Unset = UNSET, delete_after_close_ms: int | None | Unset = UNSET, display_name: str | None | Unset = UNSET, engine: Api.SessionEngineInput | None | Unset = UNSET, integration: Api.SessionIntegrationInput | None | Unset = UNSET, metadata: dict[str, str] | Unset = UNSET, profile: Api.ProfileSource | None | Unset = UNSET, session_id: str | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.SessionStartResponse:
         """Start a session
 
         Creates a session, unshared unless access says universe, with optional config, profile and
@@ -1017,6 +1017,8 @@ class GeneratedClient:
                 inherits a profile default, explicit null keeps the tree, and a duration overrides
                 the profile.
             display_name: Cannot contain NUL.
+            engine: Immutable engine selection. A new session defaults to the Lightspeed core. A
+                named retry may omit the engine to observe the existing session.
             integration: Immutable lifecycle controller and workflow tools connecting this session
                 to outside workflows, admitted only when it is first created, with bound dispatch
                 stated explicitly. This document is not part of `SessionConfig` and cannot be
@@ -1038,6 +1040,8 @@ class GeneratedClient:
             params['deleteAfterCloseMs'] = delete_after_close_ms
         if display_name is not UNSET:
             params['displayName'] = display_name
+        if engine is not UNSET:
+            params['engine'] = engine
         if integration is not UNSET:
             params['integration'] = integration
         if metadata is not UNSET:

@@ -4,6 +4,8 @@ mod cancellation;
 mod code_execution;
 mod emission_signal;
 mod environment_job;
+pub(crate) mod external;
+pub use external::ExternalSessionWorkflow;
 mod session;
 mod subagent_execution;
 mod transcriptions;

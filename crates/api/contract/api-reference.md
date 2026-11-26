@@ -72,7 +72,7 @@ Creates a session, unshared unless access says universe, with optional config, p
 - Success: `200`
 - Transfer: `json`
 - Query: none
-- Request body: JSON object: `access`, `config`, `deleteAfterCloseMs`, `displayName`, `integration`, `metadata`, `profile`, `sessionId`
+- Request body: JSON object: `access`, `config`, `deleteAfterCloseMs`, `displayName`, `engine`, `integration`, `metadata`, `profile`, `sessionId`
 - Access: `{"action":"createSession","kind":"universe"}`
 - Group: `session`
 - Role: `contributor`

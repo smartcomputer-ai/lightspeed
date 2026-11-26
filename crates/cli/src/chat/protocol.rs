@@ -167,6 +167,24 @@ pub(crate) struct ChatConnectionInfo {
     pub settings: ChatSettingsView,
 }
 
+pub(crate) fn approval_subject_text(subject: &api::ApprovalSubjectView) -> String {
+    match subject {
+        api::ApprovalSubjectView::McpToolCall {
+            server_label,
+            tool_name,
+            arguments_preview,
+            ..
+        } => format!("{tool_name} on {server_label}\n{arguments_preview}"),
+        api::ApprovalSubjectView::ExternalAgent { title, options } => {
+            if options.is_empty() {
+                title.clone()
+            } else {
+                format!("{title}\n{}", options.join(" / "))
+            }
+        }
+    }
+}
+
 /// Which picker a `models/list` request feeds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -99,9 +99,14 @@ pub const MIGRATIONS: &[EmbeddedMigration] = &[
         name: "bots",
         sql: BOTS_SCHEMA_SQL,
     },
+    EmbeddedMigration {
+        version: 8,
+        name: "external_sessions",
+        sql: include_str!("../migrations/008_external_sessions.sql"),
+    },
 ];
 
-pub const REQUIRED_SCHEMA_REVISION: i64 = 7;
+pub const REQUIRED_SCHEMA_REVISION: i64 = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SchemaStatus {

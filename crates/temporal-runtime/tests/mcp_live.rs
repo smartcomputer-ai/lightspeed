@@ -518,6 +518,7 @@ async fn run_matrix_client(
     fixture.set_large_tool_count(LARGE_TOOL_COUNT).await;
 
     api.start_session(SessionStartParams {
+        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
@@ -1667,6 +1668,7 @@ async fn run_unavailable_server_live_client(
         ..SessionConfig::default()
     };
     let start_params = |session_id: Option<String>, config| SessionStartParams {
+        engine: None,
         access: None,
         metadata: Default::default(),
         session_id,
@@ -2209,6 +2211,7 @@ async fn run_approval_live_client(
         .with_task_queue(task_queue)
         .build();
     api.start_session(SessionStartParams {
+        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
@@ -2383,6 +2386,7 @@ async fn run_runtime_mcp_live_client(
     .await?;
 
     api.start_session(SessionStartParams {
+        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
@@ -2540,6 +2544,7 @@ async fn run_mcp_live_client(
     );
 
     api.start_session(SessionStartParams {
+        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
@@ -3053,6 +3058,7 @@ async fn run_mixed_batch_live_client(
     .await?;
 
     api.start_session(SessionStartParams {
+        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),

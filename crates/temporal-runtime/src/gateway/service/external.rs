@@ -1,0 +1,665 @@
+//! Gateway operations shared by sessions whose agent is supervised by envd.
+use super::*;
+use api_projection::external::{ExternalRun, external_runs};
+use harness::external::{ExternalCodec, ExternalEvent};
+use harness::storage::{ReadRunRecordEntries, SessionEngine as StoredEngine, SessionRecord};
+
+pub(super) fn engine_view(engine: StoredEngine) -> api::SessionEngine {
+    match engine {
+        StoredEngine::External => api::SessionEngine::External,
+        StoredEngine::Core => api::SessionEngine::Core,
+    }
+}
+
+pub(super) fn mutation_view(record: &SessionRecord) -> SessionMutationView {
+    SessionMutationView {
+        id: record.session_id.to_string(),
+        lifecycle_status: match record.lifecycle_status {
+            harness::storage::SessionLifecycleStatus::New => SessionLifecycleStatus::New,
+            harness::storage::SessionLifecycleStatus::Open => SessionLifecycleStatus::Open,
+            harness::storage::SessionLifecycleStatus::Closed => SessionLifecycleStatus::Closed,
+        },
+        head_cursor: record.head.as_ref().map(|h| event_cursor(h.seq)),
+        activity: api_projection::record_activity(record),
+        config_revision: 0,
+        context_revision: 0,
+    }
+}
+
+impl GatewayAgentApi {
+    pub(super) async fn external_record(
+        &self,
+        id: &SessionId,
+    ) -> Result<Option<SessionRecord>, AgentApiError> {
+        Ok(self
+            .store
+            .load_session(id)
+            .await
+            .map_err(map_session_store_error)?
+            .filter(|r| r.engine == StoredEngine::External))
+    }
+
+    pub(super) async fn create_external_session(
+        &self,
+        args: temporal_workflow::ExternalSessionArgs,
+        visibility: Option<Visibility>,
+    ) -> Result<SessionStartResponse, AgentApiError> {
+        let id = args.session_id.clone();
+        let environment_id = args.environment_id.to_string();
+        if !self
+            .permitted(
+                MethodAccess::Universe(UniverseAction::UseResource),
+                Some(&ResourceRef::Environment(environment_id.clone())),
+            )
+            .await?
+        {
+            return Err(AgentApiError::forbidden());
+        }
+        environment_protocol::ids::AgentId::new(&args.agent_id)
+            .map_err(|e| AgentApiError::invalid_request(e.to_string()))?;
+        if let Some(cwd) = &args.working_directory {
+            environment_protocol::paths::EnvironmentPath::new(cwd)
+                .map_err(|e| AgentApiError::invalid_request(e.to_string()))?;
+        }
+        let selection = SessionEngineInput::External {
+            environment_id,
+            agent_id: args.agent_id.clone(),
+            cwd: args.working_directory.clone(),
+        };
+        let start = self
+            .client
+            .start_workflow(
+                temporal_workflow::ExternalSessionWorkflow::run,
+                args,
+                WorkflowStartOptions::new(self.task_queue.clone(), self.workflow_id_for(&id))
+                    .id_reuse_policy(
+                        temporalio_client::WorkflowIdReusePolicy::AllowDuplicateFailedOnly,
+                    )
+                    .build(),
+            )
+            .await
+            .map_err(map_workflow_start_error);
+        if let Err(error) = start
+            && error.kind != AgentApiErrorKind::Conflict
+        {
+            return Err(error);
+        }
+        let mut changes = self.store.changes().subscribe(
+            self.universe_id(),
+            store_pg::changes::ChangeKind::Session,
+            id.as_str(),
+        );
+        let deadline = Instant::now() + self.operation_timeout;
+        loop {
+            if let Some(record) = self
+                .store
+                .load_session(&id)
+                .await
+                .map_err(map_session_store_error)?
+            {
+                if record.engine != StoredEngine::External {
+                    return Err(AgentApiError::conflict(
+                        "session already uses the core engine",
+                    ));
+                }
+                if record.head.is_some() {
+                    return self
+                        .retry_external_session(&record, Some(&selection), visibility)
+                        .await;
+                }
+            }
+            if let Some(error) = self
+                .query_status_optional(&id)
+                .await?
+                .and_then(|s| s.setup_error)
+            {
+                return Err(error);
+            }
+            if Instant::now() >= deadline {
+                return Err(AgentApiError::operation_pending(format!(
+                    "external session opening: {id}"
+                )));
+            }
+            store_pg::changes::wait_for_change(&mut changes, self.poll_interval).await;
+        }
+    }
+
+    pub(super) async fn retry_external_session(
+        &self,
+        record: &SessionRecord,
+        selection: Option<&SessionEngineInput>,
+        visibility: Option<Visibility>,
+    ) -> Result<SessionStartResponse, AgentApiError> {
+        if let Some(requested) = selection {
+            let page = self
+                .store
+                .read_after(ReadSessionEvents {
+                    session_id: record.session_id.clone(),
+                    after: None,
+                    limit: 1,
+                })
+                .await
+                .map_err(map_session_store_error)?;
+            let event = page
+                .entries
+                .first()
+                .ok_or_else(|| AgentApiError::operation_pending("external session is opening"))?;
+            let ExternalEvent::Opened {
+                environment_id,
+                agent_id,
+                cwd,
+                ..
+            } = ExternalCodec
+                .decode_event(&event.event)
+                .map_err(|e| AgentApiError::internal(e.to_string()))?
+            else {
+                return Err(AgentApiError::internal(
+                    "external session has no opening event",
+                ));
+            };
+            let same_binding = matches!(
+                requested,
+                SessionEngineInput::External {
+                    environment_id: requested_env,
+                    agent_id: requested_agent,
+                    cwd: requested_cwd,
+                } if requested_env == &environment_id
+                    && requested_agent == &agent_id
+                    && (requested_cwd.is_none() || requested_cwd == &cwd)
+            );
+            if !same_binding {
+                return Err(AgentApiError::conflict(
+                    "session already uses a different engine, agent or working directory",
+                ));
+            }
+        }
+        if record.lifecycle_status == harness::storage::SessionLifecycleStatus::New {
+            return Err(AgentApiError::operation_pending(
+                "external session is opening",
+            ));
+        }
+        if record.lifecycle_status == harness::storage::SessionLifecycleStatus::Open
+            && self.execution_liveness(&record.session_id).await?
+                != workflow::ExecutionLiveness::Running
+        {
+            return Err(workflow::session_execution_stopped_error(
+                &record.session_id,
+            ));
+        }
+        self.record_session_creator(&record.session_id, visibility)
+            .await?;
+        Ok(SessionStartResponse {
+            session: mutation_view(record),
+        })
+    }
+
+    async fn external_run_entries(
+        &self,
+        id: &SessionId,
+        before: u64,
+        limit: usize,
+    ) -> Result<Vec<harness::storage::StoredSessionEntry>, AgentApiError> {
+        self.store
+            .read_run_record_entries(ReadRunRecordEntries {
+                session_id: id.clone(),
+                before: RunId::new(before),
+                limit,
+            })
+            .await
+            .map_err(map_session_store_error)
+    }
+
+    pub(super) async fn external_run(
+        &self,
+        record: &SessionRecord,
+        run: RunId,
+    ) -> Result<ExternalRun, AgentApiError> {
+        let missing = || AgentApiError::not_found(format!("run not found: {}", api_run_id(run)));
+        if run.as_u64() > record.summary.latest_external_run_id.unwrap_or(0) {
+            return Err(missing());
+        }
+        let entries = self
+            .external_run_entries(&record.session_id, run.as_u64() + 1, 1)
+            .await?;
+        external_runs(&entries)?
+            .remove(&run.as_u64())
+            .ok_or_else(missing)
+    }
+
+    pub(super) async fn external_run_list(
+        &self,
+        record: &SessionRecord,
+        cursor: Option<RunId>,
+        limit: usize,
+    ) -> Result<RunListResponse, AgentApiError> {
+        let upper = record.summary.latest_external_run_id.unwrap_or(0) + 1;
+        let before = cursor.map_or(upper, |c| upper.min(c.as_u64()));
+        let records = external_runs(
+            &self
+                .external_run_entries(&record.session_id, before, limit + 1)
+                .await?,
+        )?;
+        let has_older_runs = records.len() > limit;
+        let mut runs = Vec::new();
+        for run in records.values().rev().take(limit) {
+            runs.push(run.summary(self.store.as_ref()).await?);
+        }
+        let next_cursor = runs.last().filter(|_| has_older_runs).map(|r| r.id.clone());
+        Ok(RunListResponse {
+            runs,
+            next_cursor,
+            has_older_runs,
+        })
+    }
+
+    pub(super) async fn external_session_page(
+        &self,
+        record: SessionRecord,
+        limit: usize,
+    ) -> Result<(SessionView, Option<String>, bool), AgentApiError> {
+        let mutation = mutation_view(&record);
+        let root = self.load_retention_root(&record).await?;
+        let retention = session_retention_view(&record, &root);
+        let access = self
+            .access_summary(&ResourceRef::Session(mutation.id.clone()))
+            .await?;
+        let page = self.external_run_list(&record, None, limit).await?;
+        let active_run = if let Some(active) = record.summary.active_external_run_id {
+            match page
+                .runs
+                .iter()
+                .find(|r| r.id == api_run_id(RunId::new(active)))
+            {
+                Some(run) => Some(run.clone()),
+                None => Some(
+                    self.external_run(&record, RunId::new(active))
+                        .await?
+                        .summary(self.store.as_ref())
+                        .await?,
+                ),
+            }
+        } else {
+            None
+        };
+        let view = SessionView {
+            engine: api::SessionEngine::External,
+            id: mutation.id,
+            display_name: record.display_name,
+            metadata: record.metadata,
+            lifecycle_status: mutation.lifecycle_status,
+            execution_failure: None,
+            activity: mutation.activity,
+            closed_at_ms: record.closed_at_ms,
+            retention,
+            access,
+            lifecycle_controlled: record.lifecycle_controlled,
+            config_revision: 0,
+            config: None,
+            created_at_ms: record.created_at_ms,
+            updated_at_ms: record.updated_at_ms,
+            runs: page.runs,
+            active_run,
+            active_context: Default::default(),
+            active_tools: Default::default(),
+            active_environment_id: record.summary.active_environment_id,
+            integration: None,
+            origin: record
+                .origin
+                .as_ref()
+                .map(api_projection::session_origin_to_api)
+                .transpose()?,
+        };
+        Ok((view, page.next_cursor, page.has_older_runs))
+    }
+
+    pub(super) async fn start_external_run(
+        &self,
+        record: &SessionRecord,
+        source: RunStartSource,
+        submission: Option<String>,
+        config: Option<RunStartConfig>,
+        notify: Option<RunTerminalNotificationInput>,
+        internal: Vec<harness::RunTerminalNotifyIntent>,
+    ) -> Result<RunStartResponse, AgentApiError> {
+        if config.is_some() {
+            return Err(AgentApiError::new(
+                AgentApiErrorKind::SessionCapabilityUnavailable,
+                "run configuration overrides require the core engine",
+            ));
+        }
+        let RunStartSource::Input { items } = source;
+        if items
+            .iter()
+            .any(|i| !matches!(i, InputItem::Text { .. } | InputItem::TextRef { .. }))
+        {
+            return Err(AgentApiError::new(
+                AgentApiErrorKind::SessionCapabilityUnavailable,
+                "this external driver accepts text input",
+            ));
+        }
+        let input = run_input_from_api(self.store.as_ref(), &items).await?;
+        let source = harness::RunRequestSource::Input { input };
+        let notify = run_terminal_notify_intents(None, notify, internal)?;
+        let submission = match submission {
+            Some(value) => SubmissionId::try_new(value)
+                .map_err(|e| AgentApiError::invalid_request(e.to_string()))?,
+            None => self.allocate_submission_id(),
+        };
+        // A retry can outlive the workflow's bounded status response.
+        if let Some(entry) = self
+            .store
+            .external_run_submission(&record.session_id, &submission)
+            .await
+            .map_err(map_session_store_error)?
+        {
+            let ExternalEvent::RunAccepted {
+                run_id,
+                source: original,
+                notify_on_terminal,
+                ..
+            } = ExternalCodec
+                .decode_event(&entry.event)
+                .map_err(|e| AgentApiError::internal(e.to_string()))?
+            else {
+                return Err(AgentApiError::internal(
+                    "external submission index returned a different event",
+                ));
+            };
+            if !original.matches_request(&source) || notify_on_terminal != notify {
+                return Err(duplicate_submission_error(&submission));
+            }
+            return Ok(RunStartResponse {
+                run: self
+                    .project_run_summary_by_id(&record.session_id, RunId::new(run_id))
+                    .await?,
+            });
+        }
+        if record.lifecycle_status != harness::storage::SessionLifecycleStatus::Open {
+            return Err(AgentApiError::rejected("external session is closed"));
+        }
+        let command = CoreAgentCommand::RequestRun(harness::RunRequestCommand {
+            submission_id: Some(submission.clone()),
+            source,
+            run_config: RunConfig::default(),
+            input_limit_tokens: None,
+            notify_on_terminal: notify,
+            requested_by: self.requested_by()?,
+        });
+        let token = self
+            .submit_core_command(&record.session_id, command)
+            .await?;
+        let run = self
+            .wait_for_run_accepted(&record.session_id, &submission, &token)
+            .await?;
+        Ok(RunStartResponse { run })
+    }
+
+    pub(super) async fn cancel_external_run(
+        &self,
+        record: &SessionRecord,
+        run_id: RunId,
+    ) -> Result<RunCancelResponse, AgentApiError> {
+        let run = self.external_run(record, run_id).await?;
+        if matches!(
+            run.status,
+            api::RunStatus::Completed | api::RunStatus::Failed | api::RunStatus::Cancelled
+        ) {
+            return Err(AgentApiError::rejected("run is already terminal"));
+        }
+        let token = self
+            .submit_core_command(
+                &record.session_id,
+                CoreAgentCommand::CancelRun {
+                    run_id,
+                    requested_by: self.requested_by()?,
+                },
+            )
+            .await?;
+        let deadline = Instant::now() + self.operation_timeout;
+        let mut changes = self.store.changes().subscribe(
+            self.universe_id(),
+            store_pg::changes::ChangeKind::Session,
+            record.session_id.as_str(),
+        );
+        loop {
+            if let Some(status) = self.query_status_optional(&record.session_id).await? {
+                workflow::check_command_status(&status, &token)?;
+            }
+            let run = self.external_run(record, run_id).await?;
+            if matches!(
+                run.status,
+                api::RunStatus::Cancelling
+                    | api::RunStatus::Cancelled
+                    | api::RunStatus::Completed
+                    | api::RunStatus::Failed
+            ) {
+                return Ok(RunCancelResponse {
+                    run: run.summary(self.store.as_ref()).await?,
+                });
+            }
+            if Instant::now() >= deadline {
+                return Err(AgentApiError::operation_pending(
+                    "external run cancellation is pending",
+                ));
+            }
+            store_pg::changes::wait_for_change(&mut changes, self.poll_interval).await;
+        }
+    }
+
+    pub(super) async fn close_external_session(
+        &self,
+        record: &SessionRecord,
+        force: bool,
+    ) -> Result<SessionCloseResponse, AgentApiError> {
+        if record.lifecycle_status == harness::storage::SessionLifecycleStatus::Closed {
+            return Ok(SessionCloseResponse {
+                session: mutation_view(record),
+            });
+        }
+        let id = &record.session_id;
+        let token = self
+            .submit_core_command(id, CoreAgentCommand::CloseSession { force })
+            .await?;
+        let deadline = Instant::now() + self.operation_timeout;
+        let mut changes = self.store.changes().subscribe(
+            self.universe_id(),
+            store_pg::changes::ChangeKind::Session,
+            id.as_str(),
+        );
+        loop {
+            let current = self
+                .external_record(id)
+                .await?
+                .ok_or_else(|| AgentApiError::not_found("session no longer exists"))?;
+            if current.lifecycle_status == harness::storage::SessionLifecycleStatus::Closed {
+                return Ok(SessionCloseResponse {
+                    session: mutation_view(&current),
+                });
+            }
+            if let Some(status) = self.query_status_optional(id).await? {
+                workflow::check_command_status(&status, &token)?;
+            }
+            if Instant::now() >= deadline {
+                return Err(AgentApiError::operation_pending(
+                    "external session is closing",
+                ));
+            }
+            store_pg::changes::wait_for_change(&mut changes, self.poll_interval).await;
+        }
+    }
+
+    pub(super) async fn decide_external_approvals(
+        &self,
+        record: &SessionRecord,
+        run_id: RunId,
+        inputs: Vec<ApprovalDecisionInput>,
+    ) -> Result<RunApprovalsDecideResponse, AgentApiError> {
+        let id = &record.session_id;
+        let decided_by = self.requested_by()?;
+        let mut seen = BTreeSet::new();
+        let deadline = Instant::now() + self.operation_timeout;
+        let mut changes = self.store.changes().subscribe(
+            self.universe_id(),
+            store_pg::changes::ChangeKind::Session,
+            id.as_str(),
+        );
+        let mut results = Vec::new();
+        let mut run = self
+            .external_run(record, run_id)
+            .await?
+            .summary(self.store.as_ref())
+            .await?;
+        for input in inputs {
+            let approval_id = match ApprovalId::try_new(input.approval_id.clone()) {
+                Ok(id) => id,
+                Err(e) => {
+                    results.push(approval_decision_failure(
+                        input.approval_id,
+                        ApprovalDecisionFailureKind::InvalidId,
+                        e.to_string(),
+                    ));
+                    continue;
+                }
+            };
+            if !seen.insert(approval_id.clone()) {
+                results.push(approval_decision_failure(
+                    input.approval_id,
+                    ApprovalDecisionFailureKind::Duplicate,
+                    "duplicate decision",
+                ));
+                continue;
+            }
+            if let Err(error) = harness::validate_note(input.note.as_deref()) {
+                results.push(approval_decision_failure(
+                    input.approval_id,
+                    ApprovalDecisionFailureKind::InvalidNote,
+                    error.message(),
+                ));
+                continue;
+            }
+            if !run
+                .pending_approvals
+                .iter()
+                .any(|p| p.approval_id == input.approval_id)
+            {
+                let entries = self
+                    .external_run_entries(id, run_id.as_u64() + 1, 1)
+                    .await?;
+                let kind = match permission_outcome(&entries, &input.approval_id)? {
+                    Some(PermissionResolution::Decided(_)) => {
+                        ApprovalDecisionFailureKind::AlreadyDecided
+                    }
+                    Some(PermissionResolution::Expired) => ApprovalDecisionFailureKind::Cancelled,
+                    None => ApprovalDecisionFailureKind::Unknown,
+                };
+                results.push(approval_decision_failure(
+                    input.approval_id,
+                    kind,
+                    "permission is not pending on this run",
+                ));
+                continue;
+            }
+            let decision = match input.decision {
+                ApprovalDecisionKind::Approve => harness::ApprovalDecision::Approved,
+                ApprovalDecisionKind::Reject => harness::ApprovalDecision::Rejected,
+            };
+            let token = self
+                .submit_core_command(
+                    id,
+                    CoreAgentCommand::DecideApproval(harness::ApprovalDecisionCommand {
+                        approval_id: approval_id.clone(),
+                        run_id,
+                        decision,
+                        note: input.note,
+                        decided_by: decided_by.clone(),
+                        response: None,
+                    }),
+                )
+                .await?;
+            let outcome = loop {
+                if let Some(status) = self.query_status_optional(id).await?
+                    && let Err(e) = workflow::check_command_status(&status, &token)
+                {
+                    break if matches!(
+                        e.kind,
+                        AgentApiErrorKind::Rejected
+                            | AgentApiErrorKind::InvalidRequest
+                            | AgentApiErrorKind::SessionCapabilityUnavailable
+                    ) {
+                        Ok(ApprovalDecisionOutcome::Rejected(e.message))
+                    } else {
+                        Err(e)
+                    };
+                }
+                let entries = self
+                    .external_run_entries(id, run_id.as_u64() + 1, 1)
+                    .await?;
+                if let Some(terminal) = permission_outcome(&entries, &input.approval_id)? {
+                    break Ok(match terminal {
+                        PermissionResolution::Decided(applied) if applied == decision => {
+                            ApprovalDecisionOutcome::Decided
+                        }
+                        PermissionResolution::Decided(_) => {
+                            ApprovalDecisionOutcome::AlreadyTerminal(
+                                ApprovalDecisionFailureKind::AlreadyDecided,
+                            )
+                        }
+                        PermissionResolution::Expired => ApprovalDecisionOutcome::AlreadyTerminal(
+                            ApprovalDecisionFailureKind::Cancelled,
+                        ),
+                    });
+                }
+                if Instant::now() >= deadline {
+                    break Err(AgentApiError::operation_pending(
+                        "external permission decision is pending",
+                    ));
+                }
+                store_pg::changes::wait_for_change(&mut changes, self.poll_interval).await;
+            };
+            results.push(approval_decision_result(approval_id.as_str(), outcome));
+            run = self
+                .external_run(record, run_id)
+                .await?
+                .summary(self.store.as_ref())
+                .await?;
+        }
+        Ok(RunApprovalsDecideResponse { results, run })
+    }
+}
+
+enum PermissionResolution {
+    Decided(harness::ApprovalDecision),
+    Expired,
+}
+fn permission_outcome(
+    entries: &[harness::storage::StoredSessionEntry],
+    approval_id: &str,
+) -> Result<Option<PermissionResolution>, AgentApiError> {
+    for entry in entries.iter().rev().filter(|e| {
+        matches!(
+            e.event.kind.as_str(),
+            harness::external::kind::INTERACTION_DECIDED
+                | harness::external::kind::INTERACTION_EXPIRED
+        )
+    }) {
+        match ExternalCodec
+            .decode_event(&entry.event)
+            .map_err(|e| AgentApiError::internal(e.to_string()))?
+        {
+            ExternalEvent::InteractionDecided {
+                interaction_id,
+                decision,
+                ..
+            } if interaction_id == approval_id => {
+                return Ok(Some(PermissionResolution::Decided(decision)));
+            }
+            ExternalEvent::InteractionExpired { interaction_id, .. }
+                if interaction_id == approval_id =>
+            {
+                return Ok(Some(PermissionResolution::Expired));
+            }
+            _ => {}
+        }
+    }
+    Ok(None)
+}

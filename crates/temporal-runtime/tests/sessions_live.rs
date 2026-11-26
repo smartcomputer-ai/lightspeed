@@ -51,6 +51,7 @@ async fn temporal_live_a_failed_start_leaves_nothing_live() -> anyhow::Result<()
             uuid::Uuid::new_v4().simple().to_string(),
         )]);
         let params = |id: Option<String>| SessionStartParams {
+            engine: None,
             access: None,
             metadata: job.clone(),
             session_id: id,
@@ -184,6 +185,7 @@ async fn run_compaction_live_client(
         ..Default::default()
     };
     api.start_session(SessionStartParams {
+        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.to_string()),
@@ -525,6 +527,7 @@ async fn temporal_live_session_read_needs_no_worker_and_reports_a_dead_execution
             .with_task_queue(task_queue)
             .build();
         api.start_session(SessionStartParams {
+            engine: None,
             access: None,
             metadata: Default::default(),
             session_id: Some(session_id.as_str().to_owned()),
@@ -736,6 +739,7 @@ async fn run_checkpoint_and_bounded_reads_live_client(
         .build();
 
     api.start_session(SessionStartParams {
+        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
@@ -930,6 +934,7 @@ async fn run_fake_live_client(
 
     let started = api
         .start_session(SessionStartParams {
+            engine: None,
             access: None,
             metadata: Default::default(),
             session_id: Some(session_id.as_str().to_owned()),
@@ -1146,6 +1151,7 @@ async fn run_fake_live_client(
     // Retried session/start with the same session id returns the session.
     let restarted = api
         .start_session(SessionStartParams {
+            engine: None,
             access: None,
             metadata: Default::default(),
             session_id: Some(session_id.as_str().to_owned()),
@@ -1242,6 +1248,7 @@ async fn run_lifecycle_delete_mode(
         .build();
 
     api.start_session(SessionStartParams {
+        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
@@ -1347,6 +1354,7 @@ async fn run_continue_as_new_live_client(
         .build();
 
     api.start_session(SessionStartParams {
+        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
@@ -1506,6 +1514,7 @@ async fn run_context_append_live_client(
         .build();
 
     api.start_session(SessionStartParams {
+        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
@@ -1730,6 +1739,7 @@ async fn run_admission_failure_live_client(
         .build();
 
     api.start_session(SessionStartParams {
+        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
@@ -1852,6 +1862,7 @@ async fn run_openai_live_client(
         .build();
 
     let start = SessionStartParams {
+        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
@@ -1990,6 +2001,7 @@ async fn run_builtin_tool_live_client(
         .build();
 
     api.start_session(SessionStartParams {
+        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
@@ -2157,6 +2169,7 @@ async fn run_session_metadata_live_client(
 
     let started = api
         .start_session(SessionStartParams {
+            engine: None,
             access: None,
             session_id: Some(session_id.as_str().to_owned()),
             display_name: Some("Metadata live test".to_owned()),
@@ -2226,6 +2239,7 @@ async fn run_session_metadata_live_client(
     // The registration bounds apply at start and at put.
     let reserved = api
         .start_session(SessionStartParams {
+            engine: None,
             access: None,
             session_id: Some(format!("{}-reserved", session_id.as_str())),
             display_name: None,
@@ -2271,6 +2285,7 @@ async fn run_provider_rejection_live_client(
         .with_task_queue(task_queue)
         .build();
     api.start_session(SessionStartParams {
+        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),

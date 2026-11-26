@@ -1,5 +1,6 @@
 //! Pure display projection over committed events and bounded, resolved text.
 use super::session::{SessionActivity, SessionRecord};
+use crate::external::{ExternalCodec, ExternalEvent, kind as external_kind};
 use crate::{
     ContextEntry, ContextEntryKind, ContextEntrySource, ContextEvent, ContextMessageRole,
     CoreAgentCodec, CoreAgentEvent, CoreAgentLifecycleEvent, EnvironmentEvent, RunEvent,
@@ -7,6 +8,7 @@ use crate::{
     session::StoredSessionEntry,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -14,6 +16,13 @@ pub struct SessionSummary {
     pub activity_phase: Option<String>,
     pub activity_since_ms: Option<u64>,
     pub last_run: Option<LastRun>,
+    /// Highest accepted external run, including queued runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_external_run_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_external_run_id: Option<u64>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    external_pending_interactions: BTreeSet<String>,
     pub execution_failure: Option<ExecutionFailure>,
     pub execution_failure_at_ms: Option<u64>,
     pub last_message_preview: Option<String>,
@@ -40,10 +49,19 @@ pub struct Attachments {
     pub mcp_servers: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LastRunStatus {
+    Completed,
+    Failed,
+    Cancelled,
+    Interrupted,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LastRun {
     pub run_id: RunId,
-    pub status: crate::RunStatus,
+    pub status: LastRunStatus,
     pub failure_kind: Option<RunFailureKind>,
     pub finished_at_ms: u64,
 }
@@ -109,6 +127,20 @@ pub fn affects_projection(kind: &str) -> bool {
     needs_payload(kind)
         || matches!(
             kind,
+            external_kind::OPENED
+                | external_kind::CLOSED
+                | external_kind::RUN_ACCEPTED
+                | external_kind::RUN_STARTED
+                | external_kind::RUN_COMPLETED
+                | external_kind::RUN_CANCELLED
+                | external_kind::RUN_FAILED
+                | external_kind::RUN_INTERRUPTED
+                | external_kind::INTERACTION_REQUESTED
+                | external_kind::INTERACTION_DECIDED
+                | external_kind::INTERACTION_EXPIRED
+        )
+        || matches!(
+            kind,
             event_kind::LIFECYCLE_CLOSED
                 | event_kind::RUN_STARTED
                 | event_kind::APPROVAL_RUN_PARKED
@@ -135,6 +167,11 @@ pub fn project_summary(
         record.summary.clone(),
     );
     super::session::apply_lifecycle_projection(record, entry);
+    if entry.event.kind.starts_with(external_kind::PREFIX)
+        && let Ok(event) = ExternalCodec.decode_event(&entry.event)
+    {
+        project_external(record, event, entry.observed_at_ms);
+    }
     if needs_payload(entry.event.kind.as_str())
         && let Ok(event) = CoreAgentCodec.decode_event(&entry.event)
     {
@@ -192,16 +229,14 @@ pub fn project_summary(
             }
             CoreAgentEvent::Run(run) => {
                 let (run_id, status, failure_kind) = match run {
-                    RunEvent::Completed { run_id, .. } => {
-                        (run_id, crate::RunStatus::Completed, None)
-                    }
+                    RunEvent::Completed { run_id, .. } => (run_id, LastRunStatus::Completed, None),
                     RunEvent::Failed { run_id, failure } => {
-                        (run_id, crate::RunStatus::Failed, Some(failure.kind))
+                        (run_id, LastRunStatus::Failed, Some(failure.kind))
                     }
                     RunEvent::Cancelled { run_id }
                     | RunEvent::ForceCancelled { run_id }
                     | RunEvent::QueuedCancelled { run_id, .. } => {
-                        (run_id, crate::RunStatus::Cancelled, None)
+                        (run_id, LastRunStatus::Cancelled, None)
                     }
                     _ => return,
                 };
@@ -269,6 +304,80 @@ pub fn project_summary(
         )
     {
         record.revision = record.revision.saturating_add(1);
+    }
+}
+
+fn project_external(record: &mut SessionRecord, event: ExternalEvent, at_ms: u64) {
+    let summary = &mut record.summary;
+    match event {
+        ExternalEvent::Opened { environment_id, .. } => {
+            summary.active_environment_id = Some(environment_id.clone());
+            summary.attachments.environments = vec![environment_id];
+        }
+        ExternalEvent::RunAccepted { run_id, .. } => {
+            summary.latest_external_run_id = Some(
+                summary
+                    .latest_external_run_id
+                    .map_or(run_id, |id| id.max(run_id)),
+            );
+        }
+        ExternalEvent::RunStarted { run_id } => {
+            summary.active_external_run_id = Some(run_id);
+            summary.external_pending_interactions.clear();
+            summary.execution_failure = None;
+            summary.execution_failure_at_ms = None;
+            record.activity = SessionActivity::Working;
+        }
+        ExternalEvent::InteractionRequested {
+            run_id,
+            interaction_id,
+            ..
+        } if summary.active_external_run_id == Some(run_id) => {
+            summary.external_pending_interactions.insert(interaction_id);
+            record.activity = SessionActivity::Waiting;
+        }
+        ExternalEvent::InteractionDecided {
+            run_id,
+            interaction_id,
+            ..
+        }
+        | ExternalEvent::InteractionExpired {
+            run_id,
+            interaction_id,
+        } if summary.active_external_run_id == Some(run_id) => {
+            summary
+                .external_pending_interactions
+                .remove(&interaction_id);
+            if summary.external_pending_interactions.is_empty() {
+                record.activity = SessionActivity::Working;
+            }
+        }
+        ExternalEvent::Closed {} => {
+            summary.active_external_run_id = None;
+            summary.external_pending_interactions.clear();
+        }
+        event => {
+            let (run_id, status) = match event {
+                ExternalEvent::RunCompleted { run_id, .. } => (run_id, LastRunStatus::Completed),
+                ExternalEvent::RunCancelled { run_id } => (run_id, LastRunStatus::Cancelled),
+                ExternalEvent::RunFailed { run_id, .. } => (run_id, LastRunStatus::Failed),
+                ExternalEvent::RunInterrupted { run_id, .. } => {
+                    (run_id, LastRunStatus::Interrupted)
+                }
+                _ => return,
+            };
+            if summary.active_external_run_id == Some(run_id) {
+                summary.active_external_run_id = None;
+                summary.external_pending_interactions.clear();
+                record.activity = SessionActivity::Idle;
+            }
+            summary.last_run = Some(LastRun {
+                run_id: RunId::new(run_id),
+                status,
+                failure_kind: None,
+                finished_at_ms: at_ms,
+            });
+        }
     }
 }
 
@@ -356,7 +465,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn projection_replays_activity_terminal_state_and_preserves_unrelated_failures() {
         use crate::storage::{CreateSession, InMemorySessionStore, SessionStore};
-        use crate::{ApprovalEvent, EnvironmentId, RunStatus, SessionId};
+        use crate::{ApprovalEvent, EnvironmentId, SessionId};
         let initial = InMemorySessionStore::new()
             .create_session(CreateSession {
                 session_id: SessionId::new("summary-replay"),
@@ -429,7 +538,7 @@ mod tests {
         assert_eq!(record.summary.activity_since_ms, None);
         assert_eq!(
             record.summary.last_run.as_ref().unwrap().status,
-            RunStatus::Completed
+            LastRunStatus::Completed
         );
         let mut replayed = initial;
         for entry in entries {

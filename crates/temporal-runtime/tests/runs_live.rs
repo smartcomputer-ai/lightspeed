@@ -292,6 +292,7 @@ async fn run_control_api(
         }
     };
     api.start_session(SessionStartParams {
+        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
@@ -581,6 +582,7 @@ async fn run_oversized_text_live_client(
         compaction: None,
     });
     api.start_session(SessionStartParams {
+        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
@@ -964,6 +966,7 @@ async fn run_parallel_tool_batch_live_client(
         .await?
         .workspace;
     api.start_session(SessionStartParams {
+        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
@@ -1085,6 +1088,7 @@ async fn run_transient_llm_retry_live_client(
         .build();
 
     api.start_session(SessionStartParams {
+        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
@@ -1181,6 +1185,7 @@ async fn run_harness_refusal_live_client(
     let refused_session = SessionId::new(format!("{session_id}-dangling"));
     let refused = api
         .start_session(SessionStartParams {
+            engine: None,
             access: None,
             metadata: Default::default(),
             session_id: Some(refused_session.as_str().to_owned()),
@@ -1197,6 +1202,7 @@ async fn run_harness_refusal_live_client(
     terminate_live_session(&client, &refused_session, "refusal live test cleanup").await;
 
     api.start_session(SessionStartParams {
+        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
@@ -1279,6 +1285,7 @@ async fn run_llm_retry_exhaustion_live_client(
         .build();
 
     api.start_session(SessionStartParams {
+        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
@@ -1389,6 +1396,7 @@ async fn run_unbounded_hosted_run_live_client(
         .build();
 
     api.start_session(SessionStartParams {
+        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),

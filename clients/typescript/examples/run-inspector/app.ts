@@ -150,10 +150,14 @@ function renderRun(sessionId: string, run: RunView): void {
         decisions: [{ approvalId: approval.approvalId, decision }],
       });
     };
+    const subject = approval.subject;
+    const [title, detail] = subject.kind === "mcpToolCall"
+      ? [`${subject.serverLabel} / ${subject.toolName}`, subject.argumentsPreview]
+      : [subject.title, subject.options.join(" / ")];
     parts.push(
       h("div", { class: "item" },
-        h("strong", { text: `Approval needed: ${approval.subject.serverLabel} / ${approval.subject.toolName}` }),
-        h("pre", { text: approval.subject.argumentsPreview }),
+        h("strong", { text: `Approval needed: ${title}` }),
+        h("pre", { text: detail }),
         h("div", { class: "actions" }, button("Approve", decide("approve")), button("Reject", decide("reject"))),
       ),
     );
@@ -161,7 +165,11 @@ function renderRun(sessionId: string, run: RunView): void {
   if (run.earlierEventsOmitted) {
     parts.push(h("p", { text: "This run is very long, so its middle turns are not shown." }));
   }
-  for (const item of runTimeline(run)) parts.push(timelineItem(item));
+  const timeline = runTimeline(run);
+  for (const item of timeline) parts.push(timelineItem(item));
+  if (run.outputText && !timeline.some((item) => item.type === "message" && item.role === "assistant")) {
+    parts.push(h("div", { class: "item" }, h("strong", { text: "assistant" }), h("pre", { text: run.outputText })));
+  }
   runEl.replaceChildren(...parts);
 }
 

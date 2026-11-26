@@ -205,6 +205,7 @@ fn start_run_failure(error: AgentApiError) -> Result<BotStartRunResult, Activity
         | AgentApiErrorKind::Gone
         | AgentApiErrorKind::Forbidden
         | AgentApiErrorKind::Unauthenticated
+        | AgentApiErrorKind::SessionCapabilityUnavailable
         | AgentApiErrorKind::ModelDefaultUnset
         | AgentApiErrorKind::AudioBlobTooLarge
         | AgentApiErrorKind::ResponseTooLarge => Ok(BotStartRunResult::Refused { message }),
@@ -415,6 +416,7 @@ fn bot_session_start_params(
     tools: Vec<WorkflowToolDeclarationInput>,
 ) -> SessionStartParams {
     SessionStartParams {
+        engine: None,
         access: None,
         session_id: Some(request.session_id.clone()),
         display_name: request.display_name.clone(),
@@ -960,6 +962,7 @@ mod tests {
             .find(|run| matches!(run.status, RunStatus::Running | RunStatus::Parked))
             .cloned();
         SessionView {
+            engine: api::SessionEngine::Core,
             execution_failure: None,
             access: api::ResourceAccessSummary {
                 visibility: api::Visibility::Universe,

@@ -123,7 +123,7 @@ export class UniverseClient extends LightspeedClient {
   }
 
   needsPolicyBody(operation: string): boolean {
-    return (operation === "session/start" && !(this.can("setSessionRetention") && this.can("configureSession")))
+    return (operation === "session/start" && !(this.can("setSessionRetention") && this.can("configureSession") && this.can("useResource")))
       || (operation === "session/runs/start" && !this.can("configureSession"));
   }
 
@@ -145,6 +145,9 @@ export class UniverseClient extends LightspeedClient {
     const off = feature && featureOff(this.features, feature);
     if (off) throw off;
     if (!this.can(required)) throw new GateRefusal(403, `universe permission required: ${required}`);
+    if (method === "session/start" && (params as OperationParams<"session/start">).engine?.type === "external" && !this.can("useResource")) {
+      throw new GateRefusal(403, "universe permission required for an environment agent: useResource");
+    }
     if (!this.can("configureSession")) {
       if (method === "session/start") requirePreparedSession(params as unknown as OperationParams<"session/start">);
       if (method === "session/runs/start" && (params as unknown as OperationParams<"session/runs/start">).config != null) {

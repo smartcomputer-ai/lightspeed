@@ -58,6 +58,7 @@ fn session_start_params(
     model: Option<&harness::ModelSelection>,
 ) -> SessionStartParams {
     SessionStartParams {
+        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),

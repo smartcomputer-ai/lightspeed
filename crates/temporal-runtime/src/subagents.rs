@@ -818,6 +818,7 @@ fn is_caller_error(error: &AgentApiError) -> bool {
             | api::AgentApiErrorKind::Rejected
             | api::AgentApiErrorKind::Conflict
             | api::AgentApiErrorKind::Forbidden
+            | api::AgentApiErrorKind::SessionCapabilityUnavailable
             | api::AgentApiErrorKind::ModelDefaultUnset
             | api::AgentApiErrorKind::SessionExecutionStopped
     )

@@ -114,6 +114,16 @@ it("preserves pending approval details without offering decisions to readers", (
   expect(html).toContain("Waiting for the session controller to decide.");
   expect(html).not.toContain("<button");
 });
+it("shows a harness permission and its advertised options", () => {
+  const html = renderToString(createElement(ApprovalCards, {
+    approvals: [{ approvalId: "permission", requestedAtMs: 0, subject: {
+      kind: "externalAgent", title: "Read the repository?", options: ["Allow once", "Reject once"],
+    } }], deciding: null, error: null, onDecide: () => {},
+  }));
+  expect(html).toContain("Read the repository?");
+  expect(html).toContain("Allow once / Reject once");
+  expect(html).toContain("<button");
+});
 it("preserves the queued message list without cancellation controls for readers", () => {
   const html = renderToString(createElement(QueuedRunsBar, {
     items: [{ key: "queued", runId: "run", text: "Queued work", cancelling: false }],

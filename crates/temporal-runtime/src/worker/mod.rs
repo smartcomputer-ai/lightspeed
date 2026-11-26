@@ -74,6 +74,7 @@ pub fn sessions_worker(
 ) -> anyhow::Result<Worker> {
     let worker_options = WorkerOptions::new(task_queue)
         .register_workflow::<AgentSessionWorkflow>()?
+        .register_workflow::<temporal_workflow::ExternalSessionWorkflow>()?
         .register_workflow::<temporal_workflow::TranscriptionWorkflow>()?
         .register_workflow::<EnvironmentJobWorkflow>()?
         .register_workflow::<SubagentExecutionWorkflow>()?

@@ -219,6 +219,7 @@ async fn killed_code_worker_recovers_on_another_process_without_replaying_javasc
                 .with_task_queue(session_queue.clone()).with_code_task_queue(code_queue.clone()).build();
             let mut original = CodeProcess::start(&session_queue, &code_queue)?;
             api.start_session(api::SessionStartParams {
+                engine: None,
                 session_id: Some(session_id.to_string()), display_name: None, access: None,
                 metadata: Default::default(), profile: None, delete_after_close_ms: None,
                 config: Some(api::SessionConfig { features: Some(api::FeaturesConfig {

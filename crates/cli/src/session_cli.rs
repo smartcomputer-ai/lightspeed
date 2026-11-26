@@ -265,6 +265,7 @@ async fn start(args: StartArgs) -> Result<()> {
         .map_err(|error| anyhow::anyhow!("invalid profile id: {error}"))?;
     let response = HttpAgentApi::from_active()
         .start_session(api::SessionStartParams {
+            engine: None,
             session_id: args.session_id,
             display_name: args.display_name,
             metadata: args.metadata.map(),
@@ -835,6 +836,7 @@ mod tests {
     #[test]
     fn session_line_shows_metadata_or_dash() {
         let mut session = api::SessionSummaryView {
+            engine: api::SessionEngine::Core,
             revision: 0,
             details: Default::default(),
             id: "s1".to_owned(),

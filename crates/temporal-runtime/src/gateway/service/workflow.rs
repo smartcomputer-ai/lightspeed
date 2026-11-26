@@ -19,6 +19,8 @@ impl GatewayAgentApi {
         require_universe_workflow_reference(self.universe_id(), label, workflow_id)
     }
 
+    // Signal and query names on this typed handle are the common controller
+    // contract. Temporal routes them by workflow id for both session engines.
     pub(super) fn workflow_handle(
         &self,
         session_id: &SessionId,
@@ -738,10 +740,13 @@ impl GatewayAgentApi {
         if liveness == ExecutionLiveness::Running {
             return AgentApiError::not_found("agent workflow not found");
         }
-        let row = self
-            .load_session_state(session_id)
-            .await
-            .map(|loaded| loaded.state.lifecycle.status);
+        let row = self.load_session_record(session_id).await.map(|record| {
+            match record.lifecycle_status {
+                harness::storage::SessionLifecycleStatus::New => CoreAgentStatus::New,
+                harness::storage::SessionLifecycleStatus::Open => CoreAgentStatus::Open,
+                harness::storage::SessionLifecycleStatus::Closed => CoreAgentStatus::Closed,
+            }
+        });
         stopped_execution_not_found_error(session_id, row, liveness)
     }
 

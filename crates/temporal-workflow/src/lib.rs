@@ -5,6 +5,8 @@ mod code_execution;
 mod code_tools;
 pub use code_tools::*;
 mod config;
+mod external_session;
+pub use external_session::*;
 mod environment_jobs;
 pub use environment_jobs::{
     EnvironmentJobCancelActivityRequest, EnvironmentJobCancelActivityResult,
@@ -109,8 +111,8 @@ pub use types::{
 pub use workflows::bots;
 pub use workflows::{
     AgentSessionWorkflow, BotControllerWorkflow, BotTriggerFireWorkflow, CodeExecutionWorkflow,
-    EnvironmentJobWorkflow, SubagentExecutionWorkflow, TranscriptionActivityResult,
-    TranscriptionSnapshot, TranscriptionWorkflow, TranscriptionWorkflowArgs, emission_signal_input,
-    run_terminal_emissions, subagent_child_session_id, subagent_submission_id, transcription_id,
-    transcription_workflow_id,
+    EnvironmentJobWorkflow, ExternalSessionWorkflow, SubagentExecutionWorkflow,
+    TranscriptionActivityResult, TranscriptionSnapshot, TranscriptionWorkflow,
+    TranscriptionWorkflowArgs, emission_signal_input, run_terminal_emissions,
+    subagent_child_session_id, subagent_submission_id, transcription_id, transcription_workflow_id,
 };

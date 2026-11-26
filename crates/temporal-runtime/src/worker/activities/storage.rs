@@ -602,6 +602,9 @@ async fn maybe_refresh_checkpoint_after_append(
     let Some(record) = deps.sessions.load_session(session_id).await.ok().flatten() else {
         return;
     };
+    if record.engine != harness::storage::SessionEngine::Core {
+        return;
+    }
     let checkpoint_seq = deps
         .sessions
         .load_checkpoint(session_id)
@@ -1079,6 +1082,7 @@ mod tests {
         let session_id = SessionId::new("oversized");
         let result = CreateOrLoadSessionResult {
             record: SessionRecord {
+                engine: Default::default(),
                 revision: 1,
                 summary: Default::default(),
                 metadata: Default::default(),
@@ -1868,6 +1872,69 @@ mod tests {
         assert_eq!(retried, first);
         let page = read_all(store.as_ref(), &session_id).await;
         assert_eq!(page.entries, first.entries);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn external_import_retry_confirms_the_original_source_range_and_native_batch() {
+        let store = Arc::new(InMemorySessionStore::new());
+        let deps = storage_deps(store.clone());
+        let session_id = SessionId::new("external-import-retry");
+        store
+            .create_session_with_engine(
+                CreateSession {
+                    session_id: session_id.clone(),
+                    display_name: None,
+                    metadata: Default::default(),
+                    origin: None,
+                    delete_after_close_ms: None,
+                    created_at_ms: 1,
+                },
+                harness::storage::SessionEngine::External,
+            )
+            .await
+            .unwrap();
+        let batch_ref = deps
+            .blobs
+            .put_bytes(br#"{"jsonrpc":"2.0","id":1,"result":{}}"#.to_vec())
+            .await
+            .unwrap();
+        let request = |through, batch_ref| AppendEventsRequest {
+            session_id: session_id.clone(),
+            expected_head: None,
+            events: vec![
+                harness::external::ExternalEvent::UpdatesImported {
+                    run_id: Some(1),
+                    instance_id: "instance".into(),
+                    from: 1,
+                    through,
+                    batch_ref,
+                    driver: "acp".into(),
+                    replay: false,
+                }
+                .uncommitted(5)
+                .unwrap(),
+            ],
+        };
+        let first = request(2, batch_ref.clone());
+        let committed = store
+            .append(AppendSessionEvents {
+                session_id: session_id.clone(),
+                expected_head: None,
+                events: first.events.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(append_events(&deps, first).await.unwrap(), committed);
+        for conflict in [
+            request(3, batch_ref),
+            request(2, harness::BlobRef::from_bytes(b"different batch")),
+        ] {
+            assert_expected_head_mismatch(append_events(&deps, conflict).await.unwrap_err());
+        }
+        assert_eq!(
+            read_all(store.as_ref(), &session_id).await.entries,
+            committed.entries
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -26,6 +26,10 @@ fn optional_nullable_delete_after_close_ms_schema(
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionStartParams {
+    /// Immutable engine selection. A new session defaults to the Lightspeed core.
+    /// A named retry may omit the engine to observe the existing session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<SessionEngineInput>,
     pub session_id: Option<SessionId>,
     /// Cannot contain NUL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -65,6 +69,33 @@ pub struct SessionStartParams {
     /// restarting it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integration: Option<SessionIntegrationInput>,
+}
+
+/// The external launch is owned and advertised by the selected environment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum SessionEngineInput {
+    Core,
+    External {
+        environment_id: EnvironmentId,
+        agent_id: String,
+        /// Absolute path in the environment. Omit to use envd's working directory.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum SessionEngine {
+    #[default]
+    Core,
+    External,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1034,6 +1065,8 @@ pub struct SessionListResponse {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSummaryView {
+    #[serde(default)]
+    pub engine: SessionEngine,
     /// Monotonic revision of visible summary fields; log-only appends do not advance it.
     #[serde(default)]
     pub revision: u64,
@@ -1392,6 +1425,51 @@ pub enum CodeToolProgressPhase {
     rename_all_fields = "camelCase"
 )]
 pub enum SessionEventKindView {
+    /// A supervised harness started a session on an environment.
+    ExternalSessionOpened {
+        environment_id: EnvironmentId,
+        agent_id: String,
+        driver: String,
+        cwd: Option<String>,
+    },
+    /// A committed batch in the native format, with assistant text projected on read.
+    ExternalUpdatesImported {
+        driver: String,
+        instance_id: String,
+        from: u64,
+        through: u64,
+        batch_ref: String,
+        text: Vec<String>,
+    },
+    ExternalInstanceStarted {
+        instance_id: String,
+    },
+    ExternalInstanceStopped {
+        instance_id: String,
+    },
+    ExternalInstanceLost {
+        instance_id: String,
+        reason: String,
+    },
+    ExternalCapabilitiesNegotiated {
+        instance_id: String,
+        load_session: bool,
+    },
+    ExternalConversationBound {
+        instance_id: String,
+        conversation_id: String,
+        restored: bool,
+    },
+    ExternalCommandDispatched {
+        instance_id: String,
+        operation_id: String,
+    },
+    ExternalJournalGap {
+        instance_id: String,
+        from: u64,
+        through: u64,
+    },
+
     SessionOpened {
         model: Option<ModelConfig>,
     },
@@ -1752,6 +1830,9 @@ pub enum ContextCompactionStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum RunFailureKindView {
+    /// The harness or message stream was interrupted. A pending prompt can have an unknown outcome.
+    AgentInterrupted,
+
     /// The context no longer fits the model, or holds too many entries to keep
     /// running, and compaction did not bring it down. `message` says what to do.
     ContextFailure,

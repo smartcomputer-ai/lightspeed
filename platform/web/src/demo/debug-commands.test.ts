@@ -69,7 +69,7 @@ describe("demo debug commands", () => {
     expect(run.status).toBe("parked");
     expect(session.view.activity).toBe("waiting");
     const [pending] = run.pendingApprovals!;
-    expect(pending!.subject.toolName).toBe("create_issue");
+    expect(pending!.subject).toMatchObject({ kind: "mcpToolCall", toolName: "create_issue" });
     // A message sent meanwhile waits behind the parked run.
     const queued = send("Anything else?");
     expect(queued.status).toBe("queued");

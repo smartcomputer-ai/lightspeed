@@ -126,6 +126,7 @@ async fn run_declared_environment_default_live_client(
     })
     .await?;
     api.start_session(SessionStartParams {
+        engine: None,
         access: None,
         session_id: Some(session_id.to_string()),
         display_name: None,
@@ -251,6 +252,7 @@ async fn run_default_environment_put_live_client(
         ..Default::default()
     };
     let start = |session_id: Option<String>, config| SessionStartParams {
+        engine: None,
         access: None,
         session_id,
         display_name: None,
@@ -486,6 +488,7 @@ async fn run_profile_environment_selection_live_client(
     .await?;
     let start = || {
         api.start_session(SessionStartParams {
+            engine: None,
             access: None,
             session_id: Some(session_id.to_string()),
             display_name: None,
@@ -669,6 +672,7 @@ async fn run_profiles_live_client(
     );
 
     api.start_session(SessionStartParams {
+        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),

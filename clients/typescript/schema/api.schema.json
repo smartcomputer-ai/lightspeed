@@ -76,6 +76,11 @@
           "type": "string"
         },
         {
+          "const": "sessionCapabilityUnavailable",
+          "description": "The session engine does not support the requested control or input.",
+          "type": "string"
+        },
+        {
           "const": "sessionBootstrapFailed",
           "description": "The session's agent workflow exists but failed during bootstrap\n(rehydration) and cannot serve runs. Distinct from `NotFound` (no\nworkflow) so clients/bridges treat it as a session recovery problem\nrather than an ordinary \"answer this message\" failure.",
           "type": "string"
@@ -594,6 +599,30 @@
     },
     "ApprovalSubjectView": {
       "oneOf": [
+        {
+          "description": "A permission requested by the environment's external harness.",
+          "properties": {
+            "kind": {
+              "const": "externalAgent",
+              "type": "string"
+            },
+            "options": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "title": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "title",
+            "options"
+          ],
+          "type": "object"
+        },
         {
           "properties": {
             "argumentsPreview": {
@@ -10861,6 +10890,11 @@
       "description": "Why a run failed, as the harness classified it.",
       "oneOf": [
         {
+          "const": "agentInterrupted",
+          "description": "The harness or message stream was interrupted. A pending prompt can have an unknown outcome.",
+          "type": "string"
+        },
+        {
           "const": "contextFailure",
           "description": "The context no longer fits the model, or holds too many entries to keep\nrunning, and compaction did not bring it down. `message` says what to do.",
           "type": "string"
@@ -11660,6 +11694,59 @@
       ],
       "type": "object"
     },
+    "SessionEngine": {
+      "enum": [
+        "core",
+        "external"
+      ],
+      "type": "string"
+    },
+    "SessionEngineInput": {
+      "description": "The external launch is owned and advertised by the selected environment.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "core",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "agentId": {
+              "type": "string"
+            },
+            "cwd": {
+              "description": "Absolute path in the environment. Omit to use envd's working directory.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "environmentId": {
+              "type": "string"
+            },
+            "type": {
+              "const": "external",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "environmentId",
+            "agentId"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "SessionEnvironmentActivateParams": {
       "properties": {
         "environmentId": {
@@ -11717,6 +11804,225 @@
     },
     "SessionEventKindView": {
       "oneOf": [
+        {
+          "description": "A supervised harness started a session on an environment.",
+          "properties": {
+            "agentId": {
+              "type": "string"
+            },
+            "cwd": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "driver": {
+              "type": "string"
+            },
+            "environmentId": {
+              "type": "string"
+            },
+            "type": {
+              "const": "externalSessionOpened",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "environmentId",
+            "agentId",
+            "driver"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A committed batch in the native format, with assistant text projected on read.",
+          "properties": {
+            "batchRef": {
+              "type": "string"
+            },
+            "driver": {
+              "type": "string"
+            },
+            "from": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "instanceId": {
+              "type": "string"
+            },
+            "text": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "through": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "externalUpdatesImported",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "driver",
+            "instanceId",
+            "from",
+            "through",
+            "batchRef",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "instanceId": {
+              "type": "string"
+            },
+            "type": {
+              "const": "externalInstanceStarted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "instanceId"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "instanceId": {
+              "type": "string"
+            },
+            "type": {
+              "const": "externalInstanceStopped",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "instanceId"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "instanceId": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "type": {
+              "const": "externalInstanceLost",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "instanceId",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "instanceId": {
+              "type": "string"
+            },
+            "loadSession": {
+              "type": "boolean"
+            },
+            "type": {
+              "const": "externalCapabilitiesNegotiated",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "instanceId",
+            "loadSession"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "conversationId": {
+              "type": "string"
+            },
+            "instanceId": {
+              "type": "string"
+            },
+            "restored": {
+              "type": "boolean"
+            },
+            "type": {
+              "const": "externalConversationBound",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "instanceId",
+            "conversationId",
+            "restored"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "instanceId": {
+              "type": "string"
+            },
+            "operationId": {
+              "type": "string"
+            },
+            "type": {
+              "const": "externalCommandDispatched",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "instanceId",
+            "operationId"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "from": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "instanceId": {
+              "type": "string"
+            },
+            "through": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "externalJournalGap",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "instanceId",
+            "from",
+            "through"
+          ],
+          "type": "object"
+        },
         {
           "properties": {
             "model": {
@@ -14347,6 +14653,17 @@
             "null"
           ]
         },
+        "engine": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SessionEngineInput"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Immutable engine selection. A new session defaults to the Lightspeed core.\nA named retry may omit the engine to observe the existing session."
+        },
         "integration": {
           "anyOf": [
             {
@@ -14468,6 +14785,14 @@
             "string",
             "null"
           ]
+        },
+        "engine": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/SessionEngine"
+            }
+          ],
+          "default": "core"
         },
         "executionFailure": {
           "anyOf": [
@@ -14665,6 +14990,14 @@
             "string",
             "null"
           ]
+        },
+        "engine": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/SessionEngine"
+            }
+          ],
+          "default": "core"
         },
         "executionFailure": {
           "anyOf": [

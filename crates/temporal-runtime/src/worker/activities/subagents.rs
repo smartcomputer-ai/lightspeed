@@ -25,6 +25,7 @@ fn subagent_failure(error: api::AgentApiError) -> ActivityError {
         | Kind::Forbidden
         | Kind::Rejected
         | Kind::Unauthenticated
+        | Kind::SessionCapabilityUnavailable
         | Kind::ModelDefaultUnset
         | Kind::AudioBlobTooLarge
         | Kind::ResponseTooLarge

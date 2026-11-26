@@ -1113,3 +1113,117 @@ async fn branch_validation_rejects_a_gap_inside_the_inherited_prefix() {
     );
     cleanup(&pg).await;
 }
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires local PostgreSQL"]
+async fn external_session_engine_catalog_and_import_roots_survive_reload() {
+    use harness::external::ExternalEvent;
+    let pg = store().await;
+    let request = create("external-catalog");
+    let session_id = request.session_id.clone();
+    let external = pg
+        .create_session_with_engine(request, SessionEngine::External)
+        .await
+        .unwrap();
+    let opened = ExternalEvent::Opened {
+        environment_id: "dev".into(),
+        agent_id: "peer".into(),
+        driver: "acp".into(),
+        cwd: None,
+    }
+    .uncommitted(1)
+    .unwrap();
+    let root = pg
+        .put_bytes(b"{\"jsonrpc\":\"2.0\"}\n".to_vec())
+        .await
+        .unwrap();
+    let imported = |batch_ref| {
+        ExternalEvent::UpdatesImported {
+            run_id: Some(1),
+            instance_id: "gen1".into(),
+            from: 1,
+            through: 1,
+            batch_ref,
+            driver: "acp".into(),
+            replay: false,
+        }
+        .uncommitted(3)
+        .unwrap()
+    };
+    let missing = BlobRef::from_bytes(b"missing");
+    let error = pg
+        .append(AppendSessionEvents {
+            session_id: session_id.clone(),
+            expected_head: None,
+            events: vec![opened.clone(), imported(missing.clone())],
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error,SessionStoreError::MissingBlobs{blob_refs,..} if blob_refs.contains(&missing))
+    );
+    assert_eq!(pg.head(&session_id).await.unwrap(), None);
+    let accepted = ExternalEvent::RunAccepted {
+        run_id: 1,
+        submission_id: Some(harness::SubmissionId::new("request-a")),
+        source: RunSource::Input { input: vec![] },
+        requested_by: None,
+        notify_on_terminal: vec![],
+    }
+    .uncommitted(2)
+    .unwrap();
+    let done = ExternalEvent::RunInterrupted {
+        run_id: 1,
+        reason: "daemon restarted".into(),
+    }
+    .uncommitted(4)
+    .unwrap();
+    let record = append(
+        &pg,
+        &session_id,
+        vec![opened, accepted, imported(root.clone()), done],
+    )
+    .await;
+    assert_eq!(record.engine, external.engine);
+    assert_eq!(record.lifecycle_status, SessionLifecycleStatus::Open);
+    assert_eq!(record.summary.latest_external_run_id, Some(1));
+    assert_eq!(
+        record.summary.last_run.unwrap().status,
+        harness::storage::summary::LastRunStatus::Interrupted
+    );
+    let runs = pg
+        .read_run_record_entries(ReadRunRecordEntries {
+            session_id: session_id.clone(),
+            before: RunId::new(2),
+            limit: 1,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        runs.iter()
+            .map(|e| e.position.seq.as_u64())
+            .collect::<Vec<_>>(),
+        [2, 4]
+    );
+    assert_eq!(
+        pg.external_run_submission(&session_id, &harness::SubmissionId::new("request-a"))
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&runs[0])
+    );
+    assert!(
+        pg.external_run_submission(&session_id, &harness::SubmissionId::new("absent"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        pg.safe_fork_seq(&session_id).await,
+        Err(SessionStoreError::ExternalSessionCannotBranch { .. })
+    ));
+    let ref_count:i64=sqlx::query_scalar("SELECT COUNT(*) FROM cas_session_roots WHERE universe_id=$1 AND session_id=$2 AND digest=$3")
+        .bind(pg.config().universe_id).bind(session_id.as_str()).bind(root.as_str().strip_prefix("sha256:").unwrap()).fetch_one(pg.pool()).await.unwrap();
+    assert_eq!(ref_count, 1);
+    cleanup(&pg).await;
+}

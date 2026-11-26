@@ -165,6 +165,19 @@ describe("lists and transport", () => {
 
 
 describe("prepared contributor sessions", () => {
+  it("checks environment use before launching an external session", async () => {
+    const calls = core();
+    const actions = new Set(universeActions(["operator"]));
+    actions.delete("useResource");
+    const client = universeClient(env, universe, { actorId: "alice", actions });
+    const params = { engine: { type: "external", environmentId: "devbox", agentId: "codex" } } as const;
+    expect(client.needsPolicyBody("session/start")).toBe(true);
+    await expect(client.call("session/start", params)).rejects.toThrow("useResource");
+    expect(calls).toHaveLength(0);
+    await as("operator").call("session/start", params);
+    expect(calls[0]?.params.engine).toEqual(params.engine);
+  });
+
   it("names the operator role when refusing an integration", async () => {
     const error = await refusal(as("contributor").call("session/start", { integration } as never));
     expect((error as GateRefusal).message).toBe("universe permission required to create integrated sessions: configureSession");

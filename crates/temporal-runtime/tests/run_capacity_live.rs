@@ -68,6 +68,7 @@ async fn temporal_live_anthropic_run_learns_capacity_and_switches_models() -> an
             store_pg::create_universe(universes.stores().pool(), universe_id).await?;
             let api = universes.state_for(universe_id).await?.api.clone();
             api.start_session(SessionStartParams {
+                engine: None,
                 access: None,
                 metadata: Default::default(),
                 session_id: Some(session_id.as_str().to_owned()),

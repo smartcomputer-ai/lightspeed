@@ -2,7 +2,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
-use harness::storage::SessionActivity;
+use harness::storage::{SessionActivity, SessionEngine};
 use harness::{
     BlobRef, event_kind,
     session::{
@@ -32,6 +32,7 @@ use crate::{
 
 const SESSION_COLUMNS: &str = r#"
     session_id,
+    engine,
     revision,
     display_name,
     metadata_json,
@@ -505,9 +506,10 @@ impl PgStore {
 
 #[async_trait]
 impl SessionStore for PgStore {
-    async fn create_session(
+    async fn create_session_with_engine(
         &self,
         request: CreateSession,
+        engine: SessionEngine,
     ) -> Result<SessionRecord, SessionStoreError> {
         if request.delete_after_close_ms == Some(0) {
             return Err(SessionStoreError::InvalidRetention {
@@ -609,9 +611,9 @@ impl SessionStore for PgStore {
                 delete_after_close_ms,
                 created_at_ms,
                 updated_at_ms,
-                metadata_json
+                metadata_json,engine
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9, $10)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9, $10, $11)
             ON CONFLICT (universe_id, session_id) DO NOTHING
             RETURNING {SESSION_COLUMNS}, {SESSION_SUMMARY}
             "#,
@@ -630,6 +632,7 @@ impl SessionStore for PgStore {
             )?)
             .bind(created_at_ms)
             .bind(metadata_json(&request.metadata)?)
+            .bind(engine.as_str())
             .fetch_optional(&mut *tx)
             .await
             .map_err(|error| session_sql_error("create session", error))?;
@@ -957,11 +960,7 @@ impl SessionStore for PgStore {
             "clone source",
         )
         .await?;
-        if source.lifecycle_controlled {
-            return Err(SessionStoreError::LifecycleControlledSessionCannotBranch {
-                session_id: request.source_session_id,
-            });
-        }
+        source.ensure_branchable()?;
         let query = format!(
             r#"
             INSERT INTO sessions (
@@ -1020,11 +1019,7 @@ impl SessionStore for PgStore {
             .ok_or_else(|| SessionStoreError::SessionNotFound {
                 session_id: request.source_session_id.clone(),
             })?;
-        if source_record.lifecycle_controlled {
-            return Err(SessionStoreError::LifecycleControlledSessionCannotBranch {
-                session_id: request.source_session_id,
-            });
-        }
+        source_record.ensure_branchable()?;
         // Most of the log is read before taking any lock, so a long session's
         // appends do not wait on it. The fork point is judged further down,
         // under the locks.
@@ -1066,11 +1061,7 @@ impl SessionStore for PgStore {
             )
             .await?
         };
-        if source.lifecycle_controlled {
-            return Err(SessionStoreError::LifecycleControlledSessionCannotBranch {
-                session_id: request.source_session_id,
-            });
-        }
+        source.ensure_branchable()?;
         // Appends hold this row's lock, so the head is final until the fork
         // commits. A run appended since the read above sits in the session's
         // own log, past any inherited prefix, and is seen by this validation.
@@ -1153,11 +1144,9 @@ impl SessionStore for PgStore {
     }
 
     async fn safe_fork_seq(&self, session_id: &SessionId) -> Result<EventSeq, SessionStoreError> {
-        let head = self
-            .load_session_required(session_id)
-            .await?
-            .head
-            .map_or(0, |head| head.seq.as_u64());
+        let record = self.load_session_required(session_id).await?;
+        record.ensure_core_fork_history()?;
+        let head = record.head.map_or(0, |head| head.seq.as_u64());
         let entries = self.read_effective_events_through(session_id, head).await?;
         Ok(largest_safe_fork_seq(&entries, head))
     }
@@ -1249,7 +1238,10 @@ impl SessionStore for PgStore {
         let record = self.load_session_required(&request.session_id).await?;
         let through = record.head.as_ref().map_or(0, |head| head.seq.as_u64());
         let run_ids = request.run_ids();
-        let kinds = event_kind::RUN_RECORD_KINDS.map(str::to_owned);
+        let kinds = match record.engine {
+            SessionEngine::Core => event_kind::RUN_RECORD_KINDS.as_slice(),
+            SessionEngine::External => harness::external::kind::RUN_RECORD_KINDS,
+        };
         let mut entries = Vec::new();
         for segment in self.resolve_segments(&request.session_id, through).await? {
             let rows = sqlx::query(
@@ -1270,7 +1262,7 @@ impl SessionStore for PgStore {
             .bind(segment.session_id.as_str())
             .bind(u64_to_i64(segment.after, "run record read seq")?)
             .bind(u64_to_i64(segment.through, "run record read seq")?)
-            .bind(kinds.as_slice())
+            .bind(kinds)
             .bind(u64_to_i64(run_ids.start, "run record read run id")?)
             .bind(u64_to_i64(run_ids.end, "run record read run id")?)
             .fetch_all(&self.pool)
@@ -1281,6 +1273,26 @@ impl SessionStore for PgStore {
             }
         }
         Ok(entries)
+    }
+
+    async fn external_run_submission(
+        &self,
+        session_id: &SessionId,
+        submission_id: &harness::SubmissionId,
+    ) -> Result<Option<StoredSessionEntry>, SessionStoreError> {
+        self.load_session_required(session_id).await?;
+        let row = sqlx::query(
+            "SELECT entry_json FROM session_events WHERE universe_id=$1 AND session_id=$2
+            AND event_kind='lightspeed.external.run.accepted'
+            AND entry_json #>> '{event,payload,submission_id}' = $3 ORDER BY seq LIMIT 1",
+        )
+        .bind(self.config.universe_id)
+        .bind(session_id.as_str())
+        .bind(submission_id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|error| session_sql_error("find external run by submission", error))?;
+        row.as_ref().map(session_entry_from_row).transpose()
     }
 
     async fn read_range(
@@ -1611,7 +1623,20 @@ fn session_record_from_row(
     let head = session_position_from_i64(head_seq)?;
     let origin = session_origin_from_row(row)?;
 
+    let engine = match row
+        .try_get::<&str, _>("engine")
+        .map_err(|e| session_sql_error("decode session engine", e))?
+    {
+        "core" => SessionEngine::Core,
+        "external" => SessionEngine::External,
+        other => {
+            return Err(SessionStoreError::Store {
+                message: format!("unknown session engine {other}"),
+            });
+        }
+    };
     Ok(SessionRecord {
+        engine,
         revision: i64_to_u64(
             row.try_get("revision")
                 .map_err(|e| session_sql_error("decode revision", e))?,
@@ -1872,6 +1897,7 @@ async fn append_events_in_tx(
     let mut committed = Vec::with_capacity(events.len());
     let mut embedded = EmbeddedBlobRefs::default();
     for event in events {
+        record.engine.validate_event(&event)?;
         let next_seq = EventSeq::new(
             record
                 .head

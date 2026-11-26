@@ -225,7 +225,9 @@ impl From<AgentApiError> for Failure {
             | AgentApiErrorKind::ModelDefaultUnset
             | AgentApiErrorKind::SessionBootstrapFailed
             | AgentApiErrorKind::SessionExecutionStopped => StatusCode::CONFLICT,
-            AgentApiErrorKind::Rejected => StatusCode::UNPROCESSABLE_ENTITY,
+            AgentApiErrorKind::Rejected | AgentApiErrorKind::SessionCapabilityUnavailable => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
             AgentApiErrorKind::Unauthenticated => StatusCode::UNAUTHORIZED,
             AgentApiErrorKind::Forbidden => StatusCode::FORBIDDEN,
             AgentApiErrorKind::AudioBlobTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
