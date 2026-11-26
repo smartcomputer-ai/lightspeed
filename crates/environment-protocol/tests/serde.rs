@@ -8,6 +8,7 @@ use environment_protocol::{
         template::ListTemplatesResponse,
     },
     data::{
+        agent::StartAgentParams,
         exec::{ExecInput, ExitStatus, GapReason, OutputPage},
         handshake::{DataCapabilities, InitializeParams, InitializeResponse},
         job::{JobDependency, JobReadEntry, JobStatus, ReadJobsResponse, StartJobsParams},
@@ -35,7 +36,7 @@ fn decode<T: DeserializeOwned>(value: &Value) -> T {
 
 #[test]
 fn data_and_controller_versions_are_independent() {
-    assert_eq!(ENVD_PROTOCOL_VERSION, 5);
+    assert_eq!(ENVD_PROTOCOL_VERSION, 6);
     assert_eq!(CONTROLLER_PROTOCOL_VERSION, 4);
 }
 
@@ -94,6 +95,12 @@ fn windows_lifecycle_requires_matching_paths_tree_and_grace() {
     assert_eq!(response.validate_platform(), Err(PlatformError::Lifecycle));
     response.limits.process.terminate_grace_ms = 0;
     response.limits.job.cancel_grace_ms = 0;
+    assert_eq!(response.validate_platform(), Err(PlatformError::Lifecycle));
+    let agent = response.capabilities.agent.as_mut().unwrap();
+    agent.tree = ProcessTree::WindowsJobObject;
+    agent.termination = TerminationMode::ImmediateKill;
+    assert_eq!(response.validate_platform(), Err(PlatformError::Lifecycle));
+    response.limits.agent.as_mut().unwrap().stop_grace_ms = 0;
     response.validate_platform().unwrap();
     let encoded = serde_json::to_value(&response).unwrap();
     assert_eq!(encoded["capabilities"]["process"]["interrupt"], json!({}));
@@ -102,6 +109,57 @@ fn windows_lifecycle_requires_matching_paths_tree_and_grace() {
     assert_eq!(decoded, response);
     let native_code: ExitStatus = decode(&json!({"kind": "code", "code": -1073741819}));
     assert_eq!(native_code, ExitStatus::Code { code: -1073741819 });
+}
+
+#[test]
+fn initialize_requires_unambiguous_agent_ids_and_matching_limits() {
+    use environment_protocol::data::platform::PlatformError;
+
+    let mut response: InitializeResponse = decode(&fixture("data/initialize.json")["response"]);
+    let agent = response.capabilities.agent.as_mut().unwrap();
+    let duplicate = agent.agents[0].clone();
+    agent.agents.push(duplicate.clone());
+    assert_eq!(
+        response.validate_platform(),
+        Err(PlatformError::DuplicateAgent(duplicate.agent_id))
+    );
+    let advertised = response.capabilities.agent.take();
+    assert_eq!(
+        response.validate_platform(),
+        Err(PlatformError::AgentLimitsPresence)
+    );
+    response.limits.agent = None;
+    response.validate_platform().unwrap();
+    response.capabilities.agent = advertised;
+    assert_eq!(
+        response.validate_platform(),
+        Err(PlatformError::AgentLimitsPresence)
+    );
+}
+
+#[test]
+fn initialize_requires_a_readable_largest_message() {
+    use environment_protocol::data::platform::PlatformError;
+
+    let mut wire = fixture("data/initialize.json")["response"].clone();
+    let valid = wire["limits"]["agent"].clone();
+    let message = valid["maxMessageBytes"].as_u64().unwrap();
+    for (field, value) in [
+        ("maxReadEntries", 0),
+        ("maxMessageBytes", 0),
+        ("maxReadBytes", message - 1),
+        ("maxUnacknowledgedBytes", message),
+        ("maxStderrBytes", u64::MAX),
+    ] {
+        wire["limits"]["agent"] = valid.clone();
+        wire["limits"]["agent"][field] = json!(value);
+        let response: InitializeResponse = decode(&wire);
+        assert_eq!(
+            response.validate_platform(),
+            Err(PlatformError::AgentJournalLimits),
+            "{field}"
+        );
+    }
 }
 
 #[test]
@@ -257,4 +315,22 @@ fn errors_carry_typed_data() {
     ));
     assert!(!error.is_retryable());
     assert_eq!(ProcessRead::NAME, "process/read");
+}
+
+#[test]
+fn agent_start_only_selects_an_environment_defined_command() {
+    let start = fixture("data/agent.start.json")["params"].clone();
+    for (field, value) in [
+        ("command", json!({"argv": ["other-agent"]})),
+        ("argv", json!(["other-agent"])),
+        ("env", json!({"AGENT_HOME": "/other"})),
+        ("secretEnv", json!({"TOKEN": "placeholder"})),
+    ] {
+        let mut override_start = start.clone();
+        override_start[field] = value;
+        assert!(
+            serde_json::from_value::<StartAgentParams>(override_start).is_err(),
+            "agent/start accepted a launch definition override through {field}"
+        );
+    }
 }

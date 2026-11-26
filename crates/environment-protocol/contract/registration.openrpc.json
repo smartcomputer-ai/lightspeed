@@ -123,6 +123,11 @@
             "type": "string"
           },
           {
+            "const": "agent",
+            "description": "The `agent` family of supervised, journaled processes.",
+            "type": "string"
+          },
+          {
             "const": "power",
             "description": "The controller's `power` capability.",
             "type": "string"
@@ -723,6 +728,11 @@
         "description": "Why a handle, path or identity was not found.",
         "oneOf": [
           {
+            "const": "unknownAgent",
+            "description": "No launch definition on this environment has the requested `agentId`.",
+            "type": "string"
+          },
+          {
             "const": "expired",
             "description": "Its retention window ended; a tombstone remembers it.",
             "type": "string"
@@ -870,8 +880,13 @@
             "type": "string"
           },
           {
+            "const": "agentInstanceIdInUse",
+            "description": "An `agent/start` with different input already reserved this `instanceId`.",
+            "type": "string"
+          },
+          {
             "const": "operationIdInUse",
-            "description": "A transfer `operationId` is in use for different input.",
+            "description": "A transfer or agent send already reserved this `operationId` for different input.",
             "type": "string"
           },
           {
@@ -1090,9 +1105,9 @@
     }
   },
   "info": {
-    "description": "JSON-RPC 2.0 over WebSocket text frames of at most 16777216 bytes. Exact-match protocolVersion 5. Errors carry code, message and data.kind; see x-lightspeed-error-kinds.",
+    "description": "JSON-RPC 2.0 over WebSocket text frames of at most 16777216 bytes. Exact-match protocolVersion 6. Errors carry code, message and data.kind; see x-lightspeed-error-kinds.",
     "title": "Lightspeed environment registration channel",
-    "version": "5"
+    "version": "6"
   },
   "methods": [
     {

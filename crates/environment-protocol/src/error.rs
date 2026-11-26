@@ -175,6 +175,8 @@ impl fmt::Display for ProtocolErrorKind {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub enum NotFoundReason {
+    /// No launch definition on this environment has the requested `agentId`.
+    UnknownAgent,
     /// Its retention window ended; a tombstone remembers it.
     Expired,
     /// It belonged to an earlier daemon instance (see `daemonInstanceId`).
@@ -220,7 +222,9 @@ pub enum PreconditionReason {
     /// A job id is in use by a job with another `requestId` or spec; choose
     /// a new job id.
     JobIdInUse,
-    /// A transfer `operationId` is in use for different input.
+    /// An `agent/start` with different input already reserved this `instanceId`.
+    AgentInstanceIdInUse,
+    /// A transfer or agent send already reserved this `operationId` for different input.
     OperationIdInUse,
     /// The transfer action is not valid in the operation's current phase.
     TransferPhase,
@@ -306,6 +310,8 @@ pub enum Capability {
     ProcessPty,
     /// The `job` family.
     Job,
+    /// The `agent` family of supervised, journaled processes.
+    Agent,
     /// The controller's `power` capability.
     Power,
     /// The controller's `ingress` capability.

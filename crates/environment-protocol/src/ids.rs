@@ -201,6 +201,26 @@ macro_rules! protocol_id {
 }
 
 protocol_id!(
+    /// `agentId`: an operator-configured agent on one environment.
+    AgentId,
+    general
+);
+protocol_id!(
+    /// `driver`: the runtime driver for an agent's stdio protocol.
+    AgentDriverId,
+    general
+);
+protocol_id!(
+    /// `instanceId`: caller-chosen identity of one launch and its journal.
+    AgentInstanceId,
+    general
+);
+protocol_id!(
+    /// `operationId` of one `agent/send`, scoped to its instance.
+    AgentOperationId,
+    general
+);
+protocol_id!(
     /// `processId`: caller-chosen handle of a process on one daemon.
     ProcessId,
     general

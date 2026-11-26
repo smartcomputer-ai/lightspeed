@@ -227,6 +227,7 @@ impl DaemonRuntime {
             idle_for_ms,
             running_process_count,
             running_job_count,
+            running_agent_count: 0,
             leftover_process_group_count,
         }
     }
@@ -341,6 +342,8 @@ fn data_capabilities(config: &DaemonConfig) -> DataCapabilities {
             termination,
         }),
         job: Some(JobCapabilities { tree, termination }),
+        // Advertise agent launches only once the durable journal is implemented.
+        agent: None,
     }
 }
 
@@ -355,6 +358,7 @@ pub fn data_limits() -> DataLimits {
     DataLimits {
         max_concurrent_requests: 32,
         max_wait_ms: 1_800_000,
+        agent: None,
         process: ProcessLimits {
             max_read_bytes: 4 * MIB,
             max_retained_output_bytes: MIB,
@@ -418,6 +422,7 @@ fn capability_name(capability: Capability) -> &'static str {
         Capability::Process => "the process family",
         Capability::ProcessPty => "process PTYs",
         Capability::Job => "the job family",
+        Capability::Agent => "the agent family",
         Capability::Power => "power control",
         Capability::Ingress => "ingress",
     }

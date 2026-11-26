@@ -1,6 +1,8 @@
 //! The data plane: one envd serving one environment's filesystem,
-//! processes and jobs. The runtime is the client; envd is the server.
+//! processes, jobs and configured agents. The runtime is the client; envd is
+//! the server.
 
+pub mod agent;
 pub mod exec;
 pub mod fs;
 pub mod handshake;

@@ -4,15 +4,19 @@ use std::{sync::Arc, time::Duration};
 
 use environment_protocol::{
     ENVD_PROTOCOL_VERSION,
-    data::handshake::{InitializeParams, InitializeResponse},
+    data::{
+        agent::{ReadAgentParams, ReadAgentResponse},
+        handshake::{InitializeParams, InitializeResponse},
+    },
     handshake::Plane,
     jsonrpc::{Request, Response},
     manifest::{
-        DataInitialize, EnvGetIdle, FsCreateDirectory, FsGetMetadata, FsGlobFiles, FsReadDirectory,
-        FsReadFile, FsRemove, FsRename, FsScan, FsSearchText, FsWriteFile, JobCancel, JobRead,
-        JobStart, ProcessRead, ProcessStart, ProcessTerminate, ProcessWrite, RequestMethod,
-        TransferAbort, TransferAdvance, TransferAppend, TransferBegin, TransferCommit,
-        TransferGetStatus, TransferListMissing, TransferRead, TransferReadInventory, TransferWrite,
+        AgentRead, AgentSend, AgentStart, AgentStop, DataInitialize, EnvGetIdle, FsCreateDirectory,
+        FsGetMetadata, FsGlobFiles, FsReadDirectory, FsReadFile, FsRemove, FsRename, FsScan,
+        FsSearchText, FsWriteFile, JobCancel, JobRead, JobStart, ProcessRead, ProcessStart,
+        ProcessTerminate, ProcessWrite, RequestMethod, TransferAbort, TransferAdvance,
+        TransferAppend, TransferBegin, TransferCommit, TransferGetStatus, TransferListMissing,
+        TransferRead, TransferReadInventory, TransferWrite,
     },
 };
 use futures_util::future::BoxFuture;
@@ -187,6 +191,26 @@ impl DataClient {
         self.inner.connection.is_closed()
     }
 
+    /// `agent/read`. Verifies that the page covers the requested cursor and
+    /// respects the journal limits advertised at initialization.
+    pub async fn read_agent(
+        &self,
+        params: &ReadAgentParams,
+    ) -> Result<ReadAgentResponse, ClientError> {
+        let page = self.call::<AgentRead>(params).await?;
+        let limits = self
+            .initialize_response()
+            .limits
+            .agent
+            .as_ref()
+            .ok_or_else(|| {
+                ClientError::Decode("agent/read succeeded without advertised agent limits".into())
+            })?;
+        page.validate_for(params, limits)
+            .map_err(|error| ClientError::Decode(error.to_string()))?;
+        Ok(page)
+    }
+
     typed_calls! {
         /// `env/getIdle`.
         get_idle => EnvGetIdle;
@@ -244,6 +268,12 @@ impl DataClient {
         read_jobs => JobRead;
         /// `job/cancel`.
         cancel_jobs => JobCancel;
+        /// `agent/start`.
+        start_agent => AgentStart;
+        /// `agent/send`.
+        send_agent => AgentSend;
+        /// `agent/stop`.
+        stop_agent => AgentStop;
     }
 }
 

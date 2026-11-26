@@ -30,9 +30,8 @@
 //!   to clone.
 //! - **Cancel-safe.** A call whose future is dropped, or whose deadline
 //!   passes, is forgotten; its late response is discarded. On the data
-//!   plane an abandoned abortable call (`process/read`, `job/read`,
-//!   `fs/searchText`, `fs/globFiles`, `fs/scan`) is also sent
-//!   `$/cancelRequest`.
+//!   plane the client also sends `$/cancelRequest` for methods marked
+//!   abortable in the [manifest](environment_protocol::manifest).
 //! - **Deadlines.** [`ConnectOptions`] bounds connect and `initialize`
 //!   (10 s each by default) and can set a default deadline for every call;
 //!   `call_with_timeout` overrides it per call.

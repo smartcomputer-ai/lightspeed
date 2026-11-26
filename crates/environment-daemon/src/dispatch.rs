@@ -285,6 +285,7 @@ pub(crate) fn has_capability(
             .as_ref()
             .is_some_and(|process| process.pty),
         Capability::Job => capabilities.job.is_some(),
+        Capability::Agent => capabilities.agent.is_some(),
         Capability::Power | Capability::Ingress => false,
     }
 }

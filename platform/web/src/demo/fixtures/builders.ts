@@ -495,7 +495,7 @@ export function displayStatus(environment: Omit<Environment, "status">): Environ
   }
 }
 
-const DEMO_DAEMON = { version: "0.1.0", protocolVersion: 5 };
+const DEMO_DAEMON = { version: "0.1.0", protocolVersion: 6 };
 
 interface EnvironmentInit {
   environmentId: string;

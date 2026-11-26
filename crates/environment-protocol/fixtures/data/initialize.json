@@ -1,13 +1,13 @@
 {
   "params": {
-    "protocolVersion": 5,
+    "protocolVersion": 6,
     "clientInfo": {
       "name": "lightspeed-runtime",
       "version": "0.5.0"
     }
   },
   "response": {
-    "protocolVersion": 5,
+    "protocolVersion": 6,
     "plane": "data",
     "daemonInstanceId": "envd_01jb8x7k2m",
     "serverInfo": {
@@ -38,6 +38,13 @@
       "job": {
         "tree": "posixProcessGroup",
         "termination": "gracefulThenKill"
+      },
+      "agent": {
+        "agents": [
+          {"agentId": "opencode", "displayName": "OpenCode", "driver": "acp"}
+        ],
+        "tree": "posixProcessGroup",
+        "termination": "gracefulThenKill"
       }
     },
     "limits": {
@@ -58,6 +65,14 @@
         "maxRetainedOutputBytes": 2097152,
         "recordRetentionMs": 604800000,
         "cancelGraceMs": 5000
+      },
+      "agent": {
+        "maxMessageBytes": 1048576,
+        "maxReadEntries": 256,
+        "maxReadBytes": 4194304,
+        "maxUnacknowledgedBytes": 1073741824,
+        "maxStderrBytes": 65536,
+        "stopGraceMs": 5000
       },
       "filesystem": {
         "maxReadFileBytes": 8388608,
@@ -102,11 +117,11 @@
   },
   "error": {
     "code": -32005,
-    "message": "protocol version 4 is not supported; this peer speaks 5",
+    "message": "protocol version 5 is not supported; this peer speaks 6",
     "data": {
       "kind": "versionMismatch",
-      "expected": 5,
-      "received": 4
+      "expected": 6,
+      "received": 5
     }
   }
 }

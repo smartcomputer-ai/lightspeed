@@ -181,6 +181,149 @@ fn read_params() -> ReadProcessParams {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn advertised_agent_accepts_a_send_during_a_journal_read() {
+    use environment_protocol::{
+        data::agent::{
+            AgentInstanceState, AgentJournalEntry, AgentMessage, AgentSendOutcome, ReadAgentParams,
+            SendAgentParams, StartAgentParams, StopAgentParams,
+        },
+        ids::{AgentInstanceId, AgentOperationId},
+    };
+
+    let url = server(|mut socket| async move {
+        answer_initialize(&mut socket, fixture("data")).await;
+        let start = next_request(&mut socket).await.expect("start");
+        assert_eq!(start.method, "agent/start");
+        assert_eq!(
+            start.params,
+            json!({"agentId": "opencode", "instanceId": "instance-1", "cwd": "/workspace"})
+        );
+        let running = json!({"kind": "running"});
+        send(
+            &mut socket,
+            Response::success(start.id, &json!({"state": running})),
+        )
+        .await;
+
+        let read = next_request(&mut socket).await.expect("read");
+        assert_eq!(read.method, "agent/read");
+        assert_eq!(read.params["instanceId"], "instance-1");
+        assert_eq!(read.params["after"], 0);
+        let write = next_request(&mut socket)
+            .await
+            .expect("send while read waits");
+        assert_eq!(write.method, "agent/send");
+        assert_eq!(
+            write.params,
+            json!({"instanceId": "instance-1", "operationId": "op-1", "data": "e30="})
+        );
+        send(
+            &mut socket,
+            Response::success(write.id, &json!({"outcome": "written"})),
+        )
+        .await;
+        let page = json!({
+            "entries": [{"kind": "message", "seq": 1, "data": "e30="}],
+            "next": 1, "end": 1, "state": running
+        });
+        send(&mut socket, Response::success(read.id, &page)).await;
+
+        let stop = next_request(&mut socket).await.expect("stop");
+        assert_eq!(stop.method, "agent/stop");
+        assert_eq!(stop.params, json!({"instanceId": "instance-1"}));
+        send(
+            &mut socket,
+            Response::success(stop.id, &json!({"state": {"kind": "stopped"}})),
+        )
+        .await;
+        while socket.next().await.is_some() {}
+    })
+    .await;
+    let (client, initialized) = DataClient::connect_initialized(
+        &url,
+        options().with_request_timeout(Duration::from_secs(5)),
+    )
+    .await
+    .expect("connect");
+    let agent = initialized
+        .capabilities
+        .agent
+        .as_ref()
+        .expect("advertised agents")
+        .agents
+        .iter()
+        .find(|agent| agent.agent_id.as_str() == "opencode")
+        .expect("OpenCode");
+    assert_eq!(agent.driver.as_str(), "acp");
+    let instance_id = AgentInstanceId::new("instance-1").unwrap();
+    let started = client
+        .start_agent(&StartAgentParams {
+            agent_id: agent.agent_id.clone(),
+            instance_id: instance_id.clone(),
+            cwd: Some(initialized.default_cwd),
+        })
+        .await
+        .expect("started");
+    assert_eq!(started.state, AgentInstanceState::Running {});
+
+    let read = ReadAgentParams {
+        instance_id: instance_id.clone(),
+        after: 0,
+        ack: None,
+        max_entries: 8,
+        wait_ms: 5_000,
+        stderr_tail_bytes: 0,
+    };
+    let data = AgentMessage::new(ByteChunk::new(b"{}")).unwrap();
+    let write = SendAgentParams {
+        instance_id: instance_id.clone(),
+        operation_id: AgentOperationId::new("op-1").unwrap(),
+        data: data.clone(),
+    };
+    let (page, sent) = tokio::join!(biased; client.read_agent(&read), client.send_agent(&write));
+    assert_eq!(sent.expect("written").outcome, AgentSendOutcome::Written);
+    let page = page.expect("journal page");
+    assert_eq!(page.entries, [AgentJournalEntry::Message { seq: 1, data }]);
+    assert_eq!((page.next, page.end), (1, 1));
+    let stopped = client
+        .stop_agent(&StopAgentParams { instance_id })
+        .await
+        .expect("stopped");
+    assert_eq!(stopped.state, AgentInstanceState::Stopped {});
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_journal_page_cannot_advance_past_unreported_messages() {
+    use environment_protocol::{data::agent::ReadAgentParams, ids::AgentInstanceId};
+
+    let client = DataClient::in_process(
+        serde_json::from_value(fixture("data")).expect("initialize"),
+        |request| {
+            Box::pin(async move {
+                assert_eq!(request.method, "agent/read");
+                Ok(Response::success(
+                    request.id,
+                    &json!({
+                        "state": {"kind": "running"}, "entries": [], "next": 2, "end": 2
+                    }),
+                ))
+            })
+        },
+    );
+    let result = client
+        .read_agent(&ReadAgentParams {
+            instance_id: AgentInstanceId::new("instance-1").unwrap(),
+            after: 0,
+            ack: None,
+            max_entries: 1,
+            wait_ms: 0,
+            stderr_tail_bytes: 0,
+        })
+        .await;
+    assert!(matches!(result, Err(ClientError::Decode(_))), "{result:?}");
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn connect_initialized_returns_the_handshake_and_close_sends_a_close_frame() {
     let (saw_close, mut closed) = mpsc::unbounded_channel();
     let url = server(move |mut socket| async move {

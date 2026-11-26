@@ -1,0 +1,9 @@
+{
+  "params": {"instanceId": "inst-1"},
+  "response": {"state": {"kind": "stopped"}},
+  "error": {
+    "code": -32006,
+    "message": "agent supervision is unavailable",
+    "data": {"kind": "capabilityUnavailable", "capability": "agent"}
+  }
+}

@@ -133,6 +133,69 @@ async fn envd_passes_the_data_conformance_suite() {
     }
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn daemon_without_agent_support_refuses_all_agent_methods() {
+    use environment_protocol::{
+        bytes::ByteChunk,
+        data::{
+            agent::{
+                AgentMessage, ReadAgentParams, SendAgentParams, StartAgentParams, StopAgentParams,
+            },
+            idle::GetIdleParams,
+        },
+        error::{Capability, ErrorData},
+        ids::{AgentId, AgentInstanceId, AgentOperationId},
+    };
+
+    let daemon = Daemon::start().await;
+    let client = &daemon.client;
+    assert!(client.initialize_response().capabilities.agent.is_none());
+    let instance_id = AgentInstanceId::new("instance-1").unwrap();
+    let errors = [
+        client
+            .start_agent(&StartAgentParams {
+                agent_id: AgentId::new("opencode").unwrap(),
+                instance_id: instance_id.clone(),
+                cwd: Some(daemon.path("")),
+            })
+            .await
+            .unwrap_err(),
+        client
+            .send_agent(&SendAgentParams {
+                instance_id: instance_id.clone(),
+                operation_id: AgentOperationId::new("op-1").unwrap(),
+                data: AgentMessage::new(ByteChunk::new(b"{}")).unwrap(),
+            })
+            .await
+            .unwrap_err(),
+        client
+            .read_agent(&ReadAgentParams {
+                instance_id: instance_id.clone(),
+                after: 0,
+                ack: None,
+                max_entries: 1,
+                wait_ms: 0,
+                stderr_tail_bytes: 0,
+            })
+            .await
+            .unwrap_err(),
+        client
+            .stop_agent(&StopAgentParams { instance_id })
+            .await
+            .unwrap_err(),
+    ];
+    for error in errors {
+        assert_eq!(
+            error.protocol_error().expect("typed error").data,
+            ErrorData::CapabilityUnavailable {
+                capability: Capability::Agent
+            },
+        );
+    }
+    let idle = client.get_idle(&GetIdleParams {}).await.expect("idle");
+    assert_eq!(idle.running_agent_count, 0);
+}
+
 /// The actual model adapters edit, build and test in a native Windows cwd.
 /// This requires the Rust toolchain and MSVC build environment, like the suite.
 #[cfg(windows)]

@@ -70,6 +70,12 @@ pub enum PlatformError {
     EnvironmentPathConvention,
     #[error("execution capabilities or grace periods disagree with the platform")]
     Lifecycle,
+    #[error("agent capabilities and limits must be advertised together")]
+    AgentLimitsPresence,
+    #[error("agent journal limits cannot deliver a complete message within the advertised bounds")]
+    AgentJournalLimits,
+    #[error("duplicate environment agent id: {0}")]
+    DuplicateAgent(crate::ids::AgentId),
     #[error("shell installation is invalid for this platform: {0:?}")]
     InvalidShell(ShellKind),
     #[error("duplicate shell identity: {0:?}")]

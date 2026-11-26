@@ -26,6 +26,10 @@ use crate::{
         template::{ListTemplatesParams, ListTemplatesResponse},
     },
     data::{
+        agent::{
+            ReadAgentParams, ReadAgentResponse, SendAgentParams, SendAgentResponse,
+            StartAgentParams, StartAgentResponse, StopAgentParams, StopAgentResponse,
+        },
         fs::{
             CreateDirectoryParams, CreateDirectoryResponse, GetMetadataParams, GetMetadataResponse,
             GlobFilesParams, GlobFilesResponse, ReadDirectoryParams, ReadDirectoryResponse,
@@ -119,6 +123,7 @@ pub enum Family {
     Transfer,
     Process,
     Job,
+    Agent,
     Template,
     Target,
     Ingress,
@@ -135,6 +140,7 @@ impl Family {
             Self::Transfer => "transfer",
             Self::Process => "process",
             Self::Job => "job",
+            Self::Agent => "agent",
             Self::Template => "template",
             Self::Target => "target",
             Self::Ingress => "ingress",
@@ -332,6 +338,7 @@ const FILESYSTEM: Option<Capability> = Some(Capability::Filesystem);
 const WRITE: Option<Capability> = Some(Capability::FilesystemWrite);
 const PROCESS: Option<Capability> = Some(Capability::Process);
 const JOB: Option<Capability> = Some(Capability::Job);
+const AGENT: Option<Capability> = Some(Capability::Agent);
 
 requests! {
     DataInitialize = "initialize" {
@@ -508,6 +515,30 @@ requests! {
         params: CancelJobsParams, response: CancelJobsResponse,
         summary: "Cancel jobs and optionally their dependents.",
     }
+    AgentStart = "agent/start" {
+        plane: Data, direction: ClientToServer, family: Agent, activity: USE,
+        capability: AGENT, abortable: false,
+        params: StartAgentParams, response: StartAgentResponse,
+        summary: "Start a configured agent under a caller-chosen instance id, or replay an identical start.",
+    }
+    AgentSend = "agent/send" {
+        plane: Data, direction: ClientToServer, family: Agent, activity: USE,
+        capability: AGENT, abortable: false,
+        params: SendAgentParams, response: SendAgentResponse,
+        summary: "Send one line to the agent or recover its delivery outcome by operation id.",
+    }
+    AgentRead = "agent/read" {
+        plane: Data, direction: ClientToServer, family: Agent, activity: OBSERVATION,
+        capability: AGENT, abortable: true,
+        params: ReadAgentParams, response: ReadAgentResponse,
+        summary: "Read journal entries after a sequence number, optionally acknowledging a committed prefix.",
+    }
+    AgentStop = "agent/stop" {
+        plane: Data, direction: ClientToServer, family: Agent, activity: USE,
+        capability: AGENT, abortable: false,
+        params: StopAgentParams, response: StopAgentResponse,
+        summary: "Stop the instance's process tree and keep its journal available to drain.",
+    }
     ControllerInitialize = "initialize" {
         plane: Controller, direction: ClientToServer, family: Handshake, activity: None,
         capability: None, abortable: false,
@@ -641,5 +672,20 @@ mod tests {
             find(Plane::Data, FsScan::NAME).unwrap().activity,
             Some(Activity::Observation)
         );
+    }
+
+    #[test]
+    fn polling_the_agent_journal_can_be_aborted_and_does_not_wake_an_idle_environment() {
+        for (name, activity, abortable) in [
+            (AgentStart::NAME, Activity::Use, false),
+            (AgentSend::NAME, Activity::Use, false),
+            (AgentRead::NAME, Activity::Observation, true),
+            (AgentStop::NAME, Activity::Use, false),
+        ] {
+            let spec = find(Plane::Data, name).expect("data method");
+            assert_eq!(spec.capability, Some(Capability::Agent), "{name}");
+            assert_eq!(spec.activity, Some(activity), "{name}");
+            assert_eq!(spec.abortable, abortable, "{name}");
+        }
     }
 }

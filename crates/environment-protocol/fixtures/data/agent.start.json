@@ -1,0 +1,15 @@
+{
+  "params": {
+    "agentId": "opencode",
+    "instanceId": "inst-1",
+    "cwd": "/workspace"
+  },
+  "response": {
+    "state": {"kind": "running"}
+  },
+  "error": {
+    "code": -32007,
+    "message": "instance id inst-1 was reserved with different start parameters",
+    "data": {"kind": "failedPrecondition", "reason": "agentInstanceIdInUse"}
+  }
+}

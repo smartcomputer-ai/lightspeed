@@ -18,11 +18,11 @@ The protocol has three planes. Each runs over its own WebSocket connection.
 
 | Plane | Client (dials) | Server | Version number | Purpose |
 | --- | --- | --- | --- | --- |
-| Data | The Lightspeed runtime | `lightspeed-envd` in the environment | `ENVD_PROTOCOL_VERSION` | Filesystem, transfer, process, and job operations in one environment. |
+| Data | The Lightspeed runtime | `lightspeed-envd` in the environment | `ENVD_PROTOCOL_VERSION` | Filesystem, transfer, process, job, and agent operations in one environment. |
 | Controller | The Lightspeed runtime | A provider controller | `CONTROLLER_PROTOCOL_VERSION` | Create, observe, power, and close the provider's targets. |
 | Registration | `lightspeed-envd` | The Lightspeed environment gateway | `ENVD_PROTOCOL_VERSION` | Admit an outbound daemon and ask it for reverse-dialed data streams. |
 
-Data and registration currently use `5`; the controller uses `4`. They are
+Data and registration currently use `6`. The controller uses `4`. They are
 matched exactly. A peer that states any other number is refused with
 `versionMismatch`. There are no version
 ranges and no negotiation. A change to a plane's wire shape, or to the meaning
@@ -211,9 +211,9 @@ Reasons by kind:
 | Kind | Reasons |
 | --- | --- |
 | `permissionDenied` | `outsideRoot`, `daemonState`, `filePermission`, `invalidSignature`, `invalidRegistrationKey`, `registrationKeyRevoked` |
-| `notFound` | `expired` (the handle was evicted), `daemonRestarted` (the handle belongs to an earlier daemon instance), `unknownDaemon` |
-| `capabilityUnavailable` | `filesystem`, `filesystemWrite`, `process`, `processPty`, `job`, `power`, `ingress` |
-| `failedPrecondition` | `inputClosed`, `ifMatchFailed`, `createCondition`, `notEmpty`, `isDirectory`, `notDirectory`, `notRegularFile`, `symlinkLoop`, `symlinkRejected`, `filesystemRoot`, `crossDevice`, `noSpace`, `jobIdInUse`, `operationIdInUse`, `transferPhase`, `transferOffset`, `digestMismatch`, `environmentClosed`, `identityInUse`, `ownerMismatch`, `templateDeprecated`, `ingressUnsupported`, `targetNotActive` |
+| `notFound` | `expired` (the handle was evicted), `daemonRestarted` (the handle belongs to an earlier daemon instance), `unknownDaemon`, `unknownAgent` (the environment has no such launch definition) |
+| `capabilityUnavailable` | `filesystem`, `filesystemWrite`, `process`, `processPty`, `job`, `agent`, `power`, `ingress` |
+| `failedPrecondition` | `inputClosed`, `ifMatchFailed`, `createCondition`, `notEmpty`, `isDirectory`, `notDirectory`, `notRegularFile`, `symlinkLoop`, `symlinkRejected`, `filesystemRoot`, `crossDevice`, `noSpace`, `jobIdInUse`, `agentInstanceIdInUse`, `operationIdInUse`, `transferPhase`, `transferOffset`, `digestMismatch`, `environmentClosed`, `identityInUse`, `ownerMismatch`, `templateDeprecated`, `ingressUnsupported`, `targetNotActive` |
 | `busy` | `requestLimit`, `transferCapacity`, `rateLimited`, `capacityExhausted` |
 | `aborted` | `cancelled`, `sourceChanged` |
 
@@ -438,8 +438,8 @@ channel to the guest and applies the most escalated stage whose threshold
 `idleForMs` has reached and whose power state the template supports; `close`
 always qualifies. The protocol crate's
 [`IdlePolicy::due_action`](../../../crates/environment-protocol/src/idle.rs)
-implements that rule. Running processes, running jobs, and leftover process
-groups hold `idleForMs` at zero, so they keep the target awake.
+implements that rule. Running processes, jobs, agent instances, and leftover
+process groups hold `idleForMs` at zero, so they keep the target awake.
 
 ### Data routes
 
@@ -501,7 +501,7 @@ provider:
 2. wakes a powered-down target when its data route is dialed, holding the
    upgrade at most 5 seconds before it answers a typed refusal;
 3. decides idleness from the daemon's `env/getIdle`, so running processes,
-   jobs, and leftover process groups keep the target awake;
+   jobs, agent instances, and leftover process groups keep the target awake.
 4. never powers a target down while it relays a data connection to it;
 5. reports `closed`, or `notFound` from `target/get`, for a target it
    removed on its own, such as by a lifetime limit or an idle
@@ -561,7 +561,7 @@ The response carries `protocolVersion`, `plane: data`, `serverInfo`, and:
 | --- | --- |
 | `daemonInstanceId` | Random per daemon start. A different value than on an earlier connection means the daemon restarted and the earlier instance's process handles are gone. |
 | `capabilities` | Capability families (below). |
-| `limits` | The daemon's ceilings: `maxConcurrentRequests`, `maxWaitMs`, and per-family `process`, `job`, and `filesystem` limits. |
+| `limits` | `maxConcurrentRequests`, `maxWaitMs`, and per-family ceilings. `limits.agent` is present exactly when `capabilities.agent` is present. |
 | `defaultCwd` | The daemon's working directory, the default `cwd` of commands. |
 | `homeDirectory` | The home directory of the user commands run as, when it lies inside the filesystem root. |
 
@@ -578,7 +578,7 @@ any side effect.
 | Method | Counts as use | Abortable | Needs | Purpose |
 | --- | --- | --- | --- | --- |
 | `initialize` | No | | | Handshake. |
-| `env/getIdle` | No | | | `idleForMs` since the last use, 0 while any process root or job runs or any leftover process group has live members, and diagnostic counts. |
+| `env/getIdle` | No | | | `idleForMs` since the last use, zero while a process root, job, agent instance, or leftover process group is running. Includes diagnostic counts. |
 | `$/cancelRequest` | No | | | Notification: abort a pending abortable request. |
 | `fs/readFile` | Yes | | `filesystem` | Read at most `maxBytes` of a regular file from `offset`. |
 | `fs/writeFile` | Yes | | `filesystem.write` | Write a file atomically, with `create`, `ifMatch`, and `executable`; answers the new `version`. |
@@ -596,15 +596,50 @@ any side effect.
 | `process/write` | Yes | | `process` | Queue bytes for a pipe or PTY input. |
 | `process/terminate` | Yes | | `process` | Interrupt, terminate, or kill the owned group or job using the advertised mechanisms. |
 | `job/start` | Yes | | `job` | Start jobs, or replay an identical earlier start. |
-| `job/read` | Yes | Yes | `job` | Read jobs' summaries and output pages. |
+| `job/read` | No | Yes | `job` | Read jobs' summaries and output pages. |
 | `job/cancel` | Yes | | `job` | Cancel jobs and optionally their dependents. |
+| `agent/start` | Yes | | `agent` | Start an advertised agent in a working directory, or retrieve its existing state on retry. |
+| `agent/send` | Yes | | `agent` | Deliver a single line to stdin under an instance-scoped operation ID. |
+| `agent/read` | No | Yes | `agent` | Read sequenced stdout messages and optionally acknowledge a committed range. |
+| `agent/stop` | Yes | | `agent` | Stop the owned process tree. Its journal stays readable. |
 
 Methods that count as use reset the environment's idle clock. Handshakes,
 idle reports, cancellations, and scans do not, so discovery and a
 provider's idle policy can look at an environment without keeping it awake.
-The idle clock also restarts when the last running process, job, or
+The idle clock also restarts when the last running process, job, agent instance, or
 leftover process group ends: a service that a command started and left
 running keeps `idleForMs` at zero like running work.
+
+### Configured agents
+
+A daemon that serves `agent/*` advertises environment-local launch definitions in
+`capabilities.agent.agents`. Each descriptor contains a unique `agentId`, a
+`displayName`, and a `driver` such as `acp`. The environment operator installs the
+harness and configures its executable, arguments, and credentials locally.
+The bundled envd currently omits this capability and returns
+`capabilityUnavailable` for all four methods.
+
+To launch, a caller supplies the advertised `agentId`, a fresh `instanceId`, and
+an optional absolute `cwd`. Each instance ID identifies one process tree and its
+journal across connections. Repeating an identical start observes that instance.
+An unknown agent ID returns `notFound` with reason `unknownAgent`.
+
+Each `agent/send` carries the bytes of one line as padded base64. The daemon
+appends the framing LF. Retrying with the same operation ID and bytes returns
+the recorded outcome. `written` confirms a complete pipe write. Only the
+harness can confirm execution. If a crash leaves delivery uncertain, the
+daemon returns `unknown` and suppresses any repeat write.
+
+For `agent/read`, start at `after: 0` and use each page's `next` for the next
+read. Acknowledge sequences through `ack` only after durably importing them.
+The journal applies backpressure at `maxUnacknowledgedBytes`, and each
+acknowledgement frees space for new output. A run can continue for days as its
+reader keeps up. Gaps identify unavailable sequences explicitly. Stderr has a
+separate bounded diagnostic tail. The largest permitted stdout message and
+stderr tail together must fit a 12 MiB budget after base64 encoding. A live
+instance counts toward `runningAgentCount` even while waiting for input.
+After a daemon restart, a formerly live instance reports `interrupted` and
+the caller can drain its surviving journal.
 
 ### Paths and confinement
 

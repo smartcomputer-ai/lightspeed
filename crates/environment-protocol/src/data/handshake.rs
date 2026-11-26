@@ -6,9 +6,12 @@
 //! [`ENVD_PROTOCOL_VERSION`](crate::ENVD_PROTOCOL_VERSION) is
 //! `versionMismatch`. The connection stays open after all three.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    data::agent::{AgentCapabilities, AgentLimits},
     data::platform::{
         InterruptCapabilities, OperatingSystem, PlatformError, PlatformFacts, ProcessTree,
         TerminationMode,
@@ -87,6 +90,37 @@ impl InitializeResponse {
         {
             return Err(PlatformError::Lifecycle);
         }
+        match (&self.capabilities.agent, &self.limits.agent) {
+            (Some(agent), Some(limits)) => {
+                if agent.tree != expected_tree
+                    || (agent.termination == TerminationMode::ImmediateKill
+                        && limits.stop_grace_ms != 0)
+                {
+                    return Err(PlatformError::Lifecycle);
+                }
+                let mut ids = HashSet::new();
+                for descriptor in &agent.agents {
+                    if !ids.insert(&descriptor.agent_id) {
+                        return Err(PlatformError::DuplicateAgent(descriptor.agent_id.clone()));
+                    }
+                }
+                // One complete stdout line and the requested diagnostic tail must
+                // fit in a page, including their separate base64 padding.
+                let base64_bytes = |bytes: u64| bytes.div_ceil(3).saturating_mul(4);
+                if limits.max_message_bytes == 0
+                    || limits.max_read_entries == 0
+                    || limits.max_read_bytes < limits.max_message_bytes
+                    || limits.max_unacknowledged_bytes <= limits.max_message_bytes
+                    || base64_bytes(limits.max_message_bytes)
+                        .saturating_add(base64_bytes(limits.max_stderr_bytes))
+                        > crate::limits::MAX_RESULT_BYTES
+                {
+                    return Err(PlatformError::AgentJournalLimits);
+                }
+            }
+            (None, None) => {}
+            _ => return Err(PlatformError::AgentLimitsPresence),
+        }
         Ok(())
     }
 }
@@ -108,6 +142,9 @@ pub struct DataCapabilities {
     /// `job/*`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job: Option<JobCapabilities>,
+    /// `agent/*` and the launch definitions available on this environment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentCapabilities>,
 }
 
 /// The `filesystem` family: `fs/*`, with optional `transfer/*` support.
@@ -156,10 +193,13 @@ pub struct DataLimits {
     /// Requests in flight per connection before `busy`; at least
     /// [`MIN_CONCURRENT_REQUESTS`](crate::limits::MIN_CONCURRENT_REQUESTS).
     pub max_concurrent_requests: u32,
-    /// Largest `waitMs` of `process/read` and `job/read`.
+    /// Largest `waitMs` of `process/read`, `job/read`, and `agent/read`.
     pub max_wait_ms: u64,
     pub process: ProcessLimits,
     pub job: JobLimits,
+    /// Present exactly when the daemon advertises the `agent` capability.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentLimits>,
     pub filesystem: FilesystemLimits,
 }
 
