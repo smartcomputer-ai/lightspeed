@@ -24,6 +24,36 @@ beforeEach(() => {
 });
 afterEach(() => vi.useRealTimers());
 
+it("discovers an environment agent, starts it, and retains its reply on reopen", async () => {
+  const store = createDemoStore();
+  const universe = store.universeByHandle("software-factory")!;
+  const environment = [...universe.environments.values()].find((item) => item.status === "ready")!;
+  const app = createDemoRouter(store);
+  const base = `/api/ui/universes/${universe.universe.id}`;
+  const post = (path: string, body: unknown) => app.request(base + path, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  });
+  const catalog = await app.request(`${base}/environments/${environment.environmentId}/agents`);
+  expect(await catalog.json()).toEqual({ agents: [{ agentId: "echo", displayName: "Echo agent", driver: "acp" }] });
+  const engine = { type: "external", environmentId: environment.environmentId, agentId: "echo" };
+  expect((await post("/sessions", { engine: { ...engine, agentId: "missing" } })).status).toBe(400);
+  const started = await post("/sessions", { engine });
+  expect(started.status).toBe(200);
+  const session = await started.json();
+  expect(session).toMatchObject({ engine: "external", config: null, activeEnvironmentId: environment.environmentId });
+  const path = `/sessions/${session.id}`;
+  const sent = await post(path + "/messages", { text: "canary", submissionId: "first" });
+  expect(sent.status).toBe(200);
+  const { run } = await sent.json();
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(await (await app.request(base + path + "/runs/" + run.id)).json()).toMatchObject({ status: "completed", outputText: "canary" });
+  const history = await (await app.request(base + path + "/events")).json();
+  expect(history.events).toEqual(expect.arrayContaining([
+    expect.objectContaining({ kind: expect.objectContaining({ type: "externalSessionOpened", agentId: "echo" }) }),
+    expect.objectContaining({ kind: expect.objectContaining({ type: "externalUpdatesImported", text: ["canary"] }) }),
+  ]));
+});
+
 const reasoning = (session: SessionRecord) =>
   session.activeContext.entries.filter((entry) => entry.kind.type === "reasoningState").length;
 

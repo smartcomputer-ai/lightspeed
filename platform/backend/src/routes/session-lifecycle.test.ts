@@ -47,6 +47,25 @@ function fixture({ failMutation = false, purgedIds = ["s1", "child"] }: { failMu
   return { call, audits, operationCalls, operationParams };
 }
 
+it("launches the selected environment agent through the web endpoint", async () => {
+  const f = fixture();
+  const engine = { type: "external", environmentId: "devbox", agentId: "codex", cwd: "C:/work" };
+  const response = await f.call("/universes/universe/sessions", "POST", { engine });
+  expect(response.status).toBe(200);
+  expect(f.operationCalls).toContain("session/read");
+  expect(f.operationParams[f.operationCalls.indexOf("session/start")]).toEqual({ engine });
+});
+
+it("applies the session configuration gate to external launches from the web", async () => {
+  auth.role = "contributor";
+  const f = fixture();
+  const response = await f.call("/universes/universe/sessions", "POST", {
+    engine: { type: "external", environmentId: "devbox", agentId: "codex" },
+  });
+  expect(response.status).toBe(403);
+  expect(f.operationCalls).not.toContain("session/start");
+});
+
 it.each([false, true])("closes with force=%s without writing an audit record", async (force) => {
   const f = fixture();
   expect((await f.call("/universes/universe/sessions/s1/close", "POST", { force })).status).toBe(200);

@@ -18,6 +18,7 @@ import type {
   EnvironmentRegistrationKey,
 } from "@/api";
 import { displayStatus } from "../fixtures/builders";
+import { demoUniverseActions } from "../access";
 import type { DemoStore, UniverseState } from "../store";
 import { badRequest, conflict, notFound, readBody, universeFor } from "./common";
 
@@ -27,6 +28,17 @@ const ENVD_ENDPOINT = /^(wss?:\/\/|unix:\/\/\/)[^\s]+$/;
 const DEV_ENVD_ENDPOINT = "ws://127.0.0.1:19091";
 const DEMO_DAEMON = { version: "0.1.0", protocolVersion: 6 };
 const LIST_DEFAULT_LIMIT = 100;
+
+const demoAgent = { agentId: "echo", displayName: "Echo agent", driver: "acp" } as const;
+
+export function discoverDemoAgents(environment: Environment) {
+  const { source, status } = environment;
+  if (source.type === "provisioned" && (status === "paused" || status === "suspended" || status === "stopped")) {
+    source.observed = { phase: "active", power: "running", observedAtMs: Date.now() };
+    settle(environment);
+  }
+  return environment.status === "ready" ? [demoAgent] : null;
+}
 
 export interface ProvisionParams {
   requestId: string;
@@ -611,6 +623,16 @@ export function environmentRoutes(store: DemoStore): Hono {
   app.get("/:id/environments/hints", (c) => {
     if (!universeFor(store, c)) return notFound(c);
     return c.json({ devEnvdEndpoint: DEV_ENVD_ENDPOINT });
+  });
+
+  app.get("/:id/environments/:environmentId/agents", (c) => {
+    const found = locate(store, c);
+    if (!found) return notFound(c);
+    if (!demoUniverseActions(store, found.universe).has("useResource")) {
+      return c.json({ error: "universe permission required: useResource" }, 403);
+    }
+    const agents = discoverDemoAgents(found.environment);
+    return agents ? c.json({ agents }) : conflict(c, "environment is unavailable");
   });
 
   app.get("/:id/environments/:environmentId", (c) => {

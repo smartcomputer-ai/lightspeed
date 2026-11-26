@@ -50,12 +50,30 @@ An external session runs the agent that an environment advertises under its
 and adds its launch definition to envd. The first supported driver is ACP.
 See [Configured agents](../reference/environment-protocol.md#configured-agents).
 
-An Operator or Owner can create the session through the API. In this
-TypeScript SDK example, replace `devbox` and `codex` with your environment
-and its advertised agent ID. The optional `cwd` selects a directory on that
-environment.
+As an Operator or Owner, open **Sessions → New session → Environment agent**.
+Choose an environment and one of the agents it advertises, then choose
+**Create**. Looking up agents on a powered-down provisioned environment can
+wake it. Send follow-ups and answer permission requests in the session
+transcript. Reopen the same session from **Sessions** to continue.
+
+From the CLI, list the agents on your environment and use one of the
+returned IDs to start a chat. For example:
+
+```bash
+lightspeed env agents devbox
+lightspeed chat --env devbox --agent codex
+```
+
+To create a session for later, use `lightspeed session start --env devbox --agent codex`.
+Open it with `lightspeed chat --session <session-id>`.
+Both launch commands accept `--cwd` to select a directory on the environment.
+
+The TypeScript SDK exposes the same operations. Replace `devbox` and
+`codex` with your environment and its advertised agent ID.
 
 ```typescript
+const { agents } = await client.call("environments/agents/list", { environmentId: "devbox" });
+console.table(agents);
 const { session } = await client.call("session/start", {
   engine: { type: "external", environmentId: "devbox", agentId: "codex" },
 });

@@ -3,6 +3,7 @@ import { DeleteSessionDialog } from "@/components/session/delete-session-dialog"
 import { useSessionCompaction } from "@/lib/sessions/compaction";
 import { useDictationAvailability } from "@/lib/use-dictation";
 import { ShareSessionDialog, useCanShareSession, useSessionOwner } from "@/components/session/sharing";
+import { EnvironmentAgentForm, type EnvironmentAgentSelection } from "@/components/session/environment-agent-form";
 import { SessionDot } from "@/components/activity-dot";
 import { SessionActionsMenu } from "@/components/session/session-actions-menu";
 import { requestRowMenu } from "@/lib/row-menu";
@@ -1031,10 +1032,14 @@ function NewSessionDialog({
   onClosed?: () => void;
   search: string;
 }) {
-  const canSetRetention = useActionPermissions(universeId).can("setSessionRetention");
+  const permissions = useActionPermissions(universeId);
+  const canSetRetention = permissions.can("setSessionRetention");
+  const canConfigure = permissions.can("configureSession");
+  const canStartAgent = permissions.can("createSession") && canConfigure && permissions.can("useResource");
+  const [engine, setEngine] = useState<"core" | "external">("core");
+  const external = canStartAgent && engine === "external";
   const [displayName, setDisplayName] = useState("");
   const [profileId, setProfileId] = useState("");
-  const canConfigure = useActionPermissions(universeId).can("configureSession");
   const [step, setStep] = useState<"basics" | "setup">("basics");
   const [inlineProfile, setInlineProfile] = useState<InlineProfile | null>(null);
   const [configError, setConfigError] = useState<string | null>(null);
@@ -1046,16 +1051,16 @@ function NewSessionDialog({
   const profiles = useQuery({
     queryKey: ["profiles", universeId],
     queryFn: () => api<ProfileSummary[]>("GET", `/api/ui/universes/${universeId}/profiles`),
-    enabled: open,
+    enabled: open && !external,
   });
   const selectedProfile = useQuery({
     queryKey: ["profile", universeId, profileId],
     queryFn: () =>
       api<ProfileDocument>("GET", `/api/ui/universes/${universeId}/profiles/${profileId}`),
-    enabled: open && Boolean(profileId),
+    enabled: open && !external && Boolean(profileId),
   });
   const editorOptions = useSessionConfigEditorOptions(universeId, open && step === "setup");
-  const defaults = useModelDefaults(universeId, open);
+  const defaults = useModelDefaults(universeId, open && !external);
   const creationProfile = profileForCreate(profileId, canConfigure ? inlineProfile : null, selectedProfile.data);
   const effectiveModel = resolveCreationModel(
     creationProfile.kind === "inline" ? modelFromConfig(creationProfile.profile.config) : null,
@@ -1086,16 +1091,17 @@ function NewSessionDialog({
   }, [open]);
 
   const create = useMutation({
-    mutationFn: () =>
+    mutationFn: (selection?: EnvironmentAgentSelection) =>
       api<SessionView>("POST", `/api/ui/universes/${universeId}/sessions`, {
         ...(displayName.trim() ? { displayName: displayName.trim() } : {}),
-        profile: creationProfile,
+        ...(selection ? { engine: selection } : { profile: creationProfile }),
       }),
     onSuccess: async (session) => {
       await queryClient.invalidateQueries({ queryKey: ["sessions", universeId] });
       const target = session.id;
       setDisplayName("");
       setProfileId("");
+      setEngine("core");
       setStep("basics");
       setInlineProfile(null);
       setConfigError(null);
@@ -1122,10 +1128,10 @@ function NewSessionDialog({
   });
 
   /// Creates the session and sends the dialog off to warp meanwhile.
-  const launch = () => {
+  const launch = (selection?: EnvironmentAgentSelection) => {
     warpStarted.current = performance.now();
     setWarp(true);
-    create.mutate();
+    create.mutate(selection);
   };
 
   const submit = (event: FormEvent) => {
@@ -1146,6 +1152,7 @@ function NewSessionDialog({
     if (!next && !create.isPending) {
       setDisplayName("");
       setProfileId("");
+      setEngine("core");
       setStep("basics");
       setInlineProfile(null);
       setConfigError(null);
@@ -1171,6 +1178,19 @@ function NewSessionDialog({
     ? setupResourceFeatureError(inlineProfile)
     : null;
 
+  const nameField = (
+    <Field>
+      <FieldLabel htmlFor="new-session-name">Name</FieldLabel>
+      <Input
+        id="new-session-name"
+        value={displayName}
+        onChange={(e) => setDisplayName(e.target.value)}
+        placeholder="Scratch chat"
+        autoFocus
+      />
+    </Field>
+  );
+
   return (
     <Dialog open={open} onOpenChange={changeOpen} onOpenChangeComplete={(next) => { if (!next) onClosed?.(); }}>
       <DialogContent
@@ -1178,83 +1198,94 @@ function NewSessionDialog({
         warp={warp}
         className={step === "setup"
           ? "h-[min(92dvh,900px)] grid-rows-[auto_minmax(0,1fr)_auto] gap-0 p-0 sm:max-w-4xl"
-          : undefined}
+          : "max-h-[92dvh] overflow-y-auto"}
       >
         {step === "basics" ? (
           <>
             <DialogHeader>
               <DialogTitle>New session</DialogTitle>
               <DialogDescription>
-                {canConfigure ? "Start from a named profile or customize an inline setup for this session." : "Start with the universe defaults or choose an existing profile."}
+                {external ? "Choose an installed agent to run in an environment."
+                  : canConfigure ? "Start from a named profile or customize an inline setup for this session."
+                  : "Start with the universe defaults or choose an existing profile."}
               </DialogDescription>
             </DialogHeader>
-            <form onSubmit={submit} className="grid gap-4">
-              <Field>
-                <FieldLabel htmlFor="new-session-name">Name</FieldLabel>
-                <Input
-                  id="new-session-name"
-                  value={displayName}
-                  onChange={(e) => setDisplayName(e.target.value)}
-                  placeholder="Scratch chat"
-                  autoFocus
-                />
-              </Field>
-              <Field>
-                <FieldLabel>Profile</FieldLabel>
-                <Select
-                  value={profileId}
-                  onValueChange={(value) => {
-                    setProfileId(value as string);
-                    setInlineProfile(null);
-                    setConfigError(null);
-                    setRetentionError(null);
-                    setError(null);
-                  }}
+            {canStartAgent && (
+              <div role="group" aria-label="Session engine" className="flex gap-2">
+                {(["core", "external"] as const).map((value) => (
+                  <Button key={value} type="button" size="sm" variant={engine === value ? "secondary" : "outline"}
+                    aria-pressed={engine === value} disabled={create.isPending}
+                    onClick={() => { setEngine(value); setError(null); }}>
+                    {value === "core" ? "Lightspeed" : "Environment agent"}
+                  </Button>
+                ))}
+              </div>
+            )}
+            {external ? (
+              <EnvironmentAgentForm universeId={universeId} error={error} pending={create.isPending}
+                onCancel={() => changeOpen(false)} onLaunch={launch}>
+                {nameField}
+              </EnvironmentAgentForm>
+            ) : (
+              <form onSubmit={submit} className="grid gap-4">
+                {nameField}
+                <Field>
+                  <FieldLabel>Profile</FieldLabel>
+                  <Select
+                    value={profileId}
+                    onValueChange={(value) => {
+                      setProfileId(value as string);
+                      setInlineProfile(null);
+                      setConfigError(null);
+                      setRetentionError(null);
+                      setError(null);
+                    }}
+                  >
+                    <SelectTrigger className="w-full">
+                      <SelectValue>
+                        {(value: string) =>
+                          value
+                            ? (profiles.data?.find((p) => p.profileId === value)?.displayName ?? value)
+                            : "No profile (universe default)"
+                        }
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="">No profile (universe default)</SelectItem>
+                      {(profiles.data ?? []).map((profile) => (
+                        <SelectItem key={profile.profileId} value={profile.profileId}>
+                          {profile.displayName ?? profile.profileId}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </Field>
+                {modelSummary}
+                {canConfigure && <Button
+                  type="button"
+                  variant="outline"
+                  disabled={Boolean(profileId) && selectedProfile.isLoading}
+                  onClick={customize}
                 >
-                  <SelectTrigger className="w-full">
-                    <SelectValue>
-                      {(value: string) =>
-                        value
-                          ? (profiles.data?.find((p) => p.profileId === value)?.displayName ?? value)
-                          : "No profile (universe default)"
-                      }
-                    </SelectValue>
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="">No profile (universe default)</SelectItem>
-                    {(profiles.data ?? []).map((profile) => (
-                      <SelectItem key={profile.profileId} value={profile.profileId}>
-                        {profile.displayName ?? profile.profileId}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </Field>
-              {modelSummary}
-              {canConfigure && <Button
-                type="button"
-                variant="outline"
-                disabled={Boolean(profileId) && selectedProfile.isLoading}
-                onClick={customize}
-              >
-                {inlineProfile ? "Edit customized setup" : "Customize setup…"}
-              </Button>}
-              <p className="text-xs text-muted-foreground">
-                A new session is private: you and the universe Owners see it until you share it.
-              </p>
-              {selectedProfile.error && (
-                <p className="text-sm text-destructive">{selectedProfile.error.message}</p>
-              )}
-              {error && <p className="text-sm text-destructive">{error}</p>}
-              <DialogFooter>
-                <Button type="button" variant="outline" onClick={() => changeOpen(false)}>
-                  Cancel
-                </Button>
-                <Button type="submit" disabled={create.isPending || modelPending || modelMissing || (creationProfile.kind === "named" && Boolean(selectedProfile.error))}>
-                  {create.isPending ? "Creating…" : "Create"}
-                </Button>
-              </DialogFooter>
-            </form>
+                  {inlineProfile ? "Edit customized setup" : "Customize setup…"}
+                </Button>}
+                <p className="text-xs text-muted-foreground">
+                  A new session is private: you and the universe Owners see it until you share it.
+                </p>
+                {selectedProfile.error && (
+                  <p className="text-sm text-destructive">{selectedProfile.error.message}</p>
+                )}
+                {error && <p className="text-sm text-destructive">{error}</p>}
+                <DialogFooter>
+                  <Button type="button" variant="outline" onClick={() => changeOpen(false)}>
+                    Cancel
+                  </Button>
+                  <Button type="submit" disabled={create.isPending || modelPending || modelMissing || (creationProfile.kind === "named" && Boolean(selectedProfile.error))}>
+                    {create.isPending ? "Creating…" : "Create"}
+                  </Button>
+                </DialogFooter>
+              </form>
+            )}
           </>
         ) : (
           <>
@@ -1298,7 +1329,7 @@ function NewSessionDialog({
                 <Button
                   type="button"
                   disabled={create.isPending || modelPending || modelMissing || Boolean(configError || retentionError || resourceFeatureError)}
-                  onClick={launch}
+                  onClick={() => launch()}
                 >
                   {create.isPending ? "Creating…" : "Create session"}
                 </Button>

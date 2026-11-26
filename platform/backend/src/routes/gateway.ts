@@ -33,6 +33,7 @@ import {
   MAX_ATTACHMENT_BYTES,
   MAX_DICTATION_AUDIO_BYTES,
   attachmentUploadSchema,
+  externalSessionEngineSchema,
   chosenKeyIdSchema,
   keyIdConflictMessage,
   messageInputItems,
@@ -105,22 +106,23 @@ const profileSourceSchema = z.discriminatedUnion("kind", [
   }),
 ]);
 
-/// Session-create body for the web chat's "New session". The web models
-/// every setup as a profile source: named while untouched, inline once the
-/// user authors or customizes it.
 /// Descriptive session metadata. Lightspeed enforces the byte bounds and
 /// the reserved prefix; the schema only keeps the shape honest.
 const metadataSchema = z.record(z.string().min(1).max(64), z.string().min(1).max(256));
 
-export const sessionCreateSchema = z.object({
+const sessionCreateFields = z.strictObject({
   displayName: z.string().trim().min(1).max(200).optional(),
   metadata: metadataSchema.optional(),
   deleteAfterCloseMs: z.number().int().positive().nullable().optional(),
-  profile: profileSourceSchema,
   /// A session starts unshared; an operator may start prepared team work
   /// shared with the universe.
   access: z.object({ visibility: z.enum(["universe", "restricted"]) }).strict().optional(),
-}).strict();
+});
+
+export const sessionCreateSchema = z.union([
+  sessionCreateFields.extend({ profile: profileSourceSchema }),
+  sessionCreateFields.extend({ engine: externalSessionEngineSchema }),
+]);
 
 /// Put replaces the whole map; an empty map clears it.
 const sessionMetadataPutSchema = z.object({
@@ -706,7 +708,7 @@ export function gatewayRoutes(ctx: AppContext) {
         ...(input.deleteAfterCloseMs !== undefined
           ? { deleteAfterCloseMs: input.deleteAfterCloseMs }
           : {}),
-        profile: input.profile as ProfileSource,
+        ...("engine" in input ? { engine: input.engine } : { profile: input.profile as ProfileSource }),
         ...(input.access ? { access: input.access } : {}),
       });
       const current = await client.call("session/read", {
@@ -2112,6 +2114,18 @@ export function gatewayRoutes(ctx: AppContext) {
         envName: c.req.param("envName"),
       });
       return c.json(response.credential);
+    });
+  });
+
+  app.get("/:id/environments/:environmentId/agents", async (c) => {
+    const access = await universeForRequest(ctx, c, c.req.param("id"));
+    if (!access) return c.json({ error: "not found" }, 404);
+    return withApiErrors(c, async () => {
+      const client = universeClient(ctx.env, access.universe, access.caller);
+      const response = await client.call("environments/agents/list", {
+        environmentId: c.req.param("environmentId"),
+      });
+      return c.json(response);
     });
   });
 

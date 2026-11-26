@@ -5,6 +5,13 @@ export * from "./access.js";
 export * from "./universe-appearance.js";
 export * from "./workspace-transfers.js";
 
+export const externalSessionEngineSchema = z.strictObject({
+  type: z.literal("external"),
+  environmentId: z.string().min(1),
+  agentId: z.string().min(1),
+  cwd: z.string().min(1).optional(),
+});
+
 /// Input shapes shared by the API (validation) and the CLI (request typing).
 
 /// A universe's handle is its deployment-unique name; the UUID remains stable

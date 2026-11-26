@@ -254,6 +254,7 @@ export async function waitForEvents(
 // ---------------------------------------------------------------------------
 
 export interface NewSessionInit {
+  external?: Omit<Extract<SessionEventKindView, { type: "externalSessionOpened" }>, "type">;
   /// Descriptive key/value metadata stamped at creation.
   metadata?: Record<string, string>;
   id?: string;
@@ -279,7 +280,7 @@ export function newSession(
 ): SessionRecord {
   const at = init.createdAtMs ?? Date.now();
   const id = init.id ?? store.nextId("session");
-  const config = init.config ?? { model: { ...DEFAULT_MODEL } };
+  const config = init.external ? null : init.config ?? { model: { ...DEFAULT_MODEL } };
   const retentionRootSessionId = init.origin
     ? universe.sessions.get(init.origin.parentSessionId)?.view.retention.rootSessionId ?? id
     : id;
@@ -288,6 +289,7 @@ export function newSession(
     : universe.sessions.get(retentionRootSessionId)?.view.access ?? demoAccess();
   const view: SessionView = {
     id,
+    ...(init.external ? { engine: "external" } : {}),
     access,
     activity: "idle",
     displayName: init.displayName ?? null,
@@ -304,7 +306,7 @@ export function newSession(
       deleteAtMs: null,
     },
     lifecycleControlled: init.lifecycleControlled ?? false,
-    activeEnvironmentId: init.activeEnvironmentId ?? null,
+    activeEnvironmentId: init.external?.environmentId ?? init.activeEnvironmentId ?? null,
     config,
     configRevision: 0,
     integration: init.integration ?? null,
@@ -327,7 +329,9 @@ export function newSession(
   };
   setInstructions(store, record, init.instructions ?? null);
   universe.sessions.set(id, record);
-  pushEvent(record, { type: "sessionOpened", model: modelOf(config) }, {}, at);
+  pushEvent(record, init.external
+    ? { type: "externalSessionOpened", ...init.external }
+    : { type: "sessionOpened", model: modelOf(config) }, {}, at);
   return record;
 }
 
@@ -454,6 +458,26 @@ export function startRun(
     session.view.activity = "working";
     pushEvent(session, { type: "runStarted", runId: run.id }, joins);
     session.turns += 1;
+    if (session.view.engine === "external") {
+      const echoReply: Step = {
+        delayMs: 500,
+        apply: (at) => {
+          const update = { sessionUpdate: "agent_message_chunk", content: { type: "text", text: input.text } };
+          const frame = { jsonrpc: "2.0", method: "session/update", params: { sessionId: session.view.id, update } };
+          const batchRef = store.putText(JSON.stringify(frame) + "\n");
+          pushEvent(session, {
+            type: "externalUpdatesImported", instanceId: session.view.id, driver: "acp-v1",
+            from: session.turns, through: session.turns, text: [input.text], batchRef,
+          }, joins, at);
+          run.outputText = input.text;
+        },
+      };
+      schedule(session, run, [echoReply], () => {
+        finishRun(session, run, "completed");
+        input.onFinished?.(run);
+      });
+      return;
+    }
     applyEntries(
       session,
       inputEntries(store, input.text, input.media ?? [], { type: "runInput", inputIndex: 0, runId: run.id }, input.origin),
@@ -612,7 +636,9 @@ export function finishRun(
   run.pendingApprovals = [];
   session.parked?.delete(run.id);
   const joins = { runId: run.id };
-  if (status === "completed") {
+  if (status === "completed" && session.view.engine === "external") {
+    pushEvent(session, { type: "runCompleted", runId: run.id }, joins, at);
+  } else if (status === "completed") {
     completeRunOutput(session, run, at);
   } else if (status === "cancelled") {
     pushEvent(session, { type: "runCancelled", runId: run.id }, joins, at);

@@ -11,6 +11,7 @@ import {
   attachmentUploadSchema,
   canCloseSession,
   canDeleteSession,
+  externalSessionEngineSchema,
   sessionMessageSchema,
   sessionSteerSchema,
   type MessageAttachment,
@@ -34,6 +35,7 @@ import {
 } from "../engine";
 import { sessionSummary, type DemoStore, type SessionRecord, type UniverseState } from "../store";
 import { badRequest, conflict, intQuery, notFound, readBody, universeFor } from "./common";
+import { discoverDemoAgents } from "./environments";
 
 /// What a session start consumes from a profile, whichever source it came
 /// from. `profileId` is null for inline profiles.
@@ -123,11 +125,34 @@ export function sessionRoutes(store: DemoStore): Hono {
       metadata?: Record<string, string>;
       deleteAfterCloseMs?: number | null;
       profile?: ProfileSource;
+      engine?: unknown;
+      access?: { visibility: "restricted" | "universe" };
     }>(c);
     if (Object.hasOwn(body, "environment")) return badRequest(c, "environment is not a session creation field; configure environment attachments instead");
-    if (!body.profile) return badRequest(c, "profile is required");
     const actions = demoUniverseActions(store, universe);
     if (!actions.has("setSessionRetention") && body.deleteAfterCloseMs != null) return c.json({ error: "universe permission required for deletion retention: setSessionRetention" }, 403);
+    if (body.engine !== undefined) {
+      const parsed = externalSessionEngineSchema.safeParse(body.engine);
+      if (!parsed.success || body.profile !== undefined) return badRequest(c, "choose an environment agent or a profile");
+      if (!actions.has("createSession") || !actions.has("configureSession") || !actions.has("useResource")) {
+        return c.json({ error: "permission required to launch an environment agent" }, 403);
+      }
+      const { environmentId, agentId, cwd } = parsed.data;
+      const environment = universe.environments.get(environmentId);
+      if (!environment) return notFound(c, "environment not found");
+      const agents = discoverDemoAgents(environment);
+      if (!agents) return conflict(c, "environment is unavailable");
+      const agent = agents.find((item) => item.agentId === agentId);
+      if (!agent) return badRequest(c, "unknown environment agent");
+      return c.json(newSession(store, universe, {
+        displayName: body.displayName?.trim() || null,
+        metadata: body.metadata,
+        deleteAfterCloseMs: body.deleteAfterCloseMs,
+        access: { visibility: body.access?.visibility ?? "restricted", createdBy: { kind: "actor", id: store.currentUser.id } },
+        external: { environmentId, agentId, driver: agent.driver, cwd },
+      }).view);
+    }
+    if (!body.profile) return badRequest(c, "profile is required");
     const profile = resolveProfile(universe, body.profile);
     if (!profile) return notFound(c, "not found in engine");
     const config = sessionConfig(profile.config, universe.modelDefaults.agentRun);
@@ -448,6 +473,9 @@ export function sessionRoutes(store: DemoStore): Hono {
     // The runtime keeps provider identity and API kind fixed per session.
     const pinned = modelFromConfig(session.view.config);
     const override = body.data.options?.model;
+    if (session.view.engine === "external" && (body.data.attachments.length || body.data.options)) {
+      return badRequest(c, "environment agents accept text messages");
+    }
     if (override && pinned && (override.providerId !== pinned.providerId || override.apiKind !== pinned.apiKind)) {
       return badRequest(c, "a run model override must keep the session's provider and API kind");
     }

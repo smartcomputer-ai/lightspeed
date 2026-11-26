@@ -225,6 +225,12 @@ describe("external environment request ids", () => {
 });
 
 describe("session creation setup", () => {
+  it("accepts only an advertised agent selector for external launches", () => {
+    const engine = { type: "external", environmentId: "devbox", agentId: "codex" };
+    expect(sessionCreateSchema.parse({ engine })).toEqual({ engine });
+    expect(sessionCreateSchema.safeParse({ engine, profile: { kind: "inline", profile: {} } }).success).toBe(false);
+    expect(sessionCreateSchema.safeParse({ engine: { ...engine, argv: ["/bin/echo"] } }).success).toBe(false);
+  });
   it("accepts profile-based creation without an environment override", () => {
     const request = { profile: { kind: "named", profileId: "developer" } };
     expect(sessionCreateSchema.parse(request)).toEqual(request);

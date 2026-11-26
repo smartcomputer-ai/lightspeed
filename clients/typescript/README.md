@@ -210,6 +210,7 @@ operation without adding organization ownership.
 | models | `listModels`, `readModelDefaults`, `putModelDefaults` |
 | Environments | `createEnvironment`, `readEnvironment`, `listEnvironments`, `closeEnvironment`, `updateEnvironment` |
 | environments/templates | `listEnvironmentTemplates`, `readEnvironmentTemplate` |
+| environments/agents | `listEnvironmentAgents` |
 | vfs | `createWorkspace`, `readWorkspace`, `listWorkspaces`, `deleteWorkspace`, `readWorkspaceFile`, `commitSnapshot`, `readSnapshot`, `updateWorkspace` |
 | mcp | `readMcpServer`, `listMcpServers`, `putMcpServer`, `discoverMcpServerAuth`, `discoverMcpServerTools`, `deleteMcpServer` |
 | Bots | `readBot`, `listBots`, `createBot`, `putBot`, `closeBot`, `deleteBot` |

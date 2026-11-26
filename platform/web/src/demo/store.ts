@@ -363,6 +363,7 @@ export function sessionSummary(record: SessionRecord): SessionSummary {
   const lastRun = lastRunOf(record);
   return {
     id: view.id,
+    engine: view.engine,
     displayName: view.displayName ?? null,
     metadata: view.metadata ?? {},
     createdAtMs: view.createdAtMs,

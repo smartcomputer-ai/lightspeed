@@ -132,12 +132,101 @@ it("offers contributors only default or saved-profile creation", async () => {
   const dialog = await openCreate();
   expect(dialog.textContent).toContain("choose an existing profile");
   expect(dialog.textContent).not.toContain("Customize setup");
+  expect(dialog.textContent).not.toContain("Environment agent");
 });
 
 it("still offers operators an ad hoc setup", async () => {
   mocks.role = "operator";
   const dialog = await openCreate();
   expect(dialog.textContent).toContain("Customize setup");
+});
+
+const button = (dialog: HTMLElement, text: string) => [...dialog.querySelectorAll("button")].find((item) => item.textContent === text)!;
+
+async function choose(select: HTMLSelectElement, value: string) {
+  await act(async () => {
+    select.value = value;
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await settleQueries(client);
+}
+
+function environmentCatalog() {
+  const fallback = mocks.api.getMockImplementation()!;
+  mocks.api.mockImplementation(async (method: string, path: string, ...args) => {
+    if (path.includes("/environments?")) return { environments: [
+      { environmentId: "dev box", displayName: "Build machine", status: "ready" },
+      { environmentId: "empty", displayName: "Empty machine", status: "ready" },
+      { environmentId: "sleeping", displayName: "Sleeping machine", status: "suspended", source: { type: "provisioned" } },
+      { environmentId: "offline", displayName: "Offline machine", status: "away", source: { type: "registered" } },
+    ], nextAfter: null };
+    if (path.endsWith("/environments/dev%20box/agents") || path.endsWith("/environments/sleeping/agents")) return { agents: [
+      { agentId: "codex", displayName: "Codex", driver: "acp" },
+      { agentId: "other", displayName: "Other peer", driver: "other" },
+    ] };
+    if (path.endsWith("/environments/empty/agents")) return { agents: [] };
+    return fallback(method, path, ...args);
+  });
+}
+
+it("starts an advertised environment agent without a core model or profile", async () => {
+  mocks.role = "operator";
+  defaults.agentRun = null;
+  environmentCatalog();
+  const dialog = await openCreate();
+  expect(button(dialog, "Create").disabled).toBe(true);
+  await act(async () => button(dialog, "Environment agent").click());
+  await settleQueries(client);
+  expect(dialog.textContent).not.toContain("Offline machine");
+  expect(dialog.textContent).not.toContain("Profile");
+  expect(button(dialog, "Create").disabled).toBe(true);
+  await choose(dialog.querySelector("select")!, "dev box");
+  expect(dialog.textContent).toContain("Codex");
+  await choose(dialog.querySelectorAll("select")[1]!, "codex");
+  expect(button(dialog, "Create").disabled).toBe(false);
+  const input = dialog.querySelector<HTMLInputElement>("#agent-cwd")!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "/workspace");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await act(async () => button(dialog, "Create").click());
+  expect(mocks.api.mock.calls.find(([method]) => method === "POST")?.[2]).toEqual({
+    engine: { type: "external", environmentId: "dev box", agentId: "codex", cwd: "/workspace" },
+  });
+});
+
+it("discovers a sleeping environment only after explicit selection", async () => {
+  mocks.role = "operator";
+  environmentCatalog();
+  const dialog = await openCreate();
+  await act(async () => button(dialog, "Environment agent").click());
+  await settleQueries(client);
+  expect(dialog.textContent).toContain("Sleeping machine · suspended (wakes on selection)");
+  const reads = () => mocks.api.mock.calls.filter(([, path]) => String(path).endsWith("/environments/sleeping/agents"));
+  expect(reads()).toHaveLength(0);
+  await choose(dialog.querySelector("select")!, "sleeping");
+  expect(reads()).toHaveLength(1);
+  await choose(dialog.querySelectorAll("select")[1]!, "codex");
+  await act(async () => button(dialog, "Create").click());
+  expect(mocks.api.mock.calls.find(([method]) => method === "POST")?.[2]).toEqual({
+    engine: { type: "external", environmentId: "sleeping", agentId: "codex" },
+  });
+});
+
+it("clears the old selection when an environment advertises no agents", async () => {
+  mocks.role = "operator";
+  environmentCatalog();
+  const dialog = await openCreate();
+  await act(async () => button(dialog, "Environment agent").click());
+  await settleQueries(client);
+  await choose(dialog.querySelector("select")!, "dev box");
+  await choose(dialog.querySelectorAll("select")[1]!, "codex");
+  await choose(dialog.querySelector("select")!, "empty");
+  expect(button(dialog, "Create").disabled).toBe(true);
+  expect(dialog.textContent).toContain("This environment advertises no agents.");
+  await act(async () => button(dialog, "Lightspeed").click());
+  expect(button(dialog, "Create").disabled).toBe(false);
+  expect(dialog.textContent).toContain("Profile");
 });
 
 it("offers operators bulk close for their own and shared sessions", async () => {
