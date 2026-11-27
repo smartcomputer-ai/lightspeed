@@ -66,7 +66,7 @@ pub(super) fn router(max_body: usize) -> Router<Arc<GatewayState>> {
             let service = $state.api_for_request(&$received.context).await?;
             service
                 .authorize_method(
-                    $id,
+                    api::METHOD_SESSION_EVENTS_FOLLOW,
                     Some(api::ResourceRef::Session(params.session_id.clone())),
                 )
                 .await?;

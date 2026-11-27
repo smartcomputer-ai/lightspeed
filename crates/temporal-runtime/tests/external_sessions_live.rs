@@ -1,10 +1,16 @@
 //! External sessions through the gateway, real Temporal worker, Postgres and
-//! envd. The credentialed test consumes two turns with an operator's ACP agent.
+//! envd. Each credentialed trial consumes two turns with an operator's ACP agent.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 #[path = "support/follow.rs"]
 mod follow;
+#[path = "external_sessions_live/process_loss.rs"]
+mod process_loss;
+#[path = "external_sessions_live/reconnect.rs"]
+mod reconnect;
 mod support;
+#[path = "external_sessions_live/worker_restart.rs"]
+mod worker_restart;
 
 use anyhow::{Context, ensure};
 use api::{AgentApiService, SessionEventKindView};
@@ -14,7 +20,7 @@ use environment_daemon::{
 };
 use harness::SessionId;
 use serde_json::json;
-use std::{fs, sync::Arc, time::Duration};
+use std::{fs, path::PathBuf, sync::Arc, time::Duration};
 use support::live::*;
 use temporal_runtime::{
     environments::gateway::EnvironmentGatewayClientConfig,
@@ -26,10 +32,22 @@ use temporal_runtime::{
     worker::WorkerActivities,
 };
 
-#[derive(Clone, Copy)]
 enum Trial {
-    Continuation,
-    Permissions,
+    Normal,
+    IdleRetirement,
+    Disconnect,
+    Restart(worker_restart::Restart),
+}
+
+struct TrialContext {
+    api: Arc<GatewayAgentApi>,
+    id: SessionId,
+    work: PathBuf,
+    socket: PathBuf,
+    environment: String,
+    follow_url: String,
+    link: Option<reconnect::Link>,
+    daemon: DaemonRuntime,
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -79,11 +97,39 @@ async fn replay_legacy_external_session_history() -> anyhow::Result<()> {
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires local Postgres, Temporal and an authenticated LIGHTSPEED_TEST_ACP_ARGV; consumes two model turns"]
 async fn two_turns_use_the_same_external_conversation() -> anyhow::Result<()> {
-    let argv = serde_json::from_str::<Vec<String>>(
+    trial(installed_agent()?, Trial::Normal, async |ctx| {
+        continue_conversation(&ctx.api, &ctx.id, false).await
+    })
+    .await
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires local Postgres, Temporal and a resumable authenticated LIGHTSPEED_TEST_ACP_ARGV; consumes two model turns"]
+async fn a_new_process_loads_the_same_external_conversation() -> anyhow::Result<()> {
+    trial(installed_agent()?, Trial::IdleRetirement, async |ctx| {
+        continue_conversation(&ctx.api, &ctx.id, true).await
+    })
+    .await
+}
+
+fn recovery_peer(mode: &str) -> Vec<String> {
+    [
+        "python3",
+        "-u",
+        "-c",
+        include_str!("fixtures/external_acp_recovery.py"),
+        mode,
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
+
+fn installed_agent() -> anyhow::Result<Vec<String>> {
+    Ok(serde_json::from_str(
         &std::env::var("LIGHTSPEED_TEST_ACP_ARGV")
             .context("set LIGHTSPEED_TEST_ACP_ARGV to the installed harness launch argv")?,
-    )?;
-    trial(argv, Trial::Continuation).await
+    )?)
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -96,12 +142,25 @@ async fn permission_decisions_and_cancellation_reach_the_harness() -> anyhow::Re
             "-c".into(),
             include_str!("fixtures/external_acp_permissions.py").into(),
         ],
-        Trial::Permissions,
+        Trial::Normal,
+        async |ctx| {
+            decide_or_cancel(
+                &ctx.api,
+                &ctx.id,
+                &ctx.follow_url,
+                &ctx.work.join("release-draft"),
+            )
+            .await
+        },
     )
     .await
 }
 
-async fn trial(argv: Vec<String>, scenario: Trial) -> anyhow::Result<()> {
+async fn trial(
+    argv: Vec<String>,
+    scenario: Trial,
+    exercise: impl AsyncFnOnce(&TrialContext) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     let _lock = LIVE_TEST_LOCK.lock().await;
     let _ = dotenvy::dotenv();
     require_storage_live_env()?;
@@ -111,7 +170,6 @@ async fn trial(argv: Vec<String>, scenario: Trial) -> anyhow::Result<()> {
     let base = temp.path().canonicalize()?;
     let work = base.join("work");
     let state_dir = base.join("state");
-    let release_draft = work.join("release-draft");
     fs::create_dir(&work)?;
     fs::create_dir(&state_dir)?;
     fs::write(
@@ -130,7 +188,7 @@ async fn trial(argv: Vec<String>, scenario: Trial) -> anyhow::Result<()> {
     let daemon = DaemonRuntime::new(DaemonConfig {
         listen: Some(ListenAddr::Unix(socket.clone())),
         cwd: work.clone(),
-        fs_root: work,
+        fs_root: work.clone(),
         state_dir,
         read_only_fs: false,
         registration: None,
@@ -143,13 +201,15 @@ async fn trial(argv: Vec<String>, scenario: Trial) -> anyhow::Result<()> {
     let mut gateway =
         EnvironmentGatewayClientConfig::new(base_url.clone(), uuid::Uuid::new_v4().to_string());
     gateway.allow_external_environments = true;
-    let activities = WorkerActivities::for_universe(
-        live_universe_id()?,
-        fake_activity_state()
-            .await?
-            .with_environment_gateway(gateway.clone()),
-    );
-    let result = run_with_live_worker(activities, move |client, queue, id| async move {
+    let (endpoint, link) = if matches!(scenario, Trial::Disconnect) {
+        let path = base.join("proxy.sock");
+        let link = reconnect::proxy(&path, socket.clone())?;
+        (path, Some(link))
+    } else {
+        (socket.clone(), None)
+    };
+    let worker_gateway = gateway.clone();
+    let run_client = move |client, queue, id: SessionId| async move {
         let api = Arc::new(
             GatewayAgentApi::builder(client, pg_store_from_env().await?)
                 .with_task_queue(queue)
@@ -166,7 +226,7 @@ async fn trial(argv: Vec<String>, scenario: Trial) -> anyhow::Result<()> {
             .create_external_environment(api::EnvironmentExternalCreateParams {
                 request_id: format!("create-{id}"),
                 environment_id: None,
-                endpoint: format!("unix://{}", socket.display()),
+                endpoint: format!("unix://{}", endpoint.display()),
                 display_name: None,
                 metadata: Default::default(),
             })
@@ -181,26 +241,32 @@ async fn trial(argv: Vec<String>, scenario: Trial) -> anyhow::Result<()> {
             "{base_url}/api/v1/universes/{}/sessions/{id}/follow",
             live_universe_id()?
         );
-        let result = exercise(
-            &api,
-            &id,
-            &environment,
-            &catalog_url,
-            &daemon,
-            scenario,
-            &follow_url,
-            &release_draft,
-        )
+        let ctx = TrialContext {
+            api,
+            id,
+            work,
+            environment,
+            follow_url,
+            link,
+            daemon,
+            socket,
+        };
+        let result = async {
+            open_session(&ctx, &catalog_url).await?;
+            exercise(&ctx).await
+        }
         .await;
-        let closed = api
+        let closed = ctx
+            .api
             .close_session(api::SessionCloseParams {
-                session_id: id.to_string(),
+                session_id: ctx.id.to_string(),
                 force: true,
             })
             .await;
-        let retired = api
+        let retired = ctx
+            .api
             .close_environment(api::EnvironmentCloseParams {
-                environment_id: environment,
+                environment_id: ctx.environment,
             })
             .await;
         route.abort();
@@ -208,24 +274,35 @@ async fn trial(argv: Vec<String>, scenario: Trial) -> anyhow::Result<()> {
         closed?;
         retired?;
         Ok(())
-    })
-    .await;
+    };
+    let result = match scenario {
+        Trial::Restart(restart) => {
+            worker_restart::run_workers(worker_gateway, restart, run_client).await
+        }
+        _ => {
+            let activities = WorkerActivities::for_universe(
+                live_universe_id()?,
+                fake_activity_state()
+                    .await?
+                    .with_environment_gateway(worker_gateway),
+            );
+            // The restoration trial also waits out the real idle timer between model turns.
+            let budget = if matches!(scenario, Trial::IdleRetirement) {
+                LIVE_TEST_BUDGET + Duration::from_secs(100)
+            } else {
+                LIVE_TEST_BUDGET
+            };
+            run_with_live_worker_timeout(budget, activities, run_client).await
+        }
+    };
     shutdown.cancel();
     tokio::time::timeout(Duration::from_secs(10), envd).await??;
     result
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn exercise(
-    api: &GatewayAgentApi,
-    id: &SessionId,
-    environment: &str,
-    catalog_url: &str,
-    daemon: &DaemonRuntime,
-    scenario: Trial,
-    follow_url: &str,
-    release_draft: &std::path::Path,
-) -> anyhow::Result<()> {
+async fn open_session(ctx: &TrialContext, catalog_url: &str) -> anyhow::Result<()> {
+    let api = ctx.api.as_ref();
+    let id = &ctx.id;
     let catalog = reqwest::get(catalog_url)
         .await?
         .error_for_status()?
@@ -239,13 +316,13 @@ async fn exercise(
         "unexpected advertised agent: {agent:?}"
     );
     ensure!(
-        daemon.idle_report().await.running_agent_count == 0,
+        ctx.daemon.idle_report().await.running_agent_count == 0,
         "agent discovery started a harness"
     );
     let params = api::SessionStartParams {
         session_id: Some(id.to_string()),
         engine: Some(api::SessionEngineInput::External {
-            environment_id: environment.into(),
+            environment_id: ctx.environment.clone(),
             agent_id: agent.agent_id.clone(),
             cwd: None,
         }),
@@ -257,13 +334,14 @@ async fn exercise(
         read_session_view(api, id).await?.engine == api::SessionEngine::External,
         "session/read did not identify the external engine"
     );
-    match scenario {
-        Trial::Continuation => continue_conversation(api, id).await,
-        Trial::Permissions => decide_or_cancel(api, id, follow_url, release_draft).await,
-    }
+    Ok(())
 }
 
-async fn continue_conversation(api: &GatewayAgentApi, id: &SessionId) -> anyhow::Result<()> {
+async fn continue_conversation(
+    api: &GatewayAgentApi,
+    id: &SessionId,
+    wait_for_retirement: bool,
+) -> anyhow::Result<()> {
     let token = format!("LIGHTSPEED_{}", uuid::Uuid::new_v4().simple());
     let first = format!(
         "Remember the identifier {token} for my next question. Respond with exactly READY. Use no tools."
@@ -305,6 +383,27 @@ async fn continue_conversation(api: &GatewayAgentApi, id: &SessionId) -> anyhow:
             started.id,
             run.output_text
         );
+        if wait_for_retirement && completed.is_empty() {
+            let events = history(api, id).await?;
+            ensure!(
+                events.iter().any(|e| matches!(
+                    e.kind,
+                    SessionEventKindView::ExternalCapabilitiesNegotiated {
+                        load_session: true,
+                        ..
+                    }
+                )),
+                "installed adapter did not advertise session/load"
+            );
+            tokio::time::timeout(
+                Duration::from_secs(100),
+                wait_for_event(api, id, |event| {
+                    matches!(event, SessionEventKindView::ExternalInstanceStopped { .. })
+                }),
+            )
+            .await
+            .context("agent did not retire after its idle grace")??;
+        }
         completed.push((submission, started.id, expected));
     }
     let before = history(api, id).await?;
@@ -338,17 +437,31 @@ async fn continue_conversation(api: &GatewayAgentApi, id: &SessionId) -> anyhow:
             == 2,
         "expected exactly two accepted runs"
     );
-    ensure!(
-        events
-            .iter()
-            .filter(|event| matches!(
-                event.kind,
-                SessionEventKindView::ExternalConversationBound { .. }
-            ))
-            .count()
-            == 1,
-        "expected one conversation binding"
-    );
+    let bindings: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            SessionEventKindView::ExternalConversationBound {
+                instance_id,
+                conversation_id,
+                restored,
+            } => Some((instance_id, conversation_id, *restored)),
+            _ => None,
+        })
+        .collect();
+    if wait_for_retirement {
+        let [first, second] = bindings.as_slice() else {
+            anyhow::bail!("expected two conversation bindings, got {bindings:?}")
+        };
+        ensure!(
+            first.0 != second.0 && first.1 == second.1 && !first.2 && second.2,
+            "new process did not restore the original conversation: {bindings:?}"
+        );
+    } else {
+        ensure!(
+            bindings.len() == 1,
+            "expected one conversation binding, got {bindings:?}"
+        );
+    }
     for (_, run_id, expected) in completed {
         let text = projected_run_text(&events, &run_id);
         ensure!(
@@ -541,6 +654,30 @@ fn projected_run_text(events: &[api::SessionEventView], run_id: &str) -> String 
             _ => None,
         })
         .collect()
+}
+
+async fn wait_for_event(
+    api: &GatewayAgentApi,
+    id: &SessionId,
+    matches: impl Fn(&SessionEventKindView) -> bool,
+) -> anyhow::Result<()> {
+    let mut after = None;
+    loop {
+        let page = api
+            .read_session_events(api::SessionEventsReadParams {
+                session_id: id.to_string(),
+                direction: api::SessionEventDirection::Forward,
+                before: None,
+                after,
+                limit: Some(64),
+                wait_ms: Some(10_000),
+            })
+            .await?;
+        if page.events.iter().any(|event| matches(&event.kind)) {
+            return Ok(());
+        }
+        after = page.next_cursor.or(after);
+    }
 }
 
 async fn history(
