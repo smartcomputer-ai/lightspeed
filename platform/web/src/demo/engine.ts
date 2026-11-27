@@ -467,7 +467,7 @@ export function startRun(
           const batchRef = store.putText(JSON.stringify(frame) + "\n");
           pushEvent(session, {
             type: "externalUpdatesImported", instanceId: session.view.id, driver: "acp-v1",
-            from: session.turns, through: session.turns, text: [input.text], batchRef,
+            from: session.turns, through: session.turns, text: [input.text], parts: [{ type: "text", textIndex: 0 }], batchRef,
           }, joins, at);
           run.outputText = input.text;
         },

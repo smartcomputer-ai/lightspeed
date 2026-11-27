@@ -50,7 +50,7 @@ it("discovers an environment agent, starts it, and retains its reply on reopen",
   const history = await (await app.request(base + path + "/events")).json();
   expect(history.events).toEqual(expect.arrayContaining([
     expect.objectContaining({ kind: expect.objectContaining({ type: "externalSessionOpened", agentId: "echo" }) }),
-    expect.objectContaining({ kind: expect.objectContaining({ type: "externalUpdatesImported", text: ["canary"] }) }),
+    expect.objectContaining({ kind: expect.objectContaining({ type: "externalUpdatesImported", text: ["canary"], parts: [{ type: "text", textIndex: 0 }] }) }),
   ]));
 });
 

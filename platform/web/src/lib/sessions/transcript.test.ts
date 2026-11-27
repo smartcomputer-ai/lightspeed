@@ -50,8 +50,85 @@ it("folds imported assistant chunks once across overlapping event pages", () => 
   const first = imported(2, ["He", "ll"]);
   const state = applyEvents(emptyTranscript(), [first]);
   const next = applyEvents(state, [first, imported(3, []), imported(4, ["o"])]);
-  expect(next.entries).toEqual([{ kind: "message", key: "evt-2", role: "assistant", runId: "run-1", text: "Hello" }]);
+  expect(next.entries).toEqual([{ kind: "message", key: "evt-2", role: "assistant", external: true, runId: "run-1", text: "Hello" }]);
   expect(state.entries[0]).toMatchObject({ text: "Hell" });
+});
+
+describe("external assistant replies", () => {
+  const runId = "run-1";
+  type ImportedBatch = Extract<EventKind, { type: "externalUpdatesImported" }>;
+  const imported = (seq: number, text: string[], parts?: ImportedBatch["parts"], instanceId = "instance-1") => ({
+    ...event(seq, { type: "externalUpdatesImported", instanceId, text, parts }), joins: { runId },
+  });
+  const chunk = (textIndex: number, messageId?: string) => ({ type: "text" as const, textIndex, messageId });
+  const boundary = { type: "boundary" as const };
+  const done = event(5, { type: "runCompleted", runId });
+  const sections = (window: TranscriptWindow) => sectionsByRun(window.state.entries, window.state.activeRun);
+
+  it("keeps interim messages in activity and selects the same reply on completion, reload, and history prepend", () => {
+    const start = event(1, { type: "runStarted", runId });
+    const first = imported(2, ["Looking", "Answer"], [chunk(0, "note"), boundary, chunk(1, "answer")]);
+    const second = imported(3, [" from"], [chunk(0, "answer")]);
+    const last = imported(4, [" the agent"], [chunk(0, "answer")]);
+    const window = new TranscriptWindow("external");
+    window.append([start, first, second]);
+    expect(sections(window)).toMatchObject([{ live: true, work: [{ text: "Looking" }, { text: "Answer from" }] }]);
+    expect((sections(window)[0] as RunSection).reply).toBeUndefined();
+    window.append([second, last, done]);
+    const expected = [{ live: false, work: [{ text: "Looking" }], reply: { text: "Answer from the agent" } }];
+    expect(sections(window)).toMatchObject(expected);
+    const recent = new TranscriptWindow("external");
+    recent.append([done]);
+    expect((sections(recent)[0] as RunSection).reply).toBeUndefined();
+    recent.prepend([last, done]);
+    expect(sections(recent)).toMatchObject([{ reply: { text: " the agent" } }]);
+    recent.prepend([start, first, second, last]);
+    expect(sections(recent)).toMatchObject(expected);
+    const reopened = new TranscriptWindow("external");
+    reopened.append([start, first, second, last, done]);
+    expect(sections(reopened)).toEqual(sections(window));
+  });
+
+  it("splits on identity changes and on work between chunks with the same identity", () => {
+    const window = new TranscriptWindow("external");
+    window.append([
+      imported(1, ["first", "anonymous", "progress", "end"], [chunk(0, "old"), chunk(1), chunk(2, "id"), boundary, chunk(3, "id")]),
+      imported(2, ["!"], [chunk(0, "id")]), done,
+    ]);
+    expect(sections(window)).toMatchObject([{
+      work: [{ text: "first" }, { text: "anonymous" }, { text: "progress" }], reply: { text: "end!" },
+    }]);
+  });
+
+  it("preserves legacy text-only imports as an anonymous reply stream", () => {
+    const window = new TranscriptWindow("external");
+    window.append([imported(1, ["an", "on"]), imported(2, ["ymous"]), done]);
+    expect(sections(window)).toMatchObject([{ work: [], reply: { text: "anonymous" } }]);
+  });
+
+  it("ignores replay from another instance and its message boundaries", () => {
+    const window = new TranscriptWindow("external");
+    const replay = event(3, {
+      type: "externalUpdatesImported", instanceId: "reloaded", text: ["old answer"], parts: [boundary, chunk(0)], replay: true,
+    });
+    window.append([imported(2, ["Real"], [chunk(0, "id")]), { ...replay, joins: { runId } },
+      imported(4, [" answer"], [chunk(0, "id")]), done]);
+    expect(sections(window)).toMatchObject([{ work: [], reply: { text: "Real answer" } }]);
+  });
+
+  it.each([
+    ["trailing work", [imported(3, [], [boundary]), done]],
+    ["instance change", [imported(3, [], [], "replacement"), done]],
+    ["journal gap", [{ ...event(3, { type: "externalJournalGap", instanceId: "instance-1", from: 3, through: 3 }), joins: { runId } }, done]],
+    ["failure", [event(3, { type: "runFailed", runId, kind: "agentInterrupted", message: "Lost process" })]],
+    ["cancellation", [event(3, { type: "runCancelled", runId })]],
+  ] as const)("keeps an unfinished assistant message in activity after %s", (_reason, tail) => {
+    const window = new TranscriptWindow("external");
+    window.append([event(1, { type: "runStarted", runId }), imported(2, ["Working…"], [chunk(0)]), ...tail]);
+    const section = sections(window)[0] as RunSection;
+    expect(section.reply).toBeUndefined();
+    expect(section.work).toMatchObject([{ text: "Working…" }]);
+  });
 });
 
 it("shows an external prompt at run start on reload and keeps queued prompts out of history", () => {

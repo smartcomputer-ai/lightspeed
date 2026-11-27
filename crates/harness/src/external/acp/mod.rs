@@ -8,7 +8,9 @@ use thiserror::Error;
 
 mod inbound;
 mod projection;
-pub use projection::{AcpTextChunk, AcpTextRole, project_text};
+pub use projection::{
+    AcpTextChunk, AcpTextRole, AcpTranscriptPart, project_text, project_transcript_part,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcpCommand {

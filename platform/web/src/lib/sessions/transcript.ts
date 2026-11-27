@@ -1,4 +1,4 @@
-import type { LlmUsageView, SessionEngine, ToolItemStatus } from "@lightspeed-ai/sdk";
+import type { ExternalAssistantPartView, LlmUsageView, SessionEngine, ToolItemStatus } from "@lightspeed-ai/sdk";
 import type { SessionEvent, SessionItem, SessionRunView, ToolCallDisplay, ToolAttachmentView } from "@/api";
 
 /// Folded chat model for a session. The event log is the source of truth;
@@ -29,6 +29,8 @@ export type TranscriptEntry =
       kind: "message";
       key: string;
       role: "user" | "assistant";
+      /// A native agent message, eligible as the public reply only after successful completion.
+      external?: true;
       origin?: string;
       text: string;
       /// Images and documents sent with the input, in order.
@@ -66,8 +68,10 @@ export interface TranscriptRunSummary {
   key: string;
   runId: string;
   status: "completed" | "failed" | "cancelled";
-  /// null means the completed run explicitly has no output; undefined means unknown.
+  /// null means the completion carries no CAS output reference; undefined means unknown.
   outputContentRef?: string | null;
+  /// Rendered message selected from the projected agent stream.
+  outputMessageKey?: string;
   error?: string;
   /// The engine's classification of a failed run, e.g. `requestRejected`.
   failureKind?: string;
@@ -192,6 +196,8 @@ export interface TranscriptState {
   /// is usually faster than the gateway's acceptance poll).
   runBySubmission: Map<string, string>;
   pendingExternalInputs: Map<string, Extract<TranscriptEntry, { kind: "message" }>[]>;
+  /// Last open assistant message per run. A native work boundary or a journal gap closes it.
+  externalMessages: Map<string, { index: number; instanceId: string; messageId: string | null }>;
   /// Client submission id → steering id, from `runSteeringAccepted`.
   steeringBySubmission: Map<string, string>;
   /// Tool event metadata, context items, and results arrive separately.
@@ -234,6 +240,7 @@ export function emptyTranscript(): TranscriptState {
     unstartedRuns: new Set(),
     runBySubmission: new Map(),
     pendingExternalInputs: new Map(),
+    externalMessages: new Map(),
     steeringBySubmission: new Map(),
     toolCallByCallId: new Map(),
     toolGroupByBatchId: new Map(),
@@ -293,6 +300,7 @@ export function applyEvents(
     unstartedRuns: state.unstartedRuns,
     runBySubmission: state.runBySubmission,
     pendingExternalInputs: state.pendingExternalInputs,
+    externalMessages: new Map(state.externalMessages),
     steeringBySubmission: state.steeringBySubmission,
     toolCallByCallId: state.toolCallByCallId,
     toolGroupByBatchId: state.toolGroupByBatchId,
@@ -312,15 +320,11 @@ export function applyEvents(
         // transcript entry for work owned by the parked outer invocation.
         break;
       case "externalUpdatesImported": {
-        const text = kind.text.join("");
-        const runId = event.joins.runId;
-        if (!text || !runId) break;
-        const last = next.entries.at(-1);
-        if (last?.kind === "message" && last.role === "assistant" && last.runId === runId) {
-          next.entries[next.entries.length - 1] = { ...last, text: last.text + text };
-        } else {
-          next.entries.push({ kind: "message", key: `evt-${event.cursor.seq}`, role: "assistant", runId, text });
-        }
+        if (event.joins.runId && !kind.replay) appendExternalMessages(next, event.joins.runId, event.cursor.seq, kind);
+        break;
+      }
+      case "externalJournalGap": {
+        if (event.joins.runId) next.externalMessages.delete(event.joins.runId);
         break;
       }
       case "contextEntriesApplied":
@@ -503,6 +507,7 @@ export function applyEvents(
       }
       case "sessionClosed":
         next.pendingExternalInputs.clear();
+        next.externalMessages.clear();
         if (next.compaction) {
           setCompactionMarker(next, next.compaction.markerKey, "context compaction interrupted", "muted");
           next.compaction = null;
@@ -525,6 +530,34 @@ export function applyEvents(
   return next;
 }
 
+function appendExternalMessages(
+  state: TranscriptState, runId: string, seq: number,
+  batch: Extract<SessionEvent["kind"], { type: "externalUpdatesImported" }>,
+) {
+  const parts: ExternalAssistantPartView[] = batch.parts ?? batch.text.map((_, textIndex) => ({ type: "text", textIndex }));
+  if (state.externalMessages.get(runId)?.instanceId !== batch.instanceId) state.externalMessages.delete(runId);
+  for (const [index, part] of parts.entries()) {
+    if (part.type === "boundary") {
+      state.externalMessages.delete(runId);
+      continue;
+    }
+    const text = batch.text[part.textIndex];
+    if (!text) continue;
+    const messageId = part.messageId ?? null;
+    const current = state.externalMessages.get(runId);
+    if (current && current.messageId === messageId) {
+      const entry = state.entries[current.index];
+      if (entry?.kind === "message") {
+        state.entries[current.index] = { ...entry, text: entry.text + text };
+        continue;
+      }
+    }
+    const key = index === 0 ? `evt-${seq}` : `evt-${seq}-${index}`;
+    state.externalMessages.set(runId, { index: state.entries.length, instanceId: batch.instanceId, messageId });
+    state.entries.push({ kind: "message", key, role: "assistant", external: true, runId, text });
+  }
+}
+
 function runSummary(
   state: TranscriptState,
   event: SessionEvent,
@@ -532,11 +565,15 @@ function runSummary(
   status: TranscriptRunSummary["status"],
 ): TranscriptRunSummary {
   const usageComplete = state.completeUsageRuns.has(runId);
+  const candidate = state.externalMessages.get(runId);
+  const outputMessageKey = status === "completed" && candidate ? state.entries[candidate.index]?.key : undefined;
+  state.externalMessages.delete(runId);
   return {
     kind: "run-summary",
     key: `evt-${event.cursor.seq}`,
     runId,
     status,
+    ...(outputMessageKey ? { outputMessageKey } : {}),
     contextTokens: state.runContextTokens.get(runId),
     usage: usageComplete ? state.runUsage.get(runId) : undefined,
     usageComplete,

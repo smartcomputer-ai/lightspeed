@@ -900,6 +900,24 @@ export type EnvironmentRegistrationKeyStatusView = "active" | "revoked" | "expir
  */
 export type EnvironmentRegistrationSecretView = string;
 /**
+ * How an imported batch contributes to assistant messages in the transcript.
+ */
+export type ExternalAssistantPartView =
+  | {
+      /**
+       * Native message identity when the harness supplies one.
+       */
+      messageId?: string | null;
+      /**
+       * Index in this batch's `text` array.
+       */
+      textIndex: number;
+      type: "text";
+    }
+  | {
+      type: "boundary";
+    };
+/**
  * A universe's model selection for a particular use. Protocol and purpose
  * are separate: several purposes may use the same provider API.
  */
@@ -1182,6 +1200,14 @@ export type SessionEventKindView =
       driver: string;
       from: number;
       instanceId: string;
+      /**
+       * Ordered text and work boundaries, including boundaries in batches without text.
+       */
+      parts?: ExternalAssistantPartView[];
+      /**
+       * Replayed history from a restored agent session contributes no new messages.
+       */
+      replay?: boolean;
       text: string[];
       through: number;
       type: "externalUpdatesImported";

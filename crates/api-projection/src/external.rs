@@ -24,12 +24,12 @@ fn subject(title: &str, options: &[ExternalInteractionOption]) -> ApprovalSubjec
     }
 }
 
-async fn assistant_chunks(
+async fn assistant_parts(
     blobs: &dyn BlobStore,
     driver: &str,
     batch: &BlobRef,
     replay: bool,
-) -> Result<Vec<String>, AgentApiError> {
+) -> Result<Vec<acp::AcpTranscriptPart>, AgentApiError> {
     if replay {
         return Ok(Vec::new());
     }
@@ -42,20 +42,40 @@ async fn assistant_chunks(
         .read_bytes(batch)
         .await
         .map_err(map_blob_store_error)?;
-    let mut chunks = Vec::new();
+    let mut parts = Vec::new();
     for line in bytes
         .split(|byte| *byte == b'\n')
         .filter(|line| !line.is_empty())
     {
         // A malformed frame interrupts the run. Its bytes remain in the batch;
         // the failure must not hide valid text that the harness sent before it.
-        if let Ok(Some(chunk)) = acp::project_text(line)
-            && chunk.role == acp::AcpTextRole::Assistant
-        {
-            chunks.push(chunk.text);
+        if let Ok(Some(part)) = acp::project_transcript_part(line) {
+            parts.push(part);
         }
     }
-    Ok(chunks)
+    Ok(parts)
+}
+
+fn batch_text(
+    parts: Vec<acp::AcpTranscriptPart>,
+) -> (Vec<String>, Vec<api::ExternalAssistantPartView>) {
+    let mut text = Vec::new();
+    let mut layout = Vec::new();
+    for part in parts {
+        match part {
+            acp::AcpTranscriptPart::Text(chunk) => {
+                layout.push(api::ExternalAssistantPartView::Text {
+                    text_index: text.len(),
+                    message_id: chunk.message_id,
+                });
+                text.push(chunk.text);
+            }
+            acp::AcpTranscriptPart::Boundary => {
+                layout.push(api::ExternalAssistantPartView::Boundary)
+            }
+        }
+    }
+    (text, layout)
 }
 
 pub(super) async fn project_entry(
@@ -237,14 +257,20 @@ pub(super) async fn project_entry(
             driver,
             replay,
             ..
-        } => SessionEventKindView::ExternalUpdatesImported {
-            text: assistant_chunks(blobs, &driver, &batch_ref, replay).await?,
-            driver,
-            instance_id,
-            from,
-            through,
-            batch_ref: batch_ref.as_str().into(),
-        },
+        } => {
+            let (text, parts) =
+                batch_text(assistant_parts(blobs, &driver, &batch_ref, replay).await?);
+            SessionEventKindView::ExternalUpdatesImported {
+                text,
+                parts,
+                replay,
+                driver,
+                instance_id,
+                from,
+                through,
+                batch_ref: batch_ref.as_str().into(),
+            }
+        }
     };
     Ok(SessionEventView {
         cursor: event_cursor(entry.position.seq),
@@ -399,6 +425,8 @@ impl ExternalRun {
         let mut through = end;
         let mut remaining = MAX_TEXT_BYTES;
         let mut chunks = Vec::new();
+        let mut message_id = None;
+        let mut latest_instance = None;
         let mut earlier_events_omitted = first > self.start.as_u64();
         'pages: while through > first {
             let after = first.max(through.saturating_sub(128));
@@ -416,29 +444,48 @@ impl ExternalRun {
             }
             through = after;
             for entry in page.entries.into_iter().rev() {
+                if entry.event.kind == harness::external::kind::GAP
+                    && decode(&entry)?.run_id() == Some(self.run_id)
+                {
+                    break 'pages;
+                }
                 if entry.event.kind == harness::external::kind::UPDATES_IMPORTED
                     && let ExternalEvent::UpdatesImported {
                         run_id: Some(number),
+                        instance_id,
                         driver,
                         batch_ref,
                         replay,
                         ..
                     } = decode(&entry)?
                     && number == self.run_id
+                    && !replay
                 {
-                    for mut chunk in assistant_chunks(blobs, &driver, &batch_ref, replay)
-                        .await?
-                        .into_iter()
-                        .rev()
+                    if latest_instance
+                        .as_ref()
+                        .is_some_and(|id| id != &instance_id)
                     {
-                        if chunk.len() > remaining {
-                            let offset = chunk.ceil_char_boundary(chunk.len() - remaining);
-                            chunks.push(chunk.split_off(offset));
+                        break 'pages;
+                    }
+                    latest_instance = Some(instance_id);
+                    let parts = assistant_parts(blobs, &driver, &batch_ref, replay).await?;
+                    for part in parts.into_iter().rev() {
+                        let acp::AcpTranscriptPart::Text(chunk) = part else {
+                            break 'pages;
+                        };
+                        if !chunks.is_empty() && chunk.message_id != message_id {
+                            break 'pages;
+                        }
+                        message_id = chunk.message_id;
+                        let mut text = chunk.text;
+                        if text.len() > remaining {
+                            let offset = text.ceil_char_boundary(text.len() - remaining);
+                            chunks.push(text.split_off(offset));
                             earlier_events_omitted = true;
                             break 'pages;
                         }
-                        remaining -= chunk.len();
-                        chunks.push(chunk);
+                        remaining -= text.len();
+                        chunks.push(text);
                     }
                 }
             }
@@ -506,14 +553,29 @@ mod tests {
         }
         bytes.extend(b"bad frame\n");
         let reference = store.put_bytes(bytes.clone()).await.unwrap();
-        assert_eq!(
-            assistant_chunks(&store, "acp-v1", &reference, false)
+        let (text, parts) = batch_text(
+            assistant_parts(&store, "acp-v1", &reference, false)
                 .await
                 .unwrap(),
-            ["Hello", " world"]
+        );
+        assert_eq!(text, ["Hello", " world"]);
+        use api::ExternalAssistantPartView::{Boundary, Text};
+        assert_eq!(
+            parts,
+            [
+                Text {
+                    text_index: 0,
+                    message_id: None
+                },
+                Boundary,
+                Text {
+                    text_index: 1,
+                    message_id: None
+                },
+            ]
         );
         assert!(
-            assistant_chunks(&store, "acp-v1", &reference, true)
+            assistant_parts(&store, "acp-v1", &reference, true)
                 .await
                 .unwrap()
                 .is_empty()
@@ -609,5 +671,123 @@ mod tests {
             }
         }
         assert_eq!(transcript, full);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn detail_tracks_only_the_latest_assistant_message_across_batches() {
+        use serde_json::json;
+
+        fn text(message_id: Option<&str>, value: &str) -> serde_json::Value {
+            let mut update = json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": value }
+            });
+            if let Some(id) = message_id {
+                update["messageId"] = id.into();
+            }
+            update
+        }
+
+        let tool = json!({ "sessionUpdate": "tool_call", "toolCallId": "t" });
+        let usage = json!({ "sessionUpdate": "usage_update", "used": 1, "size": 10 });
+        // Each row is a new imported batch (or gap) and its expected live reply.
+        let steps = [
+            ("one", false, Some(text(Some("a"), "intro")), Some("intro")),
+            ("one", false, Some(tool.clone()), None),
+            ("one", false, Some(text(Some("a"), "hi")), Some("hi")),
+            ("one", false, Some(usage.clone()), Some("hi")),
+            ("one", false, Some(text(Some("a"), "!")), Some("hi!")),
+            ("one", false, Some(text(Some("b"), "new")), Some("new")),
+            ("one", false, Some(text(None, "anon")), Some("anon")),
+            ("two", true, Some(tool), Some("anon")),
+            ("two", false, Some(usage), None),
+            ("two", false, Some(text(None, "reply")), Some("reply")),
+            ("two", false, None, None),
+            (
+                "two",
+                false,
+                Some(text(None, "after gap")),
+                Some("after gap"),
+            ),
+        ];
+
+        let sessions = InMemorySessionStore::new();
+        let blobs = InMemoryBlobStore::new();
+        let session_id = SessionId::new("assistant-messages");
+        let mut record = sessions
+            .create_session_with_engine(
+                CreateSession {
+                    session_id: session_id.clone(),
+                    display_name: None,
+                    metadata: Default::default(),
+                    origin: None,
+                    created_at_ms: 1,
+                    delete_after_close_ms: None,
+                },
+                SessionEngine::External,
+            )
+            .await
+            .unwrap();
+        let accepted = ExternalEvent::RunAccepted {
+            run_id: 1,
+            submission_id: None,
+            source: RunSource::Input { input: vec![] },
+            requested_by: None,
+            notify_on_terminal: vec![],
+        };
+        let mut events = vec![accepted.uncommitted(1).unwrap()];
+        let mut expected_replies = Vec::new();
+        for (index, (instance, replay, update, expected)) in steps.into_iter().enumerate() {
+            let seq = index as u64 + 1;
+            let event = if let Some(update) = update {
+                let frame = json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": { "sessionId": "s", "update": update }
+                });
+                let batch_ref = blobs
+                    .put_bytes(serde_json::to_vec(&frame).unwrap())
+                    .await
+                    .unwrap();
+                ExternalEvent::UpdatesImported {
+                    run_id: Some(1),
+                    instance_id: instance.into(),
+                    from: seq,
+                    through: seq,
+                    batch_ref,
+                    replay,
+                    driver: "acp-v1".into(),
+                }
+            } else {
+                ExternalEvent::Gap {
+                    run_id: Some(1),
+                    instance_id: instance.into(),
+                    from: seq,
+                    through: seq,
+                }
+            };
+            events.push(event.uncommitted(1).unwrap());
+            expected_replies.push(expected);
+        }
+        let entries = sessions
+            .append(AppendSessionEvents {
+                session_id,
+                expected_head: None,
+                events,
+            })
+            .await
+            .unwrap()
+            .entries;
+        let run = external_runs(&entries).unwrap().remove(&1).unwrap();
+        for (entry, expected) in entries.iter().skip(1).zip(expected_replies) {
+            record.head = Some(entry.position.clone());
+            let detail = run.detail(&sessions, &blobs, &record).await.unwrap();
+            assert_eq!(
+                detail.output_text.as_deref(),
+                expected,
+                "at event {:?}",
+                entry.position.seq
+            );
+        }
     }
 }

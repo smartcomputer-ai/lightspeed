@@ -1903,6 +1903,38 @@ class EventJoinsView(TypedDict):
     turnId: NotRequired[str | None]
 
 
+class ExternalAssistantPartViewText(TypedDict):
+    """
+    How an imported batch contributes to assistant messages in the transcript.
+    """
+
+    messageId: NotRequired[str | None]
+    """
+    Native message identity when the harness supplies one.
+    """
+    textIndex: int
+    """
+    Index in this batch's `text` array.
+    """
+    type: Literal['text']
+
+
+class ExternalAssistantPartViewBoundary(TypedDict):
+    """
+    Intervening agent work ends the preceding assistant message.
+    """
+
+    type: Literal['boundary']
+
+
+ExternalAssistantPartView: TypeAlias = (
+    ExternalAssistantPartViewText | ExternalAssistantPartViewBoundary
+)
+"""
+How an imported batch contributes to assistant messages in the transcript.
+"""
+
+
 class GitHubInstallationView(TypedDict):
     accountLogin: NotRequired[str | None]
     installationId: int
@@ -2813,6 +2845,8 @@ SessionEventKindViewExternalUpdatesImported = TypedDict(
         'driver': str,
         'from': int,
         'instanceId': str,
+        'parts': NotRequired[list[ExternalAssistantPartView]],
+        'replay': NotRequired[bool],
         'text': list[str],
         'through': int,
         'type': Literal['externalUpdatesImported'],

@@ -8431,6 +8431,50 @@
       },
       "type": "object"
     },
+    "ExternalAssistantPartView": {
+      "description": "How an imported batch contributes to assistant messages in the transcript.",
+      "oneOf": [
+        {
+          "properties": {
+            "messageId": {
+              "description": "Native message identity when the harness supplies one.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "textIndex": {
+              "description": "Index in this batch's `text` array.",
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "textIndex"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Intervening agent work ends the preceding assistant message.",
+          "properties": {
+            "type": {
+              "const": "boundary",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "FeaturesConfig": {
       "additionalProperties": false,
       "description": "Capability grants. An absent feature is not granted; `{}` grants it with\ndefaults. Every block carries a behavior `version` that pins semantics.",
@@ -11899,6 +11943,17 @@
             },
             "instanceId": {
               "type": "string"
+            },
+            "parts": {
+              "description": "Ordered text and work boundaries, including boundaries in batches without text.",
+              "items": {
+                "$ref": "#/definitions/ExternalAssistantPartView"
+              },
+              "type": "array"
+            },
+            "replay": {
+              "description": "Replayed history from a restored agent session contributes no new messages.",
+              "type": "boolean"
             },
             "text": {
               "items": {

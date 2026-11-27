@@ -48,13 +48,14 @@ export function sectionsByRun(
     const outputRef = section.summary?.outputContentRef;
     for (let index = section.work.length - 1; index >= 0; index -= 1) {
       const entry = section.work[index]!;
-      // A loaded completion is authoritative, including an explicit empty
-      // output. Never substitute an interim note when its output isn't loaded.
-      const matches = outputRef !== undefined
-        ? outputRef !== null && entry.kind === "message"
-          && entry.contentRef === outputRef && entry.runId === section.runId
-        : index === section.work.length - 1;
-      if (matches && entry.kind === "message" && entry.role === "assistant") {
+      if (entry.kind !== "message" || entry.role !== "assistant") continue;
+      // Core completions identify their output by CAS reference. A supervised
+      // agent identifies its reply through the boundaries in its native stream.
+      let matches: boolean;
+      if (outputRef != null) matches = entry.runId === section.runId && entry.contentRef === outputRef;
+      else if (entry.external) matches = entry.runId === section.runId && entry.key === section.summary?.outputMessageKey;
+      else matches = outputRef === undefined && index === section.work.length - 1;
+      if (matches) {
         section.reply = entry;
         section.work = section.work.filter((_, i) => i !== index);
         break;

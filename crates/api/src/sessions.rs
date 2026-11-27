@@ -1418,6 +1418,25 @@ pub enum CodeToolProgressPhase {
     ScopeClosed,
 }
 
+/// How an imported batch contributes to assistant messages in the transcript.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum ExternalAssistantPartView {
+    Text {
+        /// Index in this batch's `text` array.
+        text_index: usize,
+        /// Native message identity when the harness supplies one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<String>,
+    },
+    /// Intervening agent work ends the preceding assistant message.
+    Boundary,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(
     tag = "type",
@@ -1440,6 +1459,12 @@ pub enum SessionEventKindView {
         through: u64,
         batch_ref: String,
         text: Vec<String>,
+        /// Replayed history from a restored agent session contributes no new messages.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        replay: bool,
+        /// Ordered text and work boundaries, including boundaries in batches without text.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        parts: Vec<ExternalAssistantPartView>,
     },
     ExternalInstanceStarted {
         instance_id: String,
