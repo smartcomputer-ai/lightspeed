@@ -716,6 +716,28 @@ impl HttpAgentApi {
             .map_err(|_| AgentApiError::internal("invalid API response").into())
     }
 
+    pub(crate) async fn open_follow(
+        &self,
+        session_id: &str,
+        after: u64,
+    ) -> anyhow::Result<reqwest::Response> {
+        let response = self
+            .send(
+                api::METHOD_SESSION_EVENTS_FOLLOW,
+                serde_json::json!({"sessionId":session_id,"after":after}),
+            )
+            .await?;
+        anyhow::ensure!(
+            response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.starts_with("text/event-stream")),
+            "expected a session event stream"
+        );
+        Ok(response)
+    }
+
     async fn send(
         &self,
         operation: &str,
@@ -748,6 +770,9 @@ impl HttpAgentApi {
                 format!("{base}{suffix}"),
             )
             .headers(headers);
+        if parts.transfer == api::HttpTransfer::Sse {
+            request = request.header(reqwest::header::ACCEPT, "text/event-stream");
+        }
         if let Some(body) = parts.body {
             request = request.json(&body);
         }

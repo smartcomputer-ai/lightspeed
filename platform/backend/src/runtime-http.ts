@@ -158,13 +158,6 @@ function deleteField(object: Record<string, unknown>, field: string) {
 /** Web streams propagate demand and cancellation; identity and hop-by-hop
  * headers never cross from the caller to the trusted runtime connection. */
 async function forward(request: Request, url: URL, identity: Record<string, string>, rewrittenBody?: string, watch = false): Promise<Response> {
-  const abort = new AbortController();
-  const cancel = () => abort.abort();
-  request.signal.addEventListener("abort", cancel, { once: true });
-  if (request.signal.aborted) cancel();
-  const watchExpiry = watch ? new DOMException("Watch expired", "AbortError") : undefined;
-  const timer = watchExpiry && setTimeout(() => abort.abort(watchExpiry), 60_000);
-  const cleanup = () => { if (timer) clearTimeout(timer); request.signal.removeEventListener("abort", cancel); };
   const headers = new Headers(identity);
   headers.set("accept-encoding", "identity");
   for (const name of ["content-type", "accept", "if-match", "if-none-match", "last-event-id"]) {
@@ -172,8 +165,27 @@ async function forward(request: Request, url: URL, identity: Record<string, stri
   }
   if (rewrittenBody === undefined && request.headers.has("content-length")) headers.set("content-length", request.headers.get("content-length")!);
   if (rewrittenBody !== undefined) headers.set("content-type", "application/json");
+  return proxyRuntimeResponse(request.signal, watch, signal => fetch(url, {
+    method: request.method, headers, body: rewrittenBody ?? request.body, signal, redirect: "error", duplex: "half",
+  } as RequestInit));
+}
+
+/** Both the resource API and browser transcript stream renew their membership and visibility
+ * checks on reconnect. Disconnects also cancel the upstream body, including a parked follow. */
+export async function proxyRuntimeResponse(
+  signal: AbortSignal,
+  watch: boolean,
+  open: (signal: AbortSignal) => Promise<Response>,
+): Promise<Response> {
+  const abort = new AbortController();
+  const cancel = () => abort.abort();
+  signal.addEventListener("abort", cancel, { once: true });
+  if (signal.aborted) cancel();
+  const watchExpiry = watch ? new DOMException("Watch expired", "AbortError") : undefined;
+  const timer = watchExpiry && setTimeout(() => abort.abort(watchExpiry), 60_000);
+  const cleanup = () => { if (timer) clearTimeout(timer); signal.removeEventListener("abort", cancel); };
   try {
-    const upstream = await fetch(url, { method: request.method, headers, body: rewrittenBody ?? request.body, signal: abort.signal, redirect: "error", duplex: "half" } as RequestInit);
+    const upstream = await open(abort.signal);
     const outputHeaders = new Headers({ "x-lightspeed-contract-revision": HTTP_CONTRACT_REVISION });
     for (const name of ["content-type", "content-length", "cache-control", "etag", "content-disposition", "retry-after"]) {
       const value = upstream.headers.get(name); if (value) outputHeaders.set(name, value);

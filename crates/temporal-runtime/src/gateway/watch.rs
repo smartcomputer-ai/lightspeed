@@ -52,7 +52,7 @@ struct RegistryState {
     total: usize,
 }
 
-struct Permit {
+pub(super) struct Permit {
     registry: Arc<WatchRegistry>,
     key: String,
 }
@@ -71,13 +71,10 @@ impl Drop for Permit {
 }
 
 impl WatchRegistry {
-    pub(super) fn subscribe(
+    pub(super) fn acquire(
         self: &Arc<Self>,
-        store: Arc<PgStore>,
         context: &RequestContext,
-        params: UniverseWatchParams,
-    ) -> Result<Subscription, AgentApiError> {
-        validate(&params)?;
+    ) -> Result<Permit, AgentApiError> {
         // Tag each identity class so an actor cannot collide with a token name.
         let key = match (&context.actor, &context.token_name) {
             (Some(actor), _) => format!("actor/{actor}"),
@@ -90,6 +87,23 @@ impl WatchRegistry {
         {
             return Err(AgentApiError::rejected("watch connection limit reached"));
         }
+        state.total += 1;
+        *state.keys.entry(key.clone()).or_default() += 1;
+        Ok(Permit {
+            registry: self.clone(),
+            key,
+        })
+    }
+
+    pub(super) fn subscribe(
+        self: &Arc<Self>,
+        store: Arc<PgStore>,
+        context: &RequestContext,
+        params: UniverseWatchParams,
+    ) -> Result<Subscription, AgentApiError> {
+        validate(&params)?;
+        let permit = self.acquire(context)?;
+        let mut state = lock(&self.0);
         let universe = store.config().universe_id;
         state.hubs.retain(|_, hub| hub.strong_count() > 0);
         let queue = Arc::new(Queue::new());
@@ -113,18 +127,13 @@ impl WatchRegistry {
             state.hubs.insert(universe, Arc::downgrade(&fresh));
             hub = Some(fresh);
         }
-        state.total += 1;
-        *state.keys.entry(key.clone()).or_default() += 1;
         let receiver = queue.wake.subscribe();
         Ok(Subscription {
             hub: hub.expect("subscribed hub"),
             id: id.expect("subscriber id"),
             queue,
             receiver,
-            _permit: Permit {
-                registry: self.clone(),
-                key,
-            },
+            _permit: permit,
         })
     }
 }
@@ -366,7 +375,7 @@ impl Subscription {
 
 fn row_key(change: Change) -> Option<RowKey> {
     let kind = match change.kind {
-        ChangeKind::Universe => return None,
+        ChangeKind::Universe | ChangeKind::SessionDraft => return None,
         ChangeKind::Session if change.rev.is_none() => return None,
         ChangeKind::Session => WatchKind::Session,
         ChangeKind::Bot => WatchKind::Bot,

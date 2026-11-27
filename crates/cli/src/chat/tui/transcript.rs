@@ -19,6 +19,7 @@ pub(crate) struct TranscriptOptions {
 #[derive(Debug)]
 pub(crate) struct TranscriptState {
     options: TranscriptOptions,
+    live_drafts: Vec<api::SessionDraftItemView>,
     cells: Vec<Box<dyn ChatCell>>,
     pending_history_cell_indices: Vec<usize>,
     emitted_history_cells: Vec<(String, String)>,
@@ -46,6 +47,7 @@ impl TranscriptState {
     pub(crate) fn new(options: TranscriptOptions) -> Self {
         Self {
             options,
+            live_drafts: Vec::new(),
             cells: Vec::new(),
             pending_history_cell_indices: Vec::new(),
             emitted_history_cells: Vec::new(),
@@ -61,6 +63,42 @@ impl TranscriptState {
 
     pub(crate) fn apply_chat_event(&mut self, event: ChatEvent) {
         match event {
+            ChatEvent::LiveDrafts { items: drafts } => self.live_drafts = drafts,
+            ChatEvent::LiveDraftChanges { changes } => {
+                for change in changes {
+                    match change {
+                        api::SessionDraftChange::Put { item } => {
+                            if let Some(old) =
+                                self.live_drafts.iter_mut().find(|d| d.key == item.key)
+                            {
+                                *old = item;
+                            } else {
+                                self.live_drafts.push(item);
+                            }
+                        }
+                        api::SessionDraftChange::Remove { key } => {
+                            self.live_drafts.retain(|d| d.key != key)
+                        }
+                        api::SessionDraftChange::Append {
+                            key,
+                            text,
+                            start_offset,
+                            end_offset,
+                            ..
+                        } => {
+                            if let Some(item) = self.live_drafts.iter_mut().find(|d| d.key == key) {
+                                item.text.push_str(&text);
+                                let skip = start_offset.saturating_sub(item.start_offset) as usize;
+                                if skip > 0 && item.text.is_char_boundary(skip) {
+                                    item.text.drain(..skip);
+                                }
+                                item.start_offset = start_offset;
+                                item.end_offset = end_offset;
+                            }
+                        }
+                    }
+                }
+            }
             ChatEvent::Connected(_) => {}
             ChatEvent::SessionsListed { .. }
             | ChatEvent::SkillsListed { .. }
@@ -70,6 +108,7 @@ impl TranscriptState {
                 self.startup_header = None;
                 self.activity = None;
                 self.cells.clear();
+                self.live_drafts.clear();
                 self.pending_history_cell_indices.clear();
                 self.emitted_history_cells.clear();
                 self.pending_user_messages.clear();
@@ -282,6 +321,9 @@ impl TranscriptState {
             );
             lines.extend(active_cell.display_lines(area.width, &render_state));
         }
+        for item in &self.live_drafts {
+            lines.extend(draft_lines(item, area.width));
+        }
         if let Some(activity) = &self.activity {
             lines.extend(activity.display_lines(area.width, &render_state));
         }
@@ -294,6 +336,10 @@ impl TranscriptState {
     pub(crate) fn desired_height(&self, width: u16) -> u16 {
         let render_state = CellRenderState;
         let mut height = u16::from(self.activity.is_some());
+        for item in &self.live_drafts {
+            height = height
+                .saturating_add(u16::try_from(draft_lines(item, width).len()).unwrap_or(u16::MAX));
+        }
         for pending in &self.pending_user_messages {
             let cell = MessageCell::new(&pending.id, "user_pending", &pending.content);
             height = height.saturating_add(cell.desired_height(width, &render_state));
@@ -518,6 +564,22 @@ enum ReconstructedItem {
     },
 }
 
+fn draft_lines(item: &api::SessionDraftItemView, width: u16) -> Vec<Line<'static>> {
+    use crate::chat::tui::cell::{assistant_message_lines, reasoning_lines};
+    // The terminal owns only its visible tail; earlier live bytes are retained
+    // for reconciliation and the complete committed item goes into history.
+    let text = &item.text[item
+        .text
+        .ceil_char_boundary(item.text.len().saturating_sub(8192))..];
+    match item.kind {
+        api::SessionDraftKind::Reasoning => reasoning_lines(text, width, true),
+        api::SessionDraftKind::Assistant => assistant_message_lines(text, width),
+        api::SessionDraftKind::Tool => {
+            NoticeCell::new(&item.key.item_id, text).display_lines(width, &CellRenderState)
+        }
+    }
+}
+
 fn reconstructed_items(turns: Vec<ChatTurn>) -> Vec<ReconstructedItem> {
     let mut items = Vec::new();
     for turn in turns {
@@ -540,12 +602,48 @@ fn reconstructed_items(turns: Vec<ChatTurn>) -> Vec<ReconstructedItem> {
                 content: reasoning.content,
             });
         }
-        if let Some(assistant) = turn.assistant {
-            items.push(ReconstructedItem::Message {
-                id: format!("{turn_id}:assistant:{}", assistant.id),
-                role: assistant.role,
-                content: assistant.content,
-            });
+        if turn.external_items.is_empty() {
+            if let Some(assistant) = turn.assistant {
+                items.push(ReconstructedItem::Message {
+                    id: format!("{turn_id}:assistant:{}", assistant.id),
+                    role: assistant.role,
+                    content: assistant.content,
+                });
+            }
+        } else {
+            for item in turn.external_items {
+                let id = format!("{turn_id}:external:{}", item.item_id);
+                let mut content = item.text.unwrap_or_default();
+                if item.text_truncated {
+                    content.push('…');
+                }
+                use api::ExternalTranscriptItemKindView as Kind;
+                match item.kind {
+                    Kind::Reasoning => items.push(ReconstructedItem::Reasoning { id, content }),
+                    Kind::Assistant => items.push(ReconstructedItem::Message {
+                        id,
+                        role: "assistant".into(),
+                        content,
+                    }),
+                    Kind::ToolCall | Kind::ToolResult => {
+                        let label = [item.title, item.status]
+                            .into_iter()
+                            .flatten()
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                        let content = [label, content]
+                            .into_iter()
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        items.push(ReconstructedItem::Message {
+                            id,
+                            role: "tool".into(),
+                            content,
+                        });
+                    }
+                }
+            }
         }
         // Only finished runs: a running total would change and re-emit
         // into scrollback on every refresh.
@@ -619,6 +717,73 @@ mod tests {
         ChatMessageView, ChatReasoningView, ChatSessionSummary, ChatToolCallView,
         ChatToolChainView, ChatTurn,
     };
+
+    #[test]
+    fn sealed_external_reply_replaces_its_draft_and_enters_history_once() {
+        let mut transcript = TranscriptState::new(Default::default());
+        let mut item = api::ExternalTranscriptItemView {
+            item_id: "reply".into(),
+            kind: api::ExternalTranscriptItemKindView::Assistant,
+            text: Some("complete reply".into()),
+            text_ref: None,
+            native_ref: None,
+            native_id: None,
+            title: None,
+            status: None,
+            text_truncated: false,
+        };
+        transcript.apply_chat_event(ChatEvent::LiveDrafts {
+            items: vec![api::SessionDraftItemView {
+                key: api::SessionDraftKey {
+                    run_id: "run_1".into(),
+                    turn_id: None,
+                    item_id: item.item_id.clone(),
+                    generation: "env".into(),
+                },
+                kind: api::SessionDraftKind::Assistant,
+                text: "partial".into(),
+                start_offset: 0,
+                end_offset: 7,
+            }],
+        });
+        assert!(transcript.drain_pending_history_lines(80).is_empty());
+        assert!(transcript.desired_height(80) > 0);
+        transcript.apply_chat_event(ChatEvent::LiveDrafts { items: vec![] });
+        let mut turn = ChatTurn {
+            turn_id: "run_1".into(),
+            user: None,
+            assistant_reasoning: None,
+            run: None,
+            tool_chains: vec![],
+            assistant: Some(ChatMessageView {
+                id: "fallback".into(),
+                role: "assistant".into(),
+                content: "complete reply".into(),
+                ref_: None,
+            }),
+            external_items: vec![item.clone()],
+        };
+        item.kind = api::ExternalTranscriptItemKindView::Reasoning;
+        item.item_id = "thought".into();
+        item.text = Some("thinking".into());
+        turn.external_items.insert(0, item);
+        let history = ChatEvent::TranscriptDelta(ChatDelta::ReplaceTurns {
+            session_id: "s".into(),
+            turns: vec![turn],
+        });
+        transcript.apply_chat_event(history.clone());
+        let committed = transcript
+            .drain_pending_history_lines(80)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(committed.matches("complete reply").count(), 1);
+        assert!(committed.contains("thinking"));
+        assert!(!committed.contains("partial"));
+        transcript.apply_chat_event(history);
+        assert!(transcript.drain_pending_history_lines(80).is_empty());
+    }
 
     fn test_tool_chain(id: &str, status: ChatProgressStatus) -> ChatToolChainView {
         ChatToolChainView {
@@ -992,6 +1157,7 @@ mod tests {
         state.apply_chat_event(ChatEvent::TranscriptDelta(ChatDelta::ReplaceTurns {
             session_id: "s-1".into(),
             turns: vec![ChatTurn {
+                external_items: vec![],
                 turn_id: "turn-1".into(),
                 user: None,
                 assistant_reasoning: None,
@@ -1040,6 +1206,7 @@ mod tests {
         state.apply_chat_event(ChatEvent::TranscriptDelta(ChatDelta::ReplaceTurns {
             session_id: "s-1".into(),
             turns: vec![ChatTurn {
+                external_items: vec![],
                 turn_id: "turn-1".into(),
                 user: None,
                 assistant_reasoning: None,
@@ -1174,6 +1341,7 @@ mod tests {
         state.apply_chat_event(ChatEvent::TranscriptDelta(ChatDelta::ReplaceTurns {
             session_id: "s-1".into(),
             turns: vec![ChatTurn {
+                external_items: vec![],
                 turn_id: "turn-1".into(),
                 user: None,
                 assistant_reasoning: None,
@@ -1268,6 +1436,7 @@ mod tests {
         state.apply_chat_event(ChatEvent::TranscriptDelta(ChatDelta::ReplaceTurns {
             session_id: "s-1".into(),
             turns: vec![ChatTurn {
+                external_items: vec![],
                 turn_id: "turn-1".into(),
                 user: None,
                 assistant_reasoning: Some(ChatReasoningView {
@@ -1334,6 +1503,7 @@ mod tests {
         state.apply_chat_event(ChatEvent::TranscriptDelta(ChatDelta::ReplaceTurns {
             session_id: "s-1".into(),
             turns: vec![ChatTurn {
+                external_items: vec![],
                 turn_id: "turn-1".into(),
                 user: None,
                 assistant_reasoning: None,
@@ -1354,6 +1524,7 @@ mod tests {
         state.apply_chat_event(ChatEvent::TranscriptDelta(ChatDelta::ReplaceTurns {
             session_id: "s-1".into(),
             turns: vec![ChatTurn {
+                external_items: vec![],
                 turn_id: "turn-1".into(),
                 user: None,
                 assistant_reasoning: None,
@@ -1474,6 +1645,7 @@ mod tests {
     fn stats_line_follows_finished_turn_only() {
         fn turn(status: api::RunStatus) -> ChatTurn {
             ChatTurn {
+                external_items: vec![],
                 turn_id: "run-1".into(),
                 user: None,
                 assistant_reasoning: None,

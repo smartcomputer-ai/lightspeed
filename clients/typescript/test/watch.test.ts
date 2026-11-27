@@ -79,3 +79,56 @@ describe("watch transport", () => {
     expect((await next).done).toBe(true);
   });
 });
+
+function sessionFrames(entries: [string, unknown][]) {
+  const body = entries.map(([method, params]) =>
+    `event: session/follow/${method}\ndata: ${JSON.stringify(params)}\n\n`,
+  ).join("");
+  return new Response(body, { headers: { "content-type": "text/event-stream" } });
+}
+
+it("resumes a session follow at the last committed event and replaces an interrupted draft", async () => {
+  const requests: string[] = [];
+  const head = { seq: 4 };
+  const fetch: typeof globalThis.fetch = async (url) => {
+    requests.push(String(url));
+    if (requests.length === 1) {
+      return sessionFrames([
+        ["events", { events: [{ cursor: head }], through: head }],
+        ["snapshot", { head, revision: 1, items: [{ text: "hel" }] }],
+        ["end", {}],
+      ]);
+    }
+    return sessionFrames([["snapshot", { head, revision: 2, items: [{ text: "hello" }] }]]);
+  };
+  const client = new LightspeedClient({ endpoint: "https://example.test", universe: "u", fetch });
+  const stream = client.followSession("s", { after: 3 });
+  expect((await stream.next()).value?.method).toBe("session/follow/events");
+  expect((await stream.next()).value?.method).toBe("session/follow/snapshot");
+  expect((await stream.next()).value?.params).toMatchObject({ revision: 2, items: [{ text: "hello" }] });
+  expect(requests.map(url => new URL(url).searchParams.get("after"))).toEqual(["3", "4"]);
+  await stream.return(undefined);
+});
+
+it("reads an oversized durable event before applying the following snapshot", async () => {
+  const head = { seq: 5 };
+  const entry = { cursor: head };
+  const fetch: typeof globalThis.fetch = async (url) => {
+    const request = new URL(String(url));
+    if (request.pathname.endsWith("/follow")) {
+      return sessionFrames([
+        ["read", { after: { seq: 4 }, through: head }],
+        ["snapshot", { head, revision: 0, items: [] }],
+      ]);
+    }
+    expect(request.pathname).toMatch(/\/sessions\/s\/events$/);
+    expect(JSON.parse(request.searchParams.get("after")!)).toEqual({ seq: 4 });
+    expect(request.searchParams.get("limit")).toBe("1");
+    return Response.json({ events: [entry] });
+  };
+  const client = new LightspeedClient({ endpoint: "https://example.test", universe: "u", fetch });
+  expect(await collect(client.followSession("s", { after: 4, reconnect: false }))).toEqual([
+    { method: "session/follow/events", params: { events: [entry], through: head } },
+    { method: "session/follow/snapshot", params: { head, revision: 0, items: [] } },
+  ]);
+});

@@ -48,6 +48,8 @@ beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   requests = [];
   vi.stubGlobal("fetch", vi.fn((url: string, options: RequestInit) => new Promise<Response>((resolve, reject) => {
+    // Exercise the long-poll fallback for a deployment without session follow.
+    if (url.includes("/follow?")) { resolve(new Response(null, {status: 404})); return; }
     const signal = options.signal as AbortSignal;
     signal.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
     requests.push({ url: new URL(url, "http://localhost"), signal, reject,
@@ -299,4 +301,38 @@ describe("recent transcript and live history", () => {
     expect(requests[1]!.url.searchParams.get("direction")).toBe("backward");
     expect(requests[1]!.url.searchParams.has("after")).toBe(false);
   });
+});
+
+it("reconnects to an idle draft and replaces it with one committed message", async () => {
+  let connected!: ReadableStreamDefaultController<Uint8Array>;
+  let streams = 0;
+  const encoder = new TextEncoder();
+  const sends = (method: string, params: unknown) =>
+    connected.enqueue(encoder.encode(`event: session/follow/${method}\ndata: ${JSON.stringify(params)}\n\n`));
+  const urls: URL[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+    const url = new URL(input, "http://localhost");
+    urls.push(url);
+    if (url.pathname.endsWith("/events")) return Response.json(history([], 0));
+    expect(url.pathname).toMatch(/\/follow$/);
+    streams++;
+    return new Response(new ReadableStream({start(controller) {connected = controller;}}), {
+      headers:{"content-type":"text/event-stream"},
+    });
+  }));
+  await act(async () => root.render(<Harness />));
+  const row = {runId:"run_1",itemId:"m",generation:"attempt1",kind:"assistant",startOffset:0,endOffset:2,text:"He"};
+  await act(async () => sends("snapshot",{head:{seq:0},revision:1,items:[row]}));
+  expect(tail.transcript.entries).toMatchObject([{text:"He"}]);
+  await act(async () => connected.error(new TypeError("socket closed")));
+  expect(streams).toBe(2);
+  expect(urls.at(-1)?.searchParams.get("after")).toBe("0");
+  await act(async () => sends("snapshot",{head:{seq:0},revision:2,items:[{...row,endOffset:5,text:"Hello"}]}));
+  expect(tail.transcript.entries).toMatchObject([{text:"Hello"}]);
+  await act(async () => {
+    sends("events",{events:[message(1)],through:{seq:1}});
+    sends("delta",{head:{seq:1},fromRevision:2,revision:3,changes:[{...row,type:"remove"}]});
+  });
+  expect(tail.transcript.entries).toMatchObject([{key:"message-1",text:"Message 1"}]);
+  await act(async () => connected.close());
 });

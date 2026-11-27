@@ -415,7 +415,10 @@ async def test_a_401_that_is_not_the_gateways_is_reported_by_its_status():
 def test_operation_lists_and_documentation_come_from_the_contract():
     contract = json.loads((Path(__file__).resolve().parents[3] / "crates/api/contract/http.json").read_text())
     assert list(OPERATIONS) == [entry["operationId"] for entry in contract["operations"]] == list(OPERATION_INFO)
-    assert set(NOTIFICATIONS) == set(HTTP_OPERATIONS["universe/watch"]["events"]["events"])
+    assert set(NOTIFICATIONS) == {
+        event for operation in HTTP_OPERATIONS.values() if operation["transfer"] == "sse"
+        for event in operation["events"]["events"]
+    }
     assert set(CLIENT_HELPERS.values()) == set(OPERATIONS)
     assert len(CLIENT_HELPERS) == len(OPERATIONS)
     assert set(MANUAL_CLIENT_HELPERS) <= set(CLIENT_HELPERS)
@@ -575,3 +578,59 @@ async def test_named_binary_helpers_use_bytes_streams_and_valid_declared_lengths
         assert await client.upload_blob("sha256:bytes", body(), content_length=3) == {"blobRef": "sha256:bytes", "bytes": 3}
         assert await client.read_workspace_file("workspace", "/file") == b"\x00\xff"
     assert requests[-1].url.params["path"] == "/file"
+
+
+def session_frames(*entries):
+    data = "".join(f"event: session/follow/{method}\ndata: {json.dumps(frame)}\n\n" for method, frame in entries)
+    return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=WatchBody(data))
+
+
+async def test_session_follow_reconnects_after_committed_cursor(monkeypatch):
+    requests = []
+    def handle(request):
+        requests.append(request)
+        assert request.headers["accept"] == "text/event-stream"
+        head = {"seq": 12}
+        if len(requests) == 1:
+            return session_frames(
+                ("events", {"events": [{"cursor": head}], "through": head}),
+                ("snapshot", {"head": head, "revision": 1, "items": [{"text": "hé"}]}),
+            )
+        return session_frames(("snapshot", {"head": head, "revision": 2, "items": [{"text": "héllo"}]}))
+
+    async def no_delay(_):
+        pass
+
+    monkeypatch.setattr("lightspeed.client.asyncio.sleep", no_delay)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        client = AsyncLightspeedClient("http://core/api/v1", universe="u", http_client=http)
+        follow = client.follow_session("example", after=11)
+        assert (await anext(follow))["method"] == "session/follow/events"
+        assert (await anext(follow))["params"]["revision"] == 1
+        assert (await anext(follow))["params"]["items"] == [{"text": "héllo"}]
+        await follow.aclose()
+    assert [request.url.params["after"] for request in requests] == ["11", "12"]
+
+
+async def test_session_follow_reads_oversize_event_before_snapshot():
+    head = {"seq": 5}
+    entry = {"cursor": head}
+
+    def handle(request):
+        if request.url.path.endswith("/follow"):
+            return session_frames(
+                ("read", {"after": {"seq": 4}, "through": head}),
+                ("snapshot", {"head": head, "revision": 0, "items": []}),
+            )
+        assert request.url.path.endswith("/sessions/example/events")
+        assert request.url.params["limit"] == "1"
+        assert json.loads(request.url.params["after"]) == {"seq": 4}
+        return httpx.Response(200, json={"events": [entry]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        client = AsyncLightspeedClient("http://core/api/v1", universe="u", http_client=http)
+        frames = [frame async for frame in client.follow_session("example", after=4, reconnect=False)]
+        assert frames == [
+            {"method": "session/follow/events", "params": {"events": [entry], "through": head}},
+            {"method": "session/follow/snapshot", "params": {"head": head, "revision": 0, "items": []}},
+        ]

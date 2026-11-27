@@ -1,4 +1,6 @@
 //! The environment connection and all native frame bytes stay in the activity.
+pub(super) mod semantic;
+
 use std::time::Duration;
 
 use super::{
@@ -291,19 +293,61 @@ pub(super) async fn import(
         .agent
         .as_ref()
         .ok_or_else(|| invalid(anyhow::anyhow!("agent capabilities unavailable")))?;
-    let page = client
-        .read_agent(&ReadAgentParams {
-            instance_id: AgentInstanceId::new(&request.instance_id).map_err(invalid)?,
-            after: request.cursor,
-            // The workflow advances this cursor only after its raw CAS append.
-            ack: Some(request.cursor),
-            max_entries: ceiling.max_read_entries.min(64),
-            wait_ms: limits.max_wait_ms.min(request.wait_ms),
-            stderr_tail_bytes: 0,
-        })
-        .await
-        .map_err(journal_error)?;
-    capture(state.storage().blobs.as_ref(), request, page).await
+    // Start the batching window only after the first journal wakeup. Control
+    // frames end it immediately; a quiet long-running agent incurs no timer loop.
+    let page_entries = ceiling.max_read_entries.min(64);
+    let instance_id = AgentInstanceId::new(&request.instance_id).map_err(invalid)?;
+    let mut params = ReadAgentParams {
+        instance_id,
+        after: request.cursor,
+        ack: Some(request.cursor),
+        max_entries: page_entries,
+        wait_ms: limits.max_wait_ms.min(request.wait_ms),
+        stderr_tail_bytes: 0,
+    };
+    let page = client.read_agent(&params).await.map_err(journal_error)?;
+    let mut read = page.entries.len();
+    let mut end = page.next;
+    let mut result = capture(request.clone(), page)?;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+    while request.drain_replay.is_none()
+        && result.cursor > request.cursor
+        && result.cursor == end
+        && read < page_entries as usize
+        && result.lost.is_none()
+        && result.facts.is_empty()
+        && result.commands.is_empty()
+    {
+        let wait = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .as_millis() as u64;
+        if wait == 0 || limits.max_wait_ms == 0 {
+            break;
+        }
+        params.after = result.cursor;
+        params.ack = None;
+        params.max_entries = page_entries - read as u32;
+        params.wait_ms = wait.min(limits.max_wait_ms);
+        let page = client.read_agent(&params).await.map_err(journal_error)?;
+        if page.entries.is_empty() {
+            break;
+        }
+        read += page.entries.len();
+        end = page.next;
+        let next = capture(
+            ExternalImportRequest {
+                cursor: result.cursor,
+                driver: result.driver.clone(),
+                ..request.clone()
+            },
+            page,
+        )?;
+        if next.semantic_replay != result.semantic_replay {
+            break;
+        }
+        result = next;
+    }
+    Ok(result)
 }
 
 // A page that fails sequence or message validation cannot be safely imported.
@@ -315,13 +359,14 @@ fn journal_error(error: ClientError) -> ActivityError {
     }
 }
 
-async fn capture(
-    blobs: &dyn harness::storage::BlobStore,
+fn capture(
     request: ExternalImportRequest,
     page: environment_protocol::data::agent::ReadAgentResponse,
 ) -> Result<ExternalImportResult, ActivityError> {
     let mut result = ExternalImportResult {
         settled: false,
+        semantic_replay: None,
+        visible_through: None,
         driver: request.driver,
         cursor: request.cursor,
         events: vec![],
@@ -329,7 +374,6 @@ async fn capture(
         facts: vec![],
         lost: None,
     };
-    let mut raw = Vec::new();
     let mut replay = None;
     for entry in page.entries {
         match entry {
@@ -349,8 +393,6 @@ async fn capture(
                 // at envd while the controller commits and acts on this prefix.
                 if let Some(restoring) = request.drain_replay {
                     replay = Some(restoring);
-                    raw.extend_from_slice(data.as_bytes());
-                    raw.push(b'\n');
                     result.cursor = seq;
                     continue;
                 }
@@ -365,8 +407,6 @@ async fn capture(
                     break;
                 }
                 replay = Some(is_replay);
-                raw.extend_from_slice(data.as_bytes());
-                raw.push(b'\n');
                 result.cursor = seq;
                 match decoded {
                     Ok(t) => {
@@ -377,6 +417,7 @@ async fn capture(
                             || t.facts.iter().any(|f| !matches!(f, AcpFact::Update { .. })))
                             && serde_json::to_vec(&(&next, &t)).map_err(invalid)?.len() > 256 * 1024
                         {
+                            result.visible_through = Some(seq - 1);
                             result.lost =
                                 Some("external agent control metadata exceeds 256 KiB".into());
                             break;
@@ -393,6 +434,7 @@ async fn capture(
                         }
                     }
                     Err(error) => {
+                        result.visible_through = Some(seq - 1);
                         result.lost = Some(error.to_string());
                         break;
                     }
@@ -400,32 +442,7 @@ async fn capture(
             }
         }
     }
-    if !raw.is_empty() {
-        let through = result
-            .events
-            .first()
-            .and_then(|e| {
-                if let ExternalEvent::Gap { from, .. } = e {
-                    Some(from - 1)
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(result.cursor);
-        let batch_ref = blobs.put_bytes(raw).await.map_err(activity_error)?;
-        result.events.insert(
-            0,
-            ExternalEvent::UpdatesImported {
-                run_id: request.run_id,
-                instance_id: request.instance_id,
-                from: request.cursor + 1,
-                through,
-                batch_ref,
-                driver: "acp-v1".into(),
-                replay: replay.unwrap_or(false),
-            },
-        );
-    }
+    result.semantic_replay = (result.cursor > request.cursor).then_some(replay.unwrap_or(false));
     if result.cursor == page.end
         && !matches!(
             page.state,
@@ -471,10 +488,7 @@ pub(super) async fn submission_matches(
 mod tests {
     use super::*;
     use environment_protocol::data::agent::{AgentGapReason, ReadAgentResponse};
-    use harness::{
-        external::acp::AcpDriver,
-        storage::{BlobStore, InMemoryBlobStore},
-    };
+    use harness::external::acp::AcpDriver;
 
     use serde_json::{Value, json};
 
@@ -511,41 +525,28 @@ mod tests {
         }
     }
 
-    async fn contents(blobs: &InMemoryBlobStore, event: &ExternalEvent) -> Vec<u8> {
-        let ExternalEvent::UpdatesImported { batch_ref, .. } = event else {
-            panic!("expected native batch")
-        };
-        blobs.read_bytes(batch_ref).await.unwrap()
-    }
-
-    #[tokio::test]
-    async fn malformed_line_retains_the_valid_prefix_and_unmodified_native_bytes() {
-        let blobs = InMemoryBlobStore::new();
+    #[test]
+    fn malformed_line_reports_cursor_and_leaves_native_bytes_out_of_history() {
         let mut valid = encoded(json!({
             "jsonrpc":"2.0",
             "method":"extension/notice",
             "params":{"note":"native private output"}
         }));
-        // Byte-for-byte capture includes trailing whitespace.
+        // Whitespace is valid transport data and must not enter workflow history.
         valid.push(b' ');
         let invalid = b"broken\xff";
         let result = capture(
-            &blobs,
             request(AcpDriver::default()),
             page(
                 vec![line(1, &valid), line(2, invalid), line(3, b"later")],
                 3,
             ),
         )
-        .await
         .unwrap();
         assert_eq!(result.cursor, 2);
         assert!(result.lost.is_some());
-        assert_eq!(result.events.len(), 1);
-        assert_eq!(
-            contents(&blobs, &result.events[0]).await,
-            [valid.as_slice(), b"\n", invalid, b"\n"].concat()
-        );
+        assert!(result.events.is_empty());
+        assert_eq!(result.semantic_replay, Some(false));
         assert!(
             !serde_json::to_string(&result)
                 .unwrap()
@@ -553,9 +554,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn capture_flushes_a_native_prefix_before_the_explicit_gap() {
-        let blobs = InMemoryBlobStore::new();
+    #[test]
+    fn capture_reports_a_gap_after_the_replay_prefix() {
         let mut r = request(AcpDriver::default());
         r.drain_replay = Some(true);
         let gap = AgentJournalEntry::Gap {
@@ -563,32 +563,21 @@ mod tests {
             through: 5,
             reason: AgentGapReason::Lost,
         };
-        let result = capture(&blobs, r, page(vec![line(1, b"opaque"), gap], 5))
-            .await
-            .unwrap();
+        let result = capture(r, page(vec![line(1, b"opaque"), gap], 5)).unwrap();
         assert_eq!(result.cursor, 5);
         assert!(matches!(
             result.events.as_slice(),
-            [
-                ExternalEvent::UpdatesImported {
-                    from: 1,
-                    through: 1,
-                    replay: true,
-                    ..
-                },
-                ExternalEvent::Gap {
-                    from: 2,
-                    through: 5,
-                    ..
-                }
-            ]
+            [ExternalEvent::Gap {
+                from: 2,
+                through: 5,
+                ..
+            }]
         ));
-        assert_eq!(contents(&blobs, &result.events[0]).await, b"opaque\n");
+        assert_eq!(result.semantic_replay, Some(true));
     }
 
-    #[tokio::test]
-    async fn restore_replay_and_its_completion_cannot_share_a_live_batch() {
-        let blobs = InMemoryBlobStore::new();
+    #[test]
+    fn restore_replay_and_its_completion_cannot_share_a_live_batch() {
         let mut driver = AcpDriver::default();
         let initialize = driver.initialize().unwrap();
         driver
@@ -619,38 +608,20 @@ mod tests {
             "result": {}
         }));
         let ret = capture(
-            &blobs,
             request(driver),
             page(vec![line(1, &update), line(2, &done)], 2),
         )
-        .await
         .unwrap();
         assert_eq!(ret.cursor, 1);
-        assert!(matches!(
-            ret.events.as_slice(),
-            [ExternalEvent::UpdatesImported {
-                from: 1,
-                through: 1,
-                replay: true,
-                ..
-            }]
-        ));
+        assert!(ret.events.is_empty());
+        assert_eq!(ret.semantic_replay, Some(true));
         assert!(ret.facts.is_empty());
         let mut next = request(ret.driver);
         next.cursor = 1;
-        let ret = capture(&blobs, next, page(vec![line(2, &done)], 2))
-            .await
-            .unwrap();
+        let ret = capture(next, page(vec![line(2, &done)], 2)).unwrap();
         assert_eq!(ret.cursor, 2);
-        assert!(matches!(
-            ret.events.as_slice(),
-            [ExternalEvent::UpdatesImported {
-                from: 2,
-                through: 2,
-                replay: false,
-                ..
-            }]
-        ));
+        assert!(ret.events.is_empty());
+        assert_eq!(ret.semantic_replay, Some(false));
         assert!(matches!(
             ret.facts.as_slice(),
             [AcpFact::ConversationBound { restored: true, .. }]

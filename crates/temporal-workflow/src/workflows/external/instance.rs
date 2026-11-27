@@ -137,6 +137,77 @@ async fn prompt(ctx: &Context, args: &ExternalSessionArgs, s: &mut Snapshot) -> 
     send(ctx, args, s, command, Some(source)).await
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn commit(
+    ctx: &Context,
+    args: &ExternalSessionArgs,
+    s: &mut Snapshot,
+    instance_id: &str,
+    run_id: Option<u64>,
+    from: u64,
+    through: u64,
+    replay: bool,
+    finalized: bool,
+    visible_through: Option<u64>,
+) -> anyhow::Result<Option<harness::BlobRef>> {
+    let request = crate::ExternalCommitRequest {
+        session_id: args.session_id.clone(),
+        environment_id: args.environment_id.clone(),
+        instance_id: instance_id.into(),
+        run_id,
+        from,
+        through,
+        replay,
+        finalized,
+        visible_through,
+        expected_head: s.head.clone(),
+        observed_at_ms: now(ctx),
+    };
+    let result = ctx
+        .execute_activity(
+            WorkflowActivities::external_session_commit,
+            request,
+            crate::activity_options(),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!(super::super::session::activity_failure_message(&e)))?;
+    s.head = result.head;
+    Ok(result.output)
+}
+
+async fn commit_prefix(
+    ctx: &Context,
+    args: &ExternalSessionArgs,
+    s: &mut Snapshot,
+    instance: &str,
+    run_id: Option<u64>,
+    result: &crate::ExternalImportResult,
+) -> anyhow::Result<()> {
+    if let Some(replay) = result.semantic_replay {
+        commit(
+            ctx,
+            args,
+            s,
+            instance,
+            run_id,
+            s.cursor,
+            result.cursor,
+            replay,
+            false,
+            result.visible_through,
+        )
+        .await?;
+        if let Some(run_id) = run_id {
+            s.semantic = Some(SemanticRun {
+                run_id,
+                instance_id: instance.to_owned(),
+                cursor: result.cursor,
+            });
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn poll(
     ctx: &Context,
     args: &ExternalSessionArgs,
@@ -184,6 +255,8 @@ pub(super) async fn poll(
         _=pending=>{temporalio_sdk::CancellableFuture::cancel(activity.as_ref().get_ref());return Ok(());},
         _=cancelled=>{temporalio_sdk::CancellableFuture::cancel(activity.as_ref().get_ref());return Ok(());},
     }.map_err(|e|generation_error(super::super::session::activity_failure_message(&e)))?;
+    let run_id = s.active.as_ref().map(|r| r.id);
+    commit_prefix(ctx, args, s, &instance_id, run_id, &result).await?;
     append(ctx, args, s, result.events).await?;
     s.cursor = result.cursor;
     s.driver = result.driver;
@@ -384,9 +457,13 @@ pub(super) async fn lost(
     reason: String,
 ) -> anyhow::Result<()> {
     let run_id = s.active.as_ref().map(|r| r.id);
-    let (events, run) = fence(s, &reason);
+    let (events, mut run) = fence(s, &reason);
+    let semantic = s
+        .semantic
+        .as_ref()
+        .is_some_and(|source| Some(source.run_id) == run_id);
     append(ctx, args, s, events).await?;
-    if let Some((run, outcome)) = run {
+    if !semantic && let Some((run, outcome)) = run.take() {
         finish(ctx, args, s, run, outcome).await?;
     }
     if let Some(instance_id) = s.instance.clone() {
@@ -402,6 +479,9 @@ pub(super) async fn lost(
             s.warning = Some(error.to_string());
         }
         s.instance = None;
+    }
+    if let Some((run, outcome)) = run {
+        finish(ctx, args, s, run, outcome).await?;
     }
     Ok(())
 }
@@ -455,6 +535,14 @@ async fn drain(
             )
             .await
             .map_err(|e| generation_error(super::super::session::activity_failure_message(&e)))?;
+        // A legacy run may already have recorded its terminal event before the
+        // cleanup activity first returns a semantic page after a deployment.
+        // Advance that instance's checkpoint without reopening a completed run.
+        let visible_run = run_id.filter(|id| {
+            s.active.as_ref().is_some_and(|run| run.id == *id)
+                || s.semantic.as_ref().is_some_and(|run| run.run_id == *id)
+        });
+        commit_prefix(ctx, args, s, instance_id, visible_run, &result).await?;
         append(ctx, args, s, result.events).await?;
         let advanced = result.cursor > s.cursor;
         s.cursor = result.cursor;

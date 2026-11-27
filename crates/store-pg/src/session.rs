@@ -67,12 +67,27 @@ impl PgStore {
             .begin()
             .await
             .map_err(|error| session_sql_error("begin append transaction", error))?;
+        let (result, changes) = self.append_session_in_tx(&mut tx, request).await?;
+        tx.commit()
+            .await
+            .map_err(|error| session_sql_error("commit append transaction", error))?;
+        for change in changes {
+            self.changes.publish(change);
+        }
+        Ok(result)
+    }
+
+    pub(super) async fn append_session_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        request: AppendSessionEvents,
+    ) -> Result<(AppendSessionEventsResult, Vec<crate::changes::Change>), SessionStoreError> {
         let needs_summary = request
             .events
             .iter()
             .any(|entry| harness::storage::summary::affects_projection(entry.event.kind.as_str()));
         let mut record = lock_session_catalog(
-            &mut tx,
+            tx,
             self.config.universe_id,
             &request.session_id,
             "lock session for append",
@@ -88,28 +103,34 @@ impl PgStore {
         }
 
         if needs_summary {
-            load_summary_in_tx(&mut tx, self.config.universe_id, &mut record).await?;
+            load_summary_in_tx(tx, self.config.universe_id, &mut record).await?;
         }
         let revision_before = record.revision;
         let bot_activity_before = (record.activity, record.lifecycle_status);
         let closed_before = record.closed_at_ms;
         let (record, committed) =
-            append_events_in_tx(&mut tx, self.config.universe_id, record, request.events).await?;
+            append_events_in_tx(tx, self.config.universe_id, record, request.events).await?;
 
         let descendants = if closed_before != record.closed_at_ms {
-            bump_retention_descendants(&mut tx, self.config.universe_id, &record).await?
+            bump_retention_descendants(tx, self.config.universe_id, &record).await?
         } else {
             Vec::new()
         };
         let bot_id = if bot_activity_before != (record.activity, record.lifecycle_status) {
-            session_bot_in_tx(&mut tx, self.config.universe_id, &record.session_id).await?
+            session_bot_in_tx(tx, self.config.universe_id, &record.session_id).await?
         } else {
             None
         };
-        tx.commit()
-            .await
-            .map_err(|error| session_sql_error("commit append transaction", error))?;
-        self.publish_session_revisions(descendants);
+        let mut changes = Vec::new();
+        for (id, revision) in descendants {
+            let mut change = crate::changes::Change::new(
+                self.config.universe_id,
+                crate::changes::ChangeKind::Session,
+                id,
+            );
+            change.rev = u64::try_from(revision).ok();
+            changes.push(change);
+        }
         if let Some(last) = committed.last() {
             let mut change = crate::changes::Change::new(
                 self.config.universe_id,
@@ -118,12 +139,16 @@ impl PgStore {
             );
             change.seq = Some(last.position.seq.as_u64());
             change.rev = (record.revision != revision_before).then_some(record.revision);
-            self.changes.publish(change);
+            changes.push(change);
         }
         if let Some(bot_id) = bot_id {
-            self.changed(crate::changes::ChangeKind::Bot, bot_id);
+            changes.push(crate::changes::Change::new(
+                self.config.universe_id,
+                crate::changes::ChangeKind::Bot,
+                bot_id,
+            ));
         }
-        Ok(AppendSessionEventsResult { entries: committed })
+        Ok((AppendSessionEventsResult { entries: committed }, changes))
     }
 
     /// The effective log through `through`, a head the caller already read. The
@@ -1928,6 +1953,7 @@ async fn append_events_in_tx(
         .execute(&mut **tx)
         .await
         .map_err(|error| session_sql_error("insert session event", error))?;
+        crate::drafts::retire_on_commit(tx, universe_id, &record.session_id, &entry).await?;
         record.head = Some(position);
         record.updated_at_ms = entry.observed_at_ms;
         committed.push(entry);

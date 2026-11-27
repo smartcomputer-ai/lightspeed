@@ -43,6 +43,29 @@ const event = <T extends EventKind["type"]>(
   } as unknown as Extract<EventKind, { type: T }>,
 });
 
+it("folds sealed ACP items using their draft IDs and joins a native tool result to its call", () => {
+  type Item = Extract<EventKind, { type: "externalTranscriptItemCommitted" }>["item"];
+  const committed = (seq: number, item: Omit<Item, "textTruncated">): SessionEvent => ({
+    ...event(seq, { type: "externalTranscriptItemCommitted", item: { textTruncated: false, ...item } }), joins: { runId: "run-1" },
+  });
+  const longReply = "After ".repeat(1200);
+  const result = applyEvents(emptyTranscript(), [
+    committed(1, { kind: "assistant", itemId: "draft-a", text: "Before", textRef: "text:a" }),
+    committed(2, { kind: "reasoning", itemId: "draft-b", text: "Checking" }),
+    committed(3, { kind: "toolCall", itemId: "call", nativeId: "tool-1", title: "Read file", text: "{}" }),
+    committed(4, { kind: "toolResult", itemId: "result", nativeId: "tool-1", text: "done", status: "completed" }),
+    committed(5, { kind: "assistant", itemId: "draft-c", text: longReply }),
+    event(6, { type: "runCompleted", runId: "run-1" }),
+  ], "external");
+  expect(result.entries).toMatchObject([
+    { kind: "message", key: "draft-a", text: "Before" },
+    { kind: "reasoning", key: "draft-b", text: "Checking" },
+    { kind: "tool-group", key: "call", calls: [{ toolName: "Read file", status: "succeeded", argumentsJson: "{}", output: "done" }] },
+    { kind: "message", key: "draft-c", text: longReply },
+    { kind: "run-summary", outputMessageKey: "draft-c" },
+  ]);
+});
+
 it("folds imported assistant chunks once across overlapping event pages", () => {
   const imported = (seq: number, text: string[]) => ({
     ...event(seq, { type: "externalUpdatesImported", text }), joins: { runId: "run-1" },

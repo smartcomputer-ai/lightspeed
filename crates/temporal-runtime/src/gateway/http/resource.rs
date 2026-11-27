@@ -26,6 +26,7 @@ use super::{
 };
 
 mod bytes;
+mod follow;
 
 pub(super) fn router(max_body: usize) -> Router<Arc<GatewayState>> {
     let mut router = Router::new();
@@ -48,7 +49,7 @@ pub(super) fn router(max_body: usize) -> Router<Arc<GatewayState>> {
                 $id,
             )
         }};
-        ($service:ident, Sse, $params:ty, $state:ident, $received:ident, $binding:ident, $id:path) => {{
+        (watch_universe, Sse, $params:ty, $state:ident, $received:ident, $binding:ident, $id:path) => {{
             let service = $state.api_for_request(&$received.context).await?;
             watch(
                 &$state,
@@ -58,6 +59,19 @@ pub(super) fn router(max_body: usize) -> Router<Arc<GatewayState>> {
                 &$received.headers,
             )
             .await
+        }};
+        (follow_session, Sse, $params:ty, $state:ident, $received:ident, $binding:ident, $id:path) => {{
+            require_event_stream(&$received.headers)?;
+            let params: $params = serde_json::from_value($received.params).map_err(invalid_json)?;
+            let service = $state.api_for_request(&$received.context).await?;
+            service
+                .authorize_method(
+                    $id,
+                    Some(api::ResourceRef::Session(params.session_id.clone())),
+                )
+                .await?;
+            let permit = $state.watches.acquire(&$received.context)?;
+            Ok(follow::open(service.store().clone(), params, permit).await?)
         }};
         ($service:ident, BinaryDownload, $params:ty, $state:ident, $received:ident, $binding:ident, $id:path) => {{
             let service = $state.api_for_request(&$received.context).await?;
@@ -842,6 +856,22 @@ impl<'de> serde::Deserialize<'de> for UniqueJson {
     }
 }
 
+fn require_event_stream(headers: &HeaderMap) -> Result<(), Failure> {
+    let accepts_stream = headers
+        .get(header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .split(',')
+                .any(|part| part.trim().split(';').next() == Some("text/event-stream"))
+        });
+    if accepts_stream {
+        Ok(())
+    } else {
+        Err(AgentApiError::invalid_request("events require Accept: text/event-stream").into())
+    }
+}
+
 async fn watch(
     state: &GatewayState,
     service: Arc<super::super::GatewayAgentApi>,
@@ -849,19 +879,7 @@ async fn watch(
     params: Value,
     headers: &HeaderMap,
 ) -> Result<Response, Failure> {
-    if !headers
-        .get(header::ACCEPT)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| {
-            value
-                .split(',')
-                .any(|part| part.trim().split(';').next() == Some("text/event-stream"))
-        })
-    {
-        return Err(
-            AgentApiError::invalid_request("events require Accept: text/event-stream").into(),
-        );
-    }
+    require_event_stream(headers)?;
     let params = serde_json::from_value(params).map_err(invalid_json)?;
     service
         .authorize_method(api::METHOD_UNIVERSE_WATCH, None)

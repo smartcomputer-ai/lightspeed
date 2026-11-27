@@ -7,6 +7,7 @@ describe("generated universe tools", () => {
     const excluded = new Set([
       "initialize",
       "universe/watch",
+      "session/events/follow",
       "blobs/upload",
       "environments/jobs/create",
       "environments/jobs/read",
@@ -38,6 +39,7 @@ describe("generated universe tools", () => {
       expect.arrayContaining([
         "initialize",
         "universe/watch",
+        "session/events/follow",
         "environments/jobs/create",
         "environments/jobs/read",
         "environments/jobs/cancel",

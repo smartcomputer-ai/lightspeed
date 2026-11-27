@@ -137,6 +137,12 @@ pub(crate) enum ChatEvent {
         session_id: String,
     },
     TranscriptDelta(ChatDelta),
+    LiveDrafts {
+        items: Vec<api::SessionDraftItemView>,
+    },
+    LiveDraftChanges {
+        changes: Vec<api::SessionDraftChange>,
+    },
     RunChanged(ChatRunView),
     ApprovalsPending {
         session_id: String,
@@ -263,6 +269,8 @@ pub(crate) enum ChatDelta {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ChatTurn {
     pub turn_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_items: Vec<api::ExternalTranscriptItemView>,
     pub user: Option<ChatMessageView>,
     #[serde(default)]
     pub assistant_reasoning: Option<ChatReasoningView>,

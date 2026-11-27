@@ -17,6 +17,14 @@ pub trait LlmGenerationAdapter: Send + Sync {
         &self,
         request: LlmGenerationRequest,
     ) -> LlmAdapterResult<LlmGenerationExecution>;
+
+    async fn generate_attempt(
+        &self,
+        request: LlmGenerationRequest,
+        _attempt: u32,
+    ) -> LlmAdapterResult<LlmGenerationExecution> {
+        self.generate(request).await
+    }
 }
 
 #[async_trait]
@@ -103,6 +111,7 @@ impl LlmRuntime {
     async fn generate_request(
         &self,
         request: LlmGenerationRequest,
+        attempt: u32,
     ) -> Result<LlmGenerationResult, CoreAgentIoError> {
         let Some(adapter) = self
             .registry
@@ -117,7 +126,7 @@ impl LlmRuntime {
         };
 
         adapter
-            .generate(request)
+            .generate_attempt(request, attempt)
             .await
             .map(|execution| execution.result)
             .map_err(io_error_from_adapter_error)
@@ -204,7 +213,15 @@ impl CoreAgentLlm for LlmRuntime {
         &self,
         request: LlmGenerationRequest,
     ) -> Result<LlmGenerationResult, CoreAgentIoError> {
-        self.generate_request(request).await
+        self.generate_request(request, 1).await
+    }
+
+    async fn generate_attempt(
+        &self,
+        request: LlmGenerationRequest,
+        attempt: u32,
+    ) -> Result<LlmGenerationResult, CoreAgentIoError> {
+        self.generate_request(request, attempt).await
     }
 
     async fn compact_context(

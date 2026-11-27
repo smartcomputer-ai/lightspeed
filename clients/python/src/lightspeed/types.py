@@ -1935,6 +1935,27 @@ How an imported batch contributes to assistant messages in the transcript.
 """
 
 
+ExternalTranscriptItemKindView: TypeAlias = Literal[
+    'assistant', 'reasoning', 'toolCall', 'toolResult'
+]
+
+
+class ExternalTranscriptItemView(TypedDict):
+    """
+    A semantic item committed by an external agent. References address the complete content.
+    """
+
+    itemId: str
+    kind: ExternalTranscriptItemKindView
+    nativeId: NotRequired[str | None]
+    nativeRef: NotRequired[str | None]
+    status: NotRequired[str | None]
+    text: NotRequired[str | None]
+    textRef: NotRequired[str | None]
+    textTruncated: bool
+    title: NotRequired[str | None]
+
+
 class GitHubInstallationView(TypedDict):
     accountLogin: NotRequired[str | None]
     installationId: int
@@ -2783,6 +2804,38 @@ class SessionDeleteParams(TypedDict):
     """
 
 
+class SessionDraftChangeAppend(TypedDict):
+    endOffset: int
+    fromOffset: int
+    """
+    Append text at this byte offset and discard bytes before startOffset.
+    """
+    generation: str
+    """
+    Provider attempt or environment agent instance owning the item.
+    """
+    itemId: str
+    runId: str
+    startOffset: int
+    text: str
+    turnId: NotRequired[str | None]
+    type: Literal['append']
+
+
+class SessionDraftChangeRemove(TypedDict):
+    generation: str
+    """
+    Provider attempt or environment agent instance owning the item.
+    """
+    itemId: str
+    runId: str
+    turnId: NotRequired[str | None]
+    type: Literal['remove']
+
+
+SessionDraftKind: TypeAlias = Literal['assistant', 'reasoning', 'tool']
+
+
 SessionEngine: TypeAlias = Literal['core', 'external']
 
 
@@ -2824,6 +2877,11 @@ class SessionEnvironmentDeactivateParams(TypedDict):
 
 
 SessionEventDirection: TypeAlias = Literal['forward', 'backward']
+
+
+class SessionEventKindViewExternalTranscriptItemCommitted(TypedDict):
+    item: ExternalTranscriptItemView
+    type: Literal['externalTranscriptItemCommitted']
 
 
 class SessionEventKindViewExternalSessionOpened(TypedDict):
@@ -3262,6 +3320,29 @@ SessionExecutionFailureView: TypeAlias = Literal[
 How an open session's workflow execution stopped. A session that closed
 normally never reports one.
 """
+
+
+class Params9(TypedDict):
+    after: EventCursor
+    through: EventCursor
+
+
+class SessionFollowNotificationSessionFollowRead(TypedDict):
+    """
+    A single durable event exceeds the frame limit. Apply it using session/events/read
+    with this after cursor and limit 1 before processing the following frames.
+    """
+
+    method: Literal['session/follow/read']
+    params: Params9
+
+
+class SessionFollowParams(TypedDict):
+    after: NotRequired[int | None]
+    """
+    Last durable sequence applied. Omission starts at the beginning of history.
+    """
+    sessionId: str
 
 
 SessionJobCancelScopeView: TypeAlias = Literal['job', 'dependents']
@@ -5750,6 +5831,23 @@ class SessionConfigPutResponse(TypedDict):
     session: SessionMutationView
 
 
+class SessionDraftItemView(TypedDict):
+    endOffset: int
+    generation: str
+    """
+    Provider attempt or environment agent instance owning the item.
+    """
+    itemId: str
+    kind: SessionDraftKind
+    runId: str
+    startOffset: int
+    """
+    Half-open UTF-8 byte range represented by text.
+    """
+    text: str
+    turnId: NotRequired[str | None]
+
+
 class SessionEventKindViewTurnGenerationCompleted(TypedDict):
     runId: str
     status: TurnGenerationStatus
@@ -5805,6 +5903,19 @@ class SessionEventKindViewCodeToolProgress(TypedDict):
     requestId: NotRequired[str | None]
     status: NotRequired[ToolItemStatus | None]
     type: Literal['codeToolProgress']
+
+
+class SessionFollowSnapshot(TypedDict):
+    head: EventCursor
+    """
+    Every durable event through this head precedes this frame.
+    """
+    items: list[SessionDraftItemView]
+    """
+    Complete ordered replacement for previously observed live items. Each text starts at
+    byte zero. Long items continue in bounded append deltas at the same revision.
+    """
+    revision: int
 
 
 class SessionJobCancelEntryView(TypedDict):
@@ -6975,6 +7086,16 @@ class SessionDeleteResponse(TypedDict):
     session: SessionSummaryView
 
 
+class SessionDraftChangePut(TypedDict):
+    item: SessionDraftItemView
+    type: Literal['put']
+
+
+SessionDraftChange: TypeAlias = (
+    SessionDraftChangePut | SessionDraftChangeAppend | SessionDraftChangeRemove
+)
+
+
 class SessionEventKindViewRunAccepted(TypedDict):
     requestedBy: NotRequired[Attribution | None]
     """
@@ -7026,7 +7147,8 @@ class SessionEventKindViewContextKeyPrefixReplaced(TypedDict):
 
 
 SessionEventKindView: TypeAlias = (
-    SessionEventKindViewExternalSessionOpened
+    SessionEventKindViewExternalTranscriptItemCommitted
+    | SessionEventKindViewExternalSessionOpened
     | SessionEventKindViewExternalUpdatesImported
     | SessionEventKindViewExternalInstanceStarted
     | SessionEventKindViewExternalInstanceStopped
@@ -7120,6 +7242,47 @@ class SessionEventsReadResponse(TypedDict):
     history; absent when the beginning is reached. Never use a backward
     continuation to advance a forward live cursor.
     """
+
+
+class Params8(TypedDict):
+    events: list[SessionEventView]
+    """
+    Consecutive durable events, immediately applicable in order.
+    """
+    through: EventCursor
+
+
+class SessionFollowNotificationSessionFollowEvents(TypedDict):
+    method: Literal['session/follow/events']
+    params: Params8
+
+
+class SessionFollowNotificationSessionFollowSnapshot(TypedDict):
+    method: Literal['session/follow/snapshot']
+    params: SessionFollowSnapshot
+
+
+class Params10(TypedDict):
+    changes: list[SessionDraftChange]
+    fromRevision: int
+    """
+    Reconnect from the last applied durable cursor if this revision is missing.
+    """
+    head: EventCursor
+    revision: int
+
+
+class SessionFollowNotificationSessionFollowDelta(TypedDict):
+    method: Literal['session/follow/delta']
+    params: Params10
+
+
+SessionFollowNotification: TypeAlias = (
+    SessionFollowNotificationSessionFollowEvents
+    | SessionFollowNotificationSessionFollowRead
+    | SessionFollowNotificationSessionFollowSnapshot
+    | SessionFollowNotificationSessionFollowDelta
+)
 
 
 class SessionListResponse(TypedDict):

@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 pub const ACTIVITY_EXTERNAL_SESSION_OPEN: &str = "external_session_open";
 pub const ACTIVITY_EXTERNAL_SESSION_TRANSPORT: &str = "external_session_transport";
+pub const ACTIVITY_EXTERNAL_SESSION_COMMIT: &str = "external_session_commit";
 pub const ACTIVITY_EXTERNAL_SESSION_IMPORT: &str = "external_session_import";
 pub const ACTIVITY_EXTERNAL_SESSION_SUBMISSION_MATCHES: &str =
     "external_session_submission_matches";
@@ -100,6 +101,11 @@ pub struct ExternalImportRequest {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExternalImportResult {
+    /// Present for reads whose semantic content is committed separately before acknowledgment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_replay: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_through: Option<u64>,
     pub settled: bool,
     pub driver: AcpDriver,
     pub cursor: u64,
@@ -115,4 +121,25 @@ pub struct ExternalSubmissionRequest {
     pub submission_id: harness::SubmissionId,
     pub source: RunSource,
     pub notify: Vec<harness::RunTerminalNotifyIntent>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExternalCommitRequest {
+    pub session_id: SessionId,
+    pub environment_id: EnvironmentId,
+    pub instance_id: String,
+    pub run_id: Option<u64>,
+    pub from: u64,
+    pub through: u64,
+    pub replay: bool,
+    pub finalized: bool,
+    pub visible_through: Option<u64>,
+    pub expected_head: Option<SessionPosition>,
+    pub observed_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExternalCommitResult {
+    pub head: Option<SessionPosition>,
+    pub output: Option<harness::BlobRef>,
 }

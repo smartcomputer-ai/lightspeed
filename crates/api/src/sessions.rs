@@ -1437,6 +1437,36 @@ pub enum ExternalAssistantPartView {
     Boundary,
 }
 
+/// A semantic item committed by an external agent. References address the complete content.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalTranscriptItemView {
+    pub item_id: String,
+    pub kind: ExternalTranscriptItemKindView,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    pub text_truncated: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum ExternalTranscriptItemKindView {
+    Assistant,
+    Reasoning,
+    ToolCall,
+    ToolResult,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(
     tag = "type",
@@ -1444,6 +1474,9 @@ pub enum ExternalAssistantPartView {
     rename_all_fields = "camelCase"
 )]
 pub enum SessionEventKindView {
+    ExternalTranscriptItemCommitted {
+        item: ExternalTranscriptItemView,
+    },
     /// A supervised harness started a session on an environment.
     ExternalSessionOpened {
         environment_id: EnvironmentId,

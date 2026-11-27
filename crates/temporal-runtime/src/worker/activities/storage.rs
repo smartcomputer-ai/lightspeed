@@ -1136,6 +1136,7 @@ mod tests {
         let sessions: Arc<dyn SessionStore> = store;
         let blobs: Arc<dyn BlobStore> = Arc::new(InMemoryBlobStore::new());
         StorageActivityDeps {
+            drafts: None,
             sessions,
             blobs,
             blob_graph: None,
@@ -1563,6 +1564,7 @@ mod tests {
         text_reply: bool,
     ) -> Result<Option<String>, ActivityError> {
         let deps = StorageActivityDeps {
+            drafts: None,
             sessions: Arc::new(InMemorySessionStore::new()),
             blobs: blobs.clone(),
             blob_graph: None,
@@ -1738,6 +1740,7 @@ mod tests {
             }
         }
         let deps = StorageActivityDeps {
+            drafts: None,
             sessions: Arc::new(InMemorySessionStore::new()),
             blobs: Arc::new(Down),
             blob_graph: None,
@@ -1775,6 +1778,7 @@ mod tests {
             .await
             .expect("opaque root");
         let deps = StorageActivityDeps {
+            drafts: None,
             sessions,
             blobs: blobs.clone(),
             blob_graph: None,

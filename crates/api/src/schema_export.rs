@@ -73,6 +73,7 @@ pub fn export_schemas() -> ExportedSchemas {
         (spec.register_schemas)(&mut generator);
     }
     generator.subschema_for::<AgentNotification>();
+    generator.subschema_for::<crate::SessionFollowNotification>();
     let definitions: BTreeMap<String, Value> =
         generator.take_definitions(true).into_iter().collect();
     let schema_bundle = json!({
@@ -203,7 +204,10 @@ fn render_http_reference(manifest: &Value) -> String {
             )
             .expect("write reference");
             if operation["transfer"] == "sse" {
-                writeln!(reference, "- Events: named SSE events with params-only JSON data; `watch/end` ends the stream. Reconnect and refetch; no replay cursor is promised.").expect("write reference");
+                let terminal = operation["events"]["terminalEvent"]
+                    .as_str()
+                    .expect("terminal event");
+                writeln!(reference, "- Events: named SSE events with params-only JSON data; `{terminal}` ends the stream.").expect("write reference");
             }
             reference.push('\n');
         }
@@ -250,12 +254,17 @@ mod tests {
         methods.sort_unstable();
         methods.dedup();
         assert_eq!(methods.len(), total, "duplicate method in manifest");
-        assert_eq!(total, 139);
+        assert_eq!(total, 140);
         let streaming: Vec<_> = manifest
             .iter()
             .filter(|spec| !spec.notifications.is_empty())
             .collect();
-        assert_eq!(streaming.len(), 1);
+        assert_eq!(streaming.len(), 2);
+        assert_eq!(streaming[1].method, crate::METHOD_SESSION_EVENTS_FOLLOW);
+        assert_eq!(
+            streaming[1].notifications,
+            crate::SESSION_FOLLOW_NOTIFICATIONS
+        );
         assert_eq!(streaming[0].method, crate::METHOD_UNIVERSE_WATCH);
         assert_eq!(streaming[0].notifications, crate::WATCH_NOTIFICATIONS);
         assert_eq!(
@@ -364,21 +373,29 @@ mod tests {
     #[test]
     fn notification_methods_match_notification_schema_variants() {
         let exported = export_schemas();
-        let variants = exported.schema_bundle["definitions"]["AgentNotification"]["oneOf"]
-            .as_array()
-            .expect("AgentNotification schema exposes oneOf variants");
-        let mut schema_methods: Vec<&str> = variants
-            .iter()
-            .map(|variant| {
-                variant["properties"]["method"]["const"]
-                    .as_str()
-                    .expect("variant has const method tag")
-            })
-            .collect();
-        schema_methods.sort_unstable();
-        let mut declared: Vec<&str> = crate::WATCH_NOTIFICATIONS.to_vec();
-        declared.sort_unstable();
-        assert_eq!(schema_methods, declared);
+        for (name, notifications) in [
+            ("AgentNotification", crate::WATCH_NOTIFICATIONS),
+            (
+                "SessionFollowNotification",
+                crate::SESSION_FOLLOW_NOTIFICATIONS,
+            ),
+        ] {
+            let variants = exported.schema_bundle["definitions"][name]["oneOf"]
+                .as_array()
+                .expect("notification union");
+            let mut schema_methods: Vec<_> = variants
+                .iter()
+                .map(|variant| {
+                    variant["properties"]["method"]["const"]
+                        .as_str()
+                        .expect("notification method")
+                })
+                .collect();
+            schema_methods.sort_unstable();
+            let mut declared = notifications.to_vec();
+            declared.sort_unstable();
+            assert_eq!(schema_methods, declared, "{name}");
+        }
     }
 
     #[test]

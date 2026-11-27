@@ -319,6 +319,10 @@ export function applyEvents(
         // Retain its event position without inventing a model tool call or
         // transcript entry for work owned by the parked outer invocation.
         break;
+      case "externalTranscriptItemCommitted": {
+        if (event.joins.runId) applyExternalItem(next, event.joins.runId, event.observedAtMs, kind.item);
+        break;
+      }
       case "externalUpdatesImported": {
         if (event.joins.runId && !kind.replay) appendExternalMessages(next, event.joins.runId, event.cursor.seq, kind);
         break;
@@ -528,6 +532,44 @@ export function applyEvents(
     }
   }
   return next;
+}
+
+function applyExternalItem(
+  state: TranscriptState, runId: string, at: number,
+  item: Extract<SessionEvent["kind"], { type: "externalTranscriptItemCommitted" }>["item"],
+) {
+  state.externalMessages.delete(runId);
+  const text = (item.text ?? "") + (item.textTruncated ? "…" : "");
+  if (item.kind === "assistant") {
+    state.externalMessages.set(runId, { index: state.entries.length, instanceId: "", messageId: item.nativeId ?? null });
+    state.entries.push({
+      kind: "message", key: item.itemId, runId, role: "assistant", external: true, text,
+      contentRef: item.textRef ?? item.nativeRef ?? undefined,
+    });
+    return;
+  }
+  if (item.kind === "reasoning") {
+    state.entries.push({ kind: "reasoning", key: item.itemId, runId, text });
+    return;
+  }
+  // The harness owns call IDs and may reuse one in the next run.
+  const callId = `${runId}/${item.nativeId ?? item.itemId}`;
+  const completed = item.kind === "toolResult";
+  recordToolCall(state, runId, callId);
+  if (!state.toolCallByCallId.has(callId)) {
+    const index = createToolGroup(state, item.itemId, "running", runId);
+    appendToolCall(state, index, {
+      callId, toolName: item.title ?? "Tool call", status: "running", isError: false,
+      continuation: completed, startedAtMs: completed ? undefined : at,
+    });
+  }
+  updateToolCall(state, callId, call => completed ? {
+    ...call, toolName: item.title ?? call.toolName, finishedAtMs: at,
+    status: item.status === "completed" ? "succeeded" : item.status === "failed" ? "failed" : "cancelled",
+    isError: item.status === "failed", output: text, outputContentRef: item.textRef ?? undefined,
+    outputTruncated: item.textTruncated, durationMs: call.startedAtMs === undefined ? undefined : Math.max(0, at - call.startedAtMs),
+  } : { ...call, argumentsJson: item.text, continuation: false });
+  syncToolGroupStatusForCall(state, callId);
 }
 
 function appendExternalMessages(

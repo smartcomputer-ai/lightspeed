@@ -515,6 +515,16 @@ impl WorkerActivities {
         let state = self.state_for(&ctx).await?;
         external_session::transport(&state, request).await
     }
+    #[activity(name = temporal_workflow::ACTIVITY_EXTERNAL_SESSION_COMMIT)]
+    pub async fn external_session_commit(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        request: temporal_workflow::ExternalCommitRequest,
+    ) -> Result<temporal_workflow::ExternalCommitResult, ActivityError> {
+        let state = self.state_for(&ctx).await?;
+        external_session::semantic::commit(&state, request).await
+    }
+
     #[activity(name = ACTIVITY_EXTERNAL_SESSION_IMPORT)]
     pub async fn external_session_import(
         self: Arc<Self>,

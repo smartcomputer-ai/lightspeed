@@ -42,6 +42,7 @@ use crate::universe::DeploymentClients;
 
 #[derive(Clone)]
 pub struct StorageActivityDeps {
+    pub(super) drafts: Option<Arc<dyn harness::storage::SessionDraftStore>>,
     pub(super) sessions: Arc<dyn SessionStore>,
     pub(super) blobs: Arc<dyn BlobStore>,
     pub(super) blob_graph: Option<Arc<dyn BlobGraphStore>>,
@@ -142,6 +143,7 @@ impl ActivityState {
     ) -> Self {
         Self {
             storage: StorageActivityDeps {
+                drafts: None,
                 sessions,
                 blobs: blobs.clone(),
                 blob_graph: None,
@@ -264,6 +266,7 @@ impl ActivityState {
         let mut state = Self::new(sessions, blobs, llm, tools);
         state.preparation_store = Some(store.clone());
         state.storage.blob_graph = Some(blob_graph.clone());
+        state.storage.drafts = Some(store.clone());
         state.tools.blob_graph = Some(blob_graph.clone());
         let mut state = state
             .with_runtime_projection_deps(workspace_store)
@@ -354,7 +357,13 @@ impl ActivityState {
         let provider_keys = stored_provider_key_resolver(store.clone(), broker);
         let transcriber = default_audio_transcriber(provider_keys.clone())?;
         let transcoder = default_audio_transcoder_from_env()?;
-        let llm = default_llm_runtime(blobs, Some(secrets), Some(provider_keys), Some(inventory))?;
+        let llm = default_llm_runtime(
+            store.clone(),
+            blobs,
+            Some(secrets),
+            Some(provider_keys),
+            Some(inventory),
+        )?;
         let hosted = Arc::new(SessionTools::from_pg_store(store.clone()));
         let tools: Arc<dyn CoreAgentTools> = hosted.clone();
         let mut state = Self::from_pg_store(store, llm, tools)
@@ -407,6 +416,7 @@ impl ActivityState {
             provider_keys.clone(),
         ));
         let llm = llm_runtime_with_clients(
+            store.clone(),
             blobs,
             Some(secrets),
             Some(provider_keys),
@@ -534,6 +544,7 @@ fn registry_token_broker_with_clients(
 /// alone. When neither exists, requests fail with a typed error before
 /// provider I/O.
 fn default_llm_runtime(
+    drafts: Arc<dyn harness::storage::SessionDraftStore>,
     blobs: Arc<dyn BlobStore>,
     secrets: Option<Arc<dyn SecretResolver>>,
     provider_keys: Option<Arc<dyn ModelProviderResolver>>,
@@ -546,6 +557,7 @@ fn default_llm_runtime(
     let anthropic = Arc::new(am::Client::new(am::Config::from_env_allow_missing_key())?);
     let debug_dumps = crate::config::llm_debug_dumps_from_env()?;
     Ok(llm_runtime_with_clients(
+        drafts,
         blobs,
         secrets,
         provider_keys,
@@ -560,6 +572,7 @@ fn default_llm_runtime(
 
 #[allow(clippy::too_many_arguments)]
 fn llm_runtime_with_clients(
+    drafts: Arc<dyn harness::storage::SessionDraftStore>,
     blobs: Arc<dyn BlobStore>,
     secrets: Option<Arc<dyn SecretResolver>>,
     provider_keys: Option<Arc<dyn ModelProviderResolver>>,
@@ -572,8 +585,9 @@ fn llm_runtime_with_clients(
 ) -> Arc<dyn CoreAgentLlm> {
     let mut registry = LlmAdapterRegistry::new();
 
-    let mut adapter =
-        OpenAiResponsesLlmAdapter::new(openai, blobs.clone()).with_debug_dumps(debug_dumps);
+    let mut adapter = OpenAiResponsesLlmAdapter::new(openai, blobs.clone())
+        .with_debug_dumps(debug_dumps)
+        .with_draft_store(drafts);
     if let Some(secrets) = &secrets {
         adapter = adapter.with_secret_resolver(secrets.clone());
     }

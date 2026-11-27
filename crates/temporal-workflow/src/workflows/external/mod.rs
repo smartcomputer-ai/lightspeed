@@ -79,6 +79,9 @@ pub(crate) struct Snapshot {
     restoring: bool,
     idle_since: Option<u64>,
     cursor: u64,
+    // Set only by new import results; old recorded activities replay their original appends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    semantic: Option<SemanticRun>,
     active: Option<Run>,
     queued: VecDeque<Run>,
     permissions: BTreeMap<String, PendingPermission>,
@@ -87,6 +90,13 @@ pub(crate) struct Snapshot {
     operations: crate::SessionOperationReceipts,
     closing: bool,
     warning: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SemanticRun {
+    run_id: u64,
+    instance_id: String,
+    cursor: u64,
 }
 
 #[workflow]
@@ -337,13 +347,41 @@ async fn finish(
     outcome: Terminal,
 ) -> anyhow::Result<()> {
     let id = run.id;
-    let (event, status) = outcome.event(id);
+    let output = if s
+        .semantic
+        .as_ref()
+        .is_some_and(|source| source.run_id == id)
+    {
+        let source = s.semantic.take().unwrap();
+        instance::commit(
+            ctx,
+            args,
+            s,
+            &source.instance_id,
+            Some(id),
+            source.cursor,
+            source.cursor,
+            true,
+            true,
+            None,
+        )
+        .await?
+    } else {
+        None
+    };
+    let (mut event, status) = outcome.event(id);
+    let output = if let ExternalEvent::RunCompleted { output_ref, .. } = &mut event {
+        *output_ref = output.clone();
+        output.map(harness::ContentRef::text)
+    } else {
+        None
+    };
     append(ctx, args, s, vec![event]).await?;
     s.finished.push_back(AgentFinishedRunSummary {
         run_id: id,
         status,
         submission_id: run.submission,
-        output: None,
+        output: output.clone(),
     });
     if s.finished.len() > 256 {
         s.finished.pop_front();
@@ -356,7 +394,7 @@ async fn finish(
             intent.token,
             harness::RunId::new(id),
             status,
-            None,
+            output.clone(),
             None,
         );
         if let Err(error) = ctx

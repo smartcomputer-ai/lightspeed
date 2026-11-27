@@ -718,6 +718,7 @@ dependencies = [
  "serde_yaml",
  "tempfile",
  "tokio",
+ "tokio-util",
  "unicode-width",
  "uuid",
  "vfs",

@@ -1,3 +1,7 @@
+#[path = "follow.rs"]
+mod follow;
+pub(crate) use follow::InteractiveFollow;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -256,6 +260,7 @@ pub(crate) struct ChatSessionDriver {
     turns: Vec<ChatTurn>,
     active_tool_chains: Vec<ChatToolChainView>,
     observed_tool_chains: BTreeMap<String, Vec<ChatToolChainView>>,
+    external_items: BTreeMap<String, Vec<api::ExternalTranscriptItemView>>,
     /// Run lifecycle facts keyed by run sequence, fed by the event tail and
     /// reconciled against `session/read`; `/steer`, `/interrupt`, and the
     /// model lock derive the active run from this, not the transcript.
@@ -354,6 +359,7 @@ impl ChatSessionDriver {
             turns: Vec::new(),
             active_tool_chains: Vec::new(),
             observed_tool_chains: BTreeMap::new(),
+            external_items: BTreeMap::new(),
             run_states: BTreeMap::new(),
             finished_turns: BTreeMap::new(),
             session_model: None,
@@ -940,6 +946,11 @@ impl ChatSessionDriver {
                 continue;
             }
             let mut turn = turn_from_summary(summary, &self.settings);
+            turn.external_items = self
+                .external_items
+                .get(&summary.id)
+                .cloned()
+                .unwrap_or_default();
             turn.tool_chains = self
                 .observed_tool_chains
                 .get(&summary.id)
@@ -1040,6 +1051,7 @@ impl ChatSessionDriver {
                 .map_err(api_error)?;
 
             for event in &page.events {
+                self.observe_external_item(event).await;
                 needs_snapshot |= event_needs_snapshot(&event.kind);
                 saw_activity = true;
                 for update in self.chat_events_from_session_event(event) {
@@ -1059,6 +1071,36 @@ impl ChatSessionDriver {
             }
         }
         Ok(saw_activity)
+    }
+
+    async fn observe_external_item(&mut self, event: &SessionEventView) {
+        if let SessionEventKindView::ExternalTranscriptItemCommitted { item } = &event.kind
+            && let Some(run) = &event.joins.run_id
+        {
+            let mut item = item.clone();
+            if item.text_truncated
+                && let Some(blob_ref) = &item.text_ref
+            {
+                // The event carries a bounded preview. A reader with blob access
+                // can replace it with the complete immutable text on commit.
+                if let Ok(bytes) = self
+                    .api
+                    .read_blob(api::BlobReadParams {
+                        blob_ref: blob_ref.clone(),
+                    })
+                    .await
+                    && let Ok(text) = String::from_utf8(bytes)
+                {
+                    item.text = Some(text);
+                    item.text_truncated = false;
+                }
+            }
+            self.external_items
+                .entry(run.clone())
+                .or_default()
+                .push(item);
+            self.finished_turns.remove(run);
+        }
     }
 
     fn chat_events_from_session_event(&mut self, event: &SessionEventView) -> Vec<ChatEvent> {
@@ -1219,6 +1261,7 @@ impl ChatSessionDriver {
             | SessionEventKindView::ToolBatchUnparked { .. }
             | SessionEventKindView::ActiveEnvironmentChanged { .. }
             | SessionEventKindView::ExternalSessionOpened { .. }
+            | SessionEventKindView::ExternalTranscriptItemCommitted { .. }
             | SessionEventKindView::ExternalUpdatesImported { .. }
             | SessionEventKindView::ExternalInstanceStarted { .. }
             | SessionEventKindView::ExternalInstanceStopped { .. }
@@ -1353,6 +1396,7 @@ impl ChatSessionDriver {
                 .await
                 .map_err(api_error)?;
             for event in &page.events {
+                self.observe_external_item(event).await;
                 if let SessionEventKindView::ExternalSessionOpened {
                     environment_id,
                     agent_id,
@@ -1404,6 +1448,7 @@ impl ChatSessionDriver {
         self.observed_failures.clear();
         self.active_tool_chains.clear();
         self.observed_tool_chains.clear();
+        self.external_items.clear();
         self.run_states.clear();
         let mut events = vec![ChatEvent::HistoryReset { session_id }];
         events.extend(self.refresh().await?);
@@ -1448,6 +1493,7 @@ impl ChatSessionDriver {
         self.observed_failures.clear();
         self.active_tool_chains.clear();
         self.observed_tool_chains.clear();
+        self.external_items.clear();
         self.run_states.clear();
         let mut events = vec![ChatEvent::HistoryReset { session_id }];
         events.extend(self.refresh().await?);
@@ -1695,6 +1741,7 @@ fn turn_from_summary(summary: &api::RunSummaryView, settings: &ChatDraftSettings
         _ => None,
     };
     ChatTurn {
+        external_items: vec![],
         turn_id: summary.id.clone(),
         user: preview.clone().map(|content| ChatMessageView {
             id: format!("{}:input:0", summary.id),
@@ -1862,7 +1909,8 @@ fn project_provider_tool_chain(
 fn event_needs_snapshot(kind: &SessionEventKindView) -> bool {
     matches!(
         kind,
-        SessionEventKindView::ContextEntriesApplied { .. }
+        SessionEventKindView::ExternalTranscriptItemCommitted { .. }
+            | SessionEventKindView::ContextEntriesApplied { .. }
             | SessionEventKindView::ContextEntriesRemoved { .. }
             | SessionEventKindView::ContextEntriesReplaced { .. }
             | SessionEventKindView::ContextKeysRemoved { .. }
@@ -2259,7 +2307,9 @@ fn print_event(event: &ChatEvent, show_stats: bool) -> Result<()> {
                 }
             }
         }
-        ChatEvent::TranscriptDelta(ChatDelta::AppendMessage { .. }) => {}
+        ChatEvent::TranscriptDelta(ChatDelta::AppendMessage { .. })
+        | ChatEvent::LiveDrafts { .. }
+        | ChatEvent::LiveDraftChanges { .. } => {}
         ChatEvent::RunChanged(run) => {
             println!("run {} {}", run.id, progress_label(run.status));
         }
@@ -2406,6 +2456,7 @@ mod tests {
             turns: Vec::new(),
             active_tool_chains: Vec::new(),
             observed_tool_chains: BTreeMap::new(),
+            external_items: BTreeMap::new(),
             run_states: BTreeMap::new(),
             finished_turns: BTreeMap::new(),
             session_model: None,
@@ -2465,9 +2516,12 @@ mod tests {
                 assert_eq!(request["method"], method);
                 hook(&request);
                 let status = response["status"].as_u64().unwrap_or(200);
-                let body = serde_json::to_vec(&response).unwrap();
+                let (content_type, body) = match response["sse"].as_str() {
+                    Some(wire) => ("text/event-stream", wire.as_bytes().to_vec()),
+                    None => ("application/json", serde_json::to_vec(&response).unwrap()),
+                };
                 let headers = format!(
-                    "HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 {status} Response\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
                 stream
@@ -3371,7 +3425,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn tui_follows_an_existing_run_and_handles_interrupt_between_event_pages() {
+    async fn tui_falls_back_to_polling_and_handles_interrupt_on_an_older_gateway() {
         use crate::chat::tui::{
             app::spawn_driver_task, app_event::UiEvent, app_event_sender::AppEventSender,
         };
@@ -3388,6 +3442,7 @@ mod tests {
         });
         let (endpoint, server) = mock_api_with_hook(
             vec![
+                ("session/events/follow",json!({"type":"about:blank","status":404,"title":"Not Found","kind":"notFound"})),
                 (
                     "session/events/read",
                     json!({"events":[first_event],"complete":true}),
@@ -3440,8 +3495,46 @@ mod tests {
         assert!(saw_tools);
         assert!(saw_interrupt_response);
         let requests = server.await.unwrap();
-        assert_eq!(requests[1]["params"]["runId"], "run_1");
+        assert_eq!(requests[2]["params"]["runId"], "run_1");
         drop(commands);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn interactive_chat_receives_follow_draft_suffixes_without_polling() {
+        let snapshot = serde_json::json!({"head":{"seq":0},"revision":1,"items":[
+            {"runId":"run_1","generation":"instance","itemId":"reply","kind":"assistant","text":"a","startOffset":0,"endOffset":1}
+        ]});
+        let delta = serde_json::json!({"head":{"seq":0},"fromRevision":1,"revision":2,"changes":[
+            {"type":"append","runId":"run_1","generation":"instance","itemId":"reply","fromOffset":1,"startOffset":0,"endOffset":2,"text":"b"}
+        ]});
+        let wire = format!(
+            "event: session/follow/snapshot\ndata: {snapshot}\n\nevent: session/follow/delta\ndata: {delta}\n\n"
+        );
+        let (endpoint, server) = mock_api(vec![(
+            "session/events/follow",
+            serde_json::json!({"sse":wire}),
+        )])
+        .await;
+        let mut driver = driver_fixture(&endpoint, "openai", "openai:responses", "gpt-sol");
+        let mut connection = InteractiveFollow::default();
+        let mut received = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while received.len() < 2 {
+                connection
+                    .step(&mut driver, false, &mut |event| received.push(event))
+                    .await
+                    .unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(&received[0],ChatEvent::LiveDrafts{items} if items.len()==1 && items[0].text=="a")
+        );
+        assert!(
+            matches!(&received[1],ChatEvent::LiveDraftChanges{changes} if matches!(&changes[..],[api::SessionDraftChange::Append{text,..}] if text=="b"))
+        );
+        assert_eq!(server.await.unwrap().len(), 1);
     }
 
     fn live_call(id: &str) -> ToolCallEventView {

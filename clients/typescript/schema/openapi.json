@@ -8667,6 +8667,72 @@
           }
         ]
       },
+      "ExternalTranscriptItemKindView": {
+        "enum": [
+          "assistant",
+          "reasoning",
+          "toolCall",
+          "toolResult"
+        ],
+        "type": "string"
+      },
+      "ExternalTranscriptItemView": {
+        "additionalProperties": false,
+        "description": "A semantic item committed by an external agent. References address the complete content.",
+        "properties": {
+          "itemId": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ExternalTranscriptItemKindView"
+          },
+          "nativeId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "nativeRef": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "textRef": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "textTruncated": {
+            "type": "boolean"
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "itemId",
+          "kind",
+          "textTruncated"
+        ],
+        "type": "object"
+      },
       "FeaturesConfig": {
         "additionalProperties": false,
         "description": "Capability grants. An absent feature is not granted; `{}` grants it with\ndefaults. Every block carries a behavior `version` that pins semantics.",
@@ -11898,6 +11964,170 @@
         ],
         "type": "object"
       },
+      "SessionDraftChange": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "item": {
+                "$ref": "#/components/schemas/SessionDraftItemView"
+              },
+              "type": {
+                "const": "put",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "item"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "endOffset": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "fromOffset": {
+                "description": "Append text at this byte offset and discard bytes before startOffset.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "generation": {
+                "description": "Provider attempt or environment agent instance owning the item.",
+                "type": "string"
+              },
+              "itemId": {
+                "type": "string"
+              },
+              "runId": {
+                "type": "string"
+              },
+              "startOffset": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "text": {
+                "type": "string"
+              },
+              "turnId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "type": {
+                "const": "append",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "runId",
+              "itemId",
+              "generation",
+              "fromOffset",
+              "text",
+              "startOffset",
+              "endOffset"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "generation": {
+                "description": "Provider attempt or environment agent instance owning the item.",
+                "type": "string"
+              },
+              "itemId": {
+                "type": "string"
+              },
+              "runId": {
+                "type": "string"
+              },
+              "turnId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "type": {
+                "const": "remove",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "runId",
+              "itemId",
+              "generation"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "SessionDraftItemView": {
+        "additionalProperties": false,
+        "properties": {
+          "endOffset": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "generation": {
+            "description": "Provider attempt or environment agent instance owning the item.",
+            "type": "string"
+          },
+          "itemId": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/SessionDraftKind"
+          },
+          "runId": {
+            "type": "string"
+          },
+          "startOffset": {
+            "description": "Half-open UTF-8 byte range represented by text.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "text": {
+            "type": "string"
+          },
+          "turnId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "runId",
+          "itemId",
+          "generation",
+          "kind",
+          "text",
+          "startOffset",
+          "endOffset"
+        ],
+        "type": "object"
+      },
+      "SessionDraftKind": {
+        "enum": [
+          "assistant",
+          "reasoning",
+          "tool"
+        ],
+        "type": "string"
+      },
       "SessionEngine": {
         "enum": [
           "core",
@@ -12012,6 +12242,23 @@
       },
       "SessionEventKindView": {
         "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "item": {
+                "$ref": "#/components/schemas/ExternalTranscriptItemView"
+              },
+              "type": {
+                "const": "externalTranscriptItemCommitted",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "item"
+            ],
+            "type": "object"
+          },
           {
             "additionalProperties": false,
             "description": "A supervised harness started a session on an environment.",
@@ -13865,6 +14112,186 @@
             "type": "string"
           }
         ]
+      },
+      "SessionFollowNotification": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "method": {
+                "const": "session/follow/events",
+                "type": "string"
+              },
+              "params": {
+                "additionalProperties": false,
+                "properties": {
+                  "events": {
+                    "description": "Consecutive durable events, immediately applicable in order.",
+                    "items": {
+                      "$ref": "#/components/schemas/SessionEventView"
+                    },
+                    "type": "array"
+                  },
+                  "through": {
+                    "$ref": "#/components/schemas/EventCursor"
+                  }
+                },
+                "required": [
+                  "events",
+                  "through"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "method",
+              "params"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A single durable event exceeds the frame limit. Apply it using session/events/read\nwith this after cursor and limit 1 before processing the following frames.",
+            "properties": {
+              "method": {
+                "const": "session/follow/read",
+                "type": "string"
+              },
+              "params": {
+                "additionalProperties": false,
+                "properties": {
+                  "after": {
+                    "$ref": "#/components/schemas/EventCursor"
+                  },
+                  "through": {
+                    "$ref": "#/components/schemas/EventCursor"
+                  }
+                },
+                "required": [
+                  "after",
+                  "through"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "method",
+              "params"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "method": {
+                "const": "session/follow/snapshot",
+                "type": "string"
+              },
+              "params": {
+                "$ref": "#/components/schemas/SessionFollowSnapshot"
+              }
+            },
+            "required": [
+              "method",
+              "params"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "method": {
+                "const": "session/follow/delta",
+                "type": "string"
+              },
+              "params": {
+                "additionalProperties": false,
+                "properties": {
+                  "changes": {
+                    "items": {
+                      "$ref": "#/components/schemas/SessionDraftChange"
+                    },
+                    "type": "array"
+                  },
+                  "fromRevision": {
+                    "description": "Reconnect from the last applied durable cursor if this revision is missing.",
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "head": {
+                    "$ref": "#/components/schemas/EventCursor"
+                  },
+                  "revision": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "head",
+                  "fromRevision",
+                  "revision",
+                  "changes"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "method",
+              "params"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "SessionFollowParams": {
+        "additionalProperties": false,
+        "properties": {
+          "after": {
+            "description": "Last durable sequence applied. Omission starts at the beginning of history.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "sessionId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sessionId"
+        ],
+        "type": "object"
+      },
+      "SessionFollowSnapshot": {
+        "additionalProperties": false,
+        "properties": {
+          "head": {
+            "$ref": "#/components/schemas/EventCursor",
+            "description": "Every durable event through this head precedes this frame."
+          },
+          "items": {
+            "description": "Complete ordered replacement for previously observed live items. Each text starts at\nbyte zero. Long items continue in bounded append deltas at the same revision.",
+            "items": {
+              "$ref": "#/components/schemas/SessionDraftItemView"
+            },
+            "type": "array"
+          },
+          "revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "head",
+          "revision",
+          "items"
+        ],
+        "type": "object"
       },
       "SessionIntegrationInput": {
         "additionalProperties": false,
@@ -41037,6 +41464,289 @@
           "status": 200
         },
         "x-lightspeed-transfer": "json"
+      }
+    },
+    "/api/v1/universes/{universe}/sessions/{sessionId}/follow": {
+      "get": {
+        "description": "Requires Accept: text/event-stream. Streams consecutive durable event pages after the supplied sequence, then an ordered snapshot of active drafts at the same head. Later draft changes name their base revision and UTF-8 byte offsets. On disconnect or revision mismatch, reconnect after the last durable sequence applied. Streams rotate after 15 minutes.",
+        "operationId": "session/events/follow",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "universe",
+            "required": true,
+            "schema": {
+              "description": "Universe UUID or active handle.",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "sessionId",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "explode": true,
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "description": "Last durable sequence applied. Omission starts at the beginning of history.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "style": "form",
+            "x-lightspeed-encoding": "scalar"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "description": "Named SSE events. Each data field contains that notification's params object, without an outer envelope.",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "405": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "410": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "504": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          }
+        },
+        "security": [
+          {
+            "runtimeToken": []
+          }
+        ],
+        "summary": "Follow one session transcript",
+        "x-lightspeed-access": {
+          "action": "read",
+          "kind": "universe"
+        },
+        "x-lightspeed-scope": "universe",
+        "x-lightspeed-sse": {
+          "events": {
+            "session/follow/delta": {
+              "additionalProperties": false,
+              "properties": {
+                "changes": {
+                  "items": {
+                    "$ref": "#/components/schemas/SessionDraftChange"
+                  },
+                  "type": "array"
+                },
+                "fromRevision": {
+                  "description": "Reconnect from the last applied durable cursor if this revision is missing.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "head": {
+                  "$ref": "#/components/schemas/EventCursor"
+                },
+                "revision": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "head",
+                "fromRevision",
+                "revision",
+                "changes"
+              ],
+              "type": "object"
+            },
+            "session/follow/events": {
+              "additionalProperties": false,
+              "properties": {
+                "events": {
+                  "description": "Consecutive durable events, immediately applicable in order.",
+                  "items": {
+                    "$ref": "#/components/schemas/SessionEventView"
+                  },
+                  "type": "array"
+                },
+                "through": {
+                  "$ref": "#/components/schemas/EventCursor"
+                }
+              },
+              "required": [
+                "events",
+                "through"
+              ],
+              "type": "object"
+            },
+            "session/follow/read": {
+              "additionalProperties": false,
+              "properties": {
+                "after": {
+                  "$ref": "#/components/schemas/EventCursor"
+                },
+                "through": {
+                  "$ref": "#/components/schemas/EventCursor"
+                }
+              },
+              "required": [
+                "after",
+                "through"
+              ],
+              "type": "object"
+            },
+            "session/follow/snapshot": {
+              "$ref": "#/components/schemas/SessionFollowSnapshot"
+            }
+          },
+          "resumable": true,
+          "terminalEvent": "session/follow/end",
+          "terminalSchema": {
+            "additionalProperties": false,
+            "properties": {},
+            "type": "object"
+          }
+        },
+        "x-lightspeed-success": {
+          "kind": "fixed",
+          "status": 200
+        },
+        "x-lightspeed-transfer": "sse"
       }
     },
     "/api/v1/universes/{universe}/sessions/{sessionId}/metadata": {

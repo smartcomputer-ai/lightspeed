@@ -1,5 +1,6 @@
 import { deploymentClient, universeClient, GateRefusal } from "../runtime-client.js";
 import { Hono } from "hono";
+import { proxyRuntimeResponse } from "../runtime-http.js";
 import { z } from "zod";
 import { bodyLimit } from "hono/body-limit";
 import {
@@ -642,6 +643,23 @@ export function gatewayRoutes(ctx: AppContext) {
         cascade: c.req.query("cascade") === "true",
       });
       return c.json(response.session);
+    });
+  });
+
+  app.get("/:id/sessions/:sessionId/follow", async (c) => {
+    const access = await universeForRequest(ctx, c, c.req.param("id"));
+    if (!access) return c.json({ error: "not found" }, 404);
+    const raw = c.req.queries("after");
+    const after = raw ? Number(raw[0]) : undefined;
+    if (raw && (raw.length !== 1 || !/^\d+$/.test(raw[0]!) || !Number.isSafeInteger(after))) {
+      return c.json({ error: "Invalid event cursor" }, 400);
+    }
+    return withApiErrors(c, async () => {
+      const client = universeClient(ctx.env, access.universe, access.caller);
+      return proxyRuntimeResponse(c.req.raw.signal, true, signal => client.openFollowSession({
+        sessionId: c.req.param("sessionId"),
+        ...(after === undefined ? {} : { after }),
+      }, { signal }));
     });
   });
 

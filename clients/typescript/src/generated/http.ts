@@ -2097,6 +2097,228 @@ export const HTTP_OPERATIONS = {
       }
     }
   },
+  "session/events/follow": {
+    "access": {
+      "action": "read",
+      "kind": "universe"
+    },
+    "description": "Requires Accept: text/event-stream. Streams consecutive durable event pages after the supplied sequence, then an ordered snapshot of active drafts at the same head. Later draft changes name their base revision and UTF-8 byte offsets. On disconnect or revision mismatch, reconnect after the last durable sequence applied. Streams rotate after 15 minutes.",
+    "events": {
+      "events": {
+        "session/follow/delta": {
+          "additionalProperties": false,
+          "properties": {
+            "changes": {
+              "items": {
+                "$ref": "#/schemas/SessionDraftChange"
+              },
+              "type": "array"
+            },
+            "fromRevision": {
+              "description": "Reconnect from the last applied durable cursor if this revision is missing.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "head": {
+              "$ref": "#/schemas/EventCursor"
+            },
+            "revision": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "head",
+            "fromRevision",
+            "revision",
+            "changes"
+          ],
+          "type": "object"
+        },
+        "session/follow/events": {
+          "additionalProperties": false,
+          "properties": {
+            "events": {
+              "description": "Consecutive durable events, immediately applicable in order.",
+              "items": {
+                "$ref": "#/schemas/SessionEventView"
+              },
+              "type": "array"
+            },
+            "through": {
+              "$ref": "#/schemas/EventCursor"
+            }
+          },
+          "required": [
+            "events",
+            "through"
+          ],
+          "type": "object"
+        },
+        "session/follow/read": {
+          "additionalProperties": false,
+          "properties": {
+            "after": {
+              "$ref": "#/schemas/EventCursor"
+            },
+            "through": {
+              "$ref": "#/schemas/EventCursor"
+            }
+          },
+          "required": [
+            "after",
+            "through"
+          ],
+          "type": "object"
+        },
+        "session/follow/snapshot": {
+          "$ref": "#/schemas/SessionFollowSnapshot"
+        }
+      },
+      "resumable": true,
+      "terminalEvent": "session/follow/end",
+      "terminalSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+      }
+    },
+    "group": "session",
+    "method": "GET",
+    "parameters": [
+      {
+        "in": "path",
+        "name": "universe",
+        "required": true,
+        "schema": {
+          "description": "Universe UUID or active handle.",
+          "type": "string"
+        }
+      },
+      {
+        "in": "path",
+        "name": "sessionId",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      },
+      {
+        "explode": true,
+        "in": "query",
+        "name": "after",
+        "required": false,
+        "schema": {
+          "description": "Last durable sequence applied. Omission starts at the beginning of history.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "style": "form",
+        "x-lightspeed-encoding": "scalar"
+      }
+    ],
+    "params": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/SessionFollowParams"
+      },
+      "type": "SessionFollowParams"
+    },
+    "path": "/api/v1/universes/{universe}/sessions/{sessionId}/follow",
+    "pathFields": [
+      {
+        "field": "sessionId",
+        "parameter": "sessionId"
+      }
+    ],
+    "queryFields": [
+      "after"
+    ],
+    "role": "viewer",
+    "scope": "universe",
+    "success": "ok",
+    "summary": "Follow one session transcript",
+    "target": "sessionId",
+    "transfer": "sse",
+    "operationId": "session/events/follow",
+    "responses": {
+      "200": {
+        "contentTypes": [
+          "text/event-stream"
+        ]
+      },
+      "400": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "401": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "403": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "404": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "405": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "409": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "410": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "413": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "415": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "422": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "500": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "503": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "504": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      }
+    }
+  },
   "session/events/read": {
     "access": {
       "action": "read",

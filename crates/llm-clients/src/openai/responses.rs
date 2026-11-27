@@ -232,11 +232,28 @@ impl Client {
 
     pub async fn create_with_transport(
         &self,
-        mut request: CreateResponseRequest,
+        request: CreateResponseRequest,
         auth: Option<crate::RequestAuth<'_>>,
         endpoint: Option<&EndpointOverride>,
     ) -> Result<ApiResponse<Response>, LlmApiError> {
-        request.stream = Some(false);
+        let response = self.post_response(request, auth, endpoint, false).await?;
+        let status = response.status();
+        let headers = HeaderSnapshot::from_headermap(response.headers());
+        let body = response
+            .text()
+            .await
+            .map_err(|err| self.http.transport_error(err))?;
+        parse_json_response(status, headers, body, "OpenAI response")
+    }
+
+    async fn post_response(
+        &self,
+        mut request: CreateResponseRequest,
+        auth: Option<crate::RequestAuth<'_>>,
+        endpoint: Option<&EndpointOverride>,
+        stream: bool,
+    ) -> Result<reqwest::Response, LlmApiError> {
+        request.stream = Some(stream);
         let auth = self.transport_auth_header(auth, endpoint)?;
         let mut request_builder = self.http.request_with_endpoint(
             Method::POST,
@@ -247,19 +264,46 @@ impl Client {
         if let Some(auth) = auth {
             request_builder = request_builder.header(AUTHORIZATION, auth);
         }
-        let response = request_builder
+        request_builder
             .json(&request)
             .send()
             .await
-            .map_err(|err| self.http.transport_error(err))?;
+            .map_err(|err| self.http.transport_error(err))
+    }
 
+    /// Some compatible endpoints return a complete JSON response to a streaming request.
+    pub async fn generate_stream(
+        &self,
+        request: CreateResponseRequest,
+        auth: Option<crate::RequestAuth<'_>>,
+        endpoint: Option<&EndpointOverride>,
+    ) -> Result<GenerationResponse, LlmApiError> {
+        let response = self.post_response(request, auth, endpoint, true).await?;
         let status = response.status();
         let headers = HeaderSnapshot::from_headermap(response.headers());
-        let body = response
-            .text()
-            .await
-            .map_err(|err| self.http.transport_error(err))?;
-        parse_json_response(status, headers, body, "OpenAI response")
+        if !status.is_success()
+            || response
+                .headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.starts_with("application/json"))
+        {
+            let body = response
+                .text()
+                .await
+                .map_err(|err| self.http.transport_error(err))?;
+            return Ok(GenerationResponse::Complete(Box::new(parse_json_response(
+                status,
+                headers,
+                body,
+                "OpenAI response",
+            )?)));
+        }
+        Ok(GenerationResponse::Streaming {
+            stream: Box::new(ResponseStream::new(Box::pin(response.bytes_stream()))),
+            status: status.as_u16(),
+            headers,
+        })
     }
 
     pub async fn retrieve(
@@ -452,18 +496,9 @@ impl Client {
 
     pub async fn stream(
         &self,
-        mut request: CreateResponseRequest,
+        request: CreateResponseRequest,
     ) -> Result<ResponseStream, LlmApiError> {
-        request.stream = Some(true);
-        let response = self
-            .http
-            .request(Method::POST, self.responses_url.clone())
-            .header(AUTHORIZATION, self.auth_header(None, None)?)
-            .json(&request)
-            .send()
-            .await
-            .map_err(|err| self.http.transport_error(err))?;
-
+        let response = self.post_response(request, None, None, true).await?;
         let status = response.status();
         let headers = HeaderSnapshot::from_headermap(response.headers());
         if !status.is_success() {
@@ -1141,7 +1176,17 @@ impl StreamEvent {
 
 type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>;
 
+pub enum GenerationResponse {
+    Complete(Box<ApiResponse<Response>>),
+    Streaming {
+        stream: Box<ResponseStream>,
+        status: u16,
+        headers: HeaderSnapshot,
+    },
+}
+
 pub struct ResponseStream {
+    utf8_tail: Vec<u8>,
     inner: ByteStream,
     parser: SseParser,
     pending: VecDeque<ApiStreamEvent<StreamEvent>>,
@@ -1152,6 +1197,7 @@ impl ResponseStream {
     fn new(inner: ByteStream) -> Self {
         Self {
             inner,
+            utf8_tail: Vec::new(),
             parser: SseParser::new(),
             pending: VecDeque::new(),
             done: false,
@@ -1169,13 +1215,22 @@ impl ResponseStream {
 
             match self.inner.next().await {
                 Some(Ok(bytes)) => {
-                    let chunk = std::str::from_utf8(&bytes).map_err(|err| {
-                        StreamError::new(
-                            format!("OpenAI stream emitted invalid UTF-8: {err}"),
-                            false,
-                        )
-                    })?;
-                    let events = self.parser.push(chunk);
+                    self.utf8_tail.extend_from_slice(&bytes);
+                    let valid = match std::str::from_utf8(&self.utf8_tail) {
+                        Ok(text) => text.len(),
+                        Err(error) if error.error_len().is_none() => error.valid_up_to(),
+                        Err(error) => {
+                            return Err(StreamError::new(
+                                format!("invalid UTF-8 in Responses stream: {error}"),
+                                false,
+                            )
+                            .into());
+                        }
+                    };
+                    let events = self.parser.push(
+                        std::str::from_utf8(&self.utf8_tail[..valid]).expect("validated prefix"),
+                    );
+                    self.utf8_tail.drain(..valid);
                     for event in events {
                         if let Some(parsed) = parse_sse_event(event)? {
                             self.pending.push_back(parsed);
@@ -1190,6 +1245,13 @@ impl ResponseStream {
                     .into());
                 }
                 None => {
+                    if !self.utf8_tail.is_empty() {
+                        return Err(StreamError::new(
+                            "Responses stream ended during a UTF-8 character",
+                            true,
+                        )
+                        .into());
+                    }
                     self.done = true;
                     if let Some(event) = std::mem::take(&mut self.parser).finish()
                         && let Some(parsed) = parse_sse_event(event)?
@@ -1281,6 +1343,20 @@ fn parse_provider_http_error(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stream_accepts_utf8_split_across_transport_chunks() {
+        let frame = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"字🌱\"}\n\n";
+        let chunks = frame
+            .as_bytes()
+            .iter()
+            .map(|byte| Ok(Bytes::from(vec![*byte])))
+            .collect::<Vec<_>>();
+        let mut stream = ResponseStream::new(Box::pin(futures_util::stream::iter(chunks)));
+        let event = stream.next_event().await.unwrap().unwrap();
+        assert_eq!(event.parsed.delta.as_deref(), Some("字🌱"));
+        assert!(stream.next_event().await.unwrap().is_none());
+    }
 
     #[test]
     fn config_new_uses_extended_responses_timeout() {

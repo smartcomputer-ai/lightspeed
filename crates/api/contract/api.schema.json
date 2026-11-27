@@ -8475,6 +8475,71 @@
         }
       ]
     },
+    "ExternalTranscriptItemKindView": {
+      "enum": [
+        "assistant",
+        "reasoning",
+        "toolCall",
+        "toolResult"
+      ],
+      "type": "string"
+    },
+    "ExternalTranscriptItemView": {
+      "description": "A semantic item committed by an external agent. References address the complete content.",
+      "properties": {
+        "itemId": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/definitions/ExternalTranscriptItemKindView"
+        },
+        "nativeId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "nativeRef": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "text": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "textRef": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "textTruncated": {
+          "type": "boolean"
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "itemId",
+        "kind",
+        "textTruncated"
+      ],
+      "type": "object"
+    },
     "FeaturesConfig": {
       "additionalProperties": false,
       "description": "Capability grants. An absent feature is not granted; `{}` grants it with\ndefaults. Every block carries a behavior `version` that pins semantics.",
@@ -11786,6 +11851,166 @@
       ],
       "type": "object"
     },
+    "SessionDraftChange": {
+      "oneOf": [
+        {
+          "properties": {
+            "item": {
+              "$ref": "#/definitions/SessionDraftItemView"
+            },
+            "type": {
+              "const": "put",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "item"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "endOffset": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "fromOffset": {
+              "description": "Append text at this byte offset and discard bytes before startOffset.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "generation": {
+              "description": "Provider attempt or environment agent instance owning the item.",
+              "type": "string"
+            },
+            "itemId": {
+              "type": "string"
+            },
+            "runId": {
+              "type": "string"
+            },
+            "startOffset": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "text": {
+              "type": "string"
+            },
+            "turnId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "append",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "runId",
+            "itemId",
+            "generation",
+            "fromOffset",
+            "text",
+            "startOffset",
+            "endOffset"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "generation": {
+              "description": "Provider attempt or environment agent instance owning the item.",
+              "type": "string"
+            },
+            "itemId": {
+              "type": "string"
+            },
+            "runId": {
+              "type": "string"
+            },
+            "turnId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "remove",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "runId",
+            "itemId",
+            "generation"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "SessionDraftItemView": {
+      "properties": {
+        "endOffset": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "generation": {
+          "description": "Provider attempt or environment agent instance owning the item.",
+          "type": "string"
+        },
+        "itemId": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/definitions/SessionDraftKind"
+        },
+        "runId": {
+          "type": "string"
+        },
+        "startOffset": {
+          "description": "Half-open UTF-8 byte range represented by text.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "text": {
+          "type": "string"
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "runId",
+        "itemId",
+        "generation",
+        "kind",
+        "text",
+        "startOffset",
+        "endOffset"
+      ],
+      "type": "object"
+    },
+    "SessionDraftKind": {
+      "enum": [
+        "assistant",
+        "reasoning",
+        "tool"
+      ],
+      "type": "string"
+    },
     "SessionEngine": {
       "enum": [
         "core",
@@ -11896,6 +12121,22 @@
     },
     "SessionEventKindView": {
       "oneOf": [
+        {
+          "properties": {
+            "item": {
+              "$ref": "#/definitions/ExternalTranscriptItemView"
+            },
+            "type": {
+              "const": "externalTranscriptItemCommitted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "item"
+          ],
+          "type": "object"
+        },
         {
           "description": "A supervised harness started a session on an environment.",
           "properties": {
@@ -13690,6 +13931,182 @@
           "type": "string"
         }
       ]
+    },
+    "SessionFollowNotification": {
+      "oneOf": [
+        {
+          "properties": {
+            "method": {
+              "const": "session/follow/events",
+              "type": "string"
+            },
+            "params": {
+              "properties": {
+                "events": {
+                  "description": "Consecutive durable events, immediately applicable in order.",
+                  "items": {
+                    "$ref": "#/definitions/SessionEventView"
+                  },
+                  "type": "array"
+                },
+                "through": {
+                  "$ref": "#/definitions/EventCursor"
+                }
+              },
+              "required": [
+                "events",
+                "through"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A single durable event exceeds the frame limit. Apply it using session/events/read\nwith this after cursor and limit 1 before processing the following frames.",
+          "properties": {
+            "method": {
+              "const": "session/follow/read",
+              "type": "string"
+            },
+            "params": {
+              "properties": {
+                "after": {
+                  "$ref": "#/definitions/EventCursor"
+                },
+                "through": {
+                  "$ref": "#/definitions/EventCursor"
+                }
+              },
+              "required": [
+                "after",
+                "through"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "session/follow/snapshot",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/definitions/SessionFollowSnapshot"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "session/follow/delta",
+              "type": "string"
+            },
+            "params": {
+              "properties": {
+                "changes": {
+                  "items": {
+                    "$ref": "#/definitions/SessionDraftChange"
+                  },
+                  "type": "array"
+                },
+                "fromRevision": {
+                  "description": "Reconnect from the last applied durable cursor if this revision is missing.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "head": {
+                  "$ref": "#/definitions/EventCursor"
+                },
+                "revision": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "head",
+                "fromRevision",
+                "revision",
+                "changes"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "SessionFollowParams": {
+      "additionalProperties": false,
+      "properties": {
+        "after": {
+          "description": "Last durable sequence applied. Omission starts at the beginning of history.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "SessionFollowSnapshot": {
+      "properties": {
+        "head": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/EventCursor"
+            }
+          ],
+          "description": "Every durable event through this head precedes this frame."
+        },
+        "items": {
+          "description": "Complete ordered replacement for previously observed live items. Each text starts at\nbyte zero. Long items continue in bounded append deltas at the same revision.",
+          "items": {
+            "$ref": "#/definitions/SessionDraftItemView"
+          },
+          "type": "array"
+        },
+        "revision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "head",
+        "revision",
+        "items"
+      ],
+      "type": "object"
     },
     "SessionIntegrationInput": {
       "additionalProperties": false,

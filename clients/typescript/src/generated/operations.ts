@@ -19,6 +19,7 @@ export const OPERATIONS = [
   "session/close",
   "session/delete",
   "session/share",
+  "session/events/follow",
   "session/events/read",
   "session/context/append",
   "session/context/remove",
@@ -258,6 +259,14 @@ export const OPERATION_INFO = {
     access: {"action":"shareSession","kind":"universe"},
     summary: "Share a session with the universe",
     description: "Moves an unshared root session to universe visibility, one way; its delegated children follow it. Refused on a bot's session, a delegated child, and a session already shared. Core applies it for any caller of the method; who may share is the caller's gate's decision.",
+  },
+  "session/events/follow": {
+    scope: "universe",
+    streaming: true,
+    notifications: ["session/follow/delta","session/follow/events","session/follow/read","session/follow/snapshot"],
+    access: {"action":"read","kind":"universe"},
+    summary: "Follow one session transcript",
+    description: "Requires Accept: text/event-stream. Streams consecutive durable event pages after the supplied sequence, then an ordered snapshot of active drafts at the same head. Later draft changes name their base revision and UTF-8 byte offsets. On disconnect or revision mismatch, reconnect after the last durable sequence applied. Streams rotate after 15 minutes.",
   },
   "session/events/read": {
     scope: "universe",
@@ -1271,6 +1280,10 @@ export const NOTIFICATIONS = [
   "watch/reset",
   "workspaces/changed",
   "workspaces/removed",
+  "session/follow/delta",
+  "session/follow/events",
+  "session/follow/read",
+  "session/follow/snapshot",
 ] as const;
 
 export type OperationId = (typeof OPERATIONS)[number];
@@ -1402,6 +1415,15 @@ export interface OperationMap {
   "session/share": {
     params: Api.SessionShareParams;
     result: Api.SessionShareResponse;
+  };
+  /**
+   * Follow one session transcript
+   *
+   * Requires Accept: text/event-stream. Streams consecutive durable event pages after the supplied sequence, then an ordered snapshot of active drafts at the same head. Later draft changes name their base revision and UTF-8 byte offsets. On disconnect or revision mismatch, reconnect after the last durable sequence applied. Streams rotate after 15 minutes.
+   */
+  "session/events/follow": {
+    params: Api.SessionFollowParams;
+    result: never;
   };
   /**
    * Read the session event stream

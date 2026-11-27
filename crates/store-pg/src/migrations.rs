@@ -46,6 +46,10 @@ const LIGHTSPEED_TABLES: &[&str] = &[
     "mcp_servers",
     "runtime_instances",
     "session_checkpoints",
+    "session_draft_attempts",
+    "session_draft_blocks",
+    "session_draft_checkpoints",
+    "session_draft_items",
     "session_events",
     "session_summary",
     "sessions",
@@ -104,9 +108,14 @@ pub const MIGRATIONS: &[EmbeddedMigration] = &[
         name: "external_sessions",
         sql: include_str!("../migrations/008_external_sessions.sql"),
     },
+    EmbeddedMigration {
+        version: 9,
+        name: "session_drafts",
+        sql: include_str!("../migrations/009_session_drafts.sql"),
+    },
 ];
 
-pub const REQUIRED_SCHEMA_REVISION: i64 = 8;
+pub const REQUIRED_SCHEMA_REVISION: i64 = 9;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SchemaStatus {

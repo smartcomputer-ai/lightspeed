@@ -44,7 +44,7 @@ Requires Accept: text/event-stream. Emits list rows after a short batching windo
 - Access: `{"action":"read","kind":"universe"}`
 - Group: `none`
 - Role: `viewer`
-- Events: named SSE events with params-only JSON data; `watch/end` ends the stream. Reconnect and refetch; no replay cursor is promised.
+- Events: named SSE events with params-only JSON data; `watch/end` ends the stream.
 
 ### `vfs/workspaces/files/read`
 
@@ -235,6 +235,23 @@ Moves an unshared root session to universe visibility, one way; its delegated ch
 - Access: `{"action":"shareSession","kind":"universe"}`
 - Group: `session`
 - Role: `contributor`
+
+### `session/events/follow`
+
+**Follow one session transcript**
+
+Requires Accept: text/event-stream. Streams consecutive durable event pages after the supplied sequence, then an ordered snapshot of active drafts at the same head. Later draft changes name their base revision and UTF-8 byte offsets. On disconnect or revision mismatch, reconnect after the last durable sequence applied. Streams rotate after 15 minutes.
+
+- HTTP: `GET /api/v1/universes/{universe}/sessions/{sessionId}/follow`
+- Success: `200`
+- Transfer: `sse`
+- Query: `after`
+- Path input fields: `sessionId` → `sessionId`
+- Request body: none
+- Access: `{"action":"read","kind":"universe"}`
+- Group: `session`
+- Role: `viewer`
+- Events: named SSE events with params-only JSON data; `session/follow/end` ends the stream.
 
 ### `session/events/read`
 

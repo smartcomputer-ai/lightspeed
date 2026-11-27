@@ -160,6 +160,7 @@ export const HELPERS = [
 // Both SDK generators validate the actual handwritten implementation exists.
 export const MANUAL_HELPERS = [
   ["universe/watch", "watch"],
+  ["session/events/follow", "followSession", "sessionId"],
   ["session/runs/start", "startRun", "sessionId"],
   ["session/runs/steer", "steerRun", "sessionId", "runId"],
   ["session/events/read", "readEvents", "sessionId"],

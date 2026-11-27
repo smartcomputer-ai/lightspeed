@@ -917,6 +917,7 @@ export type ExternalAssistantPartView =
   | {
       type: "boundary";
     };
+export type ExternalTranscriptItemKindView = "assistant" | "reasoning" | "toolCall" | "toolResult";
 /**
  * A universe's model selection for a particular use. Protocol and purpose
  * are separate: several purposes may use the same provider API.
@@ -1170,6 +1171,39 @@ export type RunStartSource = {
   items: InputItem[];
   type: "input";
 };
+export type SessionDraftChange =
+  | {
+      item: SessionDraftItemView;
+      type: "put";
+    }
+  | {
+      endOffset: number;
+      /**
+       * Append text at this byte offset and discard bytes before startOffset.
+       */
+      fromOffset: number;
+      /**
+       * Provider attempt or environment agent instance owning the item.
+       */
+      generation: string;
+      itemId: string;
+      runId: string;
+      startOffset: number;
+      text: string;
+      turnId?: string | null;
+      type: "append";
+    }
+  | {
+      /**
+       * Provider attempt or environment agent instance owning the item.
+       */
+      generation: string;
+      itemId: string;
+      runId: string;
+      turnId?: string | null;
+      type: "remove";
+    };
+export type SessionDraftKind = "assistant" | "reasoning" | "tool";
 /**
  * The external launch is owned and advertised by the selected environment.
  */
@@ -1188,6 +1222,10 @@ export type SessionEngineInput =
     };
 export type SessionEventDirection = "forward" | "backward";
 export type SessionEventKindView =
+  | {
+      item: ExternalTranscriptItemView;
+      type: "externalTranscriptItemCommitted";
+    }
   | {
       agentId: string;
       cwd?: string | null;
@@ -1591,6 +1629,40 @@ export type SessionEventKindView =
  * How a generation ended.
  */
 export type TurnGenerationStatus = ("succeeded" | "failed" | "cancelled") | "rejected";
+export type SessionFollowNotification =
+  | {
+      method: "session/follow/events";
+      params: {
+        /**
+         * Consecutive durable events, immediately applicable in order.
+         */
+        events: SessionEventView[];
+        through: EventCursor;
+      };
+    }
+  | {
+      method: "session/follow/read";
+      params: {
+        after: EventCursor;
+        through: EventCursor;
+      };
+    }
+  | {
+      method: "session/follow/snapshot";
+      params: SessionFollowSnapshot;
+    }
+  | {
+      method: "session/follow/delta";
+      params: {
+        changes: SessionDraftChange[];
+        /**
+         * Reconnect from the last applied durable cursor if this revision is missing.
+         */
+        fromRevision: number;
+        head: EventCursor;
+        revision: number;
+      };
+    };
 export type SkillCatalogAvailability = "available" | "stale" | "unavailable";
 export type SkillCatalogSource =
   | {
@@ -4742,6 +4814,20 @@ export interface EventJoinsView {
   turnId?: string | null;
 }
 /**
+ * A semantic item committed by an external agent. References address the complete content.
+ */
+export interface ExternalTranscriptItemView {
+  itemId: string;
+  kind: ExternalTranscriptItemKindView;
+  nativeId?: string | null;
+  nativeRef?: string | null;
+  status?: string | null;
+  text?: string | null;
+  textRef?: string | null;
+  textTruncated: boolean;
+  title?: string | null;
+}
+/**
  * Stable public HTTP error body. Service error details are retained as typed
  * extensions; the runtime redacts internal failures before constructing it.
  */
@@ -5532,6 +5618,22 @@ export interface SessionDeleteResponse {
   deletedSessionCount: number;
   session: SessionSummaryView;
 }
+export interface SessionDraftItemView {
+  endOffset: number;
+  /**
+   * Provider attempt or environment agent instance owning the item.
+   */
+  generation: string;
+  itemId: string;
+  kind: SessionDraftKind;
+  runId: string;
+  /**
+   * Half-open UTF-8 byte range represented by text.
+   */
+  startOffset: number;
+  text: string;
+  turnId?: string | null;
+}
 export interface SessionEnvironmentActivateParams {
   environmentId: string;
   sessionId: string;
@@ -5608,6 +5710,25 @@ export interface SessionEventsReadResponse {
    * continuation to advance a forward live cursor.
    */
   nextCursor?: EventCursor | null;
+}
+export interface SessionFollowSnapshot {
+  /**
+   * Every durable event through this head precedes this frame.
+   */
+  head: EventCursor;
+  /**
+   * Complete ordered replacement for previously observed live items. Each text starts at
+   * byte zero. Long items continue in bounded append deltas at the same revision.
+   */
+  items: SessionDraftItemView[];
+  revision: number;
+}
+export interface SessionFollowParams {
+  /**
+   * Last durable sequence applied. Omission starts at the beginning of history.
+   */
+  after?: number | null;
+  sessionId: string;
 }
 /**
  * Filters for `session/list`. An unknown field is refused, so a misspelled

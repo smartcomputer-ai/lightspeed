@@ -25,6 +25,7 @@ pub const METHOD_SESSION_SHARE: &str = "session/share";
 
 // ── Sessions: facets (event log, tools, context, runs) ─────────────────────
 
+pub const METHOD_SESSION_EVENTS_FOLLOW: &str = "session/events/follow";
 pub const METHOD_SESSION_EVENTS_READ: &str = "session/events/read";
 pub const METHOD_SESSION_CONTEXT_APPEND: &str = "session/context/append";
 pub const METHOD_SESSION_CONTEXT_REMOVE: &str = "session/context/remove";

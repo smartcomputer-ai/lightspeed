@@ -8,7 +8,8 @@ pub(crate) fn export_http_contract() -> (Value, Value) {
     let mut logical_generator = SchemaSettings::draft07().into_generator();
     let mut generator = SchemaSettings::draft2020_12().into_generator();
     let problem = generator.subschema_for::<HttpProblem>();
-    let notification = generator.subschema_for::<AgentNotification>();
+    let watch_notification = generator.subschema_for::<AgentNotification>();
+    let follow_notification = generator.subschema_for::<SessionFollowNotification>();
     let specs = crate::schema_export::full_method_manifest();
     let mut paths = Map::new();
     let mut operations = Vec::new();
@@ -221,7 +222,13 @@ pub(crate) fn export_http_contract() -> (Value, Value) {
             HttpSuccess::Created => json!({"kind":"fixed", "status":201}),
         };
         if binding.transfer == HttpTransfer::Sse {
-            let notification = serde_json::to_value(&notification).expect("schema serializes");
+            let follow = spec.method == METHOD_SESSION_EVENTS_FOLLOW;
+            let schema = if follow {
+                &follow_notification
+            } else {
+                &watch_notification
+            };
+            let notification = serde_json::to_value(schema).expect("schema serializes");
             let variants = http_resolve_schema(&root, &notification)["oneOf"]
                 .as_array()
                 .expect("notification variants");
@@ -238,11 +245,11 @@ pub(crate) fn export_http_contract() -> (Value, Value) {
                 .collect();
             operation["x-lightspeed-sse"] = json!({
                 "events": events,
-                "terminalEvent": "watch/end",
+                "terminalEvent": if follow { "session/follow/end" } else { "watch/end" },
                 "terminalSchema": {
                     "type": "object", "properties": {}, "additionalProperties": false,
                 },
-                "resumable": false,
+                "resumable": follow,
             });
         }
         if has_body {

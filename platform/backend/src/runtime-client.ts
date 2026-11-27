@@ -7,6 +7,7 @@ import {
   type ClientOperationResult,
   type OperationParams,
   type OperationResult,
+  type SessionFollowParams,
   type UniverseWatchParams,
   type WatchKind,
 } from "@lightspeed-ai/sdk";
@@ -118,6 +119,11 @@ export class UniverseClient extends LightspeedClient {
     return super.openWatch(this.authorizeWatch(params), options);
   }
 
+  override async openFollowSession(params: SessionFollowParams, options: CallOptions = {}): Promise<Response> {
+    await this.authorizeOperation("session/events/follow", { sessionId: params.sessionId }, options);
+    return super.openFollowSession(params, options);
+  }
+
   private can(action: UniverseAction): boolean {
     return this.caller.actions.has(action);
   }
@@ -176,7 +182,7 @@ export class UniverseClient extends LightspeedClient {
       params = { ...params, deleteAfterCloseMs: null };
     }
     if (!privileged && SESSION_TARGET_OPERATIONS.has(method)) {
-      await this.requireSession(method, (params as { sessionId?: string }).sessionId);
+      await this.requireSession(method, (params as { sessionId?: string }).sessionId, options);
     }
     if (!privileged && method === "session/list") {
       params = { ...params, visibleTo: this.caller.actorId };
@@ -184,14 +190,14 @@ export class UniverseClient extends LightspeedClient {
     return { params };
   }
 
-  private async requireSession(method: string, sessionId: string | undefined): Promise<void> {
+  private async requireSession(method: string, sessionId: string | undefined, options: CallOptions): Promise<void> {
     if (!sessionId) {
       if (CREATION_OPERATIONS.has(method)) return;
       throw new GateRefusal(404, "session not found");
     }
     let access;
     try {
-      access = (await super.call("session/read", { sessionId, runLimit: 1 })).session.access;
+      access = (await super.call("session/read", { sessionId, runLimit: 1 }, options)).session.access;
     } catch (error) {
       if (error instanceof LightspeedApiError && error.kind === "notFound" && CREATION_OPERATIONS.has(method)) return;
       throw error;

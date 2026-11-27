@@ -142,6 +142,7 @@ export const CLIENT_HELPERS = {
   putUniverseEnvironmentProviderBinding: "deployment/environment-providers/bindings/put",
   deleteUniverseEnvironmentProviderBinding: "deployment/environment-providers/bindings/delete",
   watch: "universe/watch",
+  followSession: "session/events/follow",
   startRun: "session/runs/start",
   steerRun: "session/runs/steer",
   readEvents: "session/events/read",

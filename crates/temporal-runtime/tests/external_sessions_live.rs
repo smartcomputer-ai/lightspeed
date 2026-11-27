@@ -2,6 +2,8 @@
 //! envd. The credentialed test consumes two turns with an operator's ACP agent.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+#[path = "support/follow.rs"]
+mod follow;
 mod support;
 
 use anyhow::{Context, ensure};
@@ -28,6 +30,50 @@ use temporal_runtime::{
 enum Trial {
     Continuation,
     Permissions,
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires Temporal and LIGHTSPEED_TEST_EXTERNAL_REPLAY_ID naming a pre-semantic external session history"]
+async fn replay_legacy_external_session_history() -> anyhow::Result<()> {
+    use temporal_workflow::{
+        ACTIVITY_EXTERNAL_SESSION_COMMIT, ACTIVITY_EXTERNAL_SESSION_IMPORT,
+        ExternalSessionWorkflow, TemporalConnectionConfig, connect_temporal,
+    };
+    use temporalio_common::protos::temporal::api::history::v1::history_event::Attributes;
+    use temporalio_sdk::workflow_replayer::{WorkflowReplayer, WorkflowReplayerOptions};
+
+    let id = std::env::var("LIGHTSPEED_TEST_EXTERNAL_REPLAY_ID")?;
+    let client = connect_temporal(&TemporalConnectionConfig::from_env()?).await?;
+    let handle = client.get_workflow_handle::<ExternalSessionWorkflow>(id);
+    let events = handle
+        .fetch_history(Default::default())
+        .into_events()
+        .await?;
+    let scheduled: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.attributes {
+            Some(Attributes::ActivityTaskScheduledEventAttributes(a)) => {
+                a.activity_type.as_ref().map(|ty| ty.name.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    ensure!(
+        scheduled.contains(&ACTIVITY_EXTERNAL_SESSION_IMPORT),
+        "history must include imported agent output"
+    );
+    ensure!(
+        !scheduled.contains(&ACTIVITY_EXTERNAL_SESSION_COMMIT),
+        "history must predate semantic import"
+    );
+    WorkflowReplayer::new(
+        WorkflowReplayerOptions::new()
+            .register_workflow::<ExternalSessionWorkflow>()?
+            .build(),
+    )?
+    .replay_workflow(handle.fetch_history(Default::default()))
+    .await?;
+    Ok(())
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -65,6 +111,7 @@ async fn trial(argv: Vec<String>, scenario: Trial) -> anyhow::Result<()> {
     let base = temp.path().canonicalize()?;
     let work = base.join("work");
     let state_dir = base.join("state");
+    let release_draft = work.join("release-draft");
     fs::create_dir(&work)?;
     fs::create_dir(&state_dir)?;
     fs::write(
@@ -130,7 +177,21 @@ async fn trial(argv: Vec<String>, scenario: Trial) -> anyhow::Result<()> {
             "{base_url}/api/v1/universes/{}/environments/{environment}/agents",
             live_universe_id()?
         );
-        let result = exercise(&api, &id, &environment, &catalog_url, &daemon, scenario).await;
+        let follow_url = format!(
+            "{base_url}/api/v1/universes/{}/sessions/{id}/follow",
+            live_universe_id()?
+        );
+        let result = exercise(
+            &api,
+            &id,
+            &environment,
+            &catalog_url,
+            &daemon,
+            scenario,
+            &follow_url,
+            &release_draft,
+        )
+        .await;
         let closed = api
             .close_session(api::SessionCloseParams {
                 session_id: id.to_string(),
@@ -154,6 +215,7 @@ async fn trial(argv: Vec<String>, scenario: Trial) -> anyhow::Result<()> {
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn exercise(
     api: &GatewayAgentApi,
     id: &SessionId,
@@ -161,6 +223,8 @@ async fn exercise(
     catalog_url: &str,
     daemon: &DaemonRuntime,
     scenario: Trial,
+    follow_url: &str,
+    release_draft: &std::path::Path,
 ) -> anyhow::Result<()> {
     let catalog = reqwest::get(catalog_url)
         .await?
@@ -195,7 +259,7 @@ async fn exercise(
     );
     match scenario {
         Trial::Continuation => continue_conversation(api, id).await,
-        Trial::Permissions => decide_or_cancel(api, id).await,
+        Trial::Permissions => decide_or_cancel(api, id, follow_url, release_draft).await,
     }
 }
 
@@ -295,9 +359,42 @@ async fn continue_conversation(api: &GatewayAgentApi, id: &SessionId) -> anyhow:
     Ok(())
 }
 
-async fn decide_or_cancel(api: &GatewayAgentApi, id: &SessionId) -> anyhow::Result<()> {
+async fn decide_or_cancel(
+    api: &GatewayAgentApi,
+    id: &SessionId,
+    follow_url: &str,
+    release_draft: &std::path::Path,
+) -> anyhow::Result<()> {
+    let mut partial_id = String::new();
+    let approved = format!("approved {}", "é".repeat(5000));
     for cancel in [false, true] {
         let run = start_text_run(api, id, "Request permission").await?;
+        if !cancel {
+            let snapshot = tokio::time::timeout(Duration::from_secs(25), async {
+                loop {
+                    let page = follow::snapshot(follow_url, 0).await?;
+                    if page.items.iter().any(|i| i.text == "I will inspect") {
+                        break anyhow::Ok(page);
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .context("the external partial reply never reached follow")??;
+            let draft = snapshot
+                .items
+                .iter()
+                .find(|item| item.text == "I will inspect")
+                .unwrap();
+            ensure!(draft.key.run_id == run.id && draft.kind == api::SessionDraftKind::Assistant);
+            partial_id = draft.key.item_id.clone();
+            ensure!(follow::snapshot(follow_url, snapshot.head.seq).await? == snapshot);
+            ensure!(!history(api, id).await?.iter().any(|e| matches!(
+                e.kind,
+                SessionEventKindView::ExternalTranscriptItemCommitted { .. }
+            )));
+            fs::write(release_draft, b"continue")?;
+        }
         let approval = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let read = api
@@ -362,8 +459,66 @@ async fn decide_or_cancel(api: &GatewayAgentApi, id: &SessionId) -> anyhow::Resu
             terminal.pending_approvals.is_empty(),
             "approval remained pending"
         );
-        let text = projected_run_text(&history(api, id).await?, &run.id);
-        let expected = if cancel { "cancelled" } else { "approved" };
+        let events = history(api, id).await?;
+        if !cancel {
+            use api::ExternalTranscriptItemKindView as Kind;
+            let items: Vec<_> = events
+                .iter()
+                .filter_map(|e| match &e.kind {
+                    SessionEventKindView::ExternalTranscriptItemCommitted { item } => Some(item),
+                    _ => None,
+                })
+                .collect();
+            ensure!(
+                items.iter().map(|item| item.kind).collect::<Vec<_>>()
+                    == [
+                        Kind::Assistant,
+                        Kind::Reasoning,
+                        Kind::ToolCall,
+                        Kind::ToolResult,
+                        Kind::Assistant
+                    ]
+            );
+            ensure!(
+                items[0].item_id == partial_id
+                    && items[0].text.as_deref() == Some("I will inspect it.")
+            );
+            use harness::storage::BlobStore;
+            let metadata = harness::BlobRef::parse(
+                items[0]
+                    .native_ref
+                    .as_ref()
+                    .context("native ACP metadata")?,
+            )?;
+            let metadata: serde_json::Value =
+                serde_json::from_slice(&pg_store_from_env().await?.read_bytes(&metadata).await?)?;
+            ensure!(metadata == json!([{"metadata":{"_meta":{"language":"en"}},"textOffset":0}]));
+            ensure!(items[1].text.as_deref() == Some("Checking locally."));
+            ensure!(
+                items[2].native_ref.is_some()
+                    && items[3].native_ref.is_some()
+                    && items[2].native_id == items[3].native_id
+            );
+            ensure!(items[3].text.as_deref() == Some("ready"));
+            ensure!(
+                items[4].text.as_deref() == Some(&approved)
+                    && !items[4].text_truncated
+                    && terminal.output_text.as_deref() == Some(&approved)
+                    && terminal.output.is_some()
+            );
+            ensure!(follow::snapshot(follow_url, 0).await?.items.is_empty());
+        }
+        ensure!(
+            !events
+                .iter()
+                .any(|e| matches!(e.kind, SessionEventKindView::ExternalUpdatesImported { .. }))
+        );
+        let text = projected_run_text(&events, &run.id);
+        let expected = if cancel {
+            String::from("cancelled")
+        } else {
+            format!("I will inspect it.{approved}")
+        };
         ensure!(
             text == expected,
             "expected peer receipt {expected:?}, observed {text:?}"
@@ -377,7 +532,11 @@ fn projected_run_text(events: &[api::SessionEventView], run_id: &str) -> String 
         .iter()
         .filter(|event| event.joins.run_id.as_deref() == Some(run_id))
         .filter_map(|event| match &event.kind {
-            SessionEventKindView::ExternalUpdatesImported { text, .. } => Some(text.concat()),
+            SessionEventKindView::ExternalTranscriptItemCommitted { item }
+                if item.kind == api::ExternalTranscriptItemKindView::Assistant =>
+            {
+                item.text.clone()
+            }
             _ => None,
         })
         .collect()

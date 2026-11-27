@@ -28,6 +28,9 @@ function core(sessions: Record<string, Access> = {}) {
       }
       return Response.json({ session: { id: request.params.sessionId, access } });
     }
+    if (request.method === "session/events/follow") {
+      return new Response("event: session/follow/end\ndata: {}\n\n", { headers: { "content-type": "text/event-stream" } });
+    }
     return Response.json({});
   }));
   return calls;
@@ -104,6 +107,15 @@ describe("session targets", () => {
     expect((hidden as GateRefusal).status).toBe(404);
     sessions.draft = { visibility: "universe", createdBy: { kind: "actor", id: "bob" } };
     await expect(as("contributor").call("session/events/read", { sessionId: "draft" })).resolves.toBeDefined();
+  });
+
+  it("checks session visibility before opening the transcript stream", async () => {
+    const calls = core({ personal: { visibility: "restricted", createdBy: { kind: "actor", id: "bob" } }, shared: { visibility: "universe" } });
+    await expect(as("viewer").openFollowSession({ sessionId: "personal" })).rejects.toMatchObject({ status: 404 });
+    expect(calls.map(call => call.method)).toEqual(["session/read"]);
+    const response = await as("viewer").openFollowSession({ sessionId: "shared", after: 8 });
+    expect(await response.text()).toContain("session/follow/end");
+    expect(calls.at(-1)?.params).toEqual({ sessionId: "shared", after: 8 });
   });
 
   it("let the creator and admins act on unshared work; admins without a pre-read", async () => {

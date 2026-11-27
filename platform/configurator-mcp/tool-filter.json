@@ -6,6 +6,7 @@
   },
   "excludeMethods": [
     "universe/watch",
+    "session/events/follow",
     "environments/jobs/create",
     "environments/jobs/read",
     "environments/jobs/cancel",

@@ -31,6 +31,15 @@ pub trait CoreAgentLlm: Send + Sync {
         request: LlmGenerationRequest,
     ) -> Result<LlmGenerationResult, CoreAgentIoError>;
 
+    /// Activity retries can supersede drafts from an interrupted generation.
+    async fn generate_attempt(
+        &self,
+        request: LlmGenerationRequest,
+        _attempt: u32,
+    ) -> Result<LlmGenerationResult, CoreAgentIoError> {
+        self.generate(request).await
+    }
+
     async fn compact_context(
         &self,
         request: ContextCompactionRequest,

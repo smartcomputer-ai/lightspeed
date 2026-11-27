@@ -109,7 +109,10 @@ def validate_python_helpers(inventory: dict, methods: dict, schema: dict) -> Non
             if "source" in properties and "RunStartSource" not in arguments.get("input", ""):
                 raise ValueError(f"manual helper {python_name} must accept the complete run source")
         result = ast.unparse(function.returns) if function.returns else ""
-        expected = "AsyncIterator[AgentNotification]" if entry["transfer"] == "sse" else entry["result"]["type"]
+        if entry["transfer"] == "sse":
+            expected = {"universe/watch": "AsyncIterator[AgentNotification]", "session/events/follow": "AsyncIterator[SessionFollowNotification]"}[operation]
+        else:
+            expected = entry["result"]["type"]
         if result != expected:
             raise ValueError(f"manual helper {python_name} must return {expected}, got {result}")
         if entry["transfer"] == "binaryUpload" and ("bytes" not in arguments.get("body", "") or "AsyncIterator[bytes]" not in arguments.get("body", "") or "content_length" not in arguments):

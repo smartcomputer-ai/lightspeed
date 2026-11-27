@@ -1,7 +1,8 @@
-import type { SessionEngine } from "@lightspeed-ai/sdk";
+import { LightspeedTransportError, type SessionEngine } from "@lightspeed-ai/sdk";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { SessionEventsPage, SessionRunView } from "@/api";
-import { emptyTranscript, type TranscriptState } from "./transcript";
+import { emptyTranscript, type TranscriptEntry, type TranscriptState } from "./transcript";
+import { consumeFollow } from "./follow";
 import { TranscriptWindow } from "./transcript-window";
 import { isTransientReadError } from "@/lib/read-errors";
 import { readResponseBody } from "@/lib/response-body";
@@ -52,17 +53,24 @@ export function useSessionTail(universeId: string, sessionId: string, engine: Se
     let cursor = 0;
     let before: number | null = null;
     let live = false;
+    let drafts: TranscriptEntry[] = [];
+    let awaitingDrafts = false;
+    const visible = () => drafts.length ? { ...window.state, entries: [...window.state.entries, ...drafts] } : window.state;
     let loadingOlder = false;
     let historyRevision = 0;
     setTail({ ...initialState(), scope });
     const push = (patch: Partial<TailState>) => {
-      if (!signal.aborted) setTail((prev) => ({ ...prev, ...patch }));
+      if (signal.aborted) return;
+      // Older history and run refreshes may finish between a commit and the
+      // draft revision that retires its preview.
+      const holdTranscript = awaitingDrafts && patch.transcript !== undefined;
+      setTail((prev) => ({ ...prev, ...patch, ...(holdTranscript ? { transcript: prev.transcript } : {}) }));
     };
     reconcileRef.current = (runs) => {
       if (signal.aborted || !live) return;
       const previous = window.state;
       window.reconcile(runs);
-      if (window.state !== previous) push({ transcript: window.state });
+      if (window.state !== previous) push({ transcript: visible() });
     };
 
     olderRef.current = () => {
@@ -82,7 +90,7 @@ export function useSessionTail(universeId: string, sessionId: string, engine: Se
             window.prepend(response.events ?? []);
             before = !response.complete ? response.nextCursor!.seq : null;
             loadingOlder = false;
-            push({ transcript: window.state, hasOlder: before !== null,
+            push({ transcript: visible(), hasOlder: before !== null,
               loadingOlder: false, historyError: null, historyRevision: ++historyRevision });
             return;
           } catch (error) {
@@ -108,12 +116,70 @@ export function useSessionTail(universeId: string, sessionId: string, engine: Se
           cursor = response.headCursor.seq;
           before = !response.complete ? response.nextCursor!.seq : null;
           live = true;
-          push({ transcript: window.state, phase: "live", error: null, hasOlder: before !== null });
+          push({ transcript: visible(), phase: "live", error: null, hasOlder: before !== null });
         } catch (error) {
           if (signal.aborted) return;
           push({ error: errorText(error), errorIsTransient: isTransientReadError(error) });
           await sleep(RETRY_SLEEP_MS, signal);
         }
+      }
+      // Older deployments and the offline demo use the JSON long-poll below.
+      let failed = false;
+      while (!signal.aborted && !window.state.closed) {
+        try {
+          const request = new AbortController();
+          const timer = setTimeout(() => request.abort(new DOMException("Session follow timed out", "TimeoutError")), REQUEST_GRACE_MS);
+          let response: Response;
+          try {
+            response = await fetch(`${baseUrl(universeId, sessionId)}/follow?after=${cursor}`, {
+              credentials: "same-origin", headers: { accept: "text/event-stream" },
+              signal: AbortSignal.any([signal, request.signal]),
+            });
+          } finally { clearTimeout(timer); }
+          if ([404, 405, 501].includes(response.status)) {
+            await response.body?.cancel();
+            drafts = [];
+            awaitingDrafts = false;
+            push({ transcript: visible() });
+            break;
+          }
+          if (!response.ok || !response.body || !response.headers.get("content-type")?.startsWith("text/event-stream")) {
+            await response.body?.cancel();
+            throw new SessionReadHttpError(response.status, "session follow failed");
+          }
+          const readOne = (seq: number) => fetchEvents(universeId, sessionId, seq, 0, signal);
+          await consumeFollow(response.body, cursor, readOne, (events, head) => {
+            if (signal.aborted) return;
+            awaitingDrafts = true;
+            window.append(events);
+            cursor = head;
+            // Publish the new history alongside the corresponding authoritative
+            // draft revision. It may retire the very message we just appended.
+          }, (items) => {
+            if (signal.aborted) return false;
+            drafts = items;
+            awaitingDrafts = false;
+            failed = false;
+            push({ transcript: visible(), error: null });
+            return !window.state.closed;
+          });
+          if (signal.aborted || window.state.closed) break;
+          await sleep(250, signal);
+        } catch (error) {
+          if (signal.aborted) return;
+          if (window.state.closed) break;
+          const transient = error instanceof LightspeedTransportError ? error.transient : isTransientReadError(error);
+          if (failed || !transient) {
+            push({ error: errorText(error), errorIsTransient: transient });
+            await sleep(RETRY_SLEEP_MS, signal);
+          }
+          failed = true;
+        }
+      }
+      if (window.state.closed && awaitingDrafts) {
+        awaitingDrafts = false;
+        drafts = [];
+        push({ transcript: visible(), error: null });
       }
       let recovering = false;
       while (!signal.aborted && !window.state.closed) {
@@ -131,7 +197,7 @@ export function useSessionTail(universeId: string, sessionId: string, engine: Se
             }
             window.append(events);
             cursor = events.at(-1)!.cursor.seq;
-            push({ transcript: window.state, error: null });
+            push({ transcript: visible(), error: null });
           } else {
             push({ error: null });
             if (waitMs > 0 && Date.now() - startedAt < FAST_EMPTY_MS) await sleep(PACING_SLEEP_MS, signal);

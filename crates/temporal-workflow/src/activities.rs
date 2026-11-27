@@ -94,6 +94,14 @@ impl WorkflowActivities {
         unimplemented!("workflow activity definition only")
     }
 
+    #[activity(name = crate::ACTIVITY_EXTERNAL_SESSION_COMMIT)]
+    pub async fn external_session_commit(
+        _ctx: ActivityContext,
+        _request: crate::ExternalCommitRequest,
+    ) -> Result<crate::ExternalCommitResult, ActivityError> {
+        unimplemented!("workflow activity definition only")
+    }
+
     #[activity(name = ACTIVITY_EXTERNAL_SESSION_IMPORT)]
     pub async fn external_session_import(
         _ctx: ActivityContext,

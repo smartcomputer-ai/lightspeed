@@ -24,6 +24,7 @@ OPERATIONS = (
     'session/close',
     'session/delete',
     'session/share',
+    'session/events/follow',
     'session/events/read',
     'session/context/append',
     'session/context/remove',
@@ -161,6 +162,10 @@ NOTIFICATIONS = (
     'watch/reset',
     'workspaces/changed',
     'workspaces/removed',
+    'session/follow/delta',
+    'session/follow/events',
+    'session/follow/read',
+    'session/follow/snapshot',
 )
 
 OPERATION_INFO = {
@@ -178,6 +183,7 @@ OPERATION_INFO = {
     'session/close': {'scope': 'universe', 'access': {'action': 'closeSession', 'kind': 'universe'}, 'summary': 'Close a session', 'description': 'Closes an idle session and detaches its environment bindings. Without force, active work of any kind, including a pending detached promise, rejects the call. Force mode cancels active work, drops queued runs, and can recover a session whose workflow is unavailable.', 'streaming': False, 'notifications': []},
     'session/delete': {'scope': 'universe', 'access': {'action': 'deleteSession', 'kind': 'universe'}, 'summary': 'Delete closed sessions', 'description': 'Permanently deletes a closed retention-tree leaf, or its closed delegated-child subtree when cascade is true. Set softDelete to true to hide sessions while retaining records and history until a deployment administrator purges them. Prior soft deletion is not required for permanent deletion.', 'streaming': False, 'notifications': []},
     'session/share': {'scope': 'universe', 'access': {'action': 'shareSession', 'kind': 'universe'}, 'summary': 'Share a session with the universe', 'description': "Moves an unshared root session to universe visibility, one way; its delegated children follow it. Refused on a bot's session, a delegated child, and a session already shared. Core applies it for any caller of the method; who may share is the caller's gate's decision.", 'streaming': False, 'notifications': []},
+    'session/events/follow': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Follow one session transcript', 'description': 'Requires Accept: text/event-stream. Streams consecutive durable event pages after the supplied sequence, then an ordered snapshot of active drafts at the same head. Later draft changes name their base revision and UTF-8 byte offsets. On disconnect or revision mismatch, reconnect after the last durable sequence applied. Streams rotate after 15 minutes.', 'streaming': True, 'notifications': ['session/follow/delta', 'session/follow/events', 'session/follow/read', 'session/follow/snapshot']},
     'session/events/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read the session event stream', 'description': 'Returns chronological events. Forward (default) follows after and supports long-polling. Backward reads the latest window below before (or the head); pass nextCursor as before until complete. Follow live events after the initial backward headCursor. Windows may split runs/tool batches; keep historical reconstruction separate from live controls.', 'streaming': False, 'notifications': []},
     'session/context/append': {'scope': 'universe', 'access': {'action': 'controlSession', 'kind': 'universe'}, 'summary': 'Append keyed session context', 'description': 'Admits a batch of keyed context entries with per-entry results. The same content under a key is a no-op. Different content replaces the earlier entry, which leaves active context, and goes last under a new id; a catalog supersedes instead. Invalid input can fail one entry without discarding successful entries.', 'streaming': False, 'notifications': []},
     'session/context/remove': {'scope': 'universe', 'access': {'action': 'controlSession', 'kind': 'universe'}, 'summary': 'Remove keyed session context', 'description': 'Removes active entries by stable key with per-key results. Missing keys are idempotent no-ops; runtime-reserved run keys cannot be removed.', 'streaming': False, 'notifications': []},
@@ -440,6 +446,7 @@ CLIENT_HELPERS = {
     'put_universe_environment_provider_binding': 'deployment/environment-providers/bindings/put',
     'delete_universe_environment_provider_binding': 'deployment/environment-providers/bindings/delete',
     'watch': 'universe/watch',
+    'follow_session': 'session/events/follow',
     'start_run': 'session/runs/start',
     'steer_run': 'session/runs/steer',
     'read_events': 'session/events/read',
@@ -449,6 +456,7 @@ CLIENT_HELPERS = {
 
 MANUAL_CLIENT_HELPERS = {
     'watch': 'universe/watch',
+    'follow_session': 'session/events/follow',
     'start_run': 'session/runs/start',
     'steer_run': 'session/runs/steer',
     'read_events': 'session/events/read',
@@ -506,6 +514,9 @@ class GeneratedClient:
     @overload
     async def call(self, method: Literal['session/share'], params: Api.SessionShareParams,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.SessionShareResponse: ...
+    @overload
+    async def call(self, method: Literal['session/events/follow'], params: Api.SessionFollowParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Never: ...
     @overload
     async def call(self, method: Literal['session/events/read'], params: Api.SessionEventsReadParams,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.SessionEventsReadResponse: ...

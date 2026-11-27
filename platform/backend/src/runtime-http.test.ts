@@ -6,11 +6,12 @@ import { HTTP_OPERATIONS } from "@lightspeed-ai/sdk/server";
 import type { AppContext, ApiVariables } from "./context.js";
 import type { AuthContext, CredentialRestrictions } from "./auth-context.js";
 import { runtimeHttpRoutes } from "./runtime-http.js";
+import { gatewayRoutes } from "./routes/gateway.js";
 import { ADMIN_OPERATIONS, DENIED_OPERATIONS, MEMBER_OPERATIONS, NATIVE_OPERATIONS } from "./runtime-admission.js";
 
 const mocks = vi.hoisted(() => ({ access: vi.fn(), create: vi.fn(), remove: vi.fn(), handle: vi.fn() }));
 vi.mock("./routes/universes.js", () => ({ universeForRequest: mocks.access, listUniverseAccesses: vi.fn(async () => []), deleteManagedUniverse: mocks.remove, renameManagedUniverse: vi.fn(), updateUniverseLifecycle: vi.fn() }));
-vi.mock("./universe-handles.js", () => ({ requireAvailableCachedHandle: mocks.handle }));
+vi.mock(import("./universe-handles.js"), async (original) => ({ ...await original(), requireAvailableCachedHandle: mocks.handle }));
 vi.mock("./organization-access.js", () => ({ listOrganizationsForPrincipal: vi.fn(async () => []), withOwnerNames: vi.fn(async (_db: unknown, organizations: unknown[]) => organizations) }));
 const runtimeUniverse = "00000000-0000-0000-0000-000000000001";
 const token = "platform-test-token-12345678901234567890";
@@ -24,6 +25,7 @@ function app(role = "owner", endpoint = "https://runtime.test/api/v1", platformA
   const result = new Hono<{ Variables: ApiVariables }>();
   result.use("*", async (c, next) => { c.set("auth", auth); c.set("session", { user: { id: "alice", role: platformAdmin ? "admin" : "user" } } as ApiVariables["session"]); await next(); });
   result.route("/api/v1", runtimeHttpRoutes(ctx));
+  result.route("/api/ui/universes", gatewayRoutes(ctx));
   return result;
 }
 function runtime(handler: (url: URL, init: RequestInit) => Response | Promise<Response> = () => Response.json({})) {
@@ -90,6 +92,22 @@ describe("shared resource API admission", () => {
     expect((await api.request(path("/sessions/s?softDelete=false&sharedOnly=false"), { method: "DELETE" })).status).toBe(200);
     expect(calls.at(-1)!.url.searchParams.get("softDelete")).toBe("true");
     expect(calls.at(-1)!.url.searchParams.get("sharedOnly")).toBe("true");
+  });
+  it.each(["/api/ui/universes/acme", "/api/v1/universes/acme"])("checks session visibility before proxying a follow at %s", async prefix => {
+    let owner = "bob";
+    const calls = runtime(url => url.pathname.endsWith("/follow")
+      ? new Response("event: session/follow/end\ndata: {}\n\n", { headers: { "content-type": "text/event-stream" } })
+      : Response.json({ session: { access: { visibility: "restricted", createdBy: { kind: "actor", id: owner } } } }));
+    const api = app("viewer");
+    const endpoint = `${prefix}/sessions/s/follow?after=5`;
+    const headers = { accept: "text/event-stream" };
+    expect((await api.request(endpoint, { headers })).status).toBe(404);
+    expect(calls.some(call => call.url.pathname.endsWith("/follow"))).toBe(false);
+    owner = "alice";
+    const stream = await api.request(endpoint, { headers });
+    expect(stream.headers.get("x-accel-buffering")).toBe("no");
+    expect(await stream.text()).toContain("session/follow/end");
+    expect(calls.at(-1)!.url.search).toBe("?after=5");
   });
   it("inspects only session policy bodies, enforcing prepared profiles and retention", async () => {
     let forwarded = "";

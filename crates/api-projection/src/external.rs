@@ -1,7 +1,8 @@
-//! Public read-side projection for external sessions. Only detail and transcript
-//! reads fetch native message batches; listing runs only uses control events.
+//! Public read-side projection for external sessions, including legacy raw batches.
 use super::*;
-use harness::external::{ExternalCodec, ExternalEvent, ExternalInteractionOption, acp};
+use harness::external::{
+    ExternalCodec, ExternalEvent, ExternalInteractionOption, ExternalItemKind, acp,
+};
 use harness::{
     BlobRef,
     storage::{ReadSessionEventRange, SessionStore},
@@ -78,6 +79,36 @@ fn batch_text(
     (text, layout)
 }
 
+async fn text_prefix(
+    blobs: &dyn BlobStore,
+    reference: &BlobRef,
+    limit: usize,
+) -> Result<(String, bool), AgentApiError> {
+    let mut data = Vec::new();
+    while data.len() <= limit {
+        let length = (limit + 1 - data.len()).min(harness::storage::MAX_BLOB_RANGE_BYTES);
+        let bytes = blobs
+            .read_blob_range(reference, data.len() as u64, length)
+            .await
+            .map_err(map_blob_store_error)?;
+        let count = bytes.len();
+        data.extend(bytes);
+        if count < length {
+            break;
+        }
+    }
+    let truncated = data.len() > limit;
+    data.truncate(limit);
+    let text = match std::str::from_utf8(&data) {
+        Ok(text) => text,
+        Err(error) if truncated && error.error_len().is_none() => {
+            std::str::from_utf8(&data[..error.valid_up_to()]).expect("UTF-8 prefix")
+        }
+        Err(error) => return Err(AgentApiError::internal(error.to_string())),
+    };
+    Ok((text.to_owned(), truncated))
+}
+
 pub(super) async fn project_entry(
     blobs: &dyn BlobStore,
     session_id: &SessionId,
@@ -89,6 +120,56 @@ pub(super) async fn project_entry(
         ..Default::default()
     };
     let kind = match event {
+        ExternalEvent::TranscriptItemCommitted { item, .. } => {
+            let (text, text_truncated) = match &item.text_ref {
+                Some(reference)
+                    if matches!(
+                        item.kind,
+                        ExternalItemKind::Assistant | ExternalItemKind::Reasoning
+                    ) =>
+                {
+                    (
+                        Some(
+                            blobs
+                                .read_text(reference)
+                                .await
+                                .map_err(map_blob_store_error)?,
+                        ),
+                        false,
+                    )
+                }
+                Some(reference) => {
+                    let (value, truncated) =
+                        text_prefix(blobs, reference, MAX_INLINE_TEXT_BYTES).await?;
+                    (Some(value), truncated)
+                }
+                None => (None, false),
+            };
+            SessionEventKindView::ExternalTranscriptItemCommitted {
+                item: api::ExternalTranscriptItemView {
+                    item_id: item.item_id,
+                    native_id: item.native_id,
+                    title: item.title,
+                    status: item.status,
+                    kind: match item.kind {
+                        ExternalItemKind::Assistant => {
+                            api::ExternalTranscriptItemKindView::Assistant
+                        }
+                        ExternalItemKind::Reasoning => {
+                            api::ExternalTranscriptItemKindView::Reasoning
+                        }
+                        ExternalItemKind::ToolCall => api::ExternalTranscriptItemKindView::ToolCall,
+                        ExternalItemKind::ToolResult => {
+                            api::ExternalTranscriptItemKindView::ToolResult
+                        }
+                    },
+                    native_ref: item.native_ref.map(|reference| reference.to_string()),
+                    text_ref: item.text_ref.map(|reference| reference.to_string()),
+                    text,
+                    text_truncated,
+                },
+            }
+        }
         ExternalEvent::Opened {
             environment_id,
             agent_id,
@@ -428,6 +509,17 @@ impl ExternalRun {
         let mut message_id = None;
         let mut latest_instance = None;
         let mut earlier_events_omitted = first > self.start.as_u64();
+        // A modern completed run records the final native assistant item directly.
+        if let Some(reference) = &self.output {
+            chunks.push(
+                blobs
+                    .read_text(reference)
+                    .await
+                    .map_err(map_blob_store_error)?,
+            );
+            earlier_events_omitted = false;
+            through = first;
+        }
         'pages: while through > first {
             let after = first.max(through.saturating_sub(128));
             let page = sessions
@@ -444,6 +536,23 @@ impl ExternalRun {
             }
             through = after;
             for entry in page.entries.into_iter().rev() {
+                if entry.event.kind == harness::external::kind::TRANSCRIPT_ITEM_COMMITTED
+                    && let ExternalEvent::TranscriptItemCommitted { run_id, item, .. } =
+                        decode(&entry)?
+                    && run_id == self.run_id
+                {
+                    if item.kind == ExternalItemKind::Assistant
+                        && let Some(reference) = item.text_ref
+                    {
+                        chunks.push(
+                            blobs
+                                .read_text(&reference)
+                                .await
+                                .map_err(map_blob_store_error)?,
+                        );
+                    }
+                    break 'pages;
+                }
                 if entry.event.kind == harness::external::kind::GAP
                     && decode(&entry)?.run_id() == Some(self.run_id)
                 {
@@ -537,6 +646,59 @@ mod tests {
             }
         }))
         .unwrap()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sealed_messages_reopen_in_full_and_tool_results_have_utf8_previews() {
+        use harness::external::ExternalTranscriptItem;
+        let blobs = InMemoryBlobStore::new();
+        let long = "€".repeat(700_000);
+        let reference = blobs.put_bytes(long.as_bytes().to_vec()).await.unwrap();
+        for kind in [
+            ExternalItemKind::Assistant,
+            ExternalItemKind::Reasoning,
+            ExternalItemKind::ToolResult,
+        ] {
+            let event = ExternalEvent::TranscriptItemCommitted {
+                run_id: 1,
+                instance_id: "instance".into(),
+                item: ExternalTranscriptItem {
+                    kind,
+                    item_id: "item".into(),
+                    text_ref: Some(reference.clone()),
+                    native_ref: None,
+                    native_id: None,
+                    title: None,
+                    status: None,
+                },
+            }
+            .uncommitted(1)
+            .unwrap();
+            let stored = StoredSessionEntry {
+                position: harness::session::SessionPosition {
+                    seq: EventSeq::new(1),
+                },
+                observed_at_ms: 1,
+                joins: event.joins,
+                event: event.event,
+            };
+            let view = project_entry(&blobs, &SessionId::new("s"), &stored)
+                .await
+                .unwrap();
+            let SessionEventKindView::ExternalTranscriptItemCommitted { item } = view.kind else {
+                panic!("expected committed transcript item")
+            };
+            if kind == ExternalItemKind::ToolResult {
+                assert!(item.text_truncated);
+                assert_eq!(
+                    item.text.as_deref(),
+                    Some(&long[..long.floor_char_boundary(MAX_INLINE_TEXT_BYTES)])
+                );
+            } else {
+                assert!(!item.text_truncated);
+                assert_eq!(item.text.as_deref(), Some(long.as_str()));
+            }
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -32,6 +32,7 @@ pub mod kind {
     pub const INTERACTION_EXPIRED: &str = "lightspeed.external.interaction.expired";
     pub const UPDATES_IMPORTED: &str = "lightspeed.external.updates.imported";
     pub const GAP: &str = "lightspeed.external.updates.gap";
+    pub const TRANSCRIPT_ITEM_COMMITTED: &str = "lightspeed.external.transcript.item_committed";
     pub const ALL: &[&str] = &[
         OPENED,
         CLOSED,
@@ -53,6 +54,7 @@ pub mod kind {
         INTERACTION_EXPIRED,
         UPDATES_IMPORTED,
         GAP,
+        TRANSCRIPT_ITEM_COMMITTED,
     ];
     pub const RUN_RECORD_KINDS: &[&str] = &[
         RUN_ACCEPTED,
@@ -76,9 +78,34 @@ pub struct ExternalInteractionOption {
     pub kind: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExternalItemKind {
+    Assistant,
+    Reasoning,
+    ToolCall,
+    ToolResult,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalTranscriptItem {
+    pub item_id: String,
+    pub kind: ExternalItemKind,
+    pub text_ref: Option<BlobRef>,
+    pub native_ref: Option<BlobRef>,
+    pub native_id: Option<String>,
+    pub title: Option<String>,
+    pub status: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum ExternalEvent {
+    #[serde(rename = "lightspeed.external.transcript.item_committed")]
+    TranscriptItemCommitted {
+        run_id: u64,
+        instance_id: String,
+        item: ExternalTranscriptItem,
+    },
     #[serde(rename = "lightspeed.external.session.opened")]
     Opened {
         environment_id: String,
@@ -178,7 +205,8 @@ pub enum ExternalEvent {
 impl ExternalEvent {
     pub fn run_id(&self) -> Option<u64> {
         match self {
-            Self::RunAccepted { run_id, .. }
+            Self::TranscriptItemCommitted { run_id, .. }
+            | Self::RunAccepted { run_id, .. }
             | Self::RunStarted { run_id, .. }
             | Self::CancellationRequested { run_id, .. }
             | Self::RunCompleted { run_id, .. }

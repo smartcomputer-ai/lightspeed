@@ -16,6 +16,7 @@ export const MEMBER_OPERATIONS: ReadonlySet<string> = new Set([
   "session/delete",
   "session/share",
   "session/events/read",
+  "session/events/follow",
   "session/context/append",
   "session/context/remove",
   "session/context/replace",
