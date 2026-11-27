@@ -63,6 +63,7 @@ pub(super) async fn stdout(
     manager: &Manager,
     live: &Instance,
 ) -> Result<(), ProtocolError> {
+    let origin = Instant::now();
     let limit = manager.config.limits.max_message_bytes;
     let mut pipe = Pipe::new(stdout);
     let mut body = Vec::new();
@@ -78,6 +79,7 @@ pub(super) async fn stdout(
                 ))
             };
         }
+        let received_ms = origin.elapsed().as_millis() as u64;
         for piece in buffer[..n].split_inclusive(|byte| *byte == b'\n') {
             let line_end = piece.last() == Some(&b'\n');
             let bytes = &piece[..piece.len() - usize::from(line_end)];
@@ -92,7 +94,11 @@ pub(super) async fn stdout(
                 let message = AgentMessage::new(ByteChunk::from(std::mem::take(&mut body)))
                     .map_err(|e| ProtocolError::internal(e.to_string()))?;
                 let mut space = live.space.subscribe();
-                while !manager.store.append(&live.id, message.clone()).await? {
+                while !manager
+                    .store
+                    .append(&live.id, message.clone(), received_ms)
+                    .await?
+                {
                     space.changed().await.expect("instance owns space sender");
                 }
                 live.changed.send_replace(());

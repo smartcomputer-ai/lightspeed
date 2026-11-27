@@ -1441,6 +1441,9 @@ pub enum ExternalAssistantPartView {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ExternalTranscriptItemView {
+    /// Elapsed milliseconds reported by the agent or measured between daemon observations of tool progress and completion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
     pub item_id: String,
     pub kind: ExternalTranscriptItemKindView,
     #[serde(default, skip_serializing_if = "Option::is_none")]

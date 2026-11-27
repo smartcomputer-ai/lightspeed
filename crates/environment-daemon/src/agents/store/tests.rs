@@ -86,7 +86,7 @@ async fn reservations_and_receipts_survive_restart() {
         store.reserve_send(&pending, true).await.unwrap(),
         SendReservation::New
     );
-    assert!(store.append(id, line(b"done")).await.unwrap());
+    assert!(store.append(id, line(b"done"), 42).await.unwrap());
     assert!(
         AgentStore::open(dir.path(), limits()).is_err(),
         "only one daemon can own this database"
@@ -136,6 +136,7 @@ async fn reservations_and_receipts_survive_restart() {
         page.entries,
         vec![AgentJournalEntry::Message {
             seq: 1,
+            received_ms: Some(42),
             data: line(b"done")
         }]
     );
@@ -146,20 +147,20 @@ async fn ack_releases_backpressure_and_preserves_exact_bounded_diagnostics() {
     let dir = TempDir::new().unwrap();
     let (store, request) = running(dir.path()).await;
     let id = &request.instance_id;
-    assert!(store.append(id, line(b"123456")).await.unwrap());
-    assert!(!store.append(id, line(b"")).await.unwrap());
+    assert!(store.append(id, line(b"123456"), 42).await.unwrap());
+    assert!(!store.append(id, line(b""), 42).await.unwrap());
     let mut page = read(id);
     page.ack = Some(1);
     assert_eq!(
         store.read(&page).await.unwrap_err().kind(),
         ProtocolErrorKind::InvalidParams
     );
-    assert!(!store.append(id, line(b"")).await.unwrap());
+    assert!(!store.append(id, line(b""), 42).await.unwrap());
     page.after = 1;
     store.read(&page).await.unwrap();
     store.read(&page).await.unwrap();
-    assert!(store.append(id, line(b"ab")).await.unwrap());
-    assert!(store.append(id, line(b"cd")).await.unwrap());
+    assert!(store.append(id, line(b"ab"), 42).await.unwrap());
+    assert!(store.append(id, line(b"cd"), 42).await.unwrap());
     for bytes in [b"012345".as_slice(), b"6", b"78"] {
         store.append_stderr(id, bytes.to_vec()).await.unwrap();
     }
@@ -196,7 +197,7 @@ async fn failed_appends_roll_back_and_missing_ranges_are_explicit() {
         inner.connection.execute_batch("CREATE TRIGGER fail_head BEFORE UPDATE OF head ON instances BEGIN SELECT RAISE(ABORT, 'injected failure'); END").unwrap();
     }
     assert_eq!(
-        store.append(id, line(b"bad")).await.unwrap_err().kind(),
+        store.append(id, line(b"bad"), 42).await.unwrap_err().kind(),
         ProtocolErrorKind::Internal
     );
     store
@@ -208,7 +209,7 @@ async fn failed_appends_roll_back_and_missing_ranges_are_explicit() {
         .unwrap();
     assert_eq!(store.read(&read(id)).await.unwrap().end, 0);
     for _ in 0..3 {
-        assert!(store.append(id, line(b"x")).await.unwrap());
+        assert!(store.append(id, line(b"x"), 42).await.unwrap());
     }
     store
         .0
@@ -233,7 +234,7 @@ async fn smaller_message_limit_must_still_serve_retained_entries() {
     let dir = TempDir::new().unwrap();
     let (store, request) = running(dir.path()).await;
     let id = &request.instance_id;
-    assert!(store.append(id, line(b"123456")).await.unwrap());
+    assert!(store.append(id, line(b"123456"), 42).await.unwrap());
     drop(store);
     let smaller = AgentLimits {
         max_message_bytes: 5,
@@ -274,8 +275,8 @@ async fn concurrent_writers_share_one_operation_and_one_backlog_budget() {
     ));
 
     let (a, b) = tokio::join!(
-        store.append(id, line(b"one")),
-        store.append(id, line(b"two"))
+        store.append(id, line(b"one"), 42),
+        store.append(id, line(b"two"), 42)
     );
     assert_ne!(
         a.unwrap(),
@@ -285,4 +286,28 @@ async fn concurrent_writers_share_one_operation_and_one_backlog_budget() {
     let page = store.read(&read(id)).await.unwrap();
     assert_eq!(page.end, 1);
     assert_eq!(page.entries.len(), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn older_retained_stdout_remains_readable_without_a_capture_time() {
+    let dir = TempDir::new().unwrap();
+    let (store, request) = running(dir.path()).await;
+    let id = &request.instance_id;
+    store.append(id, line(b"old"), 17).await.unwrap();
+    drop(store);
+
+    let db = Connection::open(dir.path().join(DATABASE)).unwrap();
+    db.execute("ALTER TABLE messages DROP COLUMN received_ms", [])
+        .unwrap();
+    drop(db);
+
+    let reopened = AgentStore::open(dir.path(), limits()).unwrap();
+    assert_eq!(
+        reopened.read(&read(id)).await.unwrap().entries,
+        vec![AgentJournalEntry::Message {
+            seq: 1,
+            data: line(b"old"),
+            received_ms: None
+        },]
+    );
 }

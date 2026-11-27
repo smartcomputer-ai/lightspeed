@@ -320,7 +320,7 @@ export function applyEvents(
         // transcript entry for work owned by the parked outer invocation.
         break;
       case "externalTranscriptItemCommitted": {
-        if (event.joins.runId) applyExternalItem(next, event.joins.runId, event.observedAtMs, kind.item);
+        if (event.joins.runId) applyExternalItem(next, event.joins.runId, kind.item);
         break;
       }
       case "externalUpdatesImported": {
@@ -535,7 +535,7 @@ export function applyEvents(
 }
 
 function applyExternalItem(
-  state: TranscriptState, runId: string, at: number,
+  state: TranscriptState, runId: string,
   item: Extract<SessionEvent["kind"], { type: "externalTranscriptItemCommitted" }>["item"],
 ) {
   state.externalMessages.delete(runId);
@@ -560,14 +560,14 @@ function applyExternalItem(
     const index = createToolGroup(state, item.itemId, "running", runId);
     appendToolCall(state, index, {
       callId, toolName: item.title ?? "Tool call", status: "running", isError: false,
-      continuation: completed, startedAtMs: completed ? undefined : at,
+      continuation: completed,
     });
   }
   updateToolCall(state, callId, call => completed ? {
-    ...call, toolName: item.title ?? call.toolName, finishedAtMs: at,
+    ...call, toolName: item.title ?? call.toolName,
     status: item.status === "completed" ? "succeeded" : item.status === "failed" ? "failed" : "cancelled",
     isError: item.status === "failed", output: text, outputContentRef: item.textRef ?? undefined,
-    outputTruncated: item.textTruncated, durationMs: call.startedAtMs === undefined ? undefined : Math.max(0, at - call.startedAtMs),
+    outputTruncated: item.textTruncated, durationMs: item.durationMs ?? undefined,
   } : { ...call, argumentsJson: item.text, continuation: false });
   syncToolGroupStatusForCall(state, callId);
 }

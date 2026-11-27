@@ -8680,6 +8680,15 @@
         "additionalProperties": false,
         "description": "A semantic item committed by an external agent. References address the complete content.",
         "properties": {
+          "durationMs": {
+            "description": "Elapsed milliseconds reported by the agent or measured between daemon observations of tool progress and completion.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "itemId": {
             "type": "string"
           },

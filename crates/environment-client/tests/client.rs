@@ -283,7 +283,14 @@ async fn advertised_agent_accepts_a_send_during_a_journal_read() {
     let (page, sent) = tokio::join!(biased; client.read_agent(&read), client.send_agent(&write));
     assert_eq!(sent.expect("written").outcome, AgentSendOutcome::Written);
     let page = page.expect("journal page");
-    assert_eq!(page.entries, [AgentJournalEntry::Message { seq: 1, data }]);
+    assert_eq!(
+        page.entries,
+        [AgentJournalEntry::Message {
+            seq: 1,
+            data,
+            received_ms: None
+        }]
+    );
     assert_eq!((page.next, page.end), (1, 1));
     let stopped = client
         .stop_agent(&StopAgentParams { instance_id })

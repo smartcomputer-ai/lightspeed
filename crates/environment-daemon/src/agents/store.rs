@@ -100,7 +100,7 @@ impl AgentStore {
             CREATE INDEX IF NOT EXISTS live_instances ON instances(id) WHERE live = 1;
             CREATE TABLE IF NOT EXISTS messages (
                 id TEXT NOT NULL REFERENCES instances(id), seq INTEGER NOT NULL, body BLOB NOT NULL,
-                PRIMARY KEY(id, seq)
+                received_ms INTEGER, PRIMARY KEY(id, seq)
             ) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS sends (
                 id TEXT NOT NULL REFERENCES instances(id), operation TEXT NOT NULL,
@@ -113,6 +113,14 @@ impl AgentStore {
                 PRIMARY KEY(id, end_offset)
             ) WITHOUT ROWID;
         ")?;
+        // Retained messages from an older daemon have no capture time.
+        if !connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = 'received_ms')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            connection.execute("ALTER TABLE messages ADD COLUMN received_ms INTEGER", [])?;
+        }
         Self::recover(&mut connection)?;
         let largest: Option<u64> =
             connection.query_row("SELECT MAX(length(body)) FROM messages", [], |row| {

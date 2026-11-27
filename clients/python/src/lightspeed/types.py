@@ -1945,6 +1945,10 @@ class ExternalTranscriptItemView(TypedDict):
     A semantic item committed by an external agent. References address the complete content.
     """
 
+    durationMs: NotRequired[int | None]
+    """
+    Elapsed milliseconds reported by the agent or measured between daemon observations of tool progress and completion.
+    """
     itemId: str
     kind: ExternalTranscriptItemKindView
     nativeId: NotRequired[str | None]

@@ -500,6 +500,7 @@ async fn decide_or_cancel(
                     && items[2].native_id == items[3].native_id
             );
             ensure!(items[3].text.as_deref() == Some("ready"));
+            ensure!(items[3].duration_ms.is_some_and(|ms| ms > 0));
             ensure!(
                 items[4].text.as_deref() == Some(&approved)
                     && !items[4].text_truncated

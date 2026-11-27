@@ -147,6 +147,7 @@ pub(super) async fn project_entry(
             };
             SessionEventKindView::ExternalTranscriptItemCommitted {
                 item: api::ExternalTranscriptItemView {
+                    duration_ms: item.duration_ms,
                     item_id: item.item_id,
                     native_id: item.native_id,
                     title: item.title,
@@ -663,6 +664,7 @@ mod tests {
                 run_id: 1,
                 instance_id: "instance".into(),
                 item: ExternalTranscriptItem {
+                    duration_ms: None,
                     kind,
                     item_id: "item".into(),
                     text_ref: Some(reference.clone()),

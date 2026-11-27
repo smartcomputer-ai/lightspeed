@@ -10,7 +10,7 @@
   "response": {
     "entries": [
       {"kind": "gap", "from": 21, "through": 22, "reason": "lost"},
-      {"kind": "message", "seq": 23, "data": "e30="}
+      {"kind": "message", "seq": 23, "receivedMs": 114, "data": "e30="}
     ],
     "next": 23,
     "end": 23,

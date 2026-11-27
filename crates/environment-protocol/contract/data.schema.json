@@ -222,6 +222,12 @@
               "const": "message",
               "type": "string"
             },
+            "receivedMs": {
+              "description": "Monotonic milliseconds since stdout capture began for this instance.\nOlder retained journal entries may omit this observation.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
             "seq": {
               "format": "uint64",
               "minimum": 0,

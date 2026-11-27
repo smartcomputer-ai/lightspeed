@@ -279,7 +279,7 @@ impl ReadAgentResponse {
         for entry in &self.entries {
             let first = cursor.checked_add(1).ok_or(AgentReadError::SequenceRange)?;
             cursor = match entry {
-                AgentJournalEntry::Message { seq, data } if *seq == first => {
+                AgentJournalEntry::Message { seq, data, .. } if *seq == first => {
                     let bytes = data.as_bytes().len() as u64;
                     if bytes > limits.max_message_bytes {
                         return Err(AgentReadError::MessageBytes);
@@ -321,6 +321,14 @@ pub enum AgentJournalEntry {
     Message {
         seq: u64,
         data: AgentMessage,
+        /// Monotonic milliseconds since stdout capture began for this instance.
+        /// Older retained journal entries may omit this observation.
+        #[serde(
+            default,
+            rename = "receivedMs",
+            skip_serializing_if = "Option::is_none"
+        )]
+        received_ms: Option<u64>,
     },
     /// Unavailable inclusive interval `from..=through`.
     Gap {

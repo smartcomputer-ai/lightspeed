@@ -43,6 +43,8 @@ struct TextItem {
 }
 #[derive(Serialize, Deserialize)]
 struct Tool {
+    #[serde(default)]
+    started_ms: Option<u64>,
     result_id: String,
     native_size: u64,
     display_size: u64,
@@ -156,11 +158,15 @@ pub(in crate::worker::activities) async fn commit(
                         page.finish_items().await?;
                         cursor = through.min(request.through);
                     }
-                    AgentJournalEntry::Message { seq, data } if seq <= request.through => {
+                    AgentJournalEntry::Message {
+                        seq,
+                        data,
+                        received_ms,
+                    } if seq <= request.through => {
                         if page.state.legacy {
                             legacy.push(seq, data.as_bytes());
                         } else if request.visible_through.is_none_or(|last| seq <= last) {
-                            page.observe(seq, data.as_bytes()).await?;
+                            page.observe(seq, data.as_bytes(), received_ms).await?;
                         }
                         cursor = seq;
                     }
@@ -251,6 +257,7 @@ impl Page<'_> {
         self.emit(Item {
             item_id: open.id,
             kind: open.kind,
+            duration_ms: None,
             text_ref,
             native_ref,
             native_id: open.native_id,
@@ -259,7 +266,12 @@ impl Page<'_> {
         });
         Ok(())
     }
-    async fn observe(&mut self, seq: u64, line: &[u8]) -> Result<(), ActivityError> {
+    async fn observe(
+        &mut self,
+        seq: u64,
+        line: &[u8],
+        received_ms: Option<u64>,
+    ) -> Result<(), ActivityError> {
         let Ok(frame) = serde_json::from_slice::<Value>(line) else {
             return Ok(());
         };
@@ -278,7 +290,7 @@ impl Page<'_> {
             Some("tool_call" | "tool_call_update") => {
                 self.finish_text().await?;
                 self.state.output = None;
-                self.tool(seq, update).await?;
+                self.tool(seq, update, received_ms).await?;
             }
             Some("user_message_chunk") => {
                 self.finish_text().await?;
@@ -363,7 +375,12 @@ impl Page<'_> {
         self.state.text = Some(open);
         Ok(())
     }
-    async fn tool(&mut self, seq: u64, update: &Value) -> Result<(), ActivityError> {
+    async fn tool(
+        &mut self,
+        seq: u64,
+        update: &Value,
+        received_ms: Option<u64>,
+    ) -> Result<(), ActivityError> {
         let Some(call_id) = update["toolCallId"].as_str().map(identity) else {
             return Ok(());
         };
@@ -382,6 +399,7 @@ impl Page<'_> {
             };
             self.emit(Item {
                 kind: Kind::ToolCall,
+                duration_ms: None,
                 item_id: format!("{}-{seq}-call", self.request.instance_id),
                 native_id: Some(call_id.clone()),
                 title: label(update, "title"),
@@ -390,11 +408,15 @@ impl Page<'_> {
                 native_ref: Some(native),
             });
             Tool {
+                started_ms: None,
                 result_id: format!("{}-{seq}-result", self.request.instance_id),
                 native_size: 0,
                 display_size: 0,
             }
         };
+        if update["status"] == "in_progress" && tool.started_ms.is_none() {
+            tool.started_ms = received_ms;
+        }
         let native_key = format!("{}-native", tool.result_id);
         let previous = self.take_bytes(&native_key, tool.native_size).await?;
         let mut merged = if previous.is_empty() {
@@ -424,7 +446,8 @@ impl Page<'_> {
         };
         self.replace_tool_display(&mut tool, &display);
         if matches!(update["status"].as_str(), Some("completed" | "failed")) {
-            self.finish_tool(call_id, tool, false).await?;
+            let duration_ms = tool_duration_ms(update, tool.started_ms, received_ms);
+            self.finish_tool(call_id, tool, false, duration_ms).await?;
         } else {
             self.state.tools.insert(call_id, tool);
         }
@@ -453,6 +476,7 @@ impl Page<'_> {
         call_id: String,
         mut tool: Tool,
         incomplete: bool,
+        duration_ms: Option<u64>,
     ) -> Result<(), ActivityError> {
         let bytes = self
             .take_bytes(&format!("{}-native", tool.result_id), tool.native_size)
@@ -471,6 +495,7 @@ impl Page<'_> {
         );
         self.emit(Item {
             kind: Kind::ToolResult,
+            duration_ms,
             item_id: tool.result_id,
             native_id: Some(call_id),
             title: label(&merged, "title"),
@@ -487,11 +512,20 @@ impl Page<'_> {
     async fn finish_items(&mut self) -> Result<(), ActivityError> {
         self.finish_text().await?;
         for (id, tool) in std::mem::take(&mut self.state.tools) {
-            self.finish_tool(id, tool, true).await?;
+            self.finish_tool(id, tool, true, None).await?;
         }
         Ok(())
     }
 }
+/// An adapter may supply explicit timing on the terminal update. Co-observed
+/// stdout frames cannot establish an elapsed interval at millisecond resolution.
+fn tool_duration_ms(update: &Value, start: Option<u64>, end: Option<u64>) -> Option<u64> {
+    update["durationMs"]
+        .as_u64()
+        .or_else(|| update["_meta"]["durationMs"].as_u64())
+        .or_else(|| end?.checked_sub(start?).filter(|ms| *ms > 0))
+}
+
 fn identity(id: &str) -> String {
     if id.len() <= 512 {
         return id.into();
@@ -515,4 +549,30 @@ fn tool_output(value: &Value) -> String {
         .filter_map(|block| block["content"]["text"].as_str())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn result_timing_uses_agent_measurements_then_per_instance_observations() {
+        assert_eq!(
+            tool_duration_ms(&json!({"durationMs":0}), Some(8), Some(13)),
+            Some(0)
+        );
+        assert_eq!(
+            tool_duration_ms(&json!({"_meta":{"durationMs":35}}), None, None),
+            Some(35)
+        );
+        assert_eq!(tool_duration_ms(&json!({}), Some(8), Some(13)), Some(5));
+        for (start, end) in [
+            (None, Some(13)),
+            (Some(8), None),
+            (Some(8), Some(8)),
+            (Some(13), Some(8)),
+        ] {
+            assert_eq!(tool_duration_ms(&json!({}), start, end), None);
+        }
+    }
 }

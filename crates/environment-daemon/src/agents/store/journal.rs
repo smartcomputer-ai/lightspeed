@@ -20,6 +20,7 @@ impl AgentStore {
         &self,
         id: &AgentInstanceId,
         message: AgentMessage,
+        received_ms: u64,
     ) -> Result<bool, ProtocolError> {
         let id = id.clone();
         self.transaction(move |tx, limits| {
@@ -51,8 +52,8 @@ impl AgentStore {
                 .checked_add(1)
                 .ok_or(StoreError::Invalid("stdout sequence overflow"))?;
             tx.execute(
-                "INSERT INTO messages(id,seq,body) VALUES(?1,?2,?3)",
-                params![id.as_str(), seq, body],
+                "INSERT INTO messages(id,seq,body,received_ms) VALUES(?1,?2,?3,?4)",
+                params![id.as_str(), seq, body, received_ms],
             )?;
             tx.execute(
                 "UPDATE instances SET head=?2, backlog=backlog+?3 WHERE id=?1",
@@ -245,8 +246,9 @@ fn fill_page(
     if page.entries.len() == max_entries || page.next == page.end {
         return Ok(());
     }
-    let mut stmt =
-        tx.prepare("SELECT seq,body FROM messages WHERE id=?1 AND seq>?2 ORDER BY seq LIMIT ?3")?;
+    let mut stmt = tx.prepare(
+        "SELECT seq,body,received_ms FROM messages WHERE id=?1 AND seq>?2 ORDER BY seq LIMIT ?3",
+    )?;
     let mut rows = stmt.query(params![
         request.instance_id.as_str(),
         page.next,
@@ -294,8 +296,11 @@ fn fill_page(
         }
         let message = AgentMessage::new(ByteChunk::from(data))
             .map_err(|_| StoreError::Invalid("embedded LF in stored line"))?;
-        page.entries
-            .push(AgentJournalEntry::Message { seq, data: message });
+        page.entries.push(AgentJournalEntry::Message {
+            seq,
+            data: message,
+            received_ms: row.get(2)?,
+        });
         page.next = seq;
         bytes_left -= bytes;
         encoded_left -= encoded;

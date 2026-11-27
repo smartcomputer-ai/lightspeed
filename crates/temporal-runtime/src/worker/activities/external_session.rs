@@ -388,7 +388,7 @@ fn capture(
                 result.cursor = through;
                 break;
             }
-            AgentJournalEntry::Message { seq, data } => {
+            AgentJournalEntry::Message { seq, data, .. } => {
                 // Split at a replay boundary or control frame. The suffix stays available
                 // at envd while the controller commits and acts on this prefix.
                 if let Some(restoring) = request.drain_replay {
@@ -510,6 +510,7 @@ mod tests {
 
     fn line(seq: u64, data: &[u8]) -> AgentJournalEntry {
         AgentJournalEntry::Message {
+            received_ms: None,
             seq,
             data: AgentMessage::new(ByteChunk::new(data)).unwrap(),
         }

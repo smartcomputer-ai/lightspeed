@@ -4817,6 +4817,10 @@ export interface EventJoinsView {
  * A semantic item committed by an external agent. References address the complete content.
  */
 export interface ExternalTranscriptItemView {
+  /**
+   * Elapsed milliseconds reported by the agent or measured between daemon observations of tool progress and completion.
+   */
+  durationMs?: number | null;
   itemId: string;
   kind: ExternalTranscriptItemKindView;
   nativeId?: string | null;

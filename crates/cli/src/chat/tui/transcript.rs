@@ -722,6 +722,7 @@ mod tests {
     fn sealed_external_reply_replaces_its_draft_and_enters_history_once() {
         let mut transcript = TranscriptState::new(Default::default());
         let mut item = api::ExternalTranscriptItemView {
+            duration_ms: None,
             item_id: "reply".into(),
             kind: api::ExternalTranscriptItemKindView::Assistant,
             text: Some("complete reply".into()),
