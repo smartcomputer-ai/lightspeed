@@ -1108,6 +1108,7 @@ impl<'a> CoreAgentProjector<'a> {
                 ContextEvent::EntriesApplied {
                     base_revision,
                     entries,
+                    ..
                 } => {
                     let projected = self.project_context_event_entries(entries).await?;
                     Ok(SessionEventKindView::ContextEntriesApplied {
@@ -2494,6 +2495,18 @@ fn subagents_feature_to_api(
                 })
             })
             .collect::<Result<Vec<_>, AgentApiError>>()?,
+        external_agents: subagents
+            .external_agents
+            .iter()
+            .map(|grant| {
+                Ok(api::SubagentExternalGrant {
+                    name: api::ProfileId::try_new(grant.name.clone())
+                        .map_err(|error| AgentApiError::internal(error.to_string()))?,
+                    environment_id: grant.environment_id.clone(),
+                    agent_id: grant.agent_id.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>, AgentApiError>>()?,
         max_depth: subagents.limits.max_depth,
         max_concurrent: subagents.limits.max_concurrent,
         run_timeout_ms: subagents.limits.run_timeout_ms,
@@ -2513,14 +2526,25 @@ pub fn session_origin_to_api(
         root_session_id: origin.root_session_id.as_str().to_owned(),
         depth: origin.depth,
         invocation_id: origin.invocation_id.clone(),
-        agent: api::SubagentAgentPin {
-            profile_id: api::ProfileId::try_new(origin.profile_id.clone()).map_err(|error| {
-                AgentApiError::internal(format!(
-                    "invalid subagent origin profile id {}: {error}",
-                    origin.profile_id
-                ))
-            })?,
-            revision: origin.profile_revision,
+        agent: match &origin.agent {
+            harness::storage::SubagentOriginAgent::Profile {
+                profile_id,
+                profile_revision,
+            } => api::SubagentAgentPin::Profile {
+                profile_id: api::ProfileId::try_new(profile_id.clone())
+                    .map_err(|e| AgentApiError::internal(e.to_string()))?,
+                revision: *profile_revision,
+            },
+            harness::storage::SubagentOriginAgent::External { external } => {
+                api::SubagentAgentPin::External {
+                    external: api::SubagentExternalGrant {
+                        name: api::ProfileId::try_new(external.name.clone())
+                            .map_err(|e| AgentApiError::internal(e.to_string()))?,
+                        agent_id: external.agent_id.clone(),
+                        environment_id: external.environment_id.clone(),
+                    },
+                }
+            }
         },
         limits: subagent_limits_to_api(origin.limits),
     })
@@ -2732,7 +2756,10 @@ pub fn map_session_store_error(error: SessionStoreError) -> AgentApiError {
         SessionStoreError::InvalidForkPoint { .. } => {
             AgentApiError::invalid_request(error.to_string())
         }
-        SessionStoreError::OriginLimitExceeded { .. } => AgentApiError::rejected(error.to_string()),
+        SessionStoreError::OriginLimitExceeded { .. }
+        | SessionStoreError::SubagentAssignmentConflict { .. } => {
+            AgentApiError::rejected(error.to_string())
+        }
         SessionStoreError::SessionNotClosed { .. } => AgentApiError::rejected(error.to_string()),
         SessionStoreError::ExternalSessionCannotBranch { .. }
         | SessionStoreError::LifecycleControlledSessionCannotBranch { .. } => {
@@ -3255,21 +3282,25 @@ fn tool_call_display(
                 .and_then(|json| first_string(json, &["shell_id", "handle", "id"])),
             detail: None,
         },
-        "agent_run" | "agent_spawn" => ToolCallDisplayView {
+        "agent_run" | "agent_delegate" => ToolCallDisplayView {
             group: ToolCallDisplayGroup::Agent,
-            verb: if normalized == "agent_run" {
-                "Delegate"
-            } else {
-                "Spawn"
-            }
-            .to_owned(),
+            verb: "Delegate".to_owned(),
             target: json
                 .as_ref()
-                .and_then(|json| first_string(json, &["agent"])),
+                .and_then(|json| first_string(json, &["agent", "child_session_id"])),
             detail: json.as_ref().and_then(|json| {
                 first_string(json, &["label"])
                     .or_else(|| first_string(json, &["input"]).map(|input| summary_line(&input)))
             }),
+        },
+        "agent_message" => ToolCallDisplayView {
+            group: ToolCallDisplayGroup::Agent,
+            verb: "Message".to_owned(),
+            target: json.as_ref().and_then(|json| first_string(json, &["to"])),
+            detail: json
+                .as_ref()
+                .and_then(|json| first_string(json, &["text"]))
+                .map(|text| summary_line(&text)),
         },
         "await" | "cancel" | "detach" => ToolCallDisplayView {
             group: ToolCallDisplayGroup::Agent,
@@ -3991,12 +4022,32 @@ mod tests {
 
         let display = tool_call_display(
             None,
-            "agent_spawn",
+            "agent_delegate",
+            r#"{"child_session_id":"reviewer-child","input":"Check the updated diff"}"#,
+        )
+        .expect("display");
+        assert_eq!(display.group, ToolCallDisplayGroup::Agent);
+        assert_eq!(display.verb, "Delegate");
+        assert_eq!(display.target.as_deref(), Some("reviewer-child"));
+
+        let display = tool_call_display(
+            None,
+            "agent_delegate",
             r#"{"agent":"researcher","input":"Find prior art","label":"Prior art"}"#,
         )
         .expect("display");
-        assert_eq!(display.verb, "Spawn");
         assert_eq!(display.detail.as_deref(), Some("Prior art"));
+
+        let display = tool_call_display(
+            None,
+            "agent_message",
+            r#"{"to":"parent","text":"Found the issue.\nI will send a patch."}"#,
+        )
+        .expect("display");
+        assert_eq!(display.group, ToolCallDisplayGroup::Agent);
+        assert_eq!(display.verb, "Message");
+        assert_eq!(display.target.as_deref(), Some("parent"));
+        assert_eq!(display.detail.as_deref(), Some("Found the issue."));
 
         let display = tool_call_display(
             None,
@@ -4202,6 +4253,7 @@ mod tests {
             event(
                 4,
                 CoreAgentEvent::Context(ContextEvent::EntriesApplied {
+                    retain_catalog_history: false,
                     base_revision: 0,
                     entries: vec![ContextEntry {
                         kind: ContextEntryKind::ToolResult {
@@ -5340,6 +5392,7 @@ mod tests {
         };
         let projected = projector
             .project_event_kind(&CoreAgentEvent::Context(ContextEvent::EntriesApplied {
+                retain_catalog_history: false,
                 base_revision: 0,
                 entries: vec![cited],
             }))
@@ -5523,6 +5576,7 @@ mod tests {
                     }),
                 }),
                 subagents: Some(harness::SubagentsFeature {
+                    external_agents: Vec::new(),
                     version: harness::CURRENT_FEATURE_VERSION,
                     agents: vec![harness::SubagentAgentConfig {
                         profile_id: "researcher".to_owned(),
@@ -5609,6 +5663,7 @@ mod tests {
                         }),
                     }),
                     subagents: Some(api::SubagentsFeature {
+                        external_agents: Vec::new(),
                         version: api::CURRENT_FEATURE_VERSION,
                         agents: vec![api::SubagentAgentRef {
                             profile_id: api::ProfileId::try_new("researcher".to_owned())
@@ -5656,8 +5711,10 @@ mod tests {
             root_session_id: harness::SessionId::new("root"),
             depth: 2,
             invocation_id: "wti_1".to_owned(),
-            profile_id: "reviewer".to_owned(),
-            profile_revision: 4,
+            agent: harness::storage::SubagentOriginAgent::Profile {
+                profile_id: "reviewer".to_owned(),
+                profile_revision: 4,
+            },
             limits: harness::SubagentLimits::default(),
         };
         let projected = session_origin_to_api(&origin).expect("project origin");
@@ -5666,11 +5723,32 @@ mod tests {
         assert_eq!(projected.parent_run_id, "run_7");
         assert_eq!(projected.root_session_id, "root");
         assert_eq!(projected.depth, 2);
-        assert_eq!(projected.agent.profile_id.as_str(), "reviewer");
-        assert_eq!(projected.agent.revision, 4);
+        assert_eq!(
+            projected.agent,
+            api::SubagentAgentPin::Profile {
+                profile_id: api::ProfileId::new("reviewer"),
+                revision: 4
+            }
+        );
         assert_eq!(
             projected.limits,
             subagent_limits_to_api(harness::SubagentLimits::default())
+        );
+        let external = harness::storage::SessionOrigin {
+            agent: harness::storage::SubagentOriginAgent::External {
+                external: harness::SubagentExternalConfig {
+                    name: "reviewer".into(),
+                    environment_id: "env-local".into(),
+                    agent_id: "codex".into(),
+                },
+            },
+            ..origin
+        };
+        assert_eq!(
+            serde_json::to_value(session_origin_to_api(&external).unwrap().agent).unwrap(),
+            serde_json::json!({
+                "external": { "name": "reviewer", "environmentId": "env-local", "agentId": "codex" }
+            })
         );
     }
 
@@ -5695,6 +5773,7 @@ mod tests {
             observed_at_ms: seq,
             joins: CoreAgentJoins::default(),
             event: CoreAgentEvent::Context(ContextEvent::EntriesApplied {
+                retain_catalog_history: false,
                 base_revision: seq - 1,
                 entries,
             }),

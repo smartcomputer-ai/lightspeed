@@ -33,6 +33,7 @@ impl PreparationCandidate {
         // commit requires no second append and refresh sees the proposed sources.
         for invalidation in [
             drive::invalid_environment_prompt_command,
+            drive::invalid_environment_platform_command,
             drive::invalid_environment_catalog_command,
             drive::invalid_environment_attachment_catalog_command,
             drive::invalid_vfs_skill_catalog_command,
@@ -46,6 +47,7 @@ impl PreparationCandidate {
 
     fn push_command(&mut self, command: CoreAgentCommand, now: u64) -> Result<(), AgentApiError> {
         if drive::environment_prompt_publication_is_obsolete(self.state(), &command)
+            || drive::environment_platform_publication_is_obsolete(self.state(), &command)
             || drive::environment_catalog_publication_is_obsolete(self.state(), &command)
             || drive::environment_attachment_catalog_publication_is_obsolete(self.state(), &command)
             || drive::vfs_skill_catalog_publication_is_obsolete(self.state(), &command)
@@ -527,6 +529,23 @@ mod tests {
             },
         };
         initial.push(old_catalog.clone(), 2).unwrap();
+        let platform_key = ContextEntryKey::new(crate::ACTIVE_ENVIRONMENT_CATALOG_KEY);
+        let source = admissions::runtime_projection_request(live.session_id(), initial.state());
+        let old_platform = CoreAgentCommand::UpsertContext {
+            expected_revision: None,
+            key: platform_key.clone(),
+            entry: ContextEntryInput {
+                origin: crate::active_environment_platform_origin(
+                    source.environments.as_ref(),
+                    source.active_environment_id.as_ref(),
+                ),
+                kind: ContextEntryKind::Catalog {
+                    title: "Active environment".into(),
+                },
+                ..instructions("old machine platform")
+            },
+        };
+        initial.push(old_platform.clone(), 2).unwrap();
         initial
             .push(
                 CoreAgentCommand::ReplaceContextPrefix {
@@ -558,11 +577,13 @@ mod tests {
         );
         assert!(drive::invalid_environment_prompt_command(candidate.state()).is_none());
         let batch = candidate.finish(&live).unwrap();
-        assert_eq!(batch.events.len(), 2);
+        assert_eq!(batch.events.len(), 3);
         commit(&mut live, batch);
+        assert!(harness::current_context_entry(live.state(), &platform_key).is_none());
         assert!(drive::invalid_environment_prompt_command(live.state()).is_none());
         assert!(harness::current_context_entry(live.state(), &catalog_key).is_some());
         let mut candidate = PreparationCandidate::new(&live);
+        assert!(candidate.push(old_platform, 4).is_err());
         candidate.push(old_catalog, 4).unwrap();
         let error = candidate
             .push(

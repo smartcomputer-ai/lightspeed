@@ -88,6 +88,7 @@ fn message(
     source: ContextEntrySource,
 ) -> CoreAgentEvent {
     CoreAgentEvent::Context(ContextEvent::EntriesApplied {
+        retain_catalog_history: false,
         base_revision: 0,
         entries: vec![ContextEntry {
             origin: Some("user:one".into()),
@@ -128,6 +129,65 @@ async fn cleanup(store: &PgStore) {
         .await
         .unwrap();
     store.pool().close().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires local PostgreSQL"]
+async fn keyed_append_receipt_survives_context_compaction() {
+    let pg = store().await;
+    let id = SessionId::new("recipient");
+    pg.create_session(create(id.as_str())).await.unwrap();
+    let content = pg.put_bytes(b"Note".to_vec()).await.unwrap();
+    let key = ContextEntryKey::new("runtime.agent_message.example");
+    let mut note = message(
+        content.clone(),
+        ContextMessageRole::User,
+        None,
+        ContextEntrySource::ContextEdit,
+    );
+    let CoreAgentEvent::Context(ContextEvent::EntriesApplied { entries, .. }) = &mut note else {
+        unreachable!()
+    };
+    entries[0].key = Some(key.clone());
+    append(
+        &pg,
+        &id,
+        vec![
+            event(
+                1,
+                CoreAgentEvent::Lifecycle(CoreAgentLifecycleEvent::Opened { config: config() }),
+            ),
+            event(2, note),
+            event(
+                3,
+                CoreAgentEvent::Context(ContextEvent::EntriesRemoved {
+                    base_revision: 1,
+                    entry_ids: vec![ContextEntryId::new(1)],
+                    reason: ContextRemovalReason::ProviderCompacted,
+                }),
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(
+        pg.first_applied_context_content(&id, &key, 0)
+            .await
+            .unwrap(),
+        Some(content)
+    );
+    assert_eq!(
+        pg.first_applied_context_content(&id, &key, 2)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        pg.first_applied_context_content(&SessionId::new("other"), &key, 0)
+            .await
+            .unwrap(),
+        None
+    );
+    cleanup(&pg).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -772,8 +832,10 @@ async fn catalog_changes_and_inherited_access_publish_visible_revisions() {
         root_session_id: root.session_id.clone(),
         depth: 1,
         invocation_id: "call".into(),
-        profile_id: "child".into(),
-        profile_revision: 1,
+        agent: harness::storage::SubagentOriginAgent::Profile {
+            profile_id: "child".into(),
+            profile_revision: 1,
+        },
         limits: SubagentLimits::default(),
     });
     let child = pg.create_session(child).await.unwrap();
@@ -997,8 +1059,10 @@ async fn unopened_cleanup_preserves_children_and_invalidates_inherited_bot_count
             root_session_id: root.clone(),
             depth: 1,
             invocation_id: "call".into(),
-            profile_id: "child".into(),
-            profile_revision: 1,
+            agent: harness::storage::SubagentOriginAgent::Profile {
+                profile_id: "child".into(),
+                profile_revision: 1,
+            },
             limits: SubagentLimits::default(),
         });
         store.create_session(request).await.unwrap();

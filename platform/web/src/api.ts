@@ -434,8 +434,12 @@ export interface SessionOrigin {
   rootSessionId: string;
   depth: number;
   invocationId: string;
-  agent: { profileId: string; revision: number };
+  agent: NonNullable<WireSessionSummary["origin"]>["agent"];
   limits: { maxDepth: number; maxConcurrent: number; runTimeoutMs?: number };
+}
+
+export function subagentName(agent: SessionOrigin["agent"]): string {
+  return "external" in agent ? agent.external.name : agent.profileId;
 }
 
 export type SessionSummary = WireSessionSummary;

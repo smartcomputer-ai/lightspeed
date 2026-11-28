@@ -374,8 +374,7 @@ impl GatewayAgentApi {
 
     /// Sub-agent child creation: the child's store row already
     /// exists with its origin (the execution's reservation); this opens its
-    /// workflow with the pinned profile applied. The execution closes the
-    /// child, so `close_on_terminal` stays off.
+    /// workflow with the pinned profile applied.
     pub(crate) async fn start_session_for_subagent(
         &self,
         session_id: &SessionId,
@@ -402,6 +401,127 @@ impl GatewayAgentApi {
         )
         .await?;
         Ok(())
+    }
+
+    /// Open the external workflow for an already-reserved delegated child. An
+    /// empty reservation is not a public retry of an already-opened session.
+    pub(crate) async fn start_external_session_for_subagent(
+        &self,
+        session_id: &SessionId,
+        target: &harness::SubagentExternalConfig,
+    ) -> Result<(), AgentApiError> {
+        self.authorize_method(METHOD_SESSION_START, None).await?;
+        self.authorize_method(
+            METHOD_SESSION_CONFIG_PUT,
+            Some(ResourceRef::Session(session_id.to_string())),
+        )
+        .await?;
+        let record = self.load_session_record(session_id).await?;
+        if record.engine != harness::storage::SessionEngine::External || record.origin.is_none() {
+            return Err(AgentApiError::conflict(
+                "missing external child reservation",
+            ));
+        }
+        if record.head.is_some() {
+            self.retry_external_session(
+                &record,
+                Some(&SessionEngineInput::External {
+                    environment_id: target.environment_id.clone(),
+                    agent_id: target.agent_id.clone(),
+                    cwd: None,
+                }),
+                None,
+            )
+            .await?;
+        } else {
+            let environment = harness::EnvironmentId::try_new(target.environment_id.clone())
+                .map_err(|e| AgentApiError::invalid_request(e.to_string()))?;
+            let mut args = temporal_workflow::ExternalSessionArgs::new(
+                self.universe_id(),
+                session_id.clone(),
+                environment,
+                target.agent_id.clone(),
+                None,
+            );
+            args.parent_session_id = record.origin.map(|origin| origin.parent_session_id);
+            self.create_external_session(args, None).await?;
+        }
+        Ok(())
+    }
+
+    /// Cancellation is scoped to one assignment, even when the same child
+    /// is already running a newer one. Preparation may have lost its reply
+    /// after submission, so recover the admitted run from the stable key.
+    pub(crate) async fn cancel_subagent_submission(
+        &self,
+        session_id: &SessionId,
+        submission: &SubmissionId,
+    ) -> Result<(), AgentApiError> {
+        let record = self.load_session_record(session_id).await?;
+        if record.lifecycle_status != harness::storage::SessionLifecycleStatus::Open {
+            return Ok(());
+        }
+        let run_id = if record.engine == harness::storage::SessionEngine::External {
+            match self
+                .store
+                .external_run_submission(session_id, submission)
+                .await
+                .map_err(map_session_store_error)?
+            {
+                None => None,
+                Some(entry) => {
+                    let event = harness::external::ExternalCodec
+                        .decode_event(&entry.event)
+                        .map_err(|e| AgentApiError::internal(e.to_string()))?;
+                    let harness::external::ExternalEvent::RunAccepted { run_id, .. } = event else {
+                        return Err(AgentApiError::internal(
+                            "external submission has no accepted run",
+                        ));
+                    };
+                    Some(RunId::new(run_id))
+                }
+            }
+        } else {
+            let loaded = self.load_core_state(record).await?;
+            let runs = &loaded.state.runs;
+            runs.active
+                .as_ref()
+                .filter(|run| run.submission_id.as_ref() == Some(submission))
+                .map(|run| run.run_id)
+                .or_else(|| {
+                    runs.queued
+                        .iter()
+                        .find(|run| run.submission_id.as_ref() == Some(submission))
+                        .map(|run| run.run_id)
+                })
+        };
+        let Some(run_id) = run_id else {
+            return Ok(());
+        };
+        match self
+            .cancel_run(RunCancelParams {
+                session_id: session_id.to_string(),
+                run_id: api_run_id(run_id),
+            })
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(error) if error.kind == AgentApiErrorKind::Rejected => {
+                let status = self
+                    .project_run_summary_by_id(session_id, run_id)
+                    .await?
+                    .status;
+                if matches!(
+                    status,
+                    api::RunStatus::Completed | api::RunStatus::Failed | api::RunStatus::Cancelled
+                ) {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Trusted in-process workflow-plugin entry point. The main API exposes
@@ -501,7 +621,7 @@ impl GatewayAgentApi {
         };
         // Bot sessions and delegated children are the runtime's to create.
         if self.current_controller().is_none()
-            && ["bot:v1:", "agent_"]
+            && ["bot:v1:", temporal_workflow::SUBAGENT_SESSION_ID_PREFIX]
                 .iter()
                 .any(|prefix| session_id.as_str().starts_with(prefix))
         {

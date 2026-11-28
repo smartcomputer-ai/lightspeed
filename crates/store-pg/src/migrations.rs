@@ -51,6 +51,7 @@ const LIGHTSPEED_TABLES: &[&str] = &[
     "session_draft_checkpoints",
     "session_draft_items",
     "session_events",
+    "session_subagent_delegations",
     "session_summary",
     "sessions",
     "universe_model_defaults",
@@ -113,9 +114,14 @@ pub const MIGRATIONS: &[EmbeddedMigration] = &[
         name: "session_drafts",
         sql: include_str!("../migrations/009_session_drafts.sql"),
     },
+    EmbeddedMigration {
+        version: 10,
+        name: "session_subagent_delegations",
+        sql: include_str!("../migrations/010_session_subagent_delegations.sql"),
+    },
 ];
 
-pub const REQUIRED_SCHEMA_REVISION: i64 = 9;
+pub const REQUIRED_SCHEMA_REVISION: i64 = 10;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SchemaStatus {

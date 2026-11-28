@@ -79,6 +79,12 @@ pub(crate) struct Snapshot {
     restoring: bool,
     idle_since: Option<u64>,
     cursor: u64,
+    /// Highest committed note and highest note assigned to a prompt dispatch.
+    /// Note content stays in the session log across workflow rollovers.
+    #[serde(default)]
+    last_agent_message: u64,
+    #[serde(default)]
+    dispatched_agent_message: u64,
     // Set only by new import results; old recorded activities replay their original appends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     semantic: Option<SemanticRun>,
@@ -90,6 +96,26 @@ pub(crate) struct Snapshot {
     operations: crate::SessionOperationReceipts,
     closing: bool,
     warning: Option<String>,
+}
+
+impl Snapshot {
+    fn check_agent_message_head(&self, observed: u64) -> Result<(), harness::CommandRejection> {
+        // The sender reads the recipient head before looking for a keyed receipt.
+        // An intervening note can invalidate that read. Agent output cannot.
+        let head = self.head.as_ref().map_or(0, |head| head.seq.as_u64());
+        if (self.last_agent_message..=head).contains(&observed) {
+            Ok(())
+        } else {
+            let revision = if observed > head {
+                head
+            } else {
+                self.last_agent_message
+            };
+            Err(harness::CommandRejection::context_revision_conflict(
+                observed, revision,
+            ))
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -288,7 +314,7 @@ async fn append(
             crate::activity_options(),
         )
         .await
-        .map_err(|error| anyhow::anyhow!(super::session::activity_failure_message(&error)))?;
+        .map_err(|error| super::session::append_failure(&error))?;
     s.head = Some(
         result
             .entries
@@ -516,6 +542,26 @@ impl Terminal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn note_fences_survive_rollover_and_ignore_unrelated_stream_updates() {
+        let snapshot = Snapshot {
+            head: Some(SessionPosition {
+                seq: harness::EventSeq::new(120),
+            }),
+            last_agent_message: 45,
+            dispatched_agent_message: 11,
+            ..Snapshot::default()
+        };
+        let restored: Snapshot =
+            serde_json::from_value(serde_json::to_value(snapshot).unwrap()).unwrap();
+        assert_eq!(restored.dispatched_agent_message, 11);
+        assert!(restored.check_agent_message_head(45).is_ok());
+        assert_eq!(
+            restored.check_agent_message_head(44).unwrap_err().kind,
+            harness::CommandRejectionKind::RevisionConflict
+        );
+        assert!(restored.check_agent_message_head(121).is_err());
+    }
     #[test]
     fn retire_only_a_resumable_instance_after_the_idle_grace() {
         let mut s = Snapshot::default();

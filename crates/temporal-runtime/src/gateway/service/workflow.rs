@@ -1480,6 +1480,7 @@ mod tests {
         };
         let written = harness::CoreAgentEntry {
             event: harness::CoreAgentEvent::Context(harness::ContextEvent::EntriesApplied {
+                retain_catalog_history: false,
                 base_revision: 0,
                 entries: vec![ContextEntry {
                     entry_id: harness::ContextEntryId::new(1),

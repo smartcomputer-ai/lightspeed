@@ -1,7 +1,10 @@
 # P185 — External harness sessions in environments
 
-**Status:** Proposed, 2026-09-29. Repository and upstream documentation reviewed;
-no bridge, compatibility trial, or runtime changes implemented.
+**Status** — Original proposal, 2026-09-29. As of 2026-11-28 the feature branch
+implements the envd agent protocol, ACP driver, session API, CLI and web UI.
+Recovery tests cover worker replacement, temporary disconnect and agent
+process loss. Codex and Claude passed two-turn and idle-restoration trials.
+The next cut is tracked in [Reusable sub-agent sessions](../p211-reusable-subagent-sessions.md).
 
 ## Outcome
 

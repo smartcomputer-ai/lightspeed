@@ -23,7 +23,7 @@ import {
   SELF_CONFIG_TOOLS,
   SONNET,
   ago,
-  agentSpawn,
+  agentDelegate,
   agoIso,
   at,
   atIso,
@@ -1972,8 +1972,8 @@ function seedResearch(store: DemoStore, universe: UniverseState): void {
       {
         thinking: "Two competitors, independent — one sub-agent each, in parallel. I fetch the Lumen baseline myself meanwhile, since the brief wants it as the first column every time.",
         tools: [
-          agentSpawn(PROFILE.researcher, BEACON_TASK, "promise_1"),
-          agentSpawn(PROFILE.researcher, ORBIT_TASK, "promise_2"),
+          agentDelegate(PROFILE.researcher, BEACON_TASK, "promise_1"),
+          agentDelegate(PROFILE.researcher, ORBIT_TASK, "promise_2"),
           webFetch("https://lumen.example/pricing", "baseline", "Team €49/user/mo · Business €89/user/mo · Enterprise from €60k/yr. Usage: workflow runs above 50k/mo at €0.004/run. Annual −15%. 14-day trial."),
         ],
       },
@@ -2543,7 +2543,7 @@ function researchTurn(turn: number): DemoTurn {
   return {
     thinking: "Delegation. A one-off question fits a sub-agent in this session; a deliverable for the deck goes to the research bot with a path and a due time. Show both.",
     tools: [
-      agentSpawn(PROFILE.researcher, "Northlight Ventures: their last three B2B software investments with round, date, and lead status, from public announcements only. Three lines, sourced.", "promise_1"),
+      agentDelegate(PROFILE.researcher, "Northlight Ventures: their last three B2B software investments with round, date, and lead status, from public announcements only. Three lines, sourced.", "promise_1"),
       botEmit({ to: BOT.research, kind: "research.request", summary: "Second-product usage benchmarks: what share of revenue comparable B2B workflow companies attribute to a second product 18 months after launch; public sources. Write to /memory/research/second-product-benchmarks.md by tomorrow 09:00.", data: { writeTo: "/memory/research/second-product-benchmarks.md", dueBy: "tomorrow 09:00" }, reply: true }, SEQ.researchNudge + 1),
     ],
     text: `Two things started:

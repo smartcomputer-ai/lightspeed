@@ -25,6 +25,7 @@ export interface TranscriptMedia {
 }
 
 export type TranscriptEntry =
+  | { kind: "agent-note"; key: string; senderSessionId: string; text: string }
   | {
       kind: "message";
       key: string;
@@ -327,10 +328,18 @@ export function applyEvents(
         if (event.joins.runId && !kind.replay) appendExternalMessages(next, event.joins.runId, event.cursor.seq, kind);
         break;
       }
+      case "externalCommandDispatched":
+        if (kind.agentMessageWarning) {
+          next.entries.push({ kind: "marker", key: `evt-${event.cursor.seq}`, text: kind.agentMessageWarning, tone: "muted" });
+        }
+        break;
       case "externalJournalGap": {
         if (event.joins.runId) next.externalMessages.delete(event.joins.runId);
         break;
       }
+      case "externalAgentMessageAccepted":
+        applyItems(next, [kind.entry]);
+        break;
       case "contextEntriesApplied":
       case "contextKeyPrefixReplaced":
         applyItems(next, kind.entries);
@@ -832,6 +841,15 @@ function applyItems(state: TranscriptState, items: SessionItem[]) {
       lastToolResultCallId = null;
     }
     if (kind.type === "message" && kind.role === "user" && item.text && source?.type !== "tool") {
+      if (source?.type === "contextEdit" && item.key?.startsWith("runtime.agent_message.") && item.origin?.startsWith("agent:")) {
+        const senderSessionId = item.origin.slice("agent:".length);
+        const newline = item.text.indexOf("\n");
+        const hasHeader = newline >= 0 && item.text.startsWith(`Message from agent ${senderSessionId} (run `);
+        state.entries.push({ kind: "agent-note", key: item.id, senderSessionId, text: hasHeader ? item.text.slice(newline + 1) : item.text });
+        openInputEntry = null;
+        openInputKey = null;
+        continue;
+      }
       const key = inputBandKey(item);
       if (key !== openInputKey) openInputEntry = null;
       openInputKey = key;

@@ -67,8 +67,10 @@ async fn create(store: &PgStore, id: &str, parent: Option<&str>) {
                 root_session_id: SessionId::new(parent),
                 depth: 1,
                 invocation_id: format!("call-{id}"),
-                profile_id: "child".into(),
-                profile_revision: 1,
+                agent: harness::storage::SubagentOriginAgent::Profile {
+                    profile_id: "child".into(),
+                    profile_revision: 1,
+                },
                 limits: SubagentLimits::default(),
             }),
             delete_after_close_ms: None,

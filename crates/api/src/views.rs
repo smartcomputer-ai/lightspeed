@@ -527,10 +527,8 @@ pub enum InputItem {
     /// A client-owned catalog document: what the model may pick from (a
     /// directory, a roster, a menu), rendered by the client as text. Accepted
     /// only by `session/context/append` under a client key; run input rejects
-    /// it. A changed catalog supersedes the earlier version instead of
-    /// replacing it, so the earlier version stays rendered and the provider
-    /// prefix cache holds; superseded versions are dropped at the next
-    /// context rewrite or beyond a per-key cap.
+    /// it. Each changed version appends to the model's history. Earlier
+    /// versions keep their positions until compaction covers them.
     Catalog {
         /// Short name shown as the catalog's heading, e.g. "Bot directory".
         /// Cannot contain NUL.

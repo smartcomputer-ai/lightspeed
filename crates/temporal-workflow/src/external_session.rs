@@ -18,6 +18,23 @@ pub const ACTIVITY_EXTERNAL_SESSION_COMMIT: &str = "external_session_commit";
 pub const ACTIVITY_EXTERNAL_SESSION_IMPORT: &str = "external_session_import";
 pub const ACTIVITY_EXTERNAL_SESSION_SUBMISSION_MATCHES: &str =
     "external_session_submission_matches";
+pub const ACTIVITY_EXTERNAL_SESSION_PROMPT_NOTES: &str = "external_session_prompt_notes";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExternalPromptNotesRequest {
+    pub environment_id: EnvironmentId,
+    pub session_id: SessionId,
+    pub after: u64,
+    pub through: u64,
+    pub command: AcpCommand,
+    pub source: RunSource,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExternalPromptNotes {
+    pub dispatch: harness::external::ExternalAgentMessageDispatch,
+    pub entries: Vec<harness::ContextEntryInput>,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExternalSessionArgs {
@@ -29,6 +46,10 @@ pub struct ExternalSessionArgs {
     pub display_name: Option<String>,
     pub metadata: BTreeMap<String, String>,
     pub delete_after_close_ms: Option<u64>,
+    /// Delegated workflows append to a reserved child. A discarded reservation
+    /// must never be recreated as an independent root session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<SessionId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) continuation: Option<Box<crate::workflows::external::Snapshot>>,
 }
@@ -49,6 +70,7 @@ impl ExternalSessionArgs {
             display_name: None,
             metadata: BTreeMap::new(),
             delete_after_close_ms: None,
+            parent_session_id: None,
             continuation: None,
         }
     }

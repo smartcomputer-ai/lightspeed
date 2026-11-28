@@ -843,8 +843,9 @@ impl ChatSessionDriver {
     }
 
     async fn refresh(&mut self) -> Result<Vec<ChatEvent>> {
-        self.sync_event_cursor().await?;
-        self.refresh_snapshot().await
+        let mut events = self.sync_event_cursor().await?;
+        events.extend(self.refresh_snapshot().await?);
+        Ok(events)
     }
 
     async fn refresh_snapshot(&mut self) -> Result<Vec<ChatEvent>> {
@@ -1106,6 +1107,10 @@ impl ChatSessionDriver {
     fn chat_events_from_session_event(&mut self, event: &SessionEventView) -> Vec<ChatEvent> {
         let mut events = Vec::new();
         match &event.kind {
+            SessionEventKindView::ExternalAgentMessageAccepted { .. }
+            | SessionEventKindView::ExternalCommandDispatched { .. } => {
+                events.extend(external_agent_notice(event));
+            }
             SessionEventKindView::RunAccepted { run_id, .. } => {
                 events.push(ChatEvent::RunChanged(self.run_view_from_status(
                     run_id,
@@ -1268,7 +1273,6 @@ impl ChatSessionDriver {
             | SessionEventKindView::ExternalInstanceLost { .. }
             | SessionEventKindView::ExternalCapabilitiesNegotiated { .. }
             | SessionEventKindView::ExternalConversationBound { .. }
-            | SessionEventKindView::ExternalCommandDispatched { .. }
             | SessionEventKindView::ExternalJournalGap { .. }
             | SessionEventKindView::CodeToolProgress { .. } => {}
         }
@@ -1381,7 +1385,8 @@ impl ChatSessionDriver {
         }
     }
 
-    async fn sync_event_cursor(&mut self) -> Result<()> {
+    async fn sync_event_cursor(&mut self) -> Result<Vec<ChatEvent>> {
+        let mut notices = Vec::new();
         loop {
             let page = self
                 .api
@@ -1397,6 +1402,7 @@ impl ChatSessionDriver {
                 .map_err(api_error)?;
             for event in &page.events {
                 self.observe_external_item(event).await;
+                notices.extend(external_agent_notice(event));
                 if let SessionEventKindView::ExternalSessionOpened {
                     environment_id,
                     agent_id,
@@ -1413,7 +1419,7 @@ impl ChatSessionDriver {
             }
             self.event_cursor = page.next_cursor.or(page.head_cursor);
             if page.complete {
-                return Ok(());
+                return Ok(notices);
             }
         }
     }
@@ -1904,6 +1910,29 @@ fn project_provider_tool_chain(
             display: Some(tool_display_from_api(&display.summary)),
         }],
     }
+}
+
+fn external_agent_notice(event: &SessionEventView) -> Option<ChatEvent> {
+    let (text, reference) = match &event.kind {
+        SessionEventKindView::ExternalAgentMessageAccepted { entry } => (
+            entry.text.as_ref().or(entry.preview.as_ref())?,
+            Some(entry.content.blob_ref.clone()),
+        ),
+        SessionEventKindView::ExternalCommandDispatched {
+            agent_message_warning: Some(text),
+            ..
+        } => (text, None),
+        _ => return None,
+    };
+    Some(ChatEvent::TranscriptDelta(ChatDelta::AppendMessage {
+        session_id: event.session_id.clone(),
+        message: ChatMessageView {
+            id: format!("agent-note:{}", event.cursor.seq),
+            role: "system".into(),
+            content: text.clone(),
+            ref_: reference,
+        },
+    }))
 }
 
 fn event_needs_snapshot(kind: &SessionEventKindView) -> bool {
@@ -3556,6 +3585,34 @@ mod tests {
             joins: Default::default(),
             kind,
         }
+    }
+
+    #[test]
+    fn external_agent_notices_keep_their_event_identity_and_sender() {
+        let entry = serde_json::from_value(serde_json::json!({
+            "id": "item_7", "origin": "agent:reviewer",
+            "source": {"type":"contextEdit"}, "kind": {"type":"message", "role":"user"},
+            "content": {"blobRef":"note-ref"}, "text":"Message from agent reviewer (run 1):\nCheck the index."
+        }))
+        .unwrap();
+        let accepted = tool_event(SessionEventKindView::ExternalAgentMessageAccepted { entry });
+        let Some(ChatEvent::TranscriptDelta(ChatDelta::AppendMessage { message, .. })) =
+            external_agent_notice(&accepted)
+        else {
+            panic!("expected an attributed note");
+        };
+        assert_eq!(message.id, "agent-note:1");
+        assert!(message.content.contains("agent reviewer"));
+        assert_eq!(message.ref_.as_deref(), Some("note-ref"));
+        let dispatch = |warning| {
+            tool_event(SessionEventKindView::ExternalCommandDispatched {
+                instance_id: "reviewer".into(),
+                operation_id: "prompt".into(),
+                agent_message_warning: warning,
+            })
+        };
+        assert!(external_agent_notice(&dispatch(None)).is_none());
+        assert!(external_agent_notice(&dispatch(Some("Note deferred".into()))).is_some());
     }
 
     #[tokio::test(flavor = "current_thread")]

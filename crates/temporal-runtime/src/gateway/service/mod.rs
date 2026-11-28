@@ -1,5 +1,6 @@
 //! `api` gateway for the Temporal-backed agent workflow.
 
+mod agent_messages;
 mod api_config;
 pub(crate) mod authorization;
 mod blobs;
@@ -240,6 +241,78 @@ pub(super) fn session_summary_view(
 }
 
 impl GatewayAgentApi {
+    async fn close_one_session(
+        &self,
+        session_id: SessionId,
+        force: bool,
+    ) -> Result<SessionCloseResponse, AgentApiError> {
+        let record = self.load_session_record(&session_id).await?;
+        if record.engine == harness::storage::SessionEngine::External {
+            return self.close_external_session(&record, force).await;
+        }
+        let loaded = self.load_core_state(record).await?;
+        if loaded.state.lifecycle.status == CoreAgentStatus::Closed {
+            return Ok(SessionCloseResponse {
+                session: self.session_mutation_view_by_id(&session_id).await?,
+            });
+        }
+        if !force {
+            let correlation_token = self
+                .submit_core_command(&session_id, CoreAgentCommand::CloseSession { force: false })
+                .await?;
+            self.wait_for_closed_session(&session_id, &correlation_token)
+                .await?;
+            let session = self.session_mutation_view_by_id(&session_id).await?;
+            return Ok(SessionCloseResponse { session });
+        }
+
+        self.force_close_session(&session_id).await?;
+        let session = self.session_mutation_view_by_id(&session_id).await?;
+        Ok(SessionCloseResponse { session })
+    }
+
+    // Close each owner before enumerating its children. Admission rejects new
+    // assignments once the owner closes. Traverse closed nodes too, so retrying
+    // a partially completed close still reaches all descendants.
+    async fn close_owned_children(&self, owner: SessionId) -> Result<(), AgentApiError> {
+        const PAGE_SIZE: usize = 100;
+        let mut first_error = None;
+        let mut owners = vec![owner];
+        while let Some(parent) = owners.pop() {
+            let mut after = None;
+            loop {
+                let children = self
+                    .store
+                    .list_direct_child_ids(&parent, after.as_ref(), PAGE_SIZE)
+                    .await
+                    .map_err(map_session_store_error)?;
+                let more = children.len() == PAGE_SIZE;
+                after = children.last().cloned();
+                for child in children {
+                    if let Err(error) = self.close_one_session(child.clone(), true).await {
+                        // A force-close can discard a reservation before its first event.
+                        if error.kind != AgentApiErrorKind::NotFound
+                            || self
+                                .store
+                                .load_session(&child)
+                                .await
+                                .map_err(map_session_store_error)?
+                                .is_some()
+                        {
+                            // One unavailable controller should not keep its siblings running.
+                            first_error.get_or_insert(error);
+                        }
+                    }
+                    owners.push(child);
+                }
+                if !more {
+                    break;
+                }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
     /// A summary for a single session, with its access looked up.
     async fn session_summary(
         &self,
@@ -2411,29 +2484,11 @@ impl AgentApiService for GatewayAgentApi {
         let session_id = SessionId::try_new(params.session_id).map_err(|error| {
             AgentApiError::invalid_request(format!("invalid session id: {error}"))
         })?;
-        let record = self.load_session_record(&session_id).await?;
-        if record.engine == harness::storage::SessionEngine::External {
-            return self.close_external_session(&record, params.force).await;
-        }
-        let loaded = self.load_core_state(record).await?;
-        if loaded.state.lifecycle.status == CoreAgentStatus::Closed {
-            return Ok(SessionCloseResponse {
-                session: self.session_mutation_view_by_id(&session_id).await?,
-            });
-        }
-        if !params.force {
-            let correlation_token = self
-                .submit_core_command(&session_id, CoreAgentCommand::CloseSession { force: false })
-                .await?;
-            self.wait_for_closed_session(&session_id, &correlation_token)
-                .await?;
-            let session = self.session_mutation_view_by_id(&session_id).await?;
-            return Ok(SessionCloseResponse { session });
-        }
-
-        self.force_close_session(&session_id).await?;
-        let session = self.session_mutation_view_by_id(&session_id).await?;
-        Ok(SessionCloseResponse { session })
+        let response = self
+            .close_one_session(session_id.clone(), params.force)
+            .await?;
+        self.close_owned_children(session_id).await?;
+        Ok(response)
     }
 
     async fn share_session(

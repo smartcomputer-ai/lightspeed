@@ -1989,7 +1989,12 @@ mod tests {
         }
     }
 
-    async fn closed_root(store: &harness::storage::InMemorySessionStore, id: &str, at_ms: u64) {
+    async fn closed_root(
+        store: &harness::storage::InMemorySessionStore,
+        id: &str,
+        at_ms: u64,
+        child: Option<&str>,
+    ) {
         let session_id = SessionId::new(id);
         store
             .create_session(harness::storage::CreateSession {
@@ -2002,6 +2007,9 @@ mod tests {
             })
             .await
             .unwrap();
+        if let Some(child) = child {
+            reserved_child(store, id, child).await;
+        }
         store
             .append(AppendSessionEvents {
                 session_id,
@@ -2041,8 +2049,10 @@ mod tests {
                     root_session_id: SessionId::new(root),
                     depth: 1,
                     invocation_id: format!("invocation-{id}"),
-                    profile_id: "reviewer".to_owned(),
-                    profile_revision: 1,
+                    agent: harness::storage::SubagentOriginAgent::Profile {
+                        profile_id: "reviewer".to_owned(),
+                        profile_revision: 1,
+                    },
                     limits: harness::SubagentLimits::default(),
                 }),
                 delete_after_close_ms: None,
@@ -2059,10 +2069,15 @@ mod tests {
         let blocked = SESSION_PAGE_LIMIT + 2;
         for index in 0..blocked {
             let root = format!("blocked-{index:04}");
-            closed_root(&store, &root, 10 + index as u64).await;
-            reserved_child(&store, &root, &format!("child-{index:04}")).await;
+            closed_root(
+                &store,
+                &root,
+                10 + index as u64,
+                Some(&format!("child-{index:04}")),
+            )
+            .await;
         }
-        closed_root(&store, "clean-root", 10_000).await;
+        closed_root(&store, "clean-root", 10_000, None).await;
 
         let mut stats = SessionRetentionReaperStats::default();
         reap_due_roots(Uuid::from_u128(1), &store, 20_000, &mut stats).await;

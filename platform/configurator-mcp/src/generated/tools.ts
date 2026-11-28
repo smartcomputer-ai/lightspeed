@@ -962,22 +962,58 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           ],
           "type": "object"
         },
+        "SubagentExternalGrant": {
+          "additionalProperties": {
+            "not": {}
+          },
+          "description": "An operator-selected agent advertised by a concrete environment.",
+          "properties": {
+            "agentId": {
+              "type": "string"
+            },
+            "environmentId": {
+              "type": "string"
+            },
+            "name": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/ProfileId"
+                }
+              ],
+              "description": "Stable name in the parent's delegate catalog, unique across both engines."
+            }
+          },
+          "required": [
+            "name",
+            "environmentId",
+            "agentId"
+          ],
+          "type": "object"
+        },
         "SubagentsFeature": {
           "additionalProperties": {
             "not": {}
           },
-          "description": "Grants sub-agent delegation: `agent_run` (joined, result inline) and\n`agent_spawn` (promise, joined with `await`) over the listed agent\nprofiles. Limits are root-scoped and attenuating: every descendant of a\nroot session counts against the root, and a nested grant can narrow but\nnever widen the limits pinned on its origin.",
+          "description": "Grants `agent_run` and `agent_delegate` over the listed profiles and\nenvironment agents. Every outstanding assignment counts against the root\nsession's concurrency limit. Nested grants can further narrow the limits.",
           "properties": {
             "agents": {
-              "description": "The agent menu. Every id must name an existing profile; the model\npicks by id and reads descriptions from the sub-agent catalog.",
+              "default": [],
+              "description": "Native delegates available by profile ID.",
               "items": {
                 "$ref": "#/definitions/SubagentAgentRef"
               },
               "type": "array"
             },
+            "externalAgents": {
+              "description": "Named environment agents available for delegation.",
+              "items": {
+                "$ref": "#/definitions/SubagentExternalGrant"
+              },
+              "type": "array"
+            },
             "maxConcurrent": {
               "default": 8,
-              "description": "Open sessions under the root at any time, excluding the root.",
+              "description": "Maximum outstanding assignments across the delegation tree.",
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
@@ -1005,9 +1041,6 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
               "type": "integer"
             }
           },
-          "required": [
-            "agents"
-          ],
           "type": "object"
         },
         "TimersFeature": {
@@ -2054,22 +2087,58 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           ],
           "type": "object"
         },
+        "SubagentExternalGrant": {
+          "additionalProperties": {
+            "not": {}
+          },
+          "description": "An operator-selected agent advertised by a concrete environment.",
+          "properties": {
+            "agentId": {
+              "type": "string"
+            },
+            "environmentId": {
+              "type": "string"
+            },
+            "name": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/ProfileId"
+                }
+              ],
+              "description": "Stable name in the parent's delegate catalog, unique across both engines."
+            }
+          },
+          "required": [
+            "name",
+            "environmentId",
+            "agentId"
+          ],
+          "type": "object"
+        },
         "SubagentsFeature": {
           "additionalProperties": {
             "not": {}
           },
-          "description": "Grants sub-agent delegation: `agent_run` (joined, result inline) and\n`agent_spawn` (promise, joined with `await`) over the listed agent\nprofiles. Limits are root-scoped and attenuating: every descendant of a\nroot session counts against the root, and a nested grant can narrow but\nnever widen the limits pinned on its origin.",
+          "description": "Grants `agent_run` and `agent_delegate` over the listed profiles and\nenvironment agents. Every outstanding assignment counts against the root\nsession's concurrency limit. Nested grants can further narrow the limits.",
           "properties": {
             "agents": {
-              "description": "The agent menu. Every id must name an existing profile; the model\npicks by id and reads descriptions from the sub-agent catalog.",
+              "default": [],
+              "description": "Native delegates available by profile ID.",
               "items": {
                 "$ref": "#/definitions/SubagentAgentRef"
               },
               "type": "array"
             },
+            "externalAgents": {
+              "description": "Named environment agents available for delegation.",
+              "items": {
+                "$ref": "#/definitions/SubagentExternalGrant"
+              },
+              "type": "array"
+            },
             "maxConcurrent": {
               "default": 8,
-              "description": "Open sessions under the root at any time, excluding the root.",
+              "description": "Maximum outstanding assignments across the delegation tree.",
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
@@ -2097,9 +2166,6 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
               "type": "integer"
             }
           },
-          "required": [
-            "agents"
-          ],
           "type": "object"
         },
         "TimersFeature": {
@@ -2796,7 +2862,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
               "type": "object"
             },
             {
-              "description": "A client-owned catalog document: what the model may pick from (a\ndirectory, a roster, a menu), rendered by the client as text. Accepted\nonly by `session/context/append` under a client key; run input rejects\nit. A changed catalog supersedes the earlier version instead of\nreplacing it, so the earlier version stays rendered and the provider\nprefix cache holds; superseded versions are dropped at the next\ncontext rewrite or beyond a per-key cap.",
+              "description": "A client-owned catalog document: what the model may pick from (a\ndirectory, a roster, a menu), rendered by the client as text. Accepted\nonly by `session/context/append` under a client key; run input rejects\nit. Each changed version appends to the model's history. Earlier\nversions keep their positions until compaction covers them.",
               "properties": {
                 "text": {
                   "description": "The catalog body, plain text or Markdown.",
@@ -3004,7 +3070,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
               "type": "object"
             },
             {
-              "description": "A client-owned catalog document: what the model may pick from (a\ndirectory, a roster, a menu), rendered by the client as text. Accepted\nonly by `session/context/append` under a client key; run input rejects\nit. A changed catalog supersedes the earlier version instead of\nreplacing it, so the earlier version stays rendered and the provider\nprefix cache holds; superseded versions are dropped at the next\ncontext rewrite or beyond a per-key cap.",
+              "description": "A client-owned catalog document: what the model may pick from (a\ndirectory, a roster, a menu), rendered by the client as text. Accepted\nonly by `session/context/append` under a client key; run input rejects\nit. Each changed version appends to the model's history. Earlier\nversions keep their positions until compaction covers them.",
               "properties": {
                 "text": {
                   "description": "The catalog body, plain text or Markdown.",
@@ -3265,7 +3331,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
               "type": "object"
             },
             {
-              "description": "A client-owned catalog document: what the model may pick from (a\ndirectory, a roster, a menu), rendered by the client as text. Accepted\nonly by `session/context/append` under a client key; run input rejects\nit. A changed catalog supersedes the earlier version instead of\nreplacing it, so the earlier version stays rendered and the provider\nprefix cache holds; superseded versions are dropped at the next\ncontext rewrite or beyond a per-key cap.",
+              "description": "A client-owned catalog document: what the model may pick from (a\ndirectory, a roster, a menu), rendered by the client as text. Accepted\nonly by `session/context/append` under a client key; run input rejects\nit. Each changed version appends to the model's history. Earlier\nversions keep their positions until compaction covers them.",
               "properties": {
                 "text": {
                   "description": "The catalog body, plain text or Markdown.",
@@ -3760,7 +3826,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
               "type": "object"
             },
             {
-              "description": "A client-owned catalog document: what the model may pick from (a\ndirectory, a roster, a menu), rendered by the client as text. Accepted\nonly by `session/context/append` under a client key; run input rejects\nit. A changed catalog supersedes the earlier version instead of\nreplacing it, so the earlier version stays rendered and the provider\nprefix cache holds; superseded versions are dropped at the next\ncontext rewrite or beyond a per-key cap.",
+              "description": "A client-owned catalog document: what the model may pick from (a\ndirectory, a roster, a menu), rendered by the client as text. Accepted\nonly by `session/context/append` under a client key; run input rejects\nit. Each changed version appends to the model's history. Earlier\nversions keep their positions until compaction covers them.",
               "properties": {
                 "text": {
                   "description": "The catalog body, plain text or Markdown.",
@@ -4626,22 +4692,58 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           ],
           "type": "object"
         },
+        "SubagentExternalGrant": {
+          "additionalProperties": {
+            "not": {}
+          },
+          "description": "An operator-selected agent advertised by a concrete environment.",
+          "properties": {
+            "agentId": {
+              "type": "string"
+            },
+            "environmentId": {
+              "type": "string"
+            },
+            "name": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/ProfileId"
+                }
+              ],
+              "description": "Stable name in the parent's delegate catalog, unique across both engines."
+            }
+          },
+          "required": [
+            "name",
+            "environmentId",
+            "agentId"
+          ],
+          "type": "object"
+        },
         "SubagentsFeature": {
           "additionalProperties": {
             "not": {}
           },
-          "description": "Grants sub-agent delegation: `agent_run` (joined, result inline) and\n`agent_spawn` (promise, joined with `await`) over the listed agent\nprofiles. Limits are root-scoped and attenuating: every descendant of a\nroot session counts against the root, and a nested grant can narrow but\nnever widen the limits pinned on its origin.",
+          "description": "Grants `agent_run` and `agent_delegate` over the listed profiles and\nenvironment agents. Every outstanding assignment counts against the root\nsession's concurrency limit. Nested grants can further narrow the limits.",
           "properties": {
             "agents": {
-              "description": "The agent menu. Every id must name an existing profile; the model\npicks by id and reads descriptions from the sub-agent catalog.",
+              "default": [],
+              "description": "Native delegates available by profile ID.",
               "items": {
                 "$ref": "#/definitions/SubagentAgentRef"
               },
               "type": "array"
             },
+            "externalAgents": {
+              "description": "Named environment agents available for delegation.",
+              "items": {
+                "$ref": "#/definitions/SubagentExternalGrant"
+              },
+              "type": "array"
+            },
             "maxConcurrent": {
               "default": 8,
-              "description": "Open sessions under the root at any time, excluding the root.",
+              "description": "Maximum outstanding assignments across the delegation tree.",
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
@@ -4669,9 +4771,6 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
               "type": "integer"
             }
           },
-          "required": [
-            "agents"
-          ],
           "type": "object"
         },
         "TimersFeature": {
@@ -6626,22 +6725,58 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           ],
           "type": "object"
         },
+        "SubagentExternalGrant": {
+          "additionalProperties": {
+            "not": {}
+          },
+          "description": "An operator-selected agent advertised by a concrete environment.",
+          "properties": {
+            "agentId": {
+              "type": "string"
+            },
+            "environmentId": {
+              "type": "string"
+            },
+            "name": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/ProfileId"
+                }
+              ],
+              "description": "Stable name in the parent's delegate catalog, unique across both engines."
+            }
+          },
+          "required": [
+            "name",
+            "environmentId",
+            "agentId"
+          ],
+          "type": "object"
+        },
         "SubagentsFeature": {
           "additionalProperties": {
             "not": {}
           },
-          "description": "Grants sub-agent delegation: `agent_run` (joined, result inline) and\n`agent_spawn` (promise, joined with `await`) over the listed agent\nprofiles. Limits are root-scoped and attenuating: every descendant of a\nroot session counts against the root, and a nested grant can narrow but\nnever widen the limits pinned on its origin.",
+          "description": "Grants `agent_run` and `agent_delegate` over the listed profiles and\nenvironment agents. Every outstanding assignment counts against the root\nsession's concurrency limit. Nested grants can further narrow the limits.",
           "properties": {
             "agents": {
-              "description": "The agent menu. Every id must name an existing profile; the model\npicks by id and reads descriptions from the sub-agent catalog.",
+              "default": [],
+              "description": "Native delegates available by profile ID.",
               "items": {
                 "$ref": "#/definitions/SubagentAgentRef"
               },
               "type": "array"
             },
+            "externalAgents": {
+              "description": "Named environment agents available for delegation.",
+              "items": {
+                "$ref": "#/definitions/SubagentExternalGrant"
+              },
+              "type": "array"
+            },
             "maxConcurrent": {
               "default": 8,
-              "description": "Open sessions under the root at any time, excluding the root.",
+              "description": "Maximum outstanding assignments across the delegation tree.",
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
@@ -6669,9 +6804,6 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
               "type": "integer"
             }
           },
-          "required": [
-            "agents"
-          ],
           "type": "object"
         },
         "TimersFeature": {
@@ -7748,22 +7880,58 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           ],
           "type": "object"
         },
+        "SubagentExternalGrant": {
+          "additionalProperties": {
+            "not": {}
+          },
+          "description": "An operator-selected agent advertised by a concrete environment.",
+          "properties": {
+            "agentId": {
+              "type": "string"
+            },
+            "environmentId": {
+              "type": "string"
+            },
+            "name": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/ProfileId"
+                }
+              ],
+              "description": "Stable name in the parent's delegate catalog, unique across both engines."
+            }
+          },
+          "required": [
+            "name",
+            "environmentId",
+            "agentId"
+          ],
+          "type": "object"
+        },
         "SubagentsFeature": {
           "additionalProperties": {
             "not": {}
           },
-          "description": "Grants sub-agent delegation: `agent_run` (joined, result inline) and\n`agent_spawn` (promise, joined with `await`) over the listed agent\nprofiles. Limits are root-scoped and attenuating: every descendant of a\nroot session counts against the root, and a nested grant can narrow but\nnever widen the limits pinned on its origin.",
+          "description": "Grants `agent_run` and `agent_delegate` over the listed profiles and\nenvironment agents. Every outstanding assignment counts against the root\nsession's concurrency limit. Nested grants can further narrow the limits.",
           "properties": {
             "agents": {
-              "description": "The agent menu. Every id must name an existing profile; the model\npicks by id and reads descriptions from the sub-agent catalog.",
+              "default": [],
+              "description": "Native delegates available by profile ID.",
               "items": {
                 "$ref": "#/definitions/SubagentAgentRef"
               },
               "type": "array"
             },
+            "externalAgents": {
+              "description": "Named environment agents available for delegation.",
+              "items": {
+                "$ref": "#/definitions/SubagentExternalGrant"
+              },
+              "type": "array"
+            },
             "maxConcurrent": {
               "default": 8,
-              "description": "Open sessions under the root at any time, excluding the root.",
+              "description": "Maximum outstanding assignments across the delegation tree.",
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
@@ -7791,9 +7959,6 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
               "type": "integer"
             }
           },
-          "required": [
-            "agents"
-          ],
           "type": "object"
         },
         "TimersFeature": {

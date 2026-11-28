@@ -104,7 +104,7 @@ export function sectionsByRun(
       }
       continue;
     }
-    if (entry.kind === "marker" && !open) {
+    if ((entry.kind === "marker" || entry.kind === "agent-note") && !open) {
       sections.push({ kind: "entry", key: entry.key, entry });
       continue;
     }

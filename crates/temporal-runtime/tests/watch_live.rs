@@ -260,8 +260,10 @@ async fn committed_rows_reach_http_watch_across_connections() -> anyhow::Result<
                     root_session_id: SessionId::new("private"),
                     depth: 1,
                     invocation_id: "tool-call".into(),
-                    profile_id: "profile".into(),
-                    profile_revision: 1,
+                    agent: harness::storage::SubagentOriginAgent::Profile {
+                        profile_id: "profile".into(),
+                        profile_revision: 1,
+                    },
                     limits: harness::SubagentLimits::default(),
                 }),
                 delete_after_close_ms: None,

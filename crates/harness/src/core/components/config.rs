@@ -403,17 +403,17 @@ impl CodeModeFeature {
     }
 }
 
-/// Grants sub-agent delegation: `agent_run` (joined) and `agent_spawn`
-/// (promise) over the allowlisted agent profiles, bounded by root-scoped,
-/// attenuating limits.
+/// Grants joined and promise-based delegation to named profiles and
+/// environment agents. Descendants inherit the root's work limits.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubagentsFeature {
     #[serde(default = "default_feature_version")]
     pub version: u32,
-    /// The agent menu: profiles the model may run. Ids must name existing
-    /// profiles at admission; the list is the authority.
+    /// Native profiles the parent may delegate to.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agents: Vec<SubagentAgentConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_agents: Vec<SubagentExternalConfig>,
     #[serde(flatten)]
     pub limits: SubagentLimits,
 }
@@ -423,22 +423,30 @@ impl Default for SubagentsFeature {
         Self {
             version: CURRENT_FEATURE_VERSION,
             agents: Vec::new(),
+            external_agents: Vec::new(),
             limits: SubagentLimits::default(),
         }
     }
 }
 
 impl SubagentsFeature {
-    pub fn agent_allowed(&self, profile_id: &str) -> bool {
-        self.agents
-            .iter()
-            .any(|agent| agent.profile_id == profile_id)
+    pub fn agent_allowed(&self, name: &str) -> bool {
+        self.agents.iter().any(|agent| agent.profile_id == name)
+            || self.external_agents.iter().any(|grant| grant.name == name)
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubagentAgentConfig {
     pub profile_id: String,
+}
+
+/// Operator-selected delegate bound to an installed environment agent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentExternalConfig {
+    pub name: String,
+    pub environment_id: String,
+    pub agent_id: String,
 }
 
 /// Root-scoped sub-agent limits. Every descendant of a root session counts
@@ -449,7 +457,7 @@ pub struct SubagentLimits {
     /// A child at depth `d` may spawn only while `d + 1 <= max_depth`.
     #[serde(default = "default_subagent_max_depth")]
     pub max_depth: u32,
-    /// Open sessions under the root, excluding the root itself.
+    /// Outstanding assignments across the entire delegation tree.
     #[serde(default = "default_subagent_max_concurrent")]
     pub max_concurrent: u32,
     /// Per-child run deadline. `None` means a child's run has no time limit.
@@ -901,9 +909,9 @@ fn validate_features(
 }
 
 fn validate_subagents_feature(subagents: &SubagentsFeature) -> Result<(), DomainError> {
-    if subagents.agents.is_empty() {
+    if subagents.agents.is_empty() && subagents.external_agents.is_empty() {
         return Err(DomainError::InvariantViolation(
-            "subagents feature must list at least one agent profile".to_owned(),
+            "subagents feature must list at least one delegate".to_owned(),
         ));
     }
     let mut seen = std::collections::BTreeSet::new();
@@ -917,6 +925,22 @@ fn validate_subagents_feature(subagents: &SubagentsFeature) -> Result<(), Domain
             return Err(DomainError::InvariantViolation(format!(
                 "subagents agent profile id is listed twice: {}",
                 agent.profile_id
+            )));
+        }
+    }
+    for grant in &subagents.external_agents {
+        if grant.name.trim().is_empty()
+            || grant.environment_id.trim().is_empty()
+            || grant.agent_id.trim().is_empty()
+        {
+            return Err(DomainError::InvariantViolation(
+                "external delegates require a name, environment ID and agent ID".to_owned(),
+            ));
+        }
+        if !seen.insert(grant.name.as_str()) {
+            return Err(DomainError::InvariantViolation(format!(
+                "duplicate sub-agent delegate name {}",
+                grant.name
             )));
         }
     }
@@ -1385,10 +1409,7 @@ mod tests {
             };
             let events = [
                 CoreAgentEvent::Lifecycle(CoreAgentLifecycleEvent::Opened { config: original }),
-                CoreAgentEvent::Context(ContextEvent::EntriesApplied {
-                    base_revision: 0,
-                    entries: vec![native],
-                }),
+                CoreAgentEvent::Context(ContextEvent::entries_applied(0, vec![native])),
             ];
             let entry = |seq, event| CoreAgentEntry {
                 position: SessionPosition {
@@ -1854,6 +1875,26 @@ mod tests {
                 Err(DomainError::InvariantViolation(_))
             ));
         }
+    }
+
+    #[test]
+    fn subagent_names_must_be_unique_across_profiles_and_external_grants() {
+        let mut policy = SubagentsFeature {
+            external_agents: vec![SubagentExternalConfig {
+                name: "reviewer".into(),
+                environment_id: "development".into(),
+                agent_id: "codex".into(),
+            }],
+            ..Default::default()
+        };
+        validate_subagents_feature(&policy).expect("an external-only catalog is valid");
+        policy.agents.push(SubagentAgentConfig {
+            profile_id: "reviewer".into(),
+        });
+        assert!(matches!(
+            validate_subagents_feature(&policy),
+            Err(DomainError::InvariantViolation(_))
+        ));
     }
 
     #[test]

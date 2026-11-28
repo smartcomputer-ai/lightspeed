@@ -57,7 +57,7 @@ so revision checks and the resource's own concurrency rules remain relevant.
 activity after the batch's other calls, because their waiting and invocation order
 is shared. That activity can return a durable suspension rather than remain occupied
 until all outside work finishes. The session workflow then owns the wait. So a batch
-holding a `sleep` and an `agent_spawn` takes both paths, and it stays one logical
+holding a `sleep` and an `agent_delegate` takes both paths, and it stays one logical
 batch to the model.
 
 Web and MCP tools make the execution boundary particularly visible. Hosted
@@ -84,7 +84,7 @@ This is not a universal human-approval layer around every built-in tool.
 
 A gated call does not interrupt its siblings. The calls in flight beside it finish
 and commit, and the run then parks once for every call waiting on a decision. Calls
-later in the batch, including `agent_spawn` or anything in the batch activity, wait
+later in the batch, including `agent_delegate` or anything in the batch activity, wait
 for the decision.
 
 A durable promise records an outstanding result in session state. It is
@@ -223,22 +223,38 @@ started is retried there once. An event whose run was under way ends as `runFail
 
 ## Reuse the same mechanism for delegation and compute
 
-A sub-agent is another session, supervised by a delegation workflow.
-`agent_run` uses joined completion, while `agent_spawn` returns a promise the
-parent can await later. The execution validates the admitted profile and grant,
-reserves capacity in the delegation tree, creates the child, and starts its
-run. It then receives the child's terminal result, resolves the parent's
-promise, and closes the child. Cancellation, a run timeout when one is set, and a
-child whose session workflow stopped also close it.
+A parent session owns its child sessions. Each assignment starts a run in
+the child and has its own delegation workflow. Both `agent_run` and
+`agent_delegate` accept a brief with exactly one target. An allowed `agent`
+name creates a child. A `child_session_id` gives an existing direct child
+another assignment in the same conversation.
 
-The child receives its brief and its own profile. It does not automatically
-inherit the parent's transcript or every capability. Workspace sharing and
-environment inheritance require the relevant attachments; an `inherit`
-environment attachment is resolved against the parent's active machine
-captured at admission and stored on the child as a concrete id. Root-scoped limits
-constrain depth, concurrent open descendants, and deadlines.
-These policies live around normal session execution; the harness does not
-need a delegation-specific transport.
+`agent_run` waits for the assignment's terminal outcome. `agent_delegate`
+returns the child session ID and a promise at acceptance. The parent can
+await that promise later. A native child can send its parent an interim
+finding with `agent_message`. The finding enters the parent's context, and a
+parent waiting in `agent_run` continues waiting for the assignment to finish.
+Open siblings of a native child can also receive notes directly. A native
+recipient sees the note at its next model step. An external recipient sees it
+with the next explicitly started prompt. The sender's receipt records the
+delivery timing. `agent_list` reads the current scoped directory and activity.
+
+The runtime checks the parent's delegation grant, depth limit and available
+capacity for each assignment. A follow-up also checks the child's owner and
+pinned delegate.
+Every outstanding assignment occupies one slot in the tree, including a
+queued assignment on a busy child. An idle child occupies no slot.
+The slot is released when the assignment finishes, is cancelled or reaches
+its configured run timeout.
+Cancellation targets that assignment's run. The child remains available for
+a later assignment until it closes. Closing the parent closes its descendants.
+
+A native child starts its own transcript with its own profile. The parent
+includes the context the child needs in its brief. Workspace sharing and
+environment inheritance require the relevant attachments. An `inherit`
+environment attachment resolves to the parent's active machine at admission
+and stays pinned on the child. An external delegate uses the agent and
+environment selected by its grant.
 
 An independent bot contacted through federation is a different relationship.
 The sender puts an event into that bot's independently configured inbox and

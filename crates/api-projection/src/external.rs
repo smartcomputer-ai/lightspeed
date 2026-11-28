@@ -120,6 +120,21 @@ pub(super) async fn project_entry(
         ..Default::default()
     };
     let kind = match event {
+        ExternalEvent::AgentMessageAccepted { key, entry: note } => {
+            let note = note.commit(
+                ContextEntryId::new(entry.position.seq.as_u64()),
+                Some(key),
+                ContextEntrySource::ContextEdit,
+                None,
+            );
+            SessionEventKindView::ExternalAgentMessageAccepted {
+                entry: Box::new(
+                    CoreAgentProjector::new(blobs)
+                        .project_context_entry(&note, None)
+                        .await?,
+                ),
+            }
+        }
         ExternalEvent::TranscriptItemCommitted { item, .. } => {
             let (text, text_truncated) = match &item.text_ref {
                 Some(reference)
@@ -316,10 +331,12 @@ pub(super) async fn project_entry(
         ExternalEvent::CommandDispatched {
             instance_id,
             operation_id,
+            agent_messages,
             ..
         } => SessionEventKindView::ExternalCommandDispatched {
             instance_id,
             operation_id,
+            agent_message_warning: agent_messages.as_ref().and_then(|notes| notes.warning()),
         },
         ExternalEvent::Gap {
             instance_id,
@@ -647,6 +664,101 @@ mod tests {
             }
         }))
         .unwrap()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn accepted_external_notes_keep_their_sender_and_log_identity() {
+        let blobs = InMemoryBlobStore::new();
+        let content_ref = blobs.put_bytes(b"a finding".to_vec()).await.unwrap();
+        for seq in [8, 30] {
+            let key = format!("runtime.agent_message.{seq}");
+            let raw = ExternalEvent::AgentMessageAccepted {
+                key: harness::ContextEntryKey::new(&key),
+                entry: ContextEntryInput {
+                    origin: Some("agent:sender".into()),
+                    kind: ContextEntryKind::Message {
+                        role: ContextMessageRole::User,
+                    },
+                    content: harness::ContentRef::text(content_ref.clone()),
+                    preview: None,
+                    provenance_ref: None,
+                    token_estimate: None,
+                },
+            }
+            .uncommitted(1)
+            .unwrap();
+            let stored = StoredSessionEntry {
+                position: harness::SessionPosition {
+                    seq: EventSeq::new(seq),
+                },
+                observed_at_ms: 1,
+                joins: raw.joins,
+                event: raw.event,
+            };
+            let view = project_entry(&blobs, &SessionId::new("recipient"), &stored)
+                .await
+                .unwrap();
+            let SessionEventKindView::ExternalAgentMessageAccepted { entry: note } = view.kind
+            else {
+                panic!("expected an accepted external agent note")
+            };
+            assert_eq!(note.id, api_item_id(ContextEntryId::new(seq)));
+            assert_eq!(note.key.as_deref(), Some(key.as_str()));
+            assert_eq!(note.text.as_deref(), Some("a finding"));
+            assert_eq!(note.origin.as_deref(), Some("agent:sender"));
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn dispatch_reports_skipped_and_deferred_notes_only_when_relevant() {
+        use harness::external::ExternalAgentMessageDispatch;
+        let blobs = InMemoryBlobStore::new();
+        let normal = ExternalAgentMessageDispatch {
+            through: 3,
+            undeliverable: vec![],
+            deferred: false,
+            max_message_bytes: 4096,
+        };
+        let warning = ExternalAgentMessageDispatch {
+            undeliverable: vec![2],
+            deferred: true,
+            ..normal.clone()
+        };
+        for (notes, omitted) in [(None, false), (Some(normal), false), (Some(warning), true)] {
+            let raw = ExternalEvent::CommandDispatched {
+                run_id: Some(1),
+                instance_id: "instance".into(),
+                operation_id: "prompt".into(),
+                agent_messages: notes,
+            }
+            .uncommitted(0)
+            .unwrap();
+            let stored = StoredSessionEntry {
+                position: harness::SessionPosition {
+                    seq: EventSeq::new(9),
+                },
+                observed_at_ms: 0,
+                joins: raw.joins,
+                event: raw.event,
+            };
+            let view = project_entry(&blobs, &SessionId::new("session"), &stored)
+                .await
+                .unwrap();
+            let SessionEventKindView::ExternalCommandDispatched {
+                agent_message_warning,
+                ..
+            } = view.kind
+            else {
+                panic!("expected command dispatch")
+            };
+            if omitted {
+                let warning = agent_message_warning.expect("visible delivery issue");
+                assert!(warning.contains("events 2") && warning.contains("4096-byte"));
+                assert!(warning.contains("remain queued"));
+            } else {
+                assert!(agent_message_warning.is_none());
+            }
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -9,20 +9,49 @@ pub(super) async fn admit(
     admission: AgentAdmission,
 ) -> anyhow::Result<()> {
     let token = admission.correlation_token;
-    let reject = |s: &mut Snapshot, submission, error: api::AgentApiError| {
+    let record_failure = |s: &mut Snapshot, submission, error: api::AgentApiError, rejection| {
         s.failures.push_back(AgentAdmissionFailure {
             message: error.message.clone(),
             preparation_error: Some(error),
             submission_id: submission,
             correlation_token: token.clone(),
             kind: AgentAdmissionFailureKind::RejectedCommand,
-            rejection: None,
+            rejection,
         });
         if s.failures.len() > 256 {
             s.failures.pop_front();
         }
     };
+    let reject = |s: &mut Snapshot, submission, error| record_failure(s, submission, error, None);
     match admission.command {
+        CoreAgentCommand::UpsertContext {
+            expected_revision: Some(observed_head),
+            key,
+            entry,
+        } if is_agent_message(&key, &entry) => {
+            if let Err(rejection) = s.check_agent_message_head(observed_head) {
+                record_failure(
+                    s,
+                    None,
+                    api::AgentApiError::conflict(&rejection.message),
+                    Some(rejection),
+                );
+                return Ok(());
+            }
+            append(
+                ctx,
+                args,
+                s,
+                vec![ExternalEvent::AgentMessageAccepted { key, entry }],
+            )
+            .await?;
+            s.last_agent_message = s
+                .head
+                .as_ref()
+                .expect("appended note has a head")
+                .seq
+                .as_u64();
+        }
         CoreAgentCommand::RequestRun(r) => {
             let input = r.source.input();
             if input.is_empty()
@@ -83,7 +112,7 @@ pub(super) async fn admit(
                 .next_run
                 .checked_add(1)
                 .ok_or_else(|| anyhow::anyhow!("run IDs exhausted"))?;
-            append(
+            let accepted = append(
                 ctx,
                 args,
                 s,
@@ -95,7 +124,22 @@ pub(super) async fn admit(
                     notify_on_terminal: r.notify_on_terminal.clone(),
                 }],
             )
-            .await?;
+            .await;
+            if let Err(error) = accepted {
+                // If the assignment's cancellation reached the store first, no
+                // run was committed. Only its admission is refused.
+                if args.parent_session_id.is_some()
+                    && error.is::<super::super::session::StoreDataRejection>()
+                {
+                    reject(
+                        s,
+                        r.submission_id,
+                        api::AgentApiError::rejected(error.to_string()),
+                    );
+                    return Ok(());
+                }
+                return Err(error);
+            }
             s.next_run = run_id;
             s.queued.push_back(Run {
                 id: run_id,
@@ -144,7 +188,7 @@ pub(super) async fn admit(
                     let transition = s.driver.cancel().map_err(instance::generation_error)?;
                     instance::expire(ctx, args, s, transition.facts).await?;
                     for command in transition.commands {
-                        instance::send(ctx, args, s, command, None).await?;
+                        instance::send(ctx, args, s, command, None, None).await?;
                     }
                 } else {
                     instance::cancel_and_stop(ctx, args, s).await?;
@@ -196,7 +240,7 @@ pub(super) async fn admit(
                 }],
             )
             .await?;
-            instance::send(ctx, args, s, command, None).await?;
+            instance::send(ctx, args, s, command, None, None).await?;
         }
         CoreAgentCommand::CloseSession { force } => {
             if !force && (s.active.is_some() || !s.queued.is_empty()) {
@@ -219,6 +263,23 @@ pub(super) async fn admit(
         ),
     }
     Ok(())
+}
+
+fn is_agent_message(key: &harness::ContextEntryKey, entry: &harness::ContextEntryInput) -> bool {
+    key.as_str().starts_with("runtime.agent_message.")
+        && entry
+            .origin
+            .as_deref()
+            .and_then(|origin| origin.strip_prefix("agent:"))
+            .is_some_and(|id| harness::SessionId::try_new(id).is_ok())
+        && matches!(
+            entry.kind,
+            harness::ContextEntryKind::Message {
+                role: harness::ContextMessageRole::User
+            }
+        )
+        && entry.content.media_type.as_deref() == Some("text/plain")
+        && entry.content.provider_kind.is_none()
 }
 
 fn one_time_option(

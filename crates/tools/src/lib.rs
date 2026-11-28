@@ -4,6 +4,8 @@
 //! and protocol/runtime adapters. The deterministic `harness` core stays
 //! independent from this crate.
 
+pub mod agent_list;
+pub mod agent_message;
 pub mod attachments;
 pub mod blobs;
 pub mod builtin;

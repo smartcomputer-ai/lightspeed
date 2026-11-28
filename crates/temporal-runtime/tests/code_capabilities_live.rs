@@ -595,19 +595,27 @@ async fn jobs_and_subagents_case(fixture: Fixture) -> anyhow::Result<()> {
                 tools.job_run({argv:["/bin/sh","-c","printf joined-value > joined.txt; printf joined-value"],timeout_ms:10000}),
                 tools.agent_run({agent:"code_child",input:"CHILD:joined",label:"joined child"})
             ]);
-            const [submitted, spawned] = await Promise.all([
+            const [submitted, delegated] = await Promise.all([
                 tools.job_submit({jobs:[{job_id:"submitted",argv:["/bin/sh","-c","cat joined.txt > submitted.txt; printf submitted-value"],timeout_ms:10000}]}),
-                tools.agent_spawn({agent:"code_child",input:"CHILD:spawned",label:"spawned child"})
+                tools.agent_delegate({agent:"code_child",input:"CHILD:delegated",label:"delegated child"})
             ]);
-            const promises = [submitted.promises.submitted, spawned.promise];
+            const promises = [submitted.promises.submitted, delegated.promise];
             const waited = await tools.await({promises,mode:"all",timeout_ms:30000});
+            const followup = await tools.agent_run({child_session_id:delegated.session_id,input:"CHILD:follow-up"});
             text({job,agent,waited});
-            return {job,agent,submitted,spawned,waited};
+            return {job,agent,submitted,delegated,waited,followup};
         "#).await?;
     let result = &model["return_value"];
     anyhow::ensure!(
         result["agent"]["status"] == "completed" && result["agent"]["output"] == "CHILD:joined",
         "{model}"
+    );
+    let followup = &result["followup"];
+    anyhow::ensure!(
+        followup["status"] == "completed"
+            && followup["output"] == "CHILD:follow-up"
+            && followup["session_id"] == result["delegated"]["session_id"],
+        "follow-up did not complete on the delegated child: {followup}"
     );
     let job: tools::environment::jobs::ModelJobResult =
         serde_json::from_value(result["job"].clone())?;
@@ -657,14 +665,14 @@ async fn jobs_and_subagents_case(fixture: Fixture) -> anyhow::Result<()> {
     }
     let child_reply = waited
         .iter()
-        .find(|reply| reply["promise_id"] == result["spawned"]["promise"])
-        .ok_or_else(|| anyhow::anyhow!("spawned child promise was not resolved: {model}"))?;
-    let spawned: tools::subagents::SubagentResultEnvelope =
+        .find(|reply| reply["promise_id"] == result["delegated"]["promise"])
+        .ok_or_else(|| anyhow::anyhow!("delegated child promise was not resolved: {model}"))?;
+    let delegated: tools::subagents::SubagentResultEnvelope =
         serde_json::from_value(child_reply["output"].clone())?;
     anyhow::ensure!(
-        spawned.status == tools::subagents::SubagentResultStatus::Completed
-            && spawned.output.as_deref() == Some("CHILD:spawned"),
-        "{spawned:?}"
+        delegated.status == tools::subagents::SubagentResultStatus::Completed
+            && delegated.output.as_deref() == Some("CHILD:delegated"),
+        "{delegated:?}"
     );
     anyhow::ensure!(
         std::fs::read(fixture.root.join("joined.txt"))? == b"joined-value"
@@ -672,7 +680,7 @@ async fn jobs_and_subagents_case(fixture: Fixture) -> anyhow::Result<()> {
         "daemon jobs must perform their dependent filesystem effects"
     );
     anyhow::ensure!(
-        scope.calls.len() == 5
+        scope.calls.len() == 6
             && scope
                 .calls
                 .values()
@@ -691,7 +699,7 @@ async fn jobs_and_subagents_case(fixture: Fixture) -> anyhow::Result<()> {
                 "env.job_run",
                 "env.job_submit",
                 "subagent.run",
-                "subagent.spawn",
+                "subagent.delegate",
                 "concurrency.await"
             ]
             .into_iter()
@@ -717,7 +725,7 @@ async fn jobs_and_subagents_case(fixture: Fixture) -> anyhow::Result<()> {
         child_ids
             == [
                 result["agent"]["session_id"].as_str().unwrap(),
-                spawned.session_id.as_str()
+                delegated.session_id.as_str()
             ]
             .into_iter()
             .collect(),
@@ -733,18 +741,29 @@ async fn jobs_and_subagents_case(fixture: Fixture) -> anyhow::Result<()> {
             .await?
             .session;
         anyhow::ensure!(
-            view.lifecycle_status == api::SessionLifecycleStatus::Closed
+            view.lifecycle_status == api::SessionLifecycleStatus::Open
+                && view.activity == api::SessionActivity::Idle
                 && view
                     .origin
                     .as_ref()
                     .is_some_and(|origin| origin.parent_session_id == fixture.session.as_str()),
-            "child must be closed and owned by parent: {view:?}"
+            "child must be idle, open and owned by the parent: {}",
+            view.id
         );
+        let expected_runs = if view.id == delegated.session_id {
+            2
+        } else {
+            1
+        };
         anyhow::ensure!(
+            view.runs.len() == expected_runs
+                && view
+                    .runs
+                    .iter()
+                    .all(|run| run.status == api::RunStatus::Completed),
+            "unexpected assignments on {}: {:?}",
+            view.id,
             view.runs
-                .iter()
-                .any(|run| run.status == api::RunStatus::Completed),
-            "child did not execute a real run: {view:?}"
         );
     }
     Ok(())

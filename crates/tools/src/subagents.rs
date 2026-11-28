@@ -1,5 +1,5 @@
 //! Sub-agent tool contracts: `agent_run` (joined completion, result inline)
-//! and `agent_spawn` (promise completion, joined with `await`). Both are
+//! and `agent_delegate` (promise completion, joined with `await`). Both are
 //! system workflow-tool bindings whose start-on-call recipe runs the
 //! sub-agent execution workflow; the session runtime only admits the call,
 //! pins the grant, and hands the invocation to the generic start machinery.
@@ -17,11 +17,12 @@ use serde_json::{Value, json};
 use crate::error::{ToolError, ToolResult};
 
 pub const AGENT_RUN_TOOL_NAME: &str = "agent_run";
-pub const AGENT_SPAWN_TOOL_NAME: &str = "agent_spawn";
+pub const AGENT_DELEGATE_TOOL_NAME: &str = "agent_delegate";
+pub const AGENT_DELEGATE_TOOL_ID: &str = "subagent.delegate";
 pub const AGENT_RUN_WORKFLOW_TOOL_ID: &str = "subagent-run";
-pub const AGENT_SPAWN_WORKFLOW_TOOL_ID: &str = "subagent-spawn";
+pub const AGENT_DELEGATE_WORKFLOW_TOOL_ID: &str = "subagent-delegate";
 pub const AGENT_RUN_WORKFLOW_SEMANTIC_TYPE: &str = "lightspeed.subagent.run.v1";
-pub const AGENT_SPAWN_WORKFLOW_SEMANTIC_TYPE: &str = "lightspeed.subagent.spawn.v1";
+pub const AGENT_DELEGATE_WORKFLOW_SEMANTIC_TYPE: &str = "lightspeed.subagent.delegate.v1";
 pub const SUBAGENT_WORKFLOW_TYPE: &str = "SubagentExecutionWorkflow";
 pub const MAX_SUBAGENT_INPUT_BYTES: usize = 256 * 1024;
 pub const MAX_SUBAGENT_LABEL_BYTES: usize = 200;
@@ -29,35 +30,44 @@ pub const MAX_SUBAGENT_LABEL_BYTES: usize = 200;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubagentToolKind {
     Run,
-    Spawn,
+    Delegate,
 }
 
 impl SubagentToolKind {
     pub fn tool_name(self) -> &'static str {
         match self {
             Self::Run => AGENT_RUN_TOOL_NAME,
-            Self::Spawn => AGENT_SPAWN_TOOL_NAME,
+            Self::Delegate => AGENT_DELEGATE_TOOL_NAME,
+        }
+    }
+
+    pub fn builtin_tool_id(self) -> &'static str {
+        match self {
+            Self::Run => "subagent.run",
+            Self::Delegate => AGENT_DELEGATE_TOOL_ID,
         }
     }
 
     pub fn workflow_tool_id(self) -> &'static str {
         match self {
             Self::Run => AGENT_RUN_WORKFLOW_TOOL_ID,
-            Self::Spawn => AGENT_SPAWN_WORKFLOW_TOOL_ID,
+            Self::Delegate => AGENT_DELEGATE_WORKFLOW_TOOL_ID,
         }
     }
 
     pub fn semantic_type(self) -> &'static str {
         match self {
             Self::Run => AGENT_RUN_WORKFLOW_SEMANTIC_TYPE,
-            Self::Spawn => AGENT_SPAWN_WORKFLOW_SEMANTIC_TYPE,
+            Self::Delegate => AGENT_DELEGATE_WORKFLOW_SEMANTIC_TYPE,
         }
     }
 
     pub fn from_binding(tool_id: &str, semantic_type: &str) -> Option<Self> {
         match (tool_id, semantic_type) {
             (AGENT_RUN_WORKFLOW_TOOL_ID, AGENT_RUN_WORKFLOW_SEMANTIC_TYPE) => Some(Self::Run),
-            (AGENT_SPAWN_WORKFLOW_TOOL_ID, AGENT_SPAWN_WORKFLOW_SEMANTIC_TYPE) => Some(Self::Spawn),
+            (AGENT_DELEGATE_WORKFLOW_TOOL_ID, AGENT_DELEGATE_WORKFLOW_SEMANTIC_TYPE) => {
+                Some(Self::Delegate)
+            }
             _ => None,
         }
     }
@@ -66,17 +76,21 @@ impl SubagentToolKind {
 pub fn is_subagent_workflow_tool_id(tool_id: &str) -> bool {
     matches!(
         tool_id,
-        AGENT_RUN_WORKFLOW_TOOL_ID | AGENT_SPAWN_WORKFLOW_TOOL_ID
+        AGENT_RUN_WORKFLOW_TOOL_ID | AGENT_DELEGATE_WORKFLOW_TOOL_ID
     )
 }
 
-/// Model arguments of `agent_run` and `agent_spawn`; identical on purpose.
+/// Model arguments of `agent_run` and `agent_delegate`; identical on purpose.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentCallArgs {
-    /// Profile id from the session's sub-agent catalog.
-    pub agent: String,
-    /// The complete brief; becomes the child's first user message.
+    /// Delegate name from the session's sub-agent catalog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// An existing direct child of this parent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_session_id: Option<String>,
+    /// The brief for this assignment.
     pub input: String,
     /// Human-readable name shown in the sessions tree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -85,10 +99,12 @@ pub struct AgentCallArgs {
 
 impl AgentCallArgs {
     pub fn validate(&self) -> ToolResult<()> {
-        if self.agent.trim().is_empty() {
-            return Err(ToolError::InvalidRequest {
-                message: "agent must name a profile from the sub-agent catalog".to_owned(),
-            });
+        match (&self.agent, &self.child_session_id) {
+            (Some(agent), None) if !agent.trim().is_empty() => {}
+            (None, Some(id)) if self.label.is_none() && harness::SessionId::try_new(id).is_ok() => {}
+            _ => return Err(ToolError::InvalidRequest {
+                message: "provide either agent for a new child (with an optional label) or child_session_id for a follow-up".to_owned(),
+            }),
         }
         if self.input.trim().is_empty() {
             return Err(ToolError::InvalidRequest {
@@ -129,11 +145,15 @@ impl AgentCallArgs {
 /// context; it is not part of the model-facing schema.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SubagentExecutionContextV1 {
+pub struct SubagentExecutionContext {
     pub version: u32,
     pub parent_session_id: String,
     pub parent_run_id: u64,
     pub agent_profile_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external: Option<harness::SubagentExternalConfig>,
     /// The parent's grant limits at admission; the prepare activity
     /// attenuates them by the parent's own origin.
     pub grant_limits: SubagentLimits,
@@ -145,7 +165,7 @@ pub struct SubagentExecutionContextV1 {
     pub parent_active_environment_id: Option<String>,
 }
 
-impl SubagentExecutionContextV1 {
+impl SubagentExecutionContext {
     pub const VERSION: u32 = 2;
 
     pub fn new(
@@ -160,6 +180,8 @@ impl SubagentExecutionContextV1 {
             parent_session_id,
             parent_run_id,
             agent_profile_id,
+            child_session_id: None,
+            external: None,
             grant_limits,
             parent_active_environment_id,
         }
@@ -167,7 +189,7 @@ impl SubagentExecutionContextV1 {
 }
 
 /// The child's result as the parent sees it: inline for `agent_run`, as the
-/// `await` payload for `agent_spawn`.
+/// `await` payload for `agent_delegate`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub struct SubagentResultEnvelope {
@@ -195,7 +217,7 @@ pub enum SubagentResultStatus {
     Deadline,
 }
 
-pub const SUBAGENT_CATALOG_SCHEMA_VERSION: &str = "lightspeed.subagents.catalog.v1";
+pub const SUBAGENT_CATALOG_SCHEMA_VERSION: &str = "lightspeed.subagents.catalog.v2";
 
 /// The agent menu as the model sees it: the grant's allowlist joined with
 /// the current profile records. Published as a generic `Catalog` context
@@ -206,6 +228,12 @@ pub const SUBAGENT_CATALOG_SCHEMA_VERSION: &str = "lightspeed.subagents.catalog.
 pub struct SubagentCatalogSnapshot {
     pub schema_version: String,
     pub agents: Vec<SubagentCatalogAgent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_agents: Vec<harness::SubagentExternalConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<crate::agent_list::AgentDirectoryEntry>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub more_sessions: bool,
     pub limits: SubagentLimits,
 }
 
@@ -216,16 +244,25 @@ pub struct SubagentCatalogAgent {
     pub display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// Absent when the allowlisted profile no longer exists.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revision: Option<u64>,
+    /// True when the registry confirmed that the allowlisted profile does not exist.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub missing: bool,
 }
 
 impl SubagentCatalogSnapshot {
-    pub fn new(agents: Vec<SubagentCatalogAgent>, limits: SubagentLimits) -> Self {
+    pub fn new(
+        mut agents: Vec<SubagentCatalogAgent>,
+        mut external_agents: Vec<harness::SubagentExternalConfig>,
+        limits: SubagentLimits,
+    ) -> Self {
+        agents.sort_by(|a, b| a.profile_id.cmp(&b.profile_id));
+        external_agents.sort_by(|a, b| a.name.cmp(&b.name));
         Self {
             schema_version: SUBAGENT_CATALOG_SCHEMA_VERSION.to_owned(),
             agents,
+            external_agents,
+            sessions: Vec::new(),
+            more_sessions: false,
             limits,
         }
     }
@@ -278,10 +315,10 @@ pub fn subagent_tool_definition(
 ) -> ToolResult<crate::runtime::FunctionDefinition> {
     let description = match kind {
         SubagentToolKind::Run => {
-            "Run a sub-agent from the sub-agent catalog with a complete brief and return its result when it finishes. Several agent_run calls in one turn run concurrently and return together."
+            "Assign a brief to a new or existing child and return this assignment’s terminal result. Several calls in one turn run concurrently and return together."
         }
-        SubagentToolKind::Spawn => {
-            "Start a sub-agent from the sub-agent catalog with a complete brief and return a promise immediately. Join it later with await (any/all/timeout); cancel closes the child."
+        SubagentToolKind::Delegate => {
+            "Assign a brief to a new or existing child. Returns session_id and a promise immediately. A new child accepts follow-ups once it opens. Await the promise for the result or setup failure."
         }
     };
     let definition = crate::runtime::FunctionDefinition::new(
@@ -296,7 +333,7 @@ pub fn subagent_tool_definition(
             >())
         }
         // The generic workflow completion contract determines the acknowledgement.
-        SubagentToolKind::Spawn => definition,
+        SubagentToolKind::Delegate => definition,
     })
 }
 
@@ -306,18 +343,22 @@ fn agent_call_input_schema() -> Value {
         "properties": {
             "agent": {
                 "type": "string",
-                "description": "Profile id of the sub-agent, from the sub-agent catalog in your context."
+                "description": "Delegate name from the catalog. Choose exactly one of agent (new child) or child_session_id (existing child)."
+            },
+            "child_session_id": {
+                "type": "string",
+                "description": "Session ID of your existing child to receive another assignment."
             },
             "input": {
                 "type": "string",
-                "description": "The complete brief. The sub-agent sees only this text plus its own profile instructions; include everything it needs."
+                "description": "The brief for this assignment. Include context the child needs."
             },
             "label": {
                 "type": "string",
-                "description": "Short human-readable name for this delegation, shown in the sessions tree."
+                "description": "Optional name for a new child, shown in the sessions tree. Omit for follow-ups."
             }
         },
-        "required": ["agent", "input"],
+        "required": ["input"],
         "additionalProperties": false
     })
 }
@@ -366,8 +407,31 @@ mod tests {
     }
 
     #[test]
+    fn exactly_one_target_is_required_and_existing_children_keep_their_labels() {
+        let child = json!({"child_session_id": "child-1", "input": "Review the fix"});
+        assert!(
+            serde_json::from_value::<AgentCallArgs>(child)
+                .unwrap()
+                .validate()
+                .is_ok()
+        );
+        for invalid in [
+            json!({"input": "Review"}),
+            json!({"child_session_id": "child-1", "agent": "reviewer", "input": "Review"}),
+            json!({"child_session_id": "child-1", "label": "rename", "input": "Review"}),
+        ] {
+            assert!(
+                serde_json::from_value::<AgentCallArgs>(invalid)
+                    .unwrap()
+                    .validate()
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn binding_identity_round_trips() {
-        for kind in [SubagentToolKind::Run, SubagentToolKind::Spawn] {
+        for kind in [SubagentToolKind::Run, SubagentToolKind::Delegate] {
             assert_eq!(
                 SubagentToolKind::from_binding(kind.workflow_tool_id(), kind.semantic_type()),
                 Some(kind)

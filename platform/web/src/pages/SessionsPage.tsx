@@ -994,7 +994,7 @@ function SessionListItem({
       // A sub-agent row is marked by its indent and ↳; its lineage is the
       // title's tooltip.
       titleHint={origin
-        ? `Sub-agent of ${origin.parentSessionId} (depth ${origin.depth}, profile ${origin.agent.profileId} rev ${origin.agent.revision})`
+        ? `Sub-agent of ${origin.parentSessionId} (depth ${origin.depth}, ${"external" in origin.agent ? `agent ${origin.agent.external.agentId} on ${origin.agent.external.environmentId}` : `profile ${origin.agent.profileId} rev ${origin.agent.revision}`})`
         : displayName ? undefined : session.id}
       marks={sessionMetaItems({
         session,

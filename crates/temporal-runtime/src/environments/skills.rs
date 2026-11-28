@@ -51,7 +51,10 @@ pub(crate) async fn refresh(
     ))
     .expect("serialize discovery scope");
     let attempt = async {
-        let connection = discovery.connection().await?;
+        let connection = discovery
+            .connection()
+            .await
+            .map_err(|error| error.to_string())?;
         let query = environment_skill_scan_query(
             config,
             Some(connection.cwd.as_str()),

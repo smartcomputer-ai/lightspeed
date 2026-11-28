@@ -85,6 +85,7 @@ export function sessionResourceItems({ resources, handle, universeId, onConfigur
   onConfigure?: () => void;
 }): MetaItem[] {
   const { environments, files, mcp, agents, web, codeMode, timers } = resources;
+  const agentCount = agents ? agents.profiles.length + agents.externalAgents.length : 0;
   const footer = (page?: { to: string; label: string }) => (
     <Footer onConfigure={onConfigure} page={page} />
   );
@@ -167,16 +168,20 @@ export function sessionResourceItems({ resources, handle, universeId, onConfigur
       </MetaDetails>,
     ),
     agents && chip(
-      { key: "agents", icon: ProfileIcon, label: plural(agents.profiles.length, "profile"), muted: agents.profiles.length === 0, title: "Sub-agent profiles" },
+      { key: "agents", icon: ProfileIcon, label: plural(agentCount, "sub-agent"), muted: agentCount === 0, title: "Sub-agents" },
       <MetaDetails>
-        <MetaDetailsHeading title="Sub-agent profiles" description="Profiles the agent may run as sub-agents." />
-        {agents.profiles.length === 0
-          ? <MetaDetailsEmpty>No profiles are listed.</MetaDetailsEmpty>
-          : (
-            <SubAgentProfileRows universeId={universeId} handle={handle} profileIds={agents.profiles} />
-          )}
+        <MetaDetailsHeading title="Sub-agents" description="Delegates available to this session." />
+        {agentCount === 0 && <MetaDetailsEmpty>No sub-agents are listed.</MetaDetailsEmpty>}
+        {agents.profiles.length > 0 && <SubAgentProfileRows universeId={universeId} handle={handle} profileIds={agents.profiles} />}
+        {agents.externalAgents.length > 0 && (
+          <MetaDetailsList label="Environment agents">
+            {agents.externalAgents.map((agent) => (
+              <MetaDetailsRow key={agent.name} primary={agent.name} secondary={`${agent.agentId} on ${agent.environmentId}`} />
+            ))}
+          </MetaDetailsList>
+        )}
         {(agents.maxDepth !== undefined || agents.maxConcurrent !== undefined) && (
-          <MetaDetailsNote>{[agents.maxDepth !== undefined && `Up to ${agents.maxDepth} levels deep`, agents.maxConcurrent !== undefined && `${agents.maxConcurrent} open at once`].filter(Boolean).join(" · ")}.</MetaDetailsNote>
+          <MetaDetailsNote>{[agents.maxDepth !== undefined && `Up to ${agents.maxDepth} levels deep`, agents.maxConcurrent !== undefined && `${agents.maxConcurrent} outstanding assignments`].filter(Boolean).join(" · ")}.</MetaDetailsNote>
         )}
         {footer()}
       </MetaDetails>,

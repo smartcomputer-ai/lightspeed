@@ -5,13 +5,15 @@ pub mod acp;
 
 use crate::session::UncommittedStoredEvent;
 use crate::{
-    Attribution, BlobRef, CodecError, RunSource, RunTerminalNotifyIntent, StoredEvent, SubmissionId,
+    Attribution, BlobRef, CodecError, ContextEntryInput, ContextEntryKey, RunSource,
+    RunTerminalNotifyIntent, StoredEvent, SubmissionId,
 };
 use serde::{Deserialize, Serialize};
 
 pub mod kind {
     pub const PREFIX: &str = "lightspeed.external.";
     pub const OPENED: &str = "lightspeed.external.session.opened";
+    pub const AGENT_MESSAGE_ACCEPTED: &str = "lightspeed.external.agent_message.accepted";
     pub const CLOSED: &str = "lightspeed.external.session.closed";
     pub const INSTANCE_STARTED: &str = "lightspeed.external.instance.started";
     pub const INSTANCE_STOPPED: &str = "lightspeed.external.instance.stopped";
@@ -35,6 +37,7 @@ pub mod kind {
     pub const TRANSCRIPT_ITEM_COMMITTED: &str = "lightspeed.external.transcript.item_committed";
     pub const ALL: &[&str] = &[
         OPENED,
+        AGENT_MESSAGE_ACCEPTED,
         CLOSED,
         INSTANCE_STARTED,
         INSTANCE_STOPPED,
@@ -100,8 +103,47 @@ pub struct ExternalTranscriptItem {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalAgentMessageDispatch {
+    /// Notes through this log sequence were included or explicitly rejected by this dispatch.
+    pub through: u64,
+    pub undeliverable: Vec<u64>,
+    pub deferred: bool,
+    pub max_message_bytes: u64,
+}
+
+impl ExternalAgentMessageDispatch {
+    pub fn warning(&self) -> Option<String> {
+        let mut issues = Vec::new();
+        if !self.undeliverable.is_empty() {
+            let sequences = self
+                .undeliverable
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            issues.push(format!(
+                "Could not deliver agent messages from session events {sequences}. Each exceeds the {}-byte ACP prompt limit.",
+                self.max_message_bytes,
+            ));
+        }
+        if self.deferred {
+            issues.push(
+                "Additional agent messages remain queued for a later explicit prompt.".into(),
+            );
+        }
+        (!issues.is_empty()).then(|| issues.join(" "))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum ExternalEvent {
+    /// A passive note durably accepted for inclusion at a future prompt boundary.
+    #[serde(rename = "lightspeed.external.agent_message.accepted")]
+    AgentMessageAccepted {
+        key: ContextEntryKey,
+        entry: ContextEntryInput,
+    },
     #[serde(rename = "lightspeed.external.transcript.item_committed")]
     TranscriptItemCommitted {
         run_id: u64,
@@ -166,6 +208,9 @@ pub enum ExternalEvent {
         run_id: Option<u64>,
         instance_id: String,
         operation_id: String,
+        /// Notes considered when preparing this prompt.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_messages: Option<ExternalAgentMessageDispatch>,
     },
     #[serde(rename = "lightspeed.external.interaction.requested")]
     InteractionRequested {

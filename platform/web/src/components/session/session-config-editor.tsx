@@ -126,7 +126,7 @@ const featureInfo: Record<
   },
   subagents: {
     title: "Sub-agents",
-    description: "Let the agent run listed profiles as sub-agents (agent_run / agent_spawn) within root-scoped limits.",
+    description: "Let the agent run listed profiles as sub-agents (agent_run / agent_delegate) within root-scoped limits.",
     icon: SubAgentIcon,
   },
   codeMode: {
@@ -345,6 +345,9 @@ export function normalizeSessionConfig(value: unknown): SessionConfig | undefine
     if (name === "subagents") {
       const agents = subagentProfileIds(feature.agents);
       next.agents = agents.map((profileId) => ({ profileId }));
+      if (Array.isArray(feature.externalAgents) && feature.externalAgents.length) {
+        next.externalAgents = feature.externalAgents;
+      }
       for (const key of ["maxDepth", "maxConcurrent", "runTimeoutMs"] as const) {
         const value = parseNumber(numberString(feature[key]));
         if (value !== undefined && value > 0) next[key] = value;
@@ -444,8 +447,9 @@ export function configError(config: SessionConfig | undefined, pinnedApiKind?: s
     }
   }
   const subagents = record(record(config.features).subagents);
-  if ("subagents" in record(config.features) && !subagentProfileIds(subagents.agents).length) {
-    return "Sub-agents require at least one agent profile.";
+  const hasExternalAgents = Array.isArray(subagents.externalAgents) && subagents.externalAgents.length > 0;
+  if ("subagents" in record(config.features) && !subagentProfileIds(subagents.agents).length && !hasExternalAgents) {
+    return "Sub-agents require at least one agent profile or environment agent.";
   }
   const codeError = codeModeError(record(record(config.features).codeMode));
   if (codeError) return codeError;
@@ -1682,7 +1686,7 @@ function SubagentFields({
   const agents = subagentProfileIds(feature.agents);
   const limits = [
     { key: "maxDepth", label: "Max depth", placeholder: "2", hint: "How deep sub-agents may nest below this session." },
-    { key: "maxConcurrent", label: "Max concurrent", placeholder: "8", hint: "Sub-agents running at once under the root. A finished sub-agent frees its slot." },
+    { key: "maxConcurrent", label: "Max concurrent", placeholder: "8", hint: "Outstanding assignments across the session tree. A finished assignment frees its slot." },
     { key: "runTimeoutMs", label: "Run timeout (ms)", placeholder: "No limit", hint: "Optional per-child run deadline. Leave blank for no time limit." },
   ] as const;
   const customLimits = limits.filter((limit) => feature[limit.key] != null).length;

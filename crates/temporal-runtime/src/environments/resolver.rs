@@ -641,6 +641,14 @@ mod tests {
         open(&store, &environment_id, 20).await;
         observe(&store, &environment_id, PowerState::Paused, 21).await;
         assert!(refresh(Some(&unavailable)).await.unwrap().is_none());
+        let paused = resolver.read(&environment_id).await.unwrap();
+        assert!(
+            crate::environments::sources::observe_default_working_directory(
+                &resolver, &gateway, &paused
+            )
+            .await
+            .is_none()
+        );
         assert_eq!(route.counts(), (0, 0, 0));
         observe(&store, &environment_id, PowerState::Running, 22).await;
         let available = entry(refresh(Some(&unavailable)).await.unwrap());
@@ -653,6 +661,12 @@ mod tests {
         // The working directory is proven by the scan's probe root, not by
         // a separate metadata call: one connection, one handshake, one scan.
         assert_eq!(route.counts(), (1, 1, 1));
+        let ready = resolver.read(&environment_id).await.unwrap();
+        let cwd = crate::environments::sources::observe_default_working_directory(
+            &resolver, &gateway, &ready,
+        )
+        .await;
+        assert_eq!(cwd.as_deref(), root.to_str());
         // An unchanged root answers by fingerprint and reuses the cached skills.
         assert!(refresh(Some(&available)).await.unwrap().is_none());
         assert_eq!(route.unchanged_roots.load(SeqCst), 1);
@@ -706,6 +720,19 @@ mod tests {
             ..Default::default()
         };
         let result = refresh_sources(&prompts_only, None).await;
+        let platform_entry = entry(result.platform.commands(None).pop());
+        let mut legacy = platform_entry.clone();
+        legacy.origin = Some(format!("runtime.environment:{environment_id}"));
+        let migrated =
+            crate::environments::sources::PlatformObservation::Observed(platform_entry.clone())
+                .commands(Some(&legacy));
+        assert!(matches!(
+            migrated.as_slice(),
+            [
+                CoreAgentCommand::RemoveContext { .. },
+                CoreAgentCommand::UpsertContext { .. }
+            ]
+        ));
         assert!(result.skill_command.is_none());
         assert!(result.prompt_entries.contains_key(&prompt_key));
         assert_eq!(route.counts(), (before.0 + 1, before.1 + 1, before.2 + 1));
@@ -713,7 +740,10 @@ mod tests {
         let before = route.counts();
         let disabled_feature = harness::EnvironmentsFeature::default();
         let disabled = refresh_sources(&disabled_feature, None).await;
-        assert!(disabled.platform_entry.is_none());
+        assert!(matches!(
+            disabled.platform.commands(Some(&platform_entry)).as_slice(),
+            [CoreAgentCommand::RemoveContext { .. }]
+        ));
         assert!(disabled.skill_command.is_none());
         assert!(disabled.prompt_entries.is_empty());
         assert_eq!(
@@ -724,7 +754,7 @@ mod tests {
         let mut controller_owned = edited.clone();
         controller_owned.origin = Some("controller".into());
         let result = refresh_sources(&feature, Some(&controller_owned)).await;
-        assert!(result.platform_entry.is_some());
+        assert!(result.platform.commands(Some(&platform_entry)).is_empty());
         assert!(result.skill_command.is_none());
         assert!(result.prompt_entries.is_empty());
         assert_eq!(
@@ -733,7 +763,7 @@ mod tests {
             "platform discovery connects without scanning controller-owned sources"
         );
         let result = refresh_sources(&both, Some(&controller_owned)).await;
-        assert!(result.platform_entry.is_some());
+        assert!(result.platform.commands(Some(&platform_entry)).is_empty());
         assert!(result.skill_command.is_none());
         assert!(result.prompt_entries.contains_key(&prompt_key));
         assert_eq!(route.counts(), (before.0 + 2, before.1 + 2, before.2 + 1));
@@ -801,7 +831,10 @@ mod tests {
         route.unsupported.store(true, SeqCst);
         let before = route.counts().2;
         let result = refresh_sources(&feature, Some(&degraded)).await;
-        assert!(result.platform_entry.is_some());
+        assert!(matches!(
+            result.platform.commands(Some(&platform_entry)).as_slice(),
+            [CoreAgentCommand::UpsertContext { .. }]
+        ));
         let unsupported = entry(result.skill_command);
         assert_eq!(route.counts().2, before);
         assert_eq!(
@@ -861,7 +894,7 @@ mod tests {
         let before = route.counts();
         let start = std::time::Instant::now();
         let result = refresh_sources(&both, Some(&available)).await;
-        assert!(result.platform_entry.is_none());
+        assert!(result.platform.commands(Some(&platform_entry)).is_empty());
         let timed_out = entry(result.skill_command);
         assert!(
             start.elapsed() < std::time::Duration::from_secs(6),
@@ -877,6 +910,50 @@ mod tests {
             EnvironmentSkillAvailability::Stale
         );
         assert_eq!(timed_out.content, available.content);
+        observe(&store, &environment_id, PowerState::Paused, 23).await;
+        let before = route.counts();
+        for (access, cwd) in [
+            (harness::EnvironmentAccess::Exec, None),
+            (harness::EnvironmentAccess::Read, Some("/other".to_owned())),
+        ] {
+            let mut changed = feature.clone();
+            changed.environments[0].access = access;
+            changed.environments[0].working_directory = cwd;
+            let result = crate::environments::sources::refresh(
+                &blobs,
+                Some(&resolver),
+                Some(&gateway),
+                &session_id,
+                Some(&changed),
+                Some(&environment_id),
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                result.platform.commands(Some(&platform_entry)).as_slice(),
+                [CoreAgentCommand::RemoveContext { .. }]
+            ));
+        }
+        assert_eq!(
+            route.counts(),
+            before,
+            "checking the changed scope cannot wake the environment"
+        );
+        store
+            .begin_close_environment(BeginCloseEnvironment {
+                environment_id: environment_id.clone(),
+                reason: EnvironmentCloseReason::Requested,
+                at_ms: 24,
+            })
+            .await
+            .unwrap();
+        let closed = refresh_sources(&feature, None).await;
+        assert!(matches!(
+            closed.platform.commands(Some(&platform_entry)).as_slice(),
+            [CoreAgentCommand::RemoveContext { .. }]
+        ));
+        assert_eq!(route.counts(), before);
         task.abort();
     }
 

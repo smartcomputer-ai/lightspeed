@@ -23,7 +23,7 @@ import {
   SONNET,
   ago,
   agentRun,
-  agentSpawn,
+  agentDelegate,
   agoIso,
   at,
   atIso,
@@ -3030,7 +3030,7 @@ function seedImplementer(store: DemoStore, universe: UniverseState): void {
       {
         thinking:
           "**Refill from whole intervals, and only then**\n\nNothing imports the old limiter, so this is a clean file. The invariant that matters is that refill depends on elapsed intervals, not on calls; keep `creditedAt` on the interval boundary so a hot caller sees the same clock as a quiet one. Tests go to test-writer in parallel while I write the docstrings.",
-        tools: [writeFile("src/ratelimit/bucket.ts", RATELIMIT_BUCKET, "TokenBuckets: whole-interval refill, sweep"), agentSpawn(PROFILE.tests, TESTS_BUCKET_TASK, "promise_1")],
+        tools: [writeFile("src/ratelimit/bucket.ts", RATELIMIT_BUCKET, "TokenBuckets: whole-interval refill, sweep"), agentDelegate(PROFILE.tests, TESTS_BUCKET_TASK, "promise_1")],
       },
       {
         tools: [
@@ -3316,7 +3316,7 @@ function seedImplementer(store: DemoStore, universe: UniverseState): void {
         tools: [
           writeFile("src/ratelimit/metrics.ts", RATELIMIT_METRICS, "decisions counter + Retry-After histogram"),
           writeFile("docs/api/limits.md", LIMITS_DOC, "customer-facing: limits, headers, 429"),
-          agentSpawn(PROFILE.tests, TESTS_METRICS_TASK, "promise_1"),
+          agentDelegate(PROFILE.tests, TESTS_METRICS_TASK, "promise_1"),
         ],
       },
       {

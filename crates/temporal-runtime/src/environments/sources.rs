@@ -3,7 +3,7 @@ use crate::{
     environments::gateway::EnvironmentGatewayClientConfig,
     environments::resolver::EnvironmentResolver,
 };
-use environment_client::DataClient;
+use environment_client::{ClientError, DataClient};
 use environment_protocol::{
     data::{
         handshake::InitializeResponse,
@@ -46,7 +46,15 @@ pub(crate) struct Discovery<'a> {
     pub environment_id: Option<&'a EnvironmentId>,
     connection: Option<SourceConnection>,
     // A failed initial platform handshake applies to every source in this refresh.
-    connection_error: Option<String>,
+    connection_error: Option<ObservationError>,
+}
+
+#[derive(Clone, Debug, thiserror::Error)]
+pub(crate) enum ObservationError {
+    #[error("{0}")]
+    Unavailable(String),
+    #[error("{0}")]
+    Invalid(String),
 }
 
 pub(crate) struct SourceConnection {
@@ -85,18 +93,27 @@ impl SourceConnection {
 }
 
 impl Discovery<'_> {
-    pub async fn connection(&mut self) -> Result<&mut SourceConnection, String> {
+    pub async fn connection(&mut self) -> Result<&mut SourceConnection, ObservationError> {
         if let Some(error) = &self.connection_error {
             return Err(error.clone());
         }
         if self.connection.is_none() {
             self.connection = Some(
                 connect(
-                    self.resolver
-                        .ok_or("environment discovery resolver unavailable")?,
-                    self.gateway.ok_or("environment gateway unavailable")?,
-                    self.feature.ok_or("environment feature unavailable")?,
-                    self.environment_id.ok_or("no environment selected")?,
+                    self.resolver.ok_or_else(|| {
+                        ObservationError::Unavailable(
+                            "environment discovery resolver unavailable".into(),
+                        )
+                    })?,
+                    self.gateway.ok_or_else(|| {
+                        ObservationError::Unavailable("environment gateway unavailable".into())
+                    })?,
+                    self.feature.ok_or_else(|| {
+                        ObservationError::Invalid("environment feature unavailable".into())
+                    })?,
+                    self.environment_id.ok_or_else(|| {
+                        ObservationError::Invalid("no environment selected".into())
+                    })?,
                 )
                 .await?,
             );
@@ -119,9 +136,37 @@ impl Discovery<'_> {
 }
 
 pub(crate) struct Publication {
-    pub platform_entry: Option<ContextEntryInput>,
+    pub platform: PlatformObservation,
     pub skill_command: Option<CoreAgentCommand>,
     pub prompt_entries: BTreeMap<ContextEntryKey, ContextEntryInput>,
+}
+
+pub(crate) enum PlatformObservation {
+    Observed(ContextEntryInput),
+    Unavailable { scope: String },
+    Clear,
+}
+
+impl PlatformObservation {
+    pub fn commands(self, current: Option<&ContextEntryInput>) -> Vec<CoreAgentCommand> {
+        let key = temporal_workflow::ACTIVE_ENVIRONMENT_CATALOG_KEY;
+        let mut commands = Vec::new();
+        match self {
+            Self::Observed(entry) => {
+                // Clear every version from a previous scope, including legacy observations
+                // that predate scoped publication. A normal catalog upsert retains them.
+                let stale = current.filter(|old| old.origin != entry.origin);
+                commands.extend(tools::catalog::clear_catalog_command(stale, key));
+                commands.extend(tools::catalog::catalog_publication_command(
+                    current, key, entry,
+                ));
+            }
+            Self::Unavailable { scope }
+                if current.and_then(|entry| entry.origin.as_deref()) == Some(scope.as_str()) => {}
+            _ => commands.extend(tools::catalog::clear_catalog_command(current, key)),
+        }
+        commands
+    }
 }
 
 #[tracing::instrument(skip_all, fields(%session_id, environment_id = ?environment_id))]
@@ -144,42 +189,37 @@ pub(crate) async fn refresh(
         connection_error: None,
     };
     let result = async {
-        let platform_entry =
+        let scope = temporal_workflow::active_environment_platform_origin(feature, environment_id);
+        let platform =
             match tokio::time::timeout(Duration::from_secs(4), discovery.connection()).await {
                 Ok(Ok(connection)) => {
                     let id = environment_id.expect("connected environment");
-                    let snapshot = serde_json::to_vec(&(
-                        id,
-                        &connection.initialized.platform,
-                        &connection.cwd,
-                        &connection.initialized.home_directory,
-                        &connection.initialized.capabilities,
-                    ))
-                    .expect("platform snapshot");
-                    let reference = blobs.put_bytes(snapshot).await?;
-                    let mut entry = tools::catalog::catalog_context_input(
+                    let entry = tools::environment::platform::catalog_entry(
                         blobs,
-                        "Active environment",
-                        tools::environment::platform::describe(
-                            id.as_str(),
-                            &connection.initialized,
-                            &connection.cwd,
-                        ),
-                        reference,
+                        id.as_str(),
+                        &connection.initialized,
+                        scope.expect("connected environment has an attached scope"),
                     )
                     .await?;
-                    entry.origin = Some(format!("runtime.environment:{id}"));
-                    Some(entry)
+                    PlatformObservation::Observed(entry)
                 }
                 failure => {
                     let error = match failure {
                         Ok(Err(error)) => error,
-                        Err(_) => "environment platform discovery timed out".into(),
+                        Err(_) => ObservationError::Unavailable(
+                            "environment platform discovery timed out".into(),
+                        ),
                         Ok(Ok(_)) => unreachable!("successful discovery handled above"),
                     };
                     discovery.discard_connection();
+                    let observation = match (&error, scope) {
+                        (ObservationError::Unavailable(_), Some(scope)) => {
+                            PlatformObservation::Unavailable { scope }
+                        }
+                        _ => PlatformObservation::Clear,
+                    };
                     discovery.connection_error = Some(error);
-                    None
+                    observation
                 }
             };
         let skill_command =
@@ -187,7 +227,7 @@ pub(crate) async fn refresh(
                 .await?;
         let prompt_entries = crate::environments::prompts::refresh(blobs, &mut discovery).await?;
         Ok(Publication {
-            platform_entry,
+            platform,
             skill_command,
             prompt_entries,
         })
@@ -228,39 +268,25 @@ async fn connect(
     gateway: &EnvironmentGatewayClientConfig,
     feature: &EnvironmentsFeature,
     id: &EnvironmentId,
-) -> Result<SourceConnection, String> {
+) -> Result<SourceConnection, ObservationError> {
     let Some(attachment) = feature.attachment(id.as_str()) else {
-        return Err("active environment is not attached to this session".into());
+        return Err(ObservationError::Invalid(
+            "active environment is not attached to this session".into(),
+        ));
     };
     let environment = {
         let _timer = PhaseTimer::new("registry");
-        resolver.read(id).await.map_err(|e| e.to_string())?
+        resolver.read(id).await.map_err(|error| match error {
+            crate::environments::resolver::EnvironmentResolveError::Store(
+                environments::EnvironmentRegistryError::NotFound { .. },
+            ) => ObservationError::Invalid(error.to_string()),
+            _ => ObservationError::Unavailable(error.to_string()),
+        })?
     };
-    // A data route dial wakes a powered-down target, and discovery must
-    // never do that. A usable row whose last observation shows it powered
-    // down (or otherwise not ready) is skipped. The observation can be
-    // stale (providers power targets down on their own clock, and a dial
-    // wakes them without a write), so the dial also asks the gateway to
-    // check the provider first.
-    let now_ms = crate::environments::lifecycle::clock_ms();
-    if environment.use_gate(now_ms) != environments::EnvironmentUse::Use
-        || environment.display_status() != environments::EnvironmentDisplayStatus::Ready
-    {
-        return Err("environment is not accessible; discovery does not wake it".into());
-    }
-    let endpoint = gateway.endpoint_for(resolver.universe_id(), &environment);
+    let (client, initialized) = connect_for_observation(resolver, gateway, &environment).await?;
     let identity =
         serde_json::to_string(&(resolver.universe_id(), environment.environment_id.as_str()))
-            .map_err(|e| e.to_string())?;
-    let (client, initialized) = {
-        let _timer = PhaseTimer::new("connect");
-        DataClient::connect_initialized(
-            &endpoint,
-            gateway.no_wake_connect_options(SOURCE_DISCOVERY_CLIENT),
-        )
-        .await
-        .map_err(|e| e.to_string())?
-    };
+            .expect("source identity is serializable");
     let cwd = match working_directory(
         attachment.working_directory.as_deref(),
         &initialized.default_cwd,
@@ -268,7 +294,7 @@ async fn connect(
         Ok(cwd) => cwd,
         Err(error) => {
             let _ = client.close().await;
-            return Err(error);
+            return Err(ObservationError::Invalid(error));
         }
     };
     Ok(SourceConnection {
@@ -276,6 +302,82 @@ async fn connect(
         initialized,
         cwd,
         identity,
+    })
+}
+
+/// The effective default is a live fact. A status read still succeeds when the
+/// machine is asleep or the handshake cannot complete.
+pub(crate) async fn observe_default_working_directory(
+    resolver: &EnvironmentResolver,
+    gateway: &EnvironmentGatewayClientConfig,
+    environment: &environments::EnvironmentRecord,
+) -> Option<String> {
+    let observe = async {
+        let (client, initialized) = connect_for_observation(resolver, gateway, environment)
+            .await
+            .ok()?;
+        let _ = client.close().await;
+        Some(initialized.default_cwd.to_native())
+    };
+    tokio::time::timeout(Duration::from_secs(4), observe)
+        .await
+        .ok()
+        .flatten()
+}
+
+async fn connect_for_observation(
+    resolver: &EnvironmentResolver,
+    gateway: &EnvironmentGatewayClientConfig,
+    environment: &environments::EnvironmentRecord,
+) -> Result<(DataClient, InitializeResponse), ObservationError> {
+    // A data route dial wakes a powered-down target, and discovery must
+    // never do that. A usable row whose last observation shows it powered
+    // down (or otherwise not ready) is skipped. The observation can be
+    // stale (providers power targets down on their own clock, and a dial
+    // wakes them without a write), so the dial also asks the gateway to
+    // check the provider first.
+    let now_ms = crate::environments::lifecycle::clock_ms();
+    if matches!(
+        environment.state,
+        environments::EnvironmentState::Closing
+            | environments::EnvironmentState::Closed
+            | environments::EnvironmentState::Failed
+    ) {
+        return Err(ObservationError::Invalid(
+            "environment is closing, closed, or failed".into(),
+        ));
+    }
+    if environment.use_gate(now_ms) != environments::EnvironmentUse::Use
+        || environment.display_status() != environments::EnvironmentDisplayStatus::Ready
+    {
+        return Err(ObservationError::Unavailable(
+            "environment is not accessible; discovery does not wake it".into(),
+        ));
+    }
+    let endpoint = gateway.endpoint_for(resolver.universe_id(), environment);
+    let _timer = PhaseTimer::new("connect");
+    DataClient::connect_initialized(
+        &endpoint,
+        gateway.no_wake_connect_options(SOURCE_DISCOVERY_CLIENT),
+    )
+    .await
+    .map_err(|error| match &error {
+        ClientError::VersionMismatch { .. }
+        | ClientError::WrongPlane { .. }
+        | ClientError::UpgradeRejected {
+            status: 401 | 403, ..
+        } => ObservationError::Invalid(error.to_string()),
+        _ if matches!(
+            error.data_route_refusal(),
+            Some(
+                environment_protocol::routes::DataRouteRefusal::Gone {}
+                    | environment_protocol::routes::DataRouteRefusal::Failed { .. }
+            )
+        ) =>
+        {
+            ObservationError::Invalid(error.to_string())
+        }
+        _ => ObservationError::Unavailable(error.to_string()),
     })
 }
 

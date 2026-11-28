@@ -243,13 +243,13 @@ export function agentRun(profileId: string, task: string, output: string): DemoT
   );
 }
 
-/// `agent_spawn`: a sub-agent started for a promise the run joins later.
-export function agentSpawn(profileId: string, task: string, promiseId: string): DemoToolCall {
+/// `agent_delegate`: a sub-agent started for a promise the run joins later.
+export function agentDelegate(profileId: string, task: string, promiseId: string): DemoToolCall {
   return tool(
-    "subagent.spawn",
-    "agent_spawn",
+    "subagent.delegate",
+    "agent_delegate",
     { agent: profileId, input: task },
-    { group: "agent", verb: "Spawn", target: profileId, detail: firstLine(task) },
+    { group: "agent", verb: "Delegate", target: profileId, detail: firstLine(task) },
     JSON.stringify({ promise: promiseId, agent: profileId }),
   );
 }

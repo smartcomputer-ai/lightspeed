@@ -43,6 +43,14 @@ const event = <T extends EventKind["type"]>(
   } as unknown as Extract<EventKind, { type: T }>,
 });
 
+it("shows an external agent note delivery warning once without adding a message for ordinary dispatch", () => {
+  const warning = "One agent note is waiting for a prompt with more room.";
+  const sent = event(1, { type: "externalCommandDispatched" });
+  const deferred = event(2, { type: "externalCommandDispatched", agentMessageWarning: warning });
+  const state = applyEvents(emptyTranscript(), [sent, deferred, deferred], "external");
+  expect(state.entries).toEqual([{ kind: "marker", key: "evt-2", text: warning, tone: "muted" }]);
+});
+
 it.each([undefined, 0, 37])("uses the ACP result duration (%s) when folding committed items", (durationMs) => {
   type Item = Extract<EventKind, { type: "externalTranscriptItemCommitted" }>["item"];
   const committed = (seq: number, item: Omit<Item, "textTruncated">): SessionEvent => ({
@@ -1016,6 +1024,30 @@ describe("session transcript run control", () => {
         { handle: mediaHandleFor(notes), blobRef: notes, mime: "text/markdown", kind: "document", name: "notes.md" },
       ],
     }]);
+  });
+
+  it("groups passive agent notes in the current run and shows idle notes on their own", () => {
+    const note = (id: string) => item(id, { type: "message", role: "user" }, {
+      key: `runtime.agent_message.${id}`,
+      origin: "agent:child",
+      source: { type: "contextEdit" },
+      text: "Message from agent child (run review):\nFound an index.\nDetails follow.",
+    });
+    const input = item("input", { type: "message", role: "user" }, {
+      origin: "agent:child", text: "Review the change", source: { type: "runInput", runId: "r", inputIndex: 0 },
+    });
+    const state = applyEvents(emptyTranscript(), [
+      event(1, { type: "contextEntriesApplied", entries: [note("idle"), input, note("busy")] }),
+    ]);
+    expect(sectionsByRun(state.entries, { runId: "r", label: "working", cancelling: false })).toMatchObject([
+      { kind: "entry", entry: { kind: "agent-note", senderSessionId: "child", text: "Found an index.\nDetails follow." } },
+      { kind: "run", runId: "r", input: { key: "input", role: "user" }, live: true,
+        work: [{ kind: "agent-note", key: "busy", senderSessionId: "child" }] },
+    ]);
+
+    const accepted = event(1, { type: "externalAgentMessageAccepted", entry: note("idle") });
+    const external = applyEvents(emptyTranscript(), [accepted, accepted], "external");
+    expect(external.entries).toEqual([state.entries[0]]);
   });
 
   it("folds steering messages as tagged user entries on their run", () => {

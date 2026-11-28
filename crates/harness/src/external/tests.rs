@@ -41,6 +41,82 @@ fn permission(id: &str) -> ExternalEvent {
     }
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn external_notes_retain_content_and_page_in_order_between_prompt_fences() {
+    let store = InMemorySessionStore::new();
+    let record = store
+        .create_session_with_engine(create("recipient"), SessionEngine::External)
+        .await
+        .unwrap();
+    let note = |key: &str, body: &[u8]| ExternalEvent::AgentMessageAccepted {
+        key: ContextEntryKey::new(key),
+        entry: ContextEntryInput {
+            origin: Some("agent:sender".into()),
+            kind: crate::ContextEntryKind::Message {
+                role: crate::ContextMessageRole::User,
+            },
+            content: crate::ContentRef::text(BlobRef::from_bytes(body)),
+            preview: None,
+            provenance_ref: None,
+            token_estimate: None,
+        },
+    };
+    let first = note("runtime.agent_message.first", b"one")
+        .uncommitted(1)
+        .unwrap();
+    assert_eq!(
+        event_blob_roots(&first.event).unwrap(),
+        [BlobRef::from_bytes(b"one")].into()
+    );
+    let second = note("runtime.agent_message.second", b"two")
+        .uncommitted(2)
+        .unwrap();
+    let result = store
+        .append(AppendSessionEvents {
+            session_id: record.session_id.clone(),
+            expected_head: None,
+            events: vec![
+                opened().uncommitted(0).unwrap(),
+                first,
+                ExternalEvent::InstanceStarted {
+                    instance_id: "i".into(),
+                }
+                .uncommitted(1)
+                .unwrap(),
+                second,
+            ],
+        })
+        .await
+        .unwrap();
+    let window = |after, through| crate::storage::ReadSessionEventRange {
+        session_id: record.session_id.clone(),
+        after: EventSeq::new(after),
+        through: EventSeq::new(through),
+        limit: 1,
+    };
+    assert_eq!(
+        store
+            .read_external_agent_messages(window(0, 4))
+            .await
+            .unwrap(),
+        [result.entries[1].clone()]
+    );
+    assert!(
+        store
+            .read_external_agent_messages(window(2, 3))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .read_external_agent_messages(window(2, 4))
+            .await
+            .unwrap(),
+        [result.entries[3].clone()]
+    );
+}
+
 #[test]
 fn external_codec_checks_kind_version_ranges_and_typed_blob_roots() {
     let blob = BlobRef::from_bytes(b"{\"jsonrpc\":\"2.0\"}\n");

@@ -1,6 +1,6 @@
 import { useEffect, type ReactNode } from "react";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
-import { api, type SessionListPage, type SessionOrigin, type SessionSummary, type SessionView } from "@/api";
+import { api, subagentName, type SessionListPage, type SessionOrigin, type SessionSummary, type SessionView } from "@/api";
 import { sessionDotState } from "@/components/activity-dot";
 import { botColor } from "@/components/bot/face";
 import { relativeTime } from "@/components/bot/status";
@@ -231,7 +231,7 @@ function lineageFacts(session: Pick<SessionSummary, "activity" | "lifecycleStatu
   return {
     tone: state.tone,
     closed,
-    facts: [session.origin?.agent?.profileId, state.label ?? (closed ? "Closed" : "Idle"), ago(session.updatedAtMs)],
+    facts: [session.origin ? subagentName(session.origin.agent) : undefined, state.label ?? (closed ? "Closed" : "Idle"), ago(session.updatedAtMs)],
   };
 }
 

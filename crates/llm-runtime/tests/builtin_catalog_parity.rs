@@ -37,6 +37,7 @@ fn config(case: &str, api: &ProviderApiKind) -> ToolsetConfig {
             }
         }
         "workflow" => {
+            config.agent_message = true;
             config.concurrency.enabled = true;
             config.concurrency.timer = true;
         }
@@ -49,7 +50,7 @@ fn registered(case: &str, api: &ProviderApiKind) -> Vec<ToolSpec> {
     let mut registered =
         tools::toolset::register_toolset(&config(case, api)).expect("registrations");
     if case == "workflow" {
-        for id in ["subagent.run", "subagent.spawn"] {
+        for id in ["subagent.run", "subagent.delegate"] {
             let tool = tools::definitions::register(
                 id,
                 Default::default(),

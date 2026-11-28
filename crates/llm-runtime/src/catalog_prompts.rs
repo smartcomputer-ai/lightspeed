@@ -11,8 +11,8 @@ use harness::{BlobRef, ContextEntry, ContextEntryKind, storage::BlobStore};
 use crate::error::LlmAdapterResult;
 
 /// Line prepended to a catalog that supersedes an earlier version. It makes no
-/// claim about where that version is: compaction and the per-key cap can both
-/// remove it while this entry keeps its `supersedes` id.
+/// claim about where that version is: compaction can remove the predecessor
+/// while this entry keeps its `supersedes` id.
 pub(crate) const CATALOG_UPDATE_HEADER: &str =
     "Updated catalog — this version supersedes any earlier version of this catalog; use this one.";
 

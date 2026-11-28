@@ -99,7 +99,7 @@ pub(super) async fn begin(
     )
     .await?;
     let command = s.driver.initialize().map_err(generation_error)?;
-    send(ctx, args, s, command, None).await
+    send(ctx, args, s, command, None, None).await
 }
 
 pub(super) async fn send(
@@ -108,7 +108,9 @@ pub(super) async fn send(
     s: &mut Snapshot,
     command: AcpCommand,
     prompt: Option<RunSource>,
+    agent_messages: Option<harness::external::ExternalAgentMessageDispatch>,
 ) -> anyhow::Result<()> {
+    let through = agent_messages.as_ref().map(|notes| notes.through);
     append(
         ctx,
         args,
@@ -116,6 +118,7 @@ pub(super) async fn send(
         vec![ExternalEvent::CommandDispatched {
             run_id: s.active.as_ref().map(|r| r.id),
             operation_id: command.operation_id.clone(),
+            agent_messages,
             instance_id: s
                 .instance
                 .clone()
@@ -123,18 +126,53 @@ pub(super) async fn send(
         }],
     )
     .await?;
+    // A pipe failure can leave execution uncertain. A later run must not blindly replay
+    // notes from an attempted prompt into the same restored harness conversation.
+    if let Some(through) = through {
+        s.dispatched_agent_message = through;
+    }
     transport(ctx, args, s, Operation::Send { command, prompt }).await
 }
 
 async fn prompt(ctx: &Context, args: &ExternalSessionArgs, s: &mut Snapshot) -> anyhow::Result<()> {
     let run = s
         .active
-        .as_mut()
+        .as_ref()
         .ok_or_else(|| anyhow::anyhow!("external prompt without an active run"))?;
-    let source = run.source.clone();
+    let mut source = run.source.clone();
     let command = s.driver.prompt("").map_err(generation_error)?;
-    run.prompted = true;
-    send(ctx, args, s, command, Some(source)).await
+    let mut dispatch = None;
+    if s.last_agent_message > s.dispatched_agent_message {
+        let request = crate::ExternalPromptNotesRequest {
+            session_id: args.session_id.clone(),
+            environment_id: args.environment_id.clone(),
+            after: s.dispatched_agent_message,
+            through: s.last_agent_message,
+            command: command.clone(),
+            source: source.clone(),
+        };
+        let prepared = ctx
+            .execute_activity(
+                WorkflowActivities::external_session_prompt_notes,
+                request,
+                crate::recovery_poll_activity_options(),
+            )
+            .await
+            .map_err(|e| generation_error(super::super::session::activity_failure_message(&e)))?;
+        let RunSource::Input { input } = &mut source;
+        let mut entries = prepared.entries;
+        entries.append(input);
+        *input = entries;
+        if let Some(warning) = prepared.dispatch.warning() {
+            s.warning = Some(warning);
+        }
+        dispatch = Some(prepared.dispatch);
+    }
+    s.active
+        .as_mut()
+        .expect("active run checked above")
+        .prompted = true;
+    send(ctx, args, s, command, Some(source), dispatch).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -279,7 +317,7 @@ pub(super) async fn poll(
                     .driver
                     .open(&s.cwd, s.conversation.as_deref())
                     .map_err(generation_error)?;
-                send(ctx, args, s, command, None).await?;
+                send(ctx, args, s, command, None, None).await?;
             }
             AcpFact::Authenticated => {
                 s.restoring = s.conversation.is_some();
@@ -287,7 +325,7 @@ pub(super) async fn poll(
                     .driver
                     .open(&s.cwd, s.conversation.as_deref())
                     .map_err(generation_error)?;
-                send(ctx, args, s, command, None).await?;
+                send(ctx, args, s, command, None, None).await?;
             }
             AcpFact::ConversationBound {
                 session_id,
@@ -371,7 +409,7 @@ pub(super) async fn poll(
         }
     }
     for command in result.commands {
-        send(ctx, args, s, command, None).await?;
+        send(ctx, args, s, command, None, None).await?;
     }
     if let Some(reason) = result.lost {
         return Err(generation_error(reason));

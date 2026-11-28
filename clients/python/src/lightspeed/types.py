@@ -2019,10 +2019,8 @@ class InputItemCatalog(TypedDict):
     A client-owned catalog document: what the model may pick from (a
     directory, a roster, a menu), rendered by the client as text. Accepted
     only by `session/context/append` under a client key; run input rejects
-    it. A changed catalog supersedes the earlier version instead of
-    replacing it, so the earlier version stays rendered and the provider
-    prefix cache holds; superseded versions are dropped at the next
-    context rewrite or beyond a per-key cap.
+    it. Each changed version appends to the model's history. Earlier
+    versions keep their positions until compaction covers them.
     """
 
     text: str
@@ -2946,6 +2944,10 @@ class SessionEventKindViewExternalConversationBound(TypedDict):
 
 
 class SessionEventKindViewExternalCommandDispatched(TypedDict):
+    agentMessageWarning: NotRequired[str | None]
+    """
+    Passive agent notes omitted from this prompt due to its delivery limits.
+    """
     instanceId: str
     operationId: str
     type: Literal['externalCommandDispatched']
@@ -3663,9 +3665,10 @@ class SkillLocationView(TypedDict):
     skillDocPath: str
 
 
-class SubagentAgentPin(TypedDict):
+class SubagentAgentPin1(TypedDict):
     """
-    The profile a sub-agent was spawned from, pinned at its revision.
+    The delegate selected when the child was created. Native children pin a
+    profile revision. External children pin the named environment agent.
     """
 
     profileId: ProfileId
@@ -3674,6 +3677,19 @@ class SubagentAgentPin(TypedDict):
 
 class SubagentAgentRef(TypedDict):
     profileId: ProfileId
+
+
+class SubagentExternalGrant(TypedDict):
+    """
+    An operator-selected agent advertised by a concrete environment.
+    """
+
+    agentId: str
+    environmentId: str
+    name: ProfileId
+    """
+    Stable name in the parent's delegate catalog, unique across both engines.
+    """
 
 
 class SubagentLimitsView(TypedDict):
@@ -3687,21 +3703,22 @@ class SubagentLimitsView(TypedDict):
 
 class SubagentsFeature(TypedDict):
     """
-    Grants sub-agent delegation: `agent_run` (joined, result inline) and
-    `agent_spawn` (promise, joined with `await`) over the listed agent
-    profiles. Limits are root-scoped and attenuating: every descendant of a
-    root session counts against the root, and a nested grant can narrow but
-    never widen the limits pinned on its origin.
+    Grants `agent_run` and `agent_delegate` over the listed profiles and
+    environment agents. Every outstanding assignment counts against the root
+    session's concurrency limit. Nested grants can further narrow the limits.
     """
 
-    agents: list[SubagentAgentRef]
+    agents: NotRequired[list[SubagentAgentRef]]
     """
-    The agent menu. Every id must name an existing profile; the model
-    picks by id and reads descriptions from the sub-agent catalog.
+    Native delegates available by profile ID.
+    """
+    externalAgents: NotRequired[list[SubagentExternalGrant]]
+    """
+    Named environment agents available for delegation.
     """
     maxConcurrent: NotRequired[int]
     """
-    Open sessions under the root at any time, excluding the root.
+    Maximum outstanding assignments across the delegation tree.
     """
     maxDepth: NotRequired[int]
     """
@@ -5976,116 +5993,8 @@ class SessionJobStartedView(TypedDict):
     status: SessionJobStatusView
 
 
-class SessionOriginView(TypedDict):
-    """
-    Typed provenance of a delegated (sub-agent) session: who created it,
-    under which root, at what depth, and the effective limits it was spawned
-    with. Provenance, never ownership — the child is an ordinary session.
-    """
-
-    agent: SubagentAgentPin
-    depth: int
-    """
-    Absolute depth from the root; a root's direct child is 1.
-    """
-    invocationId: str
-    """
-    The workflow-tool invocation that created the child.
-    """
-    kind: SessionOriginKind
-    limits: SubagentLimitsView
-    parentRunId: str
-    parentSessionId: str
-    rootSessionId: str
-    """
-    Nearest ancestor without an origin; root-scoped limits count every
-    session naming this root.
-    """
-
-
 class SessionShareResponse(TypedDict):
     access: ResourceAccessSummary
-
-
-class SessionSummaryView(TypedDict):
-    """
-    Display fields materialized with the session log.
-    """
-
-    access: ResourceAccessSummary
-    """
-    The audience of the session's root: whether it is shared with the
-    universe, and who created it.
-    """
-    activeEnvironmentId: NotRequired[str | None]
-    """
-    Environment selected by the session event log.
-    """
-    activity: SessionActivity
-    """
-    What the session is doing now: idle, working on a run, or waiting for
-    an approval.
-    """
-    activityPhase: NotRequired[str | None]
-    """
-    Open vocabulary: awaiting while a run is parked on promises. Approval waiting remains in activity.
-    """
-    activitySinceMs: NotRequired[int | None]
-    """
-    When the current non-idle activity or phase began; absent while idle.
-    """
-    attachments: NotRequired[SessionAttachmentsView]
-    """
-    Attached catalog resource ids, grouped by kind.
-    """
-    closedAtMs: NotRequired[int | None]
-    createdAtMs: int
-    displayName: NotRequired[str | None]
-    engine: NotRequired[SessionEngine]
-    executionFailure: NotRequired[SessionExecutionFailureView | None]
-    """
-    Last observed stopped workflow execution, cleared on recovery.
-    """
-    id: str
-    lastMessageAtMs: NotRequired[int | None]
-    """
-    Observation time when the preview message entered the event log.
-    """
-    lastMessageOrigin: NotRequired[str | None]
-    """
-    Application-supplied display provenance of the preview message; not authenticated identity.
-    """
-    lastMessagePreview: NotRequired[str | None]
-    """
-    Latest nonempty user or assistant message reduced to one plain line of at most 200 Unicode characters.
-    """
-    lastMessageRole: NotRequired[ContextMessageRoleView | None]
-    """
-    Role of the message represented by lastMessagePreview.
-    """
-    lastRun: NotRequired[SessionLastRunView | None]
-    """
-    Most recent terminal run, independent of the current activity.
-    """
-    lifecycleControlled: bool
-    """
-    True only when the session's integration names a lifecycle controller.
-    """
-    lifecycleStatus: SessionLifecycleStatus
-    metadata: NotRequired[dict[str, str]]
-    """
-    Descriptive key/value metadata; empty when none was set.
-    """
-    origin: NotRequired[SessionOriginView | None]
-    """
-    Sub-agent lineage; absent for root sessions.
-    """
-    retention: SessionRetentionView
-    revision: NotRequired[int]
-    """
-    Monotonic revision of visible summary fields; log-only appends do not advance it.
-    """
-    updatedAtMs: int
 
 
 class SkillListItem(TypedDict):
@@ -6098,6 +6007,22 @@ class SkillListItem(TypedDict):
     name: str
     shortDescription: NotRequired[str | None]
     skillId: str
+
+
+class SubagentAgentPin2(TypedDict):
+    """
+    The delegate selected when the child was created. Native children pin a
+    profile revision. External children pin the named environment agent.
+    """
+
+    external: SubagentExternalGrant
+
+
+SubagentAgentPin: TypeAlias = SubagentAgentPin1 | SubagentAgentPin2
+"""
+The delegate selected when the child was created. Native children pin a
+profile revision. External children pin the named environment agent.
+"""
 
 
 class ToolCallView(TypedDict):
@@ -6300,15 +6225,6 @@ class WorkflowToolDefinitionInput(TypedDict):
     The workflow-tool namespace: what invocations and bindings are keyed on. The
     registry identity the model sees through `activeTools` is `tool.name`.
     """
-
-
-class Params(TypedDict):
-    session: SessionSummaryView
-
-
-class AgentNotificationSessionChanged(TypedDict):
-    method: Literal['session/changed']
-    params: Params
 
 
 class Params4(TypedDict):
@@ -6525,20 +6441,6 @@ class BotReadResponse(TypedDict):
     """
     bot: BotView
     status: NotRequired[BotListStatus]
-
-
-class BotStateView(TypedDict):
-    controller: NotRequired[BotControllerSnapshot | None]
-    """
-    Absent when the controller workflow is not running (a bot that never
-    received an event, or a closed bot whose workflow completed).
-    """
-    sessions: NotRequired[list[SessionSummaryView]]
-    """
-    The bot's sessions and their sub-agents, most recently updated
-    first, each with what it is doing now. Bounded at 2,000 sessions;
-    the least recently updated fall off a larger tree.
-    """
 
 
 class BotTriggerDeleteResponse(TypedDict):
@@ -7085,11 +6987,6 @@ class SessionConfigPutParams(TypedDict):
     sessionId: str
 
 
-class SessionDeleteResponse(TypedDict):
-    deletedSessionCount: int
-    session: SessionSummaryView
-
-
 class SessionDraftChangePut(TypedDict):
     item: SessionDraftItemView
     type: Literal['put']
@@ -7098,6 +6995,15 @@ class SessionDraftChangePut(TypedDict):
 SessionDraftChange: TypeAlias = (
     SessionDraftChangePut | SessionDraftChangeAppend | SessionDraftChangeRemove
 )
+
+
+class SessionEventKindViewExternalAgentMessageAccepted(TypedDict):
+    """
+    A passive agent note recorded for a future prompt in this external session.
+    """
+
+    entry: ContextEntryView
+    type: Literal['externalAgentMessageAccepted']
 
 
 class SessionEventKindViewRunAccepted(TypedDict):
@@ -7151,7 +7057,8 @@ class SessionEventKindViewContextKeyPrefixReplaced(TypedDict):
 
 
 SessionEventKindView: TypeAlias = (
-    SessionEventKindViewExternalTranscriptItemCommitted
+    SessionEventKindViewExternalAgentMessageAccepted
+    | SessionEventKindViewExternalTranscriptItemCommitted
     | SessionEventKindViewExternalSessionOpened
     | SessionEventKindViewExternalUpdatesImported
     | SessionEventKindViewExternalInstanceStarted
@@ -7289,25 +7196,112 @@ SessionFollowNotification: TypeAlias = (
 )
 
 
-class SessionListResponse(TypedDict):
-    nextCursor: NotRequired[str | None]
+class SessionOriginView(TypedDict):
     """
-    Present when more sessions exist past this page. Ordering is most
-    recently updated first; pages can drift under concurrent activity.
+    Typed provenance of a delegated (sub-agent) session: who created it,
+    under which root, at what depth, and the effective limits it was spawned
+    with. Provenance, never ownership — the child is an ordinary session.
     """
-    sessions: NotRequired[list[SessionSummaryView]]
+
+    agent: SubagentAgentPin
+    depth: int
+    """
+    Absolute depth from the root; a root's direct child is 1.
+    """
+    invocationId: str
+    """
+    The workflow-tool invocation that created the child.
+    """
+    kind: SessionOriginKind
+    limits: SubagentLimitsView
+    parentRunId: str
+    parentSessionId: str
+    rootSessionId: str
+    """
+    Nearest ancestor without an origin; root-scoped limits count every
+    session naming this root.
+    """
 
 
-class SessionMetadataPutResponse(TypedDict):
-    session: SessionSummaryView
+class SessionSummaryView(TypedDict):
+    """
+    Display fields materialized with the session log.
+    """
 
-
-class SessionRenameResponse(TypedDict):
-    session: SessionSummaryView
-
-
-class SessionRetentionPutResponse(TypedDict):
-    session: SessionSummaryView
+    access: ResourceAccessSummary
+    """
+    The audience of the session's root: whether it is shared with the
+    universe, and who created it.
+    """
+    activeEnvironmentId: NotRequired[str | None]
+    """
+    Environment selected by the session event log.
+    """
+    activity: SessionActivity
+    """
+    What the session is doing now: idle, working on a run, or waiting for
+    an approval.
+    """
+    activityPhase: NotRequired[str | None]
+    """
+    Open vocabulary: awaiting while a run is parked on promises. Approval waiting remains in activity.
+    """
+    activitySinceMs: NotRequired[int | None]
+    """
+    When the current non-idle activity or phase began; absent while idle.
+    """
+    attachments: NotRequired[SessionAttachmentsView]
+    """
+    Attached catalog resource ids, grouped by kind.
+    """
+    closedAtMs: NotRequired[int | None]
+    createdAtMs: int
+    displayName: NotRequired[str | None]
+    engine: NotRequired[SessionEngine]
+    executionFailure: NotRequired[SessionExecutionFailureView | None]
+    """
+    Last observed stopped workflow execution, cleared on recovery.
+    """
+    id: str
+    lastMessageAtMs: NotRequired[int | None]
+    """
+    Observation time when the preview message entered the event log.
+    """
+    lastMessageOrigin: NotRequired[str | None]
+    """
+    Application-supplied display provenance of the preview message; not authenticated identity.
+    """
+    lastMessagePreview: NotRequired[str | None]
+    """
+    Latest nonempty user or assistant message reduced to one plain line of at most 200 Unicode characters.
+    """
+    lastMessageRole: NotRequired[ContextMessageRoleView | None]
+    """
+    Role of the message represented by lastMessagePreview.
+    """
+    lastRun: NotRequired[SessionLastRunView | None]
+    """
+    Most recent terminal run, independent of the current activity.
+    """
+    lifecycleControlled: bool
+    """
+    True only when the session's integration names a lifecycle controller.
+    """
+    lifecycleStatus: SessionLifecycleStatus
+    metadata: NotRequired[dict[str, str]]
+    """
+    Descriptive key/value metadata; empty when none was set.
+    """
+    origin: NotRequired[SessionOriginView | None]
+    """
+    Sub-agent lineage; absent for root sessions.
+    """
+    retention: SessionRetentionView
+    revision: NotRequired[int]
+    """
+    Monotonic revision of visible summary fields; log-only appends do not advance it.
+    """
+    updatedAtMs: int
 
 
 class SkillCatalogView(TypedDict):
@@ -7341,6 +7335,15 @@ class WorkflowToolDeclarationInput(TypedDict):
     completion: WorkflowToolCompletionInput
     definition: WorkflowToolDefinitionInput
     target: WorkflowToolTargetInput
+
+
+class Params(TypedDict):
+    session: SessionSummaryView
+
+
+class AgentNotificationSessionChanged(TypedDict):
+    method: Literal['session/changed']
+    params: Params
 
 
 class Params2(TypedDict):
@@ -7408,8 +7411,18 @@ class AgentProfileInput(TypedDict):
     """
 
 
-class BotStateReadResponse(TypedDict):
-    state: BotStateView
+class BotStateView(TypedDict):
+    controller: NotRequired[BotControllerSnapshot | None]
+    """
+    Absent when the controller workflow is not running (a bot that never
+    received an event, or a closed bot whose workflow completed).
+    """
+    sessions: NotRequired[list[SessionSummaryView]]
+    """
+    The bot's sessions and their sub-agents, most recently updated
+    first, each with what it is doing now. Bounded at 2,000 sessions;
+    the least recently updated fall off a larger tree.
+    """
 
 
 class ContextAppendResult(TypedDict):
@@ -7568,10 +7581,36 @@ class RunView(TypedDict):
     """
 
 
+class SessionDeleteResponse(TypedDict):
+    deletedSessionCount: int
+    session: SessionSummaryView
+
+
 class SessionIntegrationInput(TypedDict):
     lifecycleController: NotRequired[WorkflowEndpointInput | None]
     tools: list[WorkflowToolDeclarationInput]
     version: int
+
+
+class SessionListResponse(TypedDict):
+    nextCursor: NotRequired[str | None]
+    """
+    Present when more sessions exist past this page. Ordering is most
+    recently updated first; pages can drift under concurrent activity.
+    """
+    sessions: NotRequired[list[SessionSummaryView]]
+
+
+class SessionMetadataPutResponse(TypedDict):
+    session: SessionSummaryView
+
+
+class SessionRenameResponse(TypedDict):
+    session: SessionSummaryView
+
+
+class SessionRetentionPutResponse(TypedDict):
+    session: SessionSummaryView
 
 
 class SessionStartParams(TypedDict):
@@ -7686,6 +7725,10 @@ class SessionView(TypedDict):
     retention: SessionRetentionView
     runs: NotRequired[list[RunSummaryView]]
     updatedAtMs: int
+
+
+class BotStateReadResponse(TypedDict):
+    state: BotStateView
 
 
 class ContextAppendResponse(TypedDict):

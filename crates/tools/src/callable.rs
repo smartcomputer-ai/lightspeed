@@ -119,6 +119,7 @@ pub async fn resolve_workflow(
         callable.definition.output_schema = workflow_result_schema(
             blobs,
             &workflow.into(),
+            &workflow.definition.tool.id,
             matches!(workflow.definition.tool.kind, ToolKind::Function(_)),
             callable.definition.output_schema,
         )
@@ -133,6 +134,7 @@ pub async fn resolve_workflow(
 pub async fn workflow_result_schema(
     blobs: &dyn BlobStore,
     contract: &harness::WorkflowToolResultContract,
+    tool_id: &harness::ToolId,
     authored_function: bool,
     declared_schema: Option<Value>,
 ) -> Result<Option<Value>, CatalogError> {
@@ -149,10 +151,22 @@ pub async fn workflow_result_schema(
                 None => None,
             }
         }
-        completion => crate::workflow_tool::acknowledgement_result_schema(
-            completion,
-            contract.starts_workflow,
-        ),
+        completion => {
+            let mut schema = crate::workflow_tool::acknowledgement_result_schema(
+                completion,
+                contract.starts_workflow,
+            );
+            if tool_id.as_str() == crate::subagents::AGENT_DELEGATE_TOOL_ID
+                && let Some(schema) = &mut schema
+            {
+                schema["properties"]["session_id"] = serde_json::json!({ "type": "string" });
+                schema["required"]
+                    .as_array_mut()
+                    .expect("object acknowledgement")
+                    .push(serde_json::json!("session_id"));
+            }
+            schema
+        }
     })
 }
 

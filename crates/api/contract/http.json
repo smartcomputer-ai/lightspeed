@@ -39496,7 +39496,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "A client-owned catalog document: what the model may pick from (a\ndirectory, a roster, a menu), rendered by the client as text. Accepted\nonly by `session/context/append` under a client key; run input rejects\nit. A changed catalog supersedes the earlier version instead of\nreplacing it, so the earlier version stays rendered and the provider\nprefix cache holds; superseded versions are dropped at the next\ncontext rewrite or beyond a per-key cap.",
+          "description": "A client-owned catalog document: what the model may pick from (a\ndirectory, a roster, a menu), rendered by the client as text. Accepted\nonly by `session/context/append` under a client key; run input rejects\nit. Each changed version appends to the model's history. Earlier\nversions keep their positions until compaction covers them.",
           "properties": {
             "text": {
               "description": "The catalog body, plain text or Markdown.",
@@ -42609,6 +42609,24 @@
       "oneOf": [
         {
           "additionalProperties": false,
+          "description": "A passive agent note recorded for a future prompt in this external session.",
+          "properties": {
+            "entry": {
+              "$ref": "#/schemas/ContextEntryView"
+            },
+            "type": {
+              "const": "externalAgentMessageAccepted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "entry"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "properties": {
             "item": {
               "$ref": "#/schemas/ExternalTranscriptItemView"
@@ -42816,6 +42834,13 @@
         {
           "additionalProperties": false,
           "properties": {
+            "agentMessageWarning": {
+              "description": "Passive agent notes omitted from this prompt due to its delivery limits.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "instanceId": {
               "type": "string"
             },
@@ -46303,23 +46328,39 @@
       "type": "object"
     },
     "SubagentAgentPin": {
-      "additionalProperties": false,
-      "description": "The profile a sub-agent was spawned from, pinned at its revision.",
-      "properties": {
-        "profileId": {
-          "$ref": "#/schemas/ProfileId"
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "profileId": {
+              "$ref": "#/schemas/ProfileId"
+            },
+            "revision": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "profileId",
+            "revision"
+          ],
+          "type": "object"
         },
-        "revision": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
+        {
+          "additionalProperties": false,
+          "properties": {
+            "external": {
+              "$ref": "#/schemas/SubagentExternalGrant"
+            }
+          },
+          "required": [
+            "external"
+          ],
+          "type": "object"
         }
-      },
-      "required": [
-        "profileId",
-        "revision"
       ],
-      "type": "object"
+      "description": "The delegate selected when the child was created. Native children pin a\nprofile revision. External children pin the named environment agent."
     },
     "SubagentAgentRef": {
       "additionalProperties": false,
@@ -46330,6 +46371,28 @@
       },
       "required": [
         "profileId"
+      ],
+      "type": "object"
+    },
+    "SubagentExternalGrant": {
+      "additionalProperties": false,
+      "description": "An operator-selected agent advertised by a concrete environment.",
+      "properties": {
+        "agentId": {
+          "type": "string"
+        },
+        "environmentId": {
+          "type": "string"
+        },
+        "name": {
+          "$ref": "#/schemas/ProfileId",
+          "description": "Stable name in the parent's delegate catalog, unique across both engines."
+        }
+      },
+      "required": [
+        "name",
+        "environmentId",
+        "agentId"
       ],
       "type": "object"
     },
@@ -46364,18 +46427,26 @@
     },
     "SubagentsFeature": {
       "additionalProperties": false,
-      "description": "Grants sub-agent delegation: `agent_run` (joined, result inline) and\n`agent_spawn` (promise, joined with `await`) over the listed agent\nprofiles. Limits are root-scoped and attenuating: every descendant of a\nroot session counts against the root, and a nested grant can narrow but\nnever widen the limits pinned on its origin.",
+      "description": "Grants `agent_run` and `agent_delegate` over the listed profiles and\nenvironment agents. Every outstanding assignment counts against the root\nsession's concurrency limit. Nested grants can further narrow the limits.",
       "properties": {
         "agents": {
-          "description": "The agent menu. Every id must name an existing profile; the model\npicks by id and reads descriptions from the sub-agent catalog.",
+          "default": [],
+          "description": "Native delegates available by profile ID.",
           "items": {
             "$ref": "#/schemas/SubagentAgentRef"
           },
           "type": "array"
         },
+        "externalAgents": {
+          "description": "Named environment agents available for delegation.",
+          "items": {
+            "$ref": "#/schemas/SubagentExternalGrant"
+          },
+          "type": "array"
+        },
         "maxConcurrent": {
           "default": 8,
-          "description": "Open sessions under the root at any time, excluding the root.",
+          "description": "Maximum outstanding assignments across the delegation tree.",
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
@@ -46403,9 +46474,6 @@
           "type": "integer"
         }
       },
-      "required": [
-        "agents"
-      ],
       "type": "object"
     },
     "TimersFeature": {

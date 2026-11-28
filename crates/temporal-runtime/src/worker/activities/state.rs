@@ -70,6 +70,7 @@ pub struct ToolActivityDeps {
 
 #[derive(Clone)]
 pub struct RuntimeProjectionActivityDeps {
+    pub(super) sessions: Arc<dyn SessionStore>,
     pub(super) environment_resolver: Option<crate::environments::resolver::EnvironmentResolver>,
     pub(super) environment_gateway: Option<EnvironmentGatewayClientConfig>,
     pub(super) blobs: Arc<dyn BlobStore>,
@@ -189,6 +190,7 @@ impl ActivityState {
         workspace_store: Arc<dyn VfsWorkspaceStore>,
     ) -> Self {
         self.runtime_projection = Some(RuntimeProjectionActivityDeps {
+            sessions: self.storage.sessions.clone(),
             environment_resolver: None,
             environment_gateway: None,
             blobs: self.storage.blobs.clone(),
@@ -217,6 +219,9 @@ impl ActivityState {
     }
 
     pub fn with_subagent_runtime(mut self, runtime: Arc<dyn SubagentChildRuntime>) -> Self {
+        if let Some(hosted) = &mut self.tools.hosted {
+            Arc::make_mut(hosted).subagent_runtime = Some(runtime.clone());
+        }
         self.subagents = Some(SubagentActivityDeps {
             service: SubagentService::new(
                 self.storage.sessions.clone(),
@@ -289,7 +294,10 @@ impl ActivityState {
 
     /// Register the hosted runtime so per-call activities can distinguish a
     /// not-ready environment and wait for readiness.
-    pub fn with_hosted_tools(mut self, hosted: Arc<SessionTools>) -> Self {
+    pub fn with_hosted_tools(mut self, mut hosted: Arc<SessionTools>) -> Self {
+        if let Some(subagents) = &self.subagents {
+            Arc::make_mut(&mut hosted).subagent_runtime = Some(subagents.service.runtime.clone());
+        }
         self.tools.hosted = Some(hosted);
         self
     }

@@ -77,11 +77,20 @@ pub(super) async fn open(
 ) -> Result<ExternalOpenResult, ActivityError> {
     let args = request.args;
     let store = &state.storage().sessions;
-    if let Some(record) = store
+    let record = store
         .load_session(&args.session_id)
         .await
-        .map_err(session_store_failure)?
+        .map_err(session_store_failure)?;
+    if let Some(parent) = &args.parent_session_id
+        && !record.as_ref().and_then(|row| row.origin.as_ref()).is_some_and(|origin| {
+            origin.parent_session_id == *parent && matches!(&origin.agent,
+                harness::storage::SubagentOriginAgent::External { external }
+                    if external.environment_id == args.environment_id.as_str() && external.agent_id == args.agent_id)
+        })
     {
+        return Err(invalid(anyhow::anyhow!("external child reservation is missing or has a different binding")));
+    }
+    if let Some(record) = record {
         if record.engine != SessionEngine::External {
             return Err(invalid(anyhow::anyhow!(
                 "session belongs to a different engine"
@@ -127,32 +136,34 @@ pub(super) async fn open(
         .working_directory
         .unwrap_or_else(|| client.initialize_response().default_cwd.as_str().to_owned());
     EnvironmentPath::new(&cwd).map_err(invalid)?;
-    match store
-        .create_session_with_engine(
-            CreateSession {
-                session_id: args.session_id.clone(),
-                display_name: args.display_name,
-                metadata: args.metadata,
-                origin: None,
-                delete_after_close_ms: args.delete_after_close_ms,
-                created_at_ms: request.observed_at_ms,
-            },
-            SessionEngine::External,
-        )
-        .await
-    {
-        Ok(_) => {}
-        Err(SessionStoreError::SessionAlreadyExists { .. }) => {
-            if !store
-                .load_session(&args.session_id)
-                .await
-                .map_err(session_store_failure)?
-                .is_some_and(|r| r.engine == SessionEngine::External)
-            {
-                return Err(invalid(anyhow::anyhow!("session engine conflict")));
+    if args.parent_session_id.is_none() {
+        match store
+            .create_session_with_engine(
+                CreateSession {
+                    session_id: args.session_id.clone(),
+                    display_name: args.display_name,
+                    metadata: args.metadata,
+                    origin: None,
+                    delete_after_close_ms: args.delete_after_close_ms,
+                    created_at_ms: request.observed_at_ms,
+                },
+                SessionEngine::External,
+            )
+            .await
+        {
+            Ok(_) => {}
+            Err(SessionStoreError::SessionAlreadyExists { .. }) => {
+                if !store
+                    .load_session(&args.session_id)
+                    .await
+                    .map_err(session_store_failure)?
+                    .is_some_and(|r| r.engine == SessionEngine::External)
+                {
+                    return Err(invalid(anyhow::anyhow!("session engine conflict")));
+                }
             }
+            Err(error) => return Err(session_store_failure(error)),
         }
-        Err(error) => return Err(session_store_failure(error)),
     }
     let opened = ExternalEvent::Opened {
         environment_id: args.environment_id.to_string(),
@@ -182,6 +193,149 @@ pub(super) async fn open(
         head: entry.position,
         cwd,
     })
+}
+
+async fn prompt_text(
+    state: &ActivityState,
+    entry: &harness::ContextEntryInput,
+    remaining: u64,
+) -> Result<Option<String>, ActivityError> {
+    let blobs = &state.storage().blobs;
+    let reference = &entry.content.content_ref;
+    if blobs
+        .stat_blob(reference)
+        .await
+        .map_err(activity_error)?
+        .byte_len
+        > remaining
+    {
+        return Ok(None);
+    }
+    let bytes = blobs.read_bytes(reference).await.map_err(activity_error)?;
+    let text = String::from_utf8(bytes).map_err(invalid)?;
+    Ok(Some(text))
+}
+
+fn acp_text_block(text: String) -> serde_json::Value {
+    serde_json::json!({"type":"text","text":text})
+}
+
+/// Track bytes of the actual serialized ACP frame, including escaped text and JSON separators.
+struct PromptBudget {
+    remaining: u64,
+    max_note_bytes: u64,
+}
+
+impl PromptBudget {
+    fn new(mut frame: serde_json::Value, limit: u64) -> Result<Self, serde_json::Error> {
+        frame["params"]["prompt"] = serde_json::json!([]);
+        let remaining = limit.saturating_sub(serde_json::to_vec(&frame)?.len() as u64);
+        // Each explicit prompt has at least one input block. An individually deliverable note
+        // must coexist with at least the smallest such block and an array separator.
+        let minimum_brief_size = serde_json::to_vec(&acp_text_block("x".into()))?.len() as u64;
+        Ok(Self {
+            remaining,
+            max_note_bytes: remaining.saturating_sub(minimum_brief_size + 1),
+        })
+    }
+
+    fn reserve_input(&mut self, block_size: u64, first: bool) {
+        self.remaining = self
+            .remaining
+            .saturating_sub(block_size + u64::from(!first));
+    }
+
+    fn fit(&mut self, block_size: Option<u64>) -> NoteFit {
+        let Some(size) = block_size.filter(|size| *size <= self.max_note_bytes) else {
+            return NoteFit::Undeliverable;
+        };
+        match self.remaining.checked_sub(size + 1) {
+            Some(rest) => {
+                self.remaining = rest;
+                NoteFit::Included
+            }
+            None => NoteFit::Deferred,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum NoteFit {
+    Included,
+    Deferred,
+    Undeliverable,
+}
+
+async fn text_block_size(
+    state: &ActivityState,
+    entry: &harness::ContextEntryInput,
+    max: u64,
+) -> Result<Option<u64>, ActivityError> {
+    let Some(text) = prompt_text(state, entry, max).await? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        serde_json::to_vec(&acp_text_block(text))
+            .map_err(invalid)?
+            .len() as u64,
+    ))
+}
+
+pub(super) async fn prompt_notes(
+    state: &ActivityState,
+    request: temporal_workflow::ExternalPromptNotesRequest,
+) -> Result<temporal_workflow::ExternalPromptNotes, ActivityError> {
+    let client = client(state, &request.environment_id).await?;
+    let limit = client
+        .initialize_response()
+        .limits
+        .agent
+        .as_ref()
+        .ok_or_else(|| invalid(anyhow::anyhow!("agent capabilities unavailable")))?
+        .max_message_bytes;
+    let mut budget = PromptBudget::new(request.command.frame, limit).map_err(invalid)?;
+    for (index, entry) in request.source.input().iter().enumerate() {
+        let size = text_block_size(state, entry, budget.remaining)
+            .await?
+            .unwrap_or(budget.remaining);
+        budget.reserve_input(size, index == 0);
+    }
+
+    // Return references only, bounding the Temporal activity result even for many tiny notes.
+    let notes = state
+        .storage()
+        .sessions
+        .read_external_agent_messages(harness::storage::ReadSessionEventRange {
+            session_id: request.session_id,
+            after: harness::EventSeq::new(request.after),
+            through: harness::EventSeq::new(request.through),
+            limit: 512,
+        })
+        .await
+        .map_err(session_store_failure)?;
+    let mut dispatch = harness::external::ExternalAgentMessageDispatch {
+        through: request.after,
+        deferred: false,
+        undeliverable: Vec::new(),
+        max_message_bytes: limit,
+    };
+    let mut entries = Vec::new();
+    for item in notes {
+        let ExternalEvent::AgentMessageAccepted { entry, .. } =
+            ExternalCodec.decode_event(&item.event).map_err(invalid)?
+        else {
+            return Err(invalid(anyhow::anyhow!("unexpected external note event")));
+        };
+        let seq = item.position.seq.as_u64();
+        match budget.fit(text_block_size(state, &entry, budget.max_note_bytes).await?) {
+            NoteFit::Included => entries.push(entry),
+            NoteFit::Undeliverable => dispatch.undeliverable.push(seq),
+            NoteFit::Deferred => break,
+        }
+        dispatch.through = seq;
+    }
+    dispatch.deferred = dispatch.through < request.through;
+    Ok(temporal_workflow::ExternalPromptNotes { dispatch, entries })
 }
 
 pub(super) async fn transport(
@@ -225,23 +379,11 @@ pub(super) async fn transport(
                 // against a daemon advertising a smaller per-message limit.
                 let mut budget = environment_protocol::limits::MAX_MESSAGE_BYTES;
                 for entry in source.input() {
-                    let info = state
-                        .storage()
-                        .blobs
-                        .stat_blob(&entry.content.content_ref)
-                        .await
-                        .map_err(activity_error)?;
-                    budget = budget.checked_sub(info.byte_len).ok_or_else(|| {
+                    let text = prompt_text(state, entry, budget).await?.ok_or_else(|| {
                         invalid(anyhow::anyhow!("prompt exceeds environment message size"))
                     })?;
-                    let bytes = state
-                        .storage()
-                        .blobs
-                        .read_bytes(&entry.content.content_ref)
-                        .await
-                        .map_err(activity_error)?;
-                    let text = String::from_utf8(bytes).map_err(invalid)?;
-                    blocks.push(serde_json::json!({"type":"text","text":text}));
+                    budget -= text.len() as u64;
+                    blocks.push(acp_text_block(text));
                 }
                 command.frame["params"]["prompt"] = blocks.into();
             }
@@ -491,6 +633,24 @@ mod tests {
     use harness::external::acp::AcpDriver;
 
     use serde_json::{Value, json};
+
+    #[test]
+    fn note_budget_matches_the_acp_frame_with_escaped_utf8_and_preserves_the_brief() {
+        let brief = acp_text_block("explicit assignment".into());
+        let note = acp_text_block("€\n\"agent\"".into());
+        let frame = json!({"jsonrpc":"2.0","id":1,"method":"session/prompt",
+            "params":{"sessionId":"s", "prompt":[note.clone(), brief.clone()]}});
+        let exact = serde_json::to_vec(&frame).unwrap().len() as u64;
+        let size = |block: &Value| serde_json::to_vec(block).unwrap().len() as u64;
+        let mut full = PromptBudget::new(frame.clone(), exact - 1).unwrap();
+        full.reserve_input(size(&brief), true);
+        assert_eq!(full.fit(Some(size(&note))), NoteFit::Deferred);
+        let mut room = PromptBudget::new(frame, exact).unwrap();
+        room.reserve_input(size(&brief), true);
+        assert_eq!(room.fit(Some(exact)), NoteFit::Undeliverable);
+        assert_eq!(room.fit(Some(size(&note))), NoteFit::Included);
+        assert_eq!(room.remaining, 0);
+    }
 
     fn encoded(frame: Value) -> Vec<u8> {
         serde_json::to_vec(&frame).unwrap()

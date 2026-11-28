@@ -31,6 +31,8 @@ export function TranscriptEntryView({
   copyable?: boolean;
 }) {
   switch (entry.kind) {
+    case "agent-note":
+      return <UserBand text={entry.text} senderSessionId={entry.senderSessionId} />;
     case "message":
       return <TranscriptEntrance motionKey={entry.key} immediate={entry.local}>{entry.role === "user" ? (
         <UserBand
@@ -168,6 +170,7 @@ const COLLAPSED_TEXT_HEIGHT = 160;
 export function UserBand({
   text,
   origin,
+  senderSessionId,
   steering = false,
   media,
 }: {
@@ -175,6 +178,7 @@ export function UserBand({
   /// Application-supplied origin of the input; `event` marks a delivered bot
   /// event, which gets a sender header instead of a plain band.
   origin?: string;
+  senderSessionId?: string;
   /// A message injected into a running run rather than its initial input.
   steering?: boolean;
   /// Images and documents sent with the input.
@@ -185,6 +189,7 @@ export function UserBand({
   const [overflowing, setOverflowing] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const links = useContext(TranscriptLinksContext);
+  const senderHref = senderSessionId && links.sessionHref?.(senderSessionId);
   const event = origin === "event" ? parseEventPrompt(text) : null;
   const body = event ? event.body : text;
 
@@ -207,6 +212,13 @@ export function UserBand({
       <MessageContent>
         <Bubble variant="muted" className="w-full max-w-full">
           <BubbleContent className="w-full">
+            {senderSessionId && (
+              <div className="mb-1.5 text-xs text-muted-foreground [overflow-wrap:anywhere]">
+                Message from {senderHref
+                  ? <a href={senderHref} className="underline underline-offset-2">{senderSessionId}</a>
+                  : senderSessionId}
+              </div>
+            )}
             {event && (
               <div className="mb-1.5 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
                 <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">

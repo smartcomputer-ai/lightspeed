@@ -457,6 +457,21 @@ impl GatewayAgentApi {
             });
         }
         let id = &record.session_id;
+        if force
+            && record.head.is_none()
+            && record.origin.is_some()
+            && self
+                .store
+                .discard_unopened_session(id)
+                .await
+                .map_err(map_session_store_error)?
+        {
+            // A delegated open only appends to its reserved row. Even an
+            // in-flight open activity can no longer create or publish a child.
+            return Err(AgentApiError::not_found(
+                "unopened external child discarded",
+            ));
+        }
         let token = self
             .submit_core_command(id, CoreAgentCommand::CloseSession { force })
             .await?;

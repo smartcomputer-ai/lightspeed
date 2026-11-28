@@ -48,6 +48,243 @@ use vfs::{
 static MIGRATED: OnceCell<()> = OnceCell::const_new();
 
 #[tokio::test(flavor = "current_thread")]
+#[ignore = "requires local PostgreSQL"]
+async fn pg_live_reusable_assignments_share_one_root_concurrency_limit() {
+    use harness::storage::{SessionEngine, SessionOriginLimit};
+
+    let store = live_store("subagent-assignments", 64).await;
+    let root = SessionId::new("parent");
+    let mut child = CreateSession {
+        metadata: Default::default(),
+        session_id: root.clone(),
+        display_name: None,
+        origin: None,
+        delete_after_close_ms: None,
+        created_at_ms: 1,
+    };
+    store
+        .create_session(child.clone())
+        .await
+        .expect("create parent");
+    child.session_id = SessionId::new("reviewer");
+    child.origin = Some(SessionOrigin {
+        kind: SessionOriginKind::Subagent,
+        parent_session_id: root.clone(),
+        root_session_id: root.clone(),
+        parent_run_id: 1,
+        depth: 1,
+        invocation_id: "spawn".into(),
+        agent: harness::storage::SubagentOriginAgent::Profile {
+            profile_id: "reviewer".into(),
+            profile_revision: 1,
+        },
+        limits: harness::SubagentLimits {
+            max_concurrent: 1,
+            ..Default::default()
+        },
+    });
+    for _ in 0..2 {
+        store
+            .reserve_subagent_assignment(
+                "spawn",
+                &harness::SubmissionId::new("spawn"),
+                child.clone(),
+                SessionEngine::Core,
+                false,
+            )
+            .await
+            .expect("retry fresh reservation");
+    }
+    for _ in 0..2 {
+        assert_eq!(
+            store
+                .release_subagent_assignment("spawn", &root)
+                .await
+                .unwrap(),
+            Some(child.session_id.clone())
+        );
+    }
+    let late_run = CoreAgentEvent::Run(RunEvent::Accepted(harness::AcceptedRunEvent {
+        run_id: RunId::new(1),
+        submission_id: Some(harness::SubmissionId::new("spawn")),
+        source: harness::RunSource::Input { input: vec![] },
+        run_config: Default::default(),
+        input_limit_tokens: None,
+        config_revision: 0,
+        notify_on_terminal: vec![],
+        requested_by: None,
+    }));
+    let rejected = store
+        .append(AppendSessionEvents {
+            session_id: child.session_id.clone(),
+            expected_head: None,
+            events: vec![encoded_event(2, late_run)],
+        })
+        .await
+        .expect_err("released assignment fences late run acceptance");
+    assert!(matches!(
+        rejected,
+        SessionStoreError::SubagentAssignmentConflict { .. }
+    ));
+    assert!(rejected.is_data_rejection());
+    assert_eq!(store.head(&child.session_id).await.unwrap(), None);
+    let submit = async |execution: &str| {
+        store
+            .reserve_subagent_assignment(
+                execution,
+                &harness::SubmissionId::new(execution),
+                child.clone(),
+                SessionEngine::Core,
+                true,
+            )
+            .await
+    };
+    let (one, two) = tokio::join!(submit("one"), submit("two"));
+    let (active, refused) = if one.is_ok() {
+        ("one", two)
+    } else {
+        ("two", one)
+    };
+    assert!(matches!(
+        refused,
+        Err(SessionStoreError::OriginLimitExceeded {
+            limit: SessionOriginLimit::MaxConcurrent,
+            ..
+        })
+    ));
+    assert_eq!(
+        store.subagent_assignment_child(active).await.unwrap(),
+        Some(child.session_id.clone())
+    );
+    assert_eq!(
+        store
+            .release_subagent_assignment(active, &root)
+            .await
+            .unwrap(),
+        Some(child.session_id.clone())
+    );
+    store
+        .release_subagent_assignment("late", &root)
+        .await
+        .unwrap();
+    assert!(matches!(
+        submit("late").await,
+        Err(SessionStoreError::SubagentAssignmentConflict { .. })
+    ));
+    assert!(matches!(
+        submit(active).await,
+        Err(SessionStoreError::SubagentAssignmentConflict { .. })
+    ));
+    submit("next").await.expect("idle child remains reusable");
+    store
+        .release_subagent_assignment("next", &root)
+        .await
+        .unwrap();
+    let other = CreateSession {
+        session_id: SessionId::new("editor"),
+        ..child.clone()
+    };
+    store
+        .create_session(other.clone())
+        .await
+        .expect("idle child");
+    let mut foreign = child.clone();
+    foreign.origin.as_mut().unwrap().parent_session_id = other.session_id.clone();
+    assert!(matches!(
+        store
+            .reserve_subagent_assignment(
+                "foreign",
+                &harness::SubmissionId::new("foreign"),
+                foreign,
+                SessionEngine::Core,
+                true,
+            )
+            .await,
+        Err(SessionStoreError::SubagentAssignmentConflict { .. })
+    ));
+    submit("while-idle")
+        .await
+        .expect("idle children consume no assignment capacity");
+    store
+        .release_subagent_assignment("while-idle", &root)
+        .await
+        .unwrap();
+    store
+        .reserve_subagent_assignment(
+            "edit",
+            &harness::SubmissionId::new("edit"),
+            other.clone(),
+            SessionEngine::Core,
+            true,
+        )
+        .await
+        .expect("first assignment to an existing child");
+    store
+        .release_subagent_assignment("edit", &root)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.list_direct_child_ids(&root, None, 1).await.unwrap(),
+        std::slice::from_ref(&other.session_id)
+    );
+    assert_eq!(
+        store
+            .list_direct_child_ids(&root, Some(&other.session_id), 1)
+            .await
+            .unwrap(),
+        [child.session_id.clone()]
+    );
+
+    // Either admission commits first and the close traversal sees the child,
+    // or closure wins and the transaction refuses admission.
+    let mut contender = child.clone();
+    contender.session_id = SessionId::new("racing-child");
+    let close_submission = harness::SubmissionId::new("during-close");
+    let (close, claim) = tokio::join!(
+        store.append(AppendSessionEvents {
+            session_id: root.clone(),
+            expected_head: None,
+            events: vec![closed_event(10)]
+        }),
+        store.reserve_subagent_assignment(
+            "during-close",
+            &close_submission,
+            contender.clone(),
+            SessionEngine::Core,
+            false
+        )
+    );
+    close.expect("close root");
+    match claim {
+        Ok(record) => assert!(
+            store
+                .list_direct_child_ids(&root, None, 10)
+                .await
+                .unwrap()
+                .contains(&record.session_id)
+        ),
+        Err(SessionStoreError::SubagentAssignmentConflict { .. }) => (),
+        other => panic!("unexpected admission result {other:?}"),
+    }
+    assert!(matches!(
+        store.create_session(contender.clone()).await,
+        Err(SessionStoreError::SubagentAssignmentConflict { .. })
+    ));
+    assert!(matches!(
+        store
+            .reserve_subagent_assignment(
+                "during-close",
+                &close_submission,
+                contender,
+                SessionEngine::Core,
+                false
+            )
+            .await,
+        Err(SessionStoreError::SubagentAssignmentConflict { .. })
+    ));
+}
+
+#[tokio::test(flavor = "current_thread")]
 #[ignore = "requires ./dev.sh infra or compatible Postgres + MinIO env"]
 async fn pg_live_sessions_are_isolated_by_universe() {
     let left = live_store("sessions-left", 64).await;
@@ -428,7 +665,7 @@ async fn pg_live_clone_copies_resources_and_links_sessions() {
             .await
             .expect("count workspaces");
     assert_eq!(workspace_count, 1);
-    // Sub-agent lineage: the child row is the root-scoped reservation.
+    // A child inherits the root lineage and its maximum depth.
     let limits = harness::SubagentLimits {
         max_depth: 1,
         max_concurrent: 1,
@@ -441,8 +678,10 @@ async fn pg_live_clone_copies_resources_and_links_sessions() {
         root_session_id: peer_id.clone(),
         depth,
         invocation_id: invocation.to_owned(),
-        profile_id: "reviewer".to_owned(),
-        profile_revision: 3,
+        agent: harness::storage::SubagentOriginAgent::Profile {
+            profile_id: "reviewer".to_owned(),
+            profile_revision: 3,
+        },
         limits,
     };
     let child = store
@@ -482,26 +721,6 @@ async fn pg_live_clone_copies_resources_and_links_sessions() {
             .collect::<Vec<_>>(),
         vec![SessionId::new("child-1")]
     );
-    // max_concurrent = 1: a second open child is refused.
-    let refused = store
-        .create_session(CreateSession {
-            metadata: Default::default(),
-            session_id: SessionId::new("child-2"),
-            display_name: None,
-            origin: Some(origin("inv-2", 1)),
-            delete_after_close_ms: None,
-            created_at_ms: 41,
-        })
-        .await
-        .expect_err("second concurrent child is refused");
-    assert!(matches!(
-        refused,
-        SessionStoreError::OriginLimitExceeded {
-            limit: harness::storage::SessionOriginLimit::MaxConcurrent,
-            ..
-        }
-    ));
-    // A retry of the child that took the last slot hears that its row exists.
     let retried = store
         .create_session(CreateSession {
             metadata: Default::default(),
@@ -536,7 +755,7 @@ async fn pg_live_clone_copies_resources_and_links_sessions() {
             ..
         }
     ));
-    // Discarding the reservation frees its slot, and leaves an opened session alone.
+    // Discarding an unopened session releases its identity.
     assert!(
         store
             .discard_unopened_session(&SessionId::new("child-1"))
@@ -560,7 +779,7 @@ async fn pg_live_clone_copies_resources_and_links_sessions() {
             created_at_ms: 43,
         })
         .await
-        .expect("the discarded slot is free");
+        .expect("another child of the root");
     assert!(
         !store
             .discard_unopened_session(&SessionId::new("child-1"))

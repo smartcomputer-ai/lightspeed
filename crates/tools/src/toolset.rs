@@ -18,6 +18,7 @@ pub struct ToolsetConfig {
     pub builtin: BuiltinToolsetConfig,
     pub web: WebToolsetConfig,
     pub concurrency: ConcurrencyToolsetConfig,
+    pub agent_message: bool,
     pub environment_read: bool,
     pub environment_selection: bool,
 }
@@ -28,6 +29,7 @@ impl ToolsetConfig {
             builtin: BuiltinToolsetConfig::disabled(),
             web: WebToolsetConfig::default(),
             concurrency: ConcurrencyToolsetConfig::default(),
+            agent_message: false,
             environment_read: false,
             environment_selection: false,
         }
@@ -477,6 +479,19 @@ pub fn register_toolset(config: &ToolsetConfig) -> ToolResult<RegisteredToolset>
             ToolExecutionSpec::new(ToolExecutionClass::RemoteInteractive, true),
         ))?;
     }
+    if config.agent_message {
+        for id in [
+            crate::agent_list::AGENT_LIST_TOOL_ID,
+            crate::agent_message::AGENT_MESSAGE_TOOL_ID,
+        ] {
+            add(register(
+                id,
+                BuiltinSettings::default(),
+                ToolParallelism::ParallelSafe,
+                ToolExecutionSpec::new(ToolExecutionClass::RemoteInteractive, true),
+            ))?;
+        }
+    }
     if config.environment_read || config.environment_selection {
         add(register(
             "environment.read",
@@ -531,7 +546,7 @@ mod tests {
 
     use super::*;
     use crate::concurrency::{AWAIT_TOOL_NAME, CANCEL_TOOL_NAME, SLEEP_TOOL_NAME};
-    use crate::subagents::AGENT_SPAWN_TOOL_NAME;
+    use crate::subagents::AGENT_DELEGATE_TOOL_NAME;
     use crate::web::fetch::WEB_FETCH_TOOL_NAME;
     use crate::web::search::WebSearchToolConfig;
 
@@ -974,7 +989,7 @@ mod tests {
         assert!(names.contains(&"job_read".to_owned()));
         assert!(names.contains(&AWAIT_TOOL_NAME.to_owned()));
         assert!(names.contains(&CANCEL_TOOL_NAME.to_owned()));
-        assert!(!names.contains(&AGENT_SPAWN_TOOL_NAME.to_owned()));
+        assert!(!names.contains(&AGENT_DELEGATE_TOOL_NAME.to_owned()));
         assert!(
             toolset
                 .catalog
@@ -985,6 +1000,29 @@ mod tests {
             toolset
                 .catalog
                 .get(&ToolName::new(CANCEL_TOOL_NAME))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn agent_messages_can_be_granted_without_delegation_or_promise_tools() {
+        let mut config = ToolsetConfig::empty();
+        let target = target(ProviderApiKind::OpenAiResponses);
+        assert!(optional_tool_names(&present_toolset(&target, &config).unwrap()).is_empty());
+        config.agent_message = true;
+        let toolset = present_toolset(&target, &config).unwrap();
+        assert_eq!(
+            optional_tool_names(&toolset),
+            ["agent_list", "agent_message"]
+        );
+        assert_eq!(
+            input_schema(&toolset, "agent_message")["required"],
+            json!(["to", "text"])
+        );
+        assert!(
+            toolset
+                .catalog
+                .get(&ToolName::new("agent_message"))
                 .is_some()
         );
     }
@@ -1030,7 +1068,7 @@ mod tests {
         assert!(names.contains(&AWAIT_TOOL_NAME.to_owned()));
         assert!(names.contains(&CANCEL_TOOL_NAME.to_owned()));
         assert!(names.contains(&SLEEP_TOOL_NAME.to_owned()));
-        assert!(!names.contains(&AGENT_SPAWN_TOOL_NAME.to_owned()));
+        assert!(!names.contains(&AGENT_DELEGATE_TOOL_NAME.to_owned()));
     }
 
     #[test]

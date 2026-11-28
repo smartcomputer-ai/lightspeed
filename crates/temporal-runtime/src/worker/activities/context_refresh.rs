@@ -69,20 +69,11 @@ pub(super) async fn refresh_context(
     )
     .await
     .map_err(activity_error)?;
+    let current_platform = request.active_catalogs.get(&ContextEntryKey::new(
+        temporal_workflow::ACTIVE_ENVIRONMENT_CATALOG_KEY,
+    ));
+    commands.extend(environment_sources.platform.commands(current_platform));
     if let Some(command) = environment_sources.skill_command {
-        commands.push(command);
-    }
-    let platform_key = tools::environment::platform::CONTEXT_KEY;
-    let current_platform = request
-        .active_catalogs
-        .get(&ContextEntryKey::new(platform_key));
-    let platform_command = match environment_sources.platform_entry {
-        Some(entry) => {
-            tools::catalog::catalog_publication_command(current_platform, platform_key, entry)
-        }
-        None => clear_catalog_command(current_platform, platform_key),
-    };
-    if let Some(command) = platform_command {
         commands.push(command);
     }
 
@@ -110,27 +101,34 @@ pub(super) async fn refresh_context(
 
     // Sub-agent catalog: follows the grant, refreshed like the
     // skill catalog so profile description edits land at the next run.
-    match request.subagents.as_ref() {
-        Some(subagents) => {
-            let snapshot = subagent_catalog_snapshot(deps.profiles.as_deref(), subagents).await;
-            if let Some(command) = prepare_subagent_catalog_publication(
-                deps.blobs.as_ref(),
-                current_subagents,
-                &snapshot,
-            )
-            .await
-            .map_err(activity_error)?
-            {
-                commands.push(command);
-            }
+    let subagents = request.subagents.as_ref();
+    let is_child = request
+        .session_id
+        .as_str()
+        .starts_with(temporal_workflow::SUBAGENT_SESSION_ID_PREFIX);
+    let snapshot = if subagents.is_some() || is_child {
+        subagent_catalog_snapshot(
+            deps.profiles.as_deref(),
+            deps.sessions.as_ref(),
+            deps.blobs.as_ref(),
+            &request.session_id,
+            subagents,
+        )
+        .await
+        .map_err(activity_error)?
+    } else {
+        None
+    };
+    let command = match snapshot {
+        Some(snapshot) => {
+            prepare_subagent_catalog_publication(deps.blobs.as_ref(), current_subagents, &snapshot)
+                .await
+                .map_err(activity_error)?
         }
-        None => {
-            if let Some(command) =
-                clear_catalog_command(current_subagents, SUBAGENT_CATALOG_CONTEXT_KEY)
-            {
-                commands.push(command);
-            }
-        }
+        None => clear_catalog_command(current_subagents, SUBAGENT_CATALOG_CONTEXT_KEY),
+    };
+    if let Some(command) = command {
+        commands.push(command);
     }
 
     // Environment catalog: the attachment list with this session's access on
@@ -138,9 +136,14 @@ pub(super) async fn refresh_context(
     // grant and records only; it never connects to or wakes a machine.
     match request.environments.as_ref() {
         Some(environments) => {
-            let snapshot =
-                environment_catalog_snapshot(deps.environment_resolver.as_ref(), environments)
-                    .await;
+            let snapshot = environment_catalog_snapshot(
+                deps.environment_resolver.as_ref(),
+                environments,
+                deps.blobs.as_ref(),
+                current_environments,
+            )
+            .await
+            .map_err(activity_error)?;
             if let Some(command) =
                 tools::environment::attachments::prepare_environment_catalog_publication(
                     deps.blobs.as_ref(),
@@ -322,53 +325,245 @@ fn append_optional(
 pub async fn environment_catalog_snapshot(
     resolver: Option<&crate::environments::resolver::EnvironmentResolver>,
     environments: &harness::EnvironmentsFeature,
-) -> tools::environment::attachments::EnvironmentCatalogSnapshot {
+    blobs: &dyn harness::storage::BlobStore,
+    current: Option<&harness::ContextEntryInput>,
+) -> Result<
+    tools::environment::attachments::EnvironmentCatalogSnapshot,
+    harness::storage::BlobStoreError,
+> {
+    use crate::environments::resolver::EnvironmentResolveError;
+    use environments::EnvironmentRegistryError;
     use tools::environment::attachments::{EnvironmentCatalogRecord, EnvironmentCatalogSnapshot};
-    let mut records: std::collections::BTreeMap<String, EnvironmentCatalogRecord> =
-        std::collections::BTreeMap::new();
+
+    let mut names = std::collections::BTreeMap::new();
     if let Some(resolver) = resolver {
         for attachment in &environments.environments {
-            let Ok(environment_id) =
-                environments::EnvironmentId::try_new(attachment.environment_id.clone())
-            else {
-                continue;
+            let name = match environments::EnvironmentId::try_new(attachment.environment_id.clone())
+            {
+                Ok(id) => match resolver.read(&id).await {
+                    Ok(record) => record.display_name,
+                    Err(EnvironmentResolveError::Store(EnvironmentRegistryError::NotFound {
+                        ..
+                    })) => None,
+                    Err(_) => continue,
+                },
+                Err(_) => None,
             };
-            if let Ok(record) = resolver.read(&environment_id).await {
-                records.insert(
-                    attachment.environment_id.clone(),
-                    EnvironmentCatalogRecord {
-                        display_name: record.display_name.clone(),
-                    },
-                );
+            names.insert(attachment.environment_id.clone(), name);
+        }
+    }
+    // A failed registry read leaves a name unobserved. A successful read without a name
+    // or a missing record is authoritative and must clear any previous name.
+    if names.len() < environments.environments.len()
+        && let Some(reference) = current.and_then(|entry| entry.provenance_ref.as_ref())
+    {
+        let bytes = blobs.read_bytes(reference).await?;
+        if let Ok(previous) = serde_json::from_slice::<EnvironmentCatalogSnapshot>(&bytes) {
+            for entry in previous.environments {
+                names
+                    .entry(entry.environment_id)
+                    .or_insert(entry.display_name);
             }
         }
     }
-    EnvironmentCatalogSnapshot::new(environments, |id| {
-        records.get(id).cloned().unwrap_or_default()
+    Ok(EnvironmentCatalogSnapshot::new(environments, |id| {
+        EnvironmentCatalogRecord {
+            display_name: names.get(id).cloned().flatten(),
+        }
+    }))
+}
+
+/// The menu includes each delegate binding and the relationships visible to this session.
+pub async fn subagent_catalog_snapshot(
+    profiles: Option<&dyn ::profiles::ProfileStore>,
+    sessions: &dyn harness::storage::SessionStore,
+    blobs: &dyn harness::storage::BlobStore,
+    caller: &harness::SessionId,
+    grant: Option<&harness::SubagentsFeature>,
+) -> anyhow::Result<Option<SubagentCatalogSnapshot>> {
+    let directory = crate::worker::agent_directory::list(
+        sessions,
+        blobs,
+        caller,
+        crate::worker::agent_directory::OwnGrant::Prepared(grant),
+        None,
+    )
+    .await?;
+    if grant.is_none() && directory.agents.is_empty() {
+        return Ok(None);
+    }
+    let empty = harness::SubagentsFeature::default();
+    let subagents = grant.unwrap_or(&empty);
+    let mut agents = Vec::with_capacity(subagents.agents.len());
+    for agent in &subagents.agents {
+        let id = api::ProfileId::try_new(agent.profile_id.clone());
+        let missing = id.is_err();
+        let record = match (profiles, id) {
+            (Some(profiles), Ok(id)) => Some(profiles.read_agent_profile(&id).await),
+            _ => None,
+        };
+        agents.push(catalog_profile(agent.profile_id.clone(), record, missing)?);
+    }
+    let mut catalog =
+        SubagentCatalogSnapshot::new(agents, subagents.external_agents.clone(), subagents.limits);
+    catalog.sessions = directory
+        .agents
+        .into_iter()
+        .map(|entry| entry.session)
+        .collect();
+    catalog.more_sessions = directory.next_after.is_some();
+    Ok(Some(catalog))
+}
+
+fn catalog_profile(
+    profile_id: String,
+    result: Option<Result<api::AgentProfile, profiles::ProfileError>>,
+    invalid_id: bool,
+) -> Result<SubagentCatalogAgent, profiles::ProfileError> {
+    let (record, missing) = match result {
+        Some(Ok(record)) => (Some(record), false),
+        Some(Err(profiles::ProfileError::NotFound { .. })) => (None, true),
+        Some(Err(error)) => return Err(error),
+        None => (None, invalid_id),
+    };
+    Ok(SubagentCatalogAgent {
+        profile_id,
+        display_name: record
+            .as_ref()
+            .and_then(|profile| profile.display_name.clone()),
+        description: record.and_then(|profile| profile.description),
+        missing,
     })
 }
 
-/// A missing profile keeps its ID in the menu with no revision.
-pub async fn subagent_catalog_snapshot(
-    profiles: Option<&dyn ::profiles::ProfileStore>,
-    subagents: &harness::SubagentsFeature,
-) -> SubagentCatalogSnapshot {
-    let mut agents = Vec::with_capacity(subagents.agents.len());
-    for agent in &subagents.agents {
-        let record = match (profiles, api::ProfileId::try_new(agent.profile_id.clone())) {
-            (Some(profiles), Ok(profile_id)) => profiles.read_agent_profile(&profile_id).await.ok(),
-            _ => None,
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harness::storage::InMemoryBlobStore;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn attachment_directory_retains_unobserved_names_and_applies_current_grants() {
+        use tools::environment::attachments::{
+            EnvironmentCatalogRecord, EnvironmentCatalogSnapshot,
+            prepare_environment_catalog_publication,
         };
-        agents.push(SubagentCatalogAgent {
-            profile_id: agent.profile_id.clone(),
-            display_name: record
-                .as_ref()
-                .and_then(|profile| profile.display_name.clone()),
-            description: record
-                .as_ref()
-                .and_then(|profile| profile.description.clone()),
-            revision: record.as_ref().map(|profile| profile.revision),
+        let blobs = InMemoryBlobStore::new();
+        let mut feature = harness::EnvironmentsFeature {
+            environments: ["first", "second"]
+                .map(|id| harness::EnvironmentAttachment {
+                    environment_id: id.into(),
+                    default: false,
+                    access: harness::EnvironmentAccess::Exec,
+                    working_directory: None,
+                })
+                .to_vec(),
+            ..Default::default()
+        };
+        let previous = EnvironmentCatalogSnapshot::new(&feature, |id| EnvironmentCatalogRecord {
+            display_name: Some(format!("Machine {id}")),
         });
+        let Some(CoreAgentCommand::UpsertContext { entry, .. }) =
+            prepare_environment_catalog_publication(&blobs, None, &previous)
+                .await
+                .unwrap()
+        else {
+            panic!("missing initial directory")
+        };
+        let outage = environment_catalog_snapshot(None, &feature, &blobs, Some(&entry))
+            .await
+            .unwrap();
+        assert!(
+            prepare_environment_catalog_publication(&blobs, Some(&entry), &outage)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        feature.environments.pop();
+        feature.environments[0].access = harness::EnvironmentAccess::Read;
+        let limited = environment_catalog_snapshot(None, &feature, &blobs, Some(&entry))
+            .await
+            .unwrap();
+        assert_eq!(limited.environments.len(), 1);
+        assert_eq!(
+            limited.environments[0].display_name.as_deref(),
+            Some("Machine first")
+        );
+        assert_eq!(
+            limited.environments[0].access,
+            harness::EnvironmentAccess::Read
+        );
+        let resolver = crate::environments::resolver::EnvironmentResolver::new(
+            std::sync::Arc::new(environments::InMemoryEnvironmentRegistryStore::new()),
+        );
+        let missing = environment_catalog_snapshot(Some(&resolver), &feature, &blobs, Some(&entry))
+            .await
+            .unwrap();
+        assert_eq!(missing.environments[0].display_name, None);
     }
-    SubagentCatalogSnapshot::new(agents, subagents.limits)
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn equivalent_profile_revisions_and_permuted_grants_publish_no_catalog_update() {
+        let profile = |id: &str, revision| {
+            let record = api::AgentProfile {
+                profile_id: api::ProfileId::try_new(id).unwrap(),
+                display_name: Some(id.into()),
+                description: Some("Reviews work.".into()),
+                revision,
+                document: Default::default(),
+                created_at_ms: 1,
+                updated_at_ms: revision as i64,
+            };
+            catalog_profile(id.into(), Some(Ok(record)), false).unwrap()
+        };
+        let external = |name: &str| harness::SubagentExternalConfig {
+            name: name.into(),
+            environment_id: "dev".into(),
+            agent_id: name.into(),
+        };
+        let blobs = InMemoryBlobStore::new();
+        let first = SubagentCatalogSnapshot::new(
+            vec![profile("b", 1), profile("a", 3)],
+            vec![external("y"), external("x")],
+            Default::default(),
+        );
+        let Some(CoreAgentCommand::UpsertContext { entry, .. }) =
+            prepare_subagent_catalog_publication(&blobs, None, &first)
+                .await
+                .unwrap()
+        else {
+            panic!("expected initial publication");
+        };
+        let mut next = SubagentCatalogSnapshot::new(
+            vec![profile("a", 4), profile("b", 2)],
+            vec![external("x"), external("y")],
+            Default::default(),
+        );
+        assert!(
+            prepare_subagent_catalog_publication(&blobs, Some(&entry), &next)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        next.agents[0] = catalog_profile(
+            "a".into(),
+            Some(Err(profiles::ProfileError::NotFound {
+                profile_id: api::ProfileId::try_new("a").unwrap(),
+            })),
+            false,
+        )
+        .unwrap();
+        assert!(
+            prepare_subagent_catalog_publication(&blobs, Some(&entry), &next)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let outage = profiles::ProfileError::Store {
+            message: "temporarily offline".into(),
+        };
+        assert_eq!(
+            catalog_profile("a".into(), Some(Err(outage.clone())), false).unwrap_err(),
+            outage
+        );
+    }
 }

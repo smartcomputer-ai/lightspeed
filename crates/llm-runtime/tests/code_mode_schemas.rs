@@ -124,7 +124,7 @@ async fn descriptions_match_call_results_without_changing_provider_input_contrac
             builtin("vfs.read_file"),
             builtin("concurrency.sleep"),
             builtin("concurrency.await"),
-            builtin("subagent.spawn"),
+            builtin("subagent.delegate"),
             builtin("env.job_run"),
             builtin("code.execute"),
             authored.clone(),
@@ -189,7 +189,7 @@ async fn descriptions_match_call_results_without_changing_provider_input_contrac
                     },
                 ),
                 (
-                    ToolId::new("subagent.spawn"),
+                    ToolId::new("subagent.delegate"),
                     WorkflowToolResultContract {
                         starts_workflow: true,
                         completion: WorkflowToolCompletion::Promises {
@@ -246,7 +246,7 @@ async fn descriptions_match_call_results_without_changing_provider_input_contrac
                 .contains("No output schema is declared"),
             "an arbitrary workflow must not inherit the job substrate schema"
         );
-        let acknowledgement = return_schema(function(&presented, "agent_spawn"));
+        let acknowledgement = return_schema(function(&presented, "agent_delegate"));
         assert_eq!(acknowledgement["properties"]["accepted"]["const"], true);
         assert!(
             acknowledgement["required"]

@@ -1,9 +1,8 @@
 //! One sub-agent delegation, supervised: started on call by the parent
-//! session's start-on-call `agent_run` / `agent_spawn` invocation;
-//! it creates the child session from the pinned profile, waits for the
-//! child's run terminal, resolves the parent's `reply` promise with the
-//! result envelope, and closes the child. Cancellation from any direction
-//! closes the child. A child's run has no time limit unless its grant sets one;
+//! session's start-on-call `agent_run` / `agent_delegate` invocation;
+//! it starts one assignment in a new or existing child session, waits for
+//! that run to finish, and resolves the parent's reply promise.
+//! Cancellation targets that assignment. A child's run has no time limit unless its grant sets one;
 //! a periodic liveness check is what ends the wait on a child whose session
 //! workflow stopped. To the parent this is indistinguishable from an
 //! environment job; the session workflow carries no sub-agent code.
@@ -19,20 +18,22 @@ use temporalio_sdk::{
 };
 
 use crate::{
-    AgentSessionWorkflow, SubagentChildRef, SubagentCloseActivityRequest, SubagentExecutionInput,
-    SubagentExecutionPhase, SubagentExecutionResume, SubagentExecutionSnapshot,
-    SubagentLivenessActivityRequest, SubagentLivenessActivityResult,
-    SubagentPrepareActivityRequest, SubagentPrepareActivityResult, SubagentResolveActivityRequest,
-    SubagentTerminal, WorkflowActivities, WorkflowToolRecoveryResult,
-    recovery_poll_activity_options, subagent_activity_options,
+    AgentSessionWorkflow, SubagentChildRef, SubagentExecutionInput, SubagentExecutionPhase,
+    SubagentExecutionResume, SubagentExecutionSnapshot, SubagentLivenessActivityRequest,
+    SubagentLivenessActivityResult, SubagentPrepareActivityRequest, SubagentPrepareActivityResult,
+    SubagentResolveActivityRequest, SubagentTerminal, WorkflowActivities,
+    WorkflowToolRecoveryResult, recovery_poll_activity_options, subagent_activity_options,
 };
 
-/// The child session of one execution. Derived from the execution id so a retried
-/// prepare finds its own reservation, and so the workflow can release that
-/// reservation when prepare never reports back.
+/// The session ID for a newly requested child, stable across retries of its assignment.
 pub fn subagent_child_session_id(execution_id: &str) -> harness::SessionId {
-    harness::SessionId::new(format!("agent_{}", execution_digest_suffix(execution_id)))
+    harness::SessionId::new(format!(
+        "{SUBAGENT_SESSION_ID_PREFIX}{}",
+        execution_digest_suffix(execution_id)
+    ))
 }
+
+pub const SUBAGENT_SESSION_ID_PREFIX: &str = "agent_";
 
 /// The child run's submission, derived the same way so a retried start is one run.
 pub fn subagent_submission_id(execution_id: &str) -> harness::SubmissionId {
@@ -127,9 +128,8 @@ impl SubagentExecutionWorkflow {
             }
         });
 
-        // A. prepare: validate the pinned grant, reserve the tree slot,
-        // create the child from the pinned profile, start its run. A rollover
-        // has done all of this already.
+        // A rollover already has its child and run. New assignments validate the
+        // grant, claim a slot and submit one run to a fresh or existing child.
         let (child, deadline_at_ms, wait_policy) = match resumed {
             Some(resumed) => resumed,
             None => {
@@ -144,12 +144,9 @@ impl SubagentExecutionWorkflow {
                     .await;
                 let prepared = match prepared {
                     Ok(prepared) => prepared,
-                    // Failing here frees the parent through its recovery poll, which
-                    // reads this message. Whatever prepare reserved or opened before
-                    // it failed must not outlive it.
+                    // Fence a late prepare and release any slot it already claimed.
                     Err(error) => {
-                        let child = subagent_child_session_id(&start.execution_id);
-                        close_child(ctx, start.universe_id, child.as_str()).await;
+                        finish_assignment(ctx, &start, true).await?;
                         return Err(execution_failure("prepare", &error));
                     }
                 };
@@ -167,6 +164,7 @@ impl SubagentExecutionWorkflow {
                         (child, deadline_at_ms, wait)
                     }
                     SubagentPrepareActivityResult::Rejected { error_ref } => {
+                        finish_assignment(ctx, &start, true).await?;
                         let resolution = harness::PromiseResolution::Failed {
                             error_ref: Some(error_ref),
                         };
@@ -269,48 +267,36 @@ impl SubagentExecutionWorkflow {
 
         match outcome {
             WaitOutcome::Terminal(terminal) => {
-                // C. resolve: build the envelope, close the child, tell the
-                // holder.
-                let resolved = ctx
+                // Release the slot before telling the holder it can submit more work.
+                finish_assignment(ctx, &start, matches!(terminal, SubagentTerminal::Deadline))
+                    .await?;
+                let resolution = ctx
                     .execute_activity(
                         WorkflowActivities::subagent_resolve,
                         SubagentResolveActivityRequest {
                             universe_id: start.universe_id,
-                            child: child.clone(),
+                            child,
                             terminal,
                         },
                         subagent_activity_options(),
                     )
-                    .await;
-                let resolution = match resolved {
-                    Ok(resolution) => resolution,
-                    Err(error) => {
-                        close_child(ctx, start.universe_id, &child.session_id).await;
-                        return Err(execution_failure("resolve", &error));
-                    }
-                };
+                    .await
+                    .map_err(|error| execution_failure("resolve", &error))?;
                 ctx.state_mut(|state| {
                     state.snapshot.phase = SubagentExecutionPhase::Resolved;
                     state.snapshot.resolution = Some(resolution.clone());
                 });
                 emit_resolution(ctx, start.universe_id, &reply_promise_id, resolution).await;
-                // Resolve's own close gets one try, so that it cannot hold up the
-                // answer. A child it could not close would keep its delegation slot
-                // for good, so this one retries, and finds nothing to do otherwise.
-                close_child(ctx, start.universe_id, &child.session_id).await;
                 Ok(())
             }
-            WaitOutcome::HolderCancelled => {
-                // The parent already marked the promise cancelled; only the
-                // child needs closing.
-                close_child(ctx, start.universe_id, &child.session_id).await;
+            WaitOutcome::HolderCancelled | WaitOutcome::Cancelled => {
+                finish_assignment(ctx, &start, true).await?;
                 ctx.state_mut(|state| state.snapshot.phase = SubagentExecutionPhase::Cancelled);
-                Ok(())
-            }
-            WaitOutcome::Cancelled => {
-                close_child(ctx, start.universe_id, &child.session_id).await;
-                ctx.state_mut(|state| state.snapshot.phase = SubagentExecutionPhase::Cancelled);
-                Err(temporalio_sdk::WorkflowTermination::cancelled())
+                if matches!(outcome, WaitOutcome::Cancelled) {
+                    Err(temporalio_sdk::WorkflowTermination::cancelled())
+                } else {
+                    Ok(())
+                }
             }
         }
     }
@@ -513,23 +499,23 @@ async fn emit_resolution(
         .await;
 }
 
-/// Best effort: the activity logs a close it could not finish, and nothing here
-/// can do better with that.
-async fn close_child(
+async fn finish_assignment(
     ctx: &mut WorkflowContext<SubagentExecutionWorkflow>,
-    universe_id: uuid::Uuid,
-    session_id: &str,
-) {
-    let _ = ctx
-        .execute_activity(
-            WorkflowActivities::subagent_close,
-            SubagentCloseActivityRequest {
-                universe_id,
-                session_id: session_id.to_owned(),
-            },
-            subagent_activity_options(),
-        )
-        .await;
+    start: &crate::WorkflowToolStartArgs,
+    cancel: bool,
+) -> WorkflowResult<()> {
+    ctx.execute_activity(
+        WorkflowActivities::subagent_finish_assignment,
+        crate::SubagentFinishAssignmentRequest {
+            universe_id: start.universe_id,
+            parent_session_id: start.invocation.session_id.clone(),
+            execution_id: start.execution_id.clone(),
+            cancel,
+        },
+        crate::activity_options(),
+    )
+    .await
+    .map_err(|error| execution_failure("finish assignment", &error))
 }
 
 #[cfg(test)]

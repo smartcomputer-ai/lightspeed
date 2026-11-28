@@ -153,6 +153,18 @@ export type RunFailureKindView =
 export type RunStatus =
   "queued" | "running" | "parked" | "cancelling" | "completed" | "failed" | "cancelled";
 export type SessionLifecycleStatus = "new" | "open" | "closed";
+/**
+ * The delegate selected when the child was created. Native children pin a
+ * profile revision. External children pin the named environment agent.
+ */
+export type SubagentAgentPin =
+  | {
+      profileId: ProfileId;
+      revision: number;
+    }
+  | {
+      external: SubagentExternalGrant;
+    };
 export type ProfileId = string;
 export type SessionOriginKind = "subagent";
 export type BotId = string;
@@ -1223,6 +1235,10 @@ export type SessionEngineInput =
 export type SessionEventDirection = "forward" | "backward";
 export type SessionEventKindView =
   | {
+      entry: ContextEntryView;
+      type: "externalAgentMessageAccepted";
+    }
+  | {
       item: ExternalTranscriptItemView;
       type: "externalTranscriptItemCommitted";
     }
@@ -1275,6 +1291,10 @@ export type SessionEventKindView =
       type: "externalConversationBound";
     }
   | {
+      /**
+       * Passive agent notes omitted from this prompt due to its delivery limits.
+       */
+      agentMessageWarning?: string | null;
       instanceId: string;
       operationId: string;
       type: "externalCommandDispatched";
@@ -1835,11 +1855,15 @@ export interface SessionOriginView {
   rootSessionId: string;
 }
 /**
- * The profile a sub-agent was spawned from, pinned at its revision.
+ * An operator-selected agent advertised by a concrete environment.
  */
-export interface SubagentAgentPin {
-  profileId: ProfileId;
-  revision: number;
+export interface SubagentExternalGrant {
+  agentId: string;
+  environmentId: string;
+  /**
+   * Stable name in the parent's delegate catalog, unique across both engines.
+   */
+  name: ProfileId;
 }
 export interface SubagentLimitsView {
   maxConcurrent: number;
@@ -2358,20 +2382,21 @@ export interface McpServerAttachment {
   tools?: string[] | null;
 }
 /**
- * Grants sub-agent delegation: `agent_run` (joined, result inline) and
- * `agent_spawn` (promise, joined with `await`) over the listed agent
- * profiles. Limits are root-scoped and attenuating: every descendant of a
- * root session counts against the root, and a nested grant can narrow but
- * never widen the limits pinned on its origin.
+ * Grants `agent_run` and `agent_delegate` over the listed profiles and
+ * environment agents. Every outstanding assignment counts against the root
+ * session's concurrency limit. Nested grants can further narrow the limits.
  */
 export interface SubagentsFeature {
   /**
-   * The agent menu. Every id must name an existing profile; the model
-   * picks by id and reads descriptions from the sub-agent catalog.
+   * Native delegates available by profile ID.
    */
-  agents: SubagentAgentRef[];
+  agents?: SubagentAgentRef[];
   /**
-   * Open sessions under the root at any time, excluding the root.
+   * Named environment agents available for delegation.
+   */
+  externalAgents?: SubagentExternalGrant[];
+  /**
+   * Maximum outstanding assignments across the delegation tree.
    */
   maxConcurrent?: number;
   /**

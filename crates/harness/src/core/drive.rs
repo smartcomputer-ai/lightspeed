@@ -588,10 +588,10 @@ pub fn generation_result_proposals(
     if !context_entries.is_empty() {
         proposals.push(CoreAgentEventProposal::new(
             joins.clone(),
-            CoreAgentEvent::Context(ContextEvent::EntriesApplied {
-                base_revision: state.context.revision,
-                entries: context_entries,
-            }),
+            CoreAgentEvent::Context(ContextEvent::entries_applied(
+                state.context.revision,
+                context_entries,
+            )),
         ));
     }
     proposals.push(CoreAgentEventProposal::new(
@@ -826,10 +826,7 @@ pub fn context_compaction_result_proposals(
         )?;
         proposals.push(CoreAgentEventProposal::new(
             CoreAgentJoins::default(),
-            CoreAgentEvent::Context(ContextEvent::EntriesApplied {
-                base_revision,
-                entries,
-            }),
+            CoreAgentEvent::Context(ContextEvent::entries_applied(base_revision, entries)),
         ));
         base_revision = base_revision.checked_add(1).ok_or_else(|| {
             DomainError::InvariantViolation("context revision exhausted".to_owned())
@@ -858,11 +855,11 @@ pub fn context_compaction_result_proposals(
                     run_id: Some(run.run_id),
                     ..Default::default()
                 },
-                CoreAgentEvent::Context(ContextEvent::EntriesApplied {
+                CoreAgentEvent::Context(ContextEvent::entries_applied(
                     // `CompactionFinished` above moved the revision by one.
-                    base_revision: base_revision + 1,
-                    entries: steering,
-                }),
+                    base_revision + 1,
+                    steering,
+                )),
             ));
         }
         proposals.push(CoreAgentEventProposal::new(
@@ -3926,36 +3923,59 @@ mod tests {
     }
 
     #[test]
-    fn superseded_catalog_versions_are_capped_oldest_first() {
-        let mut drive =
-            CoreAgentDrive::from_replayed(SessionId::new("session-a"), CoreAgentState::new());
+    fn catalog_history_survives_publication_and_historical_eviction_replays() {
+        let id = SessionId::new("catalog-history");
+        let mut drive = CoreAgentDrive::from_replayed(id.clone(), CoreAgentState::new());
         open_session(&mut drive);
-        for version in 0..(crate::SUPERSEDED_CATALOG_CAP as u64 + 3) {
-            upsert(
-                &mut drive,
-                "bot:directory",
-                client_catalog_input(
-                    "Bot directory",
-                    BlobRef::from_bytes(version.to_string().as_bytes()),
-                ),
-                20 + version,
+        let mut replayed = drive.state().clone();
+        let mut legacy = drive.state().clone();
+        for version in 1..=9 {
+            let action = drive
+                .admit_command(
+                    CoreAgentCommand::UpsertContext {
+                        expected_revision: None,
+                        key: ContextEntryKey::new(TEST_CATALOG_KEY),
+                        entry: catalog_input(BlobRef::from_bytes(&[version])),
+                    },
+                    u64::from(version) + 10,
+                )
+                .unwrap();
+            let entries = commit_action(&mut drive, action);
+            let [entry] = entries.as_slice() else {
+                panic!("expected one catalog publication");
+            };
+            let mut stored = CoreAgentCodec.encode_entry(entry).unwrap();
+            crate::apply_event(
+                &mut replayed,
+                &CoreAgentCodec.decode_entry(&stored).unwrap(),
+            )
+            .unwrap();
+            let applied = stored.event.payload["context"]["entries_applied"]
+                .as_object_mut()
+                .unwrap();
+            assert_eq!(
+                applied.remove("retain_catalog_history"),
+                (version > 1).then_some(true.into())
             );
+            crate::apply_event(&mut legacy, &CoreAgentCodec.decode_entry(&stored).unwrap())
+                .unwrap();
         }
-        let ids = entry_ids(&drive);
-        assert_eq!(ids.len(), crate::SUPERSEDED_CATALOG_CAP + 1);
-        assert_eq!(
-            ids.first(),
-            Some(&3),
-            "the two oldest versions were dropped"
-        );
-        assert_eq!(
-            ids.last(),
-            Some(&(crate::SUPERSEDED_CATALOG_CAP as u64 + 3))
-        );
-        let state = drive.state();
-        for pair in state.context.entries.windows(2) {
+        assert_eq!(&replayed, drive.state());
+        assert_eq!(entry_ids(&drive), (1..=9).collect::<Vec<_>>());
+        for pair in replayed.context.entries.windows(2) {
             assert_eq!(pair[1].supersedes, Some(pair[0].entry_id));
         }
+
+        // A new write from a checkpoint keeps the old prefix exactly as served.
+        let mut upgraded = CoreAgentDrive::from_replayed(id, legacy);
+        assert_eq!(entry_ids(&upgraded), (4..=9).collect::<Vec<_>>());
+        upsert(
+            &mut upgraded,
+            TEST_CATALOG_KEY,
+            catalog_input(BlobRef::from_bytes(b"new")),
+            30,
+        );
+        assert_eq!(entry_ids(&upgraded), (4..=10).collect::<Vec<_>>());
     }
 
     #[test]
@@ -4129,13 +4149,15 @@ mod tests {
             provider_opaque_input(BlobRef::from_bytes(b"native")),
             21,
         );
-        upsert(
-            &mut drive,
-            TEST_CATALOG_KEY,
-            catalog_input(BlobRef::from_bytes(b"v2")),
-            22,
-        );
-        assert_eq!(entry_ids(&drive), vec![1, 2, 3]);
+        for version in 2..=9 {
+            upsert(
+                &mut drive,
+                TEST_CATALOG_KEY,
+                catalog_input(BlobRef::from_bytes(&[version])),
+                20 + u64::from(version),
+            );
+        }
+        assert_eq!(entry_ids(&drive), (1..=10).collect::<Vec<_>>());
 
         let request_compaction = drive
             .admit_command(CoreAgentCommand::CompactContext, 30)
@@ -4155,7 +4177,7 @@ mod tests {
                 .iter()
                 .map(|id| id.as_u64())
                 .collect::<Vec<_>>(),
-            vec![1, 2, 3]
+            (1..=10).collect::<Vec<_>>()
         );
         assert_eq!(
             request
@@ -4164,7 +4186,7 @@ mod tests {
                 .iter()
                 .map(|id| id.as_u64())
                 .collect::<Vec<_>>(),
-            vec![1, 2]
+            (1..=9).collect::<Vec<_>>()
         );
 
         let completed = drive
@@ -4189,9 +4211,9 @@ mod tests {
             CoreAgentAction::Idle
         ));
 
-        // v1 and the native entry are gone; v2 (id 3) and the compaction item remain.
+        // The current catalog and the new compaction item remain.
         let ids = entry_ids(&drive);
-        assert_eq!(ids, vec![3, 4]);
+        assert_eq!(ids, vec![10, 11]);
         assert!(matches!(
             drive.state().context.entries[0].kind,
             ContextEntryKind::Catalog { .. }
@@ -5107,10 +5129,7 @@ mod tests {
         let entries = context_entries_from_inputs(drive.state(), inputs).unwrap();
         commit_core_event_result(
             &mut drive,
-            CoreAgentEvent::Context(ContextEvent::EntriesApplied {
-                base_revision: 0,
-                entries,
-            }),
+            CoreAgentEvent::Context(ContextEvent::entries_applied(0, entries)),
             12,
         )
         .unwrap();
@@ -6135,13 +6154,13 @@ mod tests {
 
         let error = commit_core_event_result(
             &mut drive,
-            CoreAgentEvent::Context(ContextEvent::EntriesApplied {
+            CoreAgentEvent::Context(ContextEvent::entries_applied(
                 base_revision,
-                entries: vec![
+                vec![
                     context_edit_entry(1, Some(key.clone()), b"first"),
                     context_edit_entry(2, Some(key), b"second"),
                 ],
-            }),
+            )),
             20,
         )
         .expect_err("duplicate keys must fail");
@@ -14529,7 +14548,7 @@ mod tests {
     }
 
     /// A logged declared-session run whose one model turn made `calls`, with `agent_run`
-    /// joined, `agent_spawn` promise-bearing, `mcp_echo` gated and the rest plain.
+    /// joined, `agent_delegate` promise-bearing, `mcp_echo` gated and the rest plain.
     fn mixed_dispatch(calls: &[&str]) -> (LoggedDrive, ToolInvocationBatchRequest) {
         let declaration = |name: &str, completion| {
             crate::WorkflowToolDeclaration::new(
@@ -14570,7 +14589,7 @@ mod tests {
                         },
                     ),
                     declaration(
-                        "agent_spawn",
+                        "agent_delegate",
                         crate::WorkflowToolCompletion::Promises {
                             reply_schema_ref: None,
                             deadline_after_ms: Some(60_000),
@@ -14583,7 +14602,7 @@ mod tests {
         });
         let tools = [
             "agent_run",
-            "agent_spawn",
+            "agent_delegate",
             "tool_a",
             crate::SLEEP_TOOL_ID,
             AWAIT_TOOL_ID,
@@ -14707,7 +14726,7 @@ mod tests {
     /// admitted a sibling's invocation without the session identity it needs.
     #[test]
     fn an_await_on_an_unknown_promise_beside_a_spawn_fails_only_the_await() {
-        let (mut logged, batch) = mixed_dispatch(&["agent_spawn", AWAIT_TOOL_ID]);
+        let (mut logged, batch) = mixed_dispatch(&["agent_delegate", AWAIT_TOOL_ID]);
         let spawned = PromiseId::from_number(batch.promise_id_base);
         let spawn = invoked_result(&batch, &batch.calls[0], &spawned);
         let action = logged
@@ -14753,7 +14772,7 @@ mod tests {
 
     #[test]
     fn a_joined_call_beside_an_await_and_a_spawn_rejects_the_first_two_alone() {
-        let (mut logged, batch) = mixed_dispatch(&["agent_run", "agent_spawn", AWAIT_TOOL_ID]);
+        let (mut logged, batch) = mixed_dispatch(&["agent_run", "agent_delegate", AWAIT_TOOL_ID]);
         let joined = PromiseId::from_number(batch.promise_id_base);
         let spawned = PromiseId::from_number(batch.promise_id_base + 1);
         let run_call = invoked_result(&batch, &batch.calls[0], &joined);
@@ -15044,7 +15063,7 @@ mod tests {
 
     #[test]
     fn workflow_tools_dispatched_after_per_call_siblings_number_above_them() {
-        let (mut logged, first) = mixed_dispatch(&[crate::SLEEP_TOOL_ID, "agent_spawn"]);
+        let (mut logged, first) = mixed_dispatch(&[crate::SLEEP_TOOL_ID, "agent_delegate"]);
         let sleep = first.call_request(0, Default::default()).expect("sleep");
         let minted = logged
             .drive
@@ -17471,10 +17490,10 @@ mod tests {
             .append_action(
                 vec![CoreAgentEventProposal::new(
                     CoreAgentJoins::default(),
-                    CoreAgentEvent::Context(ContextEvent::EntriesApplied {
-                        base_revision: logged.drive.state().context.revision,
+                    CoreAgentEvent::Context(ContextEvent::entries_applied(
+                        logged.drive.state().context.revision,
                         entries,
-                    }),
+                    )),
                 )],
                 55,
             )

@@ -357,10 +357,10 @@ pub fn admit_command(
             .map_err(CommandError::Domain)?;
             Ok(vec![CoreAgentEventProposal::new(
                 CoreAgentJoins::default(),
-                CoreAgentEvent::Context(ContextEvent::EntriesApplied {
-                    base_revision: state.context.revision,
+                CoreAgentEvent::Context(ContextEvent::entries_applied(
+                    state.context.revision,
                     entries,
-                }),
+                )),
             )])
         }
         CoreAgentCommand::ReplaceContextPrefix {
@@ -776,10 +776,10 @@ pub fn admit_command(
                         run_id: Some(command.run_id),
                         ..CoreAgentJoins::default()
                     },
-                    CoreAgentEvent::Context(ContextEvent::EntriesApplied {
-                        base_revision: state.context.revision,
+                    CoreAgentEvent::Context(ContextEvent::entries_applied(
+                        state.context.revision,
                         entries,
-                    }),
+                    )),
                 ));
             }
             Ok(proposals)
@@ -1057,10 +1057,7 @@ fn fail_run_proposals(
         if !steering.is_empty() {
             proposals.push(CoreAgentEventProposal::new(
                 joins.clone(),
-                CoreAgentEvent::Context(ContextEvent::EntriesApplied {
-                    base_revision,
-                    entries: steering,
-                }),
+                CoreAgentEvent::Context(ContextEvent::entries_applied(base_revision, steering)),
             ));
         }
     }

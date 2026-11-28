@@ -263,9 +263,9 @@ async fn windows_model_task(required: &[environment_protocol::data::platform::Sh
             .any(|shell| shell.kind == ShellKind::Bash)
     );
     let cwd = wire_path(&project);
-    let facts = tools::environment::platform::describe("native-windows", initialized, &cwd);
+    let facts = tools::environment::platform::describe("native-windows", initialized);
     assert!(facts.contains("Operating system: Windows"));
-    assert!(facts.contains(&cwd.to_native()));
+    assert!(facts.contains("environment_read"));
     assert!(!facts.contains("transfers are unavailable"));
     let (_, ctx) = RemoteEnvironmentConnection::new(daemon.client.clone())
         .with_cwd(tools::fs::FsPath::from_environment(cwd.clone()))

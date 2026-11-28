@@ -562,23 +562,24 @@ impl Default for CodeModeFeature {
     }
 }
 
-/// Grants sub-agent delegation: `agent_run` (joined, result inline) and
-/// `agent_spawn` (promise, joined with `await`) over the listed agent
-/// profiles. Limits are root-scoped and attenuating: every descendant of a
-/// root session counts against the root, and a nested grant can narrow but
-/// never widen the limits pinned on its origin.
+/// Grants `agent_run` and `agent_delegate` over the listed profiles and
+/// environment agents. Every outstanding assignment counts against the root
+/// session's concurrency limit. Nested grants can further narrow the limits.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SubagentsFeature {
     #[serde(default = "default_feature_version")]
     pub version: u32,
-    /// The agent menu. Every id must name an existing profile; the model
-    /// picks by id and reads descriptions from the sub-agent catalog.
+    /// Native delegates available by profile ID.
+    #[serde(default)]
     pub agents: Vec<SubagentAgentRef>,
+    /// Named environment agents available for delegation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_agents: Vec<SubagentExternalGrant>,
     /// A child at depth `d` may spawn only while `d + 1 <= maxDepth`.
     #[serde(default = "default_subagent_max_depth")]
     pub max_depth: u32,
-    /// Open sessions under the root at any time, excluding the root.
+    /// Maximum outstanding assignments across the delegation tree.
     #[serde(default = "default_subagent_max_concurrent")]
     pub max_concurrent: u32,
     /// Per-child run deadline in milliseconds. Omit it for no time limit.
@@ -590,6 +591,16 @@ pub struct SubagentsFeature {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SubagentAgentRef {
     pub profile_id: ProfileId,
+}
+
+/// An operator-selected agent advertised by a concrete environment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SubagentExternalGrant {
+    /// Stable name in the parent's delegate catalog, unique across both engines.
+    pub name: ProfileId,
+    pub environment_id: EnvironmentId,
+    pub agent_id: String,
 }
 
 fn default_subagent_max_depth() -> u32 {
@@ -1148,12 +1159,19 @@ pub enum SessionOriginKind {
     Subagent,
 }
 
-/// The profile a sub-agent was spawned from, pinned at its revision.
+/// The delegate selected when the child was created. Native children pin a
+/// profile revision. External children pin the named environment agent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct SubagentAgentPin {
-    pub profile_id: ProfileId,
-    pub revision: u64,
+#[serde(untagged)]
+pub enum SubagentAgentPin {
+    Profile {
+        #[serde(rename = "profileId")]
+        profile_id: ProfileId,
+        revision: u64,
+    },
+    External {
+        external: SubagentExternalGrant,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1477,6 +1495,10 @@ pub enum ExternalTranscriptItemKindView {
     rename_all_fields = "camelCase"
 )]
 pub enum SessionEventKindView {
+    /// A passive agent note recorded for a future prompt in this external session.
+    ExternalAgentMessageAccepted {
+        entry: Box<ContextEntryView>,
+    },
     ExternalTranscriptItemCommitted {
         item: ExternalTranscriptItemView,
     },
@@ -1524,6 +1546,9 @@ pub enum SessionEventKindView {
     ExternalCommandDispatched {
         instance_id: String,
         operation_id: String,
+        /// Passive agent notes omitted from this prompt due to its delivery limits.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_message_warning: Option<String>,
     },
     ExternalJournalGap {
         instance_id: String,

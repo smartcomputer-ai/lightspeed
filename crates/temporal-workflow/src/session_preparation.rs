@@ -7,6 +7,26 @@ use harness::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub const ACTIVE_ENVIRONMENT_CATALOG_KEY: &str = "runtime.catalog.active_environment";
+
+/// Only the selected attachment's access and working directory scope its platform observation.
+pub fn active_environment_platform_origin(
+    feature: Option<&harness::EnvironmentsFeature>,
+    selected: Option<&harness::EnvironmentId>,
+) -> Option<String> {
+    let attachment = feature?.attachment(selected?.as_str())?;
+    let scope = serde_json::to_vec(&(
+        &attachment.environment_id,
+        attachment.access,
+        &attachment.working_directory,
+    ))
+    .expect("environment platform scope is serializable");
+    Some(format!(
+        "runtime.environment.platform:{}",
+        harness::BlobRef::from_bytes(&scope)
+    ))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionToolsetSource {
     pub config: SessionConfig,
@@ -52,7 +72,12 @@ pub fn attached_resources(features: &harness::FeaturesConfig) -> Vec<api::Resour
         .flat_map(|environments| &environments.environments)
         .map(|attachment| api::ResourceRef::Environment(attachment.environment_id.clone()));
     let mut resources = Vec::new();
-    for resource in workspaces.chain(environments) {
+    let delegate_environments = features
+        .subagents
+        .iter()
+        .flat_map(|subagents| &subagents.external_agents)
+        .map(|grant| api::ResourceRef::Environment(grant.environment_id.clone()));
+    for resource in workspaces.chain(environments).chain(delegate_environments) {
         if !resources.contains(&resource) {
             resources.push(resource);
         }
@@ -456,6 +481,14 @@ mod tests {
                 }],
                 ..Default::default()
             }),
+            subagents: Some(harness::SubagentsFeature {
+                external_agents: vec![harness::SubagentExternalConfig {
+                    name: "reviewer".into(),
+                    environment_id: "delegate-machine".into(),
+                    agent_id: "codex".into(),
+                }],
+                ..Default::default()
+            }),
             mcp: Some(harness::McpFeature {
                 servers: vec![harness::McpServerAttachment {
                     server_id: "crm".into(),
@@ -472,6 +505,7 @@ mod tests {
             vec![
                 api::ResourceRef::Workspace("repo".into()),
                 api::ResourceRef::Environment("prod-1".into()),
+                api::ResourceRef::Environment("delegate-machine".into()),
             ]
         );
         assert!(attached_resources(&harness::FeaturesConfig::default()).is_empty());

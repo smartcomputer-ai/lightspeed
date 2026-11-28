@@ -72,6 +72,7 @@ impl ToolCatalog {
                 definition.output_schema = callable::workflow_result_schema(
                     blobs,
                     contract,
+                    &tool.id,
                     authored,
                     definition.output_schema.take(),
                 )

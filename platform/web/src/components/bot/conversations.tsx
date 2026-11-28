@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { DropdownCaretIcon, SessionMainThreadIcon, SessionSubThreadIcon, SubAgentIcon, type IconComponent } from "@/icons";
-import type { BotEventOutcome, BotStateView } from "@/api";
+import { subagentName, type BotEventOutcome, type BotStateView } from "@/api";
 import type { SessionActivity } from "@lightspeed-ai/sdk";
 import { activityLabel, activityTone, sessionDotState } from "@/components/activity-dot";
 import { outcomeLabel, relativeTime, type StatusTone } from "@/components/bot/status";
@@ -82,11 +82,12 @@ export function botSubRows(state: BotStateView | undefined): BotSubRow[] {
   for (const session of subagents) {
     const state = sessionDotState(session);
     const closed = session.lifecycleStatus === "closed";
+    const delegate = session.origin ? subagentName(session.origin.agent) : undefined;
     byId.set(session.id, {
       id: session.id,
       title: sessionName(session),
-      kind: { thread: false, ...(session.origin?.agent?.profileId ? { profile: session.origin.agent.profileId } : {}) },
-      line: [session.origin?.agent?.profileId, state.label ?? (closed ? "Closed" : "Idle")].filter(Boolean).join(" · "),
+      kind: { thread: false, ...(delegate ? { profile: delegate } : {}) },
+      line: [delegate, state.label ?? (closed ? "Closed" : "Idle")].filter(Boolean).join(" · "),
       tone: state.tone,
       closed,
       atMs: session.updatedAtMs,

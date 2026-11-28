@@ -1,7 +1,7 @@
 import type { BotEventView, RunView } from "@lightspeed-ai/sdk";
 import type { Environment, SessionOrigin } from "@/api";
 import { closeSession, newSession, startRun } from "./engine";
-import { agentSpawn, mcpCall, readFile, runCommand, webFetch, writeFile } from "./fixtures/builders";
+import { agentDelegate, mcpCall, readFile, runCommand, webFetch, writeFile } from "./fixtures/builders";
 import type { BotRecord, DemoTurn, ResponderContext, SessionRecord, UniverseState } from "./store";
 
 /// Debug commands for the demo backend. A chat message (or steering) that
@@ -74,7 +74,7 @@ function subagentsTurn(words: string[], { store, universe, session, run }: Debug
   const profileId = [...universe.profiles.keys()][0] ?? "reviewer";
   const tasks = Array.from({ length: n }, (_, i) => `Debug sub-agent ${i + 1}: check part ${i + 1} of the work`);
   return {
-    tools: tasks.map((task, i) => agentSpawn(profileId, task, `debug-promise-${i + 1}`)),
+    tools: tasks.map((task, i) => agentDelegate(profileId, task, `debug-promise-${i + 1}`)),
     text: `Delegated ${n} sub-agent${n === 1 ? "" : "s"}; they work on their own and finish one after another.`,
     landed: () => {
       const parentOrigin = session.view.origin;

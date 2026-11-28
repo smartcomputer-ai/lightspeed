@@ -987,10 +987,10 @@ fn decide_active_tool_batch_completion(
     if !result_entries.is_empty() {
         proposals.push(CoreAgentEventProposal::new(
             joins.clone(),
-            CoreAgentEvent::Context(ContextEvent::EntriesApplied {
-                base_revision: state.context.revision,
-                entries: result_entries,
-            }),
+            CoreAgentEvent::Context(ContextEvent::entries_applied(
+                state.context.revision,
+                result_entries,
+            )),
         ));
     }
     proposals.push(CoreAgentEventProposal::new(

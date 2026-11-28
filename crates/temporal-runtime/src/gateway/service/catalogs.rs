@@ -29,6 +29,7 @@ mod tests {
             SKILL_CATALOG_CONTEXT_KEY,
             SUBAGENT_CATALOG_CONTEXT_KEY,
             "runtime.catalog.skills.environment",
+            "runtime.agent_message.example",
             "run",
             "run.1",
         ] {

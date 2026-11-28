@@ -2682,6 +2682,7 @@ mod tests {
         let view = api_projection::CoreAgentProjector::new(&blobs)
             .project_event_kind(&harness::CoreAgentEvent::Context(
                 harness::ContextEvent::EntriesApplied {
+                    retain_catalog_history: false,
                     base_revision: 0,
                     entries: vec![entry],
                 },

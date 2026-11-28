@@ -39,7 +39,7 @@ use tools::{
     limits::ToolLimits,
     runtime::InlineToolRuntime,
     runtime::ToolCatalog,
-    subagents::{AgentCallArgs, SubagentExecutionContextV1, SubagentToolKind},
+    subagents::{AgentCallArgs, SubagentExecutionContext, SubagentToolKind},
     workflow_tool::invoke_workflow_tool,
 };
 use vfs::{ResolvedWorkspaceAttachment, VfsCatalogError, VfsWorkspaceStore};
@@ -49,7 +49,7 @@ use crate::{
     environments::runtime::{
         ActiveEnvironmentBlocker, RuntimeEnvironment, SessionEnvironmentManager,
     },
-    subagents::await_spec_from_args,
+    subagents::{SubagentChildRuntime, await_spec_from_args},
 };
 
 #[derive(Clone)]
@@ -57,6 +57,7 @@ pub struct SessionTools {
     blobs: Arc<dyn BlobStore>,
     blob_graph: Option<Arc<dyn BlobGraphStore>>,
     sessions: Option<Arc<dyn SessionStore>>,
+    pub(super) subagent_runtime: Option<Arc<dyn SubagentChildRuntime>>,
     workspace_store: Arc<dyn VfsWorkspaceStore>,
     environments: SessionEnvironmentManager,
     environment_store: Option<Arc<dyn EnvironmentStore>>,
@@ -72,6 +73,7 @@ impl SessionTools {
             blobs,
             blob_graph: None,
             sessions: None,
+            subagent_runtime: None,
             workspace_store,
             environments,
             environment_store: None,
@@ -163,6 +165,86 @@ impl SessionTools {
                     format!("unknown concurrency tool {other:?}"),
                 )
                 .await
+            }
+        }
+    }
+
+    async fn invoke_agent_list(
+        &self,
+        request: &harness::ToolInvocationCallRequest,
+    ) -> Result<ToolInvocationResult, CoreAgentIoError> {
+        let call = &request.call;
+        let args: tools::agent_list::AgentListArgs = match self.read_tool_args(call).await? {
+            Ok(args) => args,
+            Err(failed) => return Ok(failed),
+        };
+        let after = match args.after.map(SessionId::try_new).transpose() {
+            Ok(after) => after,
+            Err(error) => {
+                return failed_result(self.blobs.as_ref(), call.call_id.clone(), error.to_string())
+                    .await;
+            }
+        };
+        let sessions = self
+            .sessions
+            .as_deref()
+            .ok_or_else(|| io_error("agent listing requires a session store"))?;
+        let result = super::agent_directory::list(
+            sessions,
+            self.blobs.as_ref(),
+            &request.session_id,
+            super::agent_directory::OwnGrant::Invocation(request.subagents_policy.as_ref()),
+            after.as_ref(),
+        )
+        .await
+        .map_err(|error| CoreAgentIoError::Retryable {
+            message: error.to_string(),
+            retry_after: None,
+        })?;
+        let visible = serde_json::to_string(&result).map_err(io_error)?;
+        self.succeeded_tool_result(call, &result, visible).await
+    }
+
+    async fn invoke_agent_message(
+        &self,
+        request: &harness::ToolInvocationCallRequest,
+    ) -> Result<ToolInvocationResult, CoreAgentIoError> {
+        use tools::agent_message::{AgentMessageArgs, AgentMessageDelivery};
+        let call = &request.call;
+        let args: AgentMessageArgs = match self.read_tool_args(call).await? {
+            Ok(args) => args,
+            Err(failed) => return Ok(failed),
+        };
+        if let Err(error) = args.validate() {
+            return failed_result(self.blobs.as_ref(), call.call_id.clone(), error.to_string())
+                .await;
+        }
+        let runtime = self
+            .subagent_runtime
+            .as_ref()
+            .ok_or_else(|| io_error("agent messaging is unavailable on this worker"))?;
+        match runtime.send_message(request, &args.to, &args.text).await {
+            Ok(receipt) => {
+                let timing = match receipt.delivery {
+                    AgentMessageDelivery::NextModelStep => "the next model step",
+                    AgentMessageDelivery::NextPrompt => "the next explicitly started prompt",
+                };
+                let text = format!("Message recorded in {} for {timing}.", receipt.session_id);
+                self.succeeded_tool_result(call, &receipt, text).await
+            }
+            Err(error)
+                if matches!(
+                    error.kind,
+                    api::AgentApiErrorKind::Internal | api::AgentApiErrorKind::OperationPending
+                ) =>
+            {
+                Err(CoreAgentIoError::Retryable {
+                    message: error.message,
+                    retry_after: None,
+                })
+            }
+            Err(error) => {
+                failed_result(self.blobs.as_ref(), call.call_id.clone(), error.message).await
             }
         }
     }
@@ -488,6 +570,11 @@ impl SessionTools {
                 JOB_SUBMIT_WORKFLOW_SEMANTIC_TYPE
             ) | (JOB_RUN_WORKFLOW_TOOL_ID, JOB_RUN_WORKFLOW_SEMANTIC_TYPE)
         );
+        let subagent_kind = SubagentToolKind::from_binding(
+            binding.definition.workflow_tool_id.as_str(),
+            binding.definition.semantic_type.as_str(),
+        );
+        let mut continuing_child = None;
         let execution_context_ref = if is_environment_job_workflow_tool {
             let Some(environment_id) = request.active_environment_id.as_ref() else {
                 return failed_result(
@@ -534,12 +621,7 @@ impl SessionTools {
                     .await
                     .map_err(map_blob_error)?,
             )
-        } else if SubagentToolKind::from_binding(
-            binding.definition.workflow_tool_id.as_str(),
-            binding.definition.semantic_type.as_str(),
-        )
-        .is_some()
-        {
+        } else if subagent_kind.is_some() {
             // Sub-agent admission: the grant on the batch request is
             // the authority. Validate the agent against its allowlist here,
             // pin the grant limits and parent identity for the execution,
@@ -563,33 +645,74 @@ impl SessionTools {
                 return failed_result(self.blobs.as_ref(), call.call_id.clone(), error.to_string())
                     .await;
             }
-            if !policy.agent_allowed(&args.agent) {
+            let name = if let Some(id) = &args.child_session_id {
+                let store = self
+                    .sessions
+                    .as_ref()
+                    .ok_or_else(|| io_error("subagent admission requires a session store"))?;
+                let child_id = harness::SessionId::try_new(id).map_err(io_error)?;
+                let record = store.load_session(&child_id).await.map_err(io_error)?;
+                let Some(origin) = record.and_then(|child| {
+                    child.origin.filter(|origin| {
+                        origin.parent_session_id == request.session_id
+                            && child.lifecycle_status
+                                != harness::storage::SessionLifecycleStatus::Closed
+                    })
+                }) else {
+                    return failed_result(
+                        self.blobs.as_ref(),
+                        call.call_id.clone(),
+                        "child_session_id must identify an open direct child. A newly spawned child may still be starting. Await its assignment promise for the outcome.",
+                    )
+                    .await;
+                };
+                if !origin.agent.permitted_by(policy) {
+                    return failed_result(
+                        self.blobs.as_ref(),
+                        call.call_id.clone(),
+                        "child's delegate binding is no longer granted",
+                    )
+                    .await;
+                }
+                origin.agent.name().to_owned()
+            } else {
+                args.agent.expect("validated new-child target")
+            };
+            if !policy.agent_allowed(&name) {
                 let allowed = policy
                     .agents
                     .iter()
                     .map(|agent| agent.profile_id.as_str())
+                    .chain(
+                        policy
+                            .external_agents
+                            .iter()
+                            .map(|grant| grant.name.as_str()),
+                    )
                     .collect::<Vec<_>>()
                     .join(", ");
-                return failed_result(
-                    self.blobs.as_ref(),
-                    call.call_id.clone(),
-                    format!(
-                        "agent {} is not in this session's sub-agent catalog (allowed: {allowed})",
-                        args.agent
-                    ),
-                )
-                .await;
+                return failed_result(self.blobs.as_ref(), call.call_id.clone(), format!(
+                    "agent {name} is not in this session's sub-agent catalog (allowed: {allowed})"
+                )).await;
             }
-            let context = SubagentExecutionContextV1::new(
+            let external = policy
+                .external_agents
+                .iter()
+                .find(|grant| grant.name == name)
+                .cloned();
+            let mut context = SubagentExecutionContext::new(
                 request.session_id.as_str().to_owned(),
                 request.run_id.as_u64(),
-                args.agent,
+                name,
                 policy.limits,
                 request
                     .active_environment_id
                     .as_ref()
                     .map(|id| id.as_str().to_owned()),
             );
+            context.external = external;
+            continuing_child = args.child_session_id.clone();
+            context.child_session_id = args.child_session_id;
             Some(
                 self.blobs
                     .put_bytes(serde_json::to_vec(&context).map_err(io_error)?)
@@ -716,7 +839,23 @@ impl SessionTools {
         )
         .await
         {
-            Ok(output) => {
+            Ok(mut output) => {
+                if subagent_kind == Some(SubagentToolKind::Delegate) {
+                    let session_id = match continuing_child {
+                        Some(id) => id,
+                        None => {
+                            let execution = output.output_json["executionId"]
+                                .as_str()
+                                .ok_or_else(|| io_error("missing subagent execution ID"))?;
+                            temporal_workflow::subagent_child_session_id(execution).to_string()
+                        }
+                    };
+                    let mut visible: serde_json::Value =
+                        serde_json::from_str(&output.model_visible_text).map_err(io_error)?;
+                    output.output_json["session_id"] = serde_json::json!(session_id);
+                    visible["session_id"] = serde_json::Value::String(session_id);
+                    output.model_visible_text = visible.to_string();
+                }
                 let mut result = self
                     .succeeded_tool_result(call, &output.output_json, output.model_visible_text)
                     .await?;
@@ -961,7 +1100,19 @@ impl SessionTools {
                         .await;
                     }
                 };
-                let output = environment_model_view(attachment, Some(&environment), active, policy);
+                let mut output =
+                    environment_model_view(attachment, Some(&environment), active, policy);
+                if output.working_directory.is_none()
+                    && let Some(gateway) = self.environment_gateway.as_ref()
+                {
+                    output.working_directory =
+                        crate::environments::sources::observe_default_working_directory(
+                            resolver,
+                            gateway,
+                            &environment,
+                        )
+                        .await;
+                }
                 self.succeeded_tool_result(
                     call,
                     &output,
@@ -1705,6 +1856,26 @@ impl SessionTools {
                 .await
                 .map(ToolCallExecution::Completed);
         }
+        if call
+            .tool_id
+            .as_ref()
+            .is_some_and(|id| id.as_str() == tools::agent_list::AGENT_LIST_TOOL_ID)
+        {
+            return self
+                .invoke_agent_list(&request)
+                .await
+                .map(ToolCallExecution::Completed);
+        }
+        if call
+            .tool_id
+            .as_ref()
+            .is_some_and(|id| id.as_str() == tools::agent_message::AGENT_MESSAGE_TOOL_ID)
+        {
+            return self
+                .invoke_agent_message(&request)
+                .await
+                .map(ToolCallExecution::Completed);
+        }
         let batch_request = request.into_batch_request();
         if call.tool_id.as_ref().is_some_and(is_concurrency_tool) {
             // A per-call dispatch owns exactly one promise slot.
@@ -2404,6 +2575,69 @@ mod tests {
             sibling_tool_ids: siblings.iter().map(|name| test_tool_id(name)).collect(),
             execution: harness::ToolExecutionSpec::default(),
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn live_agent_list_from_code_mode_finds_a_sibling_created_after_leaf_preparation() {
+        use crate::worker::agent_directory::tests::open;
+        use harness::storage::SubagentOriginAgent;
+        let blobs = Arc::new(InMemoryBlobStore::new());
+        let sessions = Arc::new(InMemorySessionStore::new());
+        let reviewer = || SubagentOriginAgent::Profile {
+            profile_id: "reviewer".into(),
+            profile_revision: 1,
+        };
+        open(
+            sessions.as_ref(),
+            "root",
+            None,
+            Some(subagents_policy(&["reviewer"], Default::default())),
+            1,
+        )
+        .await;
+        open(
+            sessions.as_ref(),
+            "agent_leaf",
+            Some(("root", reviewer())),
+            None,
+            2,
+        )
+        .await;
+        let runtime = SessionTools::new(blobs.clone(), Arc::new(TestCatalog::default()))
+            .with_session_store(sessions.clone());
+        let args = b"{}";
+        blobs.put_bytes(args.to_vec()).await.unwrap();
+        let mut call = per_call_request("agent_list", args, &[]);
+        call.call.tool_id = Some(harness::ToolId::new(tools::agent_list::AGENT_LIST_TOOL_ID));
+        call.session_id = SessionId::new("agent_leaf");
+        let first = runtime.invoke_call(call.clone()).await.unwrap();
+        let rows = |bytes: Vec<u8>| {
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["agents"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(
+            rows(blobs.read_bytes(&first.output_ref.unwrap()).await.unwrap()).len(),
+            1
+        );
+        open(
+            sessions.as_ref(),
+            "agent_peer",
+            Some(("root", reviewer())),
+            None,
+            3,
+        )
+        .await;
+        let CodeToolCallExecution::Completed(next) =
+            runtime.invoke_code_tool_call_execution(call).await.unwrap()
+        else {
+            panic!("directory reads must complete inline");
+        };
+        let rows = rows(blobs.read_bytes(&next.output_ref.unwrap()).await.unwrap());
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["session_id"], "agent_peer");
+        assert_eq!(rows[0]["relation"], "sibling");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -3299,10 +3533,7 @@ mod tests {
         kind: SubagentToolKind,
     ) -> harness::WorkflowToolBinding {
         let tool = tools::definitions::register(
-            match kind {
-                SubagentToolKind::Run => "subagent.run",
-                SubagentToolKind::Spawn => "subagent.spawn",
-            },
+            kind.builtin_tool_id(),
             Default::default(),
             harness::ToolParallelism::ParallelSafe,
             Default::default(),
@@ -3331,7 +3562,7 @@ mod tests {
                     reply_schema_ref: None,
                     deadline_after_ms: None,
                 },
-                SubagentToolKind::Spawn => harness::WorkflowToolCompletion::Promises {
+                SubagentToolKind::Delegate => harness::WorkflowToolCompletion::Promises {
                     reply_schema_ref: None,
                     deadline_after_ms: None,
                     max_promises: 1,
@@ -3427,7 +3658,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn code_tool_workflow_calls_preserve_parent_identity_and_reserved_promise_ranges() {
-        for kind in [SubagentToolKind::Run, SubagentToolKind::Spawn] {
+        for kind in [SubagentToolKind::Run, SubagentToolKind::Delegate] {
             let blobs = Arc::new(InMemoryBlobStore::new());
             let binding = subagent_binding(&blobs, kind).await;
             let tools = SessionTools::new(blobs.clone(), Arc::new(TestCatalog::default()));
@@ -3450,6 +3681,25 @@ mod tests {
                 panic!("workflow preparation must return effects");
             };
             assert_eq!(first.status, ToolCallStatus::Succeeded);
+            if kind == SubagentToolKind::Delegate {
+                let ack: serde_json::Value = serde_json::from_slice(
+                    &blobs
+                        .read_bytes(
+                            first
+                                .output_ref
+                                .as_ref()
+                                .expect("delegation acknowledgement"),
+                        )
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                let expected = temporal_workflow::subagent_child_session_id(
+                    ack["executionId"].as_str().unwrap(),
+                );
+                assert_eq!(ack["session_id"], expected.as_str());
+                assert_eq!(ack["promise"], "promise_65");
+            }
             let invocation = &first.effects[0].data;
             assert_eq!(invocation["run_id"], request.run_id.to_string());
             assert_eq!(invocation["turn_id"], request.turn_id.to_string());
@@ -3462,11 +3712,11 @@ mod tests {
                 serde_json::from_str(&invocation["completion_promises"]).unwrap();
             assert_eq!(promises[harness::REPLY_COMPLETION_KEY], "promise_65");
             let context_ref = &first.effects[0].refs["execution_context_ref"];
-            let context: SubagentExecutionContextV1 =
+            let context: SubagentExecutionContext =
                 serde_json::from_slice(&blobs.read_bytes(context_ref).await.unwrap()).unwrap();
             assert_eq!(
                 context,
-                SubagentExecutionContextV1::new(
+                SubagentExecutionContext::new(
                     "session-parent".to_owned(),
                     7,
                     "reviewer".to_owned(),
@@ -3678,6 +3928,103 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn followup_admission_refuses_foreign_and_revoked_children_without_starting_work() {
+        use harness::storage::{
+            SessionEngine, SessionOrigin, SessionOriginKind, SubagentOriginAgent,
+        };
+
+        let blobs = Arc::new(InMemoryBlobStore::new());
+        let sessions = Arc::new(InMemorySessionStore::new());
+        let owner = SessionId::new("session-parent");
+        let foreign = SessionId::new("other-parent");
+        let child = SessionId::new("review-child");
+        let session = |id: &SessionId| CreateSession {
+            session_id: id.clone(),
+            display_name: None,
+            metadata: Default::default(),
+            origin: None,
+            delete_after_close_ms: None,
+            created_at_ms: 1,
+        };
+        for parent in [&owner, &foreign] {
+            sessions.create_session(session(parent)).await.unwrap();
+        }
+        sessions
+            .reserve_subagent_assignment(
+                "creation",
+                &harness::SubmissionId::new("initial-review"),
+                CreateSession {
+                    origin: Some(SessionOrigin {
+                        kind: SessionOriginKind::Subagent,
+                        parent_session_id: owner.clone(),
+                        parent_run_id: 1,
+                        root_session_id: owner.clone(),
+                        depth: 1,
+                        invocation_id: "initial-review".into(),
+                        agent: SubagentOriginAgent::Profile {
+                            profile_id: "reviewer".into(),
+                            profile_revision: 1,
+                        },
+                        limits: Default::default(),
+                    }),
+                    ..session(&child)
+                },
+                SessionEngine::Core,
+                false,
+            )
+            .await
+            .unwrap();
+        let opened = harness::CoreAgentCodec
+            .encode_uncommitted(&harness::UncommittedCoreAgentEvent {
+                observed_at_ms: 2,
+                joins: Default::default(),
+                event: harness::CoreAgentEvent::Lifecycle(
+                    harness::CoreAgentLifecycleEvent::Opened {
+                        config: crate::worker::default_session_config(test_builtin_runtime().model),
+                    },
+                ),
+            })
+            .unwrap();
+        sessions
+            .append(AppendSessionEvents {
+                session_id: child,
+                expected_head: None,
+                events: vec![opened],
+            })
+            .await
+            .unwrap();
+        sessions
+            .release_subagent_assignment("creation", &owner)
+            .await
+            .unwrap();
+
+        let binding = agent_run_binding(&blobs).await;
+        let tools = SessionTools::new(blobs.clone(), Arc::new(TestCatalog::default()))
+            .with_session_store(sessions);
+        for (caller, grant, reason) in [
+            (foreign, "reviewer", "open direct child"),
+            (owner, "planner", "no longer granted"),
+        ] {
+            let mut request = agent_run_batch(
+                &blobs,
+                &binding,
+                br#"{"child_session_id":"review-child","input":"Review the fix"}"#,
+                Some(subagents_policy(&[grant], Default::default())),
+            )
+            .await;
+            request.session_id = caller;
+            let outcome = tools
+                .invoke_batch(request)
+                .await
+                .unwrap()
+                .completed_result()
+                .unwrap();
+            let error = failure_text(&blobs, &outcome.results[0]).await;
+            assert!(error.contains(reason), "{error}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn agent_run_pins_the_grant_and_parent_identity_in_the_execution_context() {
         let blobs = Arc::new(InMemoryBlobStore::new());
         let binding = agent_run_binding(&blobs).await;
@@ -3713,7 +4060,7 @@ mod tests {
             .get("execution_context_ref")
             .expect("execution context ref")
             .clone();
-        let context: SubagentExecutionContextV1 = serde_json::from_slice(
+        let context: SubagentExecutionContext = serde_json::from_slice(
             &blobs
                 .read_bytes(&context_ref)
                 .await
@@ -3722,7 +4069,7 @@ mod tests {
         .expect("decode execution context");
         assert_eq!(
             context,
-            SubagentExecutionContextV1::new(
+            SubagentExecutionContext::new(
                 "session-parent".to_owned(),
                 7,
                 "reviewer".to_owned(),
@@ -3730,7 +4077,7 @@ mod tests {
                 None
             )
         );
-        assert_eq!(context.version, SubagentExecutionContextV1::VERSION);
+        assert_eq!(context.version, SubagentExecutionContext::VERSION);
 
         // Admission is idempotent per call identity.
         let retried = tools
@@ -5231,7 +5578,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_malformed_await_fails_alone_and_keeps_the_spawn_beside_it() {
         let blobs = Arc::new(InMemoryBlobStore::new());
-        let binding = subagent_binding(&blobs, SubagentToolKind::Spawn).await;
+        let binding = subagent_binding(&blobs, SubagentToolKind::Delegate).await;
         let tools = SessionTools::new(blobs.clone(), Arc::new(TestCatalog::default()));
         let mut request = agent_run_batch(
             &blobs,
@@ -5240,7 +5587,7 @@ mod tests {
             Some(subagents_policy(&["reviewer"], Default::default())),
         )
         .await;
-        request.calls[0].tool_name = ToolName::new(SubagentToolKind::Spawn.tool_name());
+        request.calls[0].tool_name = ToolName::new(SubagentToolKind::Delegate.tool_name());
         // `timeout` instead of `timeout_ms`: the argument structs deny unknown fields.
         let wait_args = blobs
             .put_bytes(br#"{"promises":["promise_1"],"timeout":5}"#.to_vec())

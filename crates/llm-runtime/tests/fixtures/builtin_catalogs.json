@@ -2753,26 +2753,29 @@
       "tool_choice": "auto",
       "tools": [
         {
-          "description": "Run a sub-agent from the sub-agent catalog with a complete brief and return its result when it finishes. Several agent_run calls in one turn run concurrently and return together.",
-          "name": "agent_run",
+          "description": "Assign a brief to a new or existing child. Returns session_id and a promise immediately. A new child accepts follow-ups once it opens. Await the promise for the result or setup failure.",
+          "name": "agent_delegate",
           "parameters": {
             "additionalProperties": false,
             "properties": {
               "agent": {
-                "description": "Profile id of the sub-agent, from the sub-agent catalog in your context.",
+                "description": "Delegate name from the catalog. Choose exactly one of agent (new child) or child_session_id (existing child).",
+                "type": "string"
+              },
+              "child_session_id": {
+                "description": "Session ID of your existing child to receive another assignment.",
                 "type": "string"
               },
               "input": {
-                "description": "The complete brief. The sub-agent sees only this text plus its own profile instructions; include everything it needs.",
+                "description": "The brief for this assignment. Include context the child needs.",
                 "type": "string"
               },
               "label": {
-                "description": "Short human-readable name for this delegation, shown in the sessions tree.",
+                "description": "Optional name for a new child, shown in the sessions tree. Omit for follow-ups.",
                 "type": "string"
               }
             },
             "required": [
-              "agent",
               "input"
             ],
             "type": "object"
@@ -2781,26 +2784,71 @@
           "type": "function"
         },
         {
-          "description": "Start a sub-agent from the sub-agent catalog with a complete brief and return a promise immediately. Join it later with await (any/all/timeout); cancel closes the child.",
-          "name": "agent_spawn",
+          "description": "List reachable open parent, child and sibling sessions, including their session IDs and current activity. Only direct children can receive a new assignment from you. Pass next_after as after to read the next page.",
+          "name": "agent_list",
           "parameters": {
             "additionalProperties": false,
             "properties": {
-              "agent": {
-                "description": "Profile id of the sub-agent, from the sub-agent catalog in your context.",
+              "after": {
+                "description": "Session ID returned as next_after on the previous page.",
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "strict": false,
+          "type": "function"
+        },
+        {
+          "description": "Record a note for your parent, direct child, or sibling without starting a run. A native recipient sees it at its next model step. An external recipient queues the note for its next explicitly started prompt, subject to the driver's input limit.",
+          "name": "agent_message",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "text": {
+                "description": "The message to add to the recipient's context.",
+                "minLength": 1,
                 "type": "string"
               },
-              "input": {
-                "description": "The complete brief. The sub-agent sees only this text plus its own profile instructions; include everything it needs.",
-                "type": "string"
-              },
-              "label": {
-                "description": "Short human-readable name for this delegation, shown in the sessions tree.",
+              "to": {
+                "description": "Use parent to address your parent, or the session ID of a direct child or a sibling.",
+                "minLength": 1,
                 "type": "string"
               }
             },
             "required": [
-              "agent",
+              "to",
+              "text"
+            ],
+            "type": "object"
+          },
+          "strict": false,
+          "type": "function"
+        },
+        {
+          "description": "Assign a brief to a new or existing child and return this assignment’s terminal result. Several calls in one turn run concurrently and return together.",
+          "name": "agent_run",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "agent": {
+                "description": "Delegate name from the catalog. Choose exactly one of agent (new child) or child_session_id (existing child).",
+                "type": "string"
+              },
+              "child_session_id": {
+                "description": "Session ID of your existing child to receive another assignment.",
+                "type": "string"
+              },
+              "input": {
+                "description": "The brief for this assignment. Include context the child needs.",
+                "type": "string"
+              },
+              "label": {
+                "description": "Optional name for a new child, shown in the sessions tree. Omit for follow-ups.",
+                "type": "string"
+              }
+            },
+            "required": [
               "input"
             ],
             "type": "object"
@@ -2826,7 +2874,7 @@
               "promises": {
                 "description": "Promise ids to park on.",
                 "items": {
-                  "description": "Promise handle (promise_<n>) returned by a promise-creating tool such as agent_spawn, job_submit, or sleep.",
+                  "description": "Promise handle (promise_<n>) returned by a promise-creating tool such as agent_delegate, job_submit, or sleep.",
                   "type": "string"
                 },
                 "maxItems": 32,
@@ -6169,56 +6217,100 @@
       },
       "tools": [
         {
-          "description": "Run a sub-agent from the sub-agent catalog with a complete brief and return its result when it finishes. Several agent_run calls in one turn run concurrently and return together.",
+          "description": "Assign a brief to a new or existing child. Returns session_id and a promise immediately. A new child accepts follow-ups once it opens. Await the promise for the result or setup failure.",
           "input_schema": {
             "additionalProperties": false,
             "properties": {
               "agent": {
-                "description": "Profile id of the sub-agent, from the sub-agent catalog in your context.",
+                "description": "Delegate name from the catalog. Choose exactly one of agent (new child) or child_session_id (existing child).",
+                "type": "string"
+              },
+              "child_session_id": {
+                "description": "Session ID of your existing child to receive another assignment.",
                 "type": "string"
               },
               "input": {
-                "description": "The complete brief. The sub-agent sees only this text plus its own profile instructions; include everything it needs.",
+                "description": "The brief for this assignment. Include context the child needs.",
                 "type": "string"
               },
               "label": {
-                "description": "Short human-readable name for this delegation, shown in the sessions tree.",
+                "description": "Optional name for a new child, shown in the sessions tree. Omit for follow-ups.",
                 "type": "string"
               }
             },
             "required": [
-              "agent",
+              "input"
+            ],
+            "type": "object"
+          },
+          "name": "agent_delegate"
+        },
+        {
+          "description": "List reachable open parent, child and sibling sessions, including their session IDs and current activity. Only direct children can receive a new assignment from you. Pass next_after as after to read the next page.",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "after": {
+                "description": "Session ID returned as next_after on the previous page.",
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "name": "agent_list"
+        },
+        {
+          "description": "Record a note for your parent, direct child, or sibling without starting a run. A native recipient sees it at its next model step. An external recipient queues the note for its next explicitly started prompt, subject to the driver's input limit.",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "text": {
+                "description": "The message to add to the recipient's context.",
+                "minLength": 1,
+                "type": "string"
+              },
+              "to": {
+                "description": "Use parent to address your parent, or the session ID of a direct child or a sibling.",
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "to",
+              "text"
+            ],
+            "type": "object"
+          },
+          "name": "agent_message"
+        },
+        {
+          "description": "Assign a brief to a new or existing child and return this assignment’s terminal result. Several calls in one turn run concurrently and return together.",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "agent": {
+                "description": "Delegate name from the catalog. Choose exactly one of agent (new child) or child_session_id (existing child).",
+                "type": "string"
+              },
+              "child_session_id": {
+                "description": "Session ID of your existing child to receive another assignment.",
+                "type": "string"
+              },
+              "input": {
+                "description": "The brief for this assignment. Include context the child needs.",
+                "type": "string"
+              },
+              "label": {
+                "description": "Optional name for a new child, shown in the sessions tree. Omit for follow-ups.",
+                "type": "string"
+              }
+            },
+            "required": [
               "input"
             ],
             "type": "object"
           },
           "name": "agent_run"
-        },
-        {
-          "description": "Start a sub-agent from the sub-agent catalog with a complete brief and return a promise immediately. Join it later with await (any/all/timeout); cancel closes the child.",
-          "input_schema": {
-            "additionalProperties": false,
-            "properties": {
-              "agent": {
-                "description": "Profile id of the sub-agent, from the sub-agent catalog in your context.",
-                "type": "string"
-              },
-              "input": {
-                "description": "The complete brief. The sub-agent sees only this text plus its own profile instructions; include everything it needs.",
-                "type": "string"
-              },
-              "label": {
-                "description": "Short human-readable name for this delegation, shown in the sessions tree.",
-                "type": "string"
-              }
-            },
-            "required": [
-              "agent",
-              "input"
-            ],
-            "type": "object"
-          },
-          "name": "agent_spawn"
         },
         {
           "description": "Park this run until the listed promises settle. Timeout returns a partial snapshot; remaining promises stay pending and re-awaitable.",
@@ -6237,7 +6329,7 @@
               "promises": {
                 "description": "Promise ids to park on.",
                 "items": {
-                  "description": "Promise handle (promise_<n>) returned by a promise-creating tool such as agent_spawn, job_submit, or sleep.",
+                  "description": "Promise handle (promise_<n>) returned by a promise-creating tool such as agent_delegate, job_submit, or sleep.",
                   "type": "string"
                 },
                 "maxItems": 32,
@@ -9601,26 +9693,29 @@
       "tools": [
         {
           "function": {
-            "description": "Run a sub-agent from the sub-agent catalog with a complete brief and return its result when it finishes. Several agent_run calls in one turn run concurrently and return together.",
-            "name": "agent_run",
+            "description": "Assign a brief to a new or existing child. Returns session_id and a promise immediately. A new child accepts follow-ups once it opens. Await the promise for the result or setup failure.",
+            "name": "agent_delegate",
             "parameters": {
               "additionalProperties": false,
               "properties": {
                 "agent": {
-                  "description": "Profile id of the sub-agent, from the sub-agent catalog in your context.",
+                  "description": "Delegate name from the catalog. Choose exactly one of agent (new child) or child_session_id (existing child).",
+                  "type": "string"
+                },
+                "child_session_id": {
+                  "description": "Session ID of your existing child to receive another assignment.",
                   "type": "string"
                 },
                 "input": {
-                  "description": "The complete brief. The sub-agent sees only this text plus its own profile instructions; include everything it needs.",
+                  "description": "The brief for this assignment. Include context the child needs.",
                   "type": "string"
                 },
                 "label": {
-                  "description": "Short human-readable name for this delegation, shown in the sessions tree.",
+                  "description": "Optional name for a new child, shown in the sessions tree. Omit for follow-ups.",
                   "type": "string"
                 }
               },
               "required": [
-                "agent",
                 "input"
               ],
               "type": "object"
@@ -9631,26 +9726,75 @@
         },
         {
           "function": {
-            "description": "Start a sub-agent from the sub-agent catalog with a complete brief and return a promise immediately. Join it later with await (any/all/timeout); cancel closes the child.",
-            "name": "agent_spawn",
+            "description": "List reachable open parent, child and sibling sessions, including their session IDs and current activity. Only direct children can receive a new assignment from you. Pass next_after as after to read the next page.",
+            "name": "agent_list",
             "parameters": {
               "additionalProperties": false,
               "properties": {
-                "agent": {
-                  "description": "Profile id of the sub-agent, from the sub-agent catalog in your context.",
+                "after": {
+                  "description": "Session ID returned as next_after on the previous page.",
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "strict": false
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "Record a note for your parent, direct child, or sibling without starting a run. A native recipient sees it at its next model step. An external recipient queues the note for its next explicitly started prompt, subject to the driver's input limit.",
+            "name": "agent_message",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "text": {
+                  "description": "The message to add to the recipient's context.",
+                  "minLength": 1,
                   "type": "string"
                 },
-                "input": {
-                  "description": "The complete brief. The sub-agent sees only this text plus its own profile instructions; include everything it needs.",
-                  "type": "string"
-                },
-                "label": {
-                  "description": "Short human-readable name for this delegation, shown in the sessions tree.",
+                "to": {
+                  "description": "Use parent to address your parent, or the session ID of a direct child or a sibling.",
+                  "minLength": 1,
                   "type": "string"
                 }
               },
               "required": [
-                "agent",
+                "to",
+                "text"
+              ],
+              "type": "object"
+            },
+            "strict": false
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "Assign a brief to a new or existing child and return this assignment’s terminal result. Several calls in one turn run concurrently and return together.",
+            "name": "agent_run",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "agent": {
+                  "description": "Delegate name from the catalog. Choose exactly one of agent (new child) or child_session_id (existing child).",
+                  "type": "string"
+                },
+                "child_session_id": {
+                  "description": "Session ID of your existing child to receive another assignment.",
+                  "type": "string"
+                },
+                "input": {
+                  "description": "The brief for this assignment. Include context the child needs.",
+                  "type": "string"
+                },
+                "label": {
+                  "description": "Optional name for a new child, shown in the sessions tree. Omit for follow-ups.",
+                  "type": "string"
+                }
+              },
+              "required": [
                 "input"
               ],
               "type": "object"
@@ -9678,7 +9822,7 @@
                 "promises": {
                   "description": "Promise ids to park on.",
                   "items": {
-                    "description": "Promise handle (promise_<n>) returned by a promise-creating tool such as agent_spawn, job_submit, or sleep.",
+                    "description": "Promise handle (promise_<n>) returned by a promise-creating tool such as agent_delegate, job_submit, or sleep.",
                     "type": "string"
                   },
                   "maxItems": 32,

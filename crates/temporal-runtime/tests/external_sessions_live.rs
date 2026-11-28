@@ -656,30 +656,6 @@ fn projected_run_text(events: &[api::SessionEventView], run_id: &str) -> String 
         .collect()
 }
 
-async fn wait_for_event(
-    api: &GatewayAgentApi,
-    id: &SessionId,
-    matches: impl Fn(&SessionEventKindView) -> bool,
-) -> anyhow::Result<()> {
-    let mut after = None;
-    loop {
-        let page = api
-            .read_session_events(api::SessionEventsReadParams {
-                session_id: id.to_string(),
-                direction: api::SessionEventDirection::Forward,
-                before: None,
-                after,
-                limit: Some(64),
-                wait_ms: Some(10_000),
-            })
-            .await?;
-        if page.events.iter().any(|event| matches(&event.kind)) {
-            return Ok(());
-        }
-        after = page.next_cursor.or(after);
-    }
-}
-
 async fn history(
     api: &GatewayAgentApi,
     id: &SessionId,
