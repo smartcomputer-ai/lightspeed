@@ -130,7 +130,7 @@ fn session_config() -> SessionConfig {
                 }),
             }),
             subagents: Some(SubagentsFeature {
-                external_agents: Vec::new(),
+                allow_environment_agents: true,
                 version: 1,
                 agents: vec![SubagentAgentConfig {
                     profile_id: "researcher".to_owned(),

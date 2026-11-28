@@ -300,9 +300,23 @@ it("summarizes existing overrides while collapsed and preserves them on expansio
   expect(current).toHaveProperty("features.environments.skills", {});
 });
 
+it("allows delegation to environment agents without selecting a Lightspeed profile", async () => {
+  await setup({ features: { environments: { environments: [{ environmentId: "dev", access: "exec" }] } } });
+  await toggle("Enable Sub-agents");
+  const label = [...container.querySelectorAll("label")].find((item) => item.textContent === "Allow agents from attached environments")!;
+  expect(label.control).toHaveProperty("checked", false);
+  expect(error).toBeNull();
+  await act(async () => label.click());
+  expect(current).toHaveProperty("features.subagents", { agents: [], allowEnvironmentAgents: true });
+  expect(error).toBeNull();
+  await act(async () => label.click());
+  expect(current).toHaveProperty("features.subagents", { agents: [] });
+  expect(error).toBeNull();
+});
+
 it("hides sub-agent limits by default and preserves overrides while collapsed", async () => {
   await setup({ features: { subagents: { agents: ["reviewer"], maxDepth: 3, maxConcurrent: 24 } } });
-  expect(container.textContent).toContain("Agents");
+  expect(container.textContent).toContain("Lightspeed profiles");
   expect(container.textContent).toContain("2 custom limits");
   expect(container.querySelector('input[type="number"]')).toBeNull();
   const button = container.querySelector<HTMLButtonElement>('[aria-label="Customize sub-agent limits"]')!;

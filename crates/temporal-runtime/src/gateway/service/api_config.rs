@@ -136,12 +136,6 @@ impl GatewayAgentApi {
         let Some(subagents) = features.subagents.as_ref() else {
             return Ok(());
         };
-        for grant in &subagents.external_agents {
-            environment_protocol::ids::AgentId::new(&grant.agent_id)
-                .map_err(|error| AgentApiError::invalid_request(error.to_string()))?;
-            harness::EnvironmentId::try_new(grant.environment_id.clone())
-                .map_err(|error| AgentApiError::invalid_request(error.to_string()))?;
-        }
         for agent in &subagents.agents {
             let profile_id =
                 api::ProfileId::try_new(agent.profile_id.clone()).map_err(|error| {
@@ -321,15 +315,7 @@ fn features_from_api(
                         profile_id: agent.profile_id.as_str().to_owned(),
                     })
                     .collect(),
-                external_agents: subagents
-                    .external_agents
-                    .into_iter()
-                    .map(|grant| harness::SubagentExternalConfig {
-                        name: grant.name.as_str().to_owned(),
-                        environment_id: grant.environment_id,
-                        agent_id: grant.agent_id,
-                    })
-                    .collect(),
+                allow_environment_agents: subagents.allow_environment_agents,
                 limits: harness::SubagentLimits {
                     max_depth: subagents.max_depth,
                     max_concurrent: subagents.max_concurrent,

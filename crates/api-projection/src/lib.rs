@@ -2495,18 +2495,7 @@ fn subagents_feature_to_api(
                 })
             })
             .collect::<Result<Vec<_>, AgentApiError>>()?,
-        external_agents: subagents
-            .external_agents
-            .iter()
-            .map(|grant| {
-                Ok(api::SubagentExternalGrant {
-                    name: api::ProfileId::try_new(grant.name.clone())
-                        .map_err(|error| AgentApiError::internal(error.to_string()))?,
-                    environment_id: grant.environment_id.clone(),
-                    agent_id: grant.agent_id.clone(),
-                })
-            })
-            .collect::<Result<Vec<_>, AgentApiError>>()?,
+        allow_environment_agents: subagents.allow_environment_agents,
         max_depth: subagents.limits.max_depth,
         max_concurrent: subagents.limits.max_concurrent,
         run_timeout_ms: subagents.limits.run_timeout_ms,
@@ -2537,9 +2526,7 @@ pub fn session_origin_to_api(
             },
             harness::storage::SubagentOriginAgent::External { external } => {
                 api::SubagentAgentPin::External {
-                    external: api::SubagentExternalGrant {
-                        name: api::ProfileId::try_new(external.name.clone())
-                            .map_err(|e| AgentApiError::internal(e.to_string()))?,
+                    external: api::SubagentEnvironmentAgent {
                         agent_id: external.agent_id.clone(),
                         environment_id: external.environment_id.clone(),
                     },
@@ -5576,7 +5563,7 @@ mod tests {
                     }),
                 }),
                 subagents: Some(harness::SubagentsFeature {
-                    external_agents: Vec::new(),
+                    allow_environment_agents: true,
                     version: harness::CURRENT_FEATURE_VERSION,
                     agents: vec![harness::SubagentAgentConfig {
                         profile_id: "researcher".to_owned(),
@@ -5663,7 +5650,7 @@ mod tests {
                         }),
                     }),
                     subagents: Some(api::SubagentsFeature {
-                        external_agents: Vec::new(),
+                        allow_environment_agents: true,
                         version: api::CURRENT_FEATURE_VERSION,
                         agents: vec![api::SubagentAgentRef {
                             profile_id: api::ProfileId::try_new("researcher".to_owned())
@@ -5737,7 +5724,6 @@ mod tests {
         let external = harness::storage::SessionOrigin {
             agent: harness::storage::SubagentOriginAgent::External {
                 external: harness::SubagentExternalConfig {
-                    name: "reviewer".into(),
                     environment_id: "env-local".into(),
                     agent_id: "codex".into(),
                 },
@@ -5747,7 +5733,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(session_origin_to_api(&external).unwrap().agent).unwrap(),
             serde_json::json!({
-                "external": { "name": "reviewer", "environmentId": "env-local", "agentId": "codex" }
+                "external": { "environmentId": "env-local", "agentId": "codex" }
             })
         );
     }

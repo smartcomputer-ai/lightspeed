@@ -460,6 +460,7 @@
                 "profile_id": "researcher"
               }
             ],
+            "allow_environment_agents": true,
             "max_concurrent": 3,
             "max_depth": 2,
             "run_timeout_ms": 60000,

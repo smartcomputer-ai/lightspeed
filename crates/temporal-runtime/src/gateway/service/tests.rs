@@ -3569,15 +3569,21 @@ fn a_root_can_list_and_message_native_or_external_delegates() {
         GatewayAgentApi::session_toolset_config(config, false, false).agent_message
     };
     assert!(!visible(&config));
-    config.features.subagents = Some(harness::SubagentsFeature {
-        external_agents: vec![harness::SubagentExternalConfig {
-            name: "reviewer".into(),
-            environment_id: "dev".into(),
-            agent_id: "codex".into(),
-        }],
-        ..Default::default()
-    });
+    config.features.subagents = Some(harness::SubagentsFeature::default());
+    assert!(!visible(&config));
+    config
+        .features
+        .subagents
+        .as_mut()
+        .unwrap()
+        .allow_environment_agents = true;
     assert!(visible(&config));
+    config
+        .features
+        .subagents
+        .as_mut()
+        .unwrap()
+        .allow_environment_agents = false;
     config
         .features
         .subagents

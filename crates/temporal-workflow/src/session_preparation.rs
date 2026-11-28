@@ -72,12 +72,7 @@ pub fn attached_resources(features: &harness::FeaturesConfig) -> Vec<api::Resour
         .flat_map(|environments| &environments.environments)
         .map(|attachment| api::ResourceRef::Environment(attachment.environment_id.clone()));
     let mut resources = Vec::new();
-    let delegate_environments = features
-        .subagents
-        .iter()
-        .flat_map(|subagents| &subagents.external_agents)
-        .map(|grant| api::ResourceRef::Environment(grant.environment_id.clone()));
-    for resource in workspaces.chain(environments).chain(delegate_environments) {
+    for resource in workspaces.chain(environments) {
         if !resources.contains(&resource) {
             resources.push(resource);
         }
@@ -482,11 +477,7 @@ mod tests {
                 ..Default::default()
             }),
             subagents: Some(harness::SubagentsFeature {
-                external_agents: vec![harness::SubagentExternalConfig {
-                    name: "reviewer".into(),
-                    environment_id: "delegate-machine".into(),
-                    agent_id: "codex".into(),
-                }],
+                allow_environment_agents: true,
                 ..Default::default()
             }),
             mcp: Some(harness::McpFeature {
@@ -505,7 +496,6 @@ mod tests {
             vec![
                 api::ResourceRef::Workspace("repo".into()),
                 api::ResourceRef::Environment("prod-1".into()),
-                api::ResourceRef::Environment("delegate-machine".into()),
             ]
         );
         assert!(attached_resources(&harness::FeaturesConfig::default()).is_empty());

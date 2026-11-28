@@ -137,6 +137,7 @@ impl Discovery<'_> {
 
 pub(crate) struct Publication {
     pub platform: PlatformObservation,
+    pub agent_ids: Result<Vec<String>, ObservationError>,
     pub skill_command: Option<CoreAgentCommand>,
     pub prompt_entries: BTreeMap<ContextEntryKey, ContextEntryInput>,
 }
@@ -190,7 +191,7 @@ pub(crate) async fn refresh(
     };
     let result = async {
         let scope = temporal_workflow::active_environment_platform_origin(feature, environment_id);
-        let platform =
+        let (platform, agent_ids) =
             match tokio::time::timeout(Duration::from_secs(4), discovery.connection()).await {
                 Ok(Ok(connection)) => {
                     let id = environment_id.expect("connected environment");
@@ -201,7 +202,10 @@ pub(crate) async fn refresh(
                         scope.expect("connected environment has an attached scope"),
                     )
                     .await?;
-                    PlatformObservation::Observed(entry)
+                    (
+                        PlatformObservation::Observed(entry),
+                        Ok(agent_ids(&connection.initialized)),
+                    )
                 }
                 failure => {
                     let error = match failure {
@@ -218,8 +222,8 @@ pub(crate) async fn refresh(
                         }
                         _ => PlatformObservation::Clear,
                     };
-                    discovery.connection_error = Some(error);
-                    observation
+                    discovery.connection_error = Some(error.clone());
+                    (observation, Err(error))
                 }
             };
         let skill_command =
@@ -228,6 +232,7 @@ pub(crate) async fn refresh(
         let prompt_entries = crate::environments::prompts::refresh(blobs, &mut discovery).await?;
         Ok(Publication {
             platform,
+            agent_ids,
             skill_command,
             prompt_entries,
         })
@@ -238,6 +243,85 @@ pub(crate) async fn refresh(
         let _ = tokio::time::timeout(Duration::from_secs(1), connection.client.close()).await;
     }
     result
+}
+
+fn agent_ids(initialized: &InitializeResponse) -> Vec<String> {
+    initialized
+        .capabilities
+        .agent
+        .iter()
+        .flat_map(|capability| &capability.agents)
+        .filter(|agent| agent.driver.as_str() == super::ACP_DRIVER)
+        .map(|agent| agent.agent_id.as_str().to_owned())
+        .collect()
+}
+
+/// Observe advertised agents without waking an environment. The active attachment
+/// has already been observed by source discovery and uses that same handshake.
+pub(crate) async fn attached_agent_ids(
+    resolver: Option<&EnvironmentResolver>,
+    gateway: Option<&EnvironmentGatewayClientConfig>,
+    feature: &EnvironmentsFeature,
+    active: Option<&EnvironmentId>,
+    active_result: Result<Vec<String>, ObservationError>,
+) -> BTreeMap<String, Option<Vec<String>>> {
+    use futures_util::{StreamExt, stream};
+    let mut observations: BTreeMap<_, _> = feature
+        .environments
+        .iter()
+        .filter(|a| a.access.allows_exec())
+        .map(|a| (a.environment_id.clone(), None))
+        .collect();
+    if let Some(id) = active
+        && let Some(value) = observations.get_mut(id.as_str())
+    {
+        *value = observed_agent_ids(active_result);
+    }
+    let (Some(resolver), Some(gateway)) = (resolver, gateway) else {
+        return observations;
+    };
+    let remaining: Vec<_> = observations
+        .keys()
+        .filter(|id| active.is_none_or(|a| a.as_str() != id.as_str()))
+        .cloned()
+        .collect();
+    // Give each eligible machine a turn within the run's discovery budget,
+    // including those queued behind a group of unresponsive routes.
+    const PARALLEL_PROBES: usize = 8;
+    let waves = remaining.len().div_ceil(PARALLEL_PROBES).max(1);
+    let probe_budget = Duration::from_secs(4).div_f64(waves as f64);
+    let checks = stream::iter(remaining)
+        .map(|id| async move {
+            let result = async {
+                let env_id = EnvironmentId::try_new(&id)
+                    .map_err(|error| ObservationError::Invalid(error.to_string()))?;
+                let connection = connect(resolver, gateway, feature, &env_id).await?;
+                let ids = agent_ids(&connection.initialized);
+                tokio::spawn(async move {
+                    let _ = connection.client.close().await;
+                });
+                Ok(ids)
+            };
+            let observed = tokio::time::timeout(probe_budget, result)
+                .await
+                .ok()
+                .and_then(observed_agent_ids);
+            (id, observed)
+        })
+        .buffer_unordered(PARALLEL_PROBES);
+    futures_util::pin_mut!(checks);
+    while let Some((id, result)) = checks.next().await {
+        observations.insert(id, result);
+    }
+    observations
+}
+
+fn observed_agent_ids(result: Result<Vec<String>, ObservationError>) -> Option<Vec<String>> {
+    match result {
+        Ok(ids) => Some(ids),
+        Err(ObservationError::Invalid(_)) => Some(Vec::new()),
+        Err(ObservationError::Unavailable(_)) => None,
+    }
 }
 
 // Drop also records elapsed time when a bounded attempt is cancelled.

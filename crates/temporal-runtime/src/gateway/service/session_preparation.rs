@@ -23,7 +23,7 @@ impl SessionPreparationService {
         config.agent_message = features
             .subagents
             .as_ref()
-            .is_some_and(|grant| !grant.agents.is_empty() || !grant.external_agents.is_empty());
+            .is_some_and(harness::SubagentsFeature::can_delegate);
         config.environment_read = features.environments.is_some();
         config.environment_selection = features
             .environments
@@ -55,8 +55,8 @@ impl SessionPreparationService {
         if features.timers.is_some() {
             config.concurrency = tools::concurrency::ConcurrencyToolsetConfig::timer();
         } else if features.subagents.is_some() {
-            // `agent_delegate` returns promises the model joins with the base
-            // concurrency tools. Sleep stays behind the timers grant.
+            // An existing assignment's promise remains controllable after the
+            // last delegate is disabled. Sleep stays behind the timers grant.
             config.concurrency = tools::concurrency::ConcurrencyToolsetConfig::enabled();
         }
         if include_environment_tools && let Some(environment) = &features.environments {
@@ -307,7 +307,11 @@ impl SessionPreparationService {
             .as_ref()
             .and_then(|environments| environments.tool_access())
             .is_some_and(|access| access.allows_jobs());
-        let subagents = session_config.features.subagents.is_some();
+        let subagents = session_config
+            .features
+            .subagents
+            .as_ref()
+            .is_some_and(harness::SubagentsFeature::can_delegate);
         let code_mode = session_config.features.code_mode.is_some();
         let mut declarations = Vec::new();
         if jobs {

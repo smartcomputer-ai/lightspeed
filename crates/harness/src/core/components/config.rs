@@ -412,8 +412,9 @@ pub struct SubagentsFeature {
     /// Native profiles the parent may delegate to.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agents: Vec<SubagentAgentConfig>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub external_agents: Vec<SubagentExternalConfig>,
+    /// Allow delegation to advertised agents on attachments that grant execution.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_environment_agents: bool,
     #[serde(flatten)]
     pub limits: SubagentLimits,
 }
@@ -423,16 +424,30 @@ impl Default for SubagentsFeature {
         Self {
             version: CURRENT_FEATURE_VERSION,
             agents: Vec::new(),
-            external_agents: Vec::new(),
+            allow_environment_agents: false,
             limits: SubagentLimits::default(),
         }
     }
 }
 
 impl SubagentsFeature {
+    pub fn can_delegate(&self) -> bool {
+        !self.agents.is_empty() || self.allow_environment_agents
+    }
+
     pub fn agent_allowed(&self, name: &str) -> bool {
         self.agents.iter().any(|agent| agent.profile_id == name)
-            || self.external_agents.iter().any(|grant| grant.name == name)
+    }
+
+    pub fn environment_agent_allowed(
+        &self,
+        environment_id: &str,
+        environments: Option<&EnvironmentsFeature>,
+    ) -> bool {
+        self.allow_environment_agents
+            && environments
+                .and_then(|feature| feature.attachment(environment_id))
+                .is_some_and(|attachment| attachment.access.allows_exec())
     }
 }
 
@@ -441,10 +456,9 @@ pub struct SubagentAgentConfig {
     pub profile_id: String,
 }
 
-/// Operator-selected delegate bound to an installed environment agent.
+/// Identifies an advertised agent on its environment.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubagentExternalConfig {
-    pub name: String,
     pub environment_id: String,
     pub agent_id: String,
 }
@@ -909,11 +923,6 @@ fn validate_features(
 }
 
 fn validate_subagents_feature(subagents: &SubagentsFeature) -> Result<(), DomainError> {
-    if subagents.agents.is_empty() && subagents.external_agents.is_empty() {
-        return Err(DomainError::InvariantViolation(
-            "subagents feature must list at least one delegate".to_owned(),
-        ));
-    }
     let mut seen = std::collections::BTreeSet::new();
     for agent in &subagents.agents {
         if agent.profile_id.trim().is_empty() {
@@ -925,22 +934,6 @@ fn validate_subagents_feature(subagents: &SubagentsFeature) -> Result<(), Domain
             return Err(DomainError::InvariantViolation(format!(
                 "subagents agent profile id is listed twice: {}",
                 agent.profile_id
-            )));
-        }
-    }
-    for grant in &subagents.external_agents {
-        if grant.name.trim().is_empty()
-            || grant.environment_id.trim().is_empty()
-            || grant.agent_id.trim().is_empty()
-        {
-            return Err(DomainError::InvariantViolation(
-                "external delegates require a name, environment ID and agent ID".to_owned(),
-            ));
-        }
-        if !seen.insert(grant.name.as_str()) {
-            return Err(DomainError::InvariantViolation(format!(
-                "duplicate sub-agent delegate name {}",
-                grant.name
             )));
         }
     }
@@ -1878,23 +1871,52 @@ mod tests {
     }
 
     #[test]
-    fn subagent_names_must_be_unique_across_profiles_and_external_grants() {
-        let mut policy = SubagentsFeature {
-            external_agents: vec![SubagentExternalConfig {
-                name: "reviewer".into(),
-                environment_id: "development".into(),
-                agent_id: "codex".into(),
+    fn environment_delegation_can_be_enabled_without_a_native_profile() {
+        let mut policy = SubagentsFeature::default();
+        validate_subagents_feature(&policy).expect("a grant with no enabled targets is inert");
+        assert!(!policy.can_delegate());
+        policy.allow_environment_agents = true;
+        assert!(policy.can_delegate());
+        validate_subagents_feature(&policy).expect("an environment-only grant is valid");
+        assert!(!policy.environment_agent_allowed("dev", None));
+        let mut environments = EnvironmentsFeature {
+            environments: vec![EnvironmentAttachment {
+                environment_id: "dev".into(),
+                default: false,
+                access: EnvironmentAccess::Read,
+                working_directory: None,
             }],
             ..Default::default()
         };
-        validate_subagents_feature(&policy).expect("an external-only catalog is valid");
-        policy.agents.push(SubagentAgentConfig {
-            profile_id: "reviewer".into(),
+        for access in [
+            EnvironmentAccess::Read,
+            EnvironmentAccess::Edit,
+            EnvironmentAccess::Exec,
+            EnvironmentAccess::Jobs,
+        ] {
+            environments.environments[0].access = access;
+            assert_eq!(
+                policy.environment_agent_allowed("dev", Some(&environments)),
+                access.allows_exec()
+            );
+            assert!(!policy.environment_agent_allowed("other", Some(&environments)));
+        }
+        policy.allow_environment_agents = false;
+        validate_subagents_feature(&policy).expect("the switch can be turned off independently");
+        assert!(!policy.can_delegate());
+        assert!(!policy.environment_agent_allowed("dev", Some(&environments)));
+    }
+
+    #[test]
+    fn historical_per_agent_grants_do_not_enable_all_environment_agents() {
+        let stored = serde_json::json!({
+            "agents": [{"profile_id": "reviewer"}],
+            "external_agents": [{"name": "assistant", "environment_id": "dev", "agent_id": "codex"}],
         });
-        assert!(matches!(
-            validate_subagents_feature(&policy),
-            Err(DomainError::InvariantViolation(_))
-        ));
+        let policy: SubagentsFeature = serde_json::from_value(stored).expect("stored feature");
+        assert!(policy.agent_allowed("reviewer"));
+        assert!(!policy.allow_environment_agents);
+        validate_subagents_feature(&policy).unwrap();
     }
 
     #[test]

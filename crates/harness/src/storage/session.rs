@@ -202,7 +202,7 @@ pub struct SessionOrigin {
 }
 
 /// Native children retain the serialized profile pin used by existing rows.
-/// External delegates pin the environment, advertised agent and grant name.
+/// External delegates pin the environment and its advertised agent ID.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum SubagentOriginAgent {
@@ -219,17 +219,20 @@ impl SubagentOriginAgent {
     pub fn name(&self) -> &str {
         match self {
             Self::Profile { profile_id, .. } => profile_id,
-            Self::External { external } => &external.name,
+            Self::External { external } => &external.agent_id,
         }
     }
 
-    pub fn permitted_by(&self, policy: &crate::SubagentsFeature) -> bool {
+    pub fn permitted_by(
+        &self,
+        policy: &crate::SubagentsFeature,
+        environments: Option<&crate::EnvironmentsFeature>,
+    ) -> bool {
         match self {
-            Self::Profile { profile_id, .. } => policy
-                .agents
-                .iter()
-                .any(|grant| grant.profile_id == *profile_id),
-            Self::External { external } => policy.external_agents.contains(external),
+            Self::Profile { profile_id, .. } => policy.agent_allowed(profile_id),
+            Self::External { external } => {
+                policy.environment_agent_allowed(&external.environment_id, environments)
+            }
         }
     }
 }
@@ -2685,6 +2688,20 @@ mod tests {
             }
         );
         assert_eq!(serde_json::to_value(origin).unwrap(), stored);
+    }
+
+    #[test]
+    fn stored_named_external_child_keeps_its_environment_binding() {
+        let binding = serde_json::json!({"environment_id": "dev", "agent_id": "codex"});
+        let mut stored = binding.clone();
+        stored["name"] = serde_json::json!("reviewer");
+        let origin: SubagentOriginAgent =
+            serde_json::from_value(serde_json::json!({"external": stored})).unwrap();
+        assert_eq!(origin.name(), "codex");
+        assert_eq!(
+            serde_json::to_value(origin).unwrap(),
+            serde_json::json!({"external": binding})
+        );
     }
 
     async fn create_delegated(

@@ -962,34 +962,6 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           ],
           "type": "object"
         },
-        "SubagentExternalGrant": {
-          "additionalProperties": {
-            "not": {}
-          },
-          "description": "An operator-selected agent advertised by a concrete environment.",
-          "properties": {
-            "agentId": {
-              "type": "string"
-            },
-            "environmentId": {
-              "type": "string"
-            },
-            "name": {
-              "allOf": [
-                {
-                  "$ref": "#/definitions/ProfileId"
-                }
-              ],
-              "description": "Stable name in the parent's delegate catalog, unique across both engines."
-            }
-          },
-          "required": [
-            "name",
-            "environmentId",
-            "agentId"
-          ],
-          "type": "object"
-        },
         "SubagentsFeature": {
           "additionalProperties": {
             "not": {}
@@ -1004,12 +976,9 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
               },
               "type": "array"
             },
-            "externalAgents": {
-              "description": "Named environment agents available for delegation.",
-              "items": {
-                "$ref": "#/definitions/SubagentExternalGrant"
-              },
-              "type": "array"
+            "allowEnvironmentAgents": {
+              "description": "Allow delegation to agents advertised by attached environments with exec or jobs access.",
+              "type": "boolean"
             },
             "maxConcurrent": {
               "default": 8,
@@ -2087,34 +2056,6 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           ],
           "type": "object"
         },
-        "SubagentExternalGrant": {
-          "additionalProperties": {
-            "not": {}
-          },
-          "description": "An operator-selected agent advertised by a concrete environment.",
-          "properties": {
-            "agentId": {
-              "type": "string"
-            },
-            "environmentId": {
-              "type": "string"
-            },
-            "name": {
-              "allOf": [
-                {
-                  "$ref": "#/definitions/ProfileId"
-                }
-              ],
-              "description": "Stable name in the parent's delegate catalog, unique across both engines."
-            }
-          },
-          "required": [
-            "name",
-            "environmentId",
-            "agentId"
-          ],
-          "type": "object"
-        },
         "SubagentsFeature": {
           "additionalProperties": {
             "not": {}
@@ -2129,12 +2070,9 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
               },
               "type": "array"
             },
-            "externalAgents": {
-              "description": "Named environment agents available for delegation.",
-              "items": {
-                "$ref": "#/definitions/SubagentExternalGrant"
-              },
-              "type": "array"
+            "allowEnvironmentAgents": {
+              "description": "Allow delegation to agents advertised by attached environments with exec or jobs access.",
+              "type": "boolean"
             },
             "maxConcurrent": {
               "default": 8,
@@ -4692,34 +4630,6 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           ],
           "type": "object"
         },
-        "SubagentExternalGrant": {
-          "additionalProperties": {
-            "not": {}
-          },
-          "description": "An operator-selected agent advertised by a concrete environment.",
-          "properties": {
-            "agentId": {
-              "type": "string"
-            },
-            "environmentId": {
-              "type": "string"
-            },
-            "name": {
-              "allOf": [
-                {
-                  "$ref": "#/definitions/ProfileId"
-                }
-              ],
-              "description": "Stable name in the parent's delegate catalog, unique across both engines."
-            }
-          },
-          "required": [
-            "name",
-            "environmentId",
-            "agentId"
-          ],
-          "type": "object"
-        },
         "SubagentsFeature": {
           "additionalProperties": {
             "not": {}
@@ -4734,12 +4644,9 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
               },
               "type": "array"
             },
-            "externalAgents": {
-              "description": "Named environment agents available for delegation.",
-              "items": {
-                "$ref": "#/definitions/SubagentExternalGrant"
-              },
-              "type": "array"
+            "allowEnvironmentAgents": {
+              "description": "Allow delegation to agents advertised by attached environments with exec or jobs access.",
+              "type": "boolean"
             },
             "maxConcurrent": {
               "default": 8,
@@ -6725,34 +6632,6 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           ],
           "type": "object"
         },
-        "SubagentExternalGrant": {
-          "additionalProperties": {
-            "not": {}
-          },
-          "description": "An operator-selected agent advertised by a concrete environment.",
-          "properties": {
-            "agentId": {
-              "type": "string"
-            },
-            "environmentId": {
-              "type": "string"
-            },
-            "name": {
-              "allOf": [
-                {
-                  "$ref": "#/definitions/ProfileId"
-                }
-              ],
-              "description": "Stable name in the parent's delegate catalog, unique across both engines."
-            }
-          },
-          "required": [
-            "name",
-            "environmentId",
-            "agentId"
-          ],
-          "type": "object"
-        },
         "SubagentsFeature": {
           "additionalProperties": {
             "not": {}
@@ -6767,12 +6646,9 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
               },
               "type": "array"
             },
-            "externalAgents": {
-              "description": "Named environment agents available for delegation.",
-              "items": {
-                "$ref": "#/definitions/SubagentExternalGrant"
-              },
-              "type": "array"
+            "allowEnvironmentAgents": {
+              "description": "Allow delegation to agents advertised by attached environments with exec or jobs access.",
+              "type": "boolean"
             },
             "maxConcurrent": {
               "default": 8,
@@ -7880,34 +7756,6 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           ],
           "type": "object"
         },
-        "SubagentExternalGrant": {
-          "additionalProperties": {
-            "not": {}
-          },
-          "description": "An operator-selected agent advertised by a concrete environment.",
-          "properties": {
-            "agentId": {
-              "type": "string"
-            },
-            "environmentId": {
-              "type": "string"
-            },
-            "name": {
-              "allOf": [
-                {
-                  "$ref": "#/definitions/ProfileId"
-                }
-              ],
-              "description": "Stable name in the parent's delegate catalog, unique across both engines."
-            }
-          },
-          "required": [
-            "name",
-            "environmentId",
-            "agentId"
-          ],
-          "type": "object"
-        },
         "SubagentsFeature": {
           "additionalProperties": {
             "not": {}
@@ -7922,12 +7770,9 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
               },
               "type": "array"
             },
-            "externalAgents": {
-              "description": "Named environment agents available for delegation.",
-              "items": {
-                "$ref": "#/definitions/SubagentExternalGrant"
-              },
-              "type": "array"
+            "allowEnvironmentAgents": {
+              "description": "Allow delegation to agents advertised by attached environments with exec or jobs access.",
+              "type": "boolean"
             },
             "maxConcurrent": {
               "default": 8,

@@ -119,6 +119,7 @@ describe("wizard helpers", () => {
         features: { web: {}, mcp: { servers: [{ serverId: "a" }, { serverId: "b" }] }, subagents: { agents: [{ profileId: "r" }] } },
       }),
     ).toEqual(["claude-opus-5", "Web", "MCP servers (2)", "Sub-agents (1)"]);
+    expect(capabilitySummary({ features: { subagents: { agents: [], allowEnvironmentAgents: true } } })).toEqual(["Sub-agents"]);
   });
   it("builds the complete profile owned by a new bot", () => {
     expect(botOwnedProfileDocument({

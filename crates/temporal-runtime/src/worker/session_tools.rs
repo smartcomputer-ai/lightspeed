@@ -193,7 +193,10 @@ impl SessionTools {
             sessions,
             self.blobs.as_ref(),
             &request.session_id,
-            super::agent_directory::OwnGrant::Invocation(request.subagents_policy.as_ref()),
+            super::agent_directory::OwnGrant::Invocation(
+                request.subagents_policy.as_ref(),
+                request.environment_policy.as_ref(),
+            ),
             after.as_ref(),
         )
         .await
@@ -622,10 +625,8 @@ impl SessionTools {
                     .map_err(map_blob_error)?,
             )
         } else if subagent_kind.is_some() {
-            // Sub-agent admission: the grant on the batch request is
-            // the authority. Validate the agent against its allowlist here,
-            // pin the grant limits and parent identity for the execution,
-            // and let the generic start-on-call path do the rest.
+            // The tool dispatch pins the parent's profile and environment grants.
+            // Bind its selected target before handing off to the assignment workflow.
             let Some(policy) = request.subagents_policy.as_ref() else {
                 return failed_result(
                     self.blobs.as_ref(),
@@ -645,7 +646,8 @@ impl SessionTools {
                 return failed_result(self.blobs.as_ref(), call.call_id.clone(), error.to_string())
                     .await;
             }
-            let name = if let Some(id) = &args.child_session_id {
+            let environments = request.environment_policy.as_ref();
+            let (name, external) = if let Some(id) = &args.child_session_id {
                 let store = self
                     .sessions
                     .as_ref()
@@ -666,7 +668,7 @@ impl SessionTools {
                     )
                     .await;
                 };
-                if !origin.agent.permitted_by(policy) {
+                if !origin.agent.permitted_by(policy, environments) {
                     return failed_result(
                         self.blobs.as_ref(),
                         call.call_id.clone(),
@@ -674,32 +676,38 @@ impl SessionTools {
                     )
                     .await;
                 }
-                origin.agent.name().to_owned()
+                match origin.agent {
+                    harness::storage::SubagentOriginAgent::External { external } => {
+                        (external.agent_id.clone(), Some(external))
+                    }
+                    harness::storage::SubagentOriginAgent::Profile { profile_id, .. } => {
+                        (profile_id, None)
+                    }
+                }
+            } else if let Some(external) = args.environment_agent {
+                if !policy.environment_agent_allowed(&external.environment_id, environments) {
+                    let message = format!(
+                        "Environment agent delegation requires an exec or jobs attachment to {} and allowEnvironmentAgents.",
+                        external.environment_id
+                    );
+                    return failed_result(self.blobs.as_ref(), call.call_id.clone(), message).await;
+                }
+                (external.agent_id.clone(), Some(external))
             } else {
-                args.agent.expect("validated new-child target")
+                let name = args.agent.expect("validated native agent target");
+                if !policy.agent_allowed(&name) {
+                    let allowed = policy
+                        .agents
+                        .iter()
+                        .map(|agent| agent.profile_id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return failed_result(self.blobs.as_ref(), call.call_id.clone(), format!(
+                        "agent {name} is not in this session's sub-agent catalog (allowed: {allowed})"
+                    )).await;
+                }
+                (name, None)
             };
-            if !policy.agent_allowed(&name) {
-                let allowed = policy
-                    .agents
-                    .iter()
-                    .map(|agent| agent.profile_id.as_str())
-                    .chain(
-                        policy
-                            .external_agents
-                            .iter()
-                            .map(|grant| grant.name.as_str()),
-                    )
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return failed_result(self.blobs.as_ref(), call.call_id.clone(), format!(
-                    "agent {name} is not in this session's sub-agent catalog (allowed: {allowed})"
-                )).await;
-            }
-            let external = policy
-                .external_agents
-                .iter()
-                .find(|grant| grant.name == name)
-                .cloned();
             let mut context = SubagentExecutionContext::new(
                 request.session_id.as_str().to_owned(),
                 request.run_id.as_u64(),
@@ -710,6 +718,10 @@ impl SessionTools {
                     .as_ref()
                     .map(|id| id.as_str().to_owned()),
             );
+            context.external_working_directory = external
+                .as_ref()
+                .and_then(|target| environments?.attachment(&target.environment_id))
+                .and_then(|attachment| attachment.working_directory.clone());
             context.external = external;
             continuing_child = args.child_session_id.clone();
             context.child_session_id = args.child_session_id;
@@ -4021,6 +4033,79 @@ mod tests {
                 .unwrap();
             let error = failure_text(&blobs, &outcome.results[0]).await;
             assert!(error.contains(reason), "{error}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn environment_agent_pins_its_exec_attachment_and_cwd() {
+        let blobs = Arc::new(InMemoryBlobStore::new());
+        let binding = agent_run_binding(&blobs).await;
+        let tools = SessionTools::new(blobs.clone(), Arc::new(TestCatalog::default()));
+        let mut request = agent_run_batch(
+            &blobs,
+            &binding,
+            br#"{"environment_agent":{"environment_id":"review","agent_id":"codex"},"input":"Review the patch"}"#,
+            Some(harness::SubagentsFeature {
+                allow_environment_agents: true,
+                ..Default::default()
+            }),
+        )
+        .await;
+        request.active_environment_id = Some(EnvironmentId::new("active"));
+        let attachment = |id: &str, access| harness::EnvironmentAttachment {
+            environment_id: id.into(),
+            access,
+            working_directory: Some(format!("/{id}")),
+            default: false,
+        };
+        for (enabled, target_access, should_allow) in [
+            (true, None, false),
+            (true, Some(harness::EnvironmentAccess::Edit), false),
+            (false, Some(harness::EnvironmentAccess::Exec), false),
+            (true, Some(harness::EnvironmentAccess::Exec), true),
+            (true, Some(harness::EnvironmentAccess::Jobs), true),
+        ] {
+            let mut environments = vec![attachment("active", harness::EnvironmentAccess::Exec)];
+            if let Some(access) = target_access {
+                environments.push(attachment("review", access));
+            }
+            request.environment_policy = Some(harness::EnvironmentsFeature {
+                environments,
+                ..Default::default()
+            });
+            request
+                .subagents_policy
+                .as_mut()
+                .unwrap()
+                .allow_environment_agents = enabled;
+            let result = tools
+                .invoke_batch(request.clone())
+                .await
+                .unwrap()
+                .completed_result()
+                .unwrap();
+            let call = &result.results[0];
+            if should_allow {
+                assert_eq!(call.status, ToolCallStatus::Succeeded);
+                let reference = &call.effects[0].refs["execution_context_ref"];
+                let context: SubagentExecutionContext =
+                    serde_json::from_slice(&blobs.read_bytes(reference).await.unwrap()).unwrap();
+                let pin = context.external.unwrap();
+                assert_eq!(pin.environment_id, "review");
+                assert_eq!(pin.agent_id, "codex");
+                assert_eq!(
+                    context.external_working_directory.as_deref(),
+                    Some("/review")
+                );
+            } else {
+                assert_eq!(call.status, ToolCallStatus::Failed);
+                assert!(
+                    failure_text(&blobs, call)
+                        .await
+                        .contains("exec or jobs attachment")
+                );
+                assert!(call.effects.is_empty());
+            }
         }
     }
 

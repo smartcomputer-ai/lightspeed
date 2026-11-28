@@ -7,7 +7,7 @@ pub(crate) fn subagent_catalog_text(catalog: &SubagentCatalogSnapshot) -> String
     let can_delegate = !catalog.agents.is_empty() || !catalog.external_agents.is_empty();
     if can_delegate {
         text.push_str(&format!(
-            "{AGENT_RUN_TOOL_NAME} returns the assignment's result inline. Several calls in one turn run concurrently and return together. {AGENT_DELEGATE_TOOL_NAME} immediately returns a child session ID and a promise. With either tool, pass `agent` to create a child or `child_session_id` to assign more work to an open child. Include the context the child needs in the brief. Await the promise for the assignment's terminal result.\n\n",
+            "{AGENT_RUN_TOOL_NAME} returns the assignment's result inline. Several calls in one turn run concurrently and return together. {AGENT_DELEGATE_TOOL_NAME} immediately returns a child session ID and a promise. With either tool, pass a native profile ID in `agent`, an advertised ID pair in `environment_agent`, or an open child’s `child_session_id` to continue its conversation. Include the context the child needs in the brief. Await the promise for the assignment's terminal result.\n\n",
         ));
     }
     if !can_delegate && catalog.sessions.is_empty() {
@@ -36,10 +36,10 @@ pub(crate) fn subagent_catalog_text(catalog: &SubagentCatalogSnapshot) -> String
             );
         }
     }
-    for grant in &catalog.external_agents {
+    for target in &catalog.external_agents {
         text.push_str(&format!(
-            "- {} ({} on {})\n",
-            grant.name, grant.agent_id, grant.environment_id
+            "- environment_agent: {}\n",
+            serde_json::json!(target)
         ));
     }
     if !catalog.sessions.is_empty() {
@@ -57,6 +57,9 @@ pub(crate) fn subagent_catalog_text(catalog: &SubagentCatalogSnapshot) -> String
             ));
             if let Some(agent) = &session.agent {
                 text.push_str(&format!(" {agent}"));
+            }
+            if let Some(environment_id) = &session.environment_id {
+                text.push_str(&format!(" on {environment_id}"));
             }
             if let Some(label) = &session.label {
                 text.push_str(&format!(
@@ -91,32 +94,36 @@ mod tests {
     use crate::subagents::SubagentCatalogAgent;
 
     #[test]
-    fn external_only_catalog_includes_the_granted_delegate_and_its_existing_children() {
+    fn external_only_catalog_identifies_environment_targets_and_their_existing_children() {
         let mut catalog = SubagentCatalogSnapshot::new(
             Vec::new(),
             Vec::new(),
             harness::SubagentLimits::default(),
         );
-        catalog
-            .external_agents
-            .push(harness::SubagentExternalConfig {
-                name: "reviewer".into(),
-                environment_id: "dev".into(),
-                agent_id: "codex".into(),
-            });
+        for environment_id in ["dev", "remote"] {
+            catalog
+                .external_agents
+                .push(harness::SubagentExternalConfig {
+                    environment_id: environment_id.into(),
+                    agent_id: "codex".into(),
+                });
+        }
         catalog
             .sessions
             .push(crate::agent_list::AgentDirectoryEntry {
                 session_id: "child-review".into(),
-                agent: Some("reviewer".into()),
+                agent: Some("codex".into()),
+                environment_id: Some("dev".into()),
                 label: Some("review the API".into()),
                 relation: crate::agent_list::AgentRelation::Child,
                 engine: harness::storage::SessionEngine::External,
             });
         let text = subagent_catalog_text(&catalog);
-        assert!(text.contains("reviewer (codex on dev)"));
+        for target in &catalog.external_agents {
+            assert!(text.contains(&format!("environment_agent: {}", serde_json::json!(target))));
+        }
         assert!(text.contains("agent_message"));
-        assert!(text.contains("child-review: child (external) reviewer review the API"));
+        assert!(text.contains("child-review: child (external) codex on dev review the API"));
     }
 
     #[test]

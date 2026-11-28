@@ -918,7 +918,7 @@ impl GatewayAgentApi {
                     config: None,
                     notify_on_terminal: None,
                 },
-                notify_on_terminal,
+                Some(notify_on_terminal),
             )
             .await?;
         Ok(response.run.id)
@@ -927,7 +927,7 @@ impl GatewayAgentApi {
     async fn start_run_internal(
         &self,
         params: RunStartParams,
-        internal_notify_on_terminal: Vec<harness::RunTerminalNotifyIntent>,
+        assignment_notifications: Option<Vec<harness::RunTerminalNotifyIntent>>,
     ) -> Result<RunStartResponse, AgentApiError> {
         self.authorize_method(
             METHOD_SESSION_RUNS_START,
@@ -956,7 +956,7 @@ impl GatewayAgentApi {
                     submission_id,
                     config,
                     notify_on_terminal,
-                    internal_notify_on_terminal,
+                    assignment_notifications,
                 )
                 .await;
         }
@@ -964,7 +964,7 @@ impl GatewayAgentApi {
         let notify_on_terminal = run_terminal_notify_intents(
             loaded.state.workflow_tools.lifecycle_controller.as_ref(),
             notify_on_terminal,
-            internal_notify_on_terminal,
+            assignment_notifications.unwrap_or_default(),
         )?;
         let submission_id = match submission_id {
             Some(submission_id) => SubmissionId::try_new(submission_id).map_err(|error| {
@@ -2978,7 +2978,7 @@ impl AgentApiService for GatewayAgentApi {
     }
 
     async fn start_run(&self, params: RunStartParams) -> Result<RunStartResponse, AgentApiError> {
-        self.start_run_internal(params, Vec::new()).await
+        self.start_run_internal(params, None).await
     }
 
     async fn list_runs(&self, params: RunListParams) -> Result<RunListResponse, AgentApiError> {

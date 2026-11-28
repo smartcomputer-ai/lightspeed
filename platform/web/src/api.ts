@@ -425,8 +425,7 @@ export type EnvironmentCredential = EnvironmentCredentialView;
 export type EnvironmentRegistrationKey = EnvironmentRegistrationKeyView;
 export type EnvironmentRegistrationKeyCreated = EnvironmentRegistrationKeyCreateResponse;
 
-/// Sub-agent lineage: who delegated the session, under which root,
-/// at what depth, from which pinned profile revision. Provenance only.
+/// Sub-agent lineage includes the parent, root, depth and pinned delegate.
 export interface SessionOrigin {
   kind: "subagent";
   parentSessionId: string;
@@ -439,7 +438,7 @@ export interface SessionOrigin {
 }
 
 export function subagentName(agent: SessionOrigin["agent"]): string {
-  return "external" in agent ? agent.external.name : agent.profileId;
+  return "external" in agent ? `${agent.external.agentId} on ${agent.external.environmentId}` : agent.profileId;
 }
 
 export type SessionSummary = WireSessionSummary;

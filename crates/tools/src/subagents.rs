@@ -84,9 +84,12 @@ pub fn is_subagent_workflow_tool_id(tool_id: &str) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentCallArgs {
-    /// Delegate name from the session's sub-agent catalog.
+    /// Native profile ID from the session's sub-agent catalog.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// An agent advertised by a specific environment in the catalog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_agent: Option<harness::SubagentExternalConfig>,
     /// An existing direct child of this parent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub child_session_id: Option<String>,
@@ -99,11 +102,17 @@ pub struct AgentCallArgs {
 
 impl AgentCallArgs {
     pub fn validate(&self) -> ToolResult<()> {
-        match (&self.agent, &self.child_session_id) {
-            (Some(agent), None) if !agent.trim().is_empty() => {}
-            (None, Some(id)) if self.label.is_none() && harness::SessionId::try_new(id).is_ok() => {}
+        match (&self.agent, &self.environment_agent, &self.child_session_id) {
+            (Some(agent), None, None) if !agent.trim().is_empty() => {}
+            (None, Some(target), None) => {
+                harness::EnvironmentId::try_new(&target.environment_id)
+                    .map_err(|error| ToolError::InvalidRequest { message: error.to_string() })?;
+                environment_protocol::ids::AgentId::new(&target.agent_id)
+                    .map_err(|error| ToolError::InvalidRequest { message: error.to_string() })?;
+            }
+            (None, None, Some(id)) if self.label.is_none() && harness::SessionId::try_new(id).is_ok() => {}
             _ => return Err(ToolError::InvalidRequest {
-                message: "provide either agent for a new child (with an optional label) or child_session_id for a follow-up".to_owned(),
+                message: "choose exactly one of agent, environment_agent or child_session_id. A label is only valid on a new child.".to_owned(),
             }),
         }
         if self.input.trim().is_empty() {
@@ -154,6 +163,9 @@ pub struct SubagentExecutionContext {
     pub child_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external: Option<harness::SubagentExternalConfig>,
+    /// Working directory on the target attachment captured for a newly launched external child.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_working_directory: Option<String>,
     /// The parent's grant limits at admission; the prepare activity
     /// attenuates them by the parent's own origin.
     pub grant_limits: SubagentLimits,
@@ -182,6 +194,7 @@ impl SubagentExecutionContext {
             agent_profile_id,
             child_session_id: None,
             external: None,
+            external_working_directory: None,
             grant_limits,
             parent_active_environment_id,
         }
@@ -217,13 +230,10 @@ pub enum SubagentResultStatus {
     Deadline,
 }
 
-pub const SUBAGENT_CATALOG_SCHEMA_VERSION: &str = "lightspeed.subagents.catalog.v2";
+pub const SUBAGENT_CATALOG_SCHEMA_VERSION: &str = "lightspeed.subagents.catalog.v3";
 
-/// The agent menu as the model sees it: the grant's allowlist joined with
-/// the current profile records. Published as a generic `Catalog` context
-/// entry and refreshed like the skill catalog (before each run on an idle
-/// session, and on idle API reads), so description edits land at the next
-/// run while the pinned profile revision still governs each child.
+/// The allowed native profiles, advertised environment agents and reachable
+/// sessions. Changes append a catalog entry at the next context refresh.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubagentCatalogSnapshot {
     pub schema_version: String,
@@ -256,7 +266,9 @@ impl SubagentCatalogSnapshot {
         limits: SubagentLimits,
     ) -> Self {
         agents.sort_by(|a, b| a.profile_id.cmp(&b.profile_id));
-        external_agents.sort_by(|a, b| a.name.cmp(&b.name));
+        external_agents.sort_by(|a, b| {
+            (&a.environment_id, &a.agent_id).cmp(&(&b.environment_id, &b.agent_id))
+        });
         Self {
             schema_version: SUBAGENT_CATALOG_SCHEMA_VERSION.to_owned(),
             agents,
@@ -343,7 +355,17 @@ fn agent_call_input_schema() -> Value {
         "properties": {
             "agent": {
                 "type": "string",
-                "description": "Delegate name from the catalog. Choose exactly one of agent (new child) or child_session_id (existing child)."
+                "description": "Native profile ID from the catalog. Choose exactly one of agent, environment_agent or child_session_id."
+            },
+            "environment_agent": {
+                "type": "object",
+                "description": "Create a child using an environment and agent ID pair from the sub-agent catalog.",
+                "properties": {
+                    "environment_id": { "type": "string" },
+                    "agent_id": { "type": "string" }
+                },
+                "required": ["environment_id", "agent_id"],
+                "additionalProperties": false
             },
             "child_session_id": {
                 "type": "string",
@@ -415,7 +437,17 @@ mod tests {
                 .validate()
                 .is_ok()
         );
+        let environment_agent = json!({"environment_id": "dev", "agent_id": "codex"});
+        let external: AgentCallArgs = serde_json::from_value(
+            json!({"environment_agent": environment_agent, "input": "Review", "label": "Reviewer"}),
+        )
+        .unwrap();
+        external.validate().expect("environment target");
         for invalid in [
+            json!({"environment_agent": environment_agent, "agent": "codex", "input": "Review"}),
+            json!({"environment_agent": environment_agent, "child_session_id": "child-1", "input": "Review"}),
+            json!({"environment_agent": {"environment_id": "", "agent_id": "codex"}, "input": "Review"}),
+            json!({"environment_agent": {"environment_id": "dev", "agent_id": "bad id"}, "input": "Review"}),
             json!({"input": "Review"}),
             json!({"child_session_id": "child-1", "agent": "reviewer", "input": "Review"}),
             json!({"child_session_id": "child-1", "label": "rename", "input": "Review"}),

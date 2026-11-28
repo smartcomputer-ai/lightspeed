@@ -1,6 +1,6 @@
 //! Scoped projections of the direct sessions that a native agent can reach.
 use harness::{
-    SessionId, SubagentsFeature,
+    EnvironmentsFeature, FeaturesConfig, SessionId, SubagentsFeature,
     storage::{BlobStore, SessionEngine, SessionLifecycleStatus, SessionRecord, SessionStore},
 };
 use tools::agent_list::{AgentDirectoryEntry, AgentListEntry, AgentListOutput, AgentRelation};
@@ -10,8 +10,33 @@ const PAGE_SIZE: usize = 100;
 /// A prepared catalog uses the proposed own grant. A live tool also intersects its
 /// pinned invocation grant with the session's current grant.
 pub(super) enum OwnGrant<'a> {
-    Prepared(Option<&'a SubagentsFeature>),
-    Invocation(Option<&'a SubagentsFeature>),
+    Prepared(
+        Option<&'a SubagentsFeature>,
+        Option<&'a EnvironmentsFeature>,
+    ),
+    Invocation(
+        Option<&'a SubagentsFeature>,
+        Option<&'a EnvironmentsFeature>,
+    ),
+}
+
+#[derive(Clone, Copy)]
+struct Grant<'a> {
+    subagents: &'a SubagentsFeature,
+    environments: Option<&'a EnvironmentsFeature>,
+}
+
+impl<'a> Grant<'a> {
+    fn from_features(features: &'a FeaturesConfig) -> Option<Self> {
+        Some(Self {
+            subagents: features.subagents.as_ref()?,
+            environments: features.environments.as_ref(),
+        })
+    }
+
+    fn permits(self, agent: &harness::storage::SubagentOriginAgent) -> bool {
+        agent.permitted_by(self.subagents, self.environments)
+    }
 }
 
 pub(super) async fn list(
@@ -32,12 +57,29 @@ pub(super) async fn list(
     let mut entries = Vec::new();
     let current;
     let grants = match own {
-        OwnGrant::Prepared(grant) => grant.map(|grant| (grant, grant)),
-        OwnGrant::Invocation(Some(pinned)) => {
-            current = session_grant(sessions, blobs, &actor).await?;
-            current.as_ref().map(|grant| (pinned, grant))
+        OwnGrant::Prepared(subagents, environments) => subagents.map(|subagents| {
+            let grant = Grant {
+                subagents,
+                environments,
+            };
+            (grant, grant)
+        }),
+        OwnGrant::Invocation(Some(pinned), environments) => {
+            current = session_features(sessions, blobs, &actor).await?;
+            current
+                .as_ref()
+                .and_then(Grant::from_features)
+                .map(|current| {
+                    (
+                        Grant {
+                            subagents: pinned,
+                            environments,
+                        },
+                        current,
+                    )
+                })
         }
-        OwnGrant::Invocation(None) => None,
+        OwnGrant::Invocation(None, _) => None,
     };
     if let Some(grants) = grants {
         entries = related_children(
@@ -54,8 +96,9 @@ pub(super) async fn list(
         && let Some(parent) = sessions.load_session(&origin.parent_session_id).await?
         && parent.engine == SessionEngine::Core
         && parent.lifecycle_status == SessionLifecycleStatus::Open
-        && let Some(grant) = session_grant(sessions, blobs, &parent).await?
-        && origin.agent.permitted_by(&grant)
+        && let Some(features) = session_features(sessions, blobs, &parent).await?
+        && let Some(grant) = Grant::from_features(&features)
+        && grant.permits(&origin.agent)
     {
         entries.extend(
             related_children(
@@ -63,7 +106,7 @@ pub(super) async fn list(
                 &parent.session_id,
                 caller,
                 AgentRelation::Sibling,
-                (&grant, &grant),
+                (grant, grant),
                 after,
             )
             .await?,
@@ -81,18 +124,18 @@ pub(super) async fn list(
     })
 }
 
-async fn session_grant(
+async fn session_features(
     sessions: &dyn SessionStore,
     blobs: &dyn BlobStore,
     record: &SessionRecord,
-) -> anyhow::Result<Option<SubagentsFeature>> {
+) -> anyhow::Result<Option<FeaturesConfig>> {
     Ok(crate::checkpoint::load_reduction(sessions, blobs, record)
         .await?
         .reduced
         .core_state
         .lifecycle
         .config
-        .and_then(|c| c.features.subagents))
+        .map(|c| c.features))
 }
 
 async fn related_children(
@@ -100,7 +143,7 @@ async fn related_children(
     parent: &SessionId,
     caller: &SessionId,
     relation: AgentRelation,
-    grants: (&SubagentsFeature, &SubagentsFeature),
+    (pinned, current): (Grant<'_>, Grant<'_>),
     after: Option<&SessionId>,
 ) -> anyhow::Result<Vec<AgentListEntry>> {
     let mut cursor = after.cloned();
@@ -114,7 +157,7 @@ async fn related_children(
         for record in records {
             if record.session_id != *caller
                 && record.origin.as_ref().is_some_and(|origin| {
-                    origin.agent.permitted_by(grants.0) && origin.agent.permitted_by(grants.1)
+                    pinned.permits(&origin.agent) && current.permits(&origin.agent)
                 })
             {
                 matches.push(entry(record, relation));
@@ -135,6 +178,15 @@ fn entry(record: SessionRecord, relation: AgentRelation) -> AgentListEntry {
             session_id: record.session_id.to_string(),
             relation,
             engine: record.engine,
+            environment_id: record
+                .origin
+                .as_ref()
+                .and_then(|origin| match &origin.agent {
+                    harness::storage::SubagentOriginAgent::External { external } => {
+                        Some(external.environment_id.clone())
+                    }
+                    _ => None,
+                }),
             agent: record.origin.map(|origin| origin.agent.name().to_owned()),
             label: record.display_name,
         },
@@ -165,8 +217,11 @@ pub(super) mod tests {
         time: u64,
     ) {
         let session_id = SessionId::new(id);
-        let external = matches!(&origin, Some((_, SubagentOriginAgent::External { .. })));
-        let engine = if external {
+        let external = match &origin {
+            Some((_, SubagentOriginAgent::External { external })) => Some(external.clone()),
+            _ => None,
+        };
+        let engine = if external.is_some() {
             SessionEngine::External
         } else {
             SessionEngine::Core
@@ -195,10 +250,10 @@ pub(super) mod tests {
             )
             .await
             .unwrap();
-        let event = if external {
+        let event = if let Some(external) = external {
             harness::external::ExternalEvent::Opened {
-                environment_id: "dev".into(),
-                agent_id: "acp".into(),
+                environment_id: external.environment_id,
+                agent_id: external.agent_id,
                 cwd: None,
                 driver: "acp".into(),
             }
@@ -210,6 +265,17 @@ pub(super) mod tests {
                 provider_id: "test".into(),
                 model: "test".into(),
             });
+            if grant.as_ref().is_some_and(|g| g.allow_environment_agents) {
+                config.features.environments = Some(EnvironmentsFeature {
+                    environments: vec![harness::EnvironmentAttachment {
+                        environment_id: "dev".into(),
+                        default: false,
+                        access: harness::EnvironmentAccess::Exec,
+                        working_directory: None,
+                    }],
+                    ..Default::default()
+                });
+            }
             config.features.subagents = grant;
             harness::CoreAgentCodec
                 .encode_uncommitted(&harness::UncommittedCoreAgentEvent {
@@ -236,7 +302,6 @@ pub(super) mod tests {
         let sessions = InMemorySessionStore::new();
         let blobs = InMemoryBlobStore::new();
         let external = harness::SubagentExternalConfig {
-            name: "reviewer".into(),
             environment_id: "dev".into(),
             agent_id: "acp".into(),
         };
@@ -244,7 +309,7 @@ pub(super) mod tests {
             agents: vec![harness::SubagentAgentConfig {
                 profile_id: "engineer".into(),
             }],
-            external_agents: vec![external.clone()],
+            allow_environment_agents: true,
             ..Default::default()
         };
         open(&sessions, "root", None, Some(grant.clone()), 1).await;
@@ -280,6 +345,22 @@ pub(super) mod tests {
             5,
         )
         .await;
+        open(
+            &sessions,
+            "agent_detached",
+            Some((
+                "root",
+                SubagentOriginAgent::External {
+                    external: harness::SubagentExternalConfig {
+                        environment_id: "detached".into(),
+                        agent_id: "acp".into(),
+                    },
+                },
+            )),
+            None,
+            5,
+        )
+        .await;
         open(&sessions, "other_root", None, Some(grant), 6).await;
         open(
             &sessions,
@@ -291,9 +372,19 @@ pub(super) mod tests {
         .await;
 
         let leaf = SessionId::new("agent_self");
-        let live = list(&sessions, &blobs, &leaf, OwnGrant::Invocation(None), None)
-            .await
-            .unwrap();
+        let live = list(
+            &sessions,
+            &blobs,
+            &leaf,
+            OwnGrant::Invocation(None, None),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            live.agents[0].session.environment_id.as_deref(),
+            Some("dev")
+        );
         let reachable = live
             .agents
             .iter()
@@ -317,11 +408,18 @@ pub(super) mod tests {
                 ("root", AgentRelation::Parent, SessionEngine::Core),
             ]
         );
-        let snapshot =
-            crate::worker::subagent_catalog_snapshot(None, &sessions, &blobs, &leaf, None)
-                .await
-                .unwrap()
-                .unwrap();
+        let snapshot = crate::worker::subagent_catalog_snapshot(
+            None,
+            &sessions,
+            &blobs,
+            &leaf,
+            None,
+            None,
+            vec![],
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(
             snapshot.sessions,
             live.agents
@@ -342,18 +440,31 @@ pub(super) mod tests {
             })
             .await
             .unwrap();
-        let working = list(&sessions, &blobs, &leaf, OwnGrant::Invocation(None), None)
-            .await
-            .unwrap();
+        let working = list(
+            &sessions,
+            &blobs,
+            &leaf,
+            OwnGrant::Invocation(None, None),
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             working.agents[0].activity,
             harness::storage::SessionActivity::Working
         );
-        let refreshed =
-            crate::worker::subagent_catalog_snapshot(None, &sessions, &blobs, &leaf, None)
-                .await
-                .unwrap()
-                .unwrap();
+        let refreshed = crate::worker::subagent_catalog_snapshot(
+            None,
+            &sessions,
+            &blobs,
+            &leaf,
+            None,
+            None,
+            vec![],
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(
             snapshot, refreshed,
             "activity or recency must not change a cached directory"
@@ -363,7 +474,7 @@ pub(super) mod tests {
             &sessions,
             &blobs,
             &SessionId::new("agent_revoked"),
-            OwnGrant::Invocation(None),
+            OwnGrant::Invocation(None, None),
             None,
         )
         .await
@@ -406,7 +517,7 @@ pub(super) mod tests {
             &sessions,
             &blobs,
             &id,
-            OwnGrant::Invocation(Some(&grant)),
+            OwnGrant::Invocation(Some(&grant), None),
             None,
         )
         .await
@@ -419,7 +530,7 @@ pub(super) mod tests {
             &sessions,
             &blobs,
             &id,
-            OwnGrant::Invocation(Some(&grant)),
+            OwnGrant::Invocation(Some(&grant), None),
             after.as_ref(),
         )
         .await
@@ -438,7 +549,7 @@ pub(super) mod tests {
                 &sessions,
                 &blobs,
                 &id,
-                OwnGrant::Invocation(Some(&old_pin)),
+                OwnGrant::Invocation(Some(&old_pin), None),
                 None
             )
             .await

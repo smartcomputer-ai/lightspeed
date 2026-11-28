@@ -225,8 +225,9 @@ started is retried there once. An event whose run was under way ends as `runFail
 
 A parent session owns its child sessions. Each assignment starts a run in
 the child and has its own delegation workflow. Both `agent_run` and
-`agent_delegate` accept a brief with exactly one target. An allowed `agent`
-name creates a child. A `child_session_id` gives an existing direct child
+`agent_delegate` accept a brief with exactly one target. An allowed native
+profile ID in `agent` or an advertised `environment_agent` pair creates a
+child. A `child_session_id` gives an existing direct child
 another assignment in the same conversation.
 
 `agent_run` waits for the assignment's terminal outcome. `agent_delegate`
@@ -253,8 +254,9 @@ A native child starts its own transcript with its own profile. The parent
 includes the context the child needs in its brief. Workspace sharing and
 environment inheritance require the relevant attachments. An `inherit`
 environment attachment resolves to the parent's active machine at admission
-and stays pinned on the child. An external delegate uses the agent and
-environment selected by its grant.
+and stays pinned on the child. Enabling `allowEnvironmentAgents` lets the
+parent select an advertised agent on any attached environment with `exec` or
+`jobs` access. The child keeps that agent and environment for later runs.
 
 An independent bot contacted through federation is a different relationship.
 The sender puts an event into that bot's independently configured inbox and

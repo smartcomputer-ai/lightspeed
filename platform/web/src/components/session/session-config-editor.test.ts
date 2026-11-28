@@ -13,15 +13,6 @@ import {
   workspaceAttachmentsFromConfig,
 } from "./session-config-editor";
 
-describe("external subagent grants", () => {
-  it("preserves a delegate when editing an external-only subagent configuration", () => {
-    const externalAgents = [{ name: "reviewer", environmentId: "dev", agentId: "codex" }];
-    const config = normalizeSessionConfig({ features: { subagents: { externalAgents } } });
-    expect(configError(config)).toBeNull();
-    expect(config).toMatchObject({ features: { subagents: { externalAgents } } });
-  });
-});
-
 describe("provider-triggered compaction", () => {
   const model = { providerId: "anthropic", apiKind: "anthropic:messages", model: "claude-opus-5" };
 

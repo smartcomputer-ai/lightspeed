@@ -15995,7 +15995,7 @@
             "additionalProperties": false,
             "properties": {
               "external": {
-                "$ref": "#/components/schemas/SubagentExternalGrant"
+                "$ref": "#/components/schemas/SubagentEnvironmentAgent"
               }
             },
             "required": [
@@ -16018,23 +16018,18 @@
         ],
         "type": "object"
       },
-      "SubagentExternalGrant": {
+      "SubagentEnvironmentAgent": {
         "additionalProperties": false,
-        "description": "An operator-selected agent advertised by a concrete environment.",
+        "description": "Identifies an advertised agent on its environment.",
         "properties": {
           "agentId": {
             "type": "string"
           },
           "environmentId": {
             "type": "string"
-          },
-          "name": {
-            "$ref": "#/components/schemas/ProfileId",
-            "description": "Stable name in the parent's delegate catalog, unique across both engines."
           }
         },
         "required": [
-          "name",
           "environmentId",
           "agentId"
         ],
@@ -16081,12 +16076,9 @@
             },
             "type": "array"
           },
-          "externalAgents": {
-            "description": "Named environment agents available for delegation.",
-            "items": {
-              "$ref": "#/components/schemas/SubagentExternalGrant"
-            },
-            "type": "array"
+          "allowEnvironmentAgents": {
+            "description": "Allow delegation to agents advertised by attached environments with exec or jobs access.",
+            "type": "boolean"
           },
           "maxConcurrent": {
             "default": 8,

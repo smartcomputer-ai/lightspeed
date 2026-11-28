@@ -312,6 +312,29 @@ impl GatewayAgentApi {
         Ok((view, page.next_cursor, page.has_older_runs))
     }
 
+    /// A parent can change its environment grants between tool admission and
+    /// workflow dispatch, or between assignments to the same child.
+    pub(super) async fn require_current_delegation_grant(
+        &self,
+        origin: &harness::storage::SessionOrigin,
+    ) -> Result<(), AgentApiError> {
+        let parent = self.load_session_state(&origin.parent_session_id).await?;
+        let features = parent.state.lifecycle.config.as_ref().map(|c| &c.features);
+        if parent.state.lifecycle.status == CoreAgentStatus::Open
+            && features.is_some_and(|f| {
+                f.subagents
+                    .as_ref()
+                    .is_some_and(|grant| origin.agent.permitted_by(grant, f.environments.as_ref()))
+            })
+        {
+            Ok(())
+        } else {
+            Err(AgentApiError::rejected(
+                "child's delegate binding is no longer granted",
+            ))
+        }
+    }
+
     pub(super) async fn start_external_run(
         &self,
         record: &SessionRecord,
@@ -319,7 +342,7 @@ impl GatewayAgentApi {
         submission: Option<String>,
         config: Option<RunStartConfig>,
         notify: Option<RunTerminalNotificationInput>,
-        internal: Vec<harness::RunTerminalNotifyIntent>,
+        assignment_notifications: Option<Vec<harness::RunTerminalNotifyIntent>>,
     ) -> Result<RunStartResponse, AgentApiError> {
         if config.is_some() {
             return Err(AgentApiError::new(
@@ -339,7 +362,12 @@ impl GatewayAgentApi {
         }
         let input = run_input_from_api(self.store.as_ref(), &items).await?;
         let source = harness::RunRequestSource::Input { input };
-        let notify = run_terminal_notify_intents(None, notify, internal)?;
+        let delegated_assignment = assignment_notifications.is_some();
+        let notify = run_terminal_notify_intents(
+            None,
+            notify,
+            assignment_notifications.unwrap_or_default(),
+        )?;
         let submission = match submission {
             Some(value) => SubmissionId::try_new(value)
                 .map_err(|e| AgentApiError::invalid_request(e.to_string()))?,
@@ -376,6 +404,13 @@ impl GatewayAgentApi {
         }
         if record.lifecycle_status != harness::storage::SessionLifecycleStatus::Open {
             return Err(AgentApiError::rejected("external session is closed"));
+        }
+        if delegated_assignment {
+            let origin = record
+                .origin
+                .as_ref()
+                .ok_or_else(|| AgentApiError::conflict("missing external child reservation"))?;
+            self.require_current_delegation_grant(origin).await?;
         }
         let command = CoreAgentCommand::RequestRun(harness::RunRequestCommand {
             submission_id: Some(submission.clone()),

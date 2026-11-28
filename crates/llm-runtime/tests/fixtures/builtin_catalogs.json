@@ -2759,12 +2759,29 @@
             "additionalProperties": false,
             "properties": {
               "agent": {
-                "description": "Delegate name from the catalog. Choose exactly one of agent (new child) or child_session_id (existing child).",
+                "description": "Native profile ID from the catalog. Choose exactly one of agent, environment_agent or child_session_id.",
                 "type": "string"
               },
               "child_session_id": {
                 "description": "Session ID of your existing child to receive another assignment.",
                 "type": "string"
+              },
+              "environment_agent": {
+                "additionalProperties": false,
+                "description": "Create a child using an environment and agent ID pair from the sub-agent catalog.",
+                "properties": {
+                  "agent_id": {
+                    "type": "string"
+                  },
+                  "environment_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "environment_id",
+                  "agent_id"
+                ],
+                "type": "object"
               },
               "input": {
                 "description": "The brief for this assignment. Include context the child needs.",
@@ -2832,12 +2849,29 @@
             "additionalProperties": false,
             "properties": {
               "agent": {
-                "description": "Delegate name from the catalog. Choose exactly one of agent (new child) or child_session_id (existing child).",
+                "description": "Native profile ID from the catalog. Choose exactly one of agent, environment_agent or child_session_id.",
                 "type": "string"
               },
               "child_session_id": {
                 "description": "Session ID of your existing child to receive another assignment.",
                 "type": "string"
+              },
+              "environment_agent": {
+                "additionalProperties": false,
+                "description": "Create a child using an environment and agent ID pair from the sub-agent catalog.",
+                "properties": {
+                  "agent_id": {
+                    "type": "string"
+                  },
+                  "environment_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "environment_id",
+                  "agent_id"
+                ],
+                "type": "object"
               },
               "input": {
                 "description": "The brief for this assignment. Include context the child needs.",
@@ -6222,12 +6256,29 @@
             "additionalProperties": false,
             "properties": {
               "agent": {
-                "description": "Delegate name from the catalog. Choose exactly one of agent (new child) or child_session_id (existing child).",
+                "description": "Native profile ID from the catalog. Choose exactly one of agent, environment_agent or child_session_id.",
                 "type": "string"
               },
               "child_session_id": {
                 "description": "Session ID of your existing child to receive another assignment.",
                 "type": "string"
+              },
+              "environment_agent": {
+                "additionalProperties": false,
+                "description": "Create a child using an environment and agent ID pair from the sub-agent catalog.",
+                "properties": {
+                  "agent_id": {
+                    "type": "string"
+                  },
+                  "environment_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "environment_id",
+                  "agent_id"
+                ],
+                "type": "object"
               },
               "input": {
                 "description": "The brief for this assignment. Include context the child needs.",
@@ -6289,12 +6340,29 @@
             "additionalProperties": false,
             "properties": {
               "agent": {
-                "description": "Delegate name from the catalog. Choose exactly one of agent (new child) or child_session_id (existing child).",
+                "description": "Native profile ID from the catalog. Choose exactly one of agent, environment_agent or child_session_id.",
                 "type": "string"
               },
               "child_session_id": {
                 "description": "Session ID of your existing child to receive another assignment.",
                 "type": "string"
+              },
+              "environment_agent": {
+                "additionalProperties": false,
+                "description": "Create a child using an environment and agent ID pair from the sub-agent catalog.",
+                "properties": {
+                  "agent_id": {
+                    "type": "string"
+                  },
+                  "environment_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "environment_id",
+                  "agent_id"
+                ],
+                "type": "object"
               },
               "input": {
                 "description": "The brief for this assignment. Include context the child needs.",
@@ -9699,12 +9767,29 @@
               "additionalProperties": false,
               "properties": {
                 "agent": {
-                  "description": "Delegate name from the catalog. Choose exactly one of agent (new child) or child_session_id (existing child).",
+                  "description": "Native profile ID from the catalog. Choose exactly one of agent, environment_agent or child_session_id.",
                   "type": "string"
                 },
                 "child_session_id": {
                   "description": "Session ID of your existing child to receive another assignment.",
                   "type": "string"
+                },
+                "environment_agent": {
+                  "additionalProperties": false,
+                  "description": "Create a child using an environment and agent ID pair from the sub-agent catalog.",
+                  "properties": {
+                    "agent_id": {
+                      "type": "string"
+                    },
+                    "environment_id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "environment_id",
+                    "agent_id"
+                  ],
+                  "type": "object"
                 },
                 "input": {
                   "description": "The brief for this assignment. Include context the child needs.",
@@ -9778,12 +9863,29 @@
               "additionalProperties": false,
               "properties": {
                 "agent": {
-                  "description": "Delegate name from the catalog. Choose exactly one of agent (new child) or child_session_id (existing child).",
+                  "description": "Native profile ID from the catalog. Choose exactly one of agent, environment_agent or child_session_id.",
                   "type": "string"
                 },
                 "child_session_id": {
                   "description": "Session ID of your existing child to receive another assignment.",
                   "type": "string"
+                },
+                "environment_agent": {
+                  "additionalProperties": false,
+                  "description": "Create a child using an environment and agent ID pair from the sub-agent catalog.",
+                  "properties": {
+                    "agent_id": {
+                      "type": "string"
+                    },
+                    "environment_id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "environment_id",
+                    "agent_id"
+                  ],
+                  "type": "object"
                 },
                 "input": {
                   "description": "The brief for this assignment. Include context the child needs.",

@@ -87,16 +87,8 @@ export const PROFILE_CONFIG_REFERENCE = `// Every field is optional — omit any
         // (required when this object is present)
         "profileId": "string",
       }],
-      // Named environment agents available for delegation.
-      "externalAgents": [{
-        // (required when this object is present)
-        "agentId": "string",
-        // (required when this object is present)
-        "environmentId": "string",
-        // Stable name in the parent's delegate catalog, unique across both engines.
-        // (required when this object is present)
-        "name": "…",
-      }],
+      // Allow delegation to agents advertised by attached environments with exec or jobs access.
+      "allowEnvironmentAgents": true | false,
       // Maximum outstanding assignments across the delegation tree.
       "maxConcurrent": 0,
       // A child at depth \`d\` may spawn only while \`d + 1 <= maxDepth\`.

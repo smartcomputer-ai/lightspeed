@@ -3679,17 +3679,13 @@ class SubagentAgentRef(TypedDict):
     profileId: ProfileId
 
 
-class SubagentExternalGrant(TypedDict):
+class SubagentEnvironmentAgent(TypedDict):
     """
-    An operator-selected agent advertised by a concrete environment.
+    Identifies an advertised agent on its environment.
     """
 
     agentId: str
     environmentId: str
-    name: ProfileId
-    """
-    Stable name in the parent's delegate catalog, unique across both engines.
-    """
 
 
 class SubagentLimitsView(TypedDict):
@@ -3712,9 +3708,9 @@ class SubagentsFeature(TypedDict):
     """
     Native delegates available by profile ID.
     """
-    externalAgents: NotRequired[list[SubagentExternalGrant]]
+    allowEnvironmentAgents: NotRequired[bool]
     """
-    Named environment agents available for delegation.
+    Allow delegation to agents advertised by attached environments with exec or jobs access.
     """
     maxConcurrent: NotRequired[int]
     """
@@ -6015,7 +6011,7 @@ class SubagentAgentPin2(TypedDict):
     profile revision. External children pin the named environment agent.
     """
 
-    external: SubagentExternalGrant
+    external: SubagentEnvironmentAgent
 
 
 SubagentAgentPin: TypeAlias = SubagentAgentPin1 | SubagentAgentPin2

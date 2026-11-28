@@ -61,6 +61,7 @@ pub trait SubagentChildRuntime: Send + Sync {
         &self,
         session_id: &SessionId,
         target: &harness::SubagentExternalConfig,
+        working_directory: Option<&str>,
     ) -> Result<(), AgentApiError>;
 
     async fn cancel_submission(
@@ -152,11 +153,12 @@ impl SubagentChildRuntime for AgentApiSubagentRuntime {
         &self,
         session_id: &SessionId,
         target: &harness::SubagentExternalConfig,
+        working_directory: Option<&str>,
     ) -> Result<(), AgentApiError> {
         let authority = self.api.delegated_session_authority(session_id).await?;
         crate::gateway::service::authorization::with_controller_authority(authority, async {
             self.api
-                .start_external_session_for_subagent(session_id, target)
+                .start_external_session_for_subagent(session_id, target, working_directory)
                 .await
         })
         .await
@@ -355,11 +357,15 @@ impl SubagentService {
             || args
                 .agent
                 .as_ref()
-                .is_some_and(|name| name != &context.agent_profile_id)
+                .is_some_and(|name| context.external.is_some() || name != &context.agent_profile_id)
+            || args
+                .environment_agent
+                .as_ref()
+                .is_some_and(|target| context.external.as_ref() != Some(target))
             || context
                 .external
                 .as_ref()
-                .is_some_and(|external| external.name != context.agent_profile_id)
+                .is_some_and(|target| target.agent_id != context.agent_profile_id)
         {
             return self
                 .rejected(format!(
@@ -556,7 +562,11 @@ impl SubagentService {
             Ok(())
         } else if let Some(target) = &context.external {
             self.runtime
-                .start_external_session(&child_session_id, target)
+                .start_external_session(
+                    &child_session_id,
+                    target,
+                    context.external_working_directory.as_deref(),
+                )
                 .await
         } else if let Some(profile) = profile {
             self.runtime
@@ -1188,6 +1198,7 @@ mod tests {
             &self,
             session_id: &SessionId,
             target: &harness::SubagentExternalConfig,
+            working_directory: Option<&str>,
         ) -> Result<(), AgentApiError> {
             if let Some(error) = self.start_session_error.lock().unwrap().clone() {
                 return Err(error);
@@ -1201,7 +1212,7 @@ mod tests {
                         harness::external::ExternalEvent::Opened {
                             environment_id: target.environment_id.clone(),
                             agent_id: target.agent_id.clone(),
-                            cwd: Some("/work".to_owned()),
+                            cwd: working_directory.map(str::to_owned),
                             driver: "acp".to_owned(),
                         }
                         .uncommitted(100)
@@ -1336,6 +1347,7 @@ mod tests {
             .put_bytes(
                 serde_json::to_vec(&AgentCallArgs {
                     agent: Some(agent.to_owned()),
+                    environment_agent: None,
                     child_session_id: None,
                     input: "review the change".to_owned(),
                     label: Some("reviewer: change".to_owned()),
@@ -1646,7 +1658,7 @@ mod tests {
         h: &Harness,
         execution: &str,
         child: Option<&str>,
-        external_agent: Option<&str>,
+        external_agent: Option<(&str, &str)>,
     ) -> WorkflowToolStartArgs {
         let mut start = start_args(
             &h.blobs,
@@ -1659,27 +1671,38 @@ mod tests {
         .await;
         let context_ref = start.invocation.execution_context_ref.as_ref().unwrap();
         let mut context: SubagentExecutionContext = h.service.read_json(context_ref).await.unwrap();
+        context.external =
+            external_agent.map(
+                |(environment_id, agent_id)| harness::SubagentExternalConfig {
+                    environment_id: environment_id.to_owned(),
+                    agent_id: agent_id.to_owned(),
+                },
+            );
+        if let Some(external) = &context.external {
+            context.agent_profile_id.clone_from(&external.agent_id);
+        }
+        let mut args: AgentCallArgs = h
+            .service
+            .read_json(&start.invocation.arguments_ref)
+            .await
+            .unwrap();
         if let Some(id) = child {
             start.invocation.run_id = RunId::new(4);
             context.parent_run_id = 4;
             context.child_session_id = Some(id.to_owned());
-            let args = AgentCallArgs {
-                agent: None,
-                child_session_id: Some(id.to_owned()),
-                input: "recheck the fix".into(),
-                label: None,
-            };
-            start.invocation.arguments_ref = h
-                .blobs
-                .put_bytes(serde_json::to_vec(&args).unwrap())
-                .await
-                .unwrap();
+            args.agent = None;
+            args.child_session_id = Some(id.to_owned());
+            args.input = "recheck the fix".into();
+            args.label = None;
+        } else if let Some(external) = &context.external {
+            args.agent = None;
+            args.environment_agent = Some(external.clone());
         }
-        context.external = external_agent.map(|agent| harness::SubagentExternalConfig {
-            name: "reviewer".into(),
-            environment_id: "env-local".into(),
-            agent_id: agent.to_owned(),
-        });
+        start.invocation.arguments_ref = h
+            .blobs
+            .put_bytes(serde_json::to_vec(&args).unwrap())
+            .await
+            .unwrap();
         start.invocation.execution_context_ref = Some(
             h.blobs
                 .put_bytes(serde_json::to_vec(&context).unwrap())
@@ -1749,16 +1772,25 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn an_external_followup_requires_the_original_agent_binding() {
         let h = harness(Arc::new(FakeChildRuntime::default())).await;
-        let start = reusable_start(&h, "wte:a", None, Some("codex")).await;
+        let start = reusable_start(&h, "wte:a", None, Some(("local", "codex"))).await;
         let (child, _) = prepared(h.service.prepare(start, 100).await.unwrap());
-        let first = reusable_start(&h, "wte:b", Some(&child.session_id), Some("codex")).await;
+        let first = reusable_start(
+            &h,
+            "wte:b",
+            Some(&child.session_id),
+            Some(("local", "codex")),
+        )
+        .await;
         let (resumed, _) = prepared(h.service.prepare(first, 200).await.unwrap());
         assert_eq!(resumed.session_id, child.session_id);
-        let remapped = reusable_start(&h, "wte:c", Some(&child.session_id), Some("claude")).await;
-        assert!(matches!(
-            h.service.prepare(remapped, 300).await.unwrap(),
-            SubagentPrepareActivityResult::Rejected { .. }
-        ));
+        for binding in [("local", "claude"), ("other", "codex")] {
+            let remapped =
+                reusable_start(&h, "wte:c", Some(&child.session_id), Some(binding)).await;
+            assert!(matches!(
+                h.service.prepare(remapped, 300).await.unwrap(),
+                SubagentPrepareActivityResult::Rejected { .. }
+            ));
+        }
         assert_eq!(h.runtime.started_runs.lock().unwrap().len(), 2);
         assert!(h.runtime.closed.lock().unwrap().is_empty());
     }
@@ -1768,7 +1800,7 @@ mod tests {
         let h = harness(Arc::new(FakeChildRuntime::default())).await;
         *h.runtime.start_session_error.lock().unwrap() =
             Some(AgentApiError::internal("transport unavailable"));
-        let start = reusable_start(&h, "wte:a", None, Some("codex")).await;
+        let start = reusable_start(&h, "wte:a", None, Some(("local", "codex"))).await;
         assert!(h.service.prepare(start.clone(), 100).await.is_err());
         h.service
             .finish_assignment("wte:a", &SessionId::new("parent"), true)

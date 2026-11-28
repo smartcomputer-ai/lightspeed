@@ -107,12 +107,32 @@ pub(super) async fn refresh_context(
         .as_str()
         .starts_with(temporal_workflow::SUBAGENT_SESSION_ID_PREFIX);
     let snapshot = if subagents.is_some() || is_child {
+        let environments = request.environments.as_ref();
+        let external_agents = if let Some(attachments) =
+            environments.filter(|_| subagents.is_some_and(|s| s.allow_environment_agents))
+        {
+            let observations = crate::environments::sources::attached_agent_ids(
+                deps.environment_resolver.as_ref(),
+                deps.environment_gateway.as_ref(),
+                attachments,
+                request.active_environment_id.as_ref(),
+                environment_sources.agent_ids,
+            )
+            .await;
+            external_catalog_agents(deps.blobs.as_ref(), current_subagents, observations)
+                .await
+                .map_err(activity_error)?
+        } else {
+            Vec::new()
+        };
         subagent_catalog_snapshot(
             deps.profiles.as_deref(),
             deps.sessions.as_ref(),
             deps.blobs.as_ref(),
             &request.session_id,
             subagents,
+            environments,
+            external_agents,
         )
         .await
         .map_err(activity_error)?
@@ -373,6 +393,39 @@ pub async fn environment_catalog_snapshot(
     }))
 }
 
+/// Only an unobserved, still-executable attachment can carry a previous
+/// advertisement forward. A successful empty handshake withdraws its agents.
+async fn external_catalog_agents(
+    blobs: &dyn harness::storage::BlobStore,
+    current: Option<&harness::ContextEntryInput>,
+    observations: std::collections::BTreeMap<String, Option<Vec<String>>>,
+) -> Result<Vec<harness::SubagentExternalConfig>, harness::storage::BlobStoreError> {
+    let mut agents = Vec::new();
+    if observations.values().any(Option::is_none)
+        && let Some(reference) = current.and_then(|entry| entry.provenance_ref.as_ref())
+    {
+        let bytes = blobs.read_bytes(reference).await?;
+        if let Ok(previous) = serde_json::from_slice::<SubagentCatalogSnapshot>(&bytes)
+            && previous.schema_version == tools::subagents::SUBAGENT_CATALOG_SCHEMA_VERSION
+        {
+            agents.extend(previous.external_agents.into_iter().filter(|a| {
+                observations
+                    .get(&a.environment_id)
+                    .is_some_and(Option::is_none)
+            }));
+        }
+    }
+    for (environment_id, observed) in observations {
+        for agent_id in observed.into_iter().flatten() {
+            agents.push(harness::SubagentExternalConfig {
+                environment_id: environment_id.clone(),
+                agent_id,
+            });
+        }
+    }
+    Ok(agents)
+}
+
 /// The menu includes each delegate binding and the relationships visible to this session.
 pub async fn subagent_catalog_snapshot(
     profiles: Option<&dyn ::profiles::ProfileStore>,
@@ -380,12 +433,14 @@ pub async fn subagent_catalog_snapshot(
     blobs: &dyn harness::storage::BlobStore,
     caller: &harness::SessionId,
     grant: Option<&harness::SubagentsFeature>,
+    environments: Option<&harness::EnvironmentsFeature>,
+    external_agents: Vec<harness::SubagentExternalConfig>,
 ) -> anyhow::Result<Option<SubagentCatalogSnapshot>> {
     let directory = crate::worker::agent_directory::list(
         sessions,
         blobs,
         caller,
-        crate::worker::agent_directory::OwnGrant::Prepared(grant),
+        crate::worker::agent_directory::OwnGrant::Prepared(grant, environments),
         None,
     )
     .await?;
@@ -404,8 +459,7 @@ pub async fn subagent_catalog_snapshot(
         };
         agents.push(catalog_profile(agent.profile_id.clone(), record, missing)?);
     }
-    let mut catalog =
-        SubagentCatalogSnapshot::new(agents, subagents.external_agents.clone(), subagents.limits);
+    let mut catalog = SubagentCatalogSnapshot::new(agents, external_agents, subagents.limits);
     catalog.sessions = directory
         .agents
         .into_iter()
@@ -440,6 +494,46 @@ fn catalog_profile(
 mod tests {
     use super::*;
     use harness::storage::InMemoryBlobStore;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn only_unobserved_executable_attachments_keep_their_previous_agents() {
+        let blobs = InMemoryBlobStore::new();
+        let target = |env: &str, id: &str| harness::SubagentExternalConfig {
+            environment_id: env.into(),
+            agent_id: id.into(),
+        };
+        let prior = SubagentCatalogSnapshot::new(
+            Vec::new(),
+            vec![
+                target("offline", "codex"),
+                target("withdrawn", "codex"),
+                target("detached", "claude"),
+                target("available", "old"),
+            ],
+            Default::default(),
+        );
+        let Some(CoreAgentCommand::UpsertContext { entry, .. }) =
+            prepare_subagent_catalog_publication(&blobs, None, &prior)
+                .await
+                .unwrap()
+        else {
+            panic!("expected an initial catalog");
+        };
+        let observed = [
+            ("offline".into(), None),
+            ("new-offline".into(), None),
+            ("withdrawn".into(), Some(Vec::new())),
+            ("available".into(), Some(vec!["codex".into()])),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            external_catalog_agents(&blobs, Some(&entry), observed)
+                .await
+                .unwrap(),
+            vec![target("offline", "codex"), target("available", "codex")]
+        );
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn attachment_directory_retains_unobserved_names_and_applies_current_grants() {
@@ -516,7 +610,6 @@ mod tests {
             catalog_profile(id.into(), Some(Ok(record)), false).unwrap()
         };
         let external = |name: &str| harness::SubagentExternalConfig {
-            name: name.into(),
             environment_id: "dev".into(),
             agent_id: name.into(),
         };

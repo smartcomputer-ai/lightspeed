@@ -573,9 +573,9 @@ pub struct SubagentsFeature {
     /// Native delegates available by profile ID.
     #[serde(default)]
     pub agents: Vec<SubagentAgentRef>,
-    /// Named environment agents available for delegation.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub external_agents: Vec<SubagentExternalGrant>,
+    /// Allow delegation to agents advertised by attached environments with exec or jobs access.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_environment_agents: bool,
     /// A child at depth `d` may spawn only while `d + 1 <= maxDepth`.
     #[serde(default = "default_subagent_max_depth")]
     pub max_depth: u32,
@@ -593,12 +593,10 @@ pub struct SubagentAgentRef {
     pub profile_id: ProfileId,
 }
 
-/// An operator-selected agent advertised by a concrete environment.
+/// Identifies an advertised agent on its environment.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SubagentExternalGrant {
-    /// Stable name in the parent's delegate catalog, unique across both engines.
-    pub name: ProfileId,
+pub struct SubagentEnvironmentAgent {
     pub environment_id: EnvironmentId,
     pub agent_id: String,
 }
@@ -1170,7 +1168,7 @@ pub enum SubagentAgentPin {
         revision: u64,
     },
     External {
-        external: SubagentExternalGrant,
+        external: SubagentEnvironmentAgent,
     },
 }
 

@@ -425,14 +425,19 @@ impl CoreAgentLlm for SubagentScriptedLlm {
             .unwrap_or_default();
 
         #[cfg(unix)]
-        if user_text.starts_with("BRIEF_SIBLING ") || user_text.starts_with("MESSAGE_TESTER ") {
+        if user_text.starts_with("BRIEF_SIBLING ")
+            || user_text.starts_with("MESSAGE_TESTER ")
+            || user_text.starts_with("START_ENV_REVIEW ")
+            || user_text.starts_with("USE_CHILD ")
+        {
             return external::generate_peer_exchange(self, &request, &user_text).await;
         }
 
         if matches!(
             user_text.as_str(),
             "RECHECK_PREVIOUS_REVIEWER" | "BATCH_SAME_REVIEWER"
-        ) {
+        ) || user_text.starts_with("RECHECK_ENV_REVIEW ")
+        {
             let mut outputs = Vec::new();
             for entry in request
                 .request
@@ -488,7 +493,11 @@ impl CoreAgentLlm for SubagentScriptedLlm {
             let briefs = if user_text == "BATCH_SAME_REVIEWER" {
                 vec!["QUEUE_REVIEW left", "QUEUE_REVIEW right"]
             } else {
-                vec!["CHECK_PRIOR_REVIEW"]
+                vec![
+                    user_text
+                        .strip_prefix("RECHECK_ENV_REVIEW ")
+                        .unwrap_or("CHECK_PRIOR_REVIEW"),
+                ]
             };
             let calls = briefs
                 .into_iter()
@@ -897,7 +906,7 @@ fn subagents_features_with_deadline(
 ) -> api::FeaturesConfig {
     api::FeaturesConfig {
         subagents: Some(api::SubagentsFeature {
-            external_agents: Vec::new(),
+            allow_environment_agents: false,
             version: api::CURRENT_FEATURE_VERSION,
             agents: vec![api::SubagentAgentRef {
                 profile_id: profile_id.clone(),

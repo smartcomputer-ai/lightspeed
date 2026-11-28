@@ -409,6 +409,7 @@ impl GatewayAgentApi {
         &self,
         session_id: &SessionId,
         target: &harness::SubagentExternalConfig,
+        working_directory: Option<&str>,
     ) -> Result<(), AgentApiError> {
         self.authorize_method(METHOD_SESSION_START, None).await?;
         self.authorize_method(
@@ -417,9 +418,17 @@ impl GatewayAgentApi {
         )
         .await?;
         let record = self.load_session_record(session_id).await?;
-        if record.engine != harness::storage::SessionEngine::External || record.origin.is_none() {
+        let origin = record
+            .origin
+            .as_ref()
+            .ok_or_else(|| AgentApiError::conflict("missing external child reservation"))?;
+        let same_target = matches!(
+            &origin.agent,
+            harness::storage::SubagentOriginAgent::External { external } if external == target
+        );
+        if record.engine != harness::storage::SessionEngine::External || !same_target {
             return Err(AgentApiError::conflict(
-                "missing external child reservation",
+                "mismatched external child reservation",
             ));
         }
         if record.head.is_some() {
@@ -428,12 +437,13 @@ impl GatewayAgentApi {
                 Some(&SessionEngineInput::External {
                     environment_id: target.environment_id.clone(),
                     agent_id: target.agent_id.clone(),
-                    cwd: None,
+                    cwd: working_directory.map(str::to_owned),
                 }),
                 None,
             )
             .await?;
         } else {
+            self.require_current_delegation_grant(origin).await?;
             let environment = harness::EnvironmentId::try_new(target.environment_id.clone())
                 .map_err(|e| AgentApiError::invalid_request(e.to_string()))?;
             let mut args = temporal_workflow::ExternalSessionArgs::new(
@@ -441,9 +451,9 @@ impl GatewayAgentApi {
                 session_id.clone(),
                 environment,
                 target.agent_id.clone(),
-                None,
+                working_directory.map(str::to_owned),
             );
-            args.parent_session_id = record.origin.map(|origin| origin.parent_session_id);
+            args.parent_session_id = Some(origin.parent_session_id.clone());
             self.create_external_session(args, None).await?;
         }
         Ok(())

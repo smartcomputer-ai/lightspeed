@@ -62,7 +62,7 @@ fn require_agent(client: &DataClient, agent_id: &str) -> Result<(), ActivityErro
                 "environment does not advertise agent {agent_id}"
             ))
         })?;
-    if descriptor.driver.as_str() != "acp" {
+    if descriptor.driver.as_str() != crate::environments::ACP_DRIVER {
         return Err(invalid(anyhow::anyhow!(
             "unsupported external agent driver {}",
             descriptor.driver.as_str()
@@ -113,7 +113,7 @@ pub(super) async fn open(
             } = ExternalCodec.decode_event(&entry.event).map_err(invalid)?
                 && environment_id == args.environment_id.as_str()
                 && agent_id == args.agent_id
-                && driver == "acp"
+                && driver == crate::environments::ACP_DRIVER
                 && args
                     .working_directory
                     .as_ref()

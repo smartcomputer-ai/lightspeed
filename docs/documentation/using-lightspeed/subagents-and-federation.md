@@ -31,7 +31,7 @@ It should have a clear description and its own read-only attachment to the
 `release-notes` workspace at `/workspace`.
 
 Open the parent `release-editor` profile and enable **Sub-agents**. In
-**Agents**, select `release-reviewer`. Optional limits are hidden by default;
+**Lightspeed profiles**, select `release-reviewer`. Optional limits are hidden by default;
 choose **Customize limits** to edit them. Set small limits for this task, for
 example **Max depth** `1`, **Max concurrent** `2`, and
 **Run timeout (ms)** `300000`. Save and start a new session from the parent
@@ -63,8 +63,14 @@ whose sessions have since closed.
 A native child runs with the selected profile's full grants. Allowing a profile
 that can write to a database delegates that authority even if the parent
 cannot call the database tool directly. Review the child profile as part of
-the parent's access design. An external delegate uses the agent and environment
-named in the parent's grant.
+the parent's access design.
+
+To delegate to Codex, Claude or another ACP agent, attach its environment to
+the parent with **Exec** or **Jobs** access, enable **Sub-agents**, and turn
+on **Allow agents from attached environments**. The switch defaults off.
+You can leave **Lightspeed profiles** empty. The parent discovers the agents
+advertised by each eligible attachment, including machines other than its
+active environment. The daemon owns each agent's launch definition.
 
 Attaching the same live workspace lets both agents see the same files. Give
 a reviewer **Read only** access, or use a snapshot when it must review a fixed
@@ -88,8 +94,8 @@ calls in the same model turn can run concurrently and return together.
 For work that can proceed alongside other parent activity, `agent_delegate`
 immediately returns the child session ID and a promise for that assignment.
 
-Both tools accept the same arguments. To start a new reviewer, the parent
-supplies the delegate name and the brief.
+Both tools accept the same arguments. To start a native reviewer, the parent
+supplies the profile ID and the brief.
 
 ```json
 {
@@ -98,6 +104,21 @@ supplies the delegate name and the brief.
   "label": "Review Acorn release notes"
 }
 ```
+
+For an environment reviewer, the catalog supplies the environment and agent IDs.
+This pair identifies the target even when two environments both advertise Codex.
+
+```json
+{
+  "environment_agent": {"environment_id": "dev", "agent_id": "codex"},
+  "input": "Review the rollback path in the migration."
+}
+```
+
+On a later turn the parent uses the same `child_session_id` to continue the
+review. Detaching that environment, lowering its access below **Exec**, or
+turning off the switch blocks further assignments to the child. Its transcript
+remains available.
 
 For an asynchronous review, the parent passes the returned promise ID to `await`.
 

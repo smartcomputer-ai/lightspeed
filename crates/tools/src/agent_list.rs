@@ -30,6 +30,9 @@ pub struct AgentDirectoryEntry {
     pub engine: SessionEngine,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub agent: Option<String>,
+    /// For an external child, the environment on which this agent is pinned.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub environment_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub label: Option<String>,
 }

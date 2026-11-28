@@ -1,7 +1,8 @@
 # P211 — Reusable sub-agent sessions
 
 **Status** — Reusable native and external child sessions, sibling discovery and
-passive note delivery verified on the feature branch, 2026-11-28.
+passive note delivery verified on the feature branch. Environment delegation
+uses the advertised agents on executable attachments.
 
 ## Same reviewer on a later turn
 
@@ -19,7 +20,8 @@ Sub-agents created internally by a harness belong to that harness.
 ## Tool and lifecycle contract
 
 - `agent_run` and `agent_delegate` accept a brief and exactly one target. An
-  allowed `agent` name creates a fresh child. A `child_session_id` continues an
+  allowed native `agent` profile or an advertised `environment_agent` pair
+  creates a fresh child. A `child_session_id` continues an
   existing direct child. Two reviewers of the same profile have distinct IDs.
   Pin the child's engine and environment at creation. Check ownership, current
   delegation grants and work limits again on every follow-up.
@@ -37,10 +39,13 @@ Sub-agents created internally by a harness belong to that harness.
   its owned children. Retain transcripts under the existing retention policy.
   Charge concurrency against outstanding assignments across the tree. Idle
   conversations consume no work slots. Keep the existing depth and time limits.
-- An external delegate is selected through an operator grant for an advertised
-  agent on an environment. Its launch definition stays on that environment.
-  The model supplies a delegate name or a child ID. Recovery must preserve the
-  native conversation binding or report that the conversation cannot resume.
+- With `allowEnvironmentAgents` enabled, the parent can delegate to advertised
+  agents on every attached environment with `exec` or `jobs` access. The switch
+  defaults off. A launch specifies `environment_id` and `agent_id`. The working
+  directory comes from the attachment or the daemon default. Changes to the
+  active environment leave the child bound to its original machine. Recovery
+  must preserve the native conversation binding or report that the conversation
+  cannot resume.
 
 ## Storage and recovery
 
@@ -107,7 +112,9 @@ Permission decisions retain their authorization policy.
   native children.
 - [x] Account for concurrent assignments and release their slots on all terminal
   paths. Exercise cancellation, parent close and recovery.
-- [x] Support an operator-granted external delegate through the same contract.
+- [x] Discover advertised agents on executable attachments when the parent
+  enables environment delegation. Keep agent identities distinct across
+  environments and check the current grant again for follow-up assignments.
 - [x] Verify two distinct parent runs address the same child, with one result
   per assignment, against native and external children. Verify refusal of
   foreign children and revoked grants, and reuse after idle process retirement.
@@ -132,6 +139,13 @@ together. Both produced distinct results on the same child. The external
 test used a scripted ACP reviewer that stored its first brief on disk. After
 observed process retirement, a later parent run found the child and its new
 process loaded the original conversation and returned the earlier brief.
+
+A credentialed trial with the installed Codex ACP adapter used a scripted
+native parent with no native profiles and no active environment. It selected
+the advertised target from the catalog, assigned a review, then reused the
+same child on a later turn. Codex recalled the migration ID from the first
+review. Detaching the environment rejected the next assignment, and the child
+transcript still contained exactly two runs.
 
 This cut requires database migration `010_session_subagent_delegations.sql`. It uses
 the branch's existing environment protocol version 6.

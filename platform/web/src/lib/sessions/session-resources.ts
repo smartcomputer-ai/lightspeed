@@ -1,6 +1,5 @@
 import type { Environment } from "@/api";
 import type { McpServerOption, WorkspaceOption } from "@/components/session/session-config-editor";
-import type { SubagentExternalGrant } from "@lightspeed-ai/sdk";
 
 /// What a session can reach, read from its stored configuration and named
 /// from the universe catalogs. Everything here is a grant, not usage: it says
@@ -36,7 +35,7 @@ export interface SessionResources {
   mcp?: {
     servers: Array<{ serverId: string; label: string; tools: string[] | null; toolTotal?: number; approval: boolean; tone: ResourceTone; status?: string }>;
   };
-  agents?: { profiles: string[]; externalAgents: SubagentExternalGrant[]; maxDepth?: number; maxConcurrent?: number };
+  agents?: { profiles: string[]; allowEnvironmentAgents: boolean; maxDepth?: number; maxConcurrent?: number };
   web?: { search: boolean; fetch: boolean };
   codeMode?: boolean;
   timers: boolean;
@@ -160,12 +159,7 @@ export function sessionResources(
     const feature = record(features.subagents);
     result.agents = {
       profiles: list(feature.agents).flatMap((agent) => text(agent.profileId) ?? []),
-      externalAgents: list(feature.externalAgents).flatMap((agent) => {
-        const name = text(agent.name);
-        const agentId = text(agent.agentId);
-        const environmentId = text(agent.environmentId);
-        return name && agentId && environmentId ? [{ name, agentId, environmentId }] : [];
-      }),
+      allowEnvironmentAgents: feature.allowEnvironmentAgents === true,
       ...(typeof feature.maxDepth === "number" ? { maxDepth: feature.maxDepth } : {}),
       ...(typeof feature.maxConcurrent === "number" ? { maxConcurrent: feature.maxConcurrent } : {}),
     };

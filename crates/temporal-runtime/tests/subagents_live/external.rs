@@ -30,6 +30,57 @@ pub(super) async fn generate_peer_exchange(
             );
         }
     }
+    if let Some(input) = brief.strip_prefix("START_ENV_REVIEW ") {
+        if let Some(result) = outputs.first() {
+            return model.final_result(request, result.clone()).await;
+        }
+        let catalog = request
+            .request
+            .context
+            .entries
+            .iter()
+            .rfind(|entry| {
+                entry
+                    .key
+                    .as_ref()
+                    .is_some_and(|key| key.as_str() == tools::catalog::SUBAGENT_CATALOG_CONTEXT_KEY)
+            })
+            .ok_or_else(|| io_error("missing sub-agent catalog"))?;
+        let menu = model
+            .blobs
+            .read_text(&catalog.content.content_ref)
+            .await
+            .map_err(io_error)?;
+        let target = menu
+            .lines()
+            .find_map(|line| line.strip_prefix("- environment_agent: "))
+            .ok_or_else(|| io_error(format!("missing environment reviewer in catalog: {menu}")))?;
+        let pair: harness::SubagentExternalConfig =
+            serde_json::from_str(target).map_err(io_error)?;
+        return model
+            .tool_calls_result(
+                request,
+                vec![(
+                    AGENT_RUN_TOOL_NAME,
+                    serde_json::json!({"environment_agent": pair, "input": input}),
+                )],
+            )
+            .await;
+    }
+    if let Some(child) = brief.strip_prefix("USE_CHILD ") {
+        if let Some(result) = outputs.first() {
+            return model.final_result(request, result.clone()).await;
+        }
+        return model
+            .tool_calls_result(
+                request,
+                vec![(
+                    AGENT_RUN_TOOL_NAME,
+                    serde_json::json!({"child_session_id": child, "input": "Review again."}),
+                )],
+            )
+            .await;
+    }
     if let Some(args) = brief.strip_prefix("BRIEF_SIBLING ") {
         let (agent, tester) = args
             .split_once(' ')
@@ -77,6 +128,17 @@ pub(super) async fn generate_peer_exchange(
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires local Temporal, PostgreSQL and python3"]
 async fn reviewer_restores_its_conversation_for_a_later_parent_run() -> anyhow::Result<()> {
+    exercise_reviewer(None).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires local Temporal, PostgreSQL and an authenticated LIGHTSPEED_TEST_ACP_ARGV; consumes two model turns"]
+async fn parent_discovers_and_reuses_an_installed_environment_reviewer() -> anyhow::Result<()> {
+    let argv = serde_json::from_str(&std::env::var("LIGHTSPEED_TEST_ACP_ARGV")?)?;
+    exercise_reviewer(Some(argv)).await
+}
+
+async fn exercise_reviewer(installed: Option<Vec<String>>) -> anyhow::Result<()> {
     let _lock = LIVE_TEST_LOCK.lock().await;
     require_storage_live_env()?;
     let dir = tempfile::Builder::new()
@@ -85,11 +147,23 @@ async fn reviewer_restores_its_conversation_for_a_later_parent_run() -> anyhow::
     let cwd = dir.path().canonicalize()?;
     let state_dir = cwd.join("state");
     std::fs::create_dir(&state_dir)?;
+    let credentialed = installed.is_some();
+    let argv = installed.unwrap_or_else(|| {
+        [
+            "python3",
+            "-u",
+            "-c",
+            include_str!("../fixtures/external_acp_reviewer.py"),
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+    });
     std::fs::write(
         state_dir.join("agents.json"),
         serde_json::to_vec(&serde_json::json!({
             "agents": [{"agentId":"reviewer","displayName":"Reviewer","driver":"acp",
-                          "argv":["python3","-u","-c",include_str!("../fixtures/external_acp_reviewer.py")]}]
+                          "argv":argv}]
         }))?,
     )?;
     let socket = cwd.join("daemon.sock");
@@ -139,86 +213,32 @@ async fn reviewer_restores_its_conversation_for_a_later_parent_run() -> anyhow::
                 .environment_id;
             let profile = create_child_profile(&api).await?;
             let scenario = async {
-                let name = ProfileId::try_new("reviewer".to_owned())?;
                 let mut features = subagents_features(&profile, 2);
                 let grant = features.subagents.as_mut().unwrap();
-                grant.external_agents = vec![api::SubagentExternalGrant {
-                    name,
-                    environment_id: environment.clone(),
-                    agent_id: "reviewer".into(),
-                }];
-                let first = start_subagent_parent_with_features(
-                    &api,
-                    &parent,
-                    &model,
-                    features,
-                    "AGENT_RUN reviewer",
-                )
-                .await?;
-                let result = support::live::wait_for_terminal_run_with_timeout(
-                    &api,
-                    &parent,
-                    &first,
-                    Duration::from_secs(75),
-                )
-                .await?;
-                anyhow::ensure!(
-                    final_assistant_text(&result)
-                        .unwrap_or_default()
-                        .contains("review recorded"),
-                    "{result:?}"
-                );
-                let children = list_children(&sessions, &parent).await?;
-                let [child] = children.as_slice() else {
-                    anyhow::bail!("expected one reviewer")
-                };
-                anyhow::ensure!(child.engine == harness::storage::SessionEngine::External);
-                // Wait for an observed retirement before requesting a second turn.
-                tokio::time::timeout(
-                    Duration::from_secs(100),
-                    support::live::wait_for_event(api.as_ref(), &child.session_id, |event| {
-                        matches!(
-                            event,
-                            api::SessionEventKindView::ExternalInstanceStopped { .. }
-                        )
-                    }),
-                )
-                .await??;
-                let second =
-                    support::live::start_text_run(&api, &parent, "RECHECK_PREVIOUS_REVIEWER")
+                grant.allow_environment_agents = true;
+                if credentialed {
+                    grant.agents.clear();
+                }
+                features.environments = Some(api::EnvironmentsFeature {
+                    version: api::CURRENT_FEATURE_VERSION,
+                    selection: false,
+                    prompts: None,
+                    skills: None,
+                    environments: vec![api::EnvironmentAttachment {
+                        environment_id: Some(environment.clone()),
+                        inherit: false,
+                        default: false,
+                        access: api::EnvironmentAccess::Exec,
+                        working_directory: None,
+                    }],
+                });
+                let child =
+                    review_twice(&api, &sessions, &parent, &model, features, credentialed).await?;
+                if !credentialed {
+                    check_sibling_notes(&api, &sessions, &parent, &child, &profile, &fixture_dir)
                         .await?;
-                let result = support::live::wait_for_terminal_run_with_timeout(
-                    &api,
-                    &parent,
-                    &second.id,
-                    Duration::from_secs(75),
-                )
-                .await?;
-                anyhow::ensure!(
-                    final_assistant_text(&result)
-                        .unwrap_or_default()
-                        .contains("previous brief: CHILD_TASK 0"),
-                    "{result:?}"
-                );
-                let record = api
-                    .read_session(SessionReadParams {
-                        session_id: child.session_id.to_string(),
-                        run_limit: None,
-                    })
-                    .await?;
-                anyhow::ensure!(
-                    record.session.runs.len() == 2
-                        && list_children(&sessions, &parent).await?.len() == 1
-                );
-                check_sibling_notes(
-                    &api,
-                    &sessions,
-                    &parent,
-                    &child.session_id,
-                    &profile,
-                    &fixture_dir,
-                )
-                .await?;
+                }
+                verify_detached_child(&api, &parent, &child).await?;
                 anyhow::Ok(())
             }
             .await;
@@ -249,6 +269,168 @@ async fn reviewer_restores_its_conversation_for_a_later_parent_run() -> anyhow::
     shutdown.cancel();
     tokio::time::timeout(Duration::from_secs(10), envd).await??;
     result
+}
+
+async fn review_twice(
+    api: &Arc<GatewayAgentApi>,
+    sessions: &Arc<dyn SessionStore>,
+    parent: &SessionId,
+    model: &ModelSelection,
+    features: api::FeaturesConfig,
+    credentialed: bool,
+) -> anyhow::Result<SessionId> {
+    let marker = uuid::Uuid::new_v4().simple().to_string();
+    let (first_brief, expected_first, second_brief, expected_second) = if credentialed {
+        (
+            format!(
+                "Review this finding: migration {marker} can lose rows during rollback. Remember the migration ID for our follow-up. Reply exactly REVIEWED and use no tools."
+            ),
+            "REVIEWED",
+            "What was the migration ID in your previous review? Reply with exactly that ID. Use no tools.",
+            marker.as_str(),
+        )
+    } else {
+        (
+            "CHILD_TASK 0".into(),
+            "review recorded",
+            "CHECK_PRIOR_REVIEW",
+            "previous brief: CHILD_TASK 0",
+        )
+    };
+    let first = start_subagent_parent_with_features(
+        api,
+        parent,
+        model,
+        features,
+        &format!("START_ENV_REVIEW {first_brief}"),
+    )
+    .await?;
+    let result = support::live::wait_for_terminal_run_with_timeout(
+        api,
+        parent,
+        &first,
+        Duration::from_secs(75),
+    )
+    .await?;
+    anyhow::ensure!(
+        final_assistant_text(&result)
+            .unwrap_or_default()
+            .contains(expected_first),
+        "{result:?}"
+    );
+    let children = list_children(sessions, parent).await?;
+    let [child] = children.as_slice() else {
+        anyhow::bail!("expected one reviewer")
+    };
+    anyhow::ensure!(child.engine == harness::storage::SessionEngine::External);
+    let first_child_run = api
+        .read_session(SessionReadParams {
+            session_id: child.session_id.to_string(),
+            run_limit: Some(1),
+        })
+        .await?
+        .session
+        .runs
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("missing first child run"))?;
+    let review = wait_for_terminal_run(api, &child.session_id, &first_child_run.id).await?;
+    anyhow::ensure!(
+        review.status == api::RunStatus::Completed
+            && review.output_text.as_deref().map(str::trim) == Some(expected_first),
+        "unexpected first child response: {:?} {:?}",
+        review.status,
+        review.output_text
+    );
+    // Wait for an observed retirement before requesting a second turn.
+    if !credentialed {
+        tokio::time::timeout(
+            Duration::from_secs(100),
+            support::live::wait_for_event(api.as_ref(), &child.session_id, |event| {
+                matches!(
+                    event,
+                    api::SessionEventKindView::ExternalInstanceStopped { .. }
+                )
+            }),
+        )
+        .await??;
+    }
+    let second =
+        support::live::start_text_run(api, parent, &format!("RECHECK_ENV_REVIEW {second_brief}"))
+            .await?;
+    let result = support::live::wait_for_terminal_run_with_timeout(
+        api,
+        parent,
+        &second.id,
+        Duration::from_secs(75),
+    )
+    .await?;
+    anyhow::ensure!(
+        final_assistant_text(&result)
+            .unwrap_or_default()
+            .contains(expected_second),
+        "{result:?}"
+    );
+    let record = api
+        .read_session(SessionReadParams {
+            session_id: child.session_id.to_string(),
+            run_limit: None,
+        })
+        .await?;
+    anyhow::ensure!(
+        record.session.runs.len() == 2 && list_children(sessions, parent).await?.len() == 1
+    );
+    let next = record
+        .session
+        .runs
+        .iter()
+        .find(|r| r.id != first_child_run.id)
+        .ok_or_else(|| anyhow::anyhow!("missing second child run"))?;
+    let recheck = wait_for_terminal_run(api, &child.session_id, &next.id).await?;
+    anyhow::ensure!(
+        recheck.status == api::RunStatus::Completed
+            && recheck.output_text.as_deref().map(str::trim) == Some(expected_second),
+        "unexpected follow-up child response: {:?} {:?}",
+        recheck.status,
+        recheck.output_text
+    );
+    Ok(child.session_id.clone())
+}
+
+async fn verify_detached_child(
+    api: &GatewayAgentApi,
+    parent: &SessionId,
+    child: &SessionId,
+) -> anyhow::Result<()> {
+    let read = |id: &SessionId| {
+        api.read_session(SessionReadParams {
+            session_id: id.to_string(),
+            run_limit: None,
+        })
+    };
+    let runs_before = read(child).await?.session.runs.len();
+    let prior = read(parent).await?.session;
+    let mut config = prior.config.unwrap();
+    config.features.as_mut().unwrap().environments = None;
+    api.put_session_config(api::SessionConfigPutParams {
+        session_id: parent.to_string(),
+        config,
+        expected_config_revision: Some(prior.config_revision),
+    })
+    .await?;
+    let denied = support::live::start_text_run(api, parent, &format!("USE_CHILD {child}")).await?;
+    let denied = wait_for_terminal_run(api, parent, &denied.id).await?;
+    anyhow::ensure!(
+        denied
+            .tool_batches
+            .iter()
+            .flat_map(|batch| &batch.calls)
+            .any(|call| call.tool_name == AGENT_RUN_TOOL_NAME
+                && call.status == api::ToolItemStatus::Failed),
+        "expected a rejected follow-up after detaching the environment: {denied:?}"
+    );
+    assert_eq!(read(child).await?.session.runs.len(), runs_before);
+    Ok(())
 }
 
 async fn check_sibling_notes(

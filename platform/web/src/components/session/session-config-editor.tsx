@@ -126,7 +126,7 @@ const featureInfo: Record<
   },
   subagents: {
     title: "Sub-agents",
-    description: "Let the agent run listed profiles as sub-agents (agent_run / agent_delegate) within root-scoped limits.",
+    description: "Let this session delegate work to Lightspeed profiles or agents on attached environments.",
     icon: SubAgentIcon,
   },
   codeMode: {
@@ -345,9 +345,7 @@ export function normalizeSessionConfig(value: unknown): SessionConfig | undefine
     if (name === "subagents") {
       const agents = subagentProfileIds(feature.agents);
       next.agents = agents.map((profileId) => ({ profileId }));
-      if (Array.isArray(feature.externalAgents) && feature.externalAgents.length) {
-        next.externalAgents = feature.externalAgents;
-      }
+      if (feature.allowEnvironmentAgents === true) next.allowEnvironmentAgents = true;
       for (const key of ["maxDepth", "maxConcurrent", "runTimeoutMs"] as const) {
         const value = parseNumber(numberString(feature[key]));
         if (value !== undefined && value > 0) next[key] = value;
@@ -445,11 +443,6 @@ export function configError(config: SessionConfig | undefined, pinnedApiKind?: s
       const names = stringList(server.tools);
       if (names.length !== server.tools.length || names.some((name) => !name.trim()) || new Set(names).size !== names.length) return "MCP tool selections must contain distinct nonempty names.";
     }
-  }
-  const subagents = record(record(config.features).subagents);
-  const hasExternalAgents = Array.isArray(subagents.externalAgents) && subagents.externalAgents.length > 0;
-  if ("subagents" in record(config.features) && !subagentProfileIds(subagents.agents).length && !hasExternalAgents) {
-    return "Sub-agents require at least one agent profile or environment agent.";
   }
   const codeError = codeModeError(record(record(config.features).codeMode));
   if (codeError) return codeError;
@@ -1693,19 +1686,31 @@ function SubagentFields({
   return (
     <div className="grid gap-4 sm:grid-cols-2">
       <Field className="sm:col-span-2">
-        <FieldLabel>Agents</FieldLabel>
+        <FieldLabel>Lightspeed profiles</FieldLabel>
         <ProfileMultiSelect
           value={agents}
           profiles={profiles}
           onChange={(values) => patch((next) => {
             next.agents = values;
           })}
-          placeholder="Pick the profiles the agent may run"
+          placeholder="Choose profiles"
         />
-        <FieldDescription className="text-xs">
-          The agent menu. Every listed profile must exist; the model sees ids and descriptions in its sub-agent catalog.
-        </FieldDescription>
       </Field>
+      <div className="flex items-start justify-between gap-4 rounded-lg border p-3 sm:col-span-2">
+        <div className="grid gap-1">
+          <Label htmlFor={`${id}-environment-agents`}>Allow agents from attached environments</Label>
+          <p id={`${id}-environment-agents-hint`} className="text-xs text-muted-foreground">
+            Agents advertised by any attached environment with exec or jobs access are available for delegation.
+          </p>
+        </div>
+        <Switch
+          id={`${id}-environment-agents`}
+          aria-describedby={`${id}-environment-agents-hint`}
+          disabled={readOnly}
+          checked={feature.allowEnvironmentAgents === true}
+          onCheckedChange={(checked) => patch((next) => { next.allowEnvironmentAgents = checked; })}
+        />
+      </div>
       <SettingsDisclosure
         className="sm:col-span-2"
         contentClassName="sm:grid-cols-2"

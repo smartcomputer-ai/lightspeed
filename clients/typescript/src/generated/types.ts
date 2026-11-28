@@ -163,7 +163,7 @@ export type SubagentAgentPin =
       revision: number;
     }
   | {
-      external: SubagentExternalGrant;
+      external: SubagentEnvironmentAgent;
     };
 export type ProfileId = string;
 export type SessionOriginKind = "subagent";
@@ -1855,15 +1855,11 @@ export interface SessionOriginView {
   rootSessionId: string;
 }
 /**
- * An operator-selected agent advertised by a concrete environment.
+ * Identifies an advertised agent on its environment.
  */
-export interface SubagentExternalGrant {
+export interface SubagentEnvironmentAgent {
   agentId: string;
   environmentId: string;
-  /**
-   * Stable name in the parent's delegate catalog, unique across both engines.
-   */
-  name: ProfileId;
 }
 export interface SubagentLimitsView {
   maxConcurrent: number;
@@ -2392,9 +2388,9 @@ export interface SubagentsFeature {
    */
   agents?: SubagentAgentRef[];
   /**
-   * Named environment agents available for delegation.
+   * Allow delegation to agents advertised by attached environments with exec or jobs access.
    */
-  externalAgents?: SubagentExternalGrant[];
+  allowEnvironmentAgents?: boolean;
   /**
    * Maximum outstanding assignments across the delegation tree.
    */

@@ -51,3 +51,18 @@ it("names and describes the sub-agent profiles, reading them only once their pop
   expect(rows[0]!.textContent).toBe("Repo explorerAnswers repository questions with file:line citations.");
   expect(rows[1]!.textContent).toBe("test-writer");
 });
+
+it("shows the environment agent policy when the session has no native profiles", async () => {
+  const resources = sessionResources({ features: { subagents: { allowEnvironmentAgents: true } } }, null);
+  const items = sessionResourceItems({ resources, handle: "demo", universeId: "universe" });
+  await act(async () => root.render(
+    <QueryClientProvider client={client}><MemoryRouter>
+      <MetaToolbar items={items} place="strip" />
+    </MemoryRouter></QueryClientProvider>,
+  ));
+  const button = container.querySelector<HTMLButtonElement>('[data-meta-item="resource:agents"]')!;
+  expect(button.textContent).toBe("Sub-agents");
+  await act(async () => button.click());
+  expect(document.body.textContent).toContain("Agents advertised by attached environments with exec or jobs access are allowed.");
+  expect(mocks.api).not.toHaveBeenCalled();
+});
