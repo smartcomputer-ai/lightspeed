@@ -310,15 +310,17 @@ async fn publish(
             return disable(error);
         }
     }
+    let mut first_flush = true;
     loop {
         shared.wake.notified().await;
-        if !shared.buffer().ready() {
-            // Collect deltas for one interval unless the buffer fills first.
+        if !first_flush && !shared.buffer().ready() {
+            // Publish the first text immediately, then batch subsequent deltas.
             let _ = tokio::time::timeout(FLUSH_INTERVAL, shared.wake.notified()).await;
         }
         let Some(blocks) = shared.buffer().take() else {
             return;
         };
+        first_flush = false;
         for block in blocks {
             if !shared.buffer().is_open() {
                 return;
@@ -454,21 +456,26 @@ mod tests {
         })
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn the_writer_begins_the_attempt_then_publishes_merged_text() {
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn the_writer_publishes_initial_text_immediately_and_batches_following_deltas() {
         let store = Arc::new(RecordingStore::default());
         let mut preview = preview(&store);
         preview.push("a", DraftItemKind::Assistant, "Hé");
         preview.push("a", DraftItemKind::Assistant, "llo");
-        settle().await;
+        tokio::time::sleep(FLUSH_INTERVAL / 2).await;
+        let initial = vec![Call::Begin(source()), text("a", 0, "Héllo")];
+        assert_eq!(store.calls(), initial);
         preview.push("a", DraftItemKind::Assistant, "!");
+        preview.push("a", DraftItemKind::Assistant, "?");
+        tokio::time::sleep(FLUSH_INTERVAL / 2).await;
+        assert_eq!(store.calls(), initial);
         settle().await;
         assert_eq!(
             store.calls(),
             vec![
                 Call::Begin(source()),
                 text("a", 0, "Héllo"),
-                text("a", 6, "!"),
+                text("a", 6, "!?"),
             ]
         );
     }

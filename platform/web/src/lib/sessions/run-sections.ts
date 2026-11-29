@@ -22,6 +22,8 @@ export interface RunSection {
   summary?: TranscriptRunSummary;
   /// The engine is still executing this run.
   live: boolean;
+  /// A local send is waiting for its first live or terminal update.
+  starting?: boolean;
 }
 
 export type TranscriptSystemEntry = Extract<TranscriptEntry, { kind: "system" }>;
@@ -132,7 +134,7 @@ export function sectionsByRun(
 /// identity, so a finished run compares equal and can skip rendering.
 export function sameRunSection(a: RunSection, b: RunSection): boolean {
   return a === b || (
-    a.key === b.key && a.runId === b.runId && a.live === b.live
+    a.key === b.key && a.runId === b.runId && a.live === b.live && a.starting === b.starting
     && a.input === b.input && a.reply === b.reply && a.summary === b.summary
     && a.work.length === b.work.length && a.work.every((entry, index) => entry === b.work[index])
   );

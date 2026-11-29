@@ -2,8 +2,10 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { SessionEvent } from "@/api";
 import { sectionsByRun, type RunSection } from "@/lib/sessions/run-sections";
-import type { ActiveRun, TranscriptEntry, TranscriptToolCall } from "@/lib/sessions/transcript";
+import { projectSubmissions, type LocalSubmission } from "@/lib/sessions/submissions";
+import { applyEvents, emptyTranscript, type ActiveRun, type TranscriptEntry, type TranscriptToolCall } from "@/lib/sessions/transcript";
 import { RunSectionView } from "./run-section";
 
 let root: Root;
@@ -211,6 +213,30 @@ it("streams a live run open with a status row instead of a strip", async () => {
   const status = container.querySelector('[role="status"]')!;
   expect(status.textContent).toContain("running tools…");
   expect(status.textContent).toMatch(/4\ds$/);
+});
+
+it("shows run activity on send and switches to thinking when the server starts generation", async () => {
+  const submission: LocalSubmission = { id: "local", kind: "run", text: "Try again", runId: null, queued: false };
+  const state = emptyTranscript();
+  const section = projectSubmissions(state, [submission]).sections[0] as RunSection;
+  await render(section);
+  const status = container.querySelector('[role="status"]');
+  expect(status?.textContent).toBe("starting…");
+
+  const event = (seq: number, kind: SessionEvent["kind"]): SessionEvent => ({
+    sessionId: "s1", cursor: { seq }, observedAtMs: Date.now(), joins: {}, kind,
+  });
+  const started = applyEvents(state, [
+    event(1, { type: "runAccepted", runId: "r1", submissionId: "local", source: { type: "input", entries: [] } }),
+    event(2, { type: "runStarted", runId: "r1" }),
+    event(3, { type: "turnGenerationRequested", runId: "r1", turnId: "t1" }),
+  ]);
+  const live = projectSubmissions(started, [submission]).sections[0] as RunSection;
+  expect(live.key).toBe(section.key);
+  await render(live, { activeRun: started.activeRun });
+  expect(container.querySelector('[role="status"]')).toBe(status);
+  expect(status?.textContent).toContain("thinking…");
+  expect(container.textContent).toContain("Try again");
 });
 
 it("shows a run that did no tool work as one quiet line with its statistics and no strip", async () => {

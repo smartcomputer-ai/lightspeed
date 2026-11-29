@@ -35,7 +35,7 @@ it("keeps a genuinely queued send out of the transcript until it starts, despite
   const view = projectSubmissions(state, submissions);
   expect(view.queuedRuns).toHaveLength(0);
   expect(view.queued.size).toBe(0);
-  expect(view.sections[0]).toMatchObject({ key: "local", input: { key: "local" } });
+  expect(view.sections[0]).toMatchObject({ key: "local", input: { key: "local" }, live: true });
 });
 
 it.each([false, true])("moves an idle guess into the queue when another run is ahead (started: %s)", started => {
@@ -66,7 +66,8 @@ it.each(["completed", "failed"] as const)("takes a %s receipt out of the queue b
   const view = projectSubmissions(state, submissions);
   expect(view.queuedRuns).toHaveLength(0);
   expect(view.queued.size).toBe(0);
-  expect(view.sections[0]).toMatchObject({ key: "local", input: { key: "local" } });
+  expect(view.sections[0]).toMatchObject({ key: "local", input: { key: "local" }, live: false });
+  expect((view.sections[0] as RunSection).starting).toBeUndefined();
   const outcome = event(3, status === "completed" ? { type: "runCompleted", runId: "1" }
     : { type: "runFailed", runId: "1", kind: "requestRejected", message: "Rejected" });
   expect(projectSubmissions(applyEvents(state, [outcome]), submissions).pendingRuns).toHaveLength(0);

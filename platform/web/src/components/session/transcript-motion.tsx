@@ -31,7 +31,7 @@ export function TranscriptMotionProvider({ sections, ready, historyRevision, chi
         if (section.input) seen.add(section.input.key);
         if (section.reply) seen.add(section.reply.key);
         for (const entry of section.work) seen.add(entry.key);
-        if (section.live || section.work.length > 0) seen.add(`activity:${section.key}`);
+        if (section.live || section.starting || section.work.length > 0) seen.add(`activity:${section.key}`);
       } else if (section.kind === "entry") {
         seen.add(section.entry.key);
       }
