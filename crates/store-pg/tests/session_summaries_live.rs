@@ -1206,6 +1206,7 @@ async fn external_session_engine_catalog_and_import_roots_survive_reload() {
                 duration_ms: None,
                 item_id: "item-1".into(),
                 kind: harness::external::ExternalItemKind::Assistant,
+                call_item_id: None,
                 text_ref: Some(text_ref),
                 native_ref: None,
                 native_id: None,

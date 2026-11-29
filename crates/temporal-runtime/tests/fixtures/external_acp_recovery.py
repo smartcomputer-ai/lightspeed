@@ -18,10 +18,12 @@ def update(**fields):
 
 
 mode = sys.argv[1]
-can_load = mode == "resumable"
+# "load-fails" advertises session/load but refuses every load.
+can_load = mode in ("resumable", "load-fails")
 saved = Path("conversation-id")
 effects = Path("effects")
 conversation = None
+restored = False
 prompt_id = None
 for line in sys.stdin:
     frame = json.loads(line)
@@ -38,7 +40,11 @@ for line in sys.stdin:
             f.write(conversation)
         send(id=frame["id"], result={"sessionId": conversation})
     elif method == "session/load":
+        if mode == "load-fails":
+            send(id=frame["id"], error={"code": -32603, "message": "conversation store unavailable"})
+            continue
         conversation = saved.read_text()
+        restored = True
         if not can_load or params["sessionId"] != conversation:
             raise ValueError("unexpected conversation restore")
         # ACP peers may replay the old tool trace before acknowledging session/load.
@@ -74,6 +80,17 @@ for line in sys.stdin:
                 if mode == "ephemeral":
                     update(sessionUpdate="tool_call_update", toolCallId="append", status="completed", rawOutput="applied")
                 os.kill(os.getpid(), signal.SIGKILL)
+        elif prompt == "hold":
+            # Never answers: the test stops this process with its controller.
+            Path("holding").touch()
+            deadline = time.monotonic() + 120
+            while time.monotonic() < deadline:
+                time.sleep(0.05)
+            raise TimeoutError("held prompt was never stopped")
+        elif prompt == "recall":
+            answer = f"{conversation} restored={restored}"
+            update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": answer})
+            send(id=frame["id"], result={"stopReason": "end_turn"})
         elif prompt == "read the file":
             update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": effects.read_text()})
             send(id=frame["id"], result={"stopReason": "end_turn"})

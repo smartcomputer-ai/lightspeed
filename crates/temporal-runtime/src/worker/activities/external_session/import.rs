@@ -79,6 +79,29 @@ fn import_store_failure(error: SessionStoreError) -> ActivityError {
     }
 }
 
+/// A pump commit the store refused. Temporal can run an attempt that missed
+/// its heartbeat alongside its retry; when the other attempt committed
+/// first, the stored cursor moved past the one this attempt started from,
+/// and a retry continues from what that attempt committed. Any other refusal
+/// is the store's, as [`import_store_failure`] says.
+async fn pump_commit_failure(
+    drafts: &dyn SessionDraftStore,
+    session_id: &SessionId,
+    instance_id: &str,
+    attempt_cursor: u64,
+    error: SessionStoreError,
+) -> ActivityError {
+    if matches!(error, SessionStoreError::Store { .. }) {
+        return import_store_failure(error);
+    }
+    match drafts.external_import_state(session_id, instance_id).await {
+        Ok(stored) if stored.cursor != attempt_cursor => activity_error(format!(
+            "another attempt of this journal pump committed first: {error}"
+        )),
+        _ => import_store_failure(error),
+    }
+}
+
 // A page that fails sequence or message validation cannot be safely imported.
 // Reconnect transient transports, but expose a malformed page to the controller.
 fn journal_error(error: ClientError) -> ActivityError {
@@ -197,7 +220,8 @@ impl Reader {
                         .into_iter()
                         .filter(|f| !matches!(f, AcpFact::Update { .. }))
                         .collect();
-                    let control = next != *driver || !facts.is_empty() || !transition.commands.is_empty();
+                    let control =
+                        next != *driver || !facts.is_empty() || !transition.commands.is_empty();
                     // The native frame can be several MiB. Only bounded control
                     // metadata may enter Temporal history or its continuation.
                     if control
@@ -206,7 +230,10 @@ impl Reader {
                             .len()
                             > MAX_CONTROL_BYTES
                     {
-                        Self::lost(batch, "external agent control metadata exceeds 256 KiB".into());
+                        Self::lost(
+                            batch,
+                            "external agent control metadata exceeds 256 KiB".into(),
+                        );
                         return Ok(());
                     }
                     if imports && !replay {
@@ -297,12 +324,10 @@ impl Import<'_> {
                     data,
                     received_ms,
                 } => {
-                    let step = self.state.fold.observe(
-                        self.instance_id,
-                        seq,
-                        &data,
-                        Some(received_ms),
-                    );
+                    let step =
+                        self.state
+                            .fold
+                            .observe(self.instance_id, seq, &data, Some(received_ms));
                     self.run(step).await?;
                 }
                 Step::SealAll => {
@@ -408,11 +433,10 @@ impl Import<'_> {
                 .into_values()
                 .map(DraftMutation::Append),
         );
-        let state = serde_json::to_value(&self.state).map_err(|error| {
-            SessionStoreError::DataRejected {
+        let state =
+            serde_json::to_value(&self.state).map_err(|error| SessionStoreError::DataRejected {
                 message: error.to_string(),
-            }
-        })?;
+            })?;
         self.head = self
             .drafts
             .commit_external_import(
@@ -609,11 +633,19 @@ async fn pump_journal(
         }
         import.execute(batch.steps).await?;
         import.events.extend(batch.gaps);
-        if batch.through > import.cursor || import.pending() {
-            import
+        if (batch.through > import.cursor || import.pending())
+            && let Err(error) = import
                 .commit(batch.through, false, batch.stop.clone())
                 .await
-                .map_err(import_store_failure)?;
+        {
+            return Err(pump_commit_failure(
+                drafts,
+                &request.session_id,
+                &request.instance_id,
+                import.cursor,
+                error,
+            )
+            .await);
         }
         if batch.stop.is_some() || remaining(deadline) == 0 {
             return Ok(import.result(batch.stop));
@@ -626,7 +658,18 @@ pub(in crate::worker::activities) async fn seal(
     state: &ActivityState,
     request: ExternalSealRequest,
 ) -> Result<ExternalSealResult, ActivityError> {
-    let drafts = drafts(state)?;
+    seal_open_items(drafts(state)?, state.storage().blobs.as_ref(), request).await
+}
+
+/// Commit the open transcript items one instance left for a run, at the
+/// request's expected head, and return the head after the commit. Nothing is
+/// committed when the import holds no items of that run. The store is the
+/// only party: a session closed without its controller seals the same way.
+pub(crate) async fn seal_open_items(
+    drafts: &dyn SessionDraftStore,
+    blobs: &dyn BlobStore,
+    request: ExternalSealRequest,
+) -> Result<ExternalSealResult, ActivityError> {
     let stored = drafts
         .external_import_state(&request.session_id, &request.instance_id)
         .await
@@ -642,7 +685,7 @@ pub(in crate::worker::activities) async fn seal(
         session_id: &request.session_id,
         instance_id: &request.instance_id,
         drafts,
-        blobs: state.storage().blobs.as_ref(),
+        blobs,
         state: saved,
         cursor: stored.cursor,
         head: request.expected_head.clone(),

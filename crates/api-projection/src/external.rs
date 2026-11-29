@@ -44,7 +44,10 @@ fn failure_kind(failure: ExternalRunFailure) -> RunFailureKindView {
     }
 }
 
-fn diagnostic(instance_id: String, diagnostic: ExternalAgentDiagnosticView) -> SessionEventKindView {
+fn diagnostic(
+    instance_id: String,
+    diagnostic: ExternalAgentDiagnosticView,
+) -> SessionEventKindView {
     SessionEventKindView::ExternalAgentDiagnostic {
         instance_id,
         diagnostic,
@@ -132,14 +135,16 @@ fn tool_step(
     status: ToolItemStatus,
 ) -> ProviderContextDisplayView {
     ProviderContextDisplayView {
-        summary: item.display.clone().map(tool_display).unwrap_or_else(|| {
-            ToolCallDisplayView {
+        summary: item
+            .display
+            .clone()
+            .map(tool_display)
+            .unwrap_or_else(|| ToolCallDisplayView {
                 group: ToolCallDisplayGroup::Other,
                 verb: tool_name.clone(),
                 target: None,
                 detail: None,
-            }
-        }),
+            }),
         tool_name,
         status,
         is_error: status == ToolItemStatus::Failed,
@@ -217,7 +222,9 @@ async fn agent_entry(
             let status = result_status(item.status.as_deref());
             (
                 ContextEntryKindView::ToolResult {
-                    call_id: acp::tool_call_item_id(&item.item_id)
+                    call_id: item
+                        .call_item_id
+                        .clone()
                         .unwrap_or_else(|| item.item_id.clone()),
                     is_error: status == ToolItemStatus::Failed,
                 },
@@ -239,9 +246,7 @@ async fn agent_entry(
         text_truncated,
         display,
         citations: Vec::new(),
-        source: Some(ContextEntrySourceView::ExternalAgent {
-            run_id: id(run_id),
-        }),
+        source: Some(ContextEntrySourceView::ExternalAgent { run_id: id(run_id) }),
         supersedes: None,
         superseded_by: None,
     }))
@@ -289,10 +294,12 @@ async fn content_entries(
     event: ExternalEvent,
 ) -> Result<Option<Vec<ContextEntryView>>, AgentApiError> {
     Ok(Some(match event {
-        ExternalEvent::TranscriptItemCommitted { run_id, item, .. } => agent_entry(blobs, run_id, item)
-            .await?
-            .into_iter()
-            .collect(),
+        ExternalEvent::TranscriptItemCommitted { run_id, item, .. } => {
+            agent_entry(blobs, run_id, item)
+                .await?
+                .into_iter()
+                .collect()
+        }
         ExternalEvent::InputCommitted {
             run_id,
             steering_seq,
@@ -764,7 +771,9 @@ impl ExternalRun {
                 if !content || entry.joins.get("run_id") != Some(&run) {
                     continue;
                 }
-                if opening.is_none() && recent.is_empty() && entry.event.kind == kind::INPUT_COMMITTED
+                if opening.is_none()
+                    && recent.is_empty()
+                    && entry.event.kind == kind::INPUT_COMMITTED
                 {
                     opening = Some(entry);
                     continue;
@@ -810,6 +819,7 @@ mod tests {
             kind,
             text_ref: None,
             native_ref: None,
+            call_item_id: None,
             native_id: None,
             title: None,
             status: None,
@@ -830,7 +840,11 @@ mod tests {
         }
     }
 
-    async fn entries_of(blobs: &dyn BlobStore, seq: u64, event: &ExternalEvent) -> Vec<ContextEntryView> {
+    async fn entries_of(
+        blobs: &dyn BlobStore,
+        seq: u64,
+        event: &ExternalEvent,
+    ) -> Vec<ContextEntryView> {
         let view = project_entry(blobs, &SessionId::new("s"), &stored(seq, event))
             .await
             .unwrap();
@@ -1018,6 +1032,7 @@ mod tests {
                 instance_id: "i".into(),
                 item: ExternalTranscriptItem {
                     text_ref: Some(reference.clone()),
+                    call_item_id: None,
                     native_id: Some("native".into()),
                     ..item("i-3-result", kind)
                 },
@@ -1055,7 +1070,10 @@ mod tests {
                     role: ContextMessageRoleView::Assistant,
                 },
             ),
-            (ExternalItemKind::Reasoning, ContextEntryKindView::ReasoningState),
+            (
+                ExternalItemKind::Reasoning,
+                ContextEntryKindView::ReasoningState,
+            ),
         ] {
             let event = ExternalEvent::TranscriptItemCommitted {
                 run_id: 2,
@@ -1073,8 +1091,14 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_tool_result_names_its_call_entry_and_carries_the_final_step() {
         let blobs = InMemoryBlobStore::new();
-        let arguments = blobs.put_bytes(br#"{"command":"cargo test"}"#.to_vec()).await.unwrap();
-        let native = blobs.put_bytes(br#"{"toolCallId":"t1"}"#.to_vec()).await.unwrap();
+        let arguments = blobs
+            .put_bytes(br#"{"command":"cargo test"}"#.to_vec())
+            .await
+            .unwrap();
+        let native = blobs
+            .put_bytes(br#"{"toolCallId":"t1"}"#.to_vec())
+            .await
+            .unwrap();
         let display = harness::external::ExternalToolDisplay {
             group: harness::external::ExternalToolGroup::Execute,
             verb: "Run".into(),
@@ -1117,6 +1141,8 @@ mod tests {
                 instance_id: "i".into(),
                 item: ExternalTranscriptItem {
                     native_ref: Some(native.clone()),
+                    // The fold records the call; the projection never parses ids.
+                    call_item_id: Some("i-4-call".into()),
                     native_id: Some("t1".into()),
                     status: label.map(Into::into),
                     duration_ms: Some(42),
@@ -1210,14 +1236,15 @@ mod tests {
             .unwrap();
         let prompt = blobs.put_bytes(b"hello".to_vec()).await.unwrap();
         let reply = blobs.put_bytes(b"reply".to_vec()).await.unwrap();
-        let committed = |run_id, item_id: &str, text: &BlobRef| ExternalEvent::TranscriptItemCommitted {
-            run_id,
-            instance_id: "i".into(),
-            item: ExternalTranscriptItem {
-                text_ref: Some(text.clone()),
-                ..item(item_id, ExternalItemKind::Assistant)
-            },
-        };
+        let committed =
+            |run_id, item_id: &str, text: &BlobRef| ExternalEvent::TranscriptItemCommitted {
+                run_id,
+                instance_id: "i".into(),
+                item: ExternalTranscriptItem {
+                    text_ref: Some(text.clone()),
+                    ..item(item_id, ExternalItemKind::Assistant)
+                },
+            };
         let accepted = |run_id| ExternalEvent::RunAccepted {
             run_id,
             submission_id: None,
@@ -1259,7 +1286,11 @@ mod tests {
         assert!(queued.entries.is_empty());
         let detail = runs[&1].detail(&sessions, &blobs, &record).await.unwrap();
         assert_eq!(
-            detail.entries.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            detail
+                .entries
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>(),
             ["item_4_0", "i-1-text"]
         );
         assert!(detail.tool_batches.is_empty());

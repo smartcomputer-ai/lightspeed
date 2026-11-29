@@ -29,7 +29,16 @@ pub(super) async fn collect(
             preview.push(item_id, kind, delta);
         }
     }
-    accumulator.finish()
+    let completion = accumulator.finish()?;
+    if completion.parsed.usage.is_none() {
+        // Usage arrives only in a chunk the request asks for. An endpoint
+        // that ignores the request reports none, and accounting undercounts.
+        tracing::warn!(
+            model = completion.parsed.model.as_deref().unwrap_or_default(),
+            "Chat Completions stream ended without reporting usage"
+        );
+    }
+    Ok(completion)
 }
 
 /// The visible text one chunk adds. Reasoning prefers DeepSeek's

@@ -1955,6 +1955,7 @@ mod tests {
                         kind: harness::external::ExternalItemKind::Assistant,
                         text_ref: Some(text_ref),
                         native_ref: None,
+                        call_item_id: None,
                         native_id: None,
                         title: None,
                         status: None,

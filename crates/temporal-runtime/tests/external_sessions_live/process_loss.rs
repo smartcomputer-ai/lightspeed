@@ -1,5 +1,7 @@
 //! Only a subsequent user turn may prompt the restored conversation after the
 //! first process dies between a tool side effect and its result notification.
+//! An agent that cannot load its conversation takes it with the process: the
+//! run fails as a conversation loss and later runs are refused.
 use super::*;
 
 #[tokio::test(flavor = "current_thread")]
@@ -22,22 +24,31 @@ async fn process_loss(resumable: bool) -> anyhow::Result<()> {
         let write = start_text_run(api, id, "append one line").await?;
         let failed = wait_for_terminal_run(api, id, &write.id).await?;
         ensure!(failed.status == api::RunStatus::Failed);
-        ensure!(failed.failure.map(|f| f.kind) == Some(api::RunFailureKindView::AgentInterrupted));
+        let expected = if resumable {
+            api::RunFailureKindView::AgentInterrupted
+        } else {
+            api::RunFailureKindView::ConversationLost
+        };
+        ensure!(
+            failed.failure.as_ref().map(|f| f.kind) == Some(expected),
+            "{:?}",
+            failed.failure
+        );
         let effects = ctx.work.join("effects");
         ensure!(fs::read_to_string(&effects)? == "one line\n");
 
-        let read = start_text_run(api, id, "read the file").await?;
-        let next = wait_for_terminal_run(api, id, &read.id).await?;
+        let read = start_text_run(api, id, "read the file").await;
         if resumable {
+            let next = wait_for_terminal_run(api, id, &read?.id).await?;
             ensure!(next.status == api::RunStatus::Completed);
             ensure!(next.output_text.as_deref() == Some("one line\n"));
         } else {
-            ensure!(next.status == api::RunStatus::Failed);
+            let refused = read
+                .expect_err("a lost conversation refuses later runs")
+                .downcast::<api::AgentApiError>()?;
             ensure!(
-                next.failure
-                    .context("missing restore failure")?
-                    .message
-                    .contains("cannot restore")
+                refused.kind == api::AgentApiErrorKind::ConversationLost,
+                "{refused:?}"
             );
         }
         ensure!(fs::read_to_string(effects)? == "one line\n");
@@ -81,6 +92,19 @@ async fn process_loss(resumable: bool) -> anyhow::Result<()> {
         }
         ensure!(generations.len() == if resumable { 2 } else { 1 });
         ensure!(lost == [generations[0]]);
+        let losses = events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.kind,
+                    SessionEventKindView::ExternalConversationLost { .. }
+                )
+            })
+            .count();
+        ensure!(
+            losses == usize::from(!resumable),
+            "{losses} recorded losses"
+        );
         let conversation_id = fs::read_to_string(ctx.work.join("conversation-id"))?;
         let mut expected = vec![(conversation_id.as_str(), false)];
         if resumable {

@@ -26,11 +26,10 @@ use crate::chat::preview::compact_preview;
 use crate::chat::protocol::{
     ChatCommand, ChatConnectionInfo, ChatDelta, ChatDraftSettings, ChatErrorView, ChatEvent,
     ChatMessageView, ChatProgressStatus, ChatReasoningView, ChatRunStats, ChatRunView,
-    ChatSessionLifecycle, ChatSessionSummary, ChatSettingsView, ChatStatus, ChatToolCallDisplayView,
-    ChatToolCallView, ChatToolChainView, ChatToolDisplayGroup, ChatTurn, ChatTurnStep,
-    DEFAULT_CHAT_REASONING_EFFORT,
-    GATEWAY_WORLD_ID, ModelPickerPurpose, run_stats_summary, run_status, session_lifecycle,
-    session_lifecycle_text,
+    ChatSessionLifecycle, ChatSessionSummary, ChatSettingsView, ChatStatus,
+    ChatToolCallDisplayView, ChatToolCallView, ChatToolChainView, ChatToolDisplayGroup, ChatTurn,
+    ChatTurnStep, DEFAULT_CHAT_REASONING_EFFORT, GATEWAY_WORLD_ID, ModelPickerPurpose,
+    run_stats_summary, run_status, session_lifecycle, session_lifecycle_text,
 };
 use crate::chat::session::{new_session_id, new_submission_id, validate_session_id};
 
@@ -1118,17 +1117,17 @@ impl ChatSessionDriver {
                             }
                             _ => None,
                         })
-                    && let Some(chain) = agent_steps(
-                        run_id,
-                        self.agent_entries.get(run_id).into_iter().flatten(),
-                    )
-                    .into_iter()
-                    .find_map(|step| match step {
-                        ChatTurnStep::Tools(chain) if chain.id == agent_chain_id(run_id, call_id) => {
-                            Some(chain)
-                        }
-                        _ => None,
-                    })
+                    && let Some(chain) =
+                        agent_steps(run_id, self.agent_entries.get(run_id).into_iter().flatten())
+                            .into_iter()
+                            .find_map(|step| match step {
+                                ChatTurnStep::Tools(chain)
+                                    if chain.id == agent_chain_id(run_id, call_id) =>
+                                {
+                                    Some(chain)
+                                }
+                                _ => None,
+                            })
                 {
                     self.active_tool_chains = vec![chain.clone()];
                     events.push(ChatEvent::ToolChainsChanged {
@@ -3078,7 +3077,10 @@ mod tests {
             ChatTurnStep::Message(reply),
         ] = turn.steps.as_slice()
         else {
-            panic!("expected reasoning, one tool step and the reply: {:?}", turn.steps)
+            panic!(
+                "expected reasoning, one tool step and the reply: {:?}",
+                turn.steps
+            )
         };
         assert_eq!(reasoning.content, "looking");
         assert_eq!(reply.content, "hello from the agent");

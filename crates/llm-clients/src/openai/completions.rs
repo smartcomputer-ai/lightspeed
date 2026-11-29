@@ -896,9 +896,13 @@ impl CompletionAccumulator {
                     .and_then(|message| message.get_mut("tool_calls"))
                 {
                     // `index` only orders streamed fragments; a complete
-                    // message's tool calls do not carry it.
+                    // message's tool calls do not carry it. Every streamed
+                    // call is a function call, and a complete one says so
+                    // even when no fragment did.
                     for call in calls.iter_mut().filter_map(Value::as_object_mut) {
                         call.remove("index");
+                        call.entry("type")
+                            .or_insert_with(|| Value::from("function"));
                     }
                 }
                 Value::Object(choice)
@@ -973,17 +977,18 @@ fn merge_delta(
 }
 
 /// A chunk-level `error`, as OpenRouter sends after the response started.
-/// Its code mirrors the HTTP status the failure would have had, so a rate
-/// limit or server failure stays retryable as it would be before streaming.
+/// Its code names the HTTP status the failure would have had, or the error
+/// itself, so a rate limit or server failure stays retryable as it would be
+/// before streaming.
 fn stream_chunk_error(error: &Value) -> StreamError {
     let message = error
         .get("message")
         .and_then(Value::as_str)
         .unwrap_or("OpenAI completions stream failed without a message");
-    let retryable = error
-        .get("code")
-        .and_then(Value::as_u64)
-        .is_some_and(|code| code == 429 || code >= 500);
+    let retryable = ["code", "type"]
+        .iter()
+        .filter_map(|field| error.get(*field))
+        .any(super::is_transient_error_code);
     StreamError::new(message, retryable)
 }
 
@@ -999,6 +1004,11 @@ pub fn parse_sse_event(
             sse.data.clone(),
         )
     })?;
+    // An error chunk need not have a chunk's shape; it fails the stream with
+    // its own disposition.
+    if let Some(error) = raw_json.get("error").filter(|error| !error.is_null()) {
+        return Err(stream_chunk_error(error).into());
+    }
     let parsed: CompletionChunk = serde_json::from_value(raw_json.clone()).map_err(|err| {
         DecodeError::with_raw(
             format!("OpenAI completions stream chunk has unexpected shape: {err}"),
@@ -1152,6 +1162,34 @@ mod tests {
         };
         assert!(failed(serde_json::json!(502)).retryable());
         assert!(!failed(serde_json::json!(400)).retryable());
+        // OpenRouter names a provider disconnect with a string code.
+        assert!(failed(serde_json::json!("server_error")).retryable());
+        assert!(!failed(serde_json::json!("invalid_request_error")).retryable());
+    }
+
+    #[test]
+    fn an_error_chunk_without_a_chunk_shape_keeps_its_disposition() {
+        let failed = |frame: Value| accumulate(&[frame]).unwrap_err();
+        let error = failed(serde_json::json!({"error": {"code": 503, "message": "busy"}}));
+        assert!(matches!(&error, LlmApiError::Stream(stream) if stream.message == "busy"));
+        assert!(error.retryable());
+        assert!(!failed(serde_json::json!({"error": {"code": 400, "message": "bad"}})).retryable());
+    }
+
+    #[test]
+    fn a_streamed_tool_call_is_a_function_call_even_when_no_fragment_says_so() {
+        let completion = accumulate(&[
+            serde_json::json!({"id": "c1", "choices": [{"index": 0, "delta": {"tool_calls": [
+                {"index": 0, "id": "call_1", "function": {"name": "lookup", "arguments": "{}"}}
+            ]}, "finish_reason": "tool_calls"}]}),
+        ])
+        .unwrap();
+        assert_eq!(
+            completion.raw_json["choices"][0]["message"]["tool_calls"][0]["type"],
+            "function"
+        );
+        let call = completion.parsed.tool_calls().next().expect("tool call");
+        assert_eq!((call.name, call.arguments), ("lookup", "{}"));
     }
     use crate::RequestAuth;
     use serde_json::json;

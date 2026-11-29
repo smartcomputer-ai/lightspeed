@@ -4,7 +4,6 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-acp = { path = "../acp" }
 api = { path = "../api" }
 harness = { path = "../harness" }
 llm-clients = { path = "../llm-clients" }

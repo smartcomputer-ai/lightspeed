@@ -8,6 +8,8 @@ mod follow;
 mod process_loss;
 #[path = "external_sessions_live/reconnect.rs"]
 mod reconnect;
+#[path = "external_sessions_live/restart.rs"]
+mod restart;
 #[path = "external_sessions_live/settings.rs"]
 mod settings;
 mod support;
@@ -43,6 +45,7 @@ enum Trial {
 
 struct TrialContext {
     api: Arc<GatewayAgentApi>,
+    client: temporalio_client::Client,
     id: SessionId,
     work: PathBuf,
     environment: String,
@@ -235,9 +238,9 @@ async fn trial_with_config(
         (socket.clone(), None)
     };
     let worker_gateway = gateway.clone();
-    let run_client = move |client, queue, id: SessionId| async move {
+    let run_client = move |client: temporalio_client::Client, queue, id: SessionId| async move {
         let api = Arc::new(
-            GatewayAgentApi::builder(client, pg_store_from_env().await?)
+            GatewayAgentApi::builder(client.clone(), pg_store_from_env().await?)
                 .with_task_queue(queue)
                 .with_environment_gateway(gateway)
                 .build(),
@@ -269,6 +272,7 @@ async fn trial_with_config(
         );
         let ctx = TrialContext {
             api,
+            client,
             id,
             work,
             environment,
@@ -296,7 +300,12 @@ async fn trial_with_config(
             .await;
         route.abort();
         result?;
-        closed?;
+        // A scenario may have deleted its session.
+        if let Err(error) = closed
+            && error.kind != api::AgentApiErrorKind::NotFound
+        {
+            return Err(error.into());
+        }
         retired?;
         Ok(())
     };
@@ -623,8 +632,17 @@ async fn decide_or_cancel(
         if !cancel {
             let items: Vec<_> = events.iter().flat_map(agent_entries).collect();
             ensure!(
-                items.iter().map(|item| entry_kind(item)).collect::<Vec<_>>()
-                    == ["assistant", "reasoning", "toolCall", "toolResult", "assistant"]
+                items
+                    .iter()
+                    .map(|item| entry_kind(item))
+                    .collect::<Vec<_>>()
+                    == [
+                        "assistant",
+                        "reasoning",
+                        "toolCall",
+                        "toolResult",
+                        "assistant"
+                    ]
             );
             ensure!(
                 items[0].id == partial_id && items[0].text.as_deref() == Some("I will inspect it.")

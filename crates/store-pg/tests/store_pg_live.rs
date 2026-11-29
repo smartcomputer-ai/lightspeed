@@ -285,6 +285,122 @@ async fn pg_live_reusable_assignments_share_one_root_concurrency_limit() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+#[ignore = "requires local PostgreSQL"]
+async fn pg_live_a_closed_child_frees_a_slot_its_assignment_never_released() {
+    use harness::storage::{SessionEngine, SessionOriginLimit};
+
+    let store = live_store("subagent-slot-heal", 64).await;
+    let root = SessionId::new("root");
+    let spec = CreateSession {
+        metadata: Default::default(),
+        session_id: root.clone(),
+        display_name: None,
+        origin: None,
+        delete_after_close_ms: None,
+        created_at_ms: 1,
+    };
+    store
+        .create_session(spec.clone())
+        .await
+        .expect("create root");
+    let child = |id: &str| CreateSession {
+        session_id: SessionId::new(id),
+        origin: Some(SessionOrigin {
+            kind: SessionOriginKind::Subagent,
+            parent_session_id: root.clone(),
+            root_session_id: root.clone(),
+            parent_run_id: 1,
+            depth: 1,
+            invocation_id: id.into(),
+            agent: harness::storage::SubagentOriginAgent::Profile {
+                profile_id: "worker".into(),
+                profile_revision: 1,
+            },
+            limits: harness::SubagentLimits {
+                max_concurrent: 1,
+                ..Default::default()
+            },
+        }),
+        ..spec.clone()
+    };
+    let assign = async |execution: &str, spec: CreateSession| {
+        store
+            .reserve_subagent_assignment(
+                execution,
+                &harness::SubmissionId::new(execution),
+                spec,
+                SessionEngine::Core,
+                false,
+            )
+            .await
+    };
+    let active = async |id: &str| {
+        store
+            .child_has_active_assignment(&SessionId::new(id))
+            .await
+            .unwrap()
+    };
+
+    // An execution terminated with its workflow never releases its slot.
+    assign("orphaned", child("orphan"))
+        .await
+        .expect("first child");
+    assert!(active("orphan").await);
+    assert!(!active("next").await);
+    assert!(matches!(
+        assign("next", child("next")).await,
+        Err(SessionStoreError::OriginLimitExceeded {
+            limit: SessionOriginLimit::MaxConcurrent,
+            ..
+        })
+    ));
+
+    // Closing the child heals the slot for the tree, while the row itself
+    // still reads as unreleased until its execution releases it.
+    store
+        .append(AppendSessionEvents {
+            session_id: SessionId::new("orphan"),
+            expected_head: None,
+            events: vec![closed_event(10)],
+        })
+        .await
+        .expect("close the orphaned child");
+    assign("next", child("next"))
+        .await
+        .expect("the closed child's unreleased slot no longer counts");
+    assert!(active("orphan").await);
+    assert!(active("next").await);
+    assert!(matches!(
+        assign("third", child("third")).await,
+        Err(SessionStoreError::OriginLimitExceeded {
+            limit: SessionOriginLimit::MaxConcurrent,
+            ..
+        })
+    ));
+
+    assert_eq!(
+        store
+            .release_subagent_assignment("orphaned", &root)
+            .await
+            .unwrap(),
+        Some(SessionId::new("orphan"))
+    );
+    assert!(!active("orphan").await);
+    assert_eq!(
+        store
+            .release_subagent_assignment("next", &root)
+            .await
+            .unwrap(),
+        Some(SessionId::new("next"))
+    );
+    assert!(!active("next").await);
+    assign("third", child("third"))
+        .await
+        .expect("a released slot frees capacity");
+    assert!(!active("root").await);
+}
+
+#[tokio::test(flavor = "current_thread")]
 #[ignore = "requires ./dev.sh infra or compatible Postgres + MinIO env"]
 async fn pg_live_sessions_are_isolated_by_universe() {
     let left = live_store("sessions-left", 64).await;

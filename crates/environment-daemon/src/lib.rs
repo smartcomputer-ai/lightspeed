@@ -374,26 +374,6 @@ impl DaemonRuntime {
             manager.shutdown_and_wait().await;
         }
     }
-
-    /// Supervised agents still running, which a restart would stop.
-    pub(crate) fn running_agent_count(&self) -> u32 {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if let Some(manager) = &self.inner.agents {
-            return manager.running_count();
-        }
-        0
-    }
-
-    /// Wait at most `max` for every supervised agent to end on its own.
-    /// True once none is running.
-    pub(crate) async fn wait_for_agents(&self, max: std::time::Duration) -> bool {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if let Some(manager) = &self.inner.agents {
-            return manager.wait_until_settled(max).await;
-        }
-        let _ = max;
-        true
-    }
 }
 
 /// Unix portable-pty and the native Windows ConPTY backend.

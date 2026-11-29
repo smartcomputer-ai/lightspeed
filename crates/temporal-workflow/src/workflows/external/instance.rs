@@ -40,11 +40,14 @@ pub(super) fn conversation_lost_api_error(reason: &str) -> api::AgentApiError {
     api::AgentApiError::new(api::AgentApiErrorKind::ConversationLost, reason)
 }
 
-const RESTART_REASON: &str = "the session's controller restarted; the outcome of the agent's turn is unknown";
+const RESTART_REASON: &str =
+    "the session's controller restarted; the outcome of the agent's turn is unknown";
 const IDLE_STOP_REASON: &str =
     "the agent cannot load its conversation again and its idle process was stopped";
 const ENDED_REASON: &str = "the agent cannot load its conversation again and its process ended";
 const NO_LOAD_REASON: &str = "the agent no longer advertises conversation loading";
+/// Most pumps one probe of an idle process runs.
+const PROBE_PUMPS: usize = 8;
 
 async fn transport_to(
     ctx: &Context,
@@ -97,7 +100,13 @@ pub(super) async fn recover(
         let position = position(ctx, args, &instance.id, 0).await?;
         s.cursor = position.cursor;
         s.log.head = position.head;
+        // A process that had not bound the recorded conversation yet was
+        // loading it: what it wrote is a replay, never new content.
+        s.restoring = restoring_on_recovery(&s.log);
         if let Some(run) = s.active_run() {
+            // A bound process may have been prompted for the run, so what it
+            // wrote before the stop belongs to the run.
+            s.progress.prompted = instance.bound;
             s.semantic = Some(SemanticRun {
                 run_id: run,
                 instance_id: instance.id,
@@ -105,6 +114,7 @@ pub(super) async fn recover(
         }
     }
     retire(ctx, args, s).await?;
+    let lost = record_unrestorable_loss(ctx, args, s, ENDED_REASON).await?;
     if let Some(run) = s.active_run() {
         let events = s
             .log
@@ -115,9 +125,52 @@ pub(super) async fn recover(
             })
             .collect();
         append(ctx, args, s, events).await?;
-        finish(ctx, args, s, run, Terminal::Interrupted(RESTART_REASON.into())).await?;
+        let outcome = Terminal::Interrupted(RESTART_REASON.into()).or_lost(lost);
+        finish(ctx, args, s, run, outcome).await?;
     }
     Ok(())
+}
+
+/// Whether the recorded process was loading the recorded conversation.
+fn restoring_on_recovery(log: &harness::external::ExternalSessionState) -> bool {
+    log.conversation.is_some()
+        && log
+            .instance
+            .as_ref()
+            .is_some_and(|instance| !instance.bound)
+}
+
+/// Whether the agent's conversation went with a process that is no longer
+/// driven: one whose agent cannot load it again and that stopped or was
+/// given up on. The loss is recorded once.
+fn loses_conversation(log: &harness::external::ExternalSessionState) -> bool {
+    log.conversation.is_some()
+        && !log.can_restore
+        && log.conversation_lost.is_none()
+        && log.live_instance().is_none()
+}
+
+/// Record the loss of a conversation its process took with it, so later runs
+/// are refused at admission. True when this recorded it.
+async fn record_unrestorable_loss(
+    ctx: &Context,
+    args: &ExternalSessionArgs,
+    s: &mut Snapshot,
+    reason: &str,
+) -> anyhow::Result<bool> {
+    if !loses_conversation(&s.log) {
+        return Ok(false);
+    }
+    append(
+        ctx,
+        args,
+        s,
+        vec![ExternalEvent::ConversationLost {
+            reason: reason.to_owned(),
+        }],
+    )
+    .await?;
+    Ok(true)
 }
 
 pub(super) async fn begin(
@@ -165,6 +218,11 @@ pub(super) async fn begin(
             }
             Err(error) => s.warning = Some(error.to_string()),
         }
+    }
+    // The successor's first commit drops every other process's import state,
+    // so whatever an earlier process left open is committed first.
+    if let Some(earlier) = s.semantic.take() {
+        seal(ctx, args, s, &earlier.instance_id, earlier.run_id).await?;
     }
     let generation = s
         .log
@@ -393,12 +451,16 @@ pub(super) async fn poll(
         .live_instance()
         .ok_or_else(|| generation_error("external run missing its generation"))?
         .to_owned();
-    // Every deadline bounds the pump, so it fires even while the
-    // environment does not answer.
-    let wait_ms = [steer_budget, config_budget, cancel_budget]
+    // Every deadline bounds the pump's wait. A pump that outlives it, as
+    // while the environment does not answer and the pump retries, is
+    // preempted by a timer, so the deadline fires anyway.
+    let deadline = [steer_budget, config_budget, cancel_budget]
         .into_iter()
         .flatten()
-        .fold(millis(timing::POLL_WAIT), u64::min);
+        .min();
+    let wait_ms = deadline.map_or(millis(timing::POLL_WAIT), |budget| {
+        budget.min(millis(timing::POLL_WAIT))
+    });
     let run_id = s.active_run();
     let request = pump_request(ctx, args, s, &instance_id, run_id, true, wait_ms);
     let activity = ctx.execute_activity(
@@ -411,10 +473,32 @@ pub(super) async fn poll(
     });
     let cancelled = ctx.cancelled().fuse();
     pin_mut!(activity, pending, cancelled);
-    let finished = select_biased! {
-        result = activity.as_mut().fuse() => Some(result),
-        _ = pending => None,
-        _ = cancelled => None,
+    let finished = match deadline {
+        Some(budget) => {
+            let timer = ctx.timer_with_manual_cancellation(
+                Duration::from_millis(budget) + timing::DEADLINE_GRACE,
+            );
+            pin_mut!(timer);
+            let mut overdue = false;
+            let finished = select_biased! {
+                result = activity.as_mut().fuse() => Some(result),
+                _ = pending => None,
+                _ = cancelled => None,
+                _ = timer.as_mut().fuse() => {
+                    overdue = true;
+                    None
+                }
+            };
+            if !overdue {
+                CancellableFuture::cancel(timer.as_ref().get_ref());
+            }
+            finished
+        }
+        None => select_biased! {
+            result = activity.as_mut().fuse() => Some(result),
+            _ = pending => None,
+            _ = cancelled => None,
+        },
     };
     let preempted = finished.is_none();
     let result = match finished {
@@ -442,23 +526,31 @@ pub(super) async fn poll(
     }
 }
 
-/// Read what an idle process wrote, without importing it.
+/// Read what an idle process wrote, without importing it, through the end of
+/// its journal: the next run imports only what follows its own prompt. An
+/// idle process that keeps writing is read for a bounded number of pages.
 async fn probe(ctx: &Context, args: &ExternalSessionArgs, s: &mut Snapshot) -> anyhow::Result<()> {
-    let instance_id = s
-        .log
-        .live_instance()
-        .ok_or_else(|| generation_error("missing live agent instance"))?
-        .to_owned();
-    let request = pump_request(ctx, args, s, &instance_id, None, true, 0);
-    let result = ctx
-        .execute_activity(
-            WorkflowActivities::external_session_pump,
-            request,
-            crate::external_pump_activity_options(Duration::ZERO),
-        )
-        .await
-        .map_err(|e| pump_failure(&e))?;
-    apply(ctx, args, s, &instance_id, None, result).await
+    for _ in 0..PROBE_PUMPS {
+        let Some(instance_id) = s.log.live_instance().map(str::to_owned) else {
+            return Ok(());
+        };
+        let before = s.cursor;
+        let request = pump_request(ctx, args, s, &instance_id, None, true, 0);
+        let result = ctx
+            .execute_activity(
+                WorkflowActivities::external_session_pump,
+                request,
+                crate::external_pump_activity_options(Duration::ZERO),
+            )
+            .await
+            .map_err(|e| pump_failure(&e))?;
+        let stopped = result.stop.control.is_some() || result.stop.lost.is_some();
+        apply(ctx, args, s, &instance_id, None, result).await?;
+        if stopped || s.cursor == before {
+            return Ok(());
+        }
+    }
+    Ok(())
 }
 
 /// Take in what a pump committed and act on the control frame it stopped at.
@@ -694,7 +786,9 @@ pub(super) async fn cancel_and_stop(
     steering::interrupt(s);
     let transition = s.driver.interrupt();
     expire(ctx, args, s, transition.facts).await?;
-    stop(ctx, args, s).await?;
+    // The run was cancelled whether or not the environment answers the stop.
+    retire(ctx, args, s).await?;
+    record_unrestorable_loss(ctx, args, s, ENDED_REASON).await?;
     if let Some(run) = s.active_run() {
         let outcome = steering::terminal_or(s, Terminal::Cancelled);
         finish(ctx, args, s, run, outcome).await?;
@@ -797,20 +891,9 @@ pub(super) async fn retire_idle(
     args: &ExternalSessionArgs,
     s: &mut Snapshot,
 ) -> anyhow::Result<()> {
-    let restorable = s.log.can_restore;
     s.idle_since = None;
     stop(ctx, args, s).await?;
-    if !restorable && s.log.conversation.is_some() && s.log.conversation_lost.is_none() {
-        append(
-            ctx,
-            args,
-            s,
-            vec![ExternalEvent::ConversationLost {
-                reason: IDLE_STOP_REASON.into(),
-            }],
-        )
-        .await?;
-    }
+    record_unrestorable_loss(ctx, args, s, IDLE_STOP_REASON).await?;
     Ok(())
 }
 
@@ -831,8 +914,9 @@ pub(super) async fn lost(
         }
         result => result?,
     }
+    let lost = record_unrestorable_loss(ctx, args, s, ENDED_REASON).await?;
     if let Some((run, outcome)) = run {
-        finish(ctx, args, s, run, outcome).await?;
+        finish(ctx, args, s, run, outcome.or_lost(lost)).await?;
     }
     Ok(())
 }
@@ -901,7 +985,9 @@ async fn drain(
     instance_id: &str,
 ) -> anyhow::Result<()> {
     let started = now(ctx);
-    let run_id = s.active_run();
+    // A process never prompted for the active run, such as an idle one given
+    // up on as the run began, wrote nothing that belongs to it.
+    let run_id = s.active_run().filter(|_| s.progress.prompted);
     loop {
         let request = pump_request(
             ctx,
@@ -1003,6 +1089,7 @@ mod tests {
         s.log.instance = Some(ExternalInstanceRecord {
             id: "generation-1".into(),
             lost: None,
+            bound: true,
         });
         s.log.conversation = Some("s".into());
         s.log.can_restore = true;
@@ -1057,6 +1144,49 @@ mod tests {
             serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
         assert!(fence(&mut rolled, "retry").1.is_none());
         assert_eq!(rolled.log.conversation.as_deref(), Some("s"));
+    }
+
+    #[test]
+    fn a_restarted_controller_treats_an_unbound_process_as_replaying() {
+        let mut s = outstanding();
+        // The recorded process bound the conversation: its output is new.
+        s.log.instance.as_mut().unwrap().bound = true;
+        assert!(!restoring_on_recovery(&s.log));
+        // A successor still loading the recorded conversation replays it.
+        s.log.instance.as_mut().unwrap().bound = false;
+        assert!(restoring_on_recovery(&s.log));
+        // A process opening a fresh conversation replays nothing.
+        s.log.conversation = None;
+        assert!(!restoring_on_recovery(&s.log));
+    }
+
+    #[test]
+    fn a_conversation_goes_with_a_process_that_cannot_load_it_again() {
+        let mut s = outstanding();
+        s.log.can_restore = false;
+        // While the process is driven, the conversation lives in it.
+        assert!(!loses_conversation(&s.log));
+        let (events, _) = fence(&mut s, "environment unreachable");
+        for (seq, event) in events.iter().enumerate() {
+            s.log.apply(
+                &SessionPosition {
+                    seq: harness::EventSeq::new(10 + seq as u64),
+                },
+                event,
+            );
+        }
+        assert!(loses_conversation(&s.log));
+        // A restorable agent loads it in its next process.
+        s.log.can_restore = true;
+        assert!(!loses_conversation(&s.log));
+        s.log.can_restore = false;
+        // Recorded once.
+        s.log.conversation_lost = Some(ENDED_REASON.into());
+        assert!(!loses_conversation(&s.log));
+        // Nothing to lose before the agent bound a conversation.
+        s.log.conversation_lost = None;
+        s.log.conversation = None;
+        assert!(!loses_conversation(&s.log));
     }
 
     #[test]

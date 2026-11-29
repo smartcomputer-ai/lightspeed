@@ -47,6 +47,7 @@ mod external_session;
 mod llm;
 mod transcriptions;
 pub use context_refresh::subagent_catalog_snapshot;
+pub(crate) use external_session::import::seal_open_items;
 mod state;
 mod storage;
 mod subagents;

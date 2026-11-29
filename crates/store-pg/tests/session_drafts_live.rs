@@ -127,6 +127,68 @@ async fn native_append_retries_supersession_and_durable_turn_retirement() {
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires PostgreSQL"]
+async fn native_preview_write_gives_way_to_a_held_session_lock() {
+    let (store, session) = setup(SessionEngine::Core).await;
+    let source = DraftSource::Native {
+        run_id: 1,
+        turn_id: 1,
+        attempt: 1,
+    };
+    store
+        .append_draft(&session, &source, text("reply", 0, "kept"))
+        .await
+        .unwrap();
+    let before = store.draft_snapshot(&session).await.unwrap();
+    let show_lock_timeout = async || -> String {
+        sqlx::query_scalar("SHOW lock_timeout")
+            .fetch_one(store.pool())
+            .await
+            .unwrap()
+    };
+    let default_lock_timeout = show_lock_timeout().await;
+
+    // A durable append holds the session row for longer than a preview write
+    // waits for its lock.
+    let mut holder = store.pool().begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM sessions WHERE universe_id = $1 AND session_id = $2 FOR UPDATE")
+        .bind(store.config().universe_id)
+        .bind(session.as_str())
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let refused = store
+        .append_draft(&session, &source, text("reply", 4, " more"))
+        .await
+        .expect_err("a preview write must not queue behind the session lock");
+    let waited = started.elapsed();
+    assert!(
+        matches!(&refused, SessionStoreError::Store { message } if message.contains("lock timeout")),
+        "unexpected refusal {refused:?}"
+    );
+    assert!(
+        waited >= std::time::Duration::from_millis(1900)
+            && waited < std::time::Duration::from_secs(5),
+        "preview write waited {waited:?} for the session lock"
+    );
+    holder.rollback().await.unwrap();
+
+    // The refused write changed nothing, and the timeouts stayed local to it.
+    assert_eq!(store.draft_snapshot(&session).await.unwrap(), before);
+    for _ in 0..5 {
+        assert_eq!(show_lock_timeout().await, default_lock_timeout);
+    }
+    store
+        .append_draft(&session, &source, text("reply", 4, " more"))
+        .await
+        .expect("an uncontended preview write succeeds");
+    let after = store.draft_snapshot(&session).await.unwrap();
+    assert_eq!(after.items.len(), 1);
+    assert_eq!(after.items[0].text, "kept more");
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires PostgreSQL"]
 async fn external_import_commits_atomically_and_survives_an_emptied_preview() {
     let (store, session) = setup(SessionEngine::External).await;
     let binary = "a\u{0000}b".repeat(10_000);
@@ -170,7 +232,8 @@ async fn external_import_commits_atomically_and_survives_an_emptied_preview() {
 
     // The preview is disposable: emptying it loses no import content, and
     // the next page continues the item while the preview skips it.
-    sqlx::query("DELETE FROM session_draft_items")
+    sqlx::query("DELETE FROM session_draft_items WHERE universe_id = $1")
+        .bind(store.config().universe_id)
         .execute(store.pool())
         .await
         .unwrap();

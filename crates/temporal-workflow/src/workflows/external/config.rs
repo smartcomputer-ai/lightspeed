@@ -335,9 +335,10 @@ pub(super) async fn ready(
                 let desired = pending.desired.expect("discovery handled above");
                 let changed = desired != s.log.config_overrides;
                 if changed {
-                    let revision = s.log.config_revision.checked_add(1).ok_or_else(|| {
-                        anyhow::anyhow!("external config revisions exhausted")
-                    })?;
+                    let revision =
+                        s.log.config_revision.checked_add(1).ok_or_else(|| {
+                            anyhow::anyhow!("external config revisions exhausted")
+                        })?;
                     append(
                         ctx,
                         args,

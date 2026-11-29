@@ -183,7 +183,6 @@ dependencies = [
 name = "api-projection"
 version = "0.1.0"
 dependencies = [
- "acp",
  "api",
  "futures-util",
  "harness",

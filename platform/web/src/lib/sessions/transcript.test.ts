@@ -159,16 +159,17 @@ describe("external assistant replies", () => {
     expect(sections(reopened)).toEqual(sections(window));
   });
 
+  const unfinished = { kind: "message", role: "assistant", text: "Working…" };
   it.each([
-    ["trailing work", [tool, event(5, { type: "runCompleted", runId })]],
-    ["failure", [event(3, { type: "runFailed", runId, kind: "agentInterrupted", message: "Lost process" })]],
-    ["cancellation", [event(3, { type: "runCancelled", runId })]],
-  ] as const)("keeps an unfinished assistant message in activity after %s", (_reason, tail) => {
+    ["trailing work", [tool, event(5, { type: "runCompleted", runId })], [unfinished, { kind: "tool-group", key: "i-3-call" }]],
+    ["failure", [event(3, { type: "runFailed", runId, kind: "agentInterrupted", message: "Lost process" })], [unfinished]],
+    ["cancellation", [event(3, { type: "runCancelled", runId })], [unfinished]],
+  ] as const)("keeps an unfinished assistant message in activity after %s", (_reason, tail, work) => {
     const window = new TranscriptWindow();
     window.append([event(1, { type: "runStarted", runId }), assistant(2, "Working…"), ...tail]);
     const section = sections(window)[0] as RunSection;
     expect(section.reply).toBeUndefined();
-    expect(section.work).toMatchObject([{ text: "Working…" }]);
+    expect(section.work).toMatchObject(work);
   });
 });
 

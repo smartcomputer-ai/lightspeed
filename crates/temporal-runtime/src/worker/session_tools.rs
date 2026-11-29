@@ -2732,6 +2732,226 @@ mod tests {
         assert_eq!(rows[0]["relation"], "sibling");
     }
 
+    /// Records the closes `agent_close` asks for; nothing else is reachable
+    /// from that tool.
+    #[derive(Default)]
+    struct ClosingChildRuntime {
+        closed: Mutex<Vec<(String, bool)>>,
+    }
+
+    #[async_trait]
+    impl SubagentChildRuntime for ClosingChildRuntime {
+        async fn send_message(
+            &self,
+            _request: &harness::ToolInvocationCallRequest,
+            _to: &str,
+            _text: &str,
+        ) -> Result<tools::agent_message::AgentMessageOutput, api::AgentApiError> {
+            unreachable!("agent_close never sends messages")
+        }
+
+        async fn read_profile(
+            &self,
+            _profile_id: api::ProfileId,
+        ) -> Result<api::AgentProfile, api::AgentApiError> {
+            unreachable!("agent_close never reads profiles")
+        }
+
+        async fn start_session(
+            &self,
+            _session_id: &SessionId,
+            _profile: api::ProfileSource,
+        ) -> Result<(), api::AgentApiError> {
+            unreachable!("agent_close never starts sessions")
+        }
+
+        async fn start_external_session(
+            &self,
+            _session_id: &SessionId,
+            _target: &harness::SubagentExternalConfig,
+            _working_directory: Option<&str>,
+        ) -> Result<(), api::AgentApiError> {
+            unreachable!("agent_close never starts sessions")
+        }
+
+        async fn cancel_submission(
+            &self,
+            _session_id: &SessionId,
+            _submission_id: &harness::SubmissionId,
+        ) -> Result<(), api::AgentApiError> {
+            unreachable!("agent_close never cancels submissions")
+        }
+
+        async fn start_run(
+            &self,
+            _session_id: &SessionId,
+            _input: Vec<api::InputItem>,
+            _submission_id: harness::SubmissionId,
+            _notify_on_terminal: Vec<harness::RunTerminalNotifyIntent>,
+        ) -> Result<String, api::AgentApiError> {
+            unreachable!("agent_close never starts runs")
+        }
+
+        async fn close_session(
+            &self,
+            session_id: &SessionId,
+            force: bool,
+        ) -> Result<(), api::AgentApiError> {
+            self.closed
+                .lock()
+                .unwrap()
+                .push((session_id.as_str().to_owned(), force));
+            Ok(())
+        }
+
+        async fn stopped_reason(
+            &self,
+            _session_id: &SessionId,
+        ) -> Result<Option<String>, api::AgentApiError> {
+            unreachable!("agent_close never checks liveness")
+        }
+
+        async fn session_media(
+            &self,
+            _session_id: &SessionId,
+        ) -> Result<Vec<harness::media::MediaDescriptor>, api::AgentApiError> {
+            unreachable!("agent_close never reads media")
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn agent_close_closes_only_an_idle_direct_child_of_a_granted_caller() {
+        use crate::worker::agent_directory::tests::open;
+        use harness::storage::SubagentOriginAgent;
+        let blobs = Arc::new(InMemoryBlobStore::new());
+        let sessions = Arc::new(InMemorySessionStore::new());
+        let reviewer = || SubagentOriginAgent::Profile {
+            profile_id: "reviewer".into(),
+            profile_revision: 1,
+        };
+        let grant = subagents_policy(&["reviewer"], Default::default());
+        open(sessions.as_ref(), "root", None, Some(grant.clone()), 1).await;
+        open(
+            sessions.as_ref(),
+            "agent_child",
+            Some(("root", reviewer())),
+            None,
+            2,
+        )
+        .await;
+        open(
+            sessions.as_ref(),
+            "other_root",
+            None,
+            Some(grant.clone()),
+            3,
+        )
+        .await;
+        open(
+            sessions.as_ref(),
+            "agent_foreign",
+            Some(("other_root", reviewer())),
+            None,
+            4,
+        )
+        .await;
+        let runtime = Arc::new(ClosingChildRuntime::default());
+        let mut tools = SessionTools::new(blobs.clone(), Arc::new(TestCatalog::default()))
+            .with_session_store(sessions.clone());
+        tools.subagent_runtime = Some(runtime.clone() as Arc<dyn SubagentChildRuntime>);
+        let close = |target: &str, grant: Option<harness::SubagentsFeature>| {
+            let (session_tools, blobs) = (tools.clone(), blobs.clone());
+            let args =
+                serde_json::to_vec(&serde_json::json!({ "child_session_id": target })).unwrap();
+            async move {
+                blobs.put_bytes(args.clone()).await.unwrap();
+                let mut call = per_call_request("agent_close", &args, &[]);
+                call.call.tool_id = Some(harness::ToolId::new(
+                    tools::agent_close::AGENT_CLOSE_TOOL_ID,
+                ));
+                call.session_id = SessionId::new("root");
+                call.subagents_policy = grant;
+                session_tools
+                    .invoke_call(call)
+                    .await
+                    .expect("agent_close dispatch")
+            }
+        };
+
+        let refused = close("agent_child", None).await;
+        assert_eq!(
+            failure_text(&blobs, &refused).await,
+            "agent_close requires the subagents grant"
+        );
+
+        let refused = close("agent_foreign", Some(grant.clone())).await;
+        assert_eq!(
+            failure_text(&blobs, &refused).await,
+            "child_session_id must identify one of your direct children."
+        );
+
+        // A delegation still holds the child's slot.
+        let child = sessions
+            .load_session(&SessionId::new("agent_child"))
+            .await
+            .unwrap()
+            .expect("child row");
+        sessions
+            .reserve_subagent_assignment(
+                "wte:outstanding",
+                &harness::SubmissionId::new("submission-1"),
+                CreateSession {
+                    session_id: child.session_id.clone(),
+                    display_name: None,
+                    metadata: Default::default(),
+                    origin: child.origin.clone(),
+                    delete_after_close_ms: None,
+                    created_at_ms: 5,
+                },
+                child.engine,
+                true,
+            )
+            .await
+            .expect("reserve the child's slot");
+        let refused = close("agent_child", Some(grant.clone())).await;
+        assert_eq!(
+            failure_text(&blobs, &refused).await,
+            "child agent_child still has an outstanding assignment. Await or cancel its assignment first, then close it."
+        );
+        assert!(
+            runtime.closed.lock().unwrap().is_empty(),
+            "a refused close must not reach the child"
+        );
+
+        sessions
+            .release_subagent_assignment("wte:outstanding", &SessionId::new("root"))
+            .await
+            .expect("release the slot");
+        let closed = close("agent_child", Some(grant)).await;
+        assert_eq!(closed.status, ToolCallStatus::Succeeded);
+        assert!(closed.effects.is_empty());
+        let output: serde_json::Value = serde_json::from_slice(
+            &blobs
+                .read_bytes(closed.output_ref.as_ref().expect("output"))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(output, serde_json::json!({ "session_id": "agent_child" }));
+        assert_eq!(
+            blobs
+                .read_text(&visible_tool_result_ref(&closed))
+                .await
+                .unwrap(),
+            "Closed child agent_child."
+        );
+        assert_eq!(
+            *runtime.closed.lock().unwrap(),
+            [("agent_child".to_owned(), true)],
+            "the child and its descendants are force-closed"
+        );
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn core_blob_calls_retain_content_and_resolve_recorded_handles_without_features() {
         use harness::storage::{AppendSessionEvents, CreateSession, InMemorySessionStore};

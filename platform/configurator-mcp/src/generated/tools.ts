@@ -3751,7 +3751,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
     "method": "session/runs/steer",
     "group": "session",
     "summary": "Steer the active run",
-    "description": "Injects input into the named active run; the model sees it at the next turn boundary without interrupting the in-flight turn. A parked run holds it without waking. External agents must advertise steering and acknowledge injection into the active prompt. Rejected for queued, cancelling, or finished runs. Supply submissionId so a retry lands once; a wait that runs out fails with operationPending and the steering can still land.",
+    "description": "Injects input into the named active run at its next turn boundary, without interrupting the current turn. A parked run holds it without waking. External agents must support steering. Rejected for queued, cancelling, or finished runs. Supply submissionId so a retry lands once; a wait that runs out fails with operationPending and can still land.",
     "paramsType": "RunSteerParams",
     "resultType": "RunSteerResponse",
     "inputSchema": {

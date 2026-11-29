@@ -977,6 +977,30 @@ impl GatewayAgentApi {
             )));
         };
         if !state.closed {
+            // The active run's open transcript items exist only in its import
+            // state. Commit them first, as the controller's own close does,
+            // so the cancellation does not drop them.
+            let mut head = state.head.clone();
+            if let (Some(run), Some(instance)) = (&state.active, &state.instance) {
+                let sealed = crate::worker::seal_open_items(
+                    self.store.as_ref(),
+                    self.store.as_ref(),
+                    temporal_workflow::ExternalSealRequest {
+                        session_id: id.clone(),
+                        instance_id: instance.id.clone(),
+                        run_id: run.id,
+                        expected_head: head.clone(),
+                        observed_at_ms: now_ms()?.max(0) as u64,
+                    },
+                )
+                .await
+                .map_err(|error| {
+                    AgentApiError::internal(format!(
+                        "could not commit the active run's open transcript items: {error:?}"
+                    ))
+                })?;
+                head = sealed.head;
+            }
             let mut events = Vec::new();
             let mut cancelled = Vec::new();
             if let Some(run) = &state.active {
@@ -1003,7 +1027,7 @@ impl GatewayAgentApi {
                 .store
                 .append(harness::storage::AppendSessionEvents {
                     session_id: id.clone(),
-                    expected_head: state.head.clone(),
+                    expected_head: head,
                     events: events
                         .iter()
                         .map(|event| event.uncommitted(observed_at_ms))
@@ -1075,11 +1099,12 @@ impl GatewayAgentApi {
     async fn stop_external_instance(&self, environment_id: &str, instance_id: &str) {
         let stop = async {
             let environment = ::environments::EnvironmentId::try_new(environment_id)?;
-            let record =
-                crate::environments::resolver::EnvironmentResolver::from_pg_store(self.store.clone())
-                    .with_gateway(self.environment_gateway.clone())
-                    .resolve_for_connection(&environment, now_ms()?)
-                    .await?;
+            let record = crate::environments::resolver::EnvironmentResolver::from_pg_store(
+                self.store.clone(),
+            )
+            .with_gateway(self.environment_gateway.clone())
+            .resolve_for_connection(&environment, now_ms()?)
+            .await?;
             let key = self
                 .environment_gateway
                 .route_key(self.store.config().universe_id, &record);

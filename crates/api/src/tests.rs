@@ -1296,7 +1296,11 @@ fn external_session_content_and_supervision_use_the_shared_wire_shapes() {
     .unwrap();
     assert_eq!(committed["type"], "externalEntriesCommitted");
     assert_eq!(committed["entries"][0]["source"]["type"], "externalAgent");
-    assert!(committed["entries"][0]["display"].get("durationMs").is_none());
+    assert!(
+        committed["entries"][0]["display"]
+            .get("durationMs")
+            .is_none()
+    );
 
     let lost = serde_json::to_value(SessionEventKindView::ExternalAgentDiagnostic {
         instance_id: "ls-1".into(),

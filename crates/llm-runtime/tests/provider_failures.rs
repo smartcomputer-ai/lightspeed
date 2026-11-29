@@ -513,3 +513,99 @@ async fn refused_base_url() -> String {
     drop(listener);
     format!("http://{address}/v1")
 }
+
+/// Starts a streamed reply, writes `events`, then hangs up before the
+/// declared body length arrives.
+async fn stream_cut_server(events: &'static str) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        read_request(&mut stream).await;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+             content-length: {}\r\nconnection: close\r\n\r\n{events}",
+            events.len() + 4096
+        );
+        stream.write_all(response.as_bytes()).await.expect("write");
+        stream.flush().await.expect("flush");
+    });
+    format!("http://{address}/v1")
+}
+
+async fn assert_stream_cut_is_retryable(
+    api_kind: ProviderApiKind,
+    adapter: Arc<dyn LlmGenerationAdapter>,
+    blobs: &InMemoryBlobStore,
+) {
+    let content = blobs.insert_text("hello").await;
+    let runtime = LlmRuntime::new(
+        LlmAdapterRegistry::new().with_generation_adapter(api_kind.clone(), adapter),
+    );
+    let error = runtime
+        .generate(generation_request(
+            api_kind.clone(),
+            vec![user_entry(1, content)],
+        ))
+        .await
+        .expect_err("a body that breaks off is not a generation");
+    assert!(
+        matches!(error, CoreAgentIoError::Retryable { .. }),
+        "{api_kind:?}: a stream cut mid-body is retried, got {error:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn anthropic_stream_cut_mid_body_is_retryable() {
+    let blobs = Arc::new(InMemoryBlobStore::new());
+    let base_url = stream_cut_server(concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_cut\",\"type\":\"message\",",
+        "\"role\":\"assistant\",\"model\":\"compatible-model\",\"content\":[],",
+        "\"stop_reason\":null,\"stop_sequence\":null,",
+        "\"usage\":{\"input_tokens\":30,\"output_tokens\":1}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,",
+        "\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,",
+        "\"delta\":{\"type\":\"text_delta\",\"text\":\"hel\"}}\n\n",
+    ))
+    .await;
+    let adapter = Arc::new(anthropic_adapter(base_url, blobs.clone()));
+    assert_stream_cut_is_retryable(ProviderApiKind::AnthropicMessages, adapter, &blobs).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn completions_stream_cut_mid_body_is_retryable() {
+    let blobs = Arc::new(InMemoryBlobStore::new());
+    let mut config = oai_c::Config::new("test-key");
+    config.base_url = stream_cut_server(concat!(
+        "data: {\"id\":\"chatcmpl_cut\",\"object\":\"chat.completion.chunk\",\"created\":1,",
+        "\"model\":\"compatible-model\",\"choices\":[{\"index\":0,",
+        "\"delta\":{\"role\":\"assistant\",\"content\":\"hel\"},\"finish_reason\":null}]}\n\n",
+    ))
+    .await;
+    let adapter = Arc::new(OpenAiCompletionsLlmAdapter::new(
+        Arc::new(oai_c::Client::new(config).expect("client")),
+        blobs.clone(),
+    ));
+    assert_stream_cut_is_retryable(ProviderApiKind::OpenAiCompletions, adapter, &blobs).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn responses_stream_cut_mid_body_is_retryable() {
+    let blobs = Arc::new(InMemoryBlobStore::new());
+    let mut config = oai::Config::new("test-key");
+    config.base_url = stream_cut_server(concat!(
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",",
+        "\"output_index\":0,\"content_index\":0,\"delta\":\"hel\",\"sequence_number\":1}\n\n",
+    ))
+    .await;
+    let adapter = Arc::new(OpenAiResponsesLlmAdapter::new(
+        Arc::new(oai::Client::new(config).expect("client")),
+        blobs.clone(),
+    ));
+    assert_stream_cut_is_retryable(ProviderApiKind::OpenAiResponses, adapter, &blobs).await;
+}

@@ -288,7 +288,9 @@ async fn bounded(
 
 /// The background writer of one preview. Starting the attempt comes first
 /// and always runs, so a retry replaces the previous attempt's drafts even
-/// when it streams no text.
+/// when it streams no text. A start that fails is tried once more after one
+/// flush interval: until a newer attempt starts, followers keep seeing the
+/// abandoned attempt's text.
 async fn publish(
     store: Arc<dyn SessionDraftStore>,
     shared: Arc<Shared>,
@@ -299,8 +301,14 @@ async fn publish(
         shared.buffer().disable();
         tracing::warn!(%error, %session, "could not publish generation draft; preview disabled");
     };
-    if let Err(error) = bounded(store.begin_draft_attempt(&session, &source)).await {
-        return disable(error);
+    if bounded(store.begin_draft_attempt(&session, &source))
+        .await
+        .is_err()
+    {
+        tokio::time::sleep(FLUSH_INTERVAL).await;
+        if let Err(error) = bounded(store.begin_draft_attempt(&session, &source)).await {
+            return disable(error);
+        }
     }
     loop {
         shared.wake.notified().await;
@@ -337,11 +345,13 @@ mod tests {
         Append(DraftBlock),
     }
 
-    /// Records native draft writes; appends fail when `fail_appends` is set.
+    /// Records native draft writes; appends fail when `fail_appends` is set,
+    /// and the first `failed_begins` begins fail.
     #[derive(Default)]
     struct RecordingStore {
         calls: Mutex<Vec<Call>>,
         fail_appends: bool,
+        failed_begins: Mutex<usize>,
     }
 
     impl RecordingStore {
@@ -358,6 +368,13 @@ mod tests {
             source: &DraftSource,
         ) -> Result<(), SessionStoreError> {
             self.calls.lock().unwrap().push(Call::Begin(source.clone()));
+            let mut failed = self.failed_begins.lock().unwrap();
+            if *failed > 0 {
+                *failed -= 1;
+                return Err(SessionStoreError::Store {
+                    message: "lock timeout".to_owned(),
+                });
+            }
             Ok(())
         }
 
@@ -470,6 +487,40 @@ mod tests {
         assert_eq!(
             store.calls(),
             vec![Call::Begin(source()), text("a", 0, "first")]
+        );
+        assert!(preview.shared.is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_begin_is_tried_once_more_before_the_preview_gives_up() {
+        let store = Arc::new(RecordingStore {
+            failed_begins: Mutex::new(1),
+            ..RecordingStore::default()
+        });
+        let mut retried = preview(&store);
+        retried.push("a", DraftItemKind::Assistant, "late");
+        settle().await;
+        settle().await;
+        assert_eq!(
+            store.calls(),
+            vec![
+                Call::Begin(source()),
+                Call::Begin(source()),
+                text("a", 0, "late"),
+            ]
+        );
+
+        let store = Arc::new(RecordingStore {
+            failed_begins: Mutex::new(2),
+            ..RecordingStore::default()
+        });
+        let mut preview = preview(&store);
+        settle().await;
+        preview.push("a", DraftItemKind::Assistant, "never");
+        settle().await;
+        assert_eq!(
+            store.calls(),
+            vec![Call::Begin(source()), Call::Begin(source())]
         );
         assert!(preview.shared.is_none());
     }

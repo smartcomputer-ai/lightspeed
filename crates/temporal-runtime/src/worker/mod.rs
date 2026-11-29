@@ -17,6 +17,7 @@ use temporalio_sdk::{Runtime, Worker, WorkerOptions, runtime::RuntimeOptions};
 
 use temporal_workflow::{BotControllerWorkflow, BotTriggerFireWorkflow};
 
+pub(crate) use activities::seal_open_items;
 pub use activities::{
     ActivityState, AudioActivityDeps, AudioTranscodeError, AudioTranscodeOutput,
     AudioTranscodeRequest, AudioTranscoder, AudioTranscriber, AudioTranscription,

@@ -132,7 +132,12 @@ fn content_frames_batch_and_a_control_frame_ends_the_batch_with_its_transition()
         &mut reader,
         4,
         page(
-            vec![line(5, &message), line(6, &message), line(7, &ended), line(8, &message)],
+            vec![
+                line(5, &message),
+                line(6, &message),
+                line(7, &ended),
+                line(8, &message),
+            ],
             8,
         ),
     );
@@ -141,7 +146,10 @@ fn content_frames_batch_and_a_control_frame_ends_the_batch_with_its_transition()
     let control = batch.stop.unwrap().control.unwrap();
     assert!(matches!(
         control.facts.as_slice(),
-        [AcpFact::PromptEnded { cancelled: false, .. }]
+        [AcpFact::PromptEnded {
+            cancelled: false,
+            ..
+        }]
     ));
     // Streamed text alone carries no catalog into history.
     assert!(
@@ -161,7 +169,10 @@ fn a_menu_change_is_a_control_frame_and_carries_an_explicit_clear() {
         })))
         .unwrap();
     driver.clear_config_checkpoint();
-    let clear = update("s", json!({"sessionUpdate":"config_option_update", "configOptions":[]}));
+    let clear = update(
+        "s",
+        json!({"sessionUpdate":"config_option_update", "configOptions":[]}),
+    );
     let mut reader = reader(Some(driver));
     let batch = read(&mut reader, 0, page(vec![line(1, &clear)], 1));
     let control = batch.stop.unwrap().control.unwrap();
@@ -261,4 +272,95 @@ fn a_stored_stop_round_trips_with_the_checkpoint() {
     let restored = checkpoint(serde_json::to_value(&saved).unwrap()).unwrap();
     assert_eq!(restored.stop, saved.stop);
     assert!(checkpoint(Value::Null).unwrap().stop.is_none());
+}
+
+/// A draft store that only answers where one import stands.
+struct StoredCursor(u64);
+
+#[async_trait::async_trait]
+impl SessionDraftStore for StoredCursor {
+    async fn begin_draft_attempt(
+        &self,
+        _: &SessionId,
+        _: &harness::storage::DraftSource,
+    ) -> Result<(), SessionStoreError> {
+        unreachable!("the pump never writes native drafts")
+    }
+    async fn append_draft(
+        &self,
+        _: &SessionId,
+        _: &harness::storage::DraftSource,
+        _: DraftBlock,
+    ) -> Result<(), SessionStoreError> {
+        unreachable!("the pump never writes native drafts")
+    }
+    async fn draft_snapshot(
+        &self,
+        _: &SessionId,
+    ) -> Result<harness::storage::DraftSnapshot, SessionStoreError> {
+        unreachable!("the pump never reads the preview")
+    }
+    async fn external_import_state(
+        &self,
+        _: &SessionId,
+        _: &str,
+    ) -> Result<harness::storage::ExternalImportState, SessionStoreError> {
+        Ok(harness::storage::ExternalImportState {
+            cursor: self.0,
+            ..Default::default()
+        })
+    }
+    async fn commit_external_import(
+        &self,
+        _: &SessionId,
+        _: ExternalImportCommit,
+    ) -> Result<Option<SessionPosition>, SessionStoreError> {
+        unreachable!("classification only reads the stored cursor")
+    }
+    async fn read_external_import_item(
+        &self,
+        _: &SessionId,
+        _: &str,
+        _: &str,
+        _: u64,
+        _: usize,
+    ) -> Result<Vec<u8>, SessionStoreError> {
+        unreachable!("classification only reads the stored cursor")
+    }
+}
+
+fn non_retryable(error: &ActivityError) -> bool {
+    matches!(error, ActivityError::Application(failure) if failure.is_non_retryable())
+}
+
+#[tokio::test]
+async fn a_commit_another_attempt_overtook_is_retried_from_the_store() {
+    let session = SessionId::new("external");
+    let conflict = || SessionStoreError::DataRejected {
+        message: "external import does not follow its checkpoint".into(),
+    };
+    let head_moved = || SessionStoreError::ExpectedHeadMismatch {
+        session_id: session.clone(),
+        expected: None,
+        actual: Some(SessionPosition {
+            seq: harness::EventSeq::new(4),
+        }),
+    };
+    // Another attempt committed through 12 after this one started at 7.
+    for error in [conflict(), head_moved()] {
+        let failure = pump_commit_failure(&StoredCursor(12), &session, "i", 7, error).await;
+        assert!(!non_retryable(&failure));
+    }
+    // Nothing else committed: the store refused this attempt's own page.
+    for error in [conflict(), head_moved()] {
+        let failure = pump_commit_failure(&StoredCursor(7), &session, "i", 7, error).await;
+        assert!(non_retryable(&failure));
+    }
+    // A store outage stays retryable without a second read.
+    let outage = SessionStoreError::Store {
+        message: "connection reset".into(),
+    };
+    assert!(!non_retryable(
+        &pump_commit_failure(&StoredCursor(7), &session, "i", 7, outage).await
+    ));
 }

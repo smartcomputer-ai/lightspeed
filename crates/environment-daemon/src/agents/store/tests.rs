@@ -23,6 +23,27 @@ fn limits() -> AgentLimits {
 
 const RETENTION_MS: u64 = 60_000;
 
+/// Opens the store once no other process shares its lock. A sibling test that
+/// spawns a process holds a copy of every open descriptor, the lock among
+/// them, from its fork until the exec closes it, so a reopen right after a
+/// drop can briefly see the lock taken.
+fn reopen(dir: &Path, limits: AgentLimits) -> anyhow::Result<AgentStore> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match AgentStore::open(dir, limits.clone()) {
+            Err(error)
+                if error
+                    .to_string()
+                    .starts_with("cannot acquire agent journal lock")
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            result => return result,
+        }
+    }
+}
+
 fn start() -> StartAgentParams {
     StartAgentParams {
         agent_id: AgentId::new("peer").unwrap(),
@@ -47,7 +68,7 @@ fn read(id: &AgentInstanceId) -> ReadAgentParams {
 }
 
 async fn running(dir: &Path) -> (AgentStore, StartAgentParams) {
-    let store = AgentStore::open(dir, limits()).unwrap();
+    let store = reopen(dir, limits()).unwrap();
     let request = start();
     assert_eq!(
         store.reserve_start(&request, true).await.unwrap(),
@@ -97,7 +118,7 @@ async fn reservations_and_receipts_survive_restart() {
     );
     drop(store);
 
-    let store = AgentStore::open(dir.path(), limits()).unwrap();
+    let store = reopen(dir.path(), limits()).unwrap();
     assert_eq!(
         store.reserve_start(&request, false).await.unwrap(),
         StartReservation::Existing(AgentInstanceState::Interrupted {})
@@ -170,7 +191,7 @@ async fn ack_releases_backpressure_and_preserves_exact_bounded_diagnostics() {
     }
 
     drop(store);
-    let store = AgentStore::open(dir.path(), limits()).unwrap();
+    let store = reopen(dir.path(), limits()).unwrap();
     let params = ReadAgentParams {
         stderr_tail_bytes: 4,
         ..read(id)
@@ -244,8 +265,14 @@ async fn smaller_message_limit_must_still_serve_retained_entries() {
         max_message_bytes: 5,
         ..limits()
     };
-    assert!(AgentStore::open(dir.path(), smaller.clone()).is_err());
-    let store = AgentStore::open(dir.path(), limits()).unwrap();
+    let refused = reopen(dir.path(), smaller.clone())
+        .err()
+        .expect("a retained message above the limit refuses the open");
+    assert!(
+        refused.to_string().contains("retained 6-byte message"),
+        "{refused}"
+    );
+    let store = reopen(dir.path(), limits()).unwrap();
     store
         .read(&ReadAgentParams {
             after: 1,
@@ -255,7 +282,7 @@ async fn smaller_message_limit_must_still_serve_retained_entries() {
         .await
         .unwrap();
     drop(store);
-    assert!(AgentStore::open(dir.path(), smaller).is_ok());
+    assert!(reopen(dir.path(), smaller).is_ok());
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -370,7 +397,7 @@ async fn consumed_terminal_instances_expire_into_tombstones() {
         .unwrap();
     assert_eq!(rows, 0);
     drop(store);
-    let reopened = AgentStore::open(dir.path(), limits()).unwrap();
+    let reopened = reopen(dir.path(), limits()).unwrap();
     assert!(expired(
         reopened.reserve_start(&request, true).await.unwrap_err()
     ));
@@ -386,8 +413,9 @@ async fn reading_a_settled_journal_through_its_end_allows_expiry_without_an_ack(
     let dir = TempDir::new().unwrap();
     let (store, request) = running(dir.path()).await;
     let id = &request.instance_id;
+    // Each line costs its bytes plus one against the seven-byte backlog.
     assert!(store.append(id, line(b"one"), 1).await.unwrap());
-    assert!(store.append(id, line(b"two"), 2).await.unwrap());
+    assert!(store.append(id, line(b"tw"), 2).await.unwrap());
     let partial = ReadAgentParams {
         max_entries: 1,
         ..read(id)
@@ -413,7 +441,7 @@ async fn instances_interrupted_by_a_restart_record_their_end() {
     let dir = TempDir::new().unwrap();
     let (store, request) = running(dir.path()).await;
     drop(store);
-    let store = AgentStore::open(dir.path(), limits()).unwrap();
+    let store = reopen(dir.path(), limits()).unwrap();
     assert_eq!(
         store.state(&request.instance_id).await.unwrap(),
         AgentInstanceState::Interrupted {}

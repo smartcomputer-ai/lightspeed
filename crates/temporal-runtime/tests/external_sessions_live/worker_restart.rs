@@ -55,7 +55,9 @@ impl ActivityInboundInterceptor for CommitInterceptor {
             if target && self.original_worker {
                 self.restart.0.committed.notify_one();
                 self.restart.0.release_result.notified().await;
-                return Err(anyhow::anyhow!("injected lost reply of a committed journal pump").into());
+                return Err(
+                    anyhow::anyhow!("injected lost reply of a committed journal pump").into(),
+                );
             }
             if target && attempt > 1 {
                 self.restart

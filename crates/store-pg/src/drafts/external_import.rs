@@ -134,7 +134,9 @@ async fn append_item(tx: &mut Tx<'_>, owner: &Owner<'_>, block: &DraftBlock) -> 
         }
     };
     if offset != len {
-        return Err(rejected("external import append does not continue its item"));
+        return Err(rejected(
+            "external import append does not continue its item",
+        ));
     }
     let mut suffix = block.text.as_bytes();
     let mut position = len;

@@ -1,5 +1,6 @@
 //! A later parent run reuses both the Lightspeed child and its ACP conversation.
 use super::*;
+use api::AgentApiService;
 use environment_daemon::{
     DaemonRuntime,
     config::{DaemonConfig, ListenAddr},
@@ -34,29 +35,7 @@ pub(super) async fn generate_peer_exchange(
         if let Some(result) = outputs.first() {
             return model.final_result(request, result.clone()).await;
         }
-        let catalog = request
-            .request
-            .context
-            .entries
-            .iter()
-            .rfind(|entry| {
-                entry
-                    .key
-                    .as_ref()
-                    .is_some_and(|key| key.as_str() == tools::catalog::SUBAGENT_CATALOG_CONTEXT_KEY)
-            })
-            .ok_or_else(|| io_error("missing sub-agent catalog"))?;
-        let menu = model
-            .blobs
-            .read_text(&catalog.content.content_ref)
-            .await
-            .map_err(io_error)?;
-        let target = menu
-            .lines()
-            .find_map(|line| line.strip_prefix("- environment_agent: "))
-            .ok_or_else(|| io_error(format!("missing environment reviewer in catalog: {menu}")))?;
-        let pair: harness::SubagentExternalConfig =
-            serde_json::from_str(target).map_err(io_error)?;
+        let pair = environment_reviewer(model, request).await?;
         return model
             .tool_calls_result(
                 request,
@@ -66,6 +45,59 @@ pub(super) async fn generate_peer_exchange(
                 )],
             )
             .await;
+    }
+    if brief == "DELEGATE_ENV_HOLD" {
+        let results: Vec<_> = request
+            .request
+            .context
+            .entries
+            .iter()
+            .filter(|entry| {
+                matches!(entry.source, harness::ContextEntrySource::Tool { run_id, .. } if run_id == request.run_id)
+                    && matches!(entry.kind, ContextEntryKind::ToolResult { .. })
+            })
+            .collect();
+        return match results.as_slice() {
+            [] => {
+                let pair = environment_reviewer(model, request).await?;
+                model
+                    .tool_calls_result(
+                        request,
+                        vec![(
+                            AGENT_DELEGATE_TOOL_NAME,
+                            serde_json::json!({"environment_agent": pair, "input": "HOLD_PROMPT"}),
+                        )],
+                    )
+                    .await
+            }
+            [ack] => {
+                let ack = model
+                    .blobs
+                    .read_text(&ack.content.content_ref)
+                    .await
+                    .map_err(io_error)?;
+                let promise = super::parse_reply_promise(&ack)
+                    .ok_or_else(|| io_error(format!("no promise: {ack}")))?;
+                model
+                    .tool_calls_result(
+                        request,
+                        vec![(
+                            AWAIT_TOOL_NAME,
+                            serde_json::json!({"promises": [promise], "mode": "all", "timeout_ms": 120_000}),
+                        )],
+                    )
+                    .await
+            }
+            [_, awaited] => {
+                let text = model
+                    .blobs
+                    .read_text(&awaited.content.content_ref)
+                    .await
+                    .map_err(io_error)?;
+                model.final_result(request, text).await
+            }
+            _ => Err(io_error("unexpected extra tool call")),
+        };
     }
     if let Some(child) = brief.strip_prefix("USE_CHILD ") {
         if let Some(result) = outputs.first() {
@@ -125,10 +157,51 @@ pub(super) async fn generate_peer_exchange(
     }
 }
 
+/// The environment reviewer the sub-agent catalog advertises.
+async fn environment_reviewer(
+    model: &SubagentScriptedLlm,
+    request: &LlmGenerationRequest,
+) -> Result<harness::SubagentExternalConfig, CoreAgentIoError> {
+    let catalog = request
+        .request
+        .context
+        .entries
+        .iter()
+        .rfind(|entry| {
+            entry
+                .key
+                .as_ref()
+                .is_some_and(|key| key.as_str() == tools::catalog::SUBAGENT_CATALOG_CONTEXT_KEY)
+        })
+        .ok_or_else(|| io_error("missing sub-agent catalog"))?;
+    let menu = model
+        .blobs
+        .read_text(&catalog.content.content_ref)
+        .await
+        .map_err(io_error)?;
+    let target = menu
+        .lines()
+        .find_map(|line| line.strip_prefix("- environment_agent: "))
+        .ok_or_else(|| io_error(format!("missing environment reviewer in catalog: {menu}")))?;
+    serde_json::from_str(target).map_err(io_error)
+}
+
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires local Temporal, PostgreSQL and python3"]
 async fn reviewer_restores_its_conversation_for_a_later_parent_run() -> anyhow::Result<()> {
     exercise_reviewer(None).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires local Temporal, PostgreSQL and python3"]
+async fn force_closing_a_stopped_external_child_releases_the_awaiting_parent() -> anyhow::Result<()>
+{
+    reviewer_trial(None, Scenario::ForceCloseStoppedChild).await
+}
+
+enum Scenario {
+    ReviewTwice,
+    ForceCloseStoppedChild,
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -139,6 +212,10 @@ async fn parent_discovers_and_reuses_an_installed_environment_reviewer() -> anyh
 }
 
 async fn exercise_reviewer(installed: Option<Vec<String>>) -> anyhow::Result<()> {
+    reviewer_trial(installed, Scenario::ReviewTwice).await
+}
+
+async fn reviewer_trial(installed: Option<Vec<String>>, scenario: Scenario) -> anyhow::Result<()> {
     let _lock = LIVE_TEST_LOCK.lock().await;
     require_storage_live_env()?;
     let dir = tempfile::Builder::new()
@@ -193,7 +270,7 @@ async fn exercise_reviewer(installed: Option<Vec<String>>) -> anyhow::Result<()>
         Some(gateway),
         None,
         Duration::from_secs(300),
-        move |_client, parent, api, _, sessions, model| async move {
+        move |client, parent, api, _, sessions, model| async move {
             let router = gateway_router(
                 Arc::new(GatewayState::for_api(api.clone())),
                 DEFAULT_MAX_REQUEST_BODY_BYTES,
@@ -232,6 +309,18 @@ async fn exercise_reviewer(installed: Option<Vec<String>>) -> anyhow::Result<()>
                         working_directory: None,
                     }],
                 });
+                if let Scenario::ForceCloseStoppedChild = scenario {
+                    return force_close_stopped_child(
+                        &client,
+                        &api,
+                        &sessions,
+                        &parent,
+                        &model,
+                        features,
+                        &fixture_dir,
+                    )
+                    .await;
+                }
                 let child =
                     review_twice(&api, &sessions, &parent, &model, features, credentialed).await?;
                 if !credentialed {
@@ -398,6 +487,95 @@ async fn review_twice(
         recheck.output_text
     );
     Ok(child.session_id.clone())
+}
+
+/// The parent awaits an external child whose controller was terminated
+/// mid-prompt. A forced close from the store cancels the child's run and
+/// tells the parent's assignment, so the parent's await ends with it.
+async fn force_close_stopped_child(
+    client: &temporalio_client::Client,
+    api: &Arc<GatewayAgentApi>,
+    sessions: &Arc<dyn SessionStore>,
+    parent: &SessionId,
+    model: &ModelSelection,
+    features: api::FeaturesConfig,
+    fixture_dir: &std::path::Path,
+) -> anyhow::Result<()> {
+    let run =
+        start_subagent_parent_with_features(api, parent, model, features, "DELEGATE_ENV_HOLD")
+            .await?;
+    support::live::wait_until(
+        "the external child's prompt to be in flight",
+        Duration::from_secs(45),
+        async || Ok(fixture_dir.join("in-flight").exists()),
+    )
+    .await?;
+    let children = list_children(sessions, parent).await?;
+    let [child] = children.as_slice() else {
+        anyhow::bail!("expected one external child, got {children:?}")
+    };
+    let child = child.session_id.clone();
+    let child_run = api
+        .read_session(SessionReadParams {
+            session_id: child.to_string(),
+            run_limit: None,
+        })
+        .await?
+        .session
+        .runs
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("the child has no run"))?;
+    client
+        .get_workflow_handle::<temporalio_client::UntypedWorkflow>(
+            temporal_workflow::compose_workflow_id(support::live::live_universe_id()?, &child),
+        )
+        .terminate(
+            temporalio_client::WorkflowTerminateOptions::builder()
+                .reason("force close live test")
+                .build(),
+        )
+        .await?;
+    let closed = api
+        .close_session(SessionCloseParams {
+            session_id: child.to_string(),
+            force: true,
+        })
+        .await?;
+    anyhow::ensure!(closed.session.lifecycle_status == api::SessionLifecycleStatus::Closed);
+    let cancelled = wait_for_terminal_run(api, &child, &child_run.id).await?;
+    anyhow::ensure!(
+        cancelled.status == api::RunStatus::Cancelled,
+        "{cancelled:?}"
+    );
+    // The sub-agent supervisor's own liveness check is minutes away; only the
+    // force close's terminal notification can end the await this soon.
+    let answer = support::live::wait_for_terminal_run_with_timeout(
+        api,
+        parent,
+        &run,
+        Duration::from_secs(20),
+    )
+    .await?;
+    anyhow::ensure!(answer.status == api::RunStatus::Completed, "{answer:?}");
+    let awaited: serde_json::Value = serde_json::from_str(
+        final_assistant_text(&answer).ok_or_else(|| anyhow::anyhow!("no answer: {answer:?}"))?,
+    )?;
+    let [result] = awaited["results"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    else {
+        anyhow::bail!("unexpected await result: {awaited}")
+    };
+    anyhow::ensure!(
+        awaited["outcome"] == "terminal"
+            && result["status"] == "failed"
+            && result["error"]["status"] == "cancelled"
+            && result["error"]["session_id"] == child.as_str(),
+        "unexpected await result: {awaited}"
+    );
+    Ok(())
 }
 
 async fn verify_detached_child(

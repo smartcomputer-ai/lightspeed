@@ -57,6 +57,9 @@ mod timing {
     pub(super) const STEER_ACK_GRACE: Duration = Duration::from_secs(10);
     /// How long a configuration preparation may take.
     pub(super) const CONFIG_PREPARATION: Duration = Duration::from_secs(60);
+    /// How long past a deadline a pump may run before the controller
+    /// preempts it, as when the environment does not answer.
+    pub(super) const DEADLINE_GRACE: Duration = Duration::from_secs(5);
     /// An idle process whose agent can load its conversation again retires
     /// after this; the next run loads the conversation in a fresh process.
     pub(super) const RESTORABLE_IDLE_RETIREMENT: Duration = Duration::from_secs(60);
@@ -179,7 +182,11 @@ impl ExternalSessionWorkflow {
         }
         ctx.state_mut(|w| w.session_id = args.session_id.to_string());
         let mut state = match args.continuation.take() {
-            Some(state) => *state,
+            Some(state) => {
+                // Preparation receipts live on the signal side from here on.
+                ctx.state_mut(|w| w.state.operations = state.operations.clone());
+                *state
+            }
             None => {
                 let request = ExternalOpenRequest {
                     args: args.clone(),
@@ -204,10 +211,11 @@ impl ExternalSessionWorkflow {
                 instance::recover(ctx, &args, &mut state)
                     .await
                     .map_err(|e| fatal(ctx, e))?;
+                // Signals may have recorded receipts while the controller opened.
+                state.operations = ctx.state(|w| w.state.operations.clone());
                 state
             }
         };
-        ctx.state_mut(|w| w.state.operations = state.operations.clone());
         let outcome = if state.log.closed {
             ctx.state_mut(|w| w.state = state.clone());
             Ok(())
@@ -646,6 +654,18 @@ async fn wait_for_work(ctx: &Context, retirement: Option<Duration>) {
 }
 
 impl Terminal {
+    /// The outcome of a run whose conversation just went with its process:
+    /// a turn that did not end on its own fails with the loss. A completed or
+    /// cancelled run keeps its outcome.
+    fn or_lost(self, lost: bool) -> Terminal {
+        match self {
+            Terminal::Interrupted(reason) | Terminal::Failed(reason) if lost => {
+                Terminal::ConversationLost(reason)
+            }
+            outcome => outcome,
+        }
+    }
+
     fn event(self, id: u64) -> (ExternalEvent, RunStatus) {
         match self {
             Terminal::Completed(stop_reason) => (
@@ -715,6 +735,40 @@ mod tests {
         // envd stops a process with no read or send for 30 minutes.
         assert!(timing::NON_RESTORABLE_IDLE_STOP < Duration::from_secs(30 * 60));
         assert!(timing::RESTORABLE_IDLE_RETIREMENT < timing::NON_RESTORABLE_IDLE_STOP);
+    }
+
+    #[test]
+    fn a_turn_cut_short_with_its_conversation_fails_as_a_conversation_loss() {
+        let lost = |outcome: Terminal| outcome.or_lost(true).event(4).0;
+        for cut in [
+            Terminal::Interrupted("gone".into()),
+            Terminal::Failed("gone".into()),
+        ] {
+            assert_eq!(
+                lost(cut),
+                ExternalEvent::RunFailed {
+                    run_id: 4,
+                    reason: "gone".into(),
+                    failure: ExternalRunFailure::ConversationLost,
+                }
+            );
+        }
+        // A turn that ended on its own, or a user cancel, keeps its outcome.
+        assert!(matches!(
+            lost(Terminal::Completed("end_turn".into())),
+            ExternalEvent::RunCompleted { .. }
+        ));
+        assert_eq!(
+            lost(Terminal::Cancelled),
+            ExternalEvent::RunCancelled { run_id: 4 }
+        );
+        assert!(matches!(
+            Terminal::Interrupted("restart".into())
+                .or_lost(false)
+                .event(4)
+                .0,
+            ExternalEvent::RunInterrupted { .. }
+        ));
     }
 
     #[test]

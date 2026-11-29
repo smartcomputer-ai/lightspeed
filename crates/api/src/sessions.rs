@@ -1449,7 +1449,9 @@ pub enum ExternalAgentDiagnosticView {
     InstanceStarted,
     InstanceStopped,
     /// The instance ended without being asked to stop.
-    InstanceLost { reason: String },
+    InstanceLost {
+        reason: String,
+    },
     CapabilitiesNegotiated {
         load_session: bool,
         supports_steering: bool,
@@ -1468,7 +1470,10 @@ pub enum ExternalAgentDiagnosticView {
     },
     /// Agent output between these journal positions was lost; open items were
     /// committed as they stood.
-    JournalGap { from: u64, through: u64 },
+    JournalGap {
+        from: u64,
+        through: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

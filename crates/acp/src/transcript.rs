@@ -207,6 +207,7 @@ impl TranscriptFold {
                 duration_ms: None,
                 text_ref: None,
                 native_ref: None,
+                call_item_id: None,
                 native_id: open.native_id,
                 title: None,
                 status: None,
@@ -387,6 +388,7 @@ impl TranscriptFold {
                     kind: Kind::ToolCall,
                     duration_ms: None,
                     item_id: format!("{item_prefix}-{seq}{TOOL_CALL_SUFFIX}"),
+                    call_item_id: None,
                     native_id: Some(call_id.clone()),
                     title: label(update, "title"),
                     status: label(update, "status"),
@@ -465,11 +467,13 @@ fn finish_tool(
 ) {
     replace_display(ops, &mut tool, "");
     let text = tool_output(merged);
+    let call_item_id = tool_call_item_id(&tool.result_id);
     ops.push(TranscriptOp::Commit {
         item: Box::new(Item {
             kind: Kind::ToolResult,
             duration_ms,
             item_id: tool.result_id,
+            call_item_id,
             native_id: Some(call_id),
             title: label(merged, "title"),
             status: if incomplete {

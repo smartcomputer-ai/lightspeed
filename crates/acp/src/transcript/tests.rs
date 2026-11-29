@@ -222,6 +222,12 @@ fn tool_updates_merge_replace_the_preview_and_commit_a_timed_result() {
     let result = &store.committed[2];
     assert_eq!(result.item.kind, Kind::ToolResult);
     assert_eq!(result.item.item_id, "i-2-result");
+    // The result names its call item, so readers never parse item ids.
+    assert_eq!(
+        result.item.call_item_id.as_deref(),
+        Some(call.item_id.as_str())
+    );
+    assert_eq!(call.call_item_id, None);
     assert_eq!(result.item.native_id.as_deref(), Some("call"));
     assert_eq!(result.item.status.as_deref(), Some("completed"));
     assert_eq!(result.item.title.as_deref(), Some("cargo test"));

@@ -42,6 +42,9 @@ pub struct ExternalInstanceRecord {
     pub id: String,
     /// The controller gave up on this process. It may still be running.
     pub lost: Option<String>,
+    /// This process opened or loaded the recorded conversation. Until it has,
+    /// what it writes about the conversation is a replay of retained history.
+    pub bound: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,6 +166,7 @@ impl ExternalSessionState {
                 self.instance = Some(ExternalInstanceRecord {
                     id: instance_id.clone(),
                     lost: None,
+                    bound: false,
                 });
                 self.supports_steering = false;
             }
@@ -190,9 +194,14 @@ impl ExternalSessionState {
                 self.supports_steering = *supports_steering;
             }
             ExternalEvent::ConversationBound {
-                conversation_id, ..
+                instance_id,
+                conversation_id,
+                ..
             } => {
                 self.conversation = Some(conversation_id.clone());
+                if let Some(instance) = self.instance.as_mut().filter(|i| &i.id == instance_id) {
+                    instance.bound = true;
+                }
             }
             ExternalEvent::ConversationLost { reason } => {
                 self.conversation_lost = Some(reason.clone());
@@ -317,12 +326,12 @@ mod tests {
         assert_eq!(active.id, 1);
         assert!(active.cancellation_requested);
         assert_eq!(active.notify[0].token, "t1");
-        assert_eq!(
-            state.queued.iter().map(|r| r.id).collect::<Vec<_>>(),
-            [2]
-        );
+        assert_eq!(state.queued.iter().map(|r| r.id).collect::<Vec<_>>(), [2]);
         assert_eq!(state.head, Some(at(8)));
-        assert_eq!(state.binding.as_ref().unwrap().cwd.as_deref(), Some("/work"));
+        assert_eq!(
+            state.binding.as_ref().unwrap().cwd.as_deref(),
+            Some("/work")
+        );
 
         let mut finished = state.clone();
         finished.apply(
@@ -356,6 +365,7 @@ mod tests {
         ]);
         assert_eq!(state.generation, 1);
         assert_eq!(state.live_instance(), Some("ls-1"));
+        assert!(state.instance.as_ref().unwrap().bound);
         assert!(state.can_restore && state.supports_steering);
         state.apply(
             &at(5),
@@ -390,6 +400,36 @@ mod tests {
             },
         );
         assert_eq!(state.conversation_lost.as_deref(), Some("gone"));
+    }
+
+    #[test]
+    fn only_the_process_that_bound_the_conversation_counts_as_bound() {
+        let bound = |id: &str| ExternalEvent::ConversationBound {
+            instance_id: id.into(),
+            conversation_id: "conversation".into(),
+            restored: id != "ls-1",
+        };
+        let mut state = fold(&[
+            opened(),
+            ExternalEvent::InstanceStarted {
+                instance_id: "ls-1".into(),
+            },
+            bound("ls-1"),
+            ExternalEvent::InstanceStopped {
+                instance_id: "ls-1".into(),
+            },
+            ExternalEvent::InstanceStarted {
+                instance_id: "ls-2".into(),
+            },
+        ]);
+        // The successor is loading the recorded conversation.
+        assert_eq!(state.conversation.as_deref(), Some("conversation"));
+        assert!(!state.instance.as_ref().unwrap().bound);
+        // A late bind of an earlier process does not mark its successor.
+        state.apply(&at(6), &bound("ls-1"));
+        assert!(!state.instance.as_ref().unwrap().bound);
+        state.apply(&at(7), &bound("ls-2"));
+        assert!(state.instance.as_ref().unwrap().bound);
     }
 
     #[test]

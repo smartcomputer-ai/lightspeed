@@ -41,7 +41,10 @@ fn log_failure(error: ExternalLogError) -> ActivityError {
 }
 
 /// A stored log continues only under the binding that opened it.
-fn same_binding(state: &ExternalSessionState, args: &temporal_workflow::ExternalSessionArgs) -> bool {
+fn same_binding(
+    state: &ExternalSessionState,
+    args: &temporal_workflow::ExternalSessionArgs,
+) -> bool {
     state.binding.as_ref().is_some_and(|binding| {
         binding.environment_id == args.environment_id.as_str()
             && binding.agent_id == args.agent_id

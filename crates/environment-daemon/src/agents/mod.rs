@@ -77,8 +77,6 @@ struct Manager {
     closing: CancellationToken,
     // Abandons supervision after a graceful shutdown ran out of time.
     abandon: CancellationToken,
-    // Signalled whenever an instance's output settles.
-    settled: watch::Sender<()>,
 }
 
 struct Instance {
@@ -193,26 +191,12 @@ impl AgentManager {
                 live: Mutex::default(),
                 closing: CancellationToken::new(),
                 abandon: CancellationToken::new(),
-                settled: watch::channel(()).0,
             }),
         })
     }
 
     pub(crate) fn running_count(&self) -> u32 {
         u32::try_from(self.inner.running_count()).unwrap_or(u32::MAX)
-    }
-
-    /// Wait until no instance is running, for at most `max`. True once none is.
-    pub(crate) async fn wait_until_settled(&self, max: Duration) -> bool {
-        let mut settled = self.inner.settled.subscribe();
-        timeout(max, async {
-            while self.inner.running_count() > 0 {
-                // The manager owns the sender, so this never closes.
-                let _ = settled.changed().await;
-            }
-        })
-        .await
-        .is_ok()
     }
 
     /// Refuse new starts, stop every live instance through the `agent/stop`
@@ -544,7 +528,6 @@ async fn supervise(manager: Arc<Manager>, instance: Arc<Instance>, mut child: Ch
     instance.stdin.lock().await.take();
     manager.config.activity.touch();
     instance.output_settled.store(true, Ordering::Release);
-    manager.settled.send_replace(());
     let mut reported_failure = false;
     loop {
         {

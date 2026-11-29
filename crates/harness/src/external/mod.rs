@@ -104,6 +104,9 @@ pub struct ExternalTranscriptItem {
     pub duration_ms: Option<u64>,
     pub item_id: String,
     pub kind: ExternalItemKind,
+    /// The tool call item a tool result belongs to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub call_item_id: Option<String>,
     pub text_ref: Option<BlobRef>,
     pub native_ref: Option<BlobRef>,
     pub native_id: Option<String>,

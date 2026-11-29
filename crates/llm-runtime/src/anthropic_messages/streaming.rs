@@ -21,14 +21,16 @@ pub(super) async fn collect(
     call: usize,
     preview: &mut DraftPreview,
 ) -> Result<ApiResponse<am::Message>, LlmApiError> {
+    let mut items = BlockItems::default();
     loop {
         let Some(event) = stream.next_event().await? else {
             return Err(
                 StreamError::new("Anthropic stream ended before message_stop", true).into(),
             );
         };
+        items.observe(&event.parsed);
         if let Some((index, kind, delta)) = preview_delta(&event.parsed) {
-            preview.push(&item_id(call, index), kind, delta);
+            preview.push(&item_id(call, items.item(index)), kind, delta);
         }
         if let Some(message) = accumulator.push(&event)? {
             return Ok(message);
@@ -51,6 +53,46 @@ fn preview_delta(event: &am::StreamEvent) -> Option<(u64, DraftItemKind, &str)> 
         _ => return None,
     };
     Some((index, kind, text))
+}
+
+/// Which preview item each content block of one call writes to. A run of
+/// adjacent text blocks, which citations split one answer into, previews as
+/// one item, as the committed message joins it into one assistant message;
+/// every other block is its own item.
+#[derive(Debug, Default)]
+struct BlockItems {
+    /// The first block of each text run, by the run's later blocks.
+    runs: std::collections::HashMap<u64, u64>,
+    /// The text block that started most recently, while its run continues.
+    open_run: Option<(u64, u64)>,
+}
+
+impl BlockItems {
+    fn observe(&mut self, event: &am::StreamEvent) {
+        if event.r#type != "content_block_start" {
+            return;
+        }
+        let Some(index) = event.index else {
+            return;
+        };
+        let text = event
+            .content_block
+            .as_ref()
+            .is_some_and(|block| block.r#type == "text");
+        self.open_run = match self.open_run {
+            Some((first, last)) if text && index == last + 1 => {
+                self.runs.insert(index, first);
+                Some((first, index))
+            }
+            _ if text => Some((index, index)),
+            _ => None,
+        };
+    }
+
+    /// The block index that names the preview item of `index`.
+    fn item(&self, index: u64) -> u64 {
+        self.runs.get(&index).copied().unwrap_or(index)
+    }
 }
 
 /// Content block indices restart with every call of the generation.
@@ -97,6 +139,28 @@ mod tests {
         ] {
             assert_eq!(preview_delta(&event(value.clone())), None, "{value}");
         }
+    }
+
+    #[test]
+    fn a_run_of_cited_text_blocks_previews_as_one_item() {
+        let start = |index: u64, kind: &str| {
+            event(json!({"type": "content_block_start", "index": index,
+                "content_block": {"type": kind, "text": ""}}))
+        };
+        let mut items = BlockItems::default();
+        for (index, kind) in [
+            (0, "thinking"),
+            (1, "text"),
+            (2, "text"),
+            (3, "text"),
+            (4, "server_tool_use"),
+            (5, "text"),
+            (6, "text"),
+        ] {
+            items.observe(&start(index, kind));
+        }
+        let previewed: Vec<_> = (0..7).map(|index| items.item(index)).collect();
+        assert_eq!(previewed, [0, 1, 1, 1, 4, 5, 5]);
     }
 
     #[test]

@@ -1,5 +1,7 @@
 //! Live coverage for joined and detached sub-agent execution.
 
+#[path = "subagents_live/close.rs"]
+mod close;
 #[cfg(unix)]
 #[path = "subagents_live/external.rs"]
 mod external;
@@ -424,11 +426,15 @@ impl CoreAgentLlm for SubagentScriptedLlm {
             .await?
             .unwrap_or_default();
 
+        if close::handles(&user_text) {
+            return close::generate(self, &request, &user_text).await;
+        }
         #[cfg(unix)]
         if user_text.starts_with("BRIEF_SIBLING ")
             || user_text.starts_with("MESSAGE_TESTER ")
             || user_text.starts_with("START_ENV_REVIEW ")
             || user_text.starts_with("USE_CHILD ")
+            || user_text == "DELEGATE_ENV_HOLD"
         {
             return external::generate_peer_exchange(self, &request, &user_text).await;
         }

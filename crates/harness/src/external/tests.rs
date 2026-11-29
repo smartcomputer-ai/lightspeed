@@ -129,6 +129,7 @@ fn external_codec_checks_kind_version_ranges_and_typed_blob_roots() {
             kind: ExternalItemKind::Assistant,
             text_ref: Some(blob.clone()),
             native_ref: None,
+            call_item_id: None,
             native_id: None,
             title: None,
             status: None,

@@ -275,7 +275,7 @@ export const OPERATION_INFO = {
     notifications: ["session/follow/read","session/follow/update"],
     access: {"action":"read","kind":"universe"},
     summary: "Follow one session transcript",
-    description: "Requires Accept: text/event-stream. Each connection starts with no live drafts. Every update frame carries consecutive durable events after the supplied sequence, then the draft changes that hold at its cursor; apply both before rendering. A draft whose item a frame commits is removed in that frame. On disconnect, reconnect after the last durable sequence applied and discard the drafts. Streams rotate after 15 minutes.",
+    description: "Requires Accept: text/event-stream. A connection starts with no drafts. Each update frame has consecutive durable events after the given sequence, then the draft changes at its cursor; apply both before rendering. A frame that commits a draft drops it. On disconnect, reconnect after the last applied sequence and drop drafts. Streams rotate after 15 minutes.",
   },
   "session/events/read": {
     scope: "universe",
@@ -363,7 +363,7 @@ export const OPERATION_INFO = {
     notifications: [],
     access: {"action":"controlSession","kind":"universe"},
     summary: "Steer the active run",
-    description: "Injects input into the named active run; the model sees it at the next turn boundary without interrupting the in-flight turn. A parked run holds it without waking. External agents must advertise steering and acknowledge injection into the active prompt. Rejected for queued, cancelling, or finished runs. Supply submissionId so a retry lands once; a wait that runs out fails with operationPending and the steering can still land.",
+    description: "Injects input into the named active run at its next turn boundary, without interrupting the current turn. A parked run holds it without waking. External agents must support steering. Rejected for queued, cancelling, or finished runs. Supply submissionId so a retry lands once; a wait that runs out fails with operationPending and can still land.",
   },
   "session/skills/list": {
     scope: "universe",
@@ -1435,7 +1435,7 @@ export interface OperationMap {
   /**
    * Follow one session transcript
    *
-   * Requires Accept: text/event-stream. Each connection starts with no live drafts. Every update frame carries consecutive durable events after the supplied sequence, then the draft changes that hold at its cursor; apply both before rendering. A draft whose item a frame commits is removed in that frame. On disconnect, reconnect after the last durable sequence applied and discard the drafts. Streams rotate after 15 minutes.
+   * Requires Accept: text/event-stream. A connection starts with no drafts. Each update frame has consecutive durable events after the given sequence, then the draft changes at its cursor; apply both before rendering. A frame that commits a draft drops it. On disconnect, reconnect after the last applied sequence and drop drafts. Streams rotate after 15 minutes.
    */
   "session/events/follow": {
     params: Api.SessionFollowParams;
@@ -1534,7 +1534,7 @@ export interface OperationMap {
   /**
    * Steer the active run
    *
-   * Injects input into the named active run; the model sees it at the next turn boundary without interrupting the in-flight turn. A parked run holds it without waking. External agents must advertise steering and acknowledge injection into the active prompt. Rejected for queued, cancelling, or finished runs. Supply submissionId so a retry lands once; a wait that runs out fails with operationPending and the steering can still land.
+   * Injects input into the named active run at its next turn boundary, without interrupting the current turn. A parked run holds it without waking. External agents must support steering. Rejected for queued, cancelling, or finished runs. Supply submissionId so a retry lands once; a wait that runs out fails with operationPending and can still land.
    */
   "session/runs/steer": {
     params: Api.RunSteerParams;
