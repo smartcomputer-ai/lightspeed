@@ -211,7 +211,7 @@ Reasons by kind:
 | Kind | Reasons |
 | --- | --- |
 | `permissionDenied` | `outsideRoot`, `daemonState`, `filePermission`, `invalidSignature`, `invalidRegistrationKey`, `registrationKeyRevoked` |
-| `notFound` | `expired` (the handle was evicted), `daemonRestarted` (the handle belongs to an earlier daemon instance), `unknownDaemon`, `unknownAgent` (the environment has no such launch definition) |
+| `notFound` | `expired` (the handle was evicted, or the agent instance's record expired), `daemonRestarted` (the handle belongs to an earlier daemon instance), `unknownDaemon`, `unknownAgent` (the environment has no such launch definition) |
 | `capabilityUnavailable` | `filesystem`, `filesystemWrite`, `process`, `processPty`, `job`, `agent`, `power`, `ingress` |
 | `failedPrecondition` | `inputClosed`, `ifMatchFailed`, `createCondition`, `notEmpty`, `isDirectory`, `notDirectory`, `notRegularFile`, `symlinkLoop`, `symlinkRejected`, `filesystemRoot`, `crossDevice`, `noSpace`, `jobIdInUse`, `agentInstanceIdInUse`, `operationIdInUse`, `transferPhase`, `transferOffset`, `digestMismatch`, `environmentClosed`, `identityInUse`, `ownerMismatch`, `templateDeprecated`, `ingressUnsupported`, `targetNotActive` |
 | `busy` | `requestLimit`, `transferCapacity`, `rateLimited`, `capacityExhausted` |
@@ -268,10 +268,10 @@ daemon advertises its own number as `limits.maxConcurrentRequests`. Beyond
 it, a server answers `busy` with reason `requestLimit` at once.
 
 On the data plane, the client notification `$/cancelRequest {id}` aborts a
-pending request. The manifest marks which methods it stops: `process/read`,
-`job/read`, `fs/searchText`, `fs/globFiles`, and `fs/scan`. They stop
-waiting or walking and answer `aborted` with reason `cancelled`; an aborted
-`process/read` never advances the output cursor. Every other method ignores
+pending request for a method the manifest marks as abortable. These methods
+stop waiting or walking and answer `aborted` with reason `cancelled`. An
+aborted `process/read` never advances the output cursor. An `agent/read`
+acknowledgement can commit before cancellation. Every other method ignores
 the notification and runs to a consistent state. An unknown or finished id is
 ignored. The controller plane has no cancellation.
 
@@ -567,11 +567,11 @@ The response carries `protocolVersion`, `plane: data`, `serverInfo`, and:
 
 A present `filesystem` capability covers `fs/*`, including search, glob and
 scan. `filesystem.transfer` separately enables `transfer/*`; an omitted flag
-means transfers are unavailable. `process` covers `process/*`; `job` covers
-`job/*`. `filesystem.write` is false on a daemon started read-only, and
-`process.pty` says whether `process/start` accepts `pty`. A
-request that needs an absent family or fact is `capabilityUnavailable` before
-any side effect.
+means transfers are unavailable. The `process`, `job`, and `agent`
+capabilities enable their corresponding method families. `filesystem.write`
+is false on a daemon started read-only, and `process.pty` says whether
+`process/start` accepts `pty`. A request that needs an absent family or fact
+is `capabilityUnavailable` before any side effect.
 
 ### Methods
 
@@ -612,12 +612,10 @@ running keeps `idleForMs` at zero like running work.
 
 ### Configured agents
 
-A daemon that serves `agent/*` advertises environment-local launch definitions in
-`capabilities.agent.agents`. Each descriptor contains a unique `agentId`, a
-`displayName`, and a `driver` such as `acp`. The environment operator installs the
-harness and configures its executable, arguments, and credentials locally.
-On Linux and macOS, envd loads `agents.json` from its private state directory
-at startup. For example, an environment with OpenCode installed can use this file.
+The included daemon supports `agent/*` on Linux and macOS. The environment
+operator installs the agents and configures their credentials. At startup, envd
+reads their launch definitions from `agents.json` in its private state directory.
+For example, this definition starts OpenCode over the Agent Client Protocol (ACP).
 
 ```json
 {
@@ -632,37 +630,33 @@ at startup. For example, an environment with OpenCode installed can use this fil
 }
 ```
 
-Use an absolute executable path or a program name on the daemon's `PATH`.
-The operator can supply a string map named `env` on a definition to adjust
-the harness's environment. envd resolves the executable at startup. Only the
-public descriptor is sent to clients. After changing the file, restart envd.
-Removing a definition prevents new launches of that agent. Previously
-reserved instances stay available to drain through `agent/read`.
+Use an absolute executable path or a program name. Names resolve at startup
+through the absolute directories in the definition's `env.PATH`, if set, or in
+the daemon's `PATH`. The optional `env` string map also supplies environment
+variables to the process.
+
+envd advertises the unique `agentId`, `displayName`, and `driver` of each agent
+in `capabilities.agent.agents`. Launch details stay local. Restart envd to apply
+changes. Removing a definition prevents new launches, and clients can still
+drain existing instances through `agent/read`. To test an installed ACP v1
+agent, follow [Test ACP sessions](../development/testing-and-evaluation.md#test-acp-sessions).
 
 Optional top-level `maxMessageBytes` and `maxUnacknowledgedBytes` default
 to 8 MiB per line and 1 GiB per instance respectively. The backlog must fit
 at least one maximum-size message plus its LF. The daemon keeps its journal
 in SQLite under the state directory. Acknowledgements release stdout storage
 for reuse. Disk use also includes database overhead and retained operation
-receipts. With a fresh state directory and no launch file,
-envd omits the capability. Windows currently omits it as well.
+receipts. On a fresh state directory, envd advertises the capability when it has
+a launch file. `limits.agent` advertises the two configured limits along with
+`maxReadEntries`, `maxReadBytes`, `maxStderrBytes`, `stopGraceMs`, `readLeaseMs`,
+and `recordRetentionMs`.
+
+### Agent calls
 
 To launch, a caller supplies the advertised `agentId`, a fresh `instanceId`, and
 an optional absolute `cwd`. Each instance ID identifies one process tree and its
 journal across connections. Repeating an identical start observes that instance.
 An unknown agent ID returns `notFound` with reason `unknownAgent`.
-
-To verify an installed, authenticated ACP v1 harness from a source checkout,
-run the opt-in compatibility test with its local command. The test starts a
-temporary envd and opens a session in an empty directory. The ACP driver
-sends two text prompts through `environment-client`. The second asks the
-harness to recall an identifier supplied in the first.
-
-```sh
-LIGHTSPEED_TEST_ACP_ARGV='["opencode","acp"]' \
-  cargo test -p environment-daemon --test agents \
-  acp::preinstalled_agent_completes_an_acp_prompt_through_envd -- --ignored --exact
-```
 
 Each `agent/send` carries the bytes of one line as padded base64. The daemon
 appends the framing LF. Retrying with the same operation ID and bytes returns
@@ -672,14 +666,40 @@ daemon returns `unknown` and suppresses any repeat write.
 
 For `agent/read`, start at `after: 0` and use each page's `next` for the next
 read. Acknowledge sequences through `ack` only after durably importing them.
-The journal applies backpressure at `maxUnacknowledgedBytes`, and each
-acknowledgement frees space for new output. A run can continue for days as its
-reader keeps up. Gaps identify unavailable sequences explicitly. Stderr has a
-separate bounded diagnostic tail. The largest permitted stdout message and
-stderr tail together must fit a 12 MiB budget after base64 encoding. A live
-instance counts toward `runningAgentCount` even while waiting for input.
-After a daemon restart, a formerly live instance reports `interrupted` and
-the caller can drain its surviving journal.
+The journal applies backpressure at `maxUnacknowledgedBytes`. Acknowledgements
+free space for new output. Each message has a `seq`, `data`, and `receivedMs`,
+the monotonic milliseconds since the daemon began capturing the instance's
+stdout. Gaps mark unavailable sequences. The largest permitted stdout message
+and the separate stderr tail together must fit a 12 MiB budget after base64
+encoding. A live instance counts toward `runningAgentCount` even while waiting
+for input.
+
+### Instance lifetime
+
+`agent/read` and `agent/send` renew the read lease and hold it while the request
+is in flight. envd stops the instance when the lease expires, after
+`limits.agent.readLeaseMs` of inactivity (30 minutes on envd). This lets the
+environment become idle if a client disappears. Clients waiting for agent output
+can keep the lease active by long-polling `agent/read`.
+
+During a managed shutdown, envd refuses `agent/start` with `failedPrecondition`
+(`environmentClosed`) and stops its live instances. It requests graceful
+termination and kills any tree still running after `limits.agent.stopGraceMs`.
+An instance that stops and settles is `stopped`. If envd has to abandon
+supervision, it kills the tree and records `interrupted`. After an abrupt exit,
+the next daemon start kills surviving process groups from the same boot and
+marks formerly live instances `interrupted`. Journals survive in the state
+directory. Clients can drain the old instance and launch a new one with a fresh
+`instanceId`.
+
+Start and send receipts remain with the instance record after acknowledgement.
+An ended instance can expire after `limits.agent.recordRetentionMs` (seven days
+on envd), measured from when it ended. It is eligible once the journal has been
+acknowledged through its end or read through its end after the instance ended.
+envd checks expiry at startup and before each `agent/start`. It removes the
+expired journal, receipts, and diagnostics, and records the expired ID. A request
+for that ID, including `agent/start`, returns `notFound` with reason `expired`.
+An instance ID the daemon has never seen returns `notFound` without a reason.
 
 ### Paths and confinement
 

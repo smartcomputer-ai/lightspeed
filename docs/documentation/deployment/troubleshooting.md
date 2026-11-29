@@ -110,11 +110,12 @@ cannot replay its history. See
 [Decide whether the release breaks open work](upgrades-and-recovery.md#decide-whether-the-release-breaks-open-work).
 A `promise_repair_repeated` log line can be the first sign of this.
 
-A failed run reports its `kind` and real message. `modelFailure` covers a provider
-failure after up to 21 minutes of retries, and `internal` is a refusal inside
-Lightspeed that the `session_step_refused` error log also records. A call that answers
-`operationPending` has not failed: it was held, usually behind a compaction, and
-retrying it with the same submission ID is safe.
+A failed run reports a `kind` and an error message. `modelFailure` covers
+provider failures after up to 21 minutes of retries. For `requestRejected`, use
+the provider's message to correct the request before retrying. For an `internal`
+refusal by the session loop, look for `session_step_refused` in the error log.
+`operationPending` means the submission is still waiting, usually for
+compaction. You can retry with the same submission ID.
 
 See [Sessions and runs](../using-lightspeed/sessions-and-runs.md) for queueing,
 steering, cancellation, and closure behavior.
@@ -125,6 +126,11 @@ For a model failure, inspect the selected provider ID, API kind, and model
 name together. Verify the integration in the same universe as the session.
 Then check the provider's returned error: authentication, quota, unsupported
 parameters, and network failures require different corrections.
+
+A warning containing `preview disabled` means the worker stopped publishing the
+live preview for that attempt. The generation can still finish and commit its
+response. `Chat Completions stream ended without reporting usage` means the
+provider returned a completion without usage data for Lightspeed to record.
 
 A disabled or unusable universe provider record blocks a
 deployment fallback key. Removing the record permits fallback again, so do

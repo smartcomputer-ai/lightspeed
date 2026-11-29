@@ -1,9 +1,9 @@
 //! A session's durable transcript cursor and its replaceable live drafts.
 //!
-//! One follow connection is one ordered stream. Each connection starts with no drafts, and
-//! every frame describes the session at its `through` cursor: apply the frame's events, then
-//! its draft changes, before rendering. A draft whose item the frame's events commit is
-//! removed in the same frame, so a committed item and its draft are never both live.
+//! Each connection starts with no drafts. Apply the events in each update and then its
+//! draft changes before rendering. A `session/follow/read` message asks the client to
+//! fetch an oversized event before applying its draft changes. The same update that
+//! commits an item removes its draft.
 
 use super::*;
 

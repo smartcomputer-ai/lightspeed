@@ -1,10 +1,38 @@
 # P185 — External harness sessions in environments
 
-**Status** — Original proposal, 2026-09-29. As of 2026-11-28 the feature branch
-implements the envd agent protocol, ACP driver, session API, CLI and web UI.
-Recovery tests cover worker replacement, temporary disconnect and agent
-process loss. Codex and Claude passed two-turn and idle-restoration trials.
-The next cut is tracked in [Reusable sub-agent sessions](../p211-reusable-subagent-sessions.md).
+**Status** — Implemented. The API, CLI, and web app use the same session
+interface for Lightspeed and external agents. Recovery tests cover worker
+replacement, temporary disconnects, and agent process loss. By 2026-11-28,
+Codex and Claude had passed two-turn and idle-restoration trials. See the
+[testing guide](../../documentation/development/testing-and-evaluation.md)
+for trial setup and [Reusable sub-agent sessions](../p211-reusable-subagent-sessions.md)
+for the follow-up work. [As built](#as-built) records the implemented design
+above the original proposal.
+
+## As built
+
+**envd supervises the process and journals its output.** It forwards complete
+lines and applies backpressure until the runtime acknowledges imported output.
+The [environment protocol](../../documentation/reference/environment-protocol.md#instance-lifetime)
+defines how the lease, shutdown, and journal retention work.
+
+**The deterministic `acp` crate interprets those lines.** It implements ACP
+v1 directly and owns the control driver, prompt and steering encoding, and
+the fold from transcript updates to items. `harness::external` keeps the
+protocol-neutral events and state used to rebuild a stopped controller. After
+its process ends, an agent that supports ACP `session/load` can recover the
+recorded conversation in a new process. If the agent cannot resume, the session
+records `ConversationLost`. Its transcript remains available, and continuing
+with the agent requires a new session.
+
+**One activity imports the journal while a run or settings request is in
+flight.** It commits each page, the transcript fold checkpoint, and the journal
+cursor together. The workflow probes an idle process before its next prompt.
+Raw ACP frames stay in the activity and daemon journal. Temporal history
+carries control metadata, while the session log carries the finalized
+transcript. Preview drafts mirror open items from import state and can be
+discarded without losing the transcript. Clients receive committed
+`ContextEntryView` entries in `externalEntriesCommitted` and `session/runs/read`.
 
 ## Outcome
 

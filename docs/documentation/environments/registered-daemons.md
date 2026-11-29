@@ -115,6 +115,13 @@ should not contain the daemon, or its root filesystem is read-only, copy the
 binary from an init container into an `emptyDir`, as the Deployment example
 below does.
 
+To offer [installed agents](../using-lightspeed/sessions-and-runs.md#run-an-installed-agent-on-an-environment),
+install each agent in the image or on the VM, configure its credentials, and
+add its launch definition to `agents.json` in the daemon's state directory.
+Restart the daemon to apply changes. This ends running agent processes, so a
+session can continue only if its agent can load the saved conversation in a new
+process. See [Configured agents](../reference/environment-protocol.md#configured-agents).
+
 ## Run a StatefulSet with persistent identities
 
 Each pod keeps its identity on its own volume. A rolling restart, a node

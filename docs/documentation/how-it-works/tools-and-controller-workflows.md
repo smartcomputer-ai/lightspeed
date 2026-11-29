@@ -223,40 +223,25 @@ started is retried there once. An event whose run was under way ends as `runFail
 
 ## Reuse the same mechanism for delegation and compute
 
-A parent session owns its child sessions. Each assignment starts a run in
-the child and has its own delegation workflow. Both `agent_run` and
-`agent_delegate` accept a brief with exactly one target. An allowed native
-profile ID in `agent` or an advertised `environment_agent` pair creates a
-child. A `child_session_id` gives an existing direct child
-another assignment in the same conversation.
+Suppose the release editor asks a reviewer to check a claim. The runtime
+checks the editor's delegation grant and available capacity, then starts a
+run in a child session. The child can use a Lightspeed profile or an agent on
+an attached environment. Its delegation workflow returns the result through
+the same tool protocol in either case. `agent_run` waits for that result.
+`agent_delegate` returns the child session ID and a promise the editor can
+await later.
 
-`agent_run` waits for the assignment's terminal outcome. `agent_delegate`
-returns the child session ID and a promise at acceptance. The parent can
-await that promise later. A native child can send its parent an interim
-finding with `agent_message`. The finding enters the parent's context, and a
-parent waiting in `agent_run` continues waiting for the assignment to finish.
-Open siblings of a native child can also receive notes directly. A native
-recipient sees the note at its next model step. An external recipient sees it
-with the next explicitly started prompt. The sender's receipt records the
-delivery timing. `agent_list` reads the current scoped directory and activity.
+The child starts with its own setup and a brief from the parent. It can read
+shared workspace files if both sessions have the attachments. An inherited
+environment resolves to the parent's active machine when the first
+assignment is admitted and stays fixed for that child. When the editor asks
+the reviewer to check a fix, the runtime rechecks the grant and starts
+another run in the same child conversation.
 
-The runtime checks the parent's delegation grant, depth limit and available
-capacity for each assignment. A follow-up also checks the child's owner and
-pinned delegate.
-Every outstanding assignment occupies one slot in the tree, including a
-queued assignment on a busy child. An idle child occupies no slot.
-The slot is released when the assignment finishes, is cancelled or reaches
-its configured run timeout.
-Cancellation targets that assignment's run. The child remains available for
-a later assignment until it closes. Closing the parent closes its descendants.
-
-A native child starts its own transcript with its own profile. The parent
-includes the context the child needs in its brief. Workspace sharing and
-environment inheritance require the relevant attachments. An `inherit`
-environment attachment resolves to the parent's active machine at admission
-and stays pinned on the child. Enabling `allowEnvironmentAgents` lets the
-parent select an advertised agent on any attached environment with `exec` or
-`jobs` access. The child keeps that agent and environment for later runs.
+Each outstanding assignment takes a slot. An idle reviewer can stay open for
+follow-ups without using one. Cancellation targets the assigned run, and the
+parent can close the child when it no longer needs it. Closing the parent
+closes its descendants.
 
 An independent bot contacted through federation is a different relationship.
 The sender puts an event into that bot's independently configured inbox and

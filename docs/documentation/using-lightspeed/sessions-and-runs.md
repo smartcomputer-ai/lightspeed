@@ -42,124 +42,70 @@ use the earlier conversation and its linked files. Starting a new session
 from the same profile gives you a fresh conversation; workspace attachments may
 still point to the same shared files.
 
-
 ## Run an installed agent on an environment
 
-An external session runs the agent that an environment advertises under its
-`agentId`. The environment operator installs and authenticates the harness
-and adds its launch definition to envd. The first supported driver is ACP.
-See [Configured agents](../reference/environment-protocol.md#configured-agents).
+An external session runs an agent already installed in an execution
+environment. The environment operator sets up the agent's credentials and
+configures the environment daemon to advertise it. Lightspeed supports
+agents that connect through the Agent Client Protocol (ACP). See
+[Configured agents](../reference/environment-protocol.md#configured-agents).
 
-An Owner can enable **External sessions** under **Settings → General → Features**
-for the universe. The switch defaults off and controls the **Environment agent**
-choice in the web session creator. Existing external sessions remain in the
-session list, marked with their agent, and can be reopened there.
+An Owner can enable **External sessions** for the web session creator under
+**Settings → General → Features**. The switch defaults off. Existing external
+sessions remain available in the session list regardless of this setting.
 
 With the switch enabled, an Operator or Owner can open
-**Sessions → New session → Environment agent**.
-Choose an environment and one of the agents it advertises, then choose
-**Create**. Looking up agents on a powered-down provisioned environment can
-wake it. Send follow-ups and answer permission requests in the session
-transcript.
+**Sessions → New session → External Agent**. Choose an environment and an
+agent, then select **Create**. Looking up agents can wake a powered-down
+provisioned environment. Send follow-ups and answer the agent's permission
+requests in the session transcript.
 
 From the CLI, list the agents on your environment and use one of the
-returned IDs to start a chat. For example:
+returned IDs to start a chat.
 
 ```bash
 lightspeed env agents devbox
 lightspeed chat --env devbox --agent codex
 ```
 
-To create a session for later, use `lightspeed session start --env devbox --agent codex`.
-Open it with `lightspeed chat --session <session-id>`.
-Both launch commands accept `--cwd` to select a directory on the environment.
+Use `lightspeed session start --env devbox --agent codex` to create a session
+for later, then open it with `lightspeed chat --session <session-id>`. Both
+launch commands take `--cwd` with an absolute path on the environment. For
+programmatic access, see
+[Start and configure an environment agent](../integrating-and-extending/api-and-typescript.md#start-and-configure-an-environment-agent).
 
-The TypeScript SDK exposes the same operations. Replace `devbox` and
-`codex` with your environment and its advertised agent ID.
+### Keep the agent's conversation
 
-```typescript
-const { agents } = await client.call("environments/agents/list", { environmentId: "devbox" });
-console.table(agents);
-const { session } = await client.call("session/start", {
-  engine: { type: "external", environmentId: "devbox", agentId: "codex" },
-});
+Lightspeed keeps the transcript you can read. The agent keeps the conversation
+it needs to answer follow-ups, and only some agents can load it into a fresh
+process.
 
-const { run } = await client.call("session/runs/start", {
-  sessionId: session.id,
-  submissionId: "first-question",
-  source: { type: "input", items: [{ type: "text", text: "What is in this directory?" }] },
-});
+- If the agent can load the conversation, Lightspeed stops its process after
+  about a minute of idle time. The next run can take longer to start while the
+  agent loads the conversation again.
+- Otherwise, Lightspeed keeps the agent running for up to 15 minutes while
+  idle. Stopping the process ends the conversation. Restarting its environment
+  or daemon can also end it.
 
-const history = await client.call("session/events/read", {
-  sessionId: session.id,
-  after: { seq: 0 },
-  waitMs: 1000,
-});
-```
-
-Read subsequent pages using `nextCursor`. An `externalUpdatesImported`
-event carries the assistant text projected from a native message batch.
-Once the run finishes, `session/runs/read` with `session.id` and `run.id`
-returns its `outputText`. A long run can set `earlierEventsOmitted` on the
-detail view. Read the event pages for the complete transcript. To continue
-the conversation, submit another run
-with the same session ID and a fresh submission ID.
-
-Use `session/runs/cancel` to request
-cancellation and `session/runs/approvals/decide` to answer an ACP permission
-request. Approval selects the offered one-time permission. Rejection declines the
-request. An interrupted prompt reports a failed run with failure kind
-`agentInterrupted`. Inspect its transcript before submitting another run
-because the harness may already have acted.
+If the agent loses the conversation or fails to load it, queued work fails and
+the session refuses new runs with `conversationLost`. You can still read or
+close it. Start a new session and carry over any context the agent needs.
 
 ### Choose external agent settings
 
-Open **Session settings** from the session header or actions menu to see the
-saved agent overrides. Anyone who can read the session can inspect them without
-starting the harness. While the session is idle, an Operator or Owner can
-choose **Configure agent** in the **Agent** section to load the effective
-settings, edit a custom control, or release an override.
+Open **Session settings** to see saved overrides. While the session is idle,
+an Operator or Owner can choose **Configure agent** in the **Agent** section
+to see the agent's current settings and change them. Choose **Remove override**
+to let the agent manage that setting again.
 
-For a quick model or reasoning change, open the model picker in the composer.
-It shows the choices the harness advertises. A selection applies to the
-session and carries into later runs. Choose **Session settings…** in the
-picker to reach the full configuration. Opening the picker or choosing
-**Configure agent** can start the harness or restore its conversation without using a
-model turn.
+The composer's model picker shows the model and reasoning choices the agent
+offers. A selection applies to later runs in the same session. Opening the
+picker or choosing **Configure agent** can start the agent and load its
+conversation.
 
-In the SDK, call `getSessionConfigOptions(session.id)` to read the effective
-settings, explicit overrides and revision together. Each control has its own
-`id`, `currentValue` and display name. To set a value, use the exact option ID
-and choice value returned by that session. Select controls accept strings and
-boolean controls accept booleans. This example saves a model selected from
-the advertised choices.
-
-```typescript
-const { config, configRevision } = await client.getSessionConfigOptions(session.id);
-await client.putSessionConfig(session.id, {
-  expectedConfigRevision: configRevision,
-  config: { ...config, options: { ...config.options, [modelOption.id]: selectedValue } },
-});
-```
-
-Here `modelOption` is the advertised model control and `selectedValue` is one
-of its choices. Fetch the options again after a save. Changing the model can
-also change the available reasoning levels. If another editor saved first,
-reload the options and revision before retrying.
-
-`session/read` returns the saved overrides. Omitting an ID from the replacement
-releases that override and lets the harness manage the value. Its current
-selection can stay in effect. If you supplied overrides at session creation,
-the agent can report a different effective value until the first run. Lightspeed
-checks the saved choices before sending a prompt, including after restoration.
-
-If a harness accepts part of a multi-setting edit and then rejects the rest,
-the saved revision stays the same and discovery returns
-`requiresConfirmation: true`. Choose **Configure agent** in **Session settings**
-to see what the harness applied. You can reapply your saved overrides or release them and accept the
-agent's current settings before the next run. If the advertised controls exceed
-the 128 KiB settings limit, discovery reports `responseTooLarge`. An agent can
-still run with its own settings.
+If the agent only applies part of a change, return to **Configure agent** to
+see what took effect. Reapply the saved overrides or remove them to keep the
+agent's current settings before starting another run.
 
 ## Share a session with the universe
 
@@ -190,7 +136,7 @@ behavior while that run is working:
 | --- | --- |
 | Send while idle | Starts a run. |
 | Send while a run is active | Queues a separate run after the current work. Queued runs execute in order. |
-| **Cmd+Enter** on macOS, **Ctrl+Enter** elsewhere | Steers the active run with an additional instruction. |
+| **Cmd+Enter** on macOS, **Ctrl+Enter** elsewhere | Steers the active run if the agent supports steering. |
 | **Shift+Enter** | Adds a newline in the composer. |
 | **Stop run** | Requests cancellation of the active run. |
 | Cancel an item in the queued-runs bar | Removes that queued task without stopping the active one. |
@@ -204,12 +150,9 @@ In a Lightspeed session, the agent reads steering at its next model turn.
 An in-progress tool call or model response continues. A run waiting for a
 promise reads the instruction after it resumes.
 
-In an environment agent session, the composer offers steering when the
-attached adapter advertises support for sending input into its active
-prompt. The adapter decides when the agent reads it. If the prompt ends
-before delivery, the agent cannot take the instruction in that run. Press
-Enter to send a follow-up as a separate run. Enter also works with adapters
-that only accept new prompts.
+An external agent that supports steering can receive the instruction during
+its current prompt. If the agent only accepts new prompts, press Enter to
+queue the instruction as a follow-up.
 
 Cancellation stops further work and requests cancellation of active model and
 tool activities. It does not undo effects that have already happened, such as
@@ -231,8 +174,9 @@ calls later in that batch wait for the decision. See
 
 ## When a run fails
 
-A failed run reports its kind and the real message, and the session stays open, so
-you can send the next task. The kinds are:
+A failed run reports a failure kind and an explanation. You can usually
+send the next task in the same session. If an external agent loses the
+conversation, start a new session.
 
 | Kind | What happened |
 | --- | --- |
@@ -242,7 +186,9 @@ you can send the next task. The kinds are:
 | `outputTruncated` | The answer was cut off by the provider's output limit. |
 | `contentFiltered` | The provider refused the response. |
 | `limitExceeded` | The run needed another turn past **Max turns**. |
-| `internal` | Lightspeed refused something it should not have reached. Worth reporting. |
+| `internal` | Check the error message. For an external agent, it can report that the agent refused a prompt or a saved setting. |
+| `agentInterrupted` | An external agent's prompt was interrupted. Check the transcript before retrying, since the agent may already have acted. |
+| `conversationLost` | An external agent can no longer load its conversation. See [Keep the agent's conversation](#keep-the-agents-conversation). |
 
 **Max turns** under the model setup's run controls limits the turns a run may start. It
 is unset by default, so a run can take as long as it needs. A set limit counts every
@@ -251,12 +197,17 @@ turn, including recovery turns and turns delivering steering.
 ## If a session's workflow stops
 
 A banner saying the session's workflow has stopped means its history is intact but
-nothing is running it, so new messages fail. An Operator or Owner can choose
-**Restart**. A run that was in progress fails, with a message saying so, rather than
-repeat work it may already have done. A run waiting on an approval or a result keeps
-waiting, and queued runs start afterwards. See
+new messages fail until the workflow restarts. In a Lightspeed session, an
+Operator or Owner can choose **Restart**. A run that was in progress fails
+so it doesn't repeat work it may already have done. A run waiting on an
+approval or a result keeps waiting, and queued runs start afterwards. See
 [Restart a stopped session](../deployment/upgrades-and-recovery.md#restart-a-stopped-session)
 for what a restart cannot recover.
+
+To restart a stopped external session, use
+`lightspeed session restart "<session-id>"` or `session/restart`. The active
+run fails and any pending permissions expire. Queued runs can resume if the
+agent [can load its conversation](#keep-the-agents-conversation).
 
 ## Inspect what happened
 
@@ -269,6 +220,10 @@ file to verify the change.
 Images and documents appear as thumbnails and document links beside the
 message or tool result that supplied them. Click one to open it at full size.
 The agent can also reference those items inline in its answer.
+
+The transcript can show a reply or reasoning as the agent writes it, and
+tool output as it arrives from an external agent. The finished entry
+replaces this preview.
 
 When a run finishes, its thinking, tool calls, and interim notes fold behind
 one strip that names the outcome and number of tool calls; the final reply
@@ -364,7 +319,7 @@ Metadata is a descriptive map, for example `project=acorn` and
 `purpose=release-review`. It does not grant access or instruct the model.
 In a Lightspeed session, open **Session settings** to inspect metadata, custom
 instructions, model configuration, and attached resources. Viewers and
-Contributors can expand sections in the read-only form. For an environment
+Contributors can expand sections in the read-only form. For an external
 agent, see [Choose external agent settings](#choose-external-agent-settings).
 
 Operators and Owners can edit the setup and choose **Apply setup**. Changes to
@@ -372,8 +327,8 @@ the agent's working setup require an open session with no active or queued
 runs. The composer's per-message model and reasoning choices, including saving
 a model choice as the session default, also require an Operator or Owner.
 
-A Lightspeed session keeps its configured provider identity and API kind for its entire
-lifetime, including before its first run. You can switch to any model within
+A Lightspeed session keeps its provider and API kind for its entire lifetime,
+including before its first run. You can switch to any model within
 that route, such as between OpenAI models, and switch back later. Changing
 provider or API kind requires a new session because conversation context may
 contain provider-native opaque data. If a provider refuses a particular switch, the
@@ -427,21 +382,20 @@ lightspeed chat --session "<session-id>"
 For other CLI connections and credential options, see
 [Use Lightspeed from the terminal](cli.md).
 
-Without model flags, `lightspeed chat` uses the profile model or universe default for a new
-session and the stored model when opening an existing session. To choose a
-route for a new session, supply `--provider`, `--api-kind`, and `--model`
-together. When reopening a session, these flags may select another model
-only within that session's existing provider and API kind.
+For a Lightspeed session, `lightspeed chat` uses the profile model or
+universe default for a new session and the stored model for an existing one.
+To choose a route for a new session, supply `--provider`, `--api-kind`, and
+`--model` together. When reopening a Lightspeed session, those flags can select
+another model within the session's existing provider and API kind.
 
-Inside the terminal interface, `/model` selects a model for subsequent runs;
-`/provider` shows discovery but cannot change the session's provider. Switching
-sessions with `/sessions` discards the previous session's model override and
-uses the selected session's stored model. `/refresh` retries failed transcript
-reads; incomplete transcripts are reported as errors, including in one-shot
-and JSON output.
+In a Lightspeed session, `/model` selects a model for later runs and
+`/provider` shows the available providers. Switching sessions with `/sessions`
+discards the previous session's model override. `/refresh` retries failed
+transcript reads. Incomplete transcripts are reported as errors, including
+in one-shot and JSON output.
 
-Inside the terminal interface, `/help` lists commands. `/steer` sends an
-instruction to the active run, and `/approve` or `/reject` decides a pending
+Inside the terminal interface, `/help` lists commands. Use `/steer` when the
+agent supports steering. `/approve` or `/reject` decides a pending
 approval by ID. `/interrupt` cancels the newest queued run first, or the active
 run when no queued run exists. `/quit` exits the interface and leaves the
 session available to reopen.
@@ -478,7 +432,11 @@ it with the same ID rather than a new one.
 Leaving a browser tab or quitting the CLI has no effect on session lifecycle.
 **Close session** is a separate, permanent action: a closed session cannot
 accept more work or be reopened. Its retained history is still inspectable.
-**Force close session** also cancels outstanding work, including queued runs.
+**Force close session** also cancels outstanding work, including queued runs,
+and works even when the session's workflow has stopped. When you close an
+external session, Lightspeed asks the daemon to stop the agent. If the daemon
+is unreachable, the process can run until its
+[lease expires](../reference/environment-protocol.md#instance-lifetime).
 A session whose setup fails when you create it leaves nothing live: an ID the server
 chose is closed, and retrying an ID you chose reports the error again.
 
@@ -521,12 +479,13 @@ the [bot conversation](bots-and-triggers.md) or connected chat for normal work.
 
 | Symptom | What to check |
 | --- | --- |
-| A message is waiting while the agent works | It may be a queued run. Use steering for an instruction intended for the current task. |
-| Steering has no immediate visible effect | The current model call or tool batch must finish before the next model turn can consume it. |
+| A message is waiting while the agent works | It may be a queued run. If the agent supports steering, use it for an instruction intended for the current task. |
+| Steering has no immediate visible effect | A Lightspeed session reads steering on its next model turn. An external agent decides when it reads steering during its prompt. |
 | Work starts again after stopping | Check for other queued runs. Stopping one run leaves those tasks in place. |
 | Setup changes are refused | Confirm you have an Operator or Owner role. Wait for active work to finish and drain or cancel queued runs. Reload settings if another editor changed them. |
 | A finished child or closed conversation is missing | Under **Filter sessions → Include**, select **Closed sessions** and **Sub-agent sessions**, or follow the child link from the parent transcript. |
 | The agent lost a detail from much earlier | Inspect the retained history and restate the needed fact or point it to the source file. The current model context can be smaller than the transcript. |
 | A banner says the workflow has stopped | [Restart the session](#if-a-sessions-workflow-stops) if you want to continue it. |
 | A run fails with a message about too many context entries | Enable compaction or request one. The session is at its [entry limit](#manage-long-conversations). |
-| Your first message after a long idle takes a while to start | The session may be compacting before the run. |
+| Your first message after a long idle takes a while to start | The session may be compacting before the run. An external agent may be loading its conversation in a fresh process. |
+| An external session refuses new runs with `conversationLost` | [Start a fresh conversation](#keep-the-agents-conversation) and carry over any context the agent needs. |

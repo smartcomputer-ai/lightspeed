@@ -39,7 +39,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
     "method": "session/start",
     "group": "session",
     "summary": "Start a session",
-    "description": "Creates a session, unshared unless access says universe, with optional config, profile and immutable integration. Explicit values override profile metadata and retention; the default environment attachment becomes active. Retrying an id returns it and restarts a stopped execution from its log, unless integrated. Failed setup closes a server-allocated id.",
+    "description": "Creates a Lightspeed session by default. Set engine to select an agent advertised by an environment. Sessions start unshared unless access.visibility is universe. For Lightspeed sessions, explicit metadata and retention override profile values, and the default environment attachment becomes active. Retrying with the same ID returns the existing session and restarts a stopped execution unless the session has a lifecycle integration. Failed Lightspeed setup closes a server-allocated ID.",
     "paramsType": "SessionStartParams",
     "resultType": "SessionStartResponse",
     "inputSchema": {
@@ -1478,7 +1478,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
     "method": "session/config/put",
     "group": "session",
     "summary": "Replace session configuration",
-    "description": "Replaces the idle session's config. Pass expectedConfigRevision to guard edits. Identical puts preserve the revision. In core, omitted features are revoked, an omitted model is preserved, and new MCP attachments must be usable. Removing an external option releases its override; the harness may retain its current value.",
+    "description": "Replaces the idle session's config. Pass expectedConfigRevision to guard edits. Identical writes preserve the revision. For a Lightspeed session, omitting the model keeps the current model. Any omitted features are revoked, and new MCP attachments must be usable. Removing an external option releases its override. The agent may keep its current value.",
     "paramsType": "SessionConfigPutParams",
     "resultType": "SessionConfigPutResponse",
     "inputSchema": {
@@ -3689,7 +3689,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
     "method": "session/runs/approvals/decide",
     "group": "session",
     "summary": "Decide pending run approvals",
-    "description": "Approves or rejects pending MCP tool calls on the named active run. Valid decisions apply independently; the run resumes only after every pending approval has a decision. A decision whose wait runs out reports status pending and can still apply.",
+    "description": "Approves or rejects MCP tool calls or external agent permission requests on the named active run. Valid decisions apply independently. A Lightspeed run resumes once every pending approval has a decision. A decision whose wait runs out reports status pending and can still apply.",
     "paramsType": "RunApprovalsDecideParams",
     "resultType": "RunApprovalsDecideResponse",
     "inputSchema": {
@@ -3751,7 +3751,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
     "method": "session/runs/steer",
     "group": "session",
     "summary": "Steer the active run",
-    "description": "Injects input into the named active run at its next turn boundary, without interrupting the current turn. A parked run holds it without waking. External agents must support steering. Rejected for queued, cancelling, or finished runs. Supply submissionId so a retry lands once; a wait that runs out fails with operationPending and can still land.",
+    "description": "A Lightspeed run receives steering at its next turn boundary. A parked run holds the instruction until it resumes. An external agent that supports steering can receive text during its active prompt. Queued, cancelling, and finished runs reject steering. Retry with the same submissionId. If the request returns operationPending, the instruction may still arrive.",
     "paramsType": "RunSteerParams",
     "resultType": "RunSteerResponse",
     "inputSchema": {

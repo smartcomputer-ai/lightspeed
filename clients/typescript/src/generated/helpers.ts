@@ -187,7 +187,7 @@ export abstract class LightspeedHelpers {
   /**
    * Start a session
    *
-   * Creates a session, unshared unless access says universe, with optional config, profile and immutable integration. Explicit values override profile metadata and retention; the default environment attachment becomes active. Retrying an id returns it and restarts a stopped execution from its log, unless integrated. Failed setup closes a server-allocated id.
+   * Creates a Lightspeed session by default. Set engine to select an agent advertised by an environment. Sessions start unshared unless access.visibility is universe. For Lightspeed sessions, explicit metadata and retention override profile values, and the default environment attachment becomes active. Retrying with the same ID returns the existing session and restarts a stopped execution unless the session has a lifecycle integration. Failed Lightspeed setup closes a server-allocated ID.
    */
   startSession(options: Api.SessionStartParams & CallOptions = {}): Promise<Api.SessionStartResponse> {
     return this.invoke("session/start", {  }, options);
@@ -241,7 +241,7 @@ export abstract class LightspeedHelpers {
   /**
    * Replace session configuration
    *
-   * Replaces the idle session's config. Pass expectedConfigRevision to guard edits. Identical puts preserve the revision. In core, omitted features are revoked, an omitted model is preserved, and new MCP attachments must be usable. Removing an external option releases its override; the harness may retain its current value.
+   * Replaces the idle session's config. Pass expectedConfigRevision to guard edits. Identical writes preserve the revision. For a Lightspeed session, omitting the model keeps the current model. Any omitted features are revoked, and new MCP attachments must be usable. Removing an external option releases its override. The agent may keep its current value.
    */
   putSessionConfig(sessionId: Api.SessionConfigPutParams["sessionId"], options: Omit<Api.SessionConfigPutParams, "sessionId"> & CallOptions): Promise<Api.SessionConfigPutResponse> {
     return this.invoke("session/config/put", { sessionId }, options);
@@ -313,7 +313,7 @@ export abstract class LightspeedHelpers {
   /**
    * Decide pending run approvals
    *
-   * Approves or rejects pending MCP tool calls on the named active run. Valid decisions apply independently; the run resumes only after every pending approval has a decision. A decision whose wait runs out reports status pending and can still apply.
+   * Approves or rejects MCP tool calls or external agent permission requests on the named active run. Valid decisions apply independently. A Lightspeed run resumes once every pending approval has a decision. A decision whose wait runs out reports status pending and can still apply.
    */
   decideApprovals(sessionId: Api.RunApprovalsDecideParams["sessionId"], runId: Api.RunApprovalsDecideParams["runId"], options: Omit<Api.RunApprovalsDecideParams, "sessionId" | "runId"> & CallOptions): Promise<Api.RunApprovalsDecideResponse> {
     return this.invoke("session/runs/approvals/decide", { sessionId, runId }, options);

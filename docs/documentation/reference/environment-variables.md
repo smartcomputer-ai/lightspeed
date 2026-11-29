@@ -530,6 +530,7 @@ fixtures. Ordinary unit tests do not require them.
 | --- | --- |
 | `LIGHTSPEED_TEST_POSTGRES_URL` | PostgreSQL URL for Rust live store/runtime tests and the development fallback. |
 | `LIGHTSPEED_TEST_ENVD_BINARY` | Absolute path to the extracted Windows envd executable, set by release acceptance. Windows live fixtures otherwise use Cargo's built executable; an invalid override fails the tests. |
+| `LIGHTSPEED_TEST_ACP_ARGV` | Required by the [installed ACP adapter tests](../development/testing-and-evaluation.md#test-acp-sessions). Set it to the command and arguments for an authenticated adapter as a JSON array, for example `["opencode","acp"]`. |
 | `LIGHTSPEED_PLATFORM_MIGRATION_TEST_URL` | Scratch PostgreSQL URL used by the Platform empty-install and upgrade migration test. |
 | `LIGHTSPEED_OPENAI_MODEL` | First-choice model override in hosted runtime live tests. |
 | `OPENAI_LIVE_MODEL` | Shared fallback model for OpenAI live suites. |

@@ -4,11 +4,11 @@ An agent can split a task into work for specialists, or send an event to
 another bot with its own ongoing job. Lightspeed provides separate mechanisms
 for those relationships because they have different ownership and lifetimes.
 
-A **sub-agent** is a child session the parent can return to for more work.
-Each assignment has its own run and result. The child keeps its
-conversation between assignments. **Bot federation** sends a
-durable event to an independently configured bot in the same universe. That
-bot owns its inbox, routing, conversations, and future work.
+A **sub-agent** is a child session. The parent can give the same child another
+assignment and build on the earlier conversation. Each assignment has its own
+run and result. **Bot federation** sends a durable event to an independently
+configured bot in the same universe. That bot owns its inbox, routing,
+conversations, and future work.
 
 | Need | Use |
 | --- | --- |
@@ -31,11 +31,10 @@ It should have a clear description and its own read-only attachment to the
 `release-notes` workspace at `/workspace`.
 
 Open the parent `release-editor` profile and enable **Sub-agents**. In
-**Lightspeed profiles**, select `release-reviewer`. Optional limits are hidden by default;
-choose **Customize limits** to edit them. Set small limits for this task, for
-example **Max depth** `1`, **Max concurrent** `2`, and
-**Run timeout (ms)** `300000`. Save and start a new session from the parent
-profile, or apply it to an existing idle session.
+**Lightspeed profiles**, select `release-reviewer`. Under **Customize limits**,
+set small limits for this task, for example **Max depth** `1`, **Max concurrent**
+`2`, and **Run timeout (ms)** `300000`. Save and start a new session from the
+parent profile, or apply it to an existing idle session.
 
 Ask the parent:
 
@@ -53,28 +52,28 @@ both profiles attach the same workspace, so both agents can read
 the files without copying them into the child conversation.
 
 Inspect the parent's tool activity and follow the **Sub-agents** link to the
-child transcript. The reviewer’s run shows its reads and its findings. To
+child transcript. The reviewer's run shows its reads and its findings. To
 find the reviewer again in the session list, open **Filter sessions → Include**
 and select **Sub-agent sessions**. Include **Closed sessions** to see children
 whose sessions have since closed.
 
 ## Understand the child boundary
 
-A native child runs with the selected profile's full grants. Allowing a profile
-that can write to a database delegates that authority even if the parent
-cannot call the database tool directly. Review the child profile as part of
-the parent's access design.
+A child started from a Lightspeed profile runs with that profile's full
+grants. Allowing a profile that can write to a database delegates that
+authority even if the parent cannot call the database tool directly.
 
-To delegate to Codex, Claude or another ACP agent, attach its environment to
-the parent with **Exec** or **Jobs** access, enable **Sub-agents**, and turn
-on **Allow agents from attached environments**. The switch defaults off.
-You can leave **Lightspeed profiles** empty. The parent discovers the agents
-advertised by each eligible attachment, including machines other than its
-active environment. The daemon owns each agent's launch definition.
+To delegate to an [environment agent](sessions-and-runs.md#run-an-installed-agent-on-an-environment)
+such as Codex or Claude, attach its environment to the parent with **Exec**
+or **Jobs** access, enable **Sub-agents**, and turn on **Allow agents from
+attached environments**. The switch defaults off. You can leave **Lightspeed
+profiles** empty. The parent discovers the agents advertised by each eligible
+attachment, including machines other than its active environment. An agent
+runs with the credentials configured for it on that environment.
 
-Attaching the same live workspace lets both agents see the same files. Give
-a reviewer **Read only** access, or use a snapshot when it must review a fixed
-version while another agent continues editing.
+Attach the same live workspace to both Lightspeed profiles to share files.
+Give a reviewer **Read only** access, or use a snapshot when it must review
+a fixed version while another agent continues editing.
 
 The child can use its own attached machine or share its parent's. The child
 profile's **Inherit parent environment**
@@ -83,19 +82,18 @@ with the child attachment's chosen access. If the parent has no active
 machine, that attachment is omitted. Sharing a machine shares its filesystem
 and process credentials. See [Environments](../environments/overview.md).
 
-A sub-agent spawned by a bot does not become another bot. It gets its profile
-and brief, without the parent's bot history, inbox, or controller-specific
-tools.
+A sub-agent created by a bot starts with its own conversation and a brief.
+The bot keeps its history, inbox, and controller tools.
 
 ## Join a result or use a promise
 
-The parent uses `agent_run` for a result returned with the tool call. Several
-calls in the same model turn can run concurrently and return together.
-For work that can proceed alongside other parent activity, `agent_delegate`
-immediately returns the child session ID and a promise for that assignment.
+The parent uses `agent_run` when it needs a result before moving on. Several
+calls in the same model turn can run concurrently and return together. When
+work can proceed in the background, `agent_delegate` immediately returns the
+child session ID and a promise the parent can await later.
 
-Both tools accept the same arguments. To start a native reviewer, the parent
-supplies the profile ID and the brief.
+Both tools accept the same arguments. To start the Lightspeed reviewer,
+the parent supplies the profile ID and the brief.
 
 ```json
 {
@@ -105,20 +103,8 @@ supplies the profile ID and the brief.
 }
 ```
 
-For an environment reviewer, the catalog supplies the environment and agent IDs.
-This pair identifies the target even when two environments both advertise Codex.
-
-```json
-{
-  "environment_agent": {"environment_id": "dev", "agent_id": "codex"},
-  "input": "Review the rollback path in the migration."
-}
-```
-
-On a later turn the parent uses the same `child_session_id` to continue the
-review. Detaching that environment, lowering its access below **Exec**, or
-turning off the switch blocks further assignments to the child. Its transcript
-remains available.
+For an environment reviewer, replace `agent` with an `environment_agent`
+object containing the catalog's `environment_id` and `agent_id`.
 
 For an asynchronous review, the parent passes the returned promise ID to `await`.
 
@@ -139,10 +125,10 @@ Pending delegated work normally belongs to the parent run and is canceled when
 that run ends. `detach` allows an assignment to continue across parent runs.
 Closing the parent session closes its children.
 
-The result includes a status such as `completed`, `failed`, `cancelled`, or
-`deadline`, plus output or error information and the child session ID. Check
-the status before treating the output as a completed review. Images and
-documents referenced in the child's answer can also pass back to the parent.
+The result includes the child session ID, the assignment's status, and its
+output or error. Check the status before treating the output as a completed
+review. Images and documents referenced in the answer can also pass back to
+the parent.
 
 To ask the same reviewer to check a fix, pass its `session_id` as
 `child_session_id` to either tool. The parent can find the ID in the original
@@ -155,27 +141,26 @@ result or its sub-agent catalog on a later run.
 }
 ```
 
-A native session can call `agent_list({})` to find reachable sessions and
-their current activity, including siblings created during its run. The catalog
-also lists the open sessions visible at its last refresh. Use the returned
-session ID to send a note to a direct child or sibling, or use `parent` to
-address your parent.
+An environment child can take a follow-up while the parent still has **Exec**
+or **Jobs** access to its environment and **Allow agents from attached
+environments** is on. The same
+[conversation rules](sessions-and-runs.md#keep-the-agents-conversation) apply
+between assignments as in any external session.
 
-```json
-{
-  "to": "agent_…",
-  "text": "The rollback test also needs an empty table."
-}
-```
+When the parent no longer needs the reviewer, it passes the same
+`child_session_id` to `agent_close`. The tool closes a direct child and its
+descendants. Await or cancel the child's outstanding assignments before
+closing it. The transcript stays readable.
 
-`agent_message` records the note without starting a run. Its receipt gives
-the recipient ID and delivery timing. A native recipient reads the note at
-its next model step. An external recipient gets it with its next explicitly
-started prompt. A note received during an ACP prompt waits for the next prompt.
-If the brief leaves too little room, remaining notes wait for a later prompt.
-The transcript reports deferred notes and notes that exceed the driver's limit.
-A parent waiting in `agent_run` waits for the assignment to finish, then sees
-the note and any user steering. The parent chooses what to pass on.
+A Lightspeed session can call `agent_list` to find related sessions and see
+which are working. For example, the reviewer can use `agent_message` with
+`to` set to `parent` to flag a problem before its review is finished. It can
+also address a sibling or a direct child by session ID.
+
+Sending a note leaves the recipient's current work in place. A Lightspeed
+session sees it at the next model step, so a parent waiting in `agent_run`
+sees it after the assignment finishes. An external session queues the note
+for its next explicitly started prompt.
 
 ## Return file attachments
 
@@ -201,24 +186,14 @@ for creating references and capturing outputs from a machine.
 
 ## Bound the delegation tree
 
-The default limits are depth `2` and `8` sub-agents running at once. A child has no time limit unless you set **Run timeout**, which
-takes any positive number of milliseconds. Configure smaller values when a task
-should be quick and shallow. An outage of the store or Temporal lasting over 15
-minutes while a delegation is being prepared or resolved fails it rather than
-waiting it out, and the parent's call reports why.
+The defaults allow a depth of `2` and up to `8` outstanding assignments
+across the delegation tree. **Max concurrent** counts queued follow-ups as
+well as active runs. An idle child uses no slot, and a finished assignment
+frees one. At the limit, the parent must wait for a slot to submit more work.
 
-While a child runs, its delegation checks every 15 minutes whether the child's
-session workflow has stopped. If it has, the assignment fails and the parent
-receives the reason. An inconclusive check is retried at the next interval.
-
-These limits apply across the root's delegation tree. **Max concurrent** counts
-outstanding assignments. Each finished assignment frees a slot. An idle
-reviewer consumes none. A child that is already working can queue an accepted
-follow-up. If the tree has reached its limit, the parent must wait for a slot
-before submitting more work.
-Further delegation can narrow the inherited limits but cannot widen them, so a
-run timeout set anywhere above a child applies to it, and the shorter of two
-timeouts wins.
+Set **Run timeout (ms)** when a child should finish within a fixed time. It
+has no time limit by default. Further delegation can narrow the inherited
+limits, so a child uses the shortest timeout set anywhere above it.
 
 The child records its profile revision, parent, and root, so its execution can
 be inspected against the setup it received. Changing the saved profile does
@@ -298,9 +273,11 @@ its neighbors.
 
 | Symptom | What to check |
 | --- | --- |
-| The parent cannot find a specialist | Add the named profile to **Sub-agents → Agents** and give it a useful description. |
+| The parent cannot find a specialist | Add the named profile to **Sub-agents → Lightspeed profiles** and give it a useful description. |
 | The child cannot read the parent's files | Link the workspace in the child profile; the brief alone grants no access. |
 | A delegation is refused | Check that the parent still has the delegate grant, then check depth and outstanding assignments across the tree. |
 | An assignment is canceled when the parent run ends | Await the promise before finishing the parent run, or detach it to continue across runs. |
+| `agent_close` is refused | Await or cancel the child's outstanding assignments first. |
+| A follow-up to an environment child fails because its conversation was lost | Its agent could not restore the conversation. Delegate to a new child and close the old one. |
 | A bot is absent from the federation directory | Check sending permission, target state, and the recipient's enabled inbox allowlist. |
 | A send succeeded but there is no answer | Admission and completion are separate. Inspect receiver delivery, outcome, pause/budget state, and requested-reply limits. |

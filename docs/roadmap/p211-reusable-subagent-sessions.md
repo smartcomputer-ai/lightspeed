@@ -1,8 +1,9 @@
 # P211 — Reusable sub-agent sessions
 
-**Status** — Reusable native and external child sessions, sibling discovery and
-passive note delivery verified on the feature branch. Environment delegation
-uses the advertised agents on executable attachments.
+**Status** — Implemented and verified on the feature branch. Parents can reuse
+and close native or external children. Native sessions can discover siblings
+and send notes to related sessions. Open questions are listed under
+[Follow-up work](#follow-up-work).
 
 ## Same reviewer on a later turn
 
@@ -23,57 +24,39 @@ Sub-agents created internally by a harness belong to that harness.
   allowed native `agent` profile or an advertised `environment_agent` pair
   creates a fresh child. A `child_session_id` continues an
   existing direct child. Two reviewers of the same profile have distinct IDs.
-  Pin the child's engine and environment at creation. Check ownership, current
-  delegation grants and work limits again on every follow-up.
+  The child's engine and environment are fixed at creation. The runtime checks
+  ownership, current delegation grants, and work limits on each follow-up.
 - `agent_run` returns the assignment's terminal outcome. `agent_delegate` gives
   the parent a child ID and a promise at acceptance. A fresh child accepts
   follow-ups once its session opens. Awaiting the promise returns that
-  assignment's outcome, including setup failures. A wait timeout leaves the work running.
-  An intermediate finding never settles an assignment.
-- Expose reusable children with their IDs and labels when a parent starts a
-  later run, including after context compaction. Submission retries must reuse
-  the same assignment. Separate follow-up submissions to a busy child are
-  queued under ordinary session run admission.
+  assignment's outcome, including setup failures. A wait timeout leaves the
+  work running. An intermediate finding never settles an assignment.
+- The parent sees reusable children and their IDs on a later run, including
+  after context compaction. A retry reuses the same assignment. A distinct
+  follow-up to a busy child queues under ordinary session admission.
 - Completing or cancelling one assignment leaves its child available for
   another. Cancellation targets the specific child run. Parent closure retires
-  its owned children. Retain transcripts under the existing retention policy.
-  Charge concurrency against outstanding assignments across the tree. Idle
-  conversations consume no work slots. Keep the existing depth and time limits.
+  its owned children. `agent_close({child_session_id})`, installed with the
+  delegation grant, retires one direct child and its descendants. It refuses
+  while that child has an outstanding assignment and succeeds again for a
+  closed child. Transcripts follow the existing retention policy. The tree's
+  concurrency limit counts outstanding assignments of open children, including
+  queued work. Idle and closed conversations consume no slots.
 - With `allowEnvironmentAgents` enabled, the parent can delegate to advertised
   agents on every attached environment with `exec` or `jobs` access. The switch
   defaults off. A launch specifies `environment_id` and `agent_id`. The working
   directory comes from the attachment or the daemon default. Changes to the
-  active environment leave the child bound to its original machine. Recovery
-  must preserve the native conversation binding or report that the conversation
-  cannot resume.
+  active environment leave the child bound to its original machine.
 
 ## External session configuration
 
-The session list identifies external sessions by their environment agent.
-The universe's **External sessions** switch defaults off and controls
-creation from the web session dialog. Existing sessions remain accessible.
-Native sessions can delegate to environment agents under their own
-`allowEnvironmentAgents` grant.
-
-Native and external sessions use the same start, read and configuration
-replacement operations. An external session stores explicit overrides by
-harness option ID. A settings read prepares the ACP conversation on demand and
-returns the current catalog of select and boolean controls alongside the saved
-overrides and their revision. A regular session read is independent of the
-agent process. Options belong to the individual conversation, including when
-the session is a delegated child. A parent delegates work under its existing
-grant. Users with configuration access can edit the child's settings while idle.
-
-The Session settings dialog shows the saved overrides to readers. Operators
-can choose Configure agent to discover live controls. The composer provides
-shortcuts for the advertised model and reasoning controls. Both surfaces
-update the same session configuration and use its revision to guard writes.
-
-ACP returns a full options snapshot after each change. The workflow checks
-the harness's effective selections before accepting a replacement, and checks
-saved overrides before dispatching a prompt after restoration. Harnesses own
-their model IDs, custom controls and defaults. Clearing an override gives
-control of its value back to the harness.
+External settings belong to the individual conversation, including for a
+delegated child. A regular session read returns stored overrides without
+contacting the agent. Discovering the agent's current options can start its
+process or restore the conversation. The workflow checks the agent's effective
+selections before saving overrides and again before sending a prompt after
+restoration. Users with configuration access can edit an idle child's
+[agent settings](../documentation/using-lightspeed/sessions-and-runs.md#choose-external-agent-settings).
 
 ## Storage and recovery
 
@@ -89,9 +72,9 @@ Releasing the slot leaves a record so a late activity cannot reserve it again.
 Run admission checks that record when it appends the run. The workflow can
 therefore retry after a crash, or cancel a queued assignment, without starting
 an extra run. A workflow rollover keeps the same child and assignment.
-A parent close walks its owned descendants
-and reports any close failure. Retrying the close resumes the sweep, including
-through parents that have already closed.
+The tree's count skips closed children, so closing a child frees any slot its
+delegation workflow left behind. Closing a parent walks its descendants and
+reports close failures. A retry resumes the walk through already closed parents.
 
 ## Messages and questions
 
@@ -100,13 +83,6 @@ with `parent`, or an open direct child or sibling by session ID. For siblings,
 the gateway checks both pinned delegate bindings against the shared parent's
 current grant. Only parents assign work or cancel an assignment. User steering
 stays in the addressed parent run, including while it waits in `agent_run`.
-
-Users can also steer a run directly from its external session. The ACP
-driver negotiates active-prompt steering with each new adapter process.
-The workflow targets the current prompt and records an accepted instruction
-in the session transcript after the adapter acknowledges delivery. A late
-instruction cannot start another run. Enter in the composer queues a
-separate run on every adapter.
 
 The agent catalog lists stable session IDs, labels, delegates and relationships
 in ID order. It omits closed sessions on refresh. Native leaves also receive
@@ -135,55 +111,36 @@ sessions publish `externalAgentMessageAccepted` when they record the note, so
 the transcript can show who sent it before the harness receives it. Their
 internal agents belong to the harness.
 
-For user questions, explore showing the originating child in the root UI and
-letting the user answer there. A terminal answer containing a question can
-already be followed by a new assignment once the session is reusable. A
-blocking input request needs a correlated reply to the live interaction.
-Permission decisions retain their authorization policy.
-
 ## Delivery and verification
 
-- [x] Introduce durable child identity, follow-up targeting and discovery for
-  native children.
-- [x] Account for concurrent assignments and release their slots on all terminal
-  paths. Exercise cancellation, parent close and recovery.
-- [x] Discover advertised agents on executable attachments when the parent
-  enables environment delegation. Keep agent identities distinct across
-  environments and check the current grant again for follow-up assignments.
-- [x] Verify two distinct parent runs address the same child, with one result
-  per assignment, against native and external children. Verify refusal of
-  foreign children and revoked grants, and reuse after idle process retirement.
-- [x] Exercise two-way native messages while a parent is waiting in
-  `agent_run`. The child sends a finding and keeps working. The user steers
-  the parent. After the child finishes, the parent sends the part it chooses.
-  The idle child sees that note on its next run.
-- [x] Verify concurrent sends, retried acknowledgements and receipts after
-  compaction. Check that an intervening note appears after its tool result
-  in OpenAI Responses, Chat Completions and Anthropic Messages requests.
-- [x] Verify a native leaf can discover an external sibling and send a note
-  while that sibling has an ACP prompt in flight. The next explicit prompt
-  received that note and an idle note once each. A subsequent prompt received
-  neither. The external harness started only the five requested runs.
-- [x] Verify that activity changes appear in `agent_list` and preserve the
-  published catalog. Check grant revocation, stable pagination, profile
-  revision changes and recovery after an environment connection failure.
+Live tests with Temporal, PostgreSQL, and envd reused the same child across
+parent runs. The native child produced separate results for two follow-ups
+submitted together. The scripted ACP reviewer recovered its earlier brief
+after idle process retirement. In a credentialed trial, Codex recalled a
+migration ID from its first assignment. Detaching its environment blocked the
+next assignment. Tests also covered grant revocation and foreign children.
 
-Live tests used Temporal, PostgreSQL and envd. The native test found the child
-from a later parent run, read its earlier answer and submitted two more briefs
-together. Both produced distinct results on the same child. The external
-test used a scripted ACP reviewer that stored its first brief on disk. After
-observed process retirement, a later parent run found the child and its new
-process loaded the original conversation and returned the earlier brief.
+Messaging tests covered concurrent sends, retry receipts after compaction,
+and note ordering after tool results for OpenAI Responses, Chat Completions,
+and Anthropic Messages. A native sibling's note sent during an ACP prompt
+arrived once with the recipient's next requested prompt. Directory tests
+covered activity changes, pagination, profile revisions, and reconnects.
 
-A credentialed trial with the installed Codex ACP adapter used a scripted
-native parent with no native profiles and no active environment. It selected
-the advertised target from the catalog, assigned a review, then reused the
-same child on a later turn. Codex recalled the migration ID from the first
-review. Detaching the environment rejected the next assignment, and the child
-transcript still contained exactly two runs.
+Lifecycle tests covered cancellation and closing a child and its descendants.
+A store test verified that a closed child frees a slot left by a terminated
+delegation workflow.
 
 This cut requires database migration `010_session_subagent_delegations.sql`. It uses
 the branch's existing environment protocol version 6.
+
+## Follow-up work
+
+- `agent_close` refuses an open child whose terminated delegation workflow left
+  an assignment unreleased. Force closing the child frees the slot.
+- Revisit the scope of `agent_message` and how users answer permission requests
+  from unattended external children. A question in a terminal answer can be
+  addressed with a follow-up assignment. A blocking request needs a reply tied
+  to the live interaction and the existing authorization policy.
 
 The previous [delegation design](archive/p134-subagents.md) documents the
 one-shot workflow and promise model. The [external harness design](archive/p185-external-harness-sessions.md)

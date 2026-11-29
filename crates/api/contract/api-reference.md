@@ -66,7 +66,7 @@ Reads bytes at a path in the current workspace head.
 
 **Start a session**
 
-Creates a session, unshared unless access says universe, with optional config, profile and immutable integration. Explicit values override profile metadata and retention; the default environment attachment becomes active. Retrying an id returns it and restarts a stopped execution from its log, unless integrated. Failed setup closes a server-allocated id.
+Creates a Lightspeed session by default. Set engine to select an agent advertised by an environment. Sessions start unshared unless access.visibility is universe. For Lightspeed sessions, explicit metadata and retention override profile values, and the default environment attachment becomes active. Retrying with the same ID returns the existing session and restarts a stopped execution unless the session has a lifecycle integration. Failed Lightspeed setup closes a server-allocated ID.
 
 - HTTP: `POST /api/v1/universes/{universe}/sessions`
 - Success: `200`
@@ -128,7 +128,7 @@ Returns the harness's current settings and this session's saved overrides. May w
 
 **Replace session configuration**
 
-Replaces the idle session's config. Pass expectedConfigRevision to guard edits. Identical puts preserve the revision. In core, omitted features are revoked, an omitted model is preserved, and new MCP attachments must be usable. Removing an external option releases its override; the harness may retain its current value.
+Replaces the idle session's config. Pass expectedConfigRevision to guard edits. Identical writes preserve the revision. For a Lightspeed session, omitting the model keeps the current model. Any omitted features are revoked, and new MCP attachments must be usable. Removing an external option releases its override. The agent may keep its current value.
 
 - HTTP: `PUT /api/v1/universes/{universe}/sessions/{sessionId}/config`
 - Success: `200`
@@ -256,7 +256,7 @@ Moves an unshared root session to universe visibility, one way; its delegated ch
 
 **Follow one session transcript**
 
-Requires Accept: text/event-stream. A connection starts with no drafts. Each update frame has consecutive durable events after the given sequence, then the draft changes at its cursor; apply both before rendering. A frame that commits a draft drops it. On disconnect, reconnect after the last applied sequence and drop drafts. Streams rotate after 15 minutes.
+Requires Accept: text/event-stream. Apply durable events and then draft changes before rendering. A frame that commits an item removes its draft. On disconnect, reconnect after the last applied sequence and rebuild drafts from the new stream. Streams rotate after 15 minutes.
 
 - HTTP: `GET /api/v1/universes/{universe}/sessions/{sessionId}/follow`
 - Success: `200`
@@ -417,7 +417,7 @@ Requests cancellation of the named queued or active run and returns its summary;
 
 **Decide pending run approvals**
 
-Approves or rejects pending MCP tool calls on the named active run. Valid decisions apply independently; the run resumes only after every pending approval has a decision. A decision whose wait runs out reports status pending and can still apply.
+Approves or rejects MCP tool calls or external agent permission requests on the named active run. Valid decisions apply independently. A Lightspeed run resumes once every pending approval has a decision. A decision whose wait runs out reports status pending and can still apply.
 
 - HTTP: `POST /api/v1/universes/{universe}/sessions/{sessionId}/runs/{runId}/approvals/decide`
 - Success: `200`
@@ -433,7 +433,7 @@ Approves or rejects pending MCP tool calls on the named active run. Valid decisi
 
 **Steer the active run**
 
-Injects input into the named active run at its next turn boundary, without interrupting the current turn. A parked run holds it without waking. External agents must support steering. Rejected for queued, cancelling, or finished runs. Supply submissionId so a retry lands once; a wait that runs out fails with operationPending and can still land.
+A Lightspeed run receives steering at its next turn boundary. A parked run holds the instruction until it resumes. An external agent that supports steering can receive text during its active prompt. Queued, cancelling, and finished runs reject steering. Retry with the same submissionId. If the request returns operationPending, the instruction may still arrive.
 
 - HTTP: `POST /api/v1/universes/{universe}/sessions/{sessionId}/runs/{runId}/steer`
 - Success: `200`

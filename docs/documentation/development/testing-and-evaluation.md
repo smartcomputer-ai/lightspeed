@@ -227,6 +227,29 @@ Platform gate creates scratch databases. Both need real PostgreSQL. See
 [Database migrations](changing-contracts.md#database-migrations) for the
 authoring and compatibility checks around them.
 
+### Test ACP sessions
+
+On Linux or macOS, the scripted ACP cases in `external_sessions_live` and
+`subagents_live` use a local `python3` fixture. The installed-agent cases
+require an authenticated ACP adapter. Set `LIGHTSPEED_TEST_ACP_ARGV` to its
+command and arguments as a JSON array. The adapter uses model turns when a
+test sends prompts. To run the full `external_sessions_live` suite, choose an
+adapter that can reload a saved conversation and offers at least two models.
+
+The compatibility test starts its own temporary daemon. The other commands
+use local Temporal and PostgreSQL services.
+
+```bash
+export LIGHTSPEED_TEST_ACP_ARGV='["opencode","acp"]'
+cargo test -p environment-daemon --test agents \
+  acp::preinstalled_agent_completes_an_acp_prompt_through_envd -- --ignored --exact
+source scripts/dev/env.sh
+cargo test -p temporal-runtime --test external_sessions_live -- --ignored --test-threads=1
+cargo test -p temporal-runtime --test subagents_live \
+  external::parent_discovers_and_reuses_an_installed_environment_reviewer \
+  -- --ignored --test-threads=1
+```
+
 ## Evaluate model and tool behavior
 
 The `eval` crate runs prompt cases through the in-process agent harness. Each
