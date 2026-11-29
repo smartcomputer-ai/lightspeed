@@ -34,6 +34,13 @@ async fn setup(engine: SessionEngine) -> (PgStore, SessionId) {
         .unwrap();
     (store, id)
 }
+
+async fn cleanup(store: &PgStore) {
+    store_pg::delete_universe(store.pool(), store.config().universe_id)
+        .await
+        .expect("delete draft test universe");
+}
+
 fn text(id: &str, offset: u64, text: impl Into<String>) -> DraftBlock {
     DraftBlock {
         item_id: id.into(),
@@ -123,6 +130,7 @@ async fn native_append_retries_supersession_and_durable_turn_retirement() {
     assert_eq!(after.revision, 4);
     assert_eq!(after.head.unwrap().seq.as_u64(), 1);
     assert!(after.items.is_empty());
+    cleanup(&store).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -185,6 +193,7 @@ async fn native_preview_write_gives_way_to_a_held_session_lock() {
     let after = store.draft_snapshot(&session).await.unwrap();
     assert_eq!(after.items.len(), 1);
     assert_eq!(after.items[0].text, "kept more");
+    cleanup(&store).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -364,4 +373,5 @@ async fn external_import_commits_atomically_and_survives_an_emptied_preview() {
             .cursor,
         3
     );
+    cleanup(&store).await;
 }

@@ -598,6 +598,7 @@ async fn pg_live_session_ranges_are_fenced_and_checkpoint_pointers_only_advance(
             .expect("load repaired checkpoint"),
         Some(repaired)
     );
+    delete_fixture_universe(&store).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1020,6 +1021,7 @@ async fn pg_live_fork_point_is_judged_under_the_source_lock() {
             .expect("load refused fork")
             .is_none()
     );
+    delete_fixture_universe(&store).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1243,6 +1245,7 @@ async fn pg_live_run_record_entries_are_read_by_run_id_across_a_fork() {
     assert_eq!(read(2, 1).await, vec![1, 2]);
     assert_eq!(read(4, 100).await, vec![1, 2, 4, 6, 9, 10]);
     assert_eq!(read(1, 5).await, Vec::<u64>::new());
+    delete_fixture_universe(&store).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1697,6 +1700,7 @@ async fn pg_live_event_appends_record_roots_and_reject_missing_blobs() {
     .await
     .expect("count edge rows");
     assert_eq!(edge_count, 1);
+    delete_fixture_universe(&store).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -4236,6 +4240,12 @@ async fn live_store(test_name: &str, inline_threshold_bytes: usize) -> PgStore {
     store
 }
 
+async fn delete_fixture_universe(store: &PgStore) {
+    store_pg::delete_universe(store.pool(), store.config().universe_id)
+        .await
+        .expect("delete test universe");
+}
+
 fn random_master_key() -> SecretsMasterKey {
     let mut bytes = [0u8; 32];
     rand::TryRng::try_fill_bytes(&mut rand::rngs::SysRng, &mut bytes)
@@ -5138,6 +5148,12 @@ async fn pg_live_environment_provider_credentials_are_optional_and_sealed() {
         violated_constraint(refused).as_deref(),
         Some("environment_providers_credential_all_or_none")
     );
+
+    delete_fixture_universe(&store).await;
+    store
+        .delete_provider(&provider_id)
+        .await
+        .expect("delete test provider");
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -6838,6 +6854,7 @@ async fn pg_live_registration_keys_rotate_update_and_resolve_live_secrets() {
             .expect("resolve revoked key")
             .is_some_and(|key| key.revoked_at_ms == Some(30))
     );
+    delete_fixture_universe(&store).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
