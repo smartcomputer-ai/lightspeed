@@ -1510,7 +1510,8 @@ pub enum SessionEventKindView {
         diagnostic: ExternalAgentDiagnosticView,
     },
     /// The external agent's conversation can no longer be loaded, so the
-    /// session cannot continue it. Final: later runs fail with
+    /// session cannot continue it. Final: runs already accepted fail with
+    /// `conversationLost`, and new runs are refused with the error kind
     /// `conversationLost`. The session stays readable and closable.
     ExternalConversationLost {
         reason: String,
@@ -1904,8 +1905,9 @@ pub enum RunFailureKindView {
     /// tool calls were answered as cancelled.
     Internal,
     /// An external session's agent conversation can no longer be loaded, so
-    /// the session cannot continue it. Every later run fails the same way;
-    /// the session stays readable and closable.
+    /// the session cannot continue it. Runs already accepted fail this way;
+    /// new runs are refused with the error kind `conversationLost`. The
+    /// session stays readable and closable.
     ConversationLost,
 }
 

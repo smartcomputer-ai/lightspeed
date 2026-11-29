@@ -2984,7 +2984,8 @@ class SessionEventKindViewExternalAgentDiagnostic(TypedDict):
 class SessionEventKindViewExternalConversationLost(TypedDict):
     """
     The external agent's conversation can no longer be loaded, so the
-    session cannot continue it. Final: later runs fail with
+    session cannot continue it. Final: runs already accepted fail with
+    `conversationLost`, and new runs are refused with the error kind
     `conversationLost`. The session stays readable and closable.
     """
 

@@ -15,9 +15,9 @@
 //! `limits.agent.readLeaseMs` without either, envd stops the instance as
 //! `agent/stop` would, so an abandoned harness cannot keep the environment
 //! awake. A consumer that pauses longer must keep reading, for example with a
-//! long-polling read. A deliberate daemon shutdown stops running instances
-//! the same way before the daemon exits; an automatic upgrade first waits a
-//! bounded time for them to end. Instances that were still live when a
+//! long-polling read. Every daemon exit, including an automatic upgrade,
+//! stops running instances the same way before the daemon exits, so a daemon
+//! restart ends live agent processes. Instances that were still live when a
 //! daemon died are `interrupted` at its next start.
 //!
 //! Start and send receipts live as long as the instance record, independently

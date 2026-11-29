@@ -11285,7 +11285,7 @@
           },
           {
             "const": "conversationLost",
-            "description": "An external session's agent conversation can no longer be loaded, so\nthe session cannot continue it. Every later run fails the same way;\nthe session stays readable and closable.",
+            "description": "An external session's agent conversation can no longer be loaded, so\nthe session cannot continue it. Runs already accepted fail this way;\nnew runs are refused with the error kind `conversationLost`. The\nsession stays readable and closable.",
             "type": "string"
           }
         ]
@@ -12617,7 +12617,7 @@
           },
           {
             "additionalProperties": false,
-            "description": "The external agent's conversation can no longer be loaded, so the\nsession cannot continue it. Final: later runs fail with\n`conversationLost`. The session stays readable and closable.",
+            "description": "The external agent's conversation can no longer be loaded, so the\nsession cannot continue it. Final: runs already accepted fail with\n`conversationLost`, and new runs are refused with the error kind\n`conversationLost`. The session stays readable and closable.",
             "properties": {
               "reason": {
                 "type": "string"
