@@ -1215,7 +1215,7 @@ function NewSessionDialog({
               </DialogDescription>
             </DialogHeader>
             {canStartAgent && (
-              <ButtonGroup aria-label="Session engine" checkMarks>
+              <ButtonGroup aria-label="Session engine">
                 {(["core", "external"] as const).map((value) => (
                   <Button key={value} type="button" size="sm"
                     aria-pressed={engine === value} disabled={create.isPending}
