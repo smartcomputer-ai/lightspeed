@@ -95,12 +95,15 @@ impl AgentStore {
                 live INTEGER NOT NULL, spawn TEXT,
                 head INTEGER NOT NULL DEFAULT 0, ack INTEGER NOT NULL DEFAULT 0,
                 backlog INTEGER NOT NULL DEFAULT 0 CHECK(backlog >= 0),
-                stderr_end INTEGER NOT NULL DEFAULT 0
+                stderr_end INTEGER NOT NULL DEFAULT 0,
+                terminal_ms INTEGER, drained INTEGER NOT NULL DEFAULT 0,
+                CHECK((live = 1) = (terminal_ms IS NULL))
             );
             CREATE INDEX IF NOT EXISTS live_instances ON instances(id) WHERE live = 1;
+            CREATE INDEX IF NOT EXISTS ended_instances ON instances(terminal_ms) WHERE live = 0;
             CREATE TABLE IF NOT EXISTS messages (
                 id TEXT NOT NULL REFERENCES instances(id), seq INTEGER NOT NULL, body BLOB NOT NULL,
-                received_ms INTEGER, PRIMARY KEY(id, seq)
+                received_ms INTEGER NOT NULL, PRIMARY KEY(id, seq)
             ) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS sends (
                 id TEXT NOT NULL REFERENCES instances(id), operation TEXT NOT NULL,
@@ -112,16 +115,14 @@ impl AgentStore {
                 id TEXT NOT NULL REFERENCES instances(id), end_offset INTEGER NOT NULL, body BLOB NOT NULL,
                 PRIMARY KEY(id, end_offset)
             ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS expired (id TEXT PRIMARY KEY) WITHOUT ROWID;
         ")?;
-        // Retained messages from an older daemon have no capture time.
-        if !connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = 'received_ms')",
-            [],
-            |row| row.get::<_, bool>(0),
-        )? {
-            connection.execute("ALTER TABLE messages ADD COLUMN received_ms INTEGER", [])?;
-        }
         Self::recover(&mut connection)?;
+        {
+            let tx = connection.transaction()?;
+            expire(&tx, now_ms(), limits.record_retention_ms)?;
+            tx.commit()?;
+        }
         let largest: Option<u64> =
             connection.query_row("SELECT MAX(length(body)) FROM messages", [], |row| {
                 row.get(0)
@@ -154,8 +155,12 @@ impl AgentStore {
             }
         }
         tx.execute(
-            "UPDATE instances SET state = ?1, live = 0, spawn = NULL WHERE live = 1",
-            [serde_json::to_string(&AgentInstanceState::Interrupted {})?],
+            "UPDATE instances SET state = ?1, live = 0, spawn = NULL, terminal_ms = ?2
+             WHERE live = 1",
+            params![
+                serde_json::to_string(&AgentInstanceState::Interrupted {})?,
+                now_ms()
+            ],
         )?;
         tx.execute(
             "UPDATE sends SET outcome = 'unknown' WHERE outcome IS NULL",
@@ -210,6 +215,9 @@ impl AgentStore {
                     .into());
                 }
                 return Ok(StartReservation::Existing(serde_json::from_str(&state)?));
+            }
+            if is_expired(tx, &params.instance_id)? {
+                return Err(expired_instance(&params.instance_id).into());
             }
             if !configured {
                 return Err(ProtocolError::not_found_because(
@@ -282,12 +290,25 @@ impl AgentStore {
             }
             tx.execute(
                 "UPDATE instances SET state = ?2, live = ?3,
-                 spawn = CASE WHEN ?3 THEN spawn ELSE NULL END WHERE id = ?1",
-                params![id.as_str(), serde_json::to_string(&new_state)?, live],
+                 spawn = CASE WHEN ?3 THEN spawn ELSE NULL END,
+                 terminal_ms = CASE WHEN ?3 THEN NULL ELSE ?4 END WHERE id = ?1",
+                params![
+                    id.as_str(),
+                    serde_json::to_string(&new_state)?,
+                    live,
+                    now_ms()
+                ],
             )?;
             Ok(())
         })
         .await
+    }
+
+    /// Release terminal, fully consumed instances past the record retention
+    /// at `now_ms`, leaving a tombstone for each. Returns how many expired.
+    pub(super) async fn expire(&self, now_ms: i64) -> Result<usize, ProtocolError> {
+        self.transaction(move |tx, limits| expire(tx, now_ms, limits.record_retention_ms))
+            .await
     }
 
     pub(super) async fn reserve_send(
@@ -372,19 +393,82 @@ impl AgentStore {
 }
 
 fn state(tx: &Transaction<'_>, id: &AgentInstanceId) -> Result<AgentInstanceState, StoreError> {
-    let stored: String = tx
+    let stored: Option<String> = tx
         .query_row(
             "SELECT state FROM instances WHERE id = ?1",
             [id.as_str()],
             |row| row.get(0),
         )
-        .optional()?
-        .ok_or_else(|| unknown_instance(id))?;
-    Ok(serde_json::from_str(&stored)?)
+        .optional()?;
+    match stored {
+        Some(stored) => Ok(serde_json::from_str(&stored)?),
+        None => Err(missing_instance(tx, id)),
+    }
+}
+
+/// The error for an ID without an instance row: expired if a tombstone
+/// remembers it, otherwise unknown.
+fn missing_instance(tx: &Transaction<'_>, id: &AgentInstanceId) -> StoreError {
+    match is_expired(tx, id) {
+        Ok(true) => expired_instance(id).into(),
+        Ok(false) => unknown_instance(id).into(),
+        Err(error) => error,
+    }
+}
+
+fn is_expired(tx: &Transaction<'_>, id: &AgentInstanceId) -> Result<bool, StoreError> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM expired WHERE id = ?1)",
+        [id.as_str()],
+        |row| row.get(0),
+    )?)
 }
 
 fn unknown_instance(id: &AgentInstanceId) -> ProtocolError {
     ProtocolError::not_found(format!("unknown agent instance {id}"))
+}
+
+fn expired_instance(id: &AgentInstanceId) -> ProtocolError {
+    ProtocolError::not_found_because(
+        NotFoundReason::Expired,
+        format!("agent instance {id} expired"),
+    )
+}
+
+/// Deletes each expired instance with its journal, receipts and diagnostics
+/// in the caller's transaction. A journal never consumed to its end keeps
+/// its instance.
+fn expire(tx: &Transaction<'_>, now_ms: i64, retention_ms: u64) -> Result<usize, StoreError> {
+    let cutoff = now_ms.saturating_sub(i64::try_from(retention_ms).unwrap_or(i64::MAX));
+    let ids = tx
+        .prepare(
+            "SELECT id FROM instances WHERE live = 0 AND terminal_ms <= ?1
+             AND (ack = head OR drained = 1)",
+        )?
+        .query_map([cutoff], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for id in &ids {
+        for statement in [
+            "DELETE FROM messages WHERE id = ?1",
+            "DELETE FROM sends WHERE id = ?1",
+            "DELETE FROM diagnostics WHERE id = ?1",
+            "DELETE FROM instances WHERE id = ?1",
+            "INSERT INTO expired(id) VALUES (?1)",
+        ] {
+            tx.prepare_cached(statement)?.execute([id])?;
+        }
+    }
+    Ok(ids.len())
+}
+
+/// Wall-clock milliseconds, the clock of the record retention. A clock that
+/// jumps forward expires records early, like the job record retention.
+pub(super) fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+        })
 }
 
 fn is_live(state: &AgentInstanceState) -> bool {

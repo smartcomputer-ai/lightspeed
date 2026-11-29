@@ -1,5 +1,7 @@
 use super::*;
 
+pub(crate) const STEERING_METHOD: &str = "_session/steering";
+
 pub(super) fn supports_active_turn_steering(result: &Value) -> bool {
     let steering = &result["_meta"]["steering"];
     if steering["supported"] != true {
@@ -35,7 +37,9 @@ impl AcpDriver {
         !self.pending_steers.is_empty()
     }
 
-    pub fn steer(&mut self, text: &str) -> Result<(u64, AcpCommand), AcpError> {
+    /// Inject input into the running turn. Like [`AcpDriver::prompt`], the
+    /// command carries no input until [`AcpCommand::encode`].
+    pub fn steer(&mut self) -> Result<(u64, AcpCommand), AcpError> {
         if !self.supports_steering {
             return Err(AcpError::Unsupported("active-turn steering"));
         }
@@ -46,13 +50,13 @@ impl AcpDriver {
                 ..
             }
         ) {
-            return Err(AcpError::Phase("_session/steering"));
+            return Err(AcpError::Phase(STEERING_METHOD));
         }
         let (id, command) = self.request(
-            "_session/steering",
+            STEERING_METHOD,
             json!({
                 "sessionId": self.session_id,
-                "prompt": [{"type":"text","text":text}],
+                "prompt": [],
                 "_meta": {"steering":{"idleBehavior":"promptRequired"}}
             }),
         )?;

@@ -2960,6 +2960,7 @@ fn openai_mcp_call_display(value: &Value) -> Option<ProviderContextDisplayView> 
         arguments: json_field_text(value, "arguments"),
         output: json_field_text(value, "output"),
         error,
+        duration_ms: None,
     })
 }
 
@@ -2994,6 +2995,7 @@ fn openai_web_search_call_display(value: &Value) -> Option<ProviderContextDispla
         arguments: action.map(Value::to_string),
         output: None,
         error: None,
+        duration_ms: None,
     })
 }
 
@@ -3028,6 +3030,7 @@ fn anthropic_server_tool_use_display(value: &Value) -> Option<ProviderContextDis
         arguments: input.map(Value::to_string),
         output: None,
         error: None,
+        duration_ms: None,
     })
 }
 
@@ -3289,6 +3292,14 @@ fn tool_call_display(
                 .as_ref()
                 .and_then(|json| first_string(json, &["text"]))
                 .map(|text| summary_line(&text)),
+        },
+        "agent_close" => ToolCallDisplayView {
+            group: ToolCallDisplayGroup::Agent,
+            verb: "Close".to_owned(),
+            target: json
+                .as_ref()
+                .and_then(|json| first_string(json, &["child_session_id"])),
+            detail: None,
         },
         "await" | "cancel" | "detach" => ToolCallDisplayView {
             group: ToolCallDisplayGroup::Agent,
@@ -4037,6 +4048,16 @@ mod tests {
         assert_eq!(display.verb, "Message");
         assert_eq!(display.target.as_deref(), Some("parent"));
         assert_eq!(display.detail.as_deref(), Some("Found the issue."));
+
+        let display = tool_call_display(
+            None,
+            "agent_close",
+            r#"{"child_session_id":"reviewer-child"}"#,
+        )
+        .expect("display");
+        assert_eq!(display.group, ToolCallDisplayGroup::Agent);
+        assert_eq!(display.verb, "Close");
+        assert_eq!(display.target.as_deref(), Some("reviewer-child"));
 
         let display = tool_call_display(
             None,
@@ -5186,6 +5207,7 @@ mod tests {
                     arguments: Some(r#"{"data":"simba"}"#.to_owned()),
                     output: Some("Echoing your input: simba".to_owned()),
                     error: None,
+                    duration_ms: None,
                 }),
                 citations: Vec::new(),
                 source: Some(ContextEntrySourceView::AssistantOutput {

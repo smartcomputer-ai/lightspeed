@@ -824,64 +824,20 @@ HTTP_OPERATIONS: dict[str, Any] = {'universe/watch': {'access': {'action': 'read
                    'transfer': 'json'},
  'session/events/follow': {'access': {'action': 'read', 'kind': 'universe'},
                            'description': 'Requires Accept: text/event-stream. '
-                                          'Streams consecutive durable event '
-                                          'pages after the supplied sequence, '
-                                          'then an ordered snapshot of active '
-                                          'drafts at the same head. Later '
-                                          'draft changes name their base '
-                                          'revision and UTF-8 byte offsets. On '
-                                          'disconnect or revision mismatch, '
-                                          'reconnect after the last durable '
-                                          'sequence applied. Streams rotate '
-                                          'after 15 minutes.',
-                           'events': {'events': {'session/follow/delta': {'additionalProperties': False,
-                                                                          'properties': {'changes': {'items': {'$ref': '#/schemas/SessionDraftChange'},
-                                                                                                     'type': 'array'},
-                                                                                         'fromRevision': {'description': 'Reconnect '
-                                                                                                                         'from '
-                                                                                                                         'the '
-                                                                                                                         'last '
-                                                                                                                         'applied '
-                                                                                                                         'durable '
-                                                                                                                         'cursor '
-                                                                                                                         'if '
-                                                                                                                         'this '
-                                                                                                                         'revision '
-                                                                                                                         'is '
-                                                                                                                         'missing.',
-                                                                                                          'format': 'uint64',
-                                                                                                          'minimum': 0,
-                                                                                                          'type': 'integer'},
-                                                                                         'head': {'$ref': '#/schemas/EventCursor'},
-                                                                                         'revision': {'format': 'uint64',
-                                                                                                      'minimum': 0,
-                                                                                                      'type': 'integer'}},
-                                                                          'required': ['head',
-                                                                                       'fromRevision',
-                                                                                       'revision',
-                                                                                       'changes'],
-                                                                          'type': 'object'},
-                                                 'session/follow/events': {'additionalProperties': False,
-                                                                           'properties': {'events': {'description': 'Consecutive '
-                                                                                                                    'durable '
-                                                                                                                    'events, '
-                                                                                                                    'immediately '
-                                                                                                                    'applicable '
-                                                                                                                    'in '
-                                                                                                                    'order.',
-                                                                                                     'items': {'$ref': '#/schemas/SessionEventView'},
-                                                                                                     'type': 'array'},
-                                                                                          'through': {'$ref': '#/schemas/EventCursor'}},
-                                                                           'required': ['events',
-                                                                                        'through'],
-                                                                           'type': 'object'},
-                                                 'session/follow/read': {'additionalProperties': False,
-                                                                         'properties': {'after': {'$ref': '#/schemas/EventCursor'},
-                                                                                        'through': {'$ref': '#/schemas/EventCursor'}},
-                                                                         'required': ['after',
-                                                                                      'through'],
-                                                                         'type': 'object'},
-                                                 'session/follow/snapshot': {'$ref': '#/schemas/SessionFollowSnapshot'}},
+                                          'Each connection starts with no live '
+                                          'drafts. Every update frame carries '
+                                          'consecutive durable events after '
+                                          'the supplied sequence, then the '
+                                          'draft changes that hold at its '
+                                          'cursor; apply both before '
+                                          'rendering. A draft whose item a '
+                                          'frame commits is removed in that '
+                                          'frame. On disconnect, reconnect '
+                                          'after the last durable sequence '
+                                          'applied and discard the drafts. '
+                                          'Streams rotate after 15 minutes.',
+                           'events': {'events': {'session/follow/read': {'$ref': '#/schemas/SessionFollowRead'},
+                                                 'session/follow/update': {'$ref': '#/schemas/SessionFollowUpdate'}},
                                       'resumable': True,
                                       'terminalEvent': 'session/follow/end',
                                       'terminalSchema': {'additionalProperties': False,

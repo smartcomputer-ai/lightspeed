@@ -1,7 +1,7 @@
-//! Durable observations from an environment-hosted harness. Drivers interpret
-//! the native batches when projecting a transcript. Only control facts drive
-//! the deterministic session controller.
-pub mod acp;
+//! Durable observations from an environment-hosted harness. Native agent
+//! output is recorded as coalesced transcript items; raw protocol frames are
+//! not retained. Only control facts drive the deterministic session controller.
+//! Types here are protocol-neutral; protocol drivers map their wire into them.
 
 use crate::session::UncommittedStoredEvent;
 use crate::{
@@ -9,6 +9,9 @@ use crate::{
     RunTerminalNotifyIntent, StoredEvent, SubmissionId,
 };
 use serde::{Deserialize, Serialize};
+
+mod state;
+pub use state::{ExternalBinding, ExternalInstanceRecord, ExternalRunRecord, ExternalSessionState};
 
 pub mod kind {
     pub const PREFIX: &str = "lightspeed.external.";
@@ -22,8 +25,10 @@ pub mod kind {
     pub const CAPABILITIES_NEGOTIATED: &str =
         "lightspeed.external.instance.capabilities_negotiated";
     pub const CONVERSATION_BOUND: &str = "lightspeed.external.conversation.bound";
+    pub const CONVERSATION_LOST: &str = "lightspeed.external.conversation.lost";
     pub const RUN_ACCEPTED: &str = "lightspeed.external.run.accepted";
     pub const STEERING_ACCEPTED: &str = "lightspeed.external.run.steering_accepted";
+    pub const INPUT_COMMITTED: &str = "lightspeed.external.run.input_committed";
     pub const RUN_STARTED: &str = "lightspeed.external.run.started";
     pub const CANCELLATION_REQUESTED: &str = "lightspeed.external.run.cancellation_requested";
     pub const RUN_COMPLETED: &str = "lightspeed.external.run.completed";
@@ -34,7 +39,6 @@ pub mod kind {
     pub const INTERACTION_REQUESTED: &str = "lightspeed.external.interaction.requested";
     pub const INTERACTION_DECIDED: &str = "lightspeed.external.interaction.decided";
     pub const INTERACTION_EXPIRED: &str = "lightspeed.external.interaction.expired";
-    pub const UPDATES_IMPORTED: &str = "lightspeed.external.updates.imported";
     pub const GAP: &str = "lightspeed.external.updates.gap";
     pub const TRANSCRIPT_ITEM_COMMITTED: &str = "lightspeed.external.transcript.item_committed";
     pub const ALL: &[&str] = &[
@@ -42,12 +46,14 @@ pub mod kind {
         CONFIG_CHANGED,
         AGENT_MESSAGE_ACCEPTED,
         STEERING_ACCEPTED,
+        INPUT_COMMITTED,
         CLOSED,
         INSTANCE_STARTED,
         INSTANCE_STOPPED,
         INSTANCE_LOST,
         CAPABILITIES_NEGOTIATED,
         CONVERSATION_BOUND,
+        CONVERSATION_LOST,
         RUN_ACCEPTED,
         RUN_STARTED,
         CANCELLATION_REQUESTED,
@@ -59,7 +65,6 @@ pub mod kind {
         INTERACTION_REQUESTED,
         INTERACTION_DECIDED,
         INTERACTION_EXPIRED,
-        UPDATES_IMPORTED,
         GAP,
         TRANSCRIPT_ITEM_COMMITTED,
     ];
@@ -95,7 +100,7 @@ pub enum ExternalItemKind {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExternalTranscriptItem {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
     pub item_id: String,
     pub kind: ExternalItemKind,
@@ -104,6 +109,45 @@ pub struct ExternalTranscriptItem {
     pub native_id: Option<String>,
     pub title: Option<String>,
     pub status: Option<String>,
+    /// How a tool call or result reads in a transcript, derived from the
+    /// native snapshot when the item is committed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display: Option<ExternalToolDisplay>,
+}
+
+/// Activity family of an external tool call. Unknown activities are `Other`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExternalToolGroup {
+    Explore,
+    Edit,
+    Execute,
+    Mcp,
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalToolDisplay {
+    pub group: ExternalToolGroup,
+    pub verb: String,
+    pub target: Option<String>,
+}
+
+/// A configuration value the agent reported or the session overrides.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ExternalConfigValue {
+    String(String),
+    Boolean(bool),
+}
+
+/// Why an external run failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExternalRunFailure {
+    /// The agent, its process or the controller failed the run.
+    Agent,
+    /// The agent's conversation can no longer be loaded, so the session
+    /// cannot continue it. Later runs are refused for the same reason.
+    ConversationLost,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,10 +210,12 @@ pub enum ExternalEvent {
     #[serde(rename = "lightspeed.external.session.config_changed")]
     ConfigChanged {
         revision: u64,
-        options: std::collections::BTreeMap<String, acp::ConfigValue>,
+        options: std::collections::BTreeMap<String, ExternalConfigValue>,
     },
     #[serde(rename = "lightspeed.external.session.closed")]
     Closed {},
+    /// Recorded before the process is launched, so the controller can stop
+    /// it by this id whatever the launch outcome was.
     #[serde(rename = "lightspeed.external.instance.started")]
     InstanceStarted { instance_id: String },
     #[serde(rename = "lightspeed.external.instance.stopped")]
@@ -180,7 +226,6 @@ pub enum ExternalEvent {
     CapabilitiesNegotiated {
         instance_id: String,
         load_session: bool,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         supports_steering: bool,
     },
     #[serde(rename = "lightspeed.external.conversation.bound")]
@@ -189,6 +234,11 @@ pub enum ExternalEvent {
         conversation_id: String,
         restored: bool,
     },
+    /// The agent's conversation cannot be loaded again: the adapter cannot
+    /// load conversations and its process ended, or a load failed. Final; the
+    /// session stays readable and closable.
+    #[serde(rename = "lightspeed.external.conversation.lost")]
+    ConversationLost { reason: String },
     #[serde(rename = "lightspeed.external.run.accepted")]
     RunAccepted {
         run_id: u64,
@@ -204,6 +254,18 @@ pub enum ExternalEvent {
         submission_id: SubmissionId,
         input: Vec<ContextEntryInput>,
         requested_by: Option<Attribution>,
+    },
+    /// Input that entered the agent's conversation: the run's own input,
+    /// appended with its `RunStarted`, or accepted steering, appended with its
+    /// `SteeringAccepted`. Transcripts read the conversation's user side from
+    /// here; admission events only describe the queue.
+    #[serde(rename = "lightspeed.external.run.input_committed")]
+    InputCommitted {
+        run_id: u64,
+        /// Sequence of the `SteeringAccepted` event this input belongs to,
+        /// which is its steering id. Absent for the run's own input.
+        steering_seq: Option<u64>,
+        input: Vec<ContextEntryInput>,
     },
     #[serde(rename = "lightspeed.external.run.started")]
     RunStarted { run_id: u64 },
@@ -221,7 +283,11 @@ pub enum ExternalEvent {
     #[serde(rename = "lightspeed.external.run.cancelled")]
     RunCancelled { run_id: u64 },
     #[serde(rename = "lightspeed.external.run.failed")]
-    RunFailed { run_id: u64, reason: String },
+    RunFailed {
+        run_id: u64,
+        reason: String,
+        failure: ExternalRunFailure,
+    },
     #[serde(rename = "lightspeed.external.run.interrupted")]
     RunInterrupted { run_id: u64, reason: String },
     #[serde(rename = "lightspeed.external.command.dispatched")]
@@ -230,7 +296,7 @@ pub enum ExternalEvent {
         instance_id: String,
         operation_id: String,
         /// Notes considered when preparing this prompt.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(skip_serializing_if = "Option::is_none")]
         agent_messages: Option<ExternalAgentMessageDispatch>,
     },
     #[serde(rename = "lightspeed.external.interaction.requested")]
@@ -251,17 +317,6 @@ pub enum ExternalEvent {
     },
     #[serde(rename = "lightspeed.external.interaction.expired")]
     InteractionExpired { run_id: u64, interaction_id: String },
-    #[serde(rename = "lightspeed.external.updates.imported")]
-    UpdatesImported {
-        run_id: Option<u64>,
-        instance_id: String,
-        from: u64,
-        through: u64,
-        batch_ref: BlobRef,
-        /// Identifies the native wire format and version (for example, `acp-v1`).
-        driver: String,
-        replay: bool,
-    },
     #[serde(rename = "lightspeed.external.updates.gap")]
     Gap {
         run_id: Option<u64>,
@@ -276,6 +331,7 @@ impl ExternalEvent {
             Self::TranscriptItemCommitted { run_id, .. }
             | Self::RunAccepted { run_id, .. }
             | Self::SteeringAccepted { run_id, .. }
+            | Self::InputCommitted { run_id, .. }
             | Self::RunStarted { run_id, .. }
             | Self::CancellationRequested { run_id, .. }
             | Self::RunCompleted { run_id, .. }
@@ -285,9 +341,7 @@ impl ExternalEvent {
             | Self::InteractionRequested { run_id, .. }
             | Self::InteractionDecided { run_id, .. }
             | Self::InteractionExpired { run_id, .. } => Some(*run_id),
-            Self::CommandDispatched { run_id, .. }
-            | Self::UpdatesImported { run_id, .. }
-            | Self::Gap { run_id, .. } => *run_id,
+            Self::CommandDispatched { run_id, .. } | Self::Gap { run_id, .. } => *run_id,
 
             _ => None,
         }
@@ -313,7 +367,7 @@ impl ExternalEvent {
                 message: "external run ID must fit a positive stored run ID".into(),
             });
         }
-        if let Self::UpdatesImported { from, through, .. } | Self::Gap { from, through, .. } = self
+        if let Self::Gap { from, through, .. } = self
             && (*from == 0 || from > through)
         {
             return Err(CodecError::Failed {

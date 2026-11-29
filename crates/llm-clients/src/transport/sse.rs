@@ -1,6 +1,108 @@
 //! Incremental Server-Sent Events parser.
 
+use std::{collections::VecDeque, pin::Pin};
+
+use bytes::Bytes;
+use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
+
+use crate::error::{LlmApiError, StreamError};
+
+pub(crate) type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>;
+
+/// Whether a response to a streaming request is a complete JSON document,
+/// which an error status or a compatible endpoint that ignores `stream` sends.
+pub(crate) fn is_complete_json(response: &reqwest::Response) -> bool {
+    !response.status().is_success()
+        || response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("application/json"))
+}
+
+/// SSE events read from a provider response body.
+///
+/// A body that breaks off, including inside a UTF-8 character, is a retryable
+/// [`StreamError`], the same disposition as a failed non-streamed request.
+/// Invalid UTF-8 is not retryable. Whether a cleanly ended body is complete is
+/// for the provider stream to decide from its own terminal event.
+pub(crate) struct SseByteStream {
+    inner: ByteStream,
+    label: &'static str,
+    utf8_tail: Vec<u8>,
+    parser: SseParser,
+    pending: VecDeque<SseEvent>,
+    done: bool,
+}
+
+impl SseByteStream {
+    pub(crate) fn new(inner: ByteStream, label: &'static str) -> Self {
+        Self {
+            inner,
+            label,
+            utf8_tail: Vec::new(),
+            parser: SseParser::new(),
+            pending: VecDeque::new(),
+            done: false,
+        }
+    }
+
+    pub(crate) async fn next(&mut self) -> Result<Option<SseEvent>, LlmApiError> {
+        loop {
+            if let Some(event) = self.pending.pop_front() {
+                return Ok(Some(event));
+            }
+            if self.done {
+                return Ok(None);
+            }
+            match self.inner.next().await {
+                Some(Ok(bytes)) => {
+                    let text = self.decode(&bytes)?;
+                    self.pending.extend(self.parser.push(&text));
+                }
+                Some(Err(err)) => {
+                    return Err(StreamError::new(
+                        format!("{} stream read failed: {err}", self.label),
+                        true,
+                    )
+                    .into());
+                }
+                None => {
+                    if !self.utf8_tail.is_empty() {
+                        return Err(StreamError::new(
+                            format!("{} stream ended inside a UTF-8 character", self.label),
+                            true,
+                        )
+                        .into());
+                    }
+                    self.done = true;
+                    self.pending
+                        .extend(std::mem::take(&mut self.parser).finish());
+                }
+            }
+        }
+    }
+
+    /// The complete characters received so far. A character split across
+    /// transport chunks waits for the rest of its bytes.
+    fn decode(&mut self, bytes: &[u8]) -> Result<String, LlmApiError> {
+        self.utf8_tail.extend_from_slice(bytes);
+        let valid = match std::str::from_utf8(&self.utf8_tail) {
+            Ok(text) => text.len(),
+            Err(error) if error.error_len().is_none() => error.valid_up_to(),
+            Err(error) => {
+                return Err(StreamError::new(
+                    format!("{} stream emitted invalid UTF-8: {error}", self.label),
+                    false,
+                )
+                .into());
+            }
+        };
+        let text = self.utf8_tail.drain(..valid).collect();
+        Ok(String::from_utf8(text).expect("validated UTF-8 prefix"))
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SseEvent {
@@ -128,6 +230,38 @@ mod tests {
         assert_eq!(events[0].id.as_deref(), Some("1"));
         assert_eq!(events[0].retry, Some(1500));
         assert_eq!(events[0].data, "ok");
+    }
+
+    fn byte_chunks(chunks: Vec<Result<Bytes, reqwest::Error>>) -> SseByteStream {
+        SseByteStream::new(Box::pin(futures_util::stream::iter(chunks)), "test")
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn byte_stream_joins_utf8_split_across_chunks() {
+        let frame = "data: 字🌱\n\n";
+        let chunks = frame
+            .as_bytes()
+            .iter()
+            .map(|byte| Ok(Bytes::from(vec![*byte])))
+            .collect();
+        let mut stream = byte_chunks(chunks);
+        assert_eq!(stream.next().await.unwrap().unwrap().data, "字🌱");
+        assert!(stream.next().await.unwrap().is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn byte_stream_ending_inside_a_character_is_retryable() {
+        let bytes = "data: 字".as_bytes();
+        let mut stream = byte_chunks(vec![Ok(Bytes::copy_from_slice(&bytes[..bytes.len() - 1]))]);
+        let error = stream.next().await.unwrap_err();
+        assert!(error.retryable());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn byte_stream_rejects_invalid_utf8_without_retry() {
+        let mut stream = byte_chunks(vec![Ok(Bytes::from_static(b"data: \xff\n\n"))]);
+        let error = stream.next().await.unwrap_err();
+        assert!(!error.retryable());
     }
 
     #[test]

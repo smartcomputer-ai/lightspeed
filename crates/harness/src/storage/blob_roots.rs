@@ -71,7 +71,7 @@ pub(super) fn check_typed_walk_sees_every_ref(
         let external_text = event.kind.starts_with(crate::external::kind::PREFIX)
             && path
                 .first()
-                .is_some_and(|key| !matches!(*key, "source" | "batch_ref" | "output_ref"));
+                .is_some_and(|key| !matches!(*key, "source" | "output_ref"));
         if !free_text && !external_text && !typed.contains(&blob_ref) {
             missed.push(format!("{} = {blob_ref}", path.join(".")));
         }

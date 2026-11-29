@@ -45,55 +45,10 @@ struct TrialContext {
     api: Arc<GatewayAgentApi>,
     id: SessionId,
     work: PathBuf,
-    socket: PathBuf,
     environment: String,
     follow_url: String,
     link: Option<reconnect::Link>,
     daemon: DaemonRuntime,
-}
-
-#[tokio::test(flavor = "current_thread")]
-#[ignore = "requires Temporal and LIGHTSPEED_TEST_EXTERNAL_REPLAY_ID naming a pre-semantic external session history"]
-async fn replay_legacy_external_session_history() -> anyhow::Result<()> {
-    use temporal_workflow::{
-        ACTIVITY_EXTERNAL_SESSION_COMMIT, ACTIVITY_EXTERNAL_SESSION_IMPORT,
-        ExternalSessionWorkflow, TemporalConnectionConfig, connect_temporal,
-    };
-    use temporalio_common::protos::temporal::api::history::v1::history_event::Attributes;
-    use temporalio_sdk::workflow_replayer::{WorkflowReplayer, WorkflowReplayerOptions};
-
-    let id = std::env::var("LIGHTSPEED_TEST_EXTERNAL_REPLAY_ID")?;
-    let client = connect_temporal(&TemporalConnectionConfig::from_env()?).await?;
-    let handle = client.get_workflow_handle::<ExternalSessionWorkflow>(id);
-    let events = handle
-        .fetch_history(Default::default())
-        .into_events()
-        .await?;
-    let scheduled: Vec<_> = events
-        .iter()
-        .filter_map(|event| match &event.attributes {
-            Some(Attributes::ActivityTaskScheduledEventAttributes(a)) => {
-                a.activity_type.as_ref().map(|ty| ty.name.as_str())
-            }
-            _ => None,
-        })
-        .collect();
-    ensure!(
-        scheduled.contains(&ACTIVITY_EXTERNAL_SESSION_IMPORT),
-        "history must include imported agent output"
-    );
-    ensure!(
-        !scheduled.contains(&ACTIVITY_EXTERNAL_SESSION_COMMIT),
-        "history must predate semantic import"
-    );
-    WorkflowReplayer::new(
-        WorkflowReplayerOptions::new()
-            .register_workflow::<ExternalSessionWorkflow>()?
-            .build(),
-    )?
-    .replay_workflow(handle.fetch_history(Default::default()))
-    .await?;
-    Ok(())
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -197,11 +152,9 @@ async fn external_steering_reaches_the_active_prompt_once() -> anyhow::Result<()
             .iter()
             .filter(|event| event.joins.run_id.as_ref() == Some(&run.id))
             .filter_map(|event| match &event.kind {
-                SessionEventKindView::ExternalTranscriptItemCommitted { item }
-                    if item.kind == api::ExternalTranscriptItemKindView::Assistant =>
-                {
-                    item.text.as_deref()
-                }
+                SessionEventKindView::ExternalEntriesCommitted { .. } => agent_entries(event)
+                    .find(|entry| is_assistant(entry))
+                    .and_then(|entry| entry.text.as_deref()),
                 SessionEventKindView::RunSteeringAccepted {
                     steering_id, input, ..
                 } => {
@@ -322,7 +275,6 @@ async fn trial_with_config(
             follow_url,
             link,
             daemon,
-            socket,
         };
         let result = async {
             open_session(&ctx, &catalog_url, config).await?;
@@ -466,8 +418,11 @@ async fn continue_conversation(
             ensure!(
                 events.iter().any(|e| matches!(
                     e.kind,
-                    SessionEventKindView::ExternalCapabilitiesNegotiated {
-                        load_session: true,
+                    SessionEventKindView::ExternalAgentDiagnostic {
+                        diagnostic: api::ExternalAgentDiagnosticView::CapabilitiesNegotiated {
+                            load_session: true,
+                            ..
+                        },
                         ..
                     }
                 )),
@@ -476,7 +431,13 @@ async fn continue_conversation(
             tokio::time::timeout(
                 Duration::from_secs(100),
                 wait_for_event(api, id, |event| {
-                    matches!(event, SessionEventKindView::ExternalInstanceStopped { .. })
+                    matches!(
+                        event,
+                        SessionEventKindView::ExternalAgentDiagnostic {
+                            diagnostic: api::ExternalAgentDiagnosticView::InstanceStopped,
+                            ..
+                        }
+                    )
                 }),
             )
             .await
@@ -498,7 +459,10 @@ async fn continue_conversation(
             .filter(|event| {
                 matches!(
                     event.kind,
-                    SessionEventKindView::ExternalCommandDispatched { .. }
+                    SessionEventKindView::ExternalAgentDiagnostic {
+                        diagnostic: api::ExternalAgentDiagnosticView::CommandDispatched { .. },
+                        ..
+                    }
                 )
             })
             .count()
@@ -518,10 +482,13 @@ async fn continue_conversation(
     let bindings: Vec<_> = events
         .iter()
         .filter_map(|e| match &e.kind {
-            SessionEventKindView::ExternalConversationBound {
+            SessionEventKindView::ExternalAgentDiagnostic {
                 instance_id,
-                conversation_id,
-                restored,
+                diagnostic:
+                    api::ExternalAgentDiagnosticView::ConversationBound {
+                        conversation_id,
+                        restored,
+                    },
             } => Some((instance_id, conversation_id, *restored)),
             _ => None,
         })
@@ -580,10 +547,12 @@ async fn decide_or_cancel(
             ensure!(draft.key.run_id == run.id && draft.kind == api::SessionDraftKind::Assistant);
             partial_id = draft.key.item_id.clone();
             ensure!(follow::snapshot(follow_url, snapshot.head.seq).await? == snapshot);
-            ensure!(!history(api, id).await?.iter().any(|e| matches!(
-                e.kind,
-                SessionEventKindView::ExternalTranscriptItemCommitted { .. }
-            )));
+            ensure!(
+                !history(api, id)
+                    .await?
+                    .iter()
+                    .any(|e| agent_entries(e).next().is_some())
+            );
             fs::write(release_draft, b"continue")?;
         }
         let approval = tokio::time::timeout(Duration::from_secs(30), async {
@@ -652,32 +621,18 @@ async fn decide_or_cancel(
         );
         let events = history(api, id).await?;
         if !cancel {
-            use api::ExternalTranscriptItemKindView as Kind;
-            let items: Vec<_> = events
-                .iter()
-                .filter_map(|e| match &e.kind {
-                    SessionEventKindView::ExternalTranscriptItemCommitted { item } => Some(item),
-                    _ => None,
-                })
-                .collect();
+            let items: Vec<_> = events.iter().flat_map(agent_entries).collect();
             ensure!(
-                items.iter().map(|item| item.kind).collect::<Vec<_>>()
-                    == [
-                        Kind::Assistant,
-                        Kind::Reasoning,
-                        Kind::ToolCall,
-                        Kind::ToolResult,
-                        Kind::Assistant
-                    ]
+                items.iter().map(|item| entry_kind(item)).collect::<Vec<_>>()
+                    == ["assistant", "reasoning", "toolCall", "toolResult", "assistant"]
             );
             ensure!(
-                items[0].item_id == partial_id
-                    && items[0].text.as_deref() == Some("I will inspect it.")
+                items[0].id == partial_id && items[0].text.as_deref() == Some("I will inspect it.")
             );
             use harness::storage::BlobStore;
             let metadata = harness::BlobRef::parse(
                 items[0]
-                    .native_ref
+                    .provenance_ref
                     .as_ref()
                     .context("native ACP metadata")?,
             )?;
@@ -686,12 +641,18 @@ async fn decide_or_cancel(
             ensure!(metadata == json!([{"metadata":{"_meta":{"language":"en"}},"textOffset":0}]));
             ensure!(items[1].text.as_deref() == Some("Checking locally."));
             ensure!(
-                items[2].native_ref.is_some()
-                    && items[3].native_ref.is_some()
-                    && items[2].native_id == items[3].native_id
+                items[2].provenance_ref.is_some()
+                    && items[3].provenance_ref.is_some()
+                    && items[2].provider_item_id == items[3].provider_item_id
             );
             ensure!(items[3].text.as_deref() == Some("ready"));
-            ensure!(items[3].duration_ms.is_some_and(|ms| ms > 0));
+            ensure!(
+                items[3]
+                    .display
+                    .as_ref()
+                    .and_then(|step| step.duration_ms)
+                    .is_some_and(|ms| ms > 0)
+            );
             ensure!(
                 items[4].text.as_deref() == Some(&approved)
                     && !items[4].text_truncated
@@ -700,11 +661,6 @@ async fn decide_or_cancel(
             );
             ensure!(follow::snapshot(follow_url, 0).await?.items.is_empty());
         }
-        ensure!(
-            !events
-                .iter()
-                .any(|e| matches!(e.kind, SessionEventKindView::ExternalUpdatesImported { .. }))
-        );
         let text = projected_run_text(&events, &run.id);
         let expected = if cancel {
             String::from("cancelled")
@@ -723,15 +679,42 @@ fn projected_run_text(events: &[api::SessionEventView], run_id: &str) -> String 
     events
         .iter()
         .filter(|event| event.joins.run_id.as_deref() == Some(run_id))
-        .filter_map(|event| match &event.kind {
-            SessionEventKindView::ExternalTranscriptItemCommitted { item }
-                if item.kind == api::ExternalTranscriptItemKindView::Assistant =>
-            {
-                item.text.clone()
-            }
-            _ => None,
-        })
+        .flat_map(agent_entries)
+        .filter(|entry| is_assistant(entry))
+        .filter_map(|entry| entry.text.clone())
         .collect()
+}
+
+/// The entries an external agent committed in this event: its messages,
+/// reasoning, tool calls and tool results, without the run's input.
+fn agent_entries(event: &api::SessionEventView) -> impl Iterator<Item = &api::ContextEntryView> {
+    let entries: &[api::ContextEntryView] = match &event.kind {
+        SessionEventKindView::ExternalEntriesCommitted { entries } => entries,
+        _ => &[],
+    };
+    entries.iter().filter(|entry| {
+        matches!(
+            entry.source,
+            Some(api::ContextEntrySourceView::ExternalAgent { .. })
+        )
+    })
+}
+
+fn is_assistant(entry: &api::ContextEntryView) -> bool {
+    entry_kind(entry) == "assistant"
+}
+
+/// Which kind of agent output an entry is.
+fn entry_kind(entry: &api::ContextEntryView) -> &'static str {
+    match entry.kind {
+        api::ContextEntryKindView::Message {
+            role: api::ContextMessageRoleView::Assistant,
+        } => "assistant",
+        api::ContextEntryKindView::ReasoningState => "reasoning",
+        api::ContextEntryKindView::ToolCall { .. } => "toolCall",
+        api::ContextEntryKindView::ToolResult { .. } => "toolResult",
+        _ => "other",
+    }
 }
 
 async fn history(

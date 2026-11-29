@@ -29,7 +29,8 @@ fn subagent_failure(error: api::AgentApiError) -> ActivityError {
         | Kind::ModelDefaultUnset
         | Kind::AudioBlobTooLarge
         | Kind::ResponseTooLarge
-        | Kind::SessionExecutionStopped => non_retryable_activity_error(error),
+        | Kind::SessionExecutionStopped
+        | Kind::ConversationLost => non_retryable_activity_error(error),
         Kind::Conflict
         | Kind::EnvironmentNotReady
         | Kind::SessionBootstrapFailed

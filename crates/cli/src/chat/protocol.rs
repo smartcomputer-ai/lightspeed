@@ -137,11 +137,9 @@ pub(crate) enum ChatEvent {
         session_id: String,
     },
     TranscriptDelta(ChatDelta),
+    /// Every live draft of the followed session, in display order.
     LiveDrafts {
         items: Vec<api::SessionDraftItemView>,
-    },
-    LiveDraftChanges {
-        changes: Vec<api::SessionDraftChange>,
     },
     RunChanged(ChatRunView),
     ApprovalsPending {
@@ -269,14 +267,26 @@ pub(crate) enum ChatDelta {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ChatTurn {
     pub turn_id: String,
+    /// An external agent's run in commit order: its messages, reasoning and
+    /// tool steps. When present they render in place of the reply.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub external_items: Vec<api::ExternalTranscriptItemView>,
+    pub steps: Vec<ChatTurnStep>,
     pub user: Option<ChatMessageView>,
     #[serde(default)]
     pub assistant_reasoning: Option<ChatReasoningView>,
     pub assistant: Option<ChatMessageView>,
     pub run: Option<ChatRunView>,
     pub tool_chains: Vec<ChatToolChainView>,
+}
+
+/// One step of a turn whose engine reports its conversation as it commits.
+/// A tool step holds one call, with its result once that commits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum ChatTurnStep {
+    Message(ChatMessageView),
+    Reasoning(ChatReasoningView),
+    Tools(ChatToolChainView),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

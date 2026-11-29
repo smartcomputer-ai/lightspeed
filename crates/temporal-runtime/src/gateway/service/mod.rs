@@ -2490,19 +2490,7 @@ impl AgentApiService for GatewayAgentApi {
             )));
         }
         if let Some(record) = self.external_record(&session_id).await? {
-            if record.lifecycle_status == harness::storage::SessionLifecycleStatus::Open
-                && self.execution_liveness(&session_id).await?
-                    == workflow::ExecutionLiveness::Running
-            {
-                return Ok(SessionRestartResponse {
-                    session: external::mutation_view(&record),
-                    restarted: false,
-                });
-            }
-            return Err(AgentApiError::new(
-                AgentApiErrorKind::SessionCapabilityUnavailable,
-                "a stopped external workflow cannot reconstruct its harness conversation from the session log",
-            ));
+            return self.restart_external_session(&record).await;
         }
         self.restart_session_from_log(&session_id).await
     }

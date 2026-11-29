@@ -16,8 +16,12 @@ fn limits() -> AgentLimits {
         max_unacknowledged_bytes: 7,
         max_stderr_bytes: 4,
         stop_grace_ms: 100,
+        read_lease_ms: 1_000,
+        record_retention_ms: RETENTION_MS,
     }
 }
+
+const RETENTION_MS: u64 = 60_000;
 
 fn start() -> StartAgentParams {
     StartAgentParams {
@@ -136,7 +140,7 @@ async fn reservations_and_receipts_survive_restart() {
         page.entries,
         vec![AgentJournalEntry::Message {
             seq: 1,
-            received_ms: Some(42),
+            received_ms: 42,
             data: line(b"done")
         }]
     );
@@ -288,26 +292,131 @@ async fn concurrent_writers_share_one_operation_and_one_backlog_budget() {
     assert_eq!(page.entries.len(), 1);
 }
 
+fn expired(error: ProtocolError) -> bool {
+    error.data
+        == ErrorData::NotFound {
+            reason: Some(NotFoundReason::Expired),
+        }
+}
+
+/// Wall-clock time well past the retention of anything ended before now.
+fn after_retention() -> i64 {
+    now_ms() + RETENTION_MS as i64 + 1
+}
+
 #[tokio::test(flavor = "current_thread")]
-async fn older_retained_stdout_remains_readable_without_a_capture_time() {
+async fn consumed_terminal_instances_expire_into_tombstones() {
     let dir = TempDir::new().unwrap();
     let (store, request) = running(dir.path()).await;
     let id = &request.instance_id;
-    store.append(id, line(b"old"), 17).await.unwrap();
-    drop(store);
-
-    let db = Connection::open(dir.path().join(DATABASE)).unwrap();
-    db.execute("ALTER TABLE messages DROP COLUMN received_ms", [])
+    let send = SendAgentParams {
+        instance_id: id.clone(),
+        operation_id: AgentOperationId::new("written").unwrap(),
+        data: line(b"task"),
+    };
+    store.reserve_send(&send, true).await.unwrap();
+    store
+        .finish_send(id, &send.operation_id, AgentSendOutcome::Written)
+        .await
         .unwrap();
-    drop(db);
-
-    let reopened = AgentStore::open(dir.path(), limits()).unwrap();
+    assert!(store.append(id, line(b"out"), 1).await.unwrap());
+    store.append_stderr(id, b"warn".to_vec()).await.unwrap();
     assert_eq!(
-        reopened.read(&read(id)).await.unwrap().entries,
-        vec![AgentJournalEntry::Message {
-            seq: 1,
-            data: line(b"old"),
-            received_ms: None
-        },]
+        store.expire(after_retention()).await.unwrap(),
+        0,
+        "a live instance never expires"
     );
+    store
+        .set_state(id, AgentInstanceState::Stopped {})
+        .await
+        .unwrap();
+    assert_eq!(
+        store.expire(after_retention()).await.unwrap(),
+        0,
+        "an unread journal keeps its instance"
+    );
+    store
+        .read(&ReadAgentParams {
+            after: 1,
+            ack: Some(1),
+            ..read(id)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        store.expire(now_ms()).await.unwrap(),
+        0,
+        "the retention runs from the end of the instance"
+    );
+    assert_eq!(store.expire(after_retention()).await.unwrap(), 1);
+
+    assert!(expired(store.state(id).await.unwrap_err()));
+    assert!(expired(store.read(&read(id)).await.unwrap_err()));
+    assert!(expired(store.reserve_send(&send, false).await.unwrap_err()));
+    assert!(expired(
+        store.reserve_start(&request, true).await.unwrap_err()
+    ));
+    let rows: i64 = store
+        .0
+        .lock()
+        .await
+        .connection
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM instances) + (SELECT COUNT(*) FROM messages)
+             + (SELECT COUNT(*) FROM sends) + (SELECT COUNT(*) FROM diagnostics)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 0);
+    drop(store);
+    let reopened = AgentStore::open(dir.path(), limits()).unwrap();
+    assert!(expired(
+        reopened.reserve_start(&request, true).await.unwrap_err()
+    ));
+    let other = AgentInstanceId::new("never-started").unwrap();
+    assert_eq!(
+        reopened.state(&other).await.unwrap_err().data,
+        ErrorData::NotFound { reason: None }
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn reading_a_settled_journal_through_its_end_allows_expiry_without_an_ack() {
+    let dir = TempDir::new().unwrap();
+    let (store, request) = running(dir.path()).await;
+    let id = &request.instance_id;
+    assert!(store.append(id, line(b"one"), 1).await.unwrap());
+    assert!(store.append(id, line(b"two"), 2).await.unwrap());
+    let partial = ReadAgentParams {
+        max_entries: 1,
+        ..read(id)
+    };
+    store.read(&partial).await.unwrap();
+    store
+        .set_state(id, AgentInstanceState::Interrupted {})
+        .await
+        .unwrap();
+    store.read(&partial).await.unwrap();
+    assert_eq!(
+        store.expire(after_retention()).await.unwrap(),
+        0,
+        "a page short of the journal end does not drain it"
+    );
+    let page = store.read(&read(id)).await.unwrap();
+    assert_eq!(page.next, page.end);
+    assert_eq!(store.expire(after_retention()).await.unwrap(), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn instances_interrupted_by_a_restart_record_their_end() {
+    let dir = TempDir::new().unwrap();
+    let (store, request) = running(dir.path()).await;
+    drop(store);
+    let store = AgentStore::open(dir.path(), limits()).unwrap();
+    assert_eq!(
+        store.state(&request.instance_id).await.unwrap(),
+        AgentInstanceState::Interrupted {}
+    );
+    assert_eq!(store.expire(after_retention()).await.unwrap(), 1);
 }

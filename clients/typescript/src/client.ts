@@ -2,9 +2,9 @@ import { normalizeEndpoint } from "./endpoint.js";
 import type { ClientConnectionResponse, ClientOperationId, ClientOperationParams, ClientOperationResult } from "./operations.js";
 import { PlatformHelpers } from "./generated/platform-helpers.js";
 import { PLATFORM_OPERATIONS, type PlatformOperationId, type PlatformOperationParams } from "./generated/platform.js";
-import { readSessionFollowStream } from "./session-follow.js";
+import { applySessionFollowUpdate, readSessionFollowStream, sessionFollowState, type SessionFollowFrame } from "./session-follow.js";
 import { readEventStream } from "./event-stream.js";
-import type { AgentNotification, SessionFollowNotification, UniverseWatchParams } from "./generated/types.js";
+import type { AgentNotification, UniverseWatchParams } from "./generated/types.js";
 import type {
   EventCursor,
   InputItem,
@@ -212,18 +212,23 @@ export class LightspeedClient extends LightspeedHelpers {
     }
   }
 
-  /** Resume after the last delivered durable cursor and refresh drafts on every connection. */
-  async *followSession(sessionId: string, options: WatchOptions & { after?: number } = {}): AsyncGenerator<SessionFollowNotification> {
-    let cursor = options.after ?? 0;
+  /**
+   * Follow committed events and live drafts. Each frame carries the events it committed
+   * and the state after it. A reconnect resumes after the last applied event and starts
+   * again with no drafts.
+   */
+  async *followSession(sessionId: string, options: WatchOptions & { after?: number } = {}): AsyncGenerator<SessionFollowFrame> {
+    let state = sessionFollowState(options.after ?? 0);
     let attempts = 0;
     while (!options.signal?.aborted) {
       try {
-        const response = await this.openFollowSession({ sessionId, after: cursor }, options);
+        state = sessionFollowState(state.cursor);
+        const response = await this.openFollowSession({ sessionId, after: state.cursor }, options);
         const readOne = (seq: number) => this.readEvents(sessionId, { ...callOptions(options), after: {seq}, limit: 1 });
-        for await (const frame of readSessionFollowStream(response.body!, cursor, readOne)) {
-          if (frame.method === "session/follow/events") cursor = frame.params.through.seq;
+        for await (const update of readSessionFollowStream(response.body!, readOne)) {
+          state = applySessionFollowUpdate(state, update);
           attempts = 0;
-          yield frame;
+          yield { events: update.events, state };
         }
       } catch (error) {
         if (options.signal?.aborted) return;

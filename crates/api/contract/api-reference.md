@@ -256,7 +256,7 @@ Moves an unshared root session to universe visibility, one way; its delegated ch
 
 **Follow one session transcript**
 
-Requires Accept: text/event-stream. Streams consecutive durable event pages after the supplied sequence, then an ordered snapshot of active drafts at the same head. Later draft changes name their base revision and UTF-8 byte offsets. On disconnect or revision mismatch, reconnect after the last durable sequence applied. Streams rotate after 15 minutes.
+Requires Accept: text/event-stream. Each connection starts with no live drafts. Every update frame carries consecutive durable events after the supplied sequence, then the draft changes that hold at its cursor; apply both before rendering. A draft whose item a frame commits is removed in that frame. On disconnect, reconnect after the last durable sequence applied and discard the drafts. Streams rotate after 15 minutes.
 
 - HTTP: `GET /api/v1/universes/{universe}/sessions/{sessionId}/follow`
 - Success: `200`

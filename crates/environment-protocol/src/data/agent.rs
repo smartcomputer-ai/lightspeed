@@ -6,12 +6,28 @@
 //! envd appends complete stdout lines to the durable journal before publishing
 //! them. At its unacknowledged byte ceiling it applies backpressure. It must
 //! still serve reads, acknowledgements and stop requests while stdout is
-//! blocked. There is no deadline on the lifetime of a running instance.
-//! Oversized lines and an unterminated final line fail the instance, leaving
-//! earlier entries readable. Stderr is drained separately into a bounded tail.
+//! blocked. Oversized lines and an unterminated final line fail the instance,
+//! leaving earlier entries readable. Stderr is drained separately into a
+//! bounded tail.
+//!
+//! A running instance is held by a read lease: `agent/read` and `agent/send`
+//! renew it, and an in-flight read holds it for its whole wait. After
+//! `limits.agent.readLeaseMs` without either, envd stops the instance as
+//! `agent/stop` would, so an abandoned harness cannot keep the environment
+//! awake. A consumer that pauses longer must keep reading, for example with a
+//! long-polling read. A deliberate daemon shutdown stops running instances
+//! the same way before the daemon exits; an automatic upgrade first waits a
+//! bounded time for them to end. Instances that were still live when a
+//! daemon died are `interrupted` at its next start.
+//!
 //! Start and send receipts live as long as the instance record, independently
-//! of journal acknowledgements. Requests for an expired instance return
-//! `notFound` (`expired`), including attempts to start that ID again.
+//! of journal acknowledgements. A terminal instance whose journal has been
+//! acknowledged through its end, or read through its end after it ended, is
+//! retained for `limits.agent.recordRetentionMs` from the end of the instance.
+//! Then its journal, receipts and diagnostics are released together and a
+//! tombstone remains: requests for that ID return `notFound` (`expired`),
+//! including attempts to start that ID again. A journal never consumed to its
+//! end is retained.
 
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use thiserror::Error;
@@ -72,6 +88,12 @@ pub struct AgentLimits {
     pub max_stderr_bytes: u64,
     /// Grace before forced tree termination; zero for `immediateKill`.
     pub stop_grace_ms: u64,
+    /// A running instance with neither `agent/read` nor `agent/send` for this
+    /// long is stopped. An in-flight read holds the lease while it waits.
+    pub read_lease_ms: u64,
+    /// How long a terminal, fully consumed instance remains readable before
+    /// its record expires.
+    pub record_retention_ms: u64,
 }
 
 /// `agent/start` reserves the instance ID durably before spawning. Repeating
@@ -113,7 +135,8 @@ pub enum AgentInstanceState {
     Exited {
         exit: ExitStatus,
     },
-    /// Requested stop has completed.
+    /// A stop has completed: `agent/stop`, an expired read lease or a
+    /// deliberate daemon shutdown.
     Stopped {},
     /// Supervision was lost, e.g. by a daemon restart with a live instance.
     Interrupted {},
@@ -322,13 +345,8 @@ pub enum AgentJournalEntry {
         seq: u64,
         data: AgentMessage,
         /// Monotonic milliseconds since stdout capture began for this instance.
-        /// Older retained journal entries may omit this observation.
-        #[serde(
-            default,
-            rename = "receivedMs",
-            skip_serializing_if = "Option::is_none"
-        )]
-        received_ms: Option<u64>,
+        #[serde(rename = "receivedMs")]
+        received_ms: u64,
     },
     /// Unavailable inclusive interval `from..=through`.
     Gap {
@@ -418,12 +436,14 @@ mod tests {
             max_unacknowledged_bytes: 1000,
             max_stderr_bytes: 64,
             stop_grace_ms: 100,
+            read_lease_ms: 1_800_000,
+            record_retention_ms: 604_800_000,
         };
         let page = serde_json::from_value(json!({
             "state": {"kind": "interrupted"},
             "entries": [
                 {"kind": "gap", "from": 10, "through": 12, "reason": "lost"},
-                {"kind": "message", "seq": 13, "data": "e30="}
+                {"kind": "message", "seq": 13, "receivedMs": 5, "data": "e30="}
             ],
             "next": 13,
             "end": 14

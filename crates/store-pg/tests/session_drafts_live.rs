@@ -127,31 +127,32 @@ async fn native_append_retries_supersession_and_durable_turn_retirement() {
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires PostgreSQL"]
-async fn external_page_atomically_advances_cursor_and_retires_display_and_staging() {
+async fn external_import_commits_atomically_and_survives_an_emptied_preview() {
     let (store, session) = setup(SessionEngine::External).await;
     let binary = "a\u{0000}b".repeat(10_000);
     let mut private = text("raw", 0, &binary);
     private.kind = DraftItemKind::Native;
-    let page = ExternalDraftPage {
+    let page = ExternalImportCommit {
         run_id: Some(4),
         instance_id: "i".into(),
         expected_cursor: 0,
         through: 11,
-        finalized: false,
+        sealed: false,
         expected_head: None,
         mutations: vec![
             DraftMutation::Append(text("reply", 0, "visible")),
             DraftMutation::Append(private),
         ],
-        checkpoint: json!({"partial":true}),
+        state: json!({"partial":true}),
         events: vec![],
     };
     store
-        .apply_external_draft_page(&session, page.clone())
+        .commit_external_import(&session, page.clone())
         .await
         .unwrap();
+    // A retried commit returns its first result.
     store
-        .apply_external_draft_page(&session, page.clone())
+        .commit_external_import(&session, page.clone())
         .await
         .unwrap();
     let snapshot = store.draft_snapshot(&session).await.unwrap();
@@ -161,19 +162,57 @@ async fn external_page_atomically_advances_cursor_and_retires_display_and_stagin
     assert_eq!(snapshot.items[0].text, "visible");
     assert_eq!(
         store
-            .read_external_draft(&session, "i", "raw", 16000, 3000)
+            .read_external_import_item(&session, "i", "raw", 16000, 3000)
             .await
             .unwrap(),
         binary.as_bytes()[16000..19000]
     );
-    let mut done = ExternalDraftPage {
+
+    // The preview is disposable: emptying it loses no import content, and
+    // the next page continues the item while the preview skips it.
+    sqlx::query("DELETE FROM session_draft_items")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let more = ExternalImportCommit {
         expected_cursor: 11,
-        through: 11,
-        finalized: true,
-        mutations: vec![DraftMutation::Retire {
-            item_id: "reply".into(),
-        }],
-        checkpoint: json!(null),
+        through: 12,
+        mutations: vec![DraftMutation::Append(text("reply", 7, " more"))],
+        ..page.clone()
+    };
+    store.commit_external_import(&session, more).await.unwrap();
+    assert_eq!(
+        store
+            .read_external_import_item(&session, "i", "reply", 0, 64)
+            .await
+            .unwrap(),
+        b"visible more"
+    );
+    assert!(
+        store
+            .draft_snapshot(&session)
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    let imported = store.external_import_state(&session, "i").await.unwrap();
+    assert_eq!(imported.cursor, 12);
+    assert_eq!(imported.state, json!({"partial":true}));
+
+    let mut sealed = ExternalImportCommit {
+        expected_cursor: 12,
+        through: 12,
+        sealed: true,
+        mutations: vec![
+            DraftMutation::Retire {
+                item_id: "reply".into(),
+            },
+            DraftMutation::Retire {
+                item_id: "raw".into(),
+            },
+        ],
+        state: json!(null),
         events: vec![
             ExternalEvent::RunCompleted {
                 run_id: 4,
@@ -183,10 +222,10 @@ async fn external_page_atomically_advances_cursor_and_retires_display_and_stagin
             .uncommitted(2)
             .unwrap(),
         ],
-        ..page
+        ..page.clone()
     };
-    // A dangling CAS ref rolls back draft removal and the checkpoint as well.
-    let mut bad = done.clone();
+    // A dangling CAS ref rolls back the import state as well.
+    let mut bad = sealed.clone();
     bad.events = vec![
         ExternalEvent::RunCompleted {
             run_id: 4,
@@ -197,150 +236,69 @@ async fn external_page_atomically_advances_cursor_and_retires_display_and_stagin
         .unwrap(),
     ];
     assert!(matches!(
-        store.apply_external_draft_page(&session, bad).await,
+        store.commit_external_import(&session, bad).await,
         Err(SessionStoreError::MissingBlobs { .. })
     ));
-    assert_eq!(store.draft_snapshot(&session).await.unwrap(), snapshot);
     assert_eq!(
         store
-            .external_draft_checkpoint(&session, "i")
+            .external_import_state(&session, "i")
             .await
             .unwrap()
             .state,
         json!({"partial":true})
     );
     let head = store
-        .apply_external_draft_page(&session, done.clone())
+        .commit_external_import(&session, sealed.clone())
         .await
         .unwrap();
     assert_eq!(head.as_ref().unwrap().seq.as_u64(), 1);
     assert_eq!(
         store
-            .apply_external_draft_page(&session, done.clone())
+            .commit_external_import(&session, sealed.clone())
             .await
             .unwrap(),
         head
     );
     assert!(
         store
-            .draft_snapshot(&session)
-            .await
-            .unwrap()
-            .items
-            .is_empty()
-    );
-    assert!(
-        store
-            .read_external_draft(&session, "i", "raw", 0, 1)
+            .read_external_import_item(&session, "i", "raw", 0, 1)
             .await
             .is_err()
     );
-    done.expected_cursor = 8;
-    done.expected_head = head.clone();
+    sealed.expected_cursor = 8;
+    sealed.expected_head = head.clone();
     assert!(matches!(
-        store
-            .apply_external_draft_page(&session, done.clone())
-            .await,
+        store.commit_external_import(&session, sealed).await,
         Err(SessionStoreError::DataRejected { .. })
     ));
-    let next = store
-        .append(AppendSessionEvents {
-            session_id: session.clone(),
-            expected_head: head,
-            events: vec![
-                ExternalEvent::RunStarted { run_id: 5 }
-                    .uncommitted(3)
-                    .unwrap(),
-            ],
-        })
-        .await
-        .unwrap()
-        .entries
-        .pop()
-        .unwrap()
-        .position;
-    done.expected_cursor = 11;
-    done.expected_head = Some(next);
-    done.run_id = Some(5);
-    done.mutations.clear();
-    done.events = vec![
-        ExternalEvent::RunCancelled { run_id: 5 }
-            .uncommitted(4)
-            .unwrap(),
-    ];
-    assert_eq!(
-        store
-            .apply_external_draft_page(&session, done)
-            .await
-            .unwrap()
-            .unwrap()
-            .seq
-            .as_u64(),
-        3
-    );
-}
 
-#[tokio::test(flavor = "current_thread")]
-#[ignore = "requires PostgreSQL"]
-async fn upgraded_journal_starts_at_its_last_committed_legacy_cursor() {
-    let (store, session) = setup(SessionEngine::External).await;
-    let reference = store.put_bytes(b"{}\n".to_vec()).await.unwrap();
-    let events = [(1, 10), (11, 19)].map(|(from, through)| {
-        ExternalEvent::UpdatesImported {
-            run_id: Some(1),
-            instance_id: "legacy".into(),
-            from,
-            through,
-            batch_ref: reference.clone(),
-            driver: "acp-v1".into(),
-            replay: false,
-        }
-        .uncommitted(1)
-        .unwrap()
-    });
-    let head = store
-        .append(AppendSessionEvents {
-            session_id: session.clone(),
-            expected_head: None,
-            events: events.into(),
-        })
-        .await
-        .unwrap()
-        .entries
-        .pop()
-        .unwrap()
-        .position;
-    let mut page = ExternalDraftPage {
-        run_id: Some(1),
-        instance_id: "legacy".into(),
-        expected_cursor: 10,
-        through: 20,
-        finalized: false,
-        expected_head: Some(head.clone()),
+    // A new process's first commit drops its predecessor's import.
+    let next = ExternalImportCommit {
+        run_id: Some(5),
+        instance_id: "j".into(),
+        expected_cursor: 0,
+        through: 3,
+        sealed: false,
+        expected_head: head,
         mutations: vec![],
-        checkpoint: json!(null),
+        state: json!(null),
         events: vec![],
     };
-    assert!(matches!(
-        store
-            .apply_external_draft_page(&session, page.clone())
-            .await,
-        Err(SessionStoreError::DataRejected { .. })
-    ));
-    page.expected_cursor = 19;
+    store.commit_external_import(&session, next).await.unwrap();
     assert_eq!(
         store
-            .apply_external_draft_page(&session, page)
-            .await
-            .unwrap(),
-        Some(head)
-    );
-    assert_eq!(
-        store
-            .external_draft_checkpoint(&session, "legacy")
+            .external_import_state(&session, "i")
             .await
             .unwrap()
             .cursor,
-        20
+        0
+    );
+    assert_eq!(
+        store
+            .external_import_state(&session, "j")
+            .await
+            .unwrap()
+            .cursor,
+        3
     );
 }

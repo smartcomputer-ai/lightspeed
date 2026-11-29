@@ -33,17 +33,40 @@ CREATE TABLE session_draft_blocks (
     PRIMARY KEY (item, block_no)
 );
 
-CREATE TABLE session_draft_checkpoints (
+-- Durable import of an external agent instance's journal: its cursor, the
+-- importer's checkpoint and the only copy of transcript items still open.
+-- The draft tables above are a disposable preview and may be emptied at any time.
+CREATE TABLE session_external_imports (
     universe_id uuid NOT NULL,
     session_id text NOT NULL,
     instance_id text NOT NULL,
-    previous_cursor bigint NOT NULL,
-    through_cursor bigint NOT NULL CHECK (through_cursor >= previous_cursor),
-    finalized boolean NOT NULL,
+    cursor bigint NOT NULL CHECK (cursor >= 0),
+    receipt_from bigint CHECK (receipt_from <= cursor),
+    receipt_expected_head bigint,
+    receipt_sealed boolean,
     result_head bigint,
     state jsonb NOT NULL,
     PRIMARY KEY (universe_id, session_id, instance_id),
     FOREIGN KEY (universe_id, session_id) REFERENCES sessions ON DELETE CASCADE
+);
+
+CREATE TABLE session_external_import_items (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    universe_id uuid NOT NULL,
+    session_id text NOT NULL,
+    instance_id text NOT NULL,
+    item_id text NOT NULL,
+    byte_length bigint NOT NULL DEFAULT 0 CHECK (byte_length >= 0),
+    UNIQUE (universe_id, session_id, instance_id, item_id),
+    FOREIGN KEY (universe_id, session_id, instance_id)
+        REFERENCES session_external_imports ON DELETE CASCADE
+);
+
+CREATE TABLE session_external_import_blocks (
+    item bigint NOT NULL REFERENCES session_external_import_items ON DELETE CASCADE,
+    block_no bigint NOT NULL,
+    data bytea NOT NULL CHECK (octet_length(data) BETWEEN 1 AND 16384),
+    PRIMARY KEY (item, block_no)
 );
 
 -- A delayed native writer must still see a durable turn/run end after the

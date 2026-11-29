@@ -252,6 +252,76 @@ impl SessionTools {
         }
     }
 
+    async fn invoke_agent_close(
+        &self,
+        request: &harness::ToolInvocationCallRequest,
+    ) -> Result<ToolInvocationResult, CoreAgentIoError> {
+        use crate::subagents::{OwnedChildClose, close_owned_child};
+        let call = &request.call;
+        let args: tools::agent_close::AgentCloseArgs = match self.read_tool_args(call).await? {
+            Ok(args) => args,
+            Err(failed) => return Ok(failed),
+        };
+        let child_session_id = match args.validate() {
+            Ok(id) => id,
+            Err(error) => {
+                return failed_result(self.blobs.as_ref(), call.call_id.clone(), error.to_string())
+                    .await;
+            }
+        };
+        if request.subagents_policy.is_none() {
+            return failed_result(
+                self.blobs.as_ref(),
+                call.call_id.clone(),
+                "agent_close requires the subagents grant",
+            )
+            .await;
+        }
+        let sessions = self
+            .sessions
+            .as_deref()
+            .ok_or_else(|| io_error("closing a child requires a session store"))?;
+        let runtime = self
+            .subagent_runtime
+            .as_deref()
+            .ok_or_else(|| io_error("closing a child is unavailable on this worker"))?;
+        let refusal = match close_owned_child(
+            sessions,
+            runtime,
+            &request.session_id,
+            &child_session_id,
+        )
+        .await
+        {
+            Ok(OwnedChildClose::Closed) => {
+                let output = tools::agent_close::AgentCloseOutput {
+                    session_id: child_session_id.as_str().to_owned(),
+                };
+                let text = format!("Closed child {child_session_id}.");
+                return self.succeeded_tool_result(call, &output, text).await;
+            }
+            Ok(OwnedChildClose::NotOwnedChild) => {
+                "child_session_id must identify one of your direct children.".to_owned()
+            }
+            Ok(OwnedChildClose::AssignmentOutstanding) => format!(
+                "child {child_session_id} still has an outstanding assignment. Await or cancel its assignment first, then close it."
+            ),
+            Err(error)
+                if matches!(
+                    error.kind,
+                    api::AgentApiErrorKind::Internal | api::AgentApiErrorKind::OperationPending
+                ) =>
+            {
+                return Err(CoreAgentIoError::Retryable {
+                    message: error.message,
+                    retry_after: None,
+                });
+            }
+            Err(error) => error.message,
+        };
+        failed_result(self.blobs.as_ref(), call.call_id.clone(), refusal).await
+    }
+
     async fn invoke_cancel_call(
         &self,
         call: &harness::ToolInvocationRequest,
@@ -1885,6 +1955,16 @@ impl SessionTools {
         {
             return self
                 .invoke_agent_message(&request)
+                .await
+                .map(ToolCallExecution::Completed);
+        }
+        if call
+            .tool_id
+            .as_ref()
+            .is_some_and(|id| id.as_str() == tools::agent_close::AGENT_CLOSE_TOOL_ID)
+        {
+            return self
+                .invoke_agent_close(&request)
                 .await
                 .map(ToolCallExecution::Completed);
         }

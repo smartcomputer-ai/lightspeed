@@ -53,30 +53,7 @@ const SESSION_COLUMNS: &str = r#"
     updated_at_ms
 "#;
 
-// Older external projections predate the agent ID. Their immutable opening
-// event is always at seq 1, so the fallback is a single primary-key lookup.
-// Use the same projection in list/watch, individual reads and locked updates.
-macro_rules! summary_row {
-    ($external:literal) => {
-        concat!(
-            "CASE WHEN ",
-            $external,
-            " AND NOT (ss.summary_json ? 'external_agent_id')
-             THEN jsonb_set(to_jsonb(ss), '{summary_json,external_agent_id}', COALESCE((
-                 SELECT e.entry_json #> '{event,payload,agent_id}' FROM session_events e
-                 WHERE e.universe_id=ss.universe_id AND e.session_id=ss.session_id
-                   AND e.seq=1 AND e.event_kind='lightspeed.external.session.opened'
-             ), 'null'::jsonb))
-             ELSE to_jsonb(ss) END"
-        )
-    };
-}
-const CATALOG_SUMMARY: &str = summary_row!("s.engine='external'");
-const SESSION_SUMMARY: &str = concat!(
-    "(SELECT ",
-    summary_row!("sessions.engine='external'"),
-    " FROM session_summary ss WHERE ss.universe_id=sessions.universe_id AND ss.session_id=sessions.session_id) AS summary_row"
-);
+const SESSION_SUMMARY: &str = "(SELECT to_jsonb(ss) FROM session_summary ss WHERE ss.universe_id = sessions.universe_id AND ss.session_id = sessions.session_id) AS summary_row";
 const NO_SUMMARY: &str = "NULL::jsonb AS summary_row";
 
 impl PgStore {
@@ -431,7 +408,7 @@ impl PgStore {
             .join(", ");
         let access = crate::access::session_summary_columns();
         let root = crate::access::SESSION_ROOT_JOIN;
-        let query = format!("SELECT {columns}, {CATALOG_SUMMARY} AS summary_row, {access}
+        let query = format!("SELECT {columns}, to_jsonb(ss) AS summary_row, {access}
             FROM sessions s
             LEFT JOIN session_summary ss ON ss.universe_id=s.universe_id AND ss.session_id=s.session_id
             {root}
@@ -521,7 +498,7 @@ impl PgStore {
             .join(", ");
         let query = format!(
             r#"
-            SELECT {session_columns}, {CATALOG_SUMMARY} AS summary_row, {summary_columns}
+            SELECT {session_columns}, to_jsonb(ss) AS summary_row, {summary_columns}
             FROM sessions s
             LEFT JOIN session_summary ss ON ss.universe_id = s.universe_id AND ss.session_id = s.session_id
             {root_join}
@@ -882,6 +859,21 @@ impl SessionStore for PgStore {
         .await
         .map_err(|error| session_sql_error("lookup assignment", error))?;
         Ok(id.map(SessionId::new))
+    }
+
+    async fn child_has_active_assignment(
+        &self,
+        child_session_id: &SessionId,
+    ) -> Result<bool, SessionStoreError> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM session_subagent_delegations
+             WHERE universe_id = $1 AND child_session_id = $2 AND NOT released)",
+        )
+        .bind(self.config.universe_id)
+        .bind(child_session_id.as_str())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|error| session_sql_error("check active child assignment", error))
     }
 
     async fn release_subagent_assignment(
@@ -2119,6 +2111,8 @@ impl OriginColumns {
     }
 }
 
+/// Slots held in the tree. A closed child runs nothing, so a slot its execution
+/// never released (one terminated with its workflow) heals when the child closes.
 async fn active_assignments_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     universe_id: Uuid,
@@ -2129,7 +2123,7 @@ async fn active_assignments_in_tx(
         SELECT count(*) FROM session_subagent_delegations a
         JOIN sessions s ON s.universe_id = a.universe_id AND s.session_id = a.child_session_id
         WHERE s.universe_id = $1 AND s.origin_root_session_id = $2 AND s.deleted_at_ms IS NULL
-          AND NOT a.released
+          AND s.lifecycle_status <> 'closed' AND NOT a.released
         "#,
     )
     .bind(universe_id)
@@ -2221,14 +2215,11 @@ async fn load_summary_in_tx(
     universe_id: Uuid,
     record: &mut SessionRecord,
 ) -> Result<(), SessionStoreError> {
-    let value = sqlx::query_scalar(concat!(
-        "SELECT ",
-        summary_row!("$3::boolean"),
-        " FROM session_summary ss WHERE universe_id=$1 AND session_id=$2"
-    ))
+    let value = sqlx::query_scalar(
+        "SELECT to_jsonb(ss) FROM session_summary ss WHERE universe_id=$1 AND session_id=$2",
+    )
     .bind(universe_id)
     .bind(record.session_id.as_str())
-    .bind(record.engine == SessionEngine::External)
     .fetch_optional(&mut **tx)
     .await
     .map_err(|error| session_sql_error("load locked session summary", error))?;

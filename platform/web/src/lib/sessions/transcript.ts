@@ -1,4 +1,4 @@
-import type { ExternalAssistantPartView, LlmUsageView, SessionEngine, ToolItemStatus } from "@lightspeed-ai/sdk";
+import type { LlmUsageView, ToolItemStatus } from "@lightspeed-ai/sdk";
 import type { SessionEvent, SessionItem, SessionRunView, ToolCallDisplay, ToolAttachmentView } from "@/api";
 
 /// Folded chat model for a session. The event log is the source of truth;
@@ -30,7 +30,8 @@ export type TranscriptEntry =
       kind: "message";
       key: string;
       role: "user" | "assistant";
-      /// A native agent message, eligible as the public reply only after successful completion.
+      /// An external agent's message. It is the run's reply only when the run's
+      /// recorded output names it.
       external?: true;
       origin?: string;
       text: string;
@@ -71,8 +72,6 @@ export interface TranscriptRunSummary {
   status: "completed" | "failed" | "cancelled";
   /// null means the completion carries no CAS output reference; undefined means unknown.
   outputContentRef?: string | null;
-  /// Rendered message selected from the projected agent stream.
-  outputMessageKey?: string;
   error?: string;
   /// The engine's classification of a failed run, e.g. `requestRejected`.
   failureKind?: string;
@@ -100,7 +99,7 @@ export function runFailureText(summary: Pick<TranscriptRunSummary, "error" | "fa
 export interface TranscriptToolCall {
   callId: string;
   toolId?: string | null;
-  /// External harnesses supply a display title in place of a model-facing tool name.
+  /// An external agent ran the call. Its name is the agent's own title for it.
   external?: true;
   toolName: string;
   status: ToolItemStatus;
@@ -197,9 +196,6 @@ export interface TranscriptState {
   /// optimistic send resolve its run before its own POST returns (the tail
   /// is usually faster than the gateway's acceptance poll).
   runBySubmission: Map<string, string>;
-  pendingExternalInputs: Map<string, Extract<TranscriptEntry, { kind: "message" }>[]>;
-  /// Last open assistant message per run. A native work boundary or a journal gap closes it.
-  externalMessages: Map<string, { index: number; instanceId: string; messageId: string | null }>;
   /// Client submission id → steering id, from `runSteeringAccepted`.
   steeringBySubmission: Map<string, string>;
   /// Tool event metadata, context items, and results arrive separately.
@@ -241,8 +237,6 @@ export function emptyTranscript(): TranscriptState {
     finishedRuns: new Set(),
     unstartedRuns: new Set(),
     runBySubmission: new Map(),
-    pendingExternalInputs: new Map(),
-    externalMessages: new Map(),
     steeringBySubmission: new Map(),
     toolCallByCallId: new Map(),
     toolGroupByBatchId: new Map(),
@@ -286,7 +280,6 @@ export function runInProgress(state: TranscriptState): boolean {
 export function applyEvents(
   state: TranscriptState,
   events: SessionEvent[],
-  engine: SessionEngine = "core",
 ): TranscriptState {
   const next: TranscriptState = {
     entries: state.entries.slice(),
@@ -301,8 +294,6 @@ export function applyEvents(
     finishedRuns: state.finishedRuns,
     unstartedRuns: state.unstartedRuns,
     runBySubmission: state.runBySubmission,
-    pendingExternalInputs: state.pendingExternalInputs,
-    externalMessages: new Map(state.externalMessages),
     steeringBySubmission: state.steeringBySubmission,
     toolCallByCallId: state.toolCallByCallId,
     toolGroupByBatchId: state.toolGroupByBatchId,
@@ -321,48 +312,39 @@ export function applyEvents(
         // Retain its event position without inventing a model tool call or
         // transcript entry for work owned by the parked outer invocation.
         break;
-      case "externalTranscriptItemCommitted": {
-        if (event.joins.runId) applyExternalItem(next, event.joins.runId, kind.item);
-        break;
-      }
-      case "externalUpdatesImported": {
-        if (event.joins.runId && !kind.replay) appendExternalMessages(next, event.joins.runId, event.cursor.seq, kind);
-        break;
-      }
-      case "externalCommandDispatched":
-        if (kind.agentMessageWarning) {
-          next.entries.push({ kind: "marker", key: `evt-${event.cursor.seq}`, text: kind.agentMessageWarning, tone: "muted" });
-        }
-        break;
-      case "externalJournalGap": {
-        if (event.joins.runId) next.externalMessages.delete(event.joins.runId);
-        break;
-      }
-      case "externalAgentMessageAccepted":
-        applyItems(next, [kind.entry]);
-        break;
-      case "externalInstanceStarted":
-      case "externalInstanceStopped":
-      case "externalInstanceLost":
-      case "externalCapabilitiesNegotiated":
-        next.runRevision += 1;
-        break;
+      case "externalEntriesCommitted":
       case "contextEntriesApplied":
       case "contextKeyPrefixReplaced":
         applyItems(next, kind.entries);
+        break;
+      case "externalAgentMessageAccepted":
+        applyItems(next, [kind.entry]);
+        break;
+      case "externalAgentDiagnostic": {
+        const diagnostic = kind.diagnostic;
+        if (diagnostic.type === "commandDispatched" && diagnostic.agentMessageWarning) {
+          next.entries.push({ kind: "marker", key: `evt-${event.cursor.seq}`, text: diagnostic.agentMessageWarning, tone: "muted" });
+        }
+        // The agent's capabilities decide which controls the session offers.
+        if (["instanceStarted", "instanceStopped", "instanceLost", "capabilitiesNegotiated"].includes(diagnostic.type)) {
+          next.runRevision += 1;
+        }
+        break;
+      }
+      case "externalConversationLost":
+        next.entries.push({
+          kind: "marker", key: `evt-${event.cursor.seq}`, tone: "error",
+          text: `The agent's conversation is lost, so this session cannot run again: ${kind.reason}`,
+        });
+        next.runRevision += 1;
         break;
       case "runAccepted":
         if (kind.submissionId) {
           next.runBySubmission.set(kind.submissionId, String(kind.runId));
         }
-        if (engine === "external") {
-          next.pendingExternalInputs.set(kind.runId, externalInputMessages(event, kind.runId, kind.source.entries));
-        }
         enqueueRun(next, String(kind.runId));
         break;
       case "runStarted":
-        next.entries.push(...next.pendingExternalInputs.get(kind.runId) ?? []);
-        next.pendingExternalInputs.delete(kind.runId);
         next.completeUsageRuns.add(String(kind.runId));
         startRun(next, String(kind.runId), event.observedAtMs);
         break;
@@ -375,9 +357,6 @@ export function applyEvents(
       case "runSteeringAccepted":
         if (event.joins.submissionId) {
           next.steeringBySubmission.set(event.joins.submissionId, kind.steeringId);
-        }
-        if (engine === "external") {
-          next.entries.push(...externalInputMessages(event, kind.runId, kind.input, kind.steeringId));
         }
         next.runRevision += 1;
         break;
@@ -469,7 +448,6 @@ export function applyEvents(
         break;
       }
       case "runFailed": {
-        next.pendingExternalInputs.delete(kind.runId);
         const runId = String(kind.runId);
         next.finishedRuns.add(runId);
         finishRun(next, runId);
@@ -481,7 +459,6 @@ export function applyEvents(
         break;
       }
       case "runCancelled": {
-        next.pendingExternalInputs.delete(kind.runId);
         const runId = String(kind.runId);
         next.finishedRuns.add(runId);
         const wasQueued = next.unstartedRuns.has(runId)
@@ -525,8 +502,6 @@ export function applyEvents(
         break;
       }
       case "sessionClosed":
-        next.pendingExternalInputs.clear();
-        next.externalMessages.clear();
         if (next.compaction) {
           setCompactionMarker(next, next.compaction.markerKey, "context compaction interrupted", "muted");
           next.compaction = null;
@@ -549,83 +524,6 @@ export function applyEvents(
   return next;
 }
 
-function externalInputMessages(
-  event: SessionEvent, runId: string,
-  inputs: Extract<SessionEvent["kind"], { type: "runSteeringAccepted" }>["input"], steeringId?: string,
-): Extract<TranscriptEntry, { kind: "message" }>[] {
-  return inputs.flatMap((input, index) => input.kind.type === "message" && input.kind.role === "user" ? [{
-    kind: "message", key: `evt-${event.cursor.seq}-input-${index}`, role: "user", runId,
-    text: input.preview ?? "", origin: input.origin ?? undefined, contentRef: input.content.blobRef,
-    ...(steeringId ? { steeringId, steering: true } : {}),
-  }] : []);
-}
-
-function applyExternalItem(
-  state: TranscriptState, runId: string,
-  item: Extract<SessionEvent["kind"], { type: "externalTranscriptItemCommitted" }>["item"],
-) {
-  state.externalMessages.delete(runId);
-  const text = (item.text ?? "") + (item.textTruncated ? "…" : "");
-  if (item.kind === "assistant") {
-    state.externalMessages.set(runId, { index: state.entries.length, instanceId: "", messageId: item.nativeId ?? null });
-    state.entries.push({
-      kind: "message", key: item.itemId, runId, role: "assistant", external: true, text,
-      contentRef: item.textRef ?? item.nativeRef ?? undefined,
-    });
-    return;
-  }
-  if (item.kind === "reasoning") {
-    state.entries.push({ kind: "reasoning", key: item.itemId, runId, text });
-    return;
-  }
-  // The harness owns call IDs and may reuse one in the next run.
-  const callId = `${runId}/${item.nativeId ?? item.itemId}`;
-  const completed = item.kind === "toolResult";
-  recordToolCall(state, runId, callId);
-  if (!state.toolCallByCallId.has(callId)) {
-    const index = createToolGroup(state, item.itemId, "running", runId);
-    appendToolCall(state, index, {
-      callId, external: true, toolName: item.title ?? "Tool call", status: "running",
-      isError: false, continuation: completed, display: item.display,
-    });
-  }
-  updateToolCall(state, callId, call => completed ? {
-    ...call, toolName: item.title ?? call.toolName, display: item.display ?? call.display,
-    status: item.status === "completed" ? "succeeded" : item.status === "failed" ? "failed" : "cancelled",
-    isError: item.status === "failed", output: text, outputContentRef: item.textRef ?? undefined,
-    outputTruncated: item.textTruncated, durationMs: item.durationMs ?? undefined,
-  } : { ...call, argumentsJson: item.text, continuation: false });
-  syncToolGroupStatusForCall(state, callId);
-}
-
-function appendExternalMessages(
-  state: TranscriptState, runId: string, seq: number,
-  batch: Extract<SessionEvent["kind"], { type: "externalUpdatesImported" }>,
-) {
-  const parts: ExternalAssistantPartView[] = batch.parts ?? batch.text.map((_, textIndex) => ({ type: "text", textIndex }));
-  if (state.externalMessages.get(runId)?.instanceId !== batch.instanceId) state.externalMessages.delete(runId);
-  for (const [index, part] of parts.entries()) {
-    if (part.type === "boundary") {
-      state.externalMessages.delete(runId);
-      continue;
-    }
-    const text = batch.text[part.textIndex];
-    if (!text) continue;
-    const messageId = part.messageId ?? null;
-    const current = state.externalMessages.get(runId);
-    if (current && current.messageId === messageId) {
-      const entry = state.entries[current.index];
-      if (entry?.kind === "message") {
-        state.entries[current.index] = { ...entry, text: entry.text + text };
-        continue;
-      }
-    }
-    const key = index === 0 ? `evt-${seq}` : `evt-${seq}-${index}`;
-    state.externalMessages.set(runId, { index: state.entries.length, instanceId: batch.instanceId, messageId });
-    state.entries.push({ kind: "message", key, role: "assistant", external: true, runId, text });
-  }
-}
-
 function runSummary(
   state: TranscriptState,
   event: SessionEvent,
@@ -633,15 +531,11 @@ function runSummary(
   status: TranscriptRunSummary["status"],
 ): TranscriptRunSummary {
   const usageComplete = state.completeUsageRuns.has(runId);
-  const candidate = state.externalMessages.get(runId);
-  const outputMessageKey = status === "completed" && candidate ? state.entries[candidate.index]?.key : undefined;
-  state.externalMessages.delete(runId);
   return {
     kind: "run-summary",
     key: `evt-${event.cursor.seq}`,
     runId,
     status,
-    ...(outputMessageKey ? { outputMessageKey } : {}),
     contextTokens: state.runContextTokens.get(runId),
     usage: usageComplete ? state.runUsage.get(runId) : undefined,
     usageComplete,
@@ -887,25 +781,29 @@ function applyItems(state: TranscriptState, items: SessionItem[]) {
     }
 
     if (kind.type === "toolCall") {
+      // An external agent's call carries its arguments as the entry's text.
+      const external = source?.type === "externalAgent";
+      const argumentsJson = item.display?.arguments ?? (external ? item.text : undefined);
       const existing = state.toolCallByCallId.get(kind.callId);
       if (existing) {
         updateToolCall(state, kind.callId, (call) => ({
           ...call,
           toolName: item.display?.toolName ?? kind.name,
           continuation: false,
-          argumentsJson: item.display?.arguments ?? call.argumentsJson,
+          argumentsJson: argumentsJson ?? call.argumentsJson,
           display: item.display?.summary ?? call.display,
         }));
         continue;
       }
       if (generatedToolGroup === null) {
-        generatedToolGroup = createToolGroup(state, item.id, "requested", runId);
+        generatedToolGroup = createToolGroup(state, item.id, item.display?.status ?? "requested", runId);
       }
       appendToolCall(state, generatedToolGroup, {
         callId: kind.callId,
+        ...(external ? { external: true } : {}),
         toolName: item.display?.toolName ?? kind.name,
         status: item.display?.status ?? "requested",
-        argumentsJson: item.display?.arguments,
+        argumentsJson,
         display: item.display?.summary,
         isError: false,
       });
@@ -941,6 +839,7 @@ function applyNonToolCallItem(
             : {}),
           ...(runId ? { runId } : {}),
           ...(source?.type === "steering" ? { steering: true, steeringId: source.steeringId } : {}),
+          ...(source?.type === "externalAgent" ? { external: true } : {}),
         });
       }
       break;
@@ -1020,13 +919,17 @@ function applyNonToolCallItem(
       );
       updateToolCall(state, kind.callId, (call) => ({
         ...call,
+        ...(source?.type === "externalAgent" ? { external: true } : {}),
         toolName: item.display?.toolName ?? call.toolName,
         status: item.display?.status ?? (isError ? "failed" : "succeeded"),
         output: item.display?.output ?? item.text,
-        outputContentRef: item.content.blobRef,
+        // A result with no output keeps only the agent's native record.
+        outputContentRef: item.text == null ? undefined : item.content.blobRef,
         outputTruncated: item.textTruncated === true,
         error: item.display?.error ?? (isError ? item.display?.output ?? item.text : null),
         isError,
+        display: item.display?.summary ?? call.display,
+        ...(item.display?.durationMs != null ? { durationMs: item.display.durationMs } : {}),
       }));
       syncToolGroupStatusForCall(state, kind.callId);
       break;

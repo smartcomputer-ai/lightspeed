@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { SessionEvent, SessionItem } from "@/api";
+import type { ToolItemStatus } from "@lightspeed-ai/sdk";
 import {
   applyEvents,
   emptyTranscript,
@@ -43,152 +44,151 @@ const event = <T extends EventKind["type"]>(
   } as unknown as Extract<EventKind, { type: T }>,
 });
 
+/// An external agent's entry in the shape the projection commits it.
+const agentEntry = (
+  id: string,
+  kind: SessionItem["kind"],
+  extra: Omit<Partial<SessionItem>, "id" | "kind"> = {},
+  runId = "run-1",
+): SessionItem => ({
+  id, kind, content: { blobRef: `sha256:${id}`, mime: "text/plain", providerKind: null },
+  source: { type: "externalAgent", runId }, ...extra,
+});
+const committed = (seq: number, entries: SessionItem[], runId = "run-1"): SessionEvent => ({
+  ...event(seq, { type: "externalEntriesCommitted", entries }), joins: { runId },
+});
+const toolStep = (status: ToolItemStatus, durationMs?: number) => ({
+  summary: { group: "explore" as const, verb: "Read", target: "README.md" },
+  toolName: "Read file", status, isError: status === "failed", ...(durationMs !== undefined ? { durationMs } : {}),
+});
+
 it("shows an external agent note delivery warning once without adding a message for ordinary dispatch", () => {
   const warning = "One agent note is waiting for a prompt with more room.";
-  const sent = event(1, { type: "externalCommandDispatched" });
-  const deferred = event(2, { type: "externalCommandDispatched", agentMessageWarning: warning });
-  const state = applyEvents(emptyTranscript(), [sent, deferred, deferred], "external");
+  const dispatched = (seq: number, agentMessageWarning?: string) => event(seq, {
+    type: "externalAgentDiagnostic", instanceId: "instance-1",
+    diagnostic: { type: "commandDispatched", operationId: "prompt", ...(agentMessageWarning ? { agentMessageWarning } : {}) },
+  });
+  const deferred = dispatched(2, warning);
+  const state = applyEvents(emptyTranscript(), [dispatched(1), deferred, deferred]);
   expect(state.entries).toEqual([{ kind: "marker", key: "evt-2", text: warning, tone: "muted" }]);
 });
 
-it("renders acknowledged external steering once in the targeted run when reopening history", () => {
+it("marks a lost external conversation and refreshes the session", () => {
+  const state = applyEvents(emptyTranscript(), [event(4, { type: "externalConversationLost", reason: "the environment was reset" })]);
+  expect(state.entries).toMatchObject([{ kind: "marker", tone: "error", text: expect.stringContaining("the environment was reset") }]);
+  expect(state.runRevision).toBe(1);
+});
+
+it("renders committed external steering once in the targeted run when reopening history", () => {
   const steer = {
-    ...event(2, { type: "runSteeringAccepted", runId: "run-1", steeringId: "s1", input: [{
-      kind: { type: "message", role: "user" }, content: { blobRef: "blob:steer" }, preview: "Focus on tests",
-    }] }),
+    ...event(2, { type: "runSteeringAccepted", runId: "run-1", steeringId: "s1", input: [] }),
     joins: { runId: "run-1", submissionId: "submit-1" },
   };
-  const state = applyEvents(emptyTranscript(), [steer, steer], "external");
+  const input = committed(3, [agentEntry("item_3_0", { type: "message", role: "user" }, {
+    text: "Focus on tests", source: { type: "steering", runId: "run-1", steeringId: "s1", inputIndex: 0 },
+  })]);
+  const state = applyEvents(emptyTranscript(), [steer, input, steer, input]);
   expect(state.steeringBySubmission.get("submit-1")).toBe("s1");
   expect(state.entries).toMatchObject([{ kind: "message", role: "user", runId: "run-1",
     text: "Focus on tests", steering: true, steeringId: "s1" }]);
 });
 
-it.each([undefined, 0, 37])("uses the ACP result duration (%s) when folding committed items", (durationMs) => {
-  type Item = Extract<EventKind, { type: "externalTranscriptItemCommitted" }>["item"];
-  const committed = (seq: number, item: Omit<Item, "textTruncated">): SessionEvent => ({
-    ...event(seq, { type: "externalTranscriptItemCommitted", item: { textTruncated: false, ...item } }), joins: { runId: "run-1" },
-  });
+it.each([undefined, 0, 37])("folds external entries with the shared entry and tool paths (duration %s)", (durationMs) => {
   const longReply = "After ".repeat(1200);
   const result = applyEvents(emptyTranscript(), [
-    committed(1, { kind: "assistant", itemId: "draft-a", text: "Before", textRef: "text:a" }),
-    committed(2, { kind: "reasoning", itemId: "draft-b", text: "Checking" }),
-    committed(3, { kind: "toolCall", itemId: "call", nativeId: "tool-1", title: "Read file", text: "{}" }),
-    committed(4, { kind: "toolResult", itemId: "result", nativeId: "tool-1", text: "done", status: "completed", durationMs }),
-    committed(5, { kind: "assistant", itemId: "draft-c", text: longReply }),
-    event(6, { type: "runCompleted", runId: "run-1" }),
-  ], "external");
-  expect(result.entries).toMatchObject([
-    { kind: "message", key: "draft-a", text: "Before" },
-    { kind: "reasoning", key: "draft-b", text: "Checking" },
-    { kind: "tool-group", key: "call", calls: [{ toolName: "Read file", status: "succeeded", argumentsJson: "{}", output: "done", durationMs }] },
-    { kind: "message", key: "draft-c", text: longReply },
-    { kind: "run-summary", outputMessageKey: "draft-c" },
+    committed(1, [agentEntry("i-1-text", { type: "message", role: "assistant" }, { text: "Before" })]),
+    committed(2, [agentEntry("i-2-text", { type: "reasoningState" }, { text: "Checking" })]),
+    committed(3, [agentEntry("i-3-call", { type: "toolCall", callId: "i-3-call", name: "Read file" }, {
+      text: "{}", display: toolStep("requested"),
+    })]),
+    committed(4, [agentEntry("i-3-result", { type: "toolResult", callId: "i-3-call", isError: false }, {
+      text: "done", display: toolStep("succeeded", durationMs),
+    })]),
+    committed(5, [agentEntry("i-5-text", { type: "message", role: "assistant" }, { text: longReply })]),
+    event(6, { type: "runCompleted", runId: "run-1", output: { blobRef: "sha256:i-5-text", mime: "text/plain", providerKind: null } }),
   ]);
-});
-
-it("folds imported assistant chunks once across overlapping event pages", () => {
-  const imported = (seq: number, text: string[]) => ({
-    ...event(seq, { type: "externalUpdatesImported", text }), joins: { runId: "run-1" },
-  });
-  const first = imported(2, ["He", "ll"]);
-  const state = applyEvents(emptyTranscript(), [first]);
-  const next = applyEvents(state, [first, imported(3, []), imported(4, ["o"])]);
-  expect(next.entries).toEqual([{ kind: "message", key: "evt-2", role: "assistant", external: true, runId: "run-1", text: "Hello" }]);
-  expect(state.entries[0]).toMatchObject({ text: "Hell" });
+  expect(result.entries).toMatchObject([
+    { kind: "message", key: "i-1-text", text: "Before", external: true, runId: "run-1" },
+    { kind: "reasoning", key: "i-2-text", text: "Checking" },
+    { kind: "tool-group", key: "i-3-call", calls: [{
+      callId: "i-3-call", external: true, toolName: "Read file", status: "succeeded", argumentsJson: "{}", output: "done",
+      display: { verb: "Read", target: "README.md" }, ...(durationMs !== undefined ? { durationMs } : {}),
+    }] },
+    { kind: "message", key: "i-5-text", text: longReply },
+    { kind: "run-summary", outputContentRef: "sha256:i-5-text" },
+  ]);
 });
 
 describe("external assistant replies", () => {
   const runId = "run-1";
-  type ImportedBatch = Extract<EventKind, { type: "externalUpdatesImported" }>;
-  const imported = (seq: number, text: string[], parts?: ImportedBatch["parts"], instanceId = "instance-1") => ({
-    ...event(seq, { type: "externalUpdatesImported", instanceId, text, parts }), joins: { runId },
-  });
-  const chunk = (textIndex: number, messageId?: string) => ({ type: "text" as const, textIndex, messageId });
-  const boundary = { type: "boundary" as const };
-  const done = event(5, { type: "runCompleted", runId });
+  const assistant = (seq: number, text: string) => committed(seq, [agentEntry(`i-${seq}-text`, { type: "message", role: "assistant" }, { text })]);
+  const output = (seq: number) => ({ blobRef: `sha256:i-${seq}-text`, mime: "text/plain", providerKind: null });
+  const done = event(5, { type: "runCompleted", runId, output: output(4) });
+  const tool = committed(3, [agentEntry("i-3-call", { type: "toolCall", callId: "i-3-call", name: "Read file" }, {
+    display: toolStep("running"),
+  })]);
   const sections = (window: TranscriptWindow) => sectionsByRun(window.state.entries, window.state.activeRun);
 
-  it("keeps interim messages in activity and selects the same reply on completion, reload, and history prepend", () => {
+  it("applies each committed entry once across overlapping event pages", () => {
+    const first = assistant(2, "Hello");
+    const state = applyEvents(emptyTranscript(), [first]);
+    const next = applyEvents(state, [first, assistant(3, "again")]);
+    expect(next.entries).toMatchObject([{ key: "i-2-text", text: "Hello" }, { key: "i-3-text", text: "again" }]);
+    expect(state.entries).toHaveLength(1);
+  });
+
+  it("keeps interim messages in activity and selects the recorded output on completion, reload, and history prepend", () => {
     const start = event(1, { type: "runStarted", runId });
-    const first = imported(2, ["Looking", "Answer"], [chunk(0, "note"), boundary, chunk(1, "answer")]);
-    const second = imported(3, [" from"], [chunk(0, "answer")]);
-    const last = imported(4, [" the agent"], [chunk(0, "answer")]);
-    const window = new TranscriptWindow("external");
-    window.append([start, first, second]);
-    expect(sections(window)).toMatchObject([{ live: true, work: [{ text: "Looking" }, { text: "Answer from" }] }]);
+    const first = assistant(2, "Looking");
+    const last = assistant(4, "Answer from the agent");
+    const window = new TranscriptWindow();
+    window.append([start, first, tool]);
     expect((sections(window)[0] as RunSection).reply).toBeUndefined();
-    window.append([second, last, done]);
-    const expected = [{ live: false, work: [{ text: "Looking" }], reply: { text: "Answer from the agent" } }];
+    window.append([tool, last, done]);
+    const expected = [{ live: false, work: [{ text: "Looking" }, { kind: "tool-group" }], reply: { text: "Answer from the agent" } }];
     expect(sections(window)).toMatchObject(expected);
-    const recent = new TranscriptWindow("external");
+    const recent = new TranscriptWindow();
     recent.append([done]);
     expect((sections(recent)[0] as RunSection).reply).toBeUndefined();
     recent.prepend([last, done]);
-    expect(sections(recent)).toMatchObject([{ reply: { text: " the agent" } }]);
-    recent.prepend([start, first, second, last]);
+    expect(sections(recent)).toMatchObject([{ reply: { text: "Answer from the agent" } }]);
+    recent.prepend([start, first, tool, last]);
     expect(sections(recent)).toMatchObject(expected);
-    const reopened = new TranscriptWindow("external");
-    reopened.append([start, first, second, last, done]);
+    const reopened = new TranscriptWindow();
+    reopened.append([start, first, tool, last, done]);
     expect(sections(reopened)).toEqual(sections(window));
   });
 
-  it("splits on identity changes and on work between chunks with the same identity", () => {
-    const window = new TranscriptWindow("external");
-    window.append([
-      imported(1, ["first", "anonymous", "progress", "end"], [chunk(0, "old"), chunk(1), chunk(2, "id"), boundary, chunk(3, "id")]),
-      imported(2, ["!"], [chunk(0, "id")]), done,
-    ]);
-    expect(sections(window)).toMatchObject([{
-      work: [{ text: "first" }, { text: "anonymous" }, { text: "progress" }], reply: { text: "end!" },
-    }]);
-  });
-
-  it("preserves legacy text-only imports as an anonymous reply stream", () => {
-    const window = new TranscriptWindow("external");
-    window.append([imported(1, ["an", "on"]), imported(2, ["ymous"]), done]);
-    expect(sections(window)).toMatchObject([{ work: [], reply: { text: "anonymous" } }]);
-  });
-
-  it("ignores replay from another instance and its message boundaries", () => {
-    const window = new TranscriptWindow("external");
-    const replay = event(3, {
-      type: "externalUpdatesImported", instanceId: "reloaded", text: ["old answer"], parts: [boundary, chunk(0)], replay: true,
-    });
-    window.append([imported(2, ["Real"], [chunk(0, "id")]), { ...replay, joins: { runId } },
-      imported(4, [" answer"], [chunk(0, "id")]), done]);
-    expect(sections(window)).toMatchObject([{ work: [], reply: { text: "Real answer" } }]);
-  });
-
   it.each([
-    ["trailing work", [imported(3, [], [boundary]), done]],
-    ["instance change", [imported(3, [], [], "replacement"), done]],
-    ["journal gap", [{ ...event(3, { type: "externalJournalGap", instanceId: "instance-1", from: 3, through: 3 }), joins: { runId } }, done]],
+    ["trailing work", [tool, event(5, { type: "runCompleted", runId })]],
     ["failure", [event(3, { type: "runFailed", runId, kind: "agentInterrupted", message: "Lost process" })]],
     ["cancellation", [event(3, { type: "runCancelled", runId })]],
   ] as const)("keeps an unfinished assistant message in activity after %s", (_reason, tail) => {
-    const window = new TranscriptWindow("external");
-    window.append([event(1, { type: "runStarted", runId }), imported(2, ["Working…"], [chunk(0)]), ...tail]);
+    const window = new TranscriptWindow();
+    window.append([event(1, { type: "runStarted", runId }), assistant(2, "Working…"), ...tail]);
     const section = sections(window)[0] as RunSection;
     expect(section.reply).toBeUndefined();
     expect(section.work).toMatchObject([{ text: "Working…" }]);
   });
 });
 
-it("shows an external prompt at run start on reload and keeps queued prompts out of history", () => {
-  const window = new TranscriptWindow("external");
+it("shows an external prompt from its committed input and keeps queued prompts out of history", () => {
   const accepted = event(1, { type: "runAccepted", runId: "run-1", source: { type: "input", entries: [{
     kind: { type: "message", role: "user" }, preview: "Check the build", content: { blobRef: "sha256:input" },
   }] } });
-  window.append([event(2, { type: "runStarted", runId: "run-1" })]);
+  const input = committed(3, [agentEntry("item_3_0", { type: "message", role: "user" }, {
+    text: "Check the build", content: { blobRef: "sha256:input", mime: "text/plain", providerKind: null },
+    source: { type: "runInput", runId: "run-1", inputIndex: 0 },
+  })]);
+  const window = new TranscriptWindow();
+  window.append([event(2, { type: "runStarted", runId: "run-1" }), input]);
   window.prepend([accepted]);
   expect(window.state.entries).toEqual([expect.objectContaining({
-    kind: "message", role: "user", runId: "run-1", text: "Check the build", contentRef: "sha256:input",
+    kind: "message", role: "user", runId: "run-1", text: "Check the build",
   })]);
-  const queued = new TranscriptWindow("external");
+  const queued = new TranscriptWindow();
   queued.append([accepted, event(2, { type: "runCancelled", runId: "run-1" })]);
   expect(queued.state.entries).toEqual([]);
-  expect(queued.state.pendingExternalInputs.size).toBe(0);
 });
 
 const item = (
@@ -1059,7 +1059,7 @@ describe("session transcript run control", () => {
     ]);
 
     const accepted = event(1, { type: "externalAgentMessageAccepted", entry: note("idle") });
-    const external = applyEvents(emptyTranscript(), [accepted, accepted], "external");
+    const external = applyEvents(emptyTranscript(), [accepted, accepted]);
     expect(external.entries).toEqual([state.entries[0]]);
   });
 

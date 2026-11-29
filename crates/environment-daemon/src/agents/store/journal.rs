@@ -11,7 +11,7 @@ use environment_protocol::{
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 
-use super::{AgentStore, StoreError, unknown_instance};
+use super::{AgentStore, StoreError, is_live, missing_instance, unknown_instance};
 
 impl AgentStore {
     /// False leaves the journal unchanged. The reader holds the complete frame
@@ -138,14 +138,22 @@ impl AgentStore {
                 .into());
             }
             let id = request.instance_id.as_str();
-            let (state, head, mut acknowledged, stderr_end): (String, u64, u64, u64) = tx
+            let Some((state, head, mut acknowledged, stderr_end, drained)): Option<(
+                String,
+                u64,
+                u64,
+                u64,
+                bool,
+            )> = tx
                 .query_row(
-                    "SELECT state,head,ack,stderr_end FROM instances WHERE id=?1",
+                    "SELECT state,head,ack,stderr_end,drained FROM instances WHERE id=?1",
                     [id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
                 .optional()?
-                .ok_or_else(|| unknown_instance(&request.instance_id))?;
+            else {
+                return Err(missing_instance(tx, &request.instance_id));
+            };
             if request.after > head {
                 return Err(
                     ProtocolError::invalid_field("after", "after exceeds journal end").into(),
@@ -187,6 +195,11 @@ impl AgentStore {
                 push_gap(&mut page, acknowledged, AgentGapReason::Acknowledged);
             }
             fill_page(tx, &request, limits, &mut page)?;
+            // A settled journal read through its end may expire after the
+            // record retention, even if the final page is never acknowledged.
+            if !drained && !is_live(&page.state) && page.next == page.end {
+                tx.execute("UPDATE instances SET drained=1 WHERE id=?1", [id])?;
+            }
             Ok(page)
         })
         .await

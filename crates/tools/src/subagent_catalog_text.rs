@@ -1,13 +1,16 @@
 //! Catalog text rendered once by the publisher.
 
-use crate::subagents::{AGENT_DELEGATE_TOOL_NAME, AGENT_RUN_TOOL_NAME, SubagentCatalogSnapshot};
+use crate::{
+    agent_close::AGENT_CLOSE_TOOL_NAME,
+    subagents::{AGENT_DELEGATE_TOOL_NAME, AGENT_RUN_TOOL_NAME, SubagentCatalogSnapshot},
+};
 
 pub(crate) fn subagent_catalog_text(catalog: &SubagentCatalogSnapshot) -> String {
     let mut text = String::new();
     let can_delegate = !catalog.agents.is_empty() || !catalog.external_agents.is_empty();
     if can_delegate {
         text.push_str(&format!(
-            "{AGENT_RUN_TOOL_NAME} returns the assignment's result inline. Several calls in one turn run concurrently and return together. {AGENT_DELEGATE_TOOL_NAME} immediately returns a child session ID and a promise. With either tool, pass a native profile ID in `agent`, an advertised ID pair in `environment_agent`, or an open child’s `child_session_id` to continue its conversation. Include the context the child needs in the brief. Await the promise for the assignment's terminal result.\n\n",
+            "{AGENT_RUN_TOOL_NAME} returns the assignment's result inline. Several calls in one turn run concurrently and return together. {AGENT_DELEGATE_TOOL_NAME} immediately returns a child session ID and a promise. With either tool, pass a native profile ID in `agent`, an advertised ID pair in `environment_agent`, or an open child’s `child_session_id` to continue its conversation. Include the context the child needs in the brief. Await the promise for the assignment's terminal result. Children stay open for follow-ups until this session closes; use {AGENT_CLOSE_TOOL_NAME} with a child's `child_session_id` once you no longer need it.\n\n",
         ));
     }
     if !can_delegate && catalog.sessions.is_empty() {
@@ -154,6 +157,7 @@ mod tests {
         assert!(text.contains("no time limit per assignment"));
         assert!(text.contains(AGENT_RUN_TOOL_NAME));
         assert!(text.contains(AGENT_DELEGATE_TOOL_NAME));
+        assert!(text.contains(AGENT_CLOSE_TOOL_NAME));
         assert!(text.contains("agent_message"));
 
         let limited = SubagentCatalogSnapshot::new(

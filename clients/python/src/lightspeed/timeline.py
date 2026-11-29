@@ -1,6 +1,12 @@
 from typing import Literal, TypeAlias, TypedDict
 
-from .types import ContextEntryView, ContextMessageRoleView, RunView, ToolCallView
+from .types import (
+    ContextEntryView,
+    ContextMessageRoleView,
+    ProviderContextDisplayView,
+    RunView,
+    ToolCallView,
+)
 
 
 class MessageItem(TypedDict):
@@ -30,6 +36,10 @@ class ToolItem(TypedDict):
     """Status, timing, and output preview. None when the run has no view of the call."""
     callEntry: ContextEntryView | None
     resultEntry: ContextEntryView | None
+    step: ProviderContextDisplayView | None
+    """The step of a call Lightspeed did not schedule, such as an external agent's:
+    its status, activity and duration, from the result entry once that commits.
+    None for a scheduled call, which `call` reports."""
 
 
 # An assignment, not a `type` statement, so libraries that decode from type hints resolve it.
@@ -57,7 +67,7 @@ def run_timeline(run: RunView) -> list[RunTimelineItem]:
             item: ToolItem = {
                 "type": "tool", "callId": call_id, "name": view[1]["toolName"] if view else name,
                 "batchId": view[0] if view else None, "call": view[1] if view else None,
-                "callEntry": None, "resultEntry": None,
+                "callEntry": None, "resultEntry": None, "step": None,
             }
             tools[call_id] = item
             items.append(item)
@@ -71,9 +81,14 @@ def run_timeline(run: RunView) -> list[RunTimelineItem]:
             case "reasoningState":
                 items.append({"type": "reasoning", "entry": entry})
             case "toolCall":
-                tool_for(kind["callId"], kind["name"])["callEntry"] = entry
+                tool = tool_for(kind["callId"], kind["name"])
+                tool["callEntry"] = entry
+                tool["step"] = tool["step"] or entry.get("display")
             case "toolResult":
-                tool_for(kind["callId"], "unknown")["resultEntry"] = entry
+                step = entry.get("display")
+                tool = tool_for(kind["callId"], step["toolName"] if step else "unknown")
+                tool["resultEntry"] = entry
+                tool["step"] = step or tool["step"]
             case _:
                 items.append({"type": "other", "entry": entry})
     for call_id, (_, call) in views.items():

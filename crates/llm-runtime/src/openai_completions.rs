@@ -6,6 +6,8 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
+mod streaming;
+
 use async_trait::async_trait;
 use harness::{
     CompactionPolicy, ContextCompactionRequest, ContextCompactionResult, ContextCompactionStatus,
@@ -21,6 +23,7 @@ use serde_json::{Value, json};
 use crate::tool_catalog::LoweredToolChoice;
 use crate::{
     blob_io::{put_json, put_text, read_json, read_text},
+    draft_preview::DraftPreview,
     error::{LlmAdapterError, LlmAdapterResult},
     executor::{LlmCompactionAdapter, LlmGenerationAdapter},
     mcp::{McpInventoryResolver, UnconfiguredMcpInventoryResolver, injected_runtime_tools},
@@ -87,6 +90,19 @@ pub trait OpenAiCompletionsApi: Send + Sync {
         auth: Option<llm_clients::RequestAuth<'_>>,
         endpoint: Option<&llm_clients::EndpointOverride>,
     ) -> Result<ApiResponse<oai_c::Completion>, llm_clients::LlmApiError>;
+
+    /// Every generation goes through this. The default answers with one
+    /// complete completion, which suits a client that cannot stream.
+    async fn generate_stream(
+        &self,
+        request: oai_c::CreateCompletionRequest,
+        auth: Option<llm_clients::RequestAuth<'_>>,
+        endpoint: Option<&llm_clients::EndpointOverride>,
+    ) -> Result<oai_c::GenerationResponse, llm_clients::LlmApiError> {
+        self.create(request, auth, endpoint)
+            .await
+            .map(|response| oai_c::GenerationResponse::Complete(Box::new(response)))
+    }
 }
 
 #[async_trait]
@@ -98,6 +114,15 @@ impl OpenAiCompletionsApi for oai_c::Client {
         endpoint: Option<&llm_clients::EndpointOverride>,
     ) -> Result<ApiResponse<oai_c::Completion>, llm_clients::LlmApiError> {
         oai_c::Client::create_with_transport(self, request, auth, endpoint).await
+    }
+
+    async fn generate_stream(
+        &self,
+        request: oai_c::CreateCompletionRequest,
+        auth: Option<llm_clients::RequestAuth<'_>>,
+        endpoint: Option<&llm_clients::EndpointOverride>,
+    ) -> Result<oai_c::GenerationResponse, llm_clients::LlmApiError> {
+        oai_c::Client::generate_stream(self, request, auth, endpoint).await
     }
 }
 
@@ -179,9 +204,10 @@ impl OpenAiCompletionsLlmAdapter {
 
 #[async_trait]
 impl LlmGenerationAdapter for OpenAiCompletionsLlmAdapter {
-    async fn generate(
+    async fn generate_previewed(
         &self,
         request: LlmGenerationRequest,
+        preview: &mut DraftPreview,
     ) -> LlmAdapterResult<LlmGenerationExecution> {
         if request.request.model.api_kind != ProviderApiKind::OpenAiCompletions {
             return Err(LlmAdapterError::RequestKindMismatch {
@@ -219,9 +245,9 @@ impl LlmGenerationAdapter for OpenAiCompletionsLlmAdapter {
         let provider =
             resolve_model_provider(self.provider_keys.as_ref(), &request.request.model).await?;
         let request_dump = debug_dump_request(self.debug_dumps, &provider_request)?;
-        let response = self
+        let response = match self
             .client
-            .create(
+            .generate_stream(
                 provider_request,
                 provider.as_ref().map(|provider| provider.as_request_auth()),
                 provider
@@ -229,7 +255,15 @@ impl LlmGenerationAdapter for OpenAiCompletionsLlmAdapter {
                     .and_then(|provider| provider.endpoint.as_ref())
                     .map(|endpoint| &endpoint.transport),
             )
-            .await;
+            .await
+        {
+            Ok(oai_c::GenerationResponse::Complete(response)) => Ok(*response),
+            Ok(oai_c::GenerationResponse::Streaming {
+                stream,
+                accumulator,
+            }) => streaming::collect(*stream, accumulator, preview).await,
+            Err(error) => Err(error),
+        };
         let response = match response {
             Ok(response) => response,
             Err(error) => {

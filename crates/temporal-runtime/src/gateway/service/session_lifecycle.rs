@@ -440,6 +440,7 @@ impl GatewayAgentApi {
                     cwd: working_directory.map(str::to_owned),
                 }),
                 None,
+                StoppedExecution::Report,
             )
             .await?;
         } else {
@@ -454,7 +455,8 @@ impl GatewayAgentApi {
                 working_directory.map(str::to_owned),
             );
             args.parent_session_id = Some(origin.parent_session_id.clone());
-            self.create_external_session(args, None).await?;
+            self.create_external_session(args, None, StoppedExecution::Report)
+                .await?;
         }
         Ok(())
     }
@@ -690,7 +692,7 @@ impl GatewayAgentApi {
                     ));
                 }
                 return self
-                    .retry_external_session(&record, engine.as_ref(), visibility)
+                    .retry_external_session(&record, engine.as_ref(), visibility, stopped_execution)
                     .await;
             }
             if matches!(engine, Some(SessionEngineInput::External { .. })) {
@@ -733,7 +735,9 @@ impl GatewayAgentApi {
             args.display_name = display_name;
             args.metadata = metadata;
             args.delete_after_close_ms = delete_after_close_ms;
-            return self.create_external_session(args, visibility).await;
+            return self
+                .create_external_session(args, visibility, stopped_execution)
+                .await;
         }
         let config = config
             .map(|document| {

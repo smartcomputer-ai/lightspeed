@@ -1197,19 +1197,22 @@ async fn external_session_engine_catalog_and_import_roots_survive_reload() {
     }
     .uncommitted(1)
     .unwrap();
-    let root = pg
-        .put_bytes(b"{\"jsonrpc\":\"2.0\"}\n".to_vec())
-        .await
-        .unwrap();
-    let imported = |batch_ref| {
-        ExternalEvent::UpdatesImported {
-            run_id: Some(1),
+    let root = pg.put_bytes(b"assistant reply".to_vec()).await.unwrap();
+    let imported = |text_ref| {
+        ExternalEvent::TranscriptItemCommitted {
+            run_id: 1,
             instance_id: "gen1".into(),
-            from: 1,
-            through: 1,
-            batch_ref,
-            driver: "acp".into(),
-            replay: false,
+            item: harness::external::ExternalTranscriptItem {
+                duration_ms: None,
+                item_id: "item-1".into(),
+                kind: harness::external::ExternalItemKind::Assistant,
+                text_ref: Some(text_ref),
+                native_ref: None,
+                native_id: None,
+                title: None,
+                status: None,
+                display: None,
+            },
         }
         .uncommitted(3)
         .unwrap()
@@ -1252,34 +1255,6 @@ async fn external_session_engine_catalog_and_import_roots_survive_reload() {
     assert_eq!(record.lifecycle_status, SessionLifecycleStatus::Open);
     assert_eq!(record.summary.latest_external_run_id, Some(1));
     assert_eq!(record.summary.external_agent_id.as_deref(), Some("peer"));
-    // Catalogs written before the agent ID was materialized still have the
-    // immutable opening event, including for sessions whose agent is offline.
-    sqlx::query("UPDATE session_summary SET summary_json=summary_json-'external_agent_id' WHERE universe_id=$1 AND session_id=$2")
-        .bind(pg.config().universe_id)
-        .bind(session_id.as_str())
-        .execute(pg.pool())
-        .await
-        .unwrap();
-    let [listed] = &pg
-        .list_sessions(ListSessions {
-            limit: 1,
-            ..Default::default()
-        })
-        .await
-        .unwrap()
-        .sessions[..]
-    else {
-        panic!("expected one external session");
-    };
-    assert_eq!(listed.summary.external_agent_id.as_deref(), Some("peer"));
-    let changed = pg
-        .session_summaries_by_ids(&[session_id.to_string()])
-        .await
-        .unwrap();
-    assert_eq!(
-        changed[0].0.summary.external_agent_id.as_deref(),
-        Some("peer")
-    );
     assert_eq!(
         record.summary.last_run.unwrap().status,
         harness::storage::summary::LastRunStatus::Interrupted

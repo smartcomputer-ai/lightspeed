@@ -272,10 +272,10 @@ export const OPERATION_INFO = {
   "session/events/follow": {
     scope: "universe",
     streaming: true,
-    notifications: ["session/follow/delta","session/follow/events","session/follow/read","session/follow/snapshot"],
+    notifications: ["session/follow/read","session/follow/update"],
     access: {"action":"read","kind":"universe"},
     summary: "Follow one session transcript",
-    description: "Requires Accept: text/event-stream. Streams consecutive durable event pages after the supplied sequence, then an ordered snapshot of active drafts at the same head. Later draft changes name their base revision and UTF-8 byte offsets. On disconnect or revision mismatch, reconnect after the last durable sequence applied. Streams rotate after 15 minutes.",
+    description: "Requires Accept: text/event-stream. Each connection starts with no live drafts. Every update frame carries consecutive durable events after the supplied sequence, then the draft changes that hold at its cursor; apply both before rendering. A draft whose item a frame commits is removed in that frame. On disconnect, reconnect after the last durable sequence applied and discard the drafts. Streams rotate after 15 minutes.",
   },
   "session/events/read": {
     scope: "universe",
@@ -1289,10 +1289,8 @@ export const NOTIFICATIONS = [
   "watch/reset",
   "workspaces/changed",
   "workspaces/removed",
-  "session/follow/delta",
-  "session/follow/events",
   "session/follow/read",
-  "session/follow/snapshot",
+  "session/follow/update",
 ] as const;
 
 export type OperationId = (typeof OPERATIONS)[number];
@@ -1437,7 +1435,7 @@ export interface OperationMap {
   /**
    * Follow one session transcript
    *
-   * Requires Accept: text/event-stream. Streams consecutive durable event pages after the supplied sequence, then an ordered snapshot of active drafts at the same head. Later draft changes name their base revision and UTF-8 byte offsets. On disconnect or revision mismatch, reconnect after the last durable sequence applied. Streams rotate after 15 minutes.
+   * Requires Accept: text/event-stream. Each connection starts with no live drafts. Every update frame carries consecutive durable events after the supplied sequence, then the draft changes that hold at its cursor; apply both before rendering. A draft whose item a frame commits is removed in that frame. On disconnect, reconnect after the last durable sequence applied and discard the drafts. Streams rotate after 15 minutes.
    */
   "session/events/follow": {
     params: Api.SessionFollowParams;

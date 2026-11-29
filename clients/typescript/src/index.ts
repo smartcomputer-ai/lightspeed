@@ -37,7 +37,13 @@ export type {
 } from "./generated/operations.js";
 export type * from "./generated/types.js";
 
-export { readSessionFollowStream } from "./session-follow.js";
+export {
+  applySessionFollowUpdate,
+  readSessionFollowStream,
+  sameSessionDraft,
+  sessionFollowState,
+} from "./session-follow.js";
+export type { SessionFollowFrame, SessionFollowState } from "./session-follow.js";
 export { readEventStream } from "./event-stream.js";
 export type { ServerSentEvent } from "./event-stream.js";
 

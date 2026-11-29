@@ -1,12 +1,24 @@
-//! Public read-side projection for external sessions, including legacy raw batches.
+//! Public read-side projection for external sessions. Conversation content
+//! projects as context entries in the shapes native sessions use, so clients
+//! render both engines with one vocabulary. Supervision of the agent process
+//! projects as one diagnostic kind.
 use super::*;
+use api::ExternalAgentDiagnosticView;
 use harness::external::{
-    ExternalCodec, ExternalEvent, ExternalInteractionOption, ExternalItemKind, acp,
+    ExternalCodec, ExternalEvent, ExternalInteractionOption, ExternalItemKind, ExternalRunFailure,
+    ExternalTranscriptItem, kind,
 };
 use harness::{
     BlobRef,
     storage::{ReadSessionEventRange, SessionStore},
 };
+use std::collections::VecDeque;
+
+/// Content events a run detail keeps besides the run's own input: the most
+/// recent ones. The complete stream is available by event cursor.
+const MAX_RUN_DETAIL_EVENTS: usize = 20_000;
+/// A store page of a run's interval.
+const RUN_EVENT_PAGE: usize = 512;
 
 fn decode(entry: &StoredSessionEntry) -> Result<ExternalEvent, AgentApiError> {
     ExternalCodec
@@ -25,60 +37,22 @@ fn subject(title: &str, options: &[ExternalInteractionOption]) -> ApprovalSubjec
     }
 }
 
-async fn assistant_parts(
-    blobs: &dyn BlobStore,
-    driver: &str,
-    batch: &BlobRef,
-    replay: bool,
-) -> Result<Vec<acp::AcpTranscriptPart>, AgentApiError> {
-    if replay {
-        return Ok(Vec::new());
+fn failure_kind(failure: ExternalRunFailure) -> RunFailureKindView {
+    match failure {
+        ExternalRunFailure::Agent => RunFailureKindView::Internal,
+        ExternalRunFailure::ConversationLost => RunFailureKindView::ConversationLost,
     }
-    if driver != "acp-v1" {
-        return Err(AgentApiError::internal(format!(
-            "unknown transcript driver {driver}"
-        )));
-    }
-    let bytes = blobs
-        .read_bytes(batch)
-        .await
-        .map_err(map_blob_store_error)?;
-    let mut parts = Vec::new();
-    for line in bytes
-        .split(|byte| *byte == b'\n')
-        .filter(|line| !line.is_empty())
-    {
-        // A malformed frame interrupts the run. Its bytes remain in the batch;
-        // the failure must not hide valid text that the harness sent before it.
-        if let Ok(Some(part)) = acp::project_transcript_part(line) {
-            parts.push(part);
-        }
-    }
-    Ok(parts)
 }
 
-fn batch_text(
-    parts: Vec<acp::AcpTranscriptPart>,
-) -> (Vec<String>, Vec<api::ExternalAssistantPartView>) {
-    let mut text = Vec::new();
-    let mut layout = Vec::new();
-    for part in parts {
-        match part {
-            acp::AcpTranscriptPart::Text(chunk) => {
-                layout.push(api::ExternalAssistantPartView::Text {
-                    text_index: text.len(),
-                    message_id: chunk.message_id,
-                });
-                text.push(chunk.text);
-            }
-            acp::AcpTranscriptPart::Boundary => {
-                layout.push(api::ExternalAssistantPartView::Boundary)
-            }
-        }
+fn diagnostic(instance_id: String, diagnostic: ExternalAgentDiagnosticView) -> SessionEventKindView {
+    SessionEventKindView::ExternalAgentDiagnostic {
+        instance_id,
+        diagnostic,
     }
-    (text, layout)
 }
 
+/// The first `limit` bytes of a blob as text, with an ellipsis when the blob
+/// is longer, and whether it is. Reads only the prefix.
 async fn text_prefix(
     blobs: &dyn BlobStore,
     reference: &BlobRef,
@@ -106,82 +80,226 @@ async fn text_prefix(
         }
         Err(error) => return Err(AgentApiError::internal(error.to_string())),
     };
-    Ok((text.to_owned(), truncated))
-}
-
-fn acp_tool_display(update: &Value) -> Option<ToolCallDisplayView> {
-    use ToolCallDisplayGroup::{Edit, Execute, Explore, Mcp, Other};
-
-    let input = &update["rawInput"];
-    let title = update["title"].as_str().filter(|s| !s.is_empty());
-    let path = || {
-        first_string(input, &["file_path", "path"])
-            .or_else(|| first_string(&update["locations"][0], &["path"]))
-    };
-    let (group, verb, target) = match update["kind"].as_str()? {
-        "read" => (Explore, "Read", path()),
-        "search" => (
-            Explore,
-            "Search",
-            first_string(input, &["query", "pattern"]),
-        ),
-        "fetch" => (Explore, "Fetch", first_string(input, &["url"])),
-        "edit" => (Edit, "Edit", path()),
-        "delete" => (Edit, "Delete", path()),
-        "move" => (Edit, "Move", path()),
-        "execute" if input["server"].is_string() && input["tool"].is_string() => (
-            Mcp,
-            input["server"].as_str()?,
-            first_string(input, &["tool"]),
-        ),
-        "execute" => {
-            let command = command_display(input);
-            // A shell adapter may supply a more readable title with the shell
-            // invocation stripped from the start of the raw command.
-            let target = match (&command, title) {
-                (Some(command), Some(title)) if command.ends_with(title) => Some(title.to_owned()),
-                (None, Some(title)) => Some(title.to_owned()),
-                _ => command,
-            };
-            (Execute, "Run", target)
-        }
-        _ => (Other, "Tool call", None),
-    };
-    // Some adapters supply only a descriptive title such as "List files in src".
-    let verb = if target.is_none() {
-        title.unwrap_or(verb)
+    Ok(if truncated {
+        (format!("{text}…"), true)
     } else {
-        verb
-    };
-    Some(ToolCallDisplayView {
-        group,
-        verb: verb.chars().take(512).collect(),
-        target: target.map(|s| s.chars().take(MAX_INLINE_TEXT_BYTES).collect()),
-        detail: None,
+        (text.to_owned(), false)
     })
 }
 
-async fn external_tool_display(
+fn tool_display(display: harness::external::ExternalToolDisplay) -> ToolCallDisplayView {
+    use harness::external::ExternalToolGroup;
+    ToolCallDisplayView {
+        group: match display.group {
+            ExternalToolGroup::Explore => ToolCallDisplayGroup::Explore,
+            ExternalToolGroup::Edit => ToolCallDisplayGroup::Edit,
+            ExternalToolGroup::Execute => ToolCallDisplayGroup::Execute,
+            ExternalToolGroup::Mcp => ToolCallDisplayGroup::Mcp,
+            ExternalToolGroup::Other => ToolCallDisplayGroup::Other,
+        },
+        verb: display.verb,
+        target: display.target,
+        detail: None,
+    }
+}
+
+/// A tool call's status when the agent first reported it. Lightspeed sees no
+/// separate start: a call the agent issued is in progress until its result
+/// entry commits with the final status.
+fn call_status(label: Option<&str>) -> ToolItemStatus {
+    match label {
+        Some("completed") => ToolItemStatus::Succeeded,
+        Some("failed") => ToolItemStatus::Failed,
+        _ => ToolItemStatus::Running,
+    }
+}
+
+/// A tool result's final status. A call the agent never completed was sealed
+/// as interrupted when its instance ended or its output was lost.
+fn result_status(label: Option<&str>) -> ToolItemStatus {
+    match label {
+        Some("failed") => ToolItemStatus::Failed,
+        Some("interrupted") => ToolItemStatus::Cancelled,
+        _ => ToolItemStatus::Succeeded,
+    }
+}
+
+/// The tool step of an external tool call or result. Its arguments or output
+/// are the entry's own text.
+fn tool_step(
+    item: &ExternalTranscriptItem,
+    tool_name: String,
+    status: ToolItemStatus,
+) -> ProviderContextDisplayView {
+    ProviderContextDisplayView {
+        summary: item.display.clone().map(tool_display).unwrap_or_else(|| {
+            ToolCallDisplayView {
+                group: ToolCallDisplayGroup::Other,
+                verb: tool_name.clone(),
+                target: None,
+                detail: None,
+            }
+        }),
+        tool_name,
+        status,
+        is_error: status == ToolItemStatus::Failed,
+        arguments: None,
+        output: None,
+        error: None,
+        duration_ms: item.duration_ms,
+    }
+}
+
+/// An external agent's committed transcript item as a context entry. The
+/// entry id is the item id, which the item's live draft also used. A tool
+/// result names its call's item id as `callId`, which is the call entry's
+/// own `callId` too, so the agent's reused native call ids never collide.
+/// `None` for an item that recorded no content.
+async fn agent_entry(
     blobs: &dyn BlobStore,
-    item: &harness::external::ExternalTranscriptItem,
-) -> Result<Option<ToolCallDisplayView>, AgentApiError> {
-    let Some(reference) = item.native_ref.as_ref().filter(|_| {
-        matches!(
-            item.kind,
-            ExternalItemKind::ToolCall | ExternalItemKind::ToolResult
-        )
-    }) else {
-        return Ok(None);
+    run_id: u64,
+    item: ExternalTranscriptItem,
+) -> Result<Option<ContextEntryView>, AgentApiError> {
+    let content = match (&item.text_ref, &item.native_ref) {
+        (Some(text), _) => harness::ContentRef::text(text.clone()),
+        (None, Some(native)) => harness::ContentRef {
+            content_ref: native.clone(),
+            media_type: Some("application/json".to_owned()),
+            provider_kind: None,
+        },
+        (None, None) => return Ok(None),
     };
-    // The terminal snapshot can contain the entire command output. Keep the
-    // read bounded; clients retain the original call's display on large results.
-    let bytes = blobs
-        .read_blob_range(reference, 0, 64 * 1024)
-        .await
-        .map_err(map_blob_store_error)?;
-    Ok(serde_json::from_slice(&bytes)
-        .ok()
-        .and_then(|value| acp_tool_display(&value)))
+    // Messages and reasoning are complete; tool bodies are bounded previews,
+    // as for native entries.
+    let (text, text_truncated) = match &item.text_ref {
+        Some(reference)
+            if matches!(
+                item.kind,
+                ExternalItemKind::Assistant | ExternalItemKind::Reasoning
+            ) =>
+        {
+            let text = blobs
+                .read_text(reference)
+                .await
+                .map_err(map_blob_store_error)?;
+            (Some(text), false)
+        }
+        Some(reference) => {
+            let (text, truncated) = text_prefix(blobs, reference, MAX_INLINE_TEXT_BYTES).await?;
+            (Some(text), truncated)
+        }
+        None => (None, false),
+    };
+    let tool_name = item
+        .title
+        .clone()
+        .or_else(|| item.display.as_ref().map(|display| display.verb.clone()))
+        .unwrap_or_else(|| "Tool call".to_owned());
+    let (kind, display) = match item.kind {
+        ExternalItemKind::Assistant => (
+            ContextEntryKindView::Message {
+                role: ContextMessageRoleView::Assistant,
+            },
+            None,
+        ),
+        ExternalItemKind::Reasoning => (ContextEntryKindView::ReasoningState, None),
+        ExternalItemKind::ToolCall => {
+            let status = call_status(item.status.as_deref());
+            (
+                ContextEntryKindView::ToolCall {
+                    call_id: item.item_id.clone(),
+                    name: tool_name.clone(),
+                },
+                Some(tool_step(&item, tool_name, status)),
+            )
+        }
+        ExternalItemKind::ToolResult => {
+            let status = result_status(item.status.as_deref());
+            (
+                ContextEntryKindView::ToolResult {
+                    call_id: acp::tool_call_item_id(&item.item_id)
+                        .unwrap_or_else(|| item.item_id.clone()),
+                    is_error: status == ToolItemStatus::Failed,
+                },
+                Some(tool_step(&item, tool_name, status)),
+            )
+        }
+    };
+    Ok(Some(ContextEntryView {
+        origin: None,
+        id: item.item_id,
+        key: None,
+        kind,
+        content: content_ref_to_api(&content),
+        preview: None,
+        provenance_ref: item.native_ref.map(|reference| reference.to_string()),
+        provider_item_id: item.native_id,
+        token_estimate: None,
+        text,
+        text_truncated,
+        display,
+        citations: Vec::new(),
+        source: Some(ContextEntrySourceView::ExternalAgent {
+            run_id: id(run_id),
+        }),
+        supersedes: None,
+        superseded_by: None,
+    }))
+}
+
+/// Input that entered the agent's conversation, as the user entries a native
+/// session records for run input and steering. Entry ids extend the event's
+/// item id with the input's position.
+async fn input_entries(
+    blobs: &dyn BlobStore,
+    seq: EventSeq,
+    run_id: u64,
+    steering_seq: Option<u64>,
+    input: Vec<ContextEntryInput>,
+) -> Result<Vec<ContextEntryView>, AgentApiError> {
+    let projector = CoreAgentProjector::new(blobs);
+    let run_id = RunId::new(run_id);
+    let mut entries = Vec::with_capacity(input.len());
+    for (index, item) in input.into_iter().enumerate() {
+        let input_index = u32::try_from(index)
+            .map_err(|_| AgentApiError::internal("external run input has too many entries"))?;
+        let source = match steering_seq {
+            Some(steering) => ContextEntrySource::Steering {
+                run_id,
+                steering_id: SteeringId::new(steering),
+                input_index,
+            },
+            None => ContextEntrySource::RunInput {
+                run_id,
+                input_index,
+            },
+        };
+        let entry = item.commit(ContextEntryId::new(seq.as_u64()), None, source, None);
+        let mut view = projector.project_context_entry(&entry, None).await?;
+        view.id = format!("{}_{index}", api_item_id(entry.entry_id));
+        entries.push(view);
+    }
+    Ok(entries)
+}
+
+/// The entries a content event commits, or `None` for any other event.
+async fn content_entries(
+    blobs: &dyn BlobStore,
+    seq: EventSeq,
+    event: ExternalEvent,
+) -> Result<Option<Vec<ContextEntryView>>, AgentApiError> {
+    Ok(Some(match event {
+        ExternalEvent::TranscriptItemCommitted { run_id, item, .. } => agent_entry(blobs, run_id, item)
+            .await?
+            .into_iter()
+            .collect(),
+        ExternalEvent::InputCommitted {
+            run_id,
+            steering_seq,
+            input,
+        } => input_entries(blobs, seq, run_id, steering_seq, input).await?,
+        _ => return Ok(None),
+    }))
 }
 
 async fn input_views(
@@ -238,58 +356,12 @@ pub(super) async fn project_entry(
                 ),
             }
         }
-        ExternalEvent::TranscriptItemCommitted { item, .. } => {
-            let (text, text_truncated) = match &item.text_ref {
-                Some(reference)
-                    if matches!(
-                        item.kind,
-                        ExternalItemKind::Assistant | ExternalItemKind::Reasoning
-                    ) =>
-                {
-                    (
-                        Some(
-                            blobs
-                                .read_text(reference)
-                                .await
-                                .map_err(map_blob_store_error)?,
-                        ),
-                        false,
-                    )
-                }
-                Some(reference) => {
-                    let (value, truncated) =
-                        text_prefix(blobs, reference, MAX_INLINE_TEXT_BYTES).await?;
-                    (Some(value), truncated)
-                }
-                None => (None, false),
-            };
-            SessionEventKindView::ExternalTranscriptItemCommitted {
-                item: api::ExternalTranscriptItemView {
-                    display: external_tool_display(blobs, &item).await?,
-                    duration_ms: item.duration_ms,
-                    item_id: item.item_id,
-                    native_id: item.native_id,
-                    title: item.title,
-                    status: item.status,
-                    kind: match item.kind {
-                        ExternalItemKind::Assistant => {
-                            api::ExternalTranscriptItemKindView::Assistant
-                        }
-                        ExternalItemKind::Reasoning => {
-                            api::ExternalTranscriptItemKindView::Reasoning
-                        }
-                        ExternalItemKind::ToolCall => api::ExternalTranscriptItemKindView::ToolCall,
-                        ExternalItemKind::ToolResult => {
-                            api::ExternalTranscriptItemKindView::ToolResult
-                        }
-                    },
-                    native_ref: item.native_ref.map(|reference| reference.to_string()),
-                    text_ref: item.text_ref.map(|reference| reference.to_string()),
-                    text,
-                    text_truncated,
-                },
-            }
-        }
+        event @ (ExternalEvent::TranscriptItemCommitted { .. }
+        | ExternalEvent::InputCommitted { .. }) => SessionEventKindView::ExternalEntriesCommitted {
+            entries: content_entries(blobs, entry.position.seq, event)
+                .await?
+                .unwrap_or_default(),
+        },
         ExternalEvent::Opened {
             environment_id,
             agent_id,
@@ -333,7 +405,7 @@ pub(super) async fn project_entry(
             joins.submission_id = Some(submission_id.as_str().to_owned());
             SessionEventKindView::RunSteeringAccepted {
                 run_id: id(run_id),
-                steering_id: api_steering_id(harness::SteeringId::new(entry.position.seq.as_u64())),
+                steering_id: api_steering_id(SteeringId::new(entry.position.seq.as_u64())),
                 input: input_views(blobs, &input).await?,
                 requested_by: attribution(requested_by.as_ref()),
             }
@@ -354,11 +426,18 @@ pub(super) async fn project_entry(
             run_id: id(run_id),
             output: output_ref.map(|blob| content_ref_to_api(&harness::ContentRef::text(blob))),
         },
-        ExternalEvent::RunFailed { run_id, reason } => SessionEventKindView::RunFailed {
+        ExternalEvent::RunFailed {
+            run_id,
+            reason,
+            failure,
+        } => SessionEventKindView::RunFailed {
             run_id: id(run_id),
-            kind: RunFailureKindView::Internal,
+            kind: failure_kind(failure),
             message: reason,
         },
+        ExternalEvent::ConversationLost { reason } => {
+            SessionEventKindView::ExternalConversationLost { reason }
+        }
         ExternalEvent::RunInterrupted { run_id, reason } => SessionEventKindView::RunFailed {
             run_id: id(run_id),
             kind: RunFailureKindView::AgentInterrupted,
@@ -403,78 +482,61 @@ pub(super) async fn project_entry(
             decided_by: attribution(decided_by.as_ref()),
         },
         ExternalEvent::InstanceStarted { instance_id } => {
-            SessionEventKindView::ExternalInstanceStarted { instance_id }
+            diagnostic(instance_id, ExternalAgentDiagnosticView::InstanceStarted)
         }
         ExternalEvent::InstanceStopped { instance_id } => {
-            SessionEventKindView::ExternalInstanceStopped { instance_id }
+            diagnostic(instance_id, ExternalAgentDiagnosticView::InstanceStopped)
         }
         ExternalEvent::InstanceLost {
             instance_id,
             reason,
-        } => SessionEventKindView::ExternalInstanceLost {
+        } => diagnostic(
             instance_id,
-            reason,
-        },
+            ExternalAgentDiagnosticView::InstanceLost { reason },
+        ),
         ExternalEvent::CapabilitiesNegotiated {
             instance_id,
             load_session,
             supports_steering,
-        } => SessionEventKindView::ExternalCapabilitiesNegotiated {
+        } => diagnostic(
             instance_id,
-            load_session,
-            supports_steering,
-        },
+            ExternalAgentDiagnosticView::CapabilitiesNegotiated {
+                load_session,
+                supports_steering,
+            },
+        ),
         ExternalEvent::ConversationBound {
             instance_id,
             conversation_id,
             restored,
-        } => SessionEventKindView::ExternalConversationBound {
+        } => diagnostic(
             instance_id,
-            conversation_id,
-            restored,
-        },
+            ExternalAgentDiagnosticView::ConversationBound {
+                conversation_id,
+                restored,
+            },
+        ),
         ExternalEvent::CommandDispatched {
             instance_id,
             operation_id,
             agent_messages,
             ..
-        } => SessionEventKindView::ExternalCommandDispatched {
+        } => diagnostic(
             instance_id,
-            operation_id,
-            agent_message_warning: agent_messages.as_ref().and_then(|notes| notes.warning()),
-        },
+            ExternalAgentDiagnosticView::CommandDispatched {
+                operation_id,
+                agent_message_warning: agent_messages.as_ref().and_then(|notes| notes.warning()),
+            },
+        ),
         ExternalEvent::Gap {
             instance_id,
             from,
             through,
             ..
-        } => SessionEventKindView::ExternalJournalGap {
+        } => diagnostic(
             instance_id,
-            from,
-            through,
-        },
-        ExternalEvent::UpdatesImported {
-            instance_id,
-            from,
-            through,
-            batch_ref,
-            driver,
-            replay,
-            ..
-        } => {
-            let (text, parts) =
-                batch_text(assistant_parts(blobs, &driver, &batch_ref, replay).await?);
-            SessionEventKindView::ExternalUpdatesImported {
-                text,
-                parts,
-                replay,
-                driver,
-                instance_id,
-                from,
-                through,
-                batch_ref: batch_ref.as_str().into(),
-            }
-        }
+            ExternalAgentDiagnosticView::JournalGap { from, through },
+        ),
     };
     Ok(SessionEventView {
         cursor: event_cursor(entry.position.seq),
@@ -542,16 +604,21 @@ pub fn external_runs(
                 run.status = ApiRunStatus::Completed;
             }
             ExternalEvent::RunCancelled { .. } => run.status = ApiRunStatus::Cancelled,
-            ExternalEvent::RunFailed { ref reason, .. }
-            | ExternalEvent::RunInterrupted { ref reason, .. } => {
+            ExternalEvent::RunFailed {
+                reason, failure, ..
+            } => {
                 run.status = ApiRunStatus::Failed;
                 run.failure = Some(api::RunFailureView {
-                    kind: if matches!(event, ExternalEvent::RunInterrupted { .. }) {
-                        RunFailureKindView::AgentInterrupted
-                    } else {
-                        RunFailureKindView::Internal
-                    },
-                    message: reason.clone(),
+                    kind: failure_kind(failure),
+                    message: reason,
+                    message_truncated: false,
+                });
+            }
+            ExternalEvent::RunInterrupted { reason, .. } => {
+                run.status = ApiRunStatus::Failed;
+                run.failure = Some(api::RunFailureView {
+                    kind: RunFailureKindView::AgentInterrupted,
+                    message: reason,
                     message_truncated: false,
                 });
             }
@@ -610,120 +677,34 @@ impl ExternalRun {
         })
     }
 
+    /// The run with its conversation entries, as native run detail lists
+    /// them. External runs have no turns, so no tool batches: each tool call
+    /// and result entry carries its own step in `display`. The agent reports
+    /// no usage.
     pub async fn detail(
         &self,
         sessions: &dyn SessionStore,
         blobs: &dyn BlobStore,
         record: &SessionRecord,
     ) -> Result<RunView, AgentApiError> {
-        // Read newest-first so a detail request for a multi-day run has a
-        // bounded cost. The complete stream is available by event cursor.
-        const MAX_TEXT_BYTES: usize = 2 * 1024 * 1024;
-        const MAX_EVENTS: u64 = 20_000;
-        let end = self
-            .end
-            .or(record.head.as_ref().map(|h| h.seq))
-            .unwrap_or(self.start)
-            .as_u64();
-        let first = self.start.as_u64().max(end.saturating_sub(MAX_EVENTS));
-        let mut through = end;
-        let mut remaining = MAX_TEXT_BYTES;
-        let mut chunks = Vec::new();
-        let mut message_id = None;
-        let mut latest_instance = None;
-        let mut earlier_events_omitted = first > self.start.as_u64();
-        // A modern completed run records the final native assistant item directly.
-        if let Some(reference) = &self.output {
-            chunks.push(
+        let (events, earlier_events_omitted) = self.content_events(sessions, record).await?;
+        let mut entries = Vec::new();
+        for entry in &events {
+            entries.extend(
+                content_entries(blobs, entry.position.seq, decode(entry)?)
+                    .await?
+                    .unwrap_or_default(),
+            );
+        }
+        let output_text = match &self.output {
+            Some(reference) => Some(
                 blobs
                     .read_text(reference)
                     .await
                     .map_err(map_blob_store_error)?,
-            );
-            earlier_events_omitted = false;
-            through = first;
-        }
-        'pages: while through > first {
-            let after = first.max(through.saturating_sub(128));
-            let page = sessions
-                .read_range(ReadSessionEventRange {
-                    session_id: record.session_id.clone(),
-                    after: EventSeq::new(after),
-                    through: EventSeq::new(through),
-                    limit: 128,
-                })
-                .await
-                .map_err(map_session_store_error)?;
-            if page.entries.len() as u64 != through - after {
-                return Err(AgentApiError::internal("missing external run history"));
-            }
-            through = after;
-            for entry in page.entries.into_iter().rev() {
-                if entry.event.kind == harness::external::kind::TRANSCRIPT_ITEM_COMMITTED
-                    && let ExternalEvent::TranscriptItemCommitted { run_id, item, .. } =
-                        decode(&entry)?
-                    && run_id == self.run_id
-                {
-                    if item.kind == ExternalItemKind::Assistant
-                        && let Some(reference) = item.text_ref
-                    {
-                        chunks.push(
-                            blobs
-                                .read_text(&reference)
-                                .await
-                                .map_err(map_blob_store_error)?,
-                        );
-                    }
-                    break 'pages;
-                }
-                if entry.event.kind == harness::external::kind::GAP
-                    && decode(&entry)?.run_id() == Some(self.run_id)
-                {
-                    break 'pages;
-                }
-                if entry.event.kind == harness::external::kind::UPDATES_IMPORTED
-                    && let ExternalEvent::UpdatesImported {
-                        run_id: Some(number),
-                        instance_id,
-                        driver,
-                        batch_ref,
-                        replay,
-                        ..
-                    } = decode(&entry)?
-                    && number == self.run_id
-                    && !replay
-                {
-                    if latest_instance
-                        .as_ref()
-                        .is_some_and(|id| id != &instance_id)
-                    {
-                        break 'pages;
-                    }
-                    latest_instance = Some(instance_id);
-                    let parts = assistant_parts(blobs, &driver, &batch_ref, replay).await?;
-                    for part in parts.into_iter().rev() {
-                        let acp::AcpTranscriptPart::Text(chunk) = part else {
-                            break 'pages;
-                        };
-                        if !chunks.is_empty() && chunk.message_id != message_id {
-                            break 'pages;
-                        }
-                        message_id = chunk.message_id;
-                        let mut text = chunk.text;
-                        if text.len() > remaining {
-                            let offset = text.ceil_char_boundary(text.len() - remaining);
-                            chunks.push(text.split_off(offset));
-                            earlier_events_omitted = true;
-                            break 'pages;
-                        }
-                        remaining -= text.len();
-                        chunks.push(text);
-                    }
-                }
-            }
-        }
-        chunks.reverse();
-        let output = chunks.concat();
+            ),
+            None => None,
+        };
         Ok(RunView {
             id: id(self.run_id),
             status: self.status,
@@ -731,7 +712,7 @@ impl ExternalRun {
                 .output
                 .clone()
                 .map(|blob| content_ref_to_api(&harness::ContentRef::text(blob))),
-            output_text: (!output.is_empty()).then_some(output),
+            output_text,
             started_at_ms: self.started_ms,
             finished_at_ms: self.finished_ms,
             source: RunViewSource::Input {
@@ -739,13 +720,67 @@ impl ExternalRun {
                     .project_input_entries(self.source.input())
                     .await?,
             },
-            entries: Vec::new(),
+            entries,
             tool_batches: Vec::new(),
             usage: None,
             pending_approvals: self.pending.values().cloned().collect(),
             failure: self.failure.clone(),
             earlier_events_omitted,
         })
+    }
+
+    /// The run's content events in log order: its own input, which opens the
+    /// run, then at most `MAX_RUN_DETAIL_EVENTS` of the most recent others.
+    /// Also returns whether the window let earlier ones go.
+    async fn content_events(
+        &self,
+        sessions: &dyn SessionStore,
+        record: &SessionRecord,
+    ) -> Result<(Vec<StoredSessionEntry>, bool), AgentApiError> {
+        let through = self
+            .end
+            .or_else(|| record.head.as_ref().map(|head| head.seq))
+            .unwrap_or(self.start);
+        let run = self.run_id.to_string();
+        let mut opening = None;
+        let mut recent = VecDeque::new();
+        let mut omitted = false;
+        let mut after = self.start;
+        while after < through {
+            let page = sessions
+                .read_range(ReadSessionEventRange {
+                    session_id: record.session_id.clone(),
+                    after,
+                    through,
+                    limit: RUN_EVENT_PAGE,
+                })
+                .await
+                .map_err(map_session_store_error)?;
+            for entry in page.entries {
+                let content = matches!(
+                    entry.event.kind.as_str(),
+                    kind::INPUT_COMMITTED | kind::TRANSCRIPT_ITEM_COMMITTED
+                );
+                if !content || entry.joins.get("run_id") != Some(&run) {
+                    continue;
+                }
+                if opening.is_none() && recent.is_empty() && entry.event.kind == kind::INPUT_COMMITTED
+                {
+                    opening = Some(entry);
+                    continue;
+                }
+                if recent.len() == MAX_RUN_DETAIL_EVENTS {
+                    recent.pop_front();
+                    omitted = true;
+                }
+                recent.push_back(entry);
+            }
+            match page.next_after {
+                Some(next_after) if !page.complete => after = next_after,
+                _ => break,
+            }
+        }
+        Ok((opening.into_iter().chain(recent).collect(), omitted))
     }
 }
 
@@ -756,19 +791,53 @@ mod tests {
         AppendSessionEvents, CreateSession, InMemoryBlobStore, InMemorySessionStore, SessionEngine,
     };
 
-    fn text_frame(kind: &str, text: &str) -> Vec<u8> {
-        serde_json::to_vec(&serde_json::json!({
-            "jsonrpc": "2.0",
-            "method": "session/update",
-            "params": {
-                "sessionId": "s",
-                "update": {
-                    "sessionUpdate": kind,
-                    "content": { "type": "text", "text": text }
-                }
-            }
-        }))
-        .unwrap()
+    fn stored(seq: u64, event: &ExternalEvent) -> StoredSessionEntry {
+        let raw = event.uncommitted(1).unwrap();
+        StoredSessionEntry {
+            position: harness::SessionPosition {
+                seq: EventSeq::new(seq),
+            },
+            observed_at_ms: 1,
+            joins: raw.joins,
+            event: raw.event,
+        }
+    }
+
+    fn item(item_id: &str, kind: ExternalItemKind) -> ExternalTranscriptItem {
+        ExternalTranscriptItem {
+            duration_ms: None,
+            item_id: item_id.into(),
+            kind,
+            text_ref: None,
+            native_ref: None,
+            native_id: None,
+            title: None,
+            status: None,
+            display: None,
+        }
+    }
+
+    fn user_input(content: &BlobRef) -> ContextEntryInput {
+        ContextEntryInput {
+            origin: Some("user:ada".into()),
+            kind: ContextEntryKind::Message {
+                role: ContextMessageRole::User,
+            },
+            content: harness::ContentRef::text(content.clone()),
+            preview: None,
+            provenance_ref: None,
+            token_estimate: None,
+        }
+    }
+
+    async fn entries_of(blobs: &dyn BlobStore, seq: u64, event: &ExternalEvent) -> Vec<ContextEntryView> {
+        let view = project_entry(blobs, &SessionId::new("s"), &stored(seq, event))
+            .await
+            .unwrap();
+        let SessionEventKindView::ExternalEntriesCommitted { entries } = view.kind else {
+            panic!("expected committed external entries")
+        };
+        entries
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -777,30 +846,14 @@ mod tests {
         let content_ref = blobs.put_bytes(b"a finding".to_vec()).await.unwrap();
         for seq in [8, 30] {
             let key = format!("runtime.agent_message.{seq}");
-            let raw = ExternalEvent::AgentMessageAccepted {
+            let event = ExternalEvent::AgentMessageAccepted {
                 key: harness::ContextEntryKey::new(&key),
                 entry: ContextEntryInput {
                     origin: Some("agent:sender".into()),
-                    kind: ContextEntryKind::Message {
-                        role: ContextMessageRole::User,
-                    },
-                    content: harness::ContentRef::text(content_ref.clone()),
-                    preview: None,
-                    provenance_ref: None,
-                    token_estimate: None,
+                    ..user_input(&content_ref)
                 },
-            }
-            .uncommitted(1)
-            .unwrap();
-            let stored = StoredSessionEntry {
-                position: harness::SessionPosition {
-                    seq: EventSeq::new(seq),
-                },
-                observed_at_ms: 1,
-                joins: raw.joins,
-                event: raw.event,
             };
-            let view = project_entry(&blobs, &SessionId::new("recipient"), &stored)
+            let view = project_entry(&blobs, &SessionId::new("recipient"), &stored(seq, &event))
                 .await
                 .unwrap();
             let SessionEventKindView::ExternalAgentMessageAccepted { entry: note } = view.kind
@@ -830,32 +883,28 @@ mod tests {
             ..normal.clone()
         };
         for (notes, omitted) in [(None, false), (Some(normal), false), (Some(warning), true)] {
-            let raw = ExternalEvent::CommandDispatched {
+            let event = ExternalEvent::CommandDispatched {
                 run_id: Some(1),
                 instance_id: "instance".into(),
                 operation_id: "prompt".into(),
                 agent_messages: notes,
-            }
-            .uncommitted(0)
-            .unwrap();
-            let stored = StoredSessionEntry {
-                position: harness::SessionPosition {
-                    seq: EventSeq::new(9),
-                },
-                observed_at_ms: 0,
-                joins: raw.joins,
-                event: raw.event,
             };
-            let view = project_entry(&blobs, &SessionId::new("session"), &stored)
+            let view = project_entry(&blobs, &SessionId::new("session"), &stored(9, &event))
                 .await
                 .unwrap();
-            let SessionEventKindView::ExternalCommandDispatched {
-                agent_message_warning,
-                ..
+            assert_eq!(view.joins.run_id.as_deref(), Some("run_1"));
+            let SessionEventKindView::ExternalAgentDiagnostic {
+                instance_id,
+                diagnostic:
+                    ExternalAgentDiagnosticView::CommandDispatched {
+                        agent_message_warning,
+                        ..
+                    },
             } = view.kind
             else {
-                panic!("expected command dispatch")
+                panic!("expected a command dispatch diagnostic")
             };
+            assert_eq!(instance_id, "instance");
             if omitted {
                 let warning = agent_message_warning.expect("visible delivery issue");
                 assert!(warning.contains("events 2") && warning.contains("4096-byte"));
@@ -867,8 +916,95 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn sealed_messages_reopen_in_full_and_tool_results_have_utf8_previews() {
-        use harness::external::ExternalTranscriptItem;
+    async fn instance_plumbing_projects_as_one_diagnostic_kind() {
+        let blobs = InMemoryBlobStore::new();
+        let cases = [
+            (
+                ExternalEvent::InstanceStarted {
+                    instance_id: "i".into(),
+                },
+                ExternalAgentDiagnosticView::InstanceStarted,
+            ),
+            (
+                ExternalEvent::InstanceLost {
+                    instance_id: "i".into(),
+                    reason: "exited".into(),
+                },
+                ExternalAgentDiagnosticView::InstanceLost {
+                    reason: "exited".into(),
+                },
+            ),
+            (
+                ExternalEvent::Gap {
+                    run_id: Some(1),
+                    instance_id: "i".into(),
+                    from: 4,
+                    through: 6,
+                },
+                ExternalAgentDiagnosticView::JournalGap {
+                    from: 4,
+                    through: 6,
+                },
+            ),
+        ];
+        for (event, expected) in cases {
+            let view = project_entry(&blobs, &SessionId::new("s"), &stored(2, &event))
+                .await
+                .unwrap();
+            assert_eq!(
+                view.kind,
+                SessionEventKindView::ExternalAgentDiagnostic {
+                    instance_id: "i".into(),
+                    diagnostic: expected,
+                }
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_lost_conversation_is_a_typed_run_failure_and_a_session_event() {
+        let blobs = InMemoryBlobStore::new();
+        let failed = ExternalEvent::RunFailed {
+            run_id: 1,
+            reason: "the environment was reset".into(),
+            failure: ExternalRunFailure::ConversationLost,
+        };
+        let view = project_entry(&blobs, &SessionId::new("s"), &stored(3, &failed))
+            .await
+            .unwrap();
+        assert!(matches!(
+            view.kind,
+            SessionEventKindView::RunFailed {
+                kind: RunFailureKindView::ConversationLost,
+                ..
+            }
+        ));
+        let lost = ExternalEvent::ConversationLost {
+            reason: "the environment was reset".into(),
+        };
+        let view = project_entry(&blobs, &SessionId::new("s"), &stored(4, &lost))
+            .await
+            .unwrap();
+        assert_eq!(
+            view.kind,
+            SessionEventKindView::ExternalConversationLost {
+                reason: "the environment was reset".into()
+            }
+        );
+        let accepted = ExternalEvent::RunAccepted {
+            run_id: 1,
+            submission_id: None,
+            source: RunSource::Input { input: vec![] },
+            requested_by: None,
+            notify_on_terminal: vec![],
+        };
+        let runs = external_runs(&[stored(1, &accepted), stored(3, &failed)]).unwrap();
+        let failure = runs[&1].failure.as_ref().expect("failure");
+        assert_eq!(failure.kind, RunFailureKindView::ConversationLost);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn messages_reopen_in_full_and_tool_bodies_have_utf8_previews() {
         let blobs = InMemoryBlobStore::new();
         let long = "€".repeat(700_000);
         let reference = blobs.put_bytes(long.as_bytes().to_vec()).await.unwrap();
@@ -879,241 +1015,182 @@ mod tests {
         ] {
             let event = ExternalEvent::TranscriptItemCommitted {
                 run_id: 1,
-                instance_id: "instance".into(),
+                instance_id: "i".into(),
                 item: ExternalTranscriptItem {
-                    duration_ms: None,
-                    kind,
-                    item_id: "item".into(),
                     text_ref: Some(reference.clone()),
-                    native_ref: None,
-                    native_id: None,
-                    title: None,
-                    status: None,
+                    native_id: Some("native".into()),
+                    ..item("i-3-result", kind)
                 },
-            }
-            .uncommitted(1)
-            .unwrap();
-            let stored = StoredSessionEntry {
-                position: harness::session::SessionPosition {
-                    seq: EventSeq::new(1),
-                },
-                observed_at_ms: 1,
-                joins: event.joins,
-                event: event.event,
             };
-            let view = project_entry(&blobs, &SessionId::new("s"), &stored)
-                .await
-                .unwrap();
-            let SessionEventKindView::ExternalTranscriptItemCommitted { item } = view.kind else {
-                panic!("expected committed transcript item")
-            };
+            let [entry] = entries_of(&blobs, 1, &event).await.try_into().unwrap();
+            assert_eq!(entry.id, "i-3-result");
+            assert_eq!(entry.provider_item_id.as_deref(), Some("native"));
+            assert_eq!(entry.content.blob_ref, reference.as_str());
+            assert_eq!(
+                entry.source,
+                Some(ContextEntrySourceView::ExternalAgent {
+                    run_id: "run_1".into()
+                })
+            );
             if kind == ExternalItemKind::ToolResult {
-                assert!(item.text_truncated);
-                assert_eq!(
-                    item.text.as_deref(),
-                    Some(&long[..long.floor_char_boundary(MAX_INLINE_TEXT_BYTES)])
-                );
+                assert!(entry.text_truncated);
+                let prefix = &long[..long.floor_char_boundary(MAX_INLINE_TEXT_BYTES)];
+                assert_eq!(entry.text, Some(format!("{prefix}…")));
             } else {
-                assert!(!item.text_truncated);
-                assert_eq!(item.text.as_deref(), Some(long.as_str()));
+                assert!(!entry.text_truncated);
+                assert_eq!(entry.text.as_deref(), Some(long.as_str()));
+                assert!(entry.display.is_none());
             }
         }
     }
 
-    #[test]
-    fn external_tool_display_uses_the_reported_activity_and_preserves_custom_titles() {
-        use serde_json::json;
-        let read = acp_tool_display(&json!({
-            "kind":"read", "title":"Read file", "locations":[{"path":"/work/README.md"}]
-        }))
-        .unwrap();
-        assert_eq!(read.group, ToolCallDisplayGroup::Explore);
-        assert_eq!(read.verb, "Read");
-        assert_eq!(read.target.as_deref(), Some("/work/README.md"));
-        let run = acp_tool_display(&json!({
-            "kind":"execute", "title":"cargo test", "rawInput":{"command":"cargo test","cwd":"/work"}
-        })).unwrap();
-        assert_eq!(run.group, ToolCallDisplayGroup::Execute);
-        assert_eq!(run.verb, "Run");
-        assert_eq!(run.target.as_deref(), Some("cargo test"));
-        let custom = acp_tool_display(&json!({"kind":"other","title":"Consult teammate"})).unwrap();
-        assert_eq!(custom.group, ToolCallDisplayGroup::Other);
-        assert_eq!(custom.verb, "Consult teammate");
-        assert!(custom.target.is_none());
-    }
-
     #[tokio::test(flavor = "current_thread")]
-    async fn raw_batch_projects_only_new_assistant_text_and_survives_a_bad_last_frame() {
-        let store = InMemoryBlobStore::default();
-        let mut bytes = Vec::new();
-        for (kind, text) in [
-            ("agent_message_chunk", "Hello"),
-            ("user_message_chunk", "question"),
-            ("agent_message_chunk", " world"),
-        ] {
-            bytes.extend(text_frame(kind, text));
-            bytes.push(b'\n');
-        }
-        bytes.extend(b"bad frame\n");
-        let reference = store.put_bytes(bytes.clone()).await.unwrap();
-        let (text, parts) = batch_text(
-            assistant_parts(&store, "acp-v1", &reference, false)
-                .await
-                .unwrap(),
-        );
-        assert_eq!(text, ["Hello", " world"]);
-        use api::ExternalAssistantPartView::{Boundary, Text};
-        assert_eq!(
-            parts,
-            [
-                Text {
-                    text_index: 0,
-                    message_id: None
-                },
-                Boundary,
-                Text {
-                    text_index: 1,
-                    message_id: None
-                },
-            ]
-        );
-        assert!(
-            assistant_parts(&store, "acp-v1", &reference, true)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        assert_eq!(store.read_bytes(&reference).await.unwrap(), bytes);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn long_run_detail_keeps_a_utf8_suffix_and_events_retain_the_full_text() {
+    async fn text_items_use_the_native_entry_kinds() {
         let blobs = InMemoryBlobStore::new();
-        let sessions = InMemorySessionStore::new();
-        let session_id = SessionId::new("long-transcript");
-        let record = sessions
-            .create_session_with_engine(
-                CreateSession {
-                    session_id: session_id.clone(),
-                    display_name: None,
-                    metadata: Default::default(),
-                    origin: None,
-                    created_at_ms: 1,
-                    delete_after_close_ms: None,
+        let text = blobs.put_bytes(b"thinking".to_vec()).await.unwrap();
+        for (kind, expected) in [
+            (
+                ExternalItemKind::Assistant,
+                ContextEntryKindView::Message {
+                    role: ContextMessageRoleView::Assistant,
                 },
-                SessionEngine::External,
-            )
-            .await
-            .unwrap();
-        let mut events = vec![
-            ExternalEvent::Opened {
-                environment_id: "devbox".into(),
-                agent_id: "agent".into(),
-                driver: "acp".into(),
-                cwd: Some("/work".into()),
-            },
-            ExternalEvent::RunAccepted {
-                run_id: 1,
-                submission_id: None,
-                source: RunSource::Input { input: vec![] },
-                requested_by: None,
-                notify_on_terminal: vec![],
-            },
-            ExternalEvent::RunStarted { run_id: 1 },
-        ];
-        let chunk = "€".repeat(64 * 1024);
-        let batch_ref = blobs
-            .put_bytes(text_frame("agent_message_chunk", &chunk))
-            .await
-            .unwrap();
-        for cursor in 1..=11 {
-            events.push(ExternalEvent::UpdatesImported {
-                run_id: Some(1),
-                instance_id: "launch".into(),
-                from: cursor,
-                through: cursor,
-                driver: "acp-v1".into(),
-                batch_ref: batch_ref.clone(),
-                replay: false,
-            });
+            ),
+            (ExternalItemKind::Reasoning, ContextEntryKindView::ReasoningState),
+        ] {
+            let event = ExternalEvent::TranscriptItemCommitted {
+                run_id: 2,
+                instance_id: "i".into(),
+                item: ExternalTranscriptItem {
+                    text_ref: Some(text.clone()),
+                    ..item("i-1-text", kind)
+                },
+            };
+            let [entry] = entries_of(&blobs, 5, &event).await.try_into().unwrap();
+            assert_eq!(entry.kind, expected);
         }
-        events.push(ExternalEvent::RunCompleted {
-            run_id: 1,
-            stop_reason: "end_turn".into(),
-            output_ref: None,
-        });
-        let entries = sessions
-            .append(AppendSessionEvents {
-                session_id: session_id.clone(),
-                expected_head: None,
-                events: events
-                    .iter()
-                    .map(|event| event.uncommitted(1).unwrap())
-                    .collect(),
-            })
-            .await
-            .unwrap()
-            .entries;
-        let run = external_runs(&entries).unwrap().remove(&1).unwrap();
-        let detail = run.detail(&sessions, &blobs, &record).await.unwrap();
-        assert!(detail.earlier_events_omitted);
-        let output = detail.output_text.unwrap();
-        let full = chunk.repeat(11);
-        let expected_suffix = full.ceil_char_boundary(full.len() - 2 * 1024 * 1024);
-        assert_eq!(output, full[expected_suffix..]);
-
-        let mut transcript = String::new();
-        for entry in &entries {
-            if let SessionEventKindView::ExternalUpdatesImported { text, .. } =
-                project_entry(&blobs, &session_id, entry)
-                    .await
-                    .unwrap()
-                    .kind
-            {
-                transcript.extend(text);
-            }
-        }
-        assert_eq!(transcript, full);
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn detail_tracks_only_the_latest_assistant_message_across_batches() {
-        use serde_json::json;
-
-        fn text(message_id: Option<&str>, value: &str) -> serde_json::Value {
-            let mut update = json!({
-                "sessionUpdate": "agent_message_chunk",
-                "content": { "type": "text", "text": value }
-            });
-            if let Some(id) = message_id {
-                update["messageId"] = id.into();
+    async fn a_tool_result_names_its_call_entry_and_carries_the_final_step() {
+        let blobs = InMemoryBlobStore::new();
+        let arguments = blobs.put_bytes(br#"{"command":"cargo test"}"#.to_vec()).await.unwrap();
+        let native = blobs.put_bytes(br#"{"toolCallId":"t1"}"#.to_vec()).await.unwrap();
+        let display = harness::external::ExternalToolDisplay {
+            group: harness::external::ExternalToolGroup::Execute,
+            verb: "Run".into(),
+            target: Some("cargo test".into()),
+        };
+        let call = ExternalEvent::TranscriptItemCommitted {
+            run_id: 1,
+            instance_id: "i".into(),
+            item: ExternalTranscriptItem {
+                text_ref: Some(arguments),
+                native_ref: Some(native.clone()),
+                native_id: Some("t1".into()),
+                title: Some("Run tests".into()),
+                status: Some("pending".into()),
+                display: Some(display.clone()),
+                ..item("i-4-call", ExternalItemKind::ToolCall)
+            },
+        };
+        let [call] = entries_of(&blobs, 7, &call).await.try_into().unwrap();
+        assert_eq!(
+            call.kind,
+            ContextEntryKindView::ToolCall {
+                call_id: "i-4-call".into(),
+                name: "Run tests".into(),
             }
-            update
+        );
+        assert_eq!(call.text.as_deref(), Some(r#"{"command":"cargo test"}"#));
+        assert_eq!(call.provenance_ref.as_deref(), Some(native.as_str()));
+        let step = call.display.expect("tool step");
+        assert_eq!(step.status, ToolItemStatus::Running);
+        assert_eq!(step.summary.target.as_deref(), Some("cargo test"));
+
+        for (label, status, is_error) in [
+            (Some("completed"), ToolItemStatus::Succeeded, false),
+            (Some("failed"), ToolItemStatus::Failed, true),
+            (Some("interrupted"), ToolItemStatus::Cancelled, false),
+        ] {
+            let result = ExternalEvent::TranscriptItemCommitted {
+                run_id: 1,
+                instance_id: "i".into(),
+                item: ExternalTranscriptItem {
+                    native_ref: Some(native.clone()),
+                    native_id: Some("t1".into()),
+                    status: label.map(Into::into),
+                    duration_ms: Some(42),
+                    display: Some(display.clone()),
+                    ..item("i-4-result", ExternalItemKind::ToolResult)
+                },
+            };
+            let [result] = entries_of(&blobs, 9, &result).await.try_into().unwrap();
+            assert_eq!(
+                result.kind,
+                ContextEntryKindView::ToolResult {
+                    call_id: "i-4-call".into(),
+                    is_error,
+                }
+            );
+            // A result without output keeps its native record as content.
+            assert_eq!(result.content.blob_ref, native.as_str());
+            assert!(result.text.is_none());
+            let step = result.display.expect("tool step");
+            assert_eq!(step.status, status);
+            assert_eq!(step.is_error, is_error);
+            assert_eq!(step.duration_ms, Some(42));
+            assert_eq!(step.tool_name, "Run");
         }
+    }
 
-        let tool = json!({ "sessionUpdate": "tool_call", "toolCallId": "t" });
-        let usage = json!({ "sessionUpdate": "usage_update", "used": 1, "size": 10 });
-        // Each row is a new imported batch (or gap) and its expected live reply.
-        let steps = [
-            ("one", false, Some(text(Some("a"), "intro")), Some("intro")),
-            ("one", false, Some(tool.clone()), None),
-            ("one", false, Some(text(Some("a"), "hi")), Some("hi")),
-            ("one", false, Some(usage.clone()), Some("hi")),
-            ("one", false, Some(text(Some("a"), "!")), Some("hi!")),
-            ("one", false, Some(text(Some("b"), "new")), Some("new")),
-            ("one", false, Some(text(None, "anon")), Some("anon")),
-            ("two", true, Some(tool), Some("anon")),
-            ("two", false, Some(usage), None),
-            ("two", false, Some(text(None, "reply")), Some("reply")),
-            ("two", false, None, None),
-            (
-                "two",
-                false,
-                Some(text(None, "after gap")),
-                Some("after gap"),
-            ),
-        ];
+    #[tokio::test(flavor = "current_thread")]
+    async fn committed_input_projects_as_run_input_and_steering_entries() {
+        let blobs = InMemoryBlobStore::new();
+        let first = blobs.put_bytes(b"fix the build".to_vec()).await.unwrap();
+        let second = blobs.put_bytes(b"and the docs".to_vec()).await.unwrap();
+        let input = ExternalEvent::InputCommitted {
+            run_id: 3,
+            steering_seq: None,
+            input: vec![user_input(&first), user_input(&second)],
+        };
+        let entries = entries_of(&blobs, 11, &input).await;
+        assert_eq!(
+            entries.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            ["item_11_0", "item_11_1"]
+        );
+        assert_eq!(entries[1].text.as_deref(), Some("and the docs"));
+        assert_eq!(entries[1].origin.as_deref(), Some("user:ada"));
+        assert_eq!(
+            entries[1].source,
+            Some(ContextEntrySourceView::RunInput {
+                run_id: "run_3".into(),
+                input_index: 1,
+            })
+        );
+        let steering = ExternalEvent::InputCommitted {
+            run_id: 3,
+            steering_seq: Some(20),
+            input: vec![user_input(&first)],
+        };
+        let [entry] = entries_of(&blobs, 21, &steering).await.try_into().unwrap();
+        assert_eq!(
+            entry.source,
+            Some(ContextEntrySourceView::Steering {
+                run_id: "run_3".into(),
+                steering_id: api_steering_id(SteeringId::new(20)),
+                input_index: 0,
+            })
+        );
+        assert_eq!(
+            entry.kind,
+            ContextEntryKindView::Message {
+                role: ContextMessageRoleView::User
+            }
+        );
+    }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn detail_lists_the_runs_entries_and_reads_only_the_recorded_output() {
         let sessions = InMemorySessionStore::new();
         let blobs = InMemoryBlobStore::new();
         let session_id = SessionId::new("assistant-messages");
@@ -1131,66 +1208,87 @@ mod tests {
             )
             .await
             .unwrap();
-        let accepted = ExternalEvent::RunAccepted {
-            run_id: 1,
+        let prompt = blobs.put_bytes(b"hello".to_vec()).await.unwrap();
+        let reply = blobs.put_bytes(b"reply".to_vec()).await.unwrap();
+        let committed = |run_id, item_id: &str, text: &BlobRef| ExternalEvent::TranscriptItemCommitted {
+            run_id,
+            instance_id: "i".into(),
+            item: ExternalTranscriptItem {
+                text_ref: Some(text.clone()),
+                ..item(item_id, ExternalItemKind::Assistant)
+            },
+        };
+        let accepted = |run_id| ExternalEvent::RunAccepted {
+            run_id,
             submission_id: None,
-            source: RunSource::Input { input: vec![] },
+            source: RunSource::Input {
+                input: vec![user_input(&prompt)],
+            },
             requested_by: None,
             notify_on_terminal: vec![],
         };
-        let mut events = vec![accepted.uncommitted(1).unwrap()];
-        let mut expected_replies = Vec::new();
-        for (index, (instance, replay, update, expected)) in steps.into_iter().enumerate() {
-            let seq = index as u64 + 1;
-            let event = if let Some(update) = update {
-                let frame = json!({
-                    "jsonrpc": "2.0",
-                    "method": "session/update",
-                    "params": { "sessionId": "s", "update": update }
-                });
-                let batch_ref = blobs
-                    .put_bytes(serde_json::to_vec(&frame).unwrap())
-                    .await
-                    .unwrap();
-                ExternalEvent::UpdatesImported {
-                    run_id: Some(1),
-                    instance_id: instance.into(),
-                    from: seq,
-                    through: seq,
-                    batch_ref,
-                    replay,
-                    driver: "acp-v1".into(),
-                }
-            } else {
-                ExternalEvent::Gap {
-                    run_id: Some(1),
-                    instance_id: instance.into(),
-                    from: seq,
-                    through: seq,
-                }
-            };
-            events.push(event.uncommitted(1).unwrap());
-            expected_replies.push(expected);
-        }
+        let events = [
+            accepted(1),
+            accepted(2),
+            ExternalEvent::RunStarted { run_id: 1 },
+            ExternalEvent::InputCommitted {
+                run_id: 1,
+                steering_seq: None,
+                input: vec![user_input(&prompt)],
+            },
+            committed(1, "i-1-text", &reply),
+            ExternalEvent::Gap {
+                run_id: Some(1),
+                instance_id: "i".into(),
+                from: 2,
+                through: 2,
+            },
+        ];
         let entries = sessions
             .append(AppendSessionEvents {
-                session_id,
+                session_id: session_id.clone(),
                 expected_head: None,
-                events,
+                events: events.iter().map(|e| e.uncommitted(1).unwrap()).collect(),
             })
             .await
             .unwrap()
             .entries;
-        let run = external_runs(&entries).unwrap().remove(&1).unwrap();
-        for (entry, expected) in entries.iter().skip(1).zip(expected_replies) {
-            record.head = Some(entry.position.clone());
-            let detail = run.detail(&sessions, &blobs, &record).await.unwrap();
-            assert_eq!(
-                detail.output_text.as_deref(),
-                expected,
-                "at event {:?}",
-                entry.position.seq
-            );
-        }
+        record.head = Some(entries.last().unwrap().position.clone());
+        let runs = external_runs(&entries).unwrap();
+        let queued = runs[&2].detail(&sessions, &blobs, &record).await.unwrap();
+        assert!(queued.entries.is_empty());
+        let detail = runs[&1].detail(&sessions, &blobs, &record).await.unwrap();
+        assert_eq!(
+            detail.entries.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            ["item_4_0", "i-1-text"]
+        );
+        assert!(detail.tool_batches.is_empty());
+        assert!(detail.output_text.is_none());
+        assert!(!detail.earlier_events_omitted);
+
+        let completed = sessions
+            .append(AppendSessionEvents {
+                session_id,
+                expected_head: record.head.clone(),
+                events: vec![
+                    ExternalEvent::RunCompleted {
+                        run_id: 1,
+                        stop_reason: "end_turn".into(),
+                        output_ref: Some(reply),
+                    }
+                    .uncommitted(1)
+                    .unwrap(),
+                ],
+            })
+            .await
+            .unwrap()
+            .entries;
+        let all: Vec<_> = entries.into_iter().chain(completed).collect();
+        record.head = Some(all.last().unwrap().position.clone());
+        let run = external_runs(&all).unwrap().remove(&1).unwrap();
+        let detail = run.detail(&sessions, &blobs, &record).await.unwrap();
+        assert_eq!(detail.output_text.as_deref(), Some("reply"));
+        assert!(detail.output.is_some());
+        assert_eq!(detail.entries.len(), 2);
     }
 }

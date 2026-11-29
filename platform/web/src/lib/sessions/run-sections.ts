@@ -49,12 +49,12 @@ export function sectionsByRun(
     for (let index = section.work.length - 1; index >= 0; index -= 1) {
       const entry = section.work[index]!;
       if (entry.kind !== "message" || entry.role !== "assistant") continue;
-      // Core completions identify their output by CAS reference. A supervised
-      // agent identifies its reply through the boundaries in its native stream.
+      // A completion identifies its output by CAS reference. Without one, a
+      // native run's last message is its reply; an external agent's message
+      // is a reply only when the run recorded it as output.
       let matches: boolean;
       if (outputRef != null) matches = entry.runId === section.runId && entry.contentRef === outputRef;
-      else if (entry.external) matches = entry.runId === section.runId && entry.key === section.summary?.outputMessageKey;
-      else matches = outputRef === undefined && index === section.work.length - 1;
+      else matches = !entry.external && outputRef === undefined && index === section.work.length - 1;
       if (matches) {
         section.reply = entry;
         section.work = section.work.filter((_, i) => i !== index);

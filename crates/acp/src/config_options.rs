@@ -1,16 +1,10 @@
 //! Configuration choices reported by one ACP conversation. New control types
 //! can coexist with controls that this client understands.
 
+use harness::external::ExternalConfigValue as ConfigValue;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum ConfigValue {
-    String(String),
-    Boolean(bool),
-}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigOption {

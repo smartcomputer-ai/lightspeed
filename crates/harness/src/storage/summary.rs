@@ -44,7 +44,7 @@ pub struct SessionSummary {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExternalConfigSummary {
     pub revision: u64,
-    pub options: BTreeMap<String, crate::external::acp::ConfigValue>,
+    pub options: BTreeMap<String, crate::external::ExternalConfigValue>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

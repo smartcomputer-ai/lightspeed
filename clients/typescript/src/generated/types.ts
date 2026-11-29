@@ -49,6 +49,7 @@ export type AgentApiErrorKind =
   | "sessionCapabilityUnavailable"
   | "sessionBootstrapFailed"
   | "sessionExecutionStopped"
+  | "conversationLost"
   | "environmentNotReady"
   | "responseTooLarge"
   | "operationPending";
@@ -149,7 +150,8 @@ export type RunFailureKindView =
   | "outputTruncated"
   | "contentFiltered"
   | "limitExceeded"
-  | "internal";
+  | "internal"
+  | "conversationLost";
 export type RunStatus =
   "queued" | "running" | "parked" | "cancelling" | "completed" | "failed" | "cancelled";
 export type SessionLifecycleStatus = "new" | "open" | "closed";
@@ -760,6 +762,10 @@ export type ContextEntrySourceView =
   | {
       label: string;
       type: "runtime";
+    }
+  | {
+      runId: string;
+      type: "externalAgent";
     };
 export type ToolItemStatus =
   "requested" | "running" | "succeeded" | "failed" | "cancelled" | "unavailable";
@@ -912,26 +918,45 @@ export type EnvironmentRegistrationKeyStatusView = "active" | "revoked" | "expir
  */
 export type EnvironmentRegistrationSecretView = string;
 /**
- * How an imported batch contributes to assistant messages in the transcript.
+ * What the supervisor observed about an external session's agent process.
+ * Diagnostic only: the transcript and the run lifecycle never depend on it.
  */
-export type ExternalAssistantPartView =
+export type ExternalAgentDiagnosticView =
   | {
-      /**
-       * Native message identity when the harness supplies one.
-       */
-      messageId?: string | null;
-      /**
-       * Index in this batch's `text` array.
-       */
-      textIndex: number;
-      type: "text";
+      type: "instanceStarted";
     }
   | {
-      type: "boundary";
+      type: "instanceStopped";
+    }
+  | {
+      reason: string;
+      type: "instanceLost";
+    }
+  | {
+      loadSession: boolean;
+      supportsSteering: boolean;
+      type: "capabilitiesNegotiated";
+    }
+  | {
+      conversationId: string;
+      restored: boolean;
+      type: "conversationBound";
+    }
+  | {
+      /**
+       * Passive agent notes omitted from this prompt due to its delivery limits.
+       */
+      agentMessageWarning?: string | null;
+      operationId: string;
+      type: "commandDispatched";
+    }
+  | {
+      from: number;
+      through: number;
+      type: "journalGap";
     };
 export type ExternalOptionValue = string | boolean;
 export type ExternalSessionConfigKind = "external";
-export type ExternalTranscriptItemKindView = "assistant" | "reasoning" | "toolCall" | "toolResult";
 /**
  * A universe's model selection for a particular use. Protocol and purpose
  * are separate: several purposes may use the same provider API.
@@ -1221,18 +1246,12 @@ export type SessionDraftChange =
       type: "put";
     }
   | {
-      endOffset: number;
-      /**
-       * Append text at this byte offset and discard bytes before startOffset.
-       */
-      fromOffset: number;
       /**
        * Provider attempt or environment agent instance owning the item.
        */
       generation: string;
       itemId: string;
       runId: string;
-      startOffset: number;
       text: string;
       turnId?: string | null;
       type: "append";
@@ -1271,8 +1290,8 @@ export type SessionEventKindView =
       type: "externalAgentMessageAccepted";
     }
   | {
-      item: ExternalTranscriptItemView;
-      type: "externalTranscriptItemCommitted";
+      entries: ContextEntryView[];
+      type: "externalEntriesCommitted";
     }
   | {
       agentId: string;
@@ -1282,61 +1301,13 @@ export type SessionEventKindView =
       type: "externalSessionOpened";
     }
   | {
-      batchRef: string;
-      driver: string;
-      from: number;
+      diagnostic: ExternalAgentDiagnosticView;
       instanceId: string;
-      /**
-       * Ordered text and work boundaries, including boundaries in batches without text.
-       */
-      parts?: ExternalAssistantPartView[];
-      /**
-       * Replayed history from a restored agent session contributes no new messages.
-       */
-      replay?: boolean;
-      text: string[];
-      through: number;
-      type: "externalUpdatesImported";
+      type: "externalAgentDiagnostic";
     }
   | {
-      instanceId: string;
-      type: "externalInstanceStarted";
-    }
-  | {
-      instanceId: string;
-      type: "externalInstanceStopped";
-    }
-  | {
-      instanceId: string;
       reason: string;
-      type: "externalInstanceLost";
-    }
-  | {
-      instanceId: string;
-      loadSession: boolean;
-      supportsSteering?: boolean;
-      type: "externalCapabilitiesNegotiated";
-    }
-  | {
-      conversationId: string;
-      instanceId: string;
-      restored: boolean;
-      type: "externalConversationBound";
-    }
-  | {
-      /**
-       * Passive agent notes omitted from this prompt due to its delivery limits.
-       */
-      agentMessageWarning?: string | null;
-      instanceId: string;
-      operationId: string;
-      type: "externalCommandDispatched";
-    }
-  | {
-      from: number;
-      instanceId: string;
-      through: number;
-      type: "externalJournalGap";
+      type: "externalConversationLost";
     }
   | {
       model?: ModelConfig | null;
@@ -1684,37 +1655,12 @@ export type SessionEventKindView =
 export type TurnGenerationStatus = ("succeeded" | "failed" | "cancelled") | "rejected";
 export type SessionFollowNotification =
   | {
-      method: "session/follow/events";
-      params: {
-        /**
-         * Consecutive durable events, immediately applicable in order.
-         */
-        events: SessionEventView[];
-        through: EventCursor;
-      };
+      method: "session/follow/update";
+      params: SessionFollowUpdate;
     }
   | {
       method: "session/follow/read";
-      params: {
-        after: EventCursor;
-        through: EventCursor;
-      };
-    }
-  | {
-      method: "session/follow/snapshot";
-      params: SessionFollowSnapshot;
-    }
-  | {
-      method: "session/follow/delta";
-      params: {
-        changes: SessionDraftChange[];
-        /**
-         * Reconnect from the last applied durable cursor if this revision is missing.
-         */
-        fromRevision: number;
-        head: EventCursor;
-        revision: number;
-      };
+      params: SessionFollowRead;
     };
 export type SkillCatalogAvailability = "available" | "stale" | "unavailable";
 export type SkillCatalogSource =
@@ -3395,7 +3341,16 @@ export interface ContextEntryView {
    */
   citations?: CitationView[];
   content: ContentRefView;
+  /**
+   * Tool step of a provider-hosted tool entry, or of an external agent's tool
+   * call or result. Absent for tools Lightspeed scheduled, whose status is in
+   * their tool batch.
+   */
   display?: ProviderContextDisplayView | null;
+  /**
+   * Unique within the session. An external agent's entry carries its
+   * transcript item id, which the item's live draft also uses.
+   */
   id: string;
   key?: string | null;
   kind: ContextEntryKindView;
@@ -3407,7 +3362,8 @@ export interface ContextEntryView {
   origin?: string | null;
   preview?: string | null;
   /**
-   * Immutable artifact recording this entry's origin or construction.
+   * Immutable artifact recording this entry's origin or construction. For
+   * an external agent's entry, the agent's native record of the item.
    */
   provenanceRef?: string | null;
   /**
@@ -3440,10 +3396,26 @@ export interface ContextEntryView {
   textTruncated?: boolean;
   tokenEstimate?: TokenEstimateView | null;
 }
+/**
+ * The tool step of a context entry whose tool Lightspeed did not schedule: a
+ * provider-hosted tool, or a tool an external agent ran. Scheduled tools report
+ * through tool batches instead.
+ */
 export interface ProviderContextDisplayView {
+  /**
+   * Absent on an external agent's tool call, whose entry `text` holds them.
+   */
   arguments?: string | null;
+  /**
+   * Elapsed milliseconds of the call, when the tool's host reported or
+   * observed them. Present only on a finished call.
+   */
+  durationMs?: number | null;
   error?: string | null;
   isError?: boolean;
+  /**
+   * Absent on an external agent's tool result, whose entry `text` holds it.
+   */
   output?: string | null;
   status: ToolItemStatus;
   summary: ToolCallDisplayView;
@@ -4881,28 +4853,6 @@ export interface ExternalSessionConfig {
   type: ExternalSessionConfigKind;
 }
 /**
- * A semantic item committed by an external agent. References address the complete content.
- */
-export interface ExternalTranscriptItemView {
-  /**
-   * Activity label and category projected from the agent's tool metadata.
-   */
-  display?: ToolCallDisplayView | null;
-  /**
-   * Elapsed milliseconds reported by the agent or measured between daemon observations of tool progress and completion.
-   */
-  durationMs?: number | null;
-  itemId: string;
-  kind: ExternalTranscriptItemKindView;
-  nativeId?: string | null;
-  nativeRef?: string | null;
-  status?: string | null;
-  text?: string | null;
-  textRef?: string | null;
-  textTruncated: boolean;
-  title?: string | null;
-}
-/**
  * Stable public HTTP error body. Service error details are retained as typed
  * extensions; the runtime redacts internal failures before constructing it.
  */
@@ -5721,8 +5671,14 @@ export interface SessionDeleteResponse {
   deletedSessionCount: number;
   session: SessionSummaryView;
 }
+/**
+ * A live item: text a run is still producing, shown until a committed event replaces it.
+ */
 export interface SessionDraftItemView {
-  endOffset: number;
+  /**
+   * For a tool draft, the `callId` of the committed tool call whose output it shows.
+   */
+  callId?: string | null;
   /**
    * Provider attempt or environment agent instance owning the item.
    */
@@ -5731,9 +5687,8 @@ export interface SessionDraftItemView {
   kind: SessionDraftKind;
   runId: string;
   /**
-   * Half-open UTF-8 byte range represented by text.
+   * The item's text from its first byte. Appends may still extend it.
    */
-  startOffset: number;
   text: string;
   turnId?: string | null;
 }
@@ -5814,17 +5769,32 @@ export interface SessionEventsReadResponse {
    */
   nextCursor?: EventCursor | null;
 }
-export interface SessionFollowSnapshot {
+/**
+ * One applicable follow frame.
+ */
+export interface SessionFollowUpdate {
   /**
-   * Every durable event through this head precedes this frame.
+   * Applied after the events, in order.
    */
-  head: EventCursor;
+  drafts: SessionDraftChange[];
   /**
-   * Complete ordered replacement for previously observed live items. Each text starts at
-   * byte zero. Long items continue in bounded append deltas at the same revision.
+   * Consecutive durable events after the previous frame, possibly none.
    */
-  items: SessionDraftItemView[];
-  revision: number;
+  events: SessionEventView[];
+  /**
+   * Durable cursor after this frame.
+   */
+  through: EventCursor;
+}
+/**
+ * An update whose single durable event, the one after `after`, exceeds the frame limit.
+ */
+export interface SessionFollowRead {
+  after: EventCursor;
+  /**
+   * Applied after the event, in order.
+   */
+  drafts: SessionDraftChange[];
 }
 export interface SessionFollowParams {
   /**

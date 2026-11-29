@@ -1,4 +1,9 @@
 //! A session's durable transcript cursor and its replaceable live drafts.
+//!
+//! One follow connection is one ordered stream. Each connection starts with no drafts, and
+//! every frame describes the session at its `through` cursor: apply the frame's events, then
+//! its draft changes, before rendering. A draft whose item the frame's events commit is
+//! removed in the same frame, so a committed item and its draft are never both live.
 
 use super::*;
 
@@ -19,6 +24,7 @@ pub enum SessionDraftKind {
     Tool,
 }
 
+/// Identity of one live item within a follow connection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionDraftKey {
@@ -30,16 +36,18 @@ pub struct SessionDraftKey {
     pub generation: String,
 }
 
+/// A live item: text a run is still producing, shown until a committed event replaces it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionDraftItemView {
     #[serde(flatten)]
     pub key: SessionDraftKey,
     pub kind: SessionDraftKind,
+    /// For a tool draft, the `callId` of the committed tool call whose output it shows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    /// The item's text from its first byte. Appends may still extend it.
     pub text: String,
-    /// Half-open UTF-8 byte range represented by text.
-    pub start_offset: u64,
-    pub end_offset: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -49,17 +57,13 @@ pub struct SessionDraftItemView {
     rename_all_fields = "camelCase"
 )]
 pub enum SessionDraftChange {
-    Put {
-        item: SessionDraftItemView,
-    },
+    /// Add an item at the end of the live list, or replace an existing item's text in place.
+    Put { item: SessionDraftItemView },
+    /// Extend an existing item's text.
     Append {
         #[serde(flatten)]
         key: SessionDraftKey,
-        /// Append text at this byte offset and discard bytes before startOffset.
-        from_offset: u64,
         text: String,
-        start_offset: u64,
-        end_offset: u64,
     },
     Remove {
         #[serde(flatten)]
@@ -67,48 +71,36 @@ pub enum SessionDraftChange {
     },
 }
 
+/// One applicable follow frame.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct SessionFollowSnapshot {
-    /// Every durable event through this head precedes this frame.
-    pub head: EventCursor,
-    pub revision: u64,
-    /// Complete ordered replacement for previously observed live items. Each text starts at
-    /// byte zero. Long items continue in bounded append deltas at the same revision.
-    pub items: Vec<SessionDraftItemView>,
+pub struct SessionFollowUpdate {
+    /// Consecutive durable events after the previous frame, possibly none.
+    pub events: Vec<SessionEventView>,
+    /// Durable cursor after this frame.
+    pub through: EventCursor,
+    /// Applied after the events, in order.
+    pub drafts: Vec<SessionDraftChange>,
+}
+
+/// An update whose single durable event, the one after `after`, exceeds the frame limit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionFollowRead {
+    pub after: EventCursor,
+    /// Applied after the event, in order.
+    pub drafts: Vec<SessionDraftChange>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "method", content = "params", rename_all_fields = "camelCase")]
+#[serde(tag = "method", content = "params")]
 pub enum SessionFollowNotification {
-    #[serde(rename = "session/follow/events")]
-    Events {
-        /// Consecutive durable events, immediately applicable in order.
-        events: Vec<SessionEventView>,
-        through: EventCursor,
-    },
-    /// A single durable event exceeds the frame limit. Apply it using session/events/read
-    /// with this after cursor and limit 1 before processing the following frames.
+    #[serde(rename = "session/follow/update")]
+    Update(SessionFollowUpdate),
+    /// Read the event using session/events/read with this after cursor and limit 1, then
+    /// apply it and the draft changes as one update through `after + 1`.
     #[serde(rename = "session/follow/read")]
-    Read {
-        after: EventCursor,
-        through: EventCursor,
-    },
-    #[serde(rename = "session/follow/snapshot")]
-    Snapshot(SessionFollowSnapshot),
-    #[serde(rename = "session/follow/delta")]
-    Delta {
-        head: EventCursor,
-        /// Reconnect from the last applied durable cursor if this revision is missing.
-        from_revision: u64,
-        revision: u64,
-        changes: Vec<SessionDraftChange>,
-    },
+    Read(SessionFollowRead),
 }
 
-pub const SESSION_FOLLOW_NOTIFICATIONS: &[&str] = &[
-    "session/follow/events",
-    "session/follow/read",
-    "session/follow/snapshot",
-    "session/follow/delta",
-];
+pub const SESSION_FOLLOW_NOTIFICATIONS: &[&str] = &["session/follow/update", "session/follow/read"];

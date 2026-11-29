@@ -119,26 +119,40 @@ async fn external_notes_retain_content_and_page_in_order_between_prompt_fences()
 
 #[test]
 fn external_codec_checks_kind_version_ranges_and_typed_blob_roots() {
-    let blob = BlobRef::from_bytes(b"{\"jsonrpc\":\"2.0\"}\n");
-    let imported = ExternalEvent::UpdatesImported {
-        run_id: Some(1),
+    let blob = BlobRef::from_bytes(b"assistant reply");
+    let committed = ExternalEvent::TranscriptItemCommitted {
+        run_id: 1,
         instance_id: "launch".into(),
-        from: 2,
-        through: 5,
-        batch_ref: blob.clone(),
-        driver: "acp".into(),
-        replay: false,
+        item: ExternalTranscriptItem {
+            duration_ms: None,
+            item_id: "item-1".into(),
+            kind: ExternalItemKind::Assistant,
+            text_ref: Some(blob.clone()),
+            native_ref: None,
+            native_id: None,
+            title: None,
+            status: None,
+            display: None,
+        },
     };
-    let mut encoded = imported.uncommitted(3).unwrap();
+    let encoded = committed.uncommitted(3).unwrap();
     assert_eq!(encoded.joins.get("run_id").map(String::as_str), Some("1"));
     assert_eq!(
         ExternalCodec.decode_event(&encoded.event).unwrap(),
-        imported
+        committed
     );
     assert_eq!(
         event_blob_roots(&encoded.event).unwrap(),
         [blob.clone()].into()
     );
+    let gap = ExternalEvent::Gap {
+        run_id: Some(1),
+        instance_id: "launch".into(),
+        from: 2,
+        through: 5,
+    };
+    let mut encoded = gap.uncommitted(4).unwrap();
+    assert_eq!(ExternalCodec.decode_event(&encoded.event).unwrap(), gap);
     encoded.event.payload["from"] = serde_json::json!(6);
     assert!(event_blob_roots(&encoded.event).is_err());
     encoded.event.kind = format!("{}unknown", kind::PREFIX);
@@ -335,9 +349,9 @@ async fn stored_summary_follows_external_config_replacements_and_clears() {
     let options: std::collections::BTreeMap<_, _> = [
         (
             "agent/model".into(),
-            acp::ConfigValue::String("fast".into()),
+            ExternalConfigValue::String("fast".into()),
         ),
-        ("stream".into(), acp::ConfigValue::Boolean(false)),
+        ("stream".into(), ExternalConfigValue::Boolean(false)),
     ]
     .into();
     let mut head = None;

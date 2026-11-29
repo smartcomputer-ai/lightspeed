@@ -19,7 +19,7 @@
   },
   "error": {
     "code": -32004,
-    "message": "unknown agent instance inst-1",
-    "data": {"kind": "notFound"}
+    "message": "agent instance inst-1 expired",
+    "data": {"kind": "notFound", "reason": "expired"}
   }
 }

@@ -5,19 +5,17 @@
 //! - <https://platform.claude.com/docs/en/api/messages/count_tokens>
 //! - <https://platform.claude.com/docs/en/build-with-claude/streaming>
 
+use crate::SseEvent;
 use crate::error::{ConfigurationError, DecodeError, LlmApiError, ProviderHttpError, StreamError};
 use crate::transport::http::{join_url, normalize_base_url};
+use crate::transport::sse::{ByteStream, SseByteStream, is_complete_json};
 use crate::transport::{ApiResponse, ApiStreamEvent, HeaderSnapshot, HttpClient, HttpClientConfig};
-use crate::{SseEvent, SseParser};
-use bytes::Bytes;
-use futures_util::{Stream, StreamExt};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use reqwest::{Method, Url};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, VecDeque};
-use std::pin::Pin;
+use std::collections::BTreeMap;
 
 const CONTEXT_LENGTH_EXCEEDED_CODE: &str = "context_length_exceeded";
 pub const API_KIND: &str = "anthropic:messages";
@@ -302,18 +300,10 @@ impl Client {
 
     pub async fn create_with_auth(
         &self,
-        mut request: CreateMessageRequest,
+        request: CreateMessageRequest,
         auth: Option<crate::RequestAuth<'_>>,
     ) -> Result<ApiResponse<Message>, LlmApiError> {
-        request.stream = Some(false);
-        let builder = self.http.request(Method::POST, self.messages_url.clone());
-        let response = self
-            .apply_auth(builder, auth, &request.required_betas())?
-            .json(&request)
-            .send()
-            .await
-            .map_err(|err| self.http.transport_error(err))?;
-
+        let response = self.post_message(request, auth, false).await?;
         let status = response.status();
         let headers = HeaderSnapshot::from_headermap(response.headers());
         let body = response
@@ -323,19 +313,56 @@ impl Client {
         parse_json_response(status, headers, body, "Anthropic message")
     }
 
-    pub async fn stream(
+    async fn post_message(
         &self,
         mut request: CreateMessageRequest,
-    ) -> Result<MessageStream, LlmApiError> {
-        request.stream = Some(true);
+        auth: Option<crate::RequestAuth<'_>>,
+        stream: bool,
+    ) -> Result<reqwest::Response, LlmApiError> {
+        request.stream = Some(stream);
         let builder = self.http.request(Method::POST, self.messages_url.clone());
-        let response = self
-            .apply_auth(builder, None, &request.required_betas())?
+        self.apply_auth(builder, auth, &request.required_betas())?
             .json(&request)
             .send()
             .await
-            .map_err(|err| self.http.transport_error(err))?;
+            .map_err(|err| self.http.transport_error(err))
+    }
 
+    /// Stream one message. An error status, or a compatible endpoint that
+    /// answers with a complete JSON message, comes back as
+    /// [`GenerationResponse::Complete`]; fold a stream with
+    /// [`MessageAccumulator`].
+    pub async fn generate_stream(
+        &self,
+        request: CreateMessageRequest,
+        auth: Option<crate::RequestAuth<'_>>,
+    ) -> Result<GenerationResponse, LlmApiError> {
+        let response = self.post_message(request, auth, true).await?;
+        let status = response.status();
+        let headers = HeaderSnapshot::from_headermap(response.headers());
+        if is_complete_json(&response) {
+            let body = response
+                .text()
+                .await
+                .map_err(|err| self.http.transport_error(err))?;
+            return Ok(GenerationResponse::Complete(Box::new(parse_json_response(
+                status,
+                headers,
+                body,
+                "Anthropic message",
+            )?)));
+        }
+        Ok(GenerationResponse::Streaming {
+            stream: Box::new(MessageStream::new(Box::pin(response.bytes_stream()))),
+            accumulator: MessageAccumulator::new(status.as_u16(), headers),
+        })
+    }
+
+    pub async fn stream(
+        &self,
+        request: CreateMessageRequest,
+    ) -> Result<MessageStream, LlmApiError> {
+        let response = self.post_message(request, None, true).await?;
         let status = response.status();
         let headers = HeaderSnapshot::from_headermap(response.headers());
         if !status.is_success() {
@@ -1144,62 +1171,250 @@ pub struct AnthropicError {
     pub message: Option<String>,
 }
 
-type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>;
+pub enum GenerationResponse {
+    Complete(Box<ApiResponse<Message>>),
+    Streaming {
+        stream: Box<MessageStream>,
+        accumulator: MessageAccumulator,
+    },
+}
 
 pub struct MessageStream {
-    inner: ByteStream,
-    parser: SseParser,
-    pending: VecDeque<ApiStreamEvent<StreamEvent>>,
-    done: bool,
+    inner: SseByteStream,
 }
 
 impl MessageStream {
     fn new(inner: ByteStream) -> Self {
         Self {
-            inner,
-            parser: SseParser::new(),
-            pending: VecDeque::new(),
-            done: false,
+            inner: SseByteStream::new(inner, "Anthropic"),
         }
     }
 
     pub async fn next_event(&mut self) -> Result<Option<ApiStreamEvent<StreamEvent>>, LlmApiError> {
-        loop {
-            if let Some(event) = self.pending.pop_front() {
-                return Ok(Some(event));
-            }
-            if self.done {
-                return Ok(None);
-            }
+        match self.inner.next().await? {
+            Some(event) => parse_sse_event(event).map(Some),
+            None => Ok(None),
+        }
+    }
+}
 
-            match self.inner.next().await {
-                Some(Ok(bytes)) => {
-                    let chunk = std::str::from_utf8(&bytes).map_err(|err| {
-                        StreamError::new(
-                            format!("Anthropic stream emitted invalid UTF-8: {err}"),
-                            false,
-                        )
-                    })?;
-                    let events = self.parser.push(chunk);
-                    for event in events {
-                        let parsed = parse_sse_event(event)?;
-                        self.pending.push_back(parsed);
+/// Mid-stream `error` event types that the same request may retry, as it
+/// would the equivalent HTTP status on a non-streamed request.
+const RETRYABLE_STREAM_ERRORS: &[&str] = &["overloaded_error", "api_error", "rate_limit_error"];
+
+/// Assembles the native message a non-streamed request would have returned,
+/// as raw JSON, from the events of one stream.
+///
+/// The stream is complete only at `message_stop`; a stream that ends before
+/// it is a retryable [`StreamError`], the same disposition as a dropped
+/// non-streamed request.
+#[derive(Debug)]
+pub struct MessageAccumulator {
+    status: u16,
+    headers: HeaderSnapshot,
+    message: serde_json::Map<String, Value>,
+    /// `input_json_delta` fragments per content index, parsed at block stop.
+    partial_json: BTreeMap<u64, String>,
+}
+
+impl MessageAccumulator {
+    pub fn new(status: u16, headers: HeaderSnapshot) -> Self {
+        Self {
+            status,
+            headers,
+            message: serde_json::Map::new(),
+            partial_json: BTreeMap::new(),
+        }
+    }
+
+    /// Fold one event. Returns the complete message at `message_stop`.
+    pub fn push(
+        &mut self,
+        event: &ApiStreamEvent<StreamEvent>,
+    ) -> Result<Option<ApiResponse<Message>>, LlmApiError> {
+        let Some(Value::Object(raw)) = &event.raw_json else {
+            return Ok(None);
+        };
+        match event.parsed.r#type.as_str() {
+            "message_start" => {
+                if let Some(Value::Object(message)) = raw.get("message") {
+                    self.message = message.clone();
+                }
+            }
+            "content_block_start" => {
+                let index = Self::index(event)?;
+                let block = raw.get("content_block").cloned().unwrap_or(Value::Null);
+                let content = self.content()?;
+                if content.len() <= index {
+                    content.resize(index + 1, Value::Null);
+                }
+                content[index] = block;
+            }
+            "content_block_delta" => {
+                let index = Self::index(event)?;
+                let Some(Value::Object(delta)) = raw.get("delta") else {
+                    return Ok(None);
+                };
+                if delta.get("type").and_then(Value::as_str) == Some("input_json_delta") {
+                    if let Some(fragment) = delta.get("partial_json").and_then(Value::as_str) {
+                        self.partial_json
+                            .entry(index as u64)
+                            .or_default()
+                            .push_str(fragment);
+                    }
+                    return Ok(None);
+                }
+                let block = self.block(index)?;
+                apply_block_delta(block, delta);
+            }
+            "content_block_stop" => {
+                let index = Self::index(event)?;
+                if let Some(json) = self.partial_json.remove(&(index as u64)) {
+                    let input = if json.trim().is_empty() {
+                        Value::Object(serde_json::Map::new())
+                    } else {
+                        serde_json::from_str(&json).map_err(|err| {
+                            DecodeError::with_raw(
+                                format!("Anthropic streamed tool input is not JSON: {err}"),
+                                json.clone(),
+                            )
+                        })?
+                    };
+                    self.block(index)?.insert("input".to_owned(), input);
+                }
+            }
+            "message_delta" => {
+                for (key, value) in raw {
+                    match key.as_str() {
+                        "type" => {}
+                        "delta" => {
+                            if let Value::Object(delta) = value {
+                                for (key, value) in delta {
+                                    self.message.insert(key.clone(), value.clone());
+                                }
+                            }
+                        }
+                        "usage" => {
+                            let usage = self
+                                .message
+                                .entry("usage")
+                                .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                            match (usage, value) {
+                                (Value::Object(usage), Value::Object(update)) => {
+                                    for (key, value) in update {
+                                        usage.insert(key.clone(), value.clone());
+                                    }
+                                }
+                                (usage, value) => *usage = value.clone(),
+                            }
+                        }
+                        _ => {
+                            self.message.insert(key.clone(), value.clone());
+                        }
                     }
                 }
-                Some(Err(err)) => {
-                    return Err(StreamError::new(
-                        format!("Anthropic stream read failed: {err}"),
-                        true,
-                    )
-                    .into());
+            }
+            "message_stop" => return self.finish().map(Some),
+            "error" => {
+                let error = event.parsed.error.clone().unwrap_or_default();
+                let retryable = error
+                    .r#type
+                    .as_deref()
+                    .is_some_and(|kind| RETRYABLE_STREAM_ERRORS.contains(&kind));
+                let message = error
+                    .message
+                    .unwrap_or_else(|| "Anthropic stream failed without a message".to_owned());
+                let kind = error.r#type.unwrap_or_else(|| "error".to_owned());
+                return Err(StreamError::new(format!("{kind}: {message}"), retryable).into());
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+
+    fn index(event: &ApiStreamEvent<StreamEvent>) -> Result<usize, LlmApiError> {
+        event
+            .parsed
+            .index
+            .and_then(|index| usize::try_from(index).ok())
+            .ok_or_else(|| {
+                DecodeError::new(format!(
+                    "Anthropic {} event has no content index",
+                    event.parsed.r#type
+                ))
+                .into()
+            })
+    }
+
+    fn content(&mut self) -> Result<&mut Vec<Value>, LlmApiError> {
+        match self
+            .message
+            .entry("content")
+            .or_insert_with(|| Value::Array(Vec::new()))
+        {
+            Value::Array(content) => Ok(content),
+            _ => Err(DecodeError::new("Anthropic streamed message content is not an array").into()),
+        }
+    }
+
+    fn block(&mut self, index: usize) -> Result<&mut serde_json::Map<String, Value>, LlmApiError> {
+        match self.content()?.get_mut(index) {
+            Some(Value::Object(block)) => Ok(block),
+            _ => Err(DecodeError::new(format!(
+                "Anthropic stream updated content block {index} before it started"
+            ))
+            .into()),
+        }
+    }
+
+    fn finish(&mut self) -> Result<ApiResponse<Message>, LlmApiError> {
+        if !self.partial_json.is_empty() {
+            return Err(DecodeError::new("Anthropic stream stopped inside a tool input").into());
+        }
+        let raw_json = Value::Object(std::mem::take(&mut self.message));
+        let parsed = serde_json::from_value(raw_json.clone()).map_err(|err| {
+            DecodeError::with_raw(
+                format!("Anthropic streamed message did not match expected shape: {err}"),
+                raw_json.to_string(),
+            )
+        })?;
+        Ok(ApiResponse {
+            parsed,
+            raw_json,
+            status: self.status,
+            headers: std::mem::take(&mut self.headers),
+        })
+    }
+}
+
+/// Apply one `content_block_delta` to its block. Text-like fields append and
+/// citations accumulate; any other field of a delta type this client does not
+/// name is appended when it is a string and replaced otherwise, so new block
+/// kinds still assemble into the shape a non-streamed response carries.
+fn apply_block_delta(
+    block: &mut serde_json::Map<String, Value>,
+    delta: &serde_json::Map<String, Value>,
+) {
+    for (key, value) in delta {
+        match (key.as_str(), value) {
+            ("type", _) => {}
+            ("citation", citation) => {
+                match block
+                    .entry("citations")
+                    .or_insert_with(|| Value::Array(Vec::new()))
+                {
+                    Value::Array(citations) => citations.push(citation.clone()),
+                    other => *other = Value::Array(vec![citation.clone()]),
                 }
-                None => {
-                    self.done = true;
-                    if let Some(event) = std::mem::take(&mut self.parser).finish() {
-                        let parsed = parse_sse_event(event)?;
-                        self.pending.push_back(parsed);
-                    }
+            }
+            (_, Value::String(fragment)) => match block.get_mut(key) {
+                Some(Value::String(existing)) => existing.push_str(fragment),
+                _ => {
+                    block.insert(key.clone(), value.clone());
                 }
+            },
+            _ => {
+                block.insert(key.clone(), value.clone());
             }
         }
     }
@@ -1497,6 +1712,130 @@ mod tests {
         assert!(effort.low.as_ref().is_some_and(|item| item.supported));
         assert!(effort.max.as_ref().is_some_and(|item| item.supported));
         assert!(effort.medium.as_ref().is_some_and(|item| !item.supported));
+    }
+
+    fn accumulate(frames: &[Value]) -> Result<Option<ApiResponse<Message>>, LlmApiError> {
+        let mut accumulator = MessageAccumulator::new(200, HeaderSnapshot::default());
+        let mut done = None;
+        for frame in frames {
+            let event = parse_sse_event(SseEvent {
+                data: frame.to_string(),
+                ..SseEvent::default()
+            })?;
+            if let Some(message) = accumulator.push(&event)? {
+                done = Some(message);
+            }
+        }
+        Ok(done)
+    }
+
+    #[test]
+    fn stream_assembles_the_message_a_non_streamed_request_returns() {
+        let message = accumulate(&[
+            json!({"type": "message_start", "message": {
+                "id": "msg_1", "type": "message", "role": "assistant", "model": "m",
+                "content": [], "usage": {"input_tokens": 9, "output_tokens": 1}
+            }}),
+            json!({"type": "content_block_start", "index": 0,
+                "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
+            json!({"type": "content_block_delta", "index": 0,
+                "delta": {"type": "thinking_delta", "thinking": "Zur"}}),
+            json!({"type": "content_block_delta", "index": 0,
+                "delta": {"type": "thinking_delta", "thinking": "ich"}}),
+            json!({"type": "content_block_delta", "index": 0,
+                "delta": {"type": "signature_delta", "signature": "sig"}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "ping"}),
+            json!({"type": "content_block_start", "index": 1,
+                "content_block": {"type": "text", "text": ""}}),
+            json!({"type": "content_block_delta", "index": 1,
+                "delta": {"type": "text_delta", "text": "Héllo"}}),
+            json!({"type": "content_block_delta", "index": 1, "delta": {
+                "type": "citations_delta", "citation": {"type": "char_location", "cited_text": "x"}
+            }}),
+            json!({"type": "content_block_stop", "index": 1}),
+            json!({"type": "content_block_start", "index": 2, "content_block": {
+                "type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {}
+            }}),
+            json!({"type": "content_block_delta", "index": 2,
+                "delta": {"type": "input_json_delta", "partial_json": "{\"city\":"}}),
+            json!({"type": "content_block_delta", "index": 2,
+                "delta": {"type": "input_json_delta", "partial_json": "\"Zurich\"}"}}),
+            json!({"type": "content_block_stop", "index": 2}),
+            json!({"type": "message_delta",
+                "delta": {"stop_reason": "tool_use", "stop_sequence": null},
+                "usage": {"output_tokens": 30}}),
+            json!({"type": "message_stop"}),
+        ])
+        .unwrap()
+        .expect("complete message");
+        assert_eq!(
+            message.raw_json,
+            json!({
+                "id": "msg_1", "type": "message", "role": "assistant", "model": "m",
+                "content": [
+                    {"type": "thinking", "thinking": "Zurich", "signature": "sig"},
+                    {"type": "text", "text": "Héllo", "citations": [
+                        {"type": "char_location", "cited_text": "x"}
+                    ]},
+                    {"type": "tool_use", "id": "toolu_1", "name": "get_weather",
+                        "input": {"city": "Zurich"}}
+                ],
+                "stop_reason": "tool_use", "stop_sequence": null,
+                "usage": {"input_tokens": 9, "output_tokens": 30}
+            })
+        );
+        assert_eq!(message.parsed.stop_reason, Some(StopReason::ToolUse));
+        assert_eq!(message.parsed.output_text(), "Héllo");
+    }
+
+    #[test]
+    fn unnamed_block_deltas_append_their_string_fields() {
+        let message = accumulate(&[
+            json!({"type": "message_start", "message": {"id": "msg_1", "content": []}}),
+            json!({"type": "content_block_start", "index": 0,
+                "content_block": {"type": "compaction", "content": null}}),
+            json!({"type": "content_block_delta", "index": 0,
+                "delta": {"type": "compaction_delta", "content": "sum"}}),
+            json!({"type": "content_block_delta", "index": 0,
+                "delta": {"type": "compaction_delta", "content": "mary"}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "message_stop"}),
+        ])
+        .unwrap()
+        .expect("complete message");
+        assert_eq!(
+            message.raw_json["content"][0],
+            json!({"type": "compaction", "content": "summary"})
+        );
+    }
+
+    #[test]
+    fn stream_error_events_keep_the_retry_disposition_of_their_type() {
+        let start = json!({"type": "message_start", "message": {"id": "msg_1", "content": []}});
+        let overloaded = accumulate(&[
+            start.clone(),
+            json!({"type": "error", "error": {"type": "overloaded_error", "message": "busy"}}),
+        ])
+        .unwrap_err();
+        assert!(overloaded.retryable());
+        let invalid = accumulate(&[
+            start,
+            json!({"type": "error", "error": {"type": "invalid_request_error", "message": "no"}}),
+        ])
+        .unwrap_err();
+        assert!(!invalid.retryable());
+    }
+
+    #[test]
+    fn a_stream_without_message_stop_has_no_message() {
+        let partial = accumulate(&[
+            json!({"type": "message_start", "message": {"id": "msg_1", "content": []}}),
+            json!({"type": "content_block_start", "index": 0,
+                "content_block": {"type": "text", "text": "hi"}}),
+        ])
+        .unwrap();
+        assert!(partial.is_none());
     }
 
     #[test]

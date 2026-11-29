@@ -593,9 +593,8 @@ fn llm_runtime_with_clients(
 ) -> Arc<dyn CoreAgentLlm> {
     let mut registry = LlmAdapterRegistry::new();
 
-    let mut adapter = OpenAiResponsesLlmAdapter::new(openai, blobs.clone())
-        .with_debug_dumps(debug_dumps)
-        .with_draft_store(drafts);
+    let mut adapter =
+        OpenAiResponsesLlmAdapter::new(openai, blobs.clone()).with_debug_dumps(debug_dumps);
     if let Some(secrets) = &secrets {
         adapter = adapter.with_secret_resolver(secrets.clone());
     }
@@ -637,7 +636,9 @@ fn llm_runtime_with_clients(
     registry.insert_generation_adapter(ProviderApiKind::AnthropicMessages, adapter.clone());
     registry.insert_compaction_adapter(ProviderApiKind::AnthropicMessages, adapter);
 
-    Arc::new(LlmRuntime::new(registry))
+    // Every adapter streams; the runtime previews each attempt to the
+    // session's drafts while it does.
+    Arc::new(LlmRuntime::new(registry).with_draft_store(drafts))
 }
 
 fn default_audio_transcriber(

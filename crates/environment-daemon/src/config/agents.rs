@@ -5,6 +5,7 @@ use std::{
     fs::File,
     io::ErrorKind,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -21,6 +22,13 @@ use serde::Deserialize;
 
 const MAX_MESSAGE_BYTES: u64 = 8 * 1024 * 1024;
 const DEFAULT_JOURNAL_BYTES: u64 = 1024 * 1024 * 1024;
+/// A running instance nobody reads or writes is stopped after this. It
+/// exceeds the runtime's idle stop, so a live consumer always stops its own
+/// idle instance first.
+const AGENT_READ_LEASE: Duration = Duration::from_secs(30 * 60);
+/// How long a terminal, fully consumed instance keeps its record, journal
+/// tail and send receipts, matching the job record retention.
+const AGENT_RECORD_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 #[derive(Clone)]
 pub(crate) struct AgentLaunch {
@@ -142,6 +150,8 @@ impl AgentSettings {
                 max_unacknowledged_bytes,
                 max_stderr_bytes: 64 * 1024,
                 stop_grace_ms: 5000,
+                read_lease_ms: AGENT_READ_LEASE.as_millis() as u64,
+                record_retention_ms: AGENT_RECORD_RETENTION.as_millis() as u64,
             },
         })
     }

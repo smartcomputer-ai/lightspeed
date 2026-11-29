@@ -1,8 +1,10 @@
-//! Assemble the complete draft text in bounded chunks, starting at each connection's
-//! acknowledged byte offset. The comparison windows held by the gateway stay bounded.
+//! Bring one connection's live drafts up to a captured store snapshot. Every client
+//! receives each item's text from byte zero, in bounded chunks. The gateway keeps only a
+//! bounded window of each item to recognise growth, so its memory per connection stays small.
+use std::future::Future;
+
 use api::{
-    AgentApiError, EventCursor, SessionDraftChange, SessionDraftItemView, SessionDraftKey,
-    SessionDraftKind, SessionFollowNotification as Frame, SessionFollowSnapshot,
+    AgentApiError, SessionDraftChange, SessionDraftItemView, SessionDraftKey, SessionDraftKind,
 };
 use api_projection::{api_run_id, api_turn_id, map_session_store_error};
 use harness::{
@@ -13,25 +15,69 @@ use harness::{
 };
 use store_pg::PgStore;
 
+/// Known text of one item: the bytes in `[start, end)`. A client holding this item has
+/// every byte before `end`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Window {
+    key: SessionDraftKey,
+    kind: SessionDraftKind,
+    call_id: Option<String>,
+    text: String,
+    start: u64,
+    end: u64,
+}
+
+/// The visible drafts in one consistent store snapshot.
 pub(super) struct Captured {
-    pub(super) view: SessionFollowSnapshot,
-    sources: Vec<DraftSource>,
+    pub(super) head: u64,
+    items: Vec<(Window, DraftSource)>,
+}
+
+/// Changes that bring a connection's drafts toward a capture, and what it then holds.
+pub(super) struct Plan {
+    pub(super) changes: Vec<SessionDraftChange>,
+    pub(super) published: Vec<Window>,
+    /// Every captured item is sent through its end.
+    pub(super) complete: bool,
+}
+
+/// Reads draft text that precedes the window retained in a snapshot.
+pub(super) trait DraftRanges {
+    /// `None` when the item was retired or restarted after the snapshot.
+    fn read(
+        &self,
+        session: &SessionId,
+        source: &DraftSource,
+        item_id: &str,
+        from: u64,
+        limit: usize,
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, AgentApiError>> + Send;
+}
+
+impl DraftRanges for PgStore {
+    async fn read(
+        &self,
+        session: &SessionId,
+        source: &DraftSource,
+        item_id: &str,
+        from: u64,
+        limit: usize,
+    ) -> Result<Option<Vec<u8>>, AgentApiError> {
+        self.read_visible_draft_range(session, source, item_id, from, limit)
+            .await
+            .map_err(map_session_store_error)
+    }
 }
 
 pub(super) async fn snapshot(
     store: &dyn SessionDraftStore,
     session: &SessionId,
 ) -> Result<Captured, AgentApiError> {
-    let DraftSnapshot {
-        head,
-        revision,
-        items,
-    } = store
+    let DraftSnapshot { head, items, .. } = store
         .draft_snapshot(session)
         .await
         .map_err(map_session_store_error)?;
-    let mut sources = Vec::with_capacity(items.len());
-    let mut views = Vec::with_capacity(items.len());
+    let mut captured = Vec::with_capacity(items.len());
     for item in items {
         let kind = match item.kind {
             DraftItemKind::Assistant => SessionDraftKind::Assistant,
@@ -53,77 +99,125 @@ pub(super) async fn snapshot(
                 instance_id: item.generation.clone(),
             },
         };
-        sources.push(source);
-        views.push(SessionDraftItemView {
-            key: SessionDraftKey {
-                run_id: api_run_id(harness::RunId::new(item.run_id)),
-                turn_id: item.turn_id.map(harness::TurnId::new).map(api_turn_id),
-                generation: item.generation,
-                item_id: item.item_id,
+        // An environment agent's tool draft is named after its call's result item.
+        let call_id = match (kind, &source) {
+            (SessionDraftKind::Tool, DraftSource::External { .. }) => {
+                acp::tool_call_item_id(&item.item_id)
+            }
+            _ => None,
+        };
+        captured.push((
+            Window {
+                key: SessionDraftKey {
+                    run_id: api_run_id(harness::RunId::new(item.run_id)),
+                    turn_id: item.turn_id.map(harness::TurnId::new).map(api_turn_id),
+                    generation: item.generation,
+                    item_id: item.item_id,
+                },
+                kind,
+                call_id,
+                text: item.text,
+                start: item.start_offset,
+                end: item.end_offset,
             },
-            kind,
-            text: item.text,
-            start_offset: item.start_offset,
-            end_offset: item.end_offset,
-        });
+            source,
+        ));
     }
     Ok(Captured {
-        view: SessionFollowSnapshot {
-            head: EventCursor {
-                seq: head.map_or(0, |p| p.seq.as_u64()),
-            },
-            revision,
-            items: views,
-        },
-        sources,
+        head: head.map_or(0, |p| p.seq.as_u64()),
+        items: captured,
     })
 }
 
 impl Captured {
-    /// The store retains a short tail in its snapshot. Send bounded pieces of any preceding
-    /// text until this connection has the full captured prefix. Other readers progress independently.
-    pub(super) async fn visible_page(
+    /// `None` when a draft changed after the capture; capture again.
+    pub(super) async fn plan(
         &self,
-        store: &PgStore,
+        ranges: &impl DraftRanges,
         session: &SessionId,
-        prior: Option<&SessionFollowSnapshot>,
-    ) -> Result<Option<(SessionFollowSnapshot, bool)>, AgentApiError> {
-        let mut page = self.view.clone();
+        published: &[Window],
+    ) -> Result<Option<Plan>, AgentApiError> {
+        let mut changes = Vec::new();
+        // A put adds an item at the end. Resend everything when items move or one is
+        // inserted ahead of an existing item.
+        let prior = if preserves_order(published, &self.items) {
+            published
+        } else {
+            changes.extend(clear(published));
+            &[]
+        };
+        changes.extend(
+            prior
+                .iter()
+                .filter(|old| self.items.iter().all(|(new, _)| new.key != old.key))
+                .map(|old| SessionDraftChange::Remove {
+                    key: old.key.clone(),
+                }),
+        );
+        let mut next = Vec::with_capacity(self.items.len());
         let mut complete = true;
-        for (item, source) in page.items.iter_mut().zip(&self.sources) {
-            let old = prior.and_then(|p| p.items.iter().find(|old| old.key == item.key));
-            let from = match old {
-                Some(old)
-                    if old.kind == item.kind
-                        && old.end_offset <= item.end_offset
-                        && (old.end_offset < item.start_offset
-                            || matching_suffix(old, item).is_some()) =>
-                {
-                    old.end_offset
+        for (item, source) in &self.items {
+            let growing = prior
+                .iter()
+                .find(|old| old.key == item.key)
+                .filter(|old| continues(old, item));
+            let from = growing.map_or(0, |old| old.end);
+            let window = if from >= item.start {
+                item.clone()
+            } else {
+                let limit = (item.end - from).min(SESSION_DRAFT_SNAPSHOT_BYTES as u64) as usize;
+                let Some(bytes) = ranges
+                    .read(session, source, &item.key.item_id, from, limit)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                let text = utf8_prefix(bytes)?;
+                Window {
+                    end: from + text.len() as u64,
+                    start: from,
+                    text,
+                    ..item.clone()
                 }
-                _ => 0,
             };
-            if from >= item.start_offset {
-                continue;
+            complete &= window.end == item.end;
+            let unsent = window
+                .text
+                .get(usize::try_from(from - window.start).unwrap_or(usize::MAX)..)
+                .ok_or_else(|| AgentApiError::internal("draft offset splits a character"))?;
+            match growing {
+                Some(_) if unsent.is_empty() => {}
+                Some(_) => changes.push(SessionDraftChange::Append {
+                    key: item.key.clone(),
+                    text: unsent.to_owned(),
+                }),
+                None => changes.push(SessionDraftChange::Put {
+                    item: SessionDraftItemView {
+                        key: item.key.clone(),
+                        kind: item.kind,
+                        call_id: item.call_id.clone(),
+                        text: unsent.to_owned(),
+                    },
+                }),
             }
-            let limit = (item.end_offset - from).min(SESSION_DRAFT_SNAPSHOT_BYTES as u64) as usize;
-            let Some(bytes) = store
-                .read_visible_draft_range(session, source, &item.key.item_id, from, limit)
-                .await
-                .map_err(map_session_store_error)?
-            else {
-                // Retirement or retry won the race with a read of a captured draft.
-                return Ok(None);
-            };
-            let text = utf8_prefix(bytes)?;
-            let end = from + text.len() as u64;
-            complete &= end == item.end_offset;
-            item.start_offset = from;
-            item.end_offset = end;
-            item.text = text;
+            next.push(window);
         }
-        Ok(Some((page, complete)))
+        Ok(Some(Plan {
+            changes,
+            published: next,
+            complete,
+        }))
     }
+}
+
+/// Remove every item a connection holds.
+pub(super) fn clear(published: &[Window]) -> Vec<SessionDraftChange> {
+    published
+        .iter()
+        .map(|old| SessionDraftChange::Remove {
+            key: old.key.clone(),
+        })
+        .collect()
 }
 
 fn utf8_prefix(mut bytes: Vec<u8>) -> Result<String, AgentApiError> {
@@ -136,238 +230,260 @@ fn utf8_prefix(mut bytes: Vec<u8>) -> Result<String, AgentApiError> {
     String::from_utf8(bytes).map_err(|_| AgentApiError::internal("invalid UTF-8 in draft range"))
 }
 
-pub(super) fn preserves_order(prior: &SessionFollowSnapshot, next: &SessionFollowSnapshot) -> bool {
-    // A put appends a new item. A replacement snapshot also represents reordering surviving
-    // items or inserting a new one ahead of an existing item.
+fn preserves_order(prior: &[Window], next: &[(Window, DraftSource)]) -> bool {
     let existing = prior
-        .items
         .iter()
-        .filter(|old| next.items.iter().any(|new| new.key == old.key));
+        .filter(|old| next.iter().any(|(new, _)| new.key == old.key));
     let added = next
-        .items
         .iter()
-        .filter(|new| prior.items.iter().all(|old| old.key != new.key));
+        .map(|(new, _)| new)
+        .filter(|new| prior.iter().all(|old| old.key != new.key));
     existing
         .chain(added)
         .map(|item| &item.key)
-        .eq(next.items.iter().map(|item| &item.key))
+        .eq(next.iter().map(|(item, _)| &item.key))
 }
 
-pub(super) fn draft_update(
-    prior: &SessionFollowSnapshot,
-    next: &SessionFollowSnapshot,
-) -> Option<Frame> {
-    if prior == next {
-        return None;
+/// Whether `new` extends the text a client holds as `old`. Bytes the two windows share
+/// must match; a window that grew past the retained snapshot can only be trusted to grow.
+fn continues(old: &Window, new: &Window) -> bool {
+    if old.kind != new.kind || old.end > new.end {
+        return false;
     }
-    if !preserves_order(prior, next) {
-        return Some(Frame::Snapshot(next.clone()));
+    if old.end < new.start {
+        return true;
     }
-    let mut changes: Vec<_> = prior
-        .items
-        .iter()
-        .filter(|old| next.items.iter().all(|new| old.key != new.key))
-        .map(|old| SessionDraftChange::Remove {
-            key: old.key.clone(),
-        })
-        .collect();
-    for item in &next.items {
-        let old = prior.items.iter().find(|p| p.key == item.key);
-        if old == Some(item) || old.is_some_and(|old| matching_suffix(old, item) == Some("")) {
-            continue;
-        }
-        let change = old
-            .and_then(|old| append_delta(old, item))
-            .unwrap_or_else(|| SessionDraftChange::Put { item: item.clone() });
-        changes.push(change);
-    }
-    if changes.is_empty() && prior.head == next.head && prior.revision == next.revision {
-        return None;
-    }
-    Some(Frame::Delta {
-        head: next.head,
-        from_revision: prior.revision,
-        revision: next.revision,
-        changes,
-    })
-}
-
-fn append_delta(
-    old: &SessionDraftItemView,
-    new: &SessionDraftItemView,
-) -> Option<SessionDraftChange> {
-    let suffix = matching_suffix(old, new)?;
-    Some(SessionDraftChange::Append {
-        key: new.key.clone(),
-        from_offset: old.end_offset,
-        text: suffix.to_owned(),
-        start_offset: 0,
-        end_offset: new.end_offset,
-    })
-}
-
-/// Compare the shared byte interval even when the store and this connection retain windows
-/// starting at different offsets. Clients have already received every byte before old.end_offset.
-fn matching_suffix<'a>(
-    old: &SessionDraftItemView,
-    new: &'a SessionDraftItemView,
-) -> Option<&'a str> {
-    if old.kind != new.kind || old.end_offset > new.end_offset {
-        return None;
-    }
-    let start = old.start_offset.max(new.start_offset);
-    let begin_old = usize::try_from(start.checked_sub(old.start_offset)?).ok()?;
-    let begin_new = usize::try_from(start.checked_sub(new.start_offset)?).ok()?;
-    let end_new = usize::try_from(old.end_offset.checked_sub(new.start_offset)?).ok()?;
-    if old.text.get(begin_old..)? != new.text.get(begin_new..end_new)? {
-        return None;
-    }
-    new.text.get(end_new..)
+    let start = old.start.max(new.start);
+    let held = usize::try_from(start - old.start)
+        .ok()
+        .and_then(|from| old.text.as_bytes().get(from..));
+    let shared = usize::try_from(start - new.start)
+        .ok()
+        .zip(usize::try_from(old.end - new.start).ok())
+        .and_then(|(from, to)| new.text.as_bytes().get(from..to));
+    held.is_some() && held == shared
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn item(id: &str, start: u64, text: &str) -> SessionDraftItemView {
-        SessionDraftItemView {
-            key: SessionDraftKey {
-                run_id: "run_1".into(),
-                turn_id: Some("turn_3".into()),
-                generation: "2".into(),
-                item_id: id.into(),
-            },
+    use std::collections::HashMap;
+
+    /// Full item texts by item id, as the store would serve ranges of them.
+    struct Ranges(HashMap<String, String>);
+
+    impl DraftRanges for Ranges {
+        async fn read(
+            &self,
+            _: &SessionId,
+            _: &DraftSource,
+            item_id: &str,
+            from: u64,
+            limit: usize,
+        ) -> Result<Option<Vec<u8>>, AgentApiError> {
+            Ok(self.0.get(item_id).map(|text| {
+                let bytes = text.as_bytes();
+                let from = from as usize;
+                bytes[from..(from + limit).min(bytes.len())].to_vec()
+            }))
+        }
+    }
+
+    fn key(id: &str) -> SessionDraftKey {
+        SessionDraftKey {
+            run_id: "run_1".into(),
+            turn_id: Some("turn_3".into()),
+            generation: "2".into(),
+            item_id: id.into(),
+        }
+    }
+
+    /// The retained tail of `full` from byte `start`.
+    fn window(id: &str, full: &str, start: usize) -> Window {
+        Window {
+            key: key(id),
             kind: SessionDraftKind::Assistant,
-            start_offset: start,
-            end_offset: start + text.len() as u64,
+            call_id: None,
+            text: full[start..].into(),
+            start: start as u64,
+            end: full.len() as u64,
+        }
+    }
+
+    fn captured(windows: Vec<Window>) -> Captured {
+        let source = DraftSource::Native {
+            run_id: 1,
+            turn_id: 3,
+            attempt: 2,
+        };
+        Captured {
+            head: 4,
+            items: windows.into_iter().map(|w| (w, source.clone())).collect(),
+        }
+    }
+
+    async fn plan(capture: &Captured, ranges: &Ranges, published: &[Window]) -> Plan {
+        capture
+            .plan(ranges, &SessionId::new("s"), published)
+            .await
+            .unwrap()
+            .expect("captured drafts are still live")
+    }
+
+    fn put(id: &str, text: &str) -> SessionDraftChange {
+        SessionDraftChange::Put {
+            item: SessionDraftItemView {
+                key: key(id),
+                kind: SessionDraftKind::Assistant,
+                call_id: None,
+                text: text.into(),
+            },
+        }
+    }
+
+    fn append(id: &str, text: &str) -> SessionDraftChange {
+        SessionDraftChange::Append {
+            key: key(id),
             text: text.into(),
         }
     }
 
-    fn at(seq: u64, revision: u64, items: Vec<SessionDraftItemView>) -> SessionFollowSnapshot {
-        SessionFollowSnapshot {
-            head: EventCursor { seq },
-            revision,
-            items,
-        }
-    }
-
-    #[test]
-    fn rolling_utf8_tails_send_only_the_new_suffix_and_retire_missing_items() {
-        let old = item("message", 0, "αβγ");
-        let now = item("message", 2, "βγ猫");
-        let other = item("tool", 0, "busy");
-        let prior = at(8, 9, vec![other.clone(), old]);
-        let next = at(10, 12, vec![now.clone()]);
+    #[tokio::test(flavor = "current_thread")]
+    async fn growing_utf8_tails_send_only_the_new_suffix_and_remove_missing_items() {
+        let ranges = Ranges(HashMap::new());
+        let published = vec![window("tool", "busy", 0), window("message", "αβγ", 0)];
+        let capture = captured(vec![window("message", "αβγ猫", 2)]);
+        let next = plan(&capture, &ranges, &published).await;
         assert_eq!(
-            draft_update(&prior, &next),
-            Some(Frame::Delta {
-                head: next.head,
-                from_revision: 9,
-                revision: 12,
-                changes: vec![
-                    SessionDraftChange::Remove { key: other.key },
-                    SessionDraftChange::Append {
-                        key: now.key,
-                        from_offset: 6,
-                        start_offset: 0,
-                        end_offset: 9,
-                        text: "猫".into()
-                    },
-                ],
-            })
+            next.changes,
+            vec![
+                SessionDraftChange::Remove { key: key("tool") },
+                append("message", "猫"),
+            ]
+        );
+        assert!(next.complete);
+        assert_eq!(
+            plan(&capture, &ranges, &next.published).await.changes,
+            vec![]
         );
     }
 
-    #[test]
-    fn reset_superseded_attempt_or_reordered_items_without_splicing_the_old_text() {
-        let old = item("answer", 0, "old");
-        let mut replacement = item("answer", 0, "new");
+    #[tokio::test(flavor = "current_thread")]
+    async fn replaced_or_reordered_items_are_resent_from_their_first_byte() {
+        let ranges = Ranges(HashMap::new());
+        let published = vec![window("answer", "old", 0)];
+        let mut replacement = window("answer", "new", 0);
         replacement.key.generation = "3".into();
-        let prior = at(6, 4, vec![old.clone()]);
-        let only_new = at(6, 6, vec![replacement.clone()]);
+        let next = plan(&captured(vec![replacement.clone()]), &ranges, &published).await;
         assert_eq!(
-            draft_update(&prior, &only_new),
-            Some(Frame::Delta {
-                head: prior.head,
-                from_revision: 4,
-                revision: 6,
-                changes: vec![
-                    SessionDraftChange::Remove {
-                        key: old.key.clone()
+            next.changes,
+            vec![
+                SessionDraftChange::Remove { key: key("answer") },
+                SessionDraftChange::Put {
+                    item: SessionDraftItemView {
+                        key: replacement.key.clone(),
+                        kind: SessionDraftKind::Assistant,
+                        call_id: None,
+                        text: "new".into(),
                     },
-                    SessionDraftChange::Put {
-                        item: replacement.clone()
-                    }
-                ],
-            })
+                },
+            ]
         );
-        let reordered = at(7, 7, vec![replacement, old]);
+        // A tool preview restarted under the same item id is replaced in place.
+        let restarted = plan(
+            &captured(vec![window("answer", "other", 0)]),
+            &ranges,
+            &published,
+        )
+        .await;
+        assert_eq!(restarted.changes, vec![put("answer", "other")]);
+        let reordered = plan(
+            &captured(vec![window("first", "a", 0), window("answer", "old", 0)]),
+            &ranges,
+            &published,
+        )
+        .await;
         assert_eq!(
-            draft_update(&prior, &reordered),
-            Some(Frame::Snapshot(reordered))
-        );
-        assert_eq!(draft_update(&prior, &prior), None);
-        let new_head = at(7, 4, prior.items.clone());
-        assert_eq!(
-            draft_update(&prior, &new_head),
-            Some(Frame::Delta {
-                head: new_head.head,
-                from_revision: 4,
-                revision: 4,
-                changes: vec![],
-            })
+            reordered.changes,
+            vec![
+                SessionDraftChange::Remove { key: key("answer") },
+                put("first", "a"),
+                put("answer", "old"),
+            ]
         );
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn long_items_are_sent_from_byte_zero_in_bounded_chunks() {
+        let full = "é".repeat(SESSION_DRAFT_SNAPSHOT_BYTES);
+        let ranges = Ranges(HashMap::from([("long".to_owned(), full.clone())]));
+        let capture = captured(vec![window(
+            "long",
+            &full,
+            full.len() - SESSION_DRAFT_SNAPSHOT_BYTES,
+        )]);
+        let first = plan(&capture, &ranges, &[]).await;
+        let half = &full[..SESSION_DRAFT_SNAPSHOT_BYTES];
+        assert_eq!(first.changes, vec![put("long", half)]);
+        assert!(!first.complete);
+        let second = plan(&capture, &ranges, &first.published).await;
+        assert_eq!(
+            second.changes,
+            vec![append("long", &full[SESSION_DRAFT_SNAPSHOT_BYTES..])]
+        );
+        assert!(second.complete);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_draft_retired_after_the_capture_asks_for_a_new_capture() {
+        let full = "x".repeat(SESSION_DRAFT_SNAPSHOT_BYTES + 1);
+        let capture = captured(vec![window("gone", &full, 1)]);
+        let result = capture
+            .plan(&Ranges(HashMap::new()), &SessionId::new("s"), &[])
+            .await
+            .unwrap();
+        assert!(result.is_none());
+    }
+
     #[test]
-    fn maximum_escaped_snapshot_and_delta_fit_in_a_follow_frame() {
+    fn maximum_escaped_draft_changes_fit_in_a_follow_frame() {
         use harness::storage::{SESSION_DRAFT_MAX_ITEM_ID_BYTES, SESSION_DRAFT_MAX_ITEMS};
         let text = "\u{1}".repeat(SESSION_DRAFT_SNAPSHOT_BYTES);
-        let items: Vec<_> = (0..SESSION_DRAFT_MAX_ITEMS)
-            .map(|index| {
-                let mut item = item(
-                    &format!(
-                        "{index:04}{}",
-                        "\u{1}".repeat(SESSION_DRAFT_MAX_ITEM_ID_BYTES - 4)
-                    ),
-                    0,
-                    &text,
-                );
-                item.key.generation =
-                    "x".repeat(environment_protocol::ids::GENERAL_ID_MAX_BYTES as usize);
-                item.key.run_id = api_run_id(harness::RunId::new(u64::MAX));
-                item.key.turn_id = Some(api_turn_id(harness::TurnId::new(u64::MAX)));
-                item
+        let keys: Vec<_> = (0..SESSION_DRAFT_MAX_ITEMS)
+            .map(|index| SessionDraftKey {
+                item_id: format!(
+                    "{index:04}{}",
+                    "\u{1}".repeat(SESSION_DRAFT_MAX_ITEM_ID_BYTES - 4)
+                ),
+                generation: "x".repeat(environment_protocol::ids::GENERAL_ID_MAX_BYTES as usize),
+                run_id: api_run_id(harness::RunId::new(u64::MAX)),
+                turn_id: Some(api_turn_id(harness::TurnId::new(u64::MAX))),
             })
             .collect();
-        let current = at(u64::MAX, u64::MAX, items.clone());
-        let mut changes: Vec<_> = items
+        // A reorder removes every held item and puts every captured one.
+        let changes: Vec<_> = keys
             .iter()
-            .map(|item| SessionDraftChange::Remove {
-                key: item.key.clone(),
-            })
+            .map(|key| SessionDraftChange::Remove { key: key.clone() })
+            .chain(keys.iter().map(|key| SessionDraftChange::Put {
+                item: SessionDraftItemView {
+                    key: key.clone(),
+                    kind: SessionDraftKind::Tool,
+                    call_id: Some(key.item_id.clone()),
+                    text: text.clone(),
+                },
+            }))
             .collect();
-        changes.extend(items.into_iter().map(|item| SessionDraftChange::Append {
-            key: item.key,
-            text: item.text,
-            start_offset: 0,
-            from_offset: u64::MAX - SESSION_DRAFT_SNAPSHOT_BYTES as u64,
-            end_offset: u64::MAX,
-        }));
-        let delta = Frame::Delta {
-            head: current.head,
-            from_revision: u64::MAX - 1,
-            revision: u64::MAX,
-            changes,
-        };
-        for frame in [Frame::Snapshot(current), delta] {
-            let mut count = super::super::ByteCount(0);
-            serde_json::to_writer(&mut count, &frame).unwrap();
-            assert!(
-                count.0 <= super::super::MAX_EVENTS_BYTES,
-                "frame exceeds byte budget"
-            );
-        }
+        let frame = api::SessionFollowNotification::Update(api::SessionFollowUpdate {
+            events: vec![],
+            through: api::EventCursor { seq: u64::MAX },
+            drafts: changes,
+        });
+        let mut count = super::super::ByteCount(0);
+        serde_json::to_writer(&mut count, &frame).unwrap();
+        assert!(
+            count.0 <= super::super::MAX_FRAME_BYTES,
+            "draft changes exceed the frame budget"
+        );
     }
 
     #[test]

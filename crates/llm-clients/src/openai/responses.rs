@@ -3,21 +3,19 @@
 //! API reference:
 //! - <https://developers.openai.com/api/reference/resources/responses>
 
-use crate::error::{ConfigurationError, DecodeError, LlmApiError, ProviderHttpError, StreamError};
+use crate::SseEvent;
+use crate::error::{ConfigurationError, DecodeError, LlmApiError, ProviderHttpError};
 use crate::transport::http::{join_url, normalize_base_url};
+use crate::transport::sse::{ByteStream, SseByteStream, is_complete_json};
 use crate::transport::{
     ApiResponse, ApiStreamEvent, EndpointOverride, HeaderSnapshot, HttpClient, HttpClientConfig,
 };
-use crate::{SseEvent, SseParser};
-use bytes::Bytes;
-use futures_util::{Stream, StreamExt};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use reqwest::{Method, Url};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, VecDeque};
-use std::pin::Pin;
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 pub const API_KIND: &str = "openai:responses";
@@ -281,13 +279,7 @@ impl Client {
         let response = self.post_response(request, auth, endpoint, true).await?;
         let status = response.status();
         let headers = HeaderSnapshot::from_headermap(response.headers());
-        if !status.is_success()
-            || response
-                .headers()
-                .get("content-type")
-                .and_then(|value| value.to_str().ok())
-                .is_some_and(|value| value.starts_with("application/json"))
-        {
+        if is_complete_json(&response) {
             let body = response
                 .text()
                 .await
@@ -1174,8 +1166,6 @@ impl StreamEvent {
     }
 }
 
-type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>;
-
 pub enum GenerationResponse {
     Complete(Box<ApiResponse<Response>>),
     Streaming {
@@ -1186,81 +1176,23 @@ pub enum GenerationResponse {
 }
 
 pub struct ResponseStream {
-    utf8_tail: Vec<u8>,
-    inner: ByteStream,
-    parser: SseParser,
-    pending: VecDeque<ApiStreamEvent<StreamEvent>>,
-    done: bool,
+    inner: SseByteStream,
 }
 
 impl ResponseStream {
     fn new(inner: ByteStream) -> Self {
         Self {
-            inner,
-            utf8_tail: Vec::new(),
-            parser: SseParser::new(),
-            pending: VecDeque::new(),
-            done: false,
+            inner: SseByteStream::new(inner, "OpenAI Responses"),
         }
     }
 
     pub async fn next_event(&mut self) -> Result<Option<ApiStreamEvent<StreamEvent>>, LlmApiError> {
-        loop {
-            if let Some(event) = self.pending.pop_front() {
-                return Ok(Some(event));
-            }
-            if self.done {
-                return Ok(None);
-            }
-
-            match self.inner.next().await {
-                Some(Ok(bytes)) => {
-                    self.utf8_tail.extend_from_slice(&bytes);
-                    let valid = match std::str::from_utf8(&self.utf8_tail) {
-                        Ok(text) => text.len(),
-                        Err(error) if error.error_len().is_none() => error.valid_up_to(),
-                        Err(error) => {
-                            return Err(StreamError::new(
-                                format!("invalid UTF-8 in Responses stream: {error}"),
-                                false,
-                            )
-                            .into());
-                        }
-                    };
-                    let events = self.parser.push(
-                        std::str::from_utf8(&self.utf8_tail[..valid]).expect("validated prefix"),
-                    );
-                    self.utf8_tail.drain(..valid);
-                    for event in events {
-                        if let Some(parsed) = parse_sse_event(event)? {
-                            self.pending.push_back(parsed);
-                        }
-                    }
-                }
-                Some(Err(err)) => {
-                    return Err(StreamError::new(
-                        format!("OpenAI stream read failed: {err}"),
-                        true,
-                    )
-                    .into());
-                }
-                None => {
-                    if !self.utf8_tail.is_empty() {
-                        return Err(StreamError::new(
-                            "Responses stream ended during a UTF-8 character",
-                            true,
-                        )
-                        .into());
-                    }
-                    self.done = true;
-                    if let Some(event) = std::mem::take(&mut self.parser).finish()
-                        && let Some(parsed) = parse_sse_event(event)?
-                    {
-                        self.pending.push_back(parsed);
-                    }
-                }
+        while let Some(event) = self.inner.next().await? {
+            if let Some(parsed) = parse_sse_event(event)? {
+                return Ok(Some(parsed));
             }
         }
+        Ok(None)
     }
 }
 
@@ -1350,7 +1282,7 @@ mod tests {
         let chunks = frame
             .as_bytes()
             .iter()
-            .map(|byte| Ok(Bytes::from(vec![*byte])))
+            .map(|byte| Ok(bytes::Bytes::from(vec![*byte])))
             .collect::<Vec<_>>();
         let mut stream = ResponseStream::new(Box::pin(futures_util::stream::iter(chunks)));
         let event = stream.next_event().await.unwrap().unwrap();

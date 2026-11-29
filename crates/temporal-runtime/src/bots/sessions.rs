@@ -82,6 +82,7 @@ pub(crate) fn activity_error(context: &str, error: AgentApiError) -> ActivityErr
             | AgentApiErrorKind::Gone
             | AgentApiErrorKind::Forbidden
             | AgentApiErrorKind::SessionExecutionStopped
+            | AgentApiErrorKind::ConversationLost
     ) {
         non_retryable(message)
     } else {
@@ -209,7 +210,7 @@ fn start_run_failure(error: AgentApiError) -> Result<BotStartRunResult, Activity
         | AgentApiErrorKind::ModelDefaultUnset
         | AgentApiErrorKind::AudioBlobTooLarge
         | AgentApiErrorKind::ResponseTooLarge => Ok(BotStartRunResult::Refused { message }),
-        AgentApiErrorKind::SessionExecutionStopped => {
+        AgentApiErrorKind::SessionExecutionStopped | AgentApiErrorKind::ConversationLost => {
             Ok(BotStartRunResult::SessionDead { message })
         }
         AgentApiErrorKind::Rejected

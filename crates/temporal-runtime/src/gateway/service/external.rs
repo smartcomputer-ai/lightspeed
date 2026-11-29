@@ -1,8 +1,23 @@
 //! Gateway operations shared by sessions whose agent is supervised by envd.
 use super::*;
 use api_projection::external::{ExternalRun, external_runs};
-use harness::external::{ExternalCodec, ExternalEvent, acp};
+use harness::external::{ExternalCodec, ExternalConfigValue, ExternalEvent};
 use harness::storage::{ReadRunRecordEntries, SessionEngine as StoredEngine, SessionRecord};
+use session_lifecycle::StoppedExecution;
+
+/// Reason recorded for a process a force close gave up on without its controller.
+const FORCE_CLOSE_REASON: &str = "the session was force closed without its controller";
+/// How long a force close tries to stop the agent process. Past it, the
+/// environment's read lease stops it.
+const FORCE_CLOSE_STOP_BUDGET: Duration = Duration::from_secs(15);
+const FORCE_CLOSE_USER_AGENT: &str = "lightspeed-external-session-close";
+
+fn log_error(error: crate::external_log::ExternalLogError) -> AgentApiError {
+    match error {
+        crate::external_log::ExternalLogError::Store(error) => map_session_store_error(error),
+        error => AgentApiError::internal(error.to_string()),
+    }
+}
 
 pub(super) fn config_engine_mismatch() -> AgentApiError {
     AgentApiError::new(
@@ -13,7 +28,7 @@ pub(super) fn config_engine_mismatch() -> AgentApiError {
 
 pub(super) fn parse_config(
     config: ExternalSessionConfig,
-) -> Result<BTreeMap<String, acp::ConfigValue>, AgentApiError> {
+) -> Result<BTreeMap<String, ExternalConfigValue>, AgentApiError> {
     // This document is retained in Temporal input and in the read projection.
     // A selection cannot use more space than the advertised menu.
     if serde_json::to_vec(&config.options)
@@ -36,24 +51,24 @@ pub(super) fn parse_config(
             let value = match value {
                 ExternalOptionValue::String(value) => {
                     input::reject_nul("option value", &value)?;
-                    acp::ConfigValue::String(value)
+                    ExternalConfigValue::String(value)
                 }
-                ExternalOptionValue::Boolean(value) => acp::ConfigValue::Boolean(value),
+                ExternalOptionValue::Boolean(value) => ExternalConfigValue::Boolean(value),
             };
             Ok((id, value))
         })
         .collect()
 }
 
-fn external_config_view(options: BTreeMap<String, acp::ConfigValue>) -> ExternalSessionConfig {
+fn external_config_view(options: BTreeMap<String, ExternalConfigValue>) -> ExternalSessionConfig {
     ExternalSessionConfig {
         kind: ExternalSessionConfigKind::External,
         options: options
             .into_iter()
             .map(|(id, value)| {
                 let value = match value {
-                    acp::ConfigValue::String(value) => ExternalOptionValue::String(value),
-                    acp::ConfigValue::Boolean(value) => ExternalOptionValue::Boolean(value),
+                    ExternalConfigValue::String(value) => ExternalOptionValue::String(value),
+                    ExternalConfigValue::Boolean(value) => ExternalOptionValue::Boolean(value),
                 };
                 (id, value)
             })
@@ -168,6 +183,7 @@ impl GatewayAgentApi {
         &self,
         args: temporal_workflow::ExternalSessionArgs,
         visibility: Option<Visibility>,
+        stopped: StoppedExecution,
     ) -> Result<SessionStartResponse, AgentApiError> {
         let id = args.session_id.clone();
         let environment_id = args.environment_id.to_string();
@@ -229,7 +245,7 @@ impl GatewayAgentApi {
                 }
                 if record.head.is_some() {
                     return self
-                        .retry_external_session(&record, Some(&selection), visibility)
+                        .retry_external_session(&record, Some(&selection), visibility, stopped)
                         .await;
                 }
             }
@@ -249,39 +265,49 @@ impl GatewayAgentApi {
         }
     }
 
+    /// The binding the session's log opened with.
+    async fn opened_binding(
+        &self,
+        id: &SessionId,
+    ) -> Result<(String, String, Option<String>), AgentApiError> {
+        let page = self
+            .store
+            .read_after(ReadSessionEvents {
+                session_id: id.clone(),
+                after: None,
+                limit: 1,
+            })
+            .await
+            .map_err(map_session_store_error)?;
+        let event = page
+            .entries
+            .first()
+            .ok_or_else(|| AgentApiError::operation_pending("external session is opening"))?;
+        match ExternalCodec
+            .decode_event(&event.event)
+            .map_err(|e| AgentApiError::internal(e.to_string()))?
+        {
+            ExternalEvent::Opened {
+                environment_id,
+                agent_id,
+                cwd,
+                ..
+            } => Ok((environment_id, agent_id, cwd)),
+            _ => Err(AgentApiError::internal(
+                "external session has no opening event",
+            )),
+        }
+    }
+
     pub(super) async fn retry_external_session(
         &self,
         record: &SessionRecord,
         selection: Option<&SessionEngineInput>,
         visibility: Option<Visibility>,
+        stopped: StoppedExecution,
     ) -> Result<SessionStartResponse, AgentApiError> {
         if let Some(requested) = selection {
-            let page = self
-                .store
-                .read_after(ReadSessionEvents {
-                    session_id: record.session_id.clone(),
-                    after: None,
-                    limit: 1,
-                })
-                .await
-                .map_err(map_session_store_error)?;
-            let event = page
-                .entries
-                .first()
-                .ok_or_else(|| AgentApiError::operation_pending("external session is opening"))?;
-            let ExternalEvent::Opened {
-                environment_id,
-                agent_id,
-                cwd,
-                ..
-            } = ExternalCodec
-                .decode_event(&event.event)
-                .map_err(|e| AgentApiError::internal(e.to_string()))?
-            else {
-                return Err(AgentApiError::internal(
-                    "external session has no opening event",
-                ));
-            };
+            let (environment_id, agent_id, cwd) = self.opened_binding(&record.session_id).await?;
             let same_binding = matches!(
                 requested,
                 SessionEngineInput::External {
@@ -303,19 +329,132 @@ impl GatewayAgentApi {
                 "external session is opening",
             ));
         }
+        let mut current = None;
         if record.lifecycle_status == harness::storage::SessionLifecycleStatus::Open
             && self.execution_liveness(&record.session_id).await?
                 != workflow::ExecutionLiveness::Running
         {
-            return Err(workflow::session_execution_stopped_error(
-                &record.session_id,
-            ));
+            match stopped {
+                StoppedExecution::Restart => {
+                    current = Some(self.restart_stopped_external(record).await?);
+                }
+                StoppedExecution::Report => {
+                    return Err(workflow::session_execution_stopped_error(
+                        &record.session_id,
+                    ));
+                }
+            }
         }
         self.record_session_creator(&record.session_id, visibility)
             .await?;
         Ok(SessionStartResponse {
-            session: mutation_view(record),
+            session: mutation_view(current.as_ref().unwrap_or(record)),
         })
+    }
+
+    /// `session/restart` of an external session. A new controller folds the
+    /// log, ends an in-flight run as interrupted and stops the recorded
+    /// process; the next run loads the recorded conversation in a fresh one.
+    pub(super) async fn restart_external_session(
+        &self,
+        record: &SessionRecord,
+    ) -> Result<SessionRestartResponse, AgentApiError> {
+        let id = &record.session_id;
+        match record.lifecycle_status {
+            harness::storage::SessionLifecycleStatus::Closed => {
+                return Err(AgentApiError::rejected(format!(
+                    "session is not open: {id}"
+                )));
+            }
+            harness::storage::SessionLifecycleStatus::New => {
+                return Err(AgentApiError::rejected(format!(
+                    "external session {id} never opened, so it cannot be restarted. Close it \
+                     with force and start a new one"
+                )));
+            }
+            harness::storage::SessionLifecycleStatus::Open => {}
+        }
+        if self.execution_liveness(id).await? == workflow::ExecutionLiveness::Running {
+            return Ok(SessionRestartResponse {
+                session: mutation_view(record),
+                restarted: false,
+            });
+        }
+        let current = self.restart_stopped_external(record).await?;
+        Ok(SessionRestartResponse {
+            session: mutation_view(&current),
+            restarted: true,
+        })
+    }
+
+    /// Start a controller for an open session whose last one stopped, and
+    /// wait until it is ready. Losing a race to another restart is success.
+    async fn restart_stopped_external(
+        &self,
+        record: &SessionRecord,
+    ) -> Result<SessionRecord, AgentApiError> {
+        let id = &record.session_id;
+        let (environment_id, agent_id, cwd) = self.opened_binding(id).await?;
+        let environment = harness::EnvironmentId::try_new(environment_id)
+            .map_err(|e| AgentApiError::internal(e.to_string()))?;
+        // The row exists, so name, metadata and retention are the stored ones,
+        // and the log holds the settings in effect.
+        let mut args = temporal_workflow::ExternalSessionArgs::new(
+            self.universe_id(),
+            id.clone(),
+            environment,
+            agent_id,
+            cwd,
+        );
+        args.parent_session_id = record
+            .origin
+            .as_ref()
+            .map(|origin| origin.parent_session_id.clone());
+        let started = self
+            .client
+            .start_workflow(
+                temporal_workflow::ExternalSessionWorkflow::run,
+                args,
+                WorkflowStartOptions::new(self.task_queue.clone(), self.workflow_id_for(id))
+                    .id_reuse_policy(temporalio_client::WorkflowIdReusePolicy::AllowDuplicate)
+                    .build(),
+            )
+            .await
+            .map_err(map_workflow_start_error);
+        if let Err(error) = started
+            && error.kind != AgentApiErrorKind::Conflict
+        {
+            return Err(error);
+        }
+        self.store
+            .record_execution_failure(id, None, None, now_ms()?.max(0) as u64)
+            .await
+            .map_err(map_session_store_error)?;
+        let deadline = Instant::now() + self.operation_timeout;
+        let mut changes = self.store.changes().subscribe(
+            self.universe_id(),
+            store_pg::changes::ChangeKind::Session,
+            id.as_str(),
+        );
+        loop {
+            if let Some(status) = self.query_status_optional(id).await? {
+                if let Some(error) = status.setup_error {
+                    return Err(error);
+                }
+                if let Some(error) = status.fatal_error {
+                    return Err(AgentApiError::internal(error));
+                }
+                if status.ready {
+                    return self.load_session_record(id).await;
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(AgentApiError::operation_pending(format!(
+                    "external session is restarting: {id}"
+                )));
+            }
+            store_pg::changes::wait_for_change(&mut changes, self.poll_interval).await;
+        }
     }
 
     async fn external_run_entries(
@@ -755,6 +894,34 @@ impl GatewayAgentApi {
                 "unopened external child discarded",
             ));
         }
+        if self.execution_liveness(id).await? == workflow::ExecutionLiveness::Running {
+            match self.close_through_controller(id, force).await {
+                Ok(response) => return Ok(response),
+                Err(error) if !force => return Err(error),
+                // A controller that does not converge is terminated, so the
+                // store close below is the only writer.
+                Err(_) => {
+                    let _ = self
+                        .workflow_handle(id)
+                        .terminate(WorkflowTerminateOptions::default())
+                        .await;
+                }
+            }
+        } else if !force {
+            return Err(workflow::session_execution_stopped_error(id));
+        }
+        self.force_close_external_in_store(id).await?;
+        let current = self.load_session_record(id).await?;
+        Ok(SessionCloseResponse {
+            session: mutation_view(&current),
+        })
+    }
+
+    async fn close_through_controller(
+        &self,
+        id: &SessionId,
+        force: bool,
+    ) -> Result<SessionCloseResponse, AgentApiError> {
         let token = self
             .submit_core_command(id, CoreAgentCommand::CloseSession { force })
             .await?;
@@ -784,6 +951,167 @@ impl GatewayAgentApi {
             }
             store_pg::changes::wait_for_change(&mut changes, self.poll_interval).await;
         }
+    }
+
+    /// Close an external session with no controller running: fold the log,
+    /// cancel its open runs, give up on its process and close, in one append
+    /// at the folded head. Nothing is left to tell the runs' waiters, so this
+    /// tells them, and it tries to stop the recorded process.
+    async fn force_close_external_in_store(&self, id: &SessionId) -> Result<(), AgentApiError> {
+        let state = crate::external_log::fold(self.store.as_ref(), id)
+            .await
+            .map_err(log_error)?;
+        let Some(binding) = state.binding.clone() else {
+            if self
+                .store
+                .discard_unopened_session(id)
+                .await
+                .map_err(map_session_store_error)?
+            {
+                return Err(AgentApiError::not_found(
+                    "unopened external session discarded",
+                ));
+            }
+            return Err(AgentApiError::conflict(format!(
+                "external session opened while it was being discarded: {id}"
+            )));
+        };
+        if !state.closed {
+            let mut events = Vec::new();
+            let mut cancelled = Vec::new();
+            if let Some(run) = &state.active {
+                events.extend(state.pending_interactions_of(run.id).map(|interaction| {
+                    ExternalEvent::InteractionExpired {
+                        run_id: run.id,
+                        interaction_id: interaction.to_owned(),
+                    }
+                }));
+            }
+            for run in state.active.iter().chain(&state.queued) {
+                events.push(ExternalEvent::RunCancelled { run_id: run.id });
+                cancelled.push(run);
+            }
+            if let Some(instance_id) = state.live_instance() {
+                events.push(ExternalEvent::InstanceLost {
+                    instance_id: instance_id.to_owned(),
+                    reason: FORCE_CLOSE_REASON.into(),
+                });
+            }
+            events.push(ExternalEvent::Closed {});
+            let observed_at_ms = now_ms()?.max(0) as u64;
+            let appended = self
+                .store
+                .append(harness::storage::AppendSessionEvents {
+                    session_id: id.clone(),
+                    expected_head: state.head.clone(),
+                    events: events
+                        .iter()
+                        .map(|event| event.uncommitted(observed_at_ms))
+                        .collect::<Result<_, _>>()
+                        .map_err(|e| AgentApiError::internal(e.to_string()))?,
+                })
+                .await
+                .map_err(map_session_store_error)?;
+            for (entry, event) in appended.entries.iter().zip(&events) {
+                let ExternalEvent::RunCancelled { run_id } = event else {
+                    continue;
+                };
+                let Some(run) = cancelled.iter().find(|run| run.id == *run_id) else {
+                    continue;
+                };
+                for intent in &run.notify {
+                    self.notify_external_terminal(id, entry.position.seq, *run_id, intent)
+                        .await;
+                }
+            }
+        }
+        if let Some(instance) = &state.instance {
+            self.stop_external_instance(&binding.environment_id, &instance.id)
+                .await;
+        }
+        Ok(())
+    }
+
+    async fn notify_external_terminal(
+        &self,
+        id: &SessionId,
+        seq: harness::EventSeq,
+        run_id: u64,
+        intent: &harness::RunTerminalNotifyIntent,
+    ) {
+        let envelope = harness::EmissionEnvelope::run_terminal(
+            self.universe_id(),
+            id.clone(),
+            seq,
+            intent.token.clone(),
+            RunId::new(run_id),
+            harness::RunStatus::Cancelled,
+            None,
+            None,
+        );
+        let signalled = self
+            .client
+            .get_workflow_handle::<AgentSessionWorkflow>(intent.holder_workflow_id.clone())
+            .signal(
+                AgentSessionWorkflow::deliver_emission,
+                temporal_workflow::emission_signal_input(&envelope),
+                WorkflowSignalOptions::default(),
+            )
+            .await;
+        if let Err(error) = signalled
+            && !matches!(error, WorkflowInteractionError::NotFound(_))
+        {
+            tracing::warn!(
+                target: "temporal_runtime",
+                session_id = %id,
+                receiver = %intent.holder_workflow_id,
+                error = %error,
+                "could not send a run's terminal notification after a force close"
+            );
+        }
+    }
+
+    /// Best effort: an unreachable environment's read lease stops the process.
+    async fn stop_external_instance(&self, environment_id: &str, instance_id: &str) {
+        let stop = async {
+            let environment = ::environments::EnvironmentId::try_new(environment_id)?;
+            let record =
+                crate::environments::resolver::EnvironmentResolver::from_pg_store(self.store.clone())
+                    .with_gateway(self.environment_gateway.clone())
+                    .resolve_for_connection(&environment, now_ms()?)
+                    .await?;
+            let key = self
+                .environment_gateway
+                .route_key(self.store.config().universe_id, &record);
+            let (client, _) = environment_client::DataClient::connect_initialized(
+                &self.environment_gateway.endpoint(&key),
+                self.environment_gateway
+                    .connect_options(FORCE_CLOSE_USER_AGENT)
+                    .with_request_timeout(FORCE_CLOSE_STOP_BUDGET),
+            )
+            .await?;
+            let stopped = client
+                .stop_agent(&environment_protocol::data::agent::StopAgentParams {
+                    instance_id: environment_protocol::ids::AgentInstanceId::new(instance_id)?,
+                })
+                .await;
+            let _ = client.close().await;
+            stopped?;
+            anyhow::Ok(())
+        };
+        let outcome = tokio::time::timeout(FORCE_CLOSE_STOP_BUDGET, stop).await;
+        let error = match outcome {
+            Ok(Ok(())) => return,
+            Ok(Err(error)) => error.to_string(),
+            Err(_) => "timed out".to_owned(),
+        };
+        tracing::warn!(
+            target: "temporal_runtime",
+            environment_id,
+            instance_id,
+            %error,
+            "could not stop the agent process of a force-closed external session"
+        );
     }
 
     pub(super) async fn decide_external_approvals(

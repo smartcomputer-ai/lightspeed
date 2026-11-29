@@ -1,5 +1,6 @@
-//! Interpret one journaled JSON-RPC frame. Unknown notifications carry no
-//! control semantics; the original payload remains available to readers.
+//! Interpret one journaled JSON-RPC frame for its control semantics. Unknown
+//! notifications carry none; conversation content is read separately into
+//! transcript items.
 
 use super::*;
 
@@ -170,12 +171,12 @@ impl AcpDriver {
             return self.steering_response(id, &frame["result"], error);
         }
         let (id, method) = match self.phase {
-            Phase::Initializing(id) => (id, "initialize"),
-            Phase::Authenticating(id) => (id, "authenticate"),
-            Phase::Opening(id) => (id, "session/new"),
-            Phase::Loading(id) => (id, "session/load"),
-            Phase::SettingConfig(id) => (id, "session/set_config_option"),
-            Phase::Prompting { id, .. } => (id, "session/prompt"),
+            Phase::Initializing(id) => (id, AcpMethod::Initialize),
+            Phase::Authenticating(id) => (id, AcpMethod::Authenticate),
+            Phase::Opening(id) => (id, AcpMethod::NewSession),
+            Phase::Loading(id) => (id, AcpMethod::LoadSession),
+            Phase::SettingConfig(id) => (id, AcpMethod::SetConfigOption),
+            Phase::Prompting { id, .. } => (id, AcpMethod::Prompt),
             _ => return Err(invalid("response without an outstanding request")),
         };
         if frame["id"].as_u64() != Some(id) {
@@ -196,7 +197,7 @@ impl AcpDriver {
                 }
             };
             transition.facts.push(AcpFact::RequestFailed {
-                method: method.to_owned(),
+                method,
                 code,
                 message: message.to_owned(),
             });
@@ -274,7 +275,10 @@ impl AcpDriver {
                 let stop_reason = text(result, "stopReason")?.to_owned();
                 self.expire_permissions(&mut transition)?;
                 self.phase = Phase::Ready;
-                AcpFact::PromptEnded { stop_reason }
+                AcpFact::PromptEnded {
+                    cancelled: stop_reason == "cancelled",
+                    stop_reason,
+                }
             }
             _ => unreachable!("matched a pending response"),
         };

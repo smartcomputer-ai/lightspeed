@@ -1,25 +1,31 @@
 //! Materialize an item from its committed prefix and buffered page suffix.
 use super::*;
-use harness::storage::{BlobSource, BlobStoreError};
+
+/// Largest read of an import item, and the largest text sealed in memory.
+const MAX_READ_BYTES: u64 = 1024 * 1024;
+use harness::storage::{BlobSource, BlobStoreError, DraftItemKind};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
-impl Page<'_> {
-    pub(super) fn put_block(&mut self, id: &str, kind: DraftItemKind, size: &mut u64, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        let block = self
-            .blocks
-            .entry(id.to_owned())
-            .or_insert_with(|| DraftBlock {
-                item_id: id.into(),
-                kind,
-                offset: *size,
-                text: String::new(),
-            });
+impl Import<'_> {
+    /// Buffer an append; consecutive appends to one item in a page coalesce.
+    pub(super) fn put_block(&mut self, id: String, kind: DraftItemKind, offset: u64, text: &str) {
+        let block = self.blocks.entry(id.clone()).or_insert_with(|| DraftBlock {
+            item_id: id,
+            kind,
+            offset,
+            text: String::new(),
+        });
+        debug_assert_eq!(block.offset + block.text.len() as u64, offset);
         block.text.push_str(text);
-        *size += text.len() as u64;
+    }
+    /// Discard an item's buffered suffix and any previously committed bytes.
+    pub(super) fn retire(&mut self, id: &str, size: u64) {
+        let stored = self.blocks.remove(id).map_or(size, |b| b.offset);
+        if stored != 0 {
+            self.mutations
+                .push(DraftMutation::Retire { item_id: id.into() });
+        }
     }
     /// Includes this transaction's buffered suffix. Previously committed bytes
     /// remain addressable until the same transaction retires the item.
@@ -33,7 +39,7 @@ impl Page<'_> {
         let mut data = Vec::new();
         while (data.len() as u64) < stored_size {
             let offset = data.len() as u64;
-            let limit = (stored_size - offset).min(1024 * 1024) as usize;
+            let limit = (stored_size - offset).min(MAX_READ_BYTES) as usize;
             let block = self.read_block(id, offset, limit).await?;
             data.extend(block);
         }
@@ -54,17 +60,11 @@ impl Page<'_> {
     ) -> Result<Vec<u8>, ActivityError> {
         let block = self
             .drafts
-            .read_external_draft(
-                &self.request.session_id,
-                &self.request.instance_id,
-                id,
-                offset,
-                limit,
-            )
+            .read_external_import_item(self.session_id, self.instance_id, id, offset, limit)
             .await
-            .map_err(session_store_failure)?;
+            .map_err(import_store_failure)?;
         if block.is_empty() || block.len() > limit {
-            return Err(invalid("incomplete external transcript draft"));
+            return Err(invalid("incomplete external import item"));
         }
         Ok(block)
     }
@@ -77,9 +77,10 @@ impl Page<'_> {
         if size == 0 {
             return Ok(None);
         }
-        if size <= 1024 * 1024 {
+        if size <= MAX_READ_BYTES {
             let bytes = self.take_bytes(id, size).await?;
-            return Ok(Some(self.blob(bytes).await?));
+            let reference = self.blobs.put_bytes(bytes).await.map_err(activity_error)?;
+            return Ok(Some(reference));
         }
         let block = self.blocks.remove(id);
         let stored = block.as_ref().map_or(size, |b| b.offset);
@@ -90,7 +91,7 @@ impl Page<'_> {
         let mut hash = Sha256::new();
         let mut offset = 0;
         while offset < stored {
-            let limit = (stored - offset).min(1024 * 1024) as usize;
+            let limit = (stored - offset).min(MAX_READ_BYTES) as usize;
             let bytes = self.read_block(id, offset, limit).await?;
             hash.update(&bytes);
             file.write_all(&bytes).await.map_err(activity_error)?;
@@ -120,7 +121,7 @@ struct FileBytes(tokio::fs::File);
 #[async_trait::async_trait]
 impl BlobSource for FileBytes {
     async fn read_chunk(&mut self, max_bytes: usize) -> Result<Vec<u8>, BlobStoreError> {
-        let mut bytes = vec![0; max_bytes.min(1024 * 1024)];
+        let mut bytes = vec![0; max_bytes.min(MAX_READ_BYTES as usize)];
         let read = self
             .0
             .read(&mut bytes)

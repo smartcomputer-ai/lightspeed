@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use harness::{ModelSelection, RunConfig, SessionConfig, ToolExecutionClass, ToolExecutionSpec};
 use temporalio_common::protos::temporal::api::common::v1::RetryPolicy;
-use temporalio_sdk::{ActivityCloseTimeouts, ActivityOptions};
+use temporalio_sdk::{ActivityCancellationType, ActivityCloseTimeouts, ActivityOptions};
 
 /// Task queue of the `sessions` worker role.
 pub const DEFAULT_TASK_QUEUE: &str = "lightspeed-sessions";
@@ -183,6 +183,66 @@ pub fn recovery_poll_activity_options() -> ActivityOptions {
     })
     .cancellation_token(temporalio_sdk::WorkflowCancellationToken::new())
     .retry_policy(tool_retry_policy(TOOL_RETRY_SAFE_MAX_ATTEMPTS))
+    .build()
+}
+
+// External session environment calls. Each one is bounded: past its
+// schedule-to-close the controller treats the agent instance as abandoned,
+// records that it lost it, and keeps the instance id so a later start or
+// cleanup can still stop it. Nothing waits on an unreachable environment.
+
+/// One attempt of an environment call: an agent start, send or stop.
+pub const EXTERNAL_ENVIRONMENT_CALL_START_TO_CLOSE: Duration = Duration::from_secs(60);
+/// Every attempt of one environment call, long enough to ride out a
+/// reconnecting daemon.
+pub const EXTERNAL_ENVIRONMENT_CALL_SCHEDULE_TO_CLOSE: Duration = Duration::from_secs(120);
+/// The journal pump heartbeats while it waits, so a cancelled pump returns
+/// promptly and a lost worker is noticed within this.
+pub const EXTERNAL_PUMP_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(20);
+/// Room past a pump's wait budget for the commit of its last page.
+pub const EXTERNAL_PUMP_COMMIT_MARGIN: Duration = Duration::from_secs(60);
+
+fn external_environment_retry_policy() -> RetryPolicy {
+    RetryPolicy {
+        initial_interval: Some(
+            Duration::from_secs(1)
+                .try_into()
+                .expect("static duration fits the proto range"),
+        ),
+        backoff_coefficient: 2.0,
+        maximum_interval: Some(
+            Duration::from_secs(15)
+                .try_into()
+                .expect("static duration fits the proto range"),
+        ),
+        maximum_attempts: 0,
+        non_retryable_error_types: Vec::new(),
+    }
+}
+
+/// Options for an external session's agent start, send and stop.
+pub fn external_environment_activity_options() -> ActivityOptions {
+    ActivityOptions::with_close_timeouts(ActivityCloseTimeouts::ScheduleAndStartToClose {
+        start_to_close: EXTERNAL_ENVIRONMENT_CALL_START_TO_CLOSE,
+        schedule_to_close: EXTERNAL_ENVIRONMENT_CALL_SCHEDULE_TO_CLOSE,
+    })
+    .cancellation_token(temporalio_sdk::WorkflowCancellationToken::new())
+    .retry_policy(external_environment_retry_policy())
+    .build()
+}
+
+/// Options for one journal pump that waits up to `wait`. A cancelled pump is
+/// awaited until it returns, so the controller never appends while one commits.
+pub fn external_pump_activity_options(wait: Duration) -> ActivityOptions {
+    let start_to_close = wait + EXTERNAL_PUMP_COMMIT_MARGIN;
+    ActivityOptions::with_close_timeouts(ActivityCloseTimeouts::ScheduleAndStartToClose {
+        start_to_close,
+        schedule_to_close: start_to_close + EXTERNAL_ENVIRONMENT_CALL_SCHEDULE_TO_CLOSE,
+    })
+    .heartbeat_timeout(EXTERNAL_PUMP_HEARTBEAT_TIMEOUT)
+    .cancellation_type(ActivityCancellationType::WaitCancellationCompleted)
+    .cancellation_token(temporalio_sdk::WorkflowCancellationToken::new())
+    .retry_policy(external_environment_retry_policy())
     .build()
 }
 

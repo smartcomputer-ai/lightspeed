@@ -1,18 +1,13 @@
-//! Lose the successful activity reply between the PostgreSQL commit and the
-//! next envd acknowledgement. A new worker must claim the retry on the same queue.
+//! Lose the successful reply of a journal pump that committed the tool
+//! result. A new worker must claim the retry on the same queue, and the retry
+//! must hand back what the lost attempt committed without importing it twice.
 use super::*;
-use environment_client::{ConnectOptions, DataClient};
-use environment_protocol::{
-    data::agent::{AgentJournalEntry, ReadAgentParams},
-    handshake::ImplementationInfo,
-    ids::AgentInstanceId,
-};
 use std::{
     future::Future,
     sync::atomic::{AtomicBool, Ordering},
 };
 use temporal_workflow::{
-    ExternalCommitRequest, ExternalSessionWorkflow, TemporalConnectionConfig, connect_temporal,
+    ExternalPumpRequest, ExternalSessionWorkflow, TemporalConnectionConfig, connect_temporal,
 };
 use temporalio_client::Client;
 use temporalio_sdk::{
@@ -22,6 +17,7 @@ use temporalio_sdk::{
 use tokio::sync::Notify;
 
 // The scripted peer emits initialize, session/new, tool_call, then tool_call_update.
+const BOUND_SEQ: u64 = 2;
 const TOOL_RESULT_SEQ: u64 = 4;
 
 #[derive(Clone, Default)]
@@ -46,11 +42,11 @@ impl ActivityInboundInterceptor for CommitInterceptor {
         input: ExecuteActivityInput,
         next: Next<'a, ExecuteActivityInput, ExecuteActivityOutput<'a>>,
     ) -> ExecuteActivityOutput<'a> {
-        let target = input.args_ref::<ExternalCommitRequest>().is_some_and(|r| {
-            !r.replay
+        // The first pump of the prompt reads the tool call and its result.
+        let target = input.args_ref::<ExternalPumpRequest>().is_some_and(|r| {
+            r.driver.is_some()
                 && r.run_id.is_some()
-                && r.from < TOOL_RESULT_SEQ
-                && r.through >= TOOL_RESULT_SEQ
+                && (BOUND_SEQ..TOOL_RESULT_SEQ).contains(&r.cursor)
         });
         let attempt = input.activity_info().attempt;
         let execute = next.run(input);
@@ -59,10 +55,7 @@ impl ActivityInboundInterceptor for CommitInterceptor {
             if target && self.original_worker {
                 self.restart.0.committed.notify_one();
                 self.restart.0.release_result.notified().await;
-                return Err(anyhow::anyhow!(
-                    "injected lost acknowledgement of committed journal page"
-                )
-                .into());
+                return Err(anyhow::anyhow!("injected lost reply of a committed journal pump").into());
             }
             if target && attempt > 1 {
                 self.restart
@@ -137,7 +130,7 @@ where
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires local PostgreSQL, Temporal, and python3 for the scripted ACP agent"]
-async fn replacement_worker_recovers_a_committed_page_before_envd_ack() -> anyhow::Result<()> {
+async fn replacement_worker_recovers_a_pump_whose_reply_was_lost() -> anyhow::Result<()> {
     let restart = Restart::default();
     trial(
         recovery_peer("gated-tool"),
@@ -148,7 +141,7 @@ async fn replacement_worker_recovers_a_committed_page_before_envd_ack() -> anyho
             fs::write(ctx.work.join("release-tool"), "")?;
             restart.0.committed.notified().await;
 
-            let committed = inspect_commit_before_ack(ctx).await;
+            let committed = inspect_committed_tool_result(ctx).await;
             restart.0.replace.notify_one();
             let result_cursor = committed?;
             let done = wait_for_terminal_run(api, &ctx.id, &run.id).await?;
@@ -170,7 +163,10 @@ async fn replacement_worker_recovers_a_committed_page_before_envd_ack() -> anyho
                     .iter()
                     .filter(|entry| matches!(
                         entry.kind,
-                        SessionEventKindView::ExternalInstanceStarted { .. }
+                        SessionEventKindView::ExternalAgentDiagnostic {
+                            diagnostic: api::ExternalAgentDiagnosticView::InstanceStarted,
+                            ..
+                        }
                     ))
                     .count()
                     == 1
@@ -182,51 +178,25 @@ async fn replacement_worker_recovers_a_committed_page_before_envd_ack() -> anyho
     .await
 }
 
-async fn inspect_commit_before_ack(ctx: &TrialContext) -> anyhow::Result<api::EventCursor> {
+async fn inspect_committed_tool_result(ctx: &TrialContext) -> anyhow::Result<api::EventCursor> {
     let before = history(&ctx.api, &ctx.id).await?;
-    let instance_id = before
-        .iter()
-        .find_map(|entry| match &entry.kind {
-            SessionEventKindView::ExternalInstanceStarted { instance_id } => Some(instance_id),
-            _ => None,
-        })
-        .context("missing started agent")?;
     let result_cursor = tool_result(&before)?;
     ensure!(fs::read_to_string(ctx.work.join("effects"))? == "one line\n");
-
-    let options = ConnectOptions::new(ImplementationInfo::new("worker-restart-test")?);
-    let (daemon, _) =
-        DataClient::connect_initialized(&format!("unix://{}", ctx.socket.display()), options)
-            .await?;
-    let journal = daemon
-        .read_agent(&ReadAgentParams {
-            instance_id: AgentInstanceId::new(instance_id)?,
-            after: TOOL_RESULT_SEQ - 1,
-            ack: None,
-            max_entries: 1,
-            wait_ms: 0,
-            stderr_tail_bytes: 0,
-        })
-        .await?;
-    let [AgentJournalEntry::Message { seq, data, .. }] = journal.entries.as_slice() else {
-        anyhow::bail!("envd released the tool result before the worker reported its commit")
-    };
-    let native: serde_json::Value = serde_json::from_slice(data.as_bytes())?;
-    ensure!(
-        *seq == TOOL_RESULT_SEQ
-            && native["params"]["update"]["toolCallId"] == "append"
-            && native["params"]["update"]["status"] == "completed"
-    );
-
     Ok(result_cursor)
 }
 
 fn tool_result(events: &[api::SessionEventView]) -> anyhow::Result<api::EventCursor> {
-    let mut results = events.iter().filter(|entry| matches!(&entry.kind,
-        SessionEventKindView::ExternalTranscriptItemCommitted { item }
-        if item.kind == api::ExternalTranscriptItemKindView::ToolResult && item.native_id.as_deref() == Some("append")
-            && item.status.as_deref() == Some("completed") && item.text.as_deref() == Some("applied")
-    ));
+    let mut results = events.iter().filter(|event| {
+        agent_entries(event).any(|entry| {
+            entry_kind(entry) == "toolResult"
+                && entry.provider_item_id.as_deref() == Some("append")
+                && entry
+                    .display
+                    .as_ref()
+                    .is_some_and(|step| step.status == api::ToolItemStatus::Succeeded)
+                && entry.text.as_deref() == Some("applied")
+        })
+    });
     let result = results.next().context("missing committed tool result")?;
     ensure!(results.next().is_none(), "duplicate tool result");
     Ok(result.cursor)

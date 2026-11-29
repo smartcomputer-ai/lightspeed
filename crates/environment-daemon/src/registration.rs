@@ -77,6 +77,10 @@ const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const STABLE_SESSION: Duration = Duration::from_secs(30);
 /// The id of the daemon's only request on a control connection.
 const REGISTER_ID: i64 = 1;
+/// Longest an installed upgrade waits for running agents to end before the
+/// daemon stops them and re-executes. A running turn can finish and leave
+/// its output in the journal, which the replacement still serves.
+const AGENT_UPGRADE_DEFERRAL: Duration = Duration::from_secs(10 * 60);
 
 type ControlSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 type ControlWriter = SplitSink<ControlSocket, Message>;
@@ -554,6 +558,22 @@ impl Outbound {
             installed.protocol_version,
             restart.executable.display()
         ));
+        let running = self.runtime.running_agent_count();
+        if running > 0 {
+            tracing_line(&format!(
+                "deferring the re-exec while {running} agent(s) run, for at most {} s",
+                AGENT_UPGRADE_DEFERRAL.as_secs()
+            ));
+            let settled = tokio::select! {
+                _ = self.runtime.shutdown().cancelled() => {
+                    return SessionEnd::Exit(DaemonExit::Shutdown);
+                }
+                settled = self.runtime.wait_for_agents(AGENT_UPGRADE_DEFERRAL) => settled,
+            };
+            if !settled {
+                tracing_line("agents still running after the upgrade deferral; stopping them");
+            }
+        }
         self.runtime.shutdown_agents().await;
         let error = exec_replacement(
             restart,

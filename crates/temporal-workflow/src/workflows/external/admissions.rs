@@ -1,6 +1,6 @@
 use super::*;
 use crate::AgentAdmissionFailureKind;
-use harness::{ApprovalDecision, CoreAgentCommand};
+use harness::{ApprovalDecision, CoreAgentCommand, RunSource, SubmissionId};
 
 pub(super) fn record_failure(
     s: &mut Snapshot,
@@ -17,7 +17,7 @@ pub(super) fn record_failure(
         kind: AgentAdmissionFailureKind::RejectedCommand,
         rejection,
     });
-    if s.failures.len() > 256 {
+    if s.failures.len() > MAX_RETAINED_SUMMARIES {
         s.failures.pop_front();
     }
 }
@@ -54,7 +54,7 @@ pub(super) async fn admit(
             key,
             entry,
         } if is_agent_message(&key, &entry) => {
-            if let Err(rejection) = s.check_agent_message_head(observed_head) {
+            if let Err(rejection) = s.log.check_agent_message_head(observed_head) {
                 record_failure(
                     s,
                     token.clone(),
@@ -71,12 +71,6 @@ pub(super) async fn admit(
                 vec![ExternalEvent::AgentMessageAccepted { key, entry }],
             )
             .await?;
-            s.last_agent_message = s
-                .head
-                .as_ref()
-                .expect("appended note has a head")
-                .seq
-                .as_u64();
         }
         CoreAgentCommand::RequestRun(r) => {
             let input = r.source.input();
@@ -121,7 +115,13 @@ pub(super) async fn admit(
                     return Ok(());
                 }
             }
+            if let Some(reason) = &s.log.conversation_lost {
+                let error = instance::conversation_lost_api_error(reason);
+                reject(s, r.submission_id, error);
+                return Ok(());
+            }
             let run_id = s
+                .log
                 .next_run
                 .checked_add(1)
                 .ok_or_else(|| anyhow::anyhow!("run IDs exhausted"))?;
@@ -153,15 +153,6 @@ pub(super) async fn admit(
                 }
                 return Err(error);
             }
-            s.next_run = run_id;
-            s.queued.push_back(Run {
-                id: run_id,
-                source,
-                submission: r.submission_id,
-                notify: r.notify_on_terminal,
-                prompted: false,
-                cancel_at: None,
-            });
         }
         CoreAgentCommand::RequestRunSteering {
             run_id,
@@ -188,8 +179,7 @@ pub(super) async fn admit(
             requested_by,
         } => {
             let id = run_id.as_u64();
-            if let Some(index) = s.queued.iter().position(|r| r.id == id) {
-                let run = s.queued.remove(index).unwrap();
+            if s.log.queued.iter().any(|r| r.id == id) {
                 append(
                     ctx,
                     args,
@@ -200,14 +190,13 @@ pub(super) async fn admit(
                     }],
                 )
                 .await?;
-                finish(ctx, args, s, run, Terminal::Cancelled).await?;
-            } else if let Some(run) = &mut s.active
-                && run.id == id
-                && run.cancel_at.is_none()
+                finish(ctx, args, s, id, Terminal::Cancelled).await?;
+            } else if s.active_run() == Some(id)
+                && s.progress.cancel_at.is_none()
                 && s.ending.is_none()
             {
-                let prompted = run.prompted;
-                run.cancel_at = Some(now(ctx));
+                let prompted = s.progress.prompted;
+                s.progress.cancel_at = Some(now(ctx));
                 append(
                     ctx,
                     args,
@@ -230,7 +219,7 @@ pub(super) async fn admit(
             }
         }
         CoreAgentCommand::ForceCancelRun { run_id } => {
-            if s.active.as_ref().is_some_and(|r| r.id == run_id.as_u64()) {
+            if s.active_run() == Some(run_id.as_u64()) {
                 instance::cancel_and_stop(ctx, args, s).await?;
             }
         }
@@ -239,7 +228,7 @@ pub(super) async fn admit(
             let Some(permission) = s
                 .permissions
                 .get(key)
-                .filter(|_| s.active.as_ref().is_some_and(|r| r.id == d.run_id.as_u64()))
+                .filter(|_| s.active_run() == Some(d.run_id.as_u64()))
             else {
                 reject(
                     s,
@@ -277,7 +266,7 @@ pub(super) async fn admit(
             instance::send(ctx, args, s, command, None, None).await?;
         }
         CoreAgentCommand::CloseSession { force } => {
-            if !force && (s.active.is_some() || !s.queued.is_empty()) {
+            if !force && (s.log.active.is_some() || !s.log.queued.is_empty()) {
                 reject(
                     s,
                     None,
@@ -331,7 +320,7 @@ fn one_time_option(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harness::external::acp::{AcpPermissionOption, AcpRequestId};
+    use acp::{AcpPermissionOption, AcpRequestId};
     #[test]
     fn one_time_decisions_never_select_permanent_permissions() {
         let mut p = AcpPermission {

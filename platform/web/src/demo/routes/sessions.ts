@@ -338,6 +338,40 @@ export function sessionRoutes(store: DemoStore): Hono {
     return c.json(await waitForEvents(found.session, after, Math.min(limit, 500), Math.min(waitMs, 30_000), c.req.raw.signal));
   });
 
+  /// The session follow stream. The demo produces no drafts, so each frame carries
+  /// committed events alone. Like the runtime, every connection sends a first frame.
+  app.get("/:id/sessions/:sessionId/follow", (c) => {
+    const found = lookup(c);
+    if (!found) return notFound(c, "not found in engine");
+    const after = Number(c.req.query("after") ?? 0);
+    if (!Number.isSafeInteger(after) || after < 0) return badRequest(c, "Invalid follow cursor");
+    const { session } = found;
+    // Stop when the client aborts the request or stops reading the body.
+    const stop = new AbortController();
+    const signal = AbortSignal.any([c.req.raw.signal, stop.signal]);
+    const encoder = new TextEncoder();
+    const body = new ReadableStream<Uint8Array>({
+      async start(output) {
+        let cursor = after;
+        let first = true;
+        while (!signal.aborted) {
+          const page = await waitForEvents(session, cursor, 500, first ? 0 : 25_000, signal);
+          if (signal.aborted) return;
+          const events = page.events ?? [];
+          if (events.length || first) {
+            cursor = events.at(-1)?.cursor.seq ?? cursor;
+            output.enqueue(encoder.encode(`event: session/follow/update\ndata: ${JSON.stringify({ events, through: { seq: cursor }, drafts: [] })}\n\n`));
+          } else {
+            output.enqueue(encoder.encode(": keepalive\n\n"));
+          }
+          first = false;
+        }
+      },
+      cancel() { stop.abort(); },
+    });
+    return new Response(body, { headers: { "content-type": "text/event-stream", "cache-control": "no-store" } });
+  });
+
   app.post("/:id/sessions/:sessionId/config/options", (c) => {
     const found = lookup(c);
     if (!found) return notFound(c, "not found in engine");

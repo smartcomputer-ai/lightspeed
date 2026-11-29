@@ -3,6 +3,17 @@
 version = 4
 
 [[package]]
+name = "acp"
+version = "0.1.0"
+dependencies = [
+ "harness",
+ "semver",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -172,6 +183,7 @@ dependencies = [
 name = "api-projection"
 version = "0.1.0"
 dependencies = [
+ "acp",
  "api",
  "futures-util",
  "harness",
@@ -1369,6 +1381,7 @@ dependencies = [
 name = "environment-daemon"
 version = "0.12.0"
 dependencies = [
+ "acp",
  "anyhow",
  "clap",
  "ed25519-dalek",
@@ -1998,7 +2011,6 @@ dependencies = [
  "async-trait",
  "hex",
  "schemars",
- "semver",
  "serde",
  "serde_json",
  "sha2 0.11.0",
@@ -5383,6 +5395,7 @@ dependencies = [
 name = "temporal-runtime"
 version = "0.12.0"
 dependencies = [
+ "acp",
  "anyhow",
  "api",
  "api-projection",
@@ -5447,6 +5460,7 @@ dependencies = [
 name = "temporal-workflow"
 version = "0.1.0"
 dependencies = [
+ "acp",
  "anyhow",
  "api",
  "bots",

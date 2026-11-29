@@ -74,8 +74,8 @@ async fn reconnect_imports_the_original_tool_result_after_envd_link_loss() -> an
             tokio::time::timeout(
                 Duration::from_secs(30),
                 wait_for_event(api, id, |event| {
-                    matches!(event, SessionEventKindView::ExternalTranscriptItemCommitted { item }
-                if item.kind == api::ExternalTranscriptItemKindView::ToolCall)
+                    matches!(event, SessionEventKindView::ExternalEntriesCommitted { entries }
+                        if entries.iter().any(|entry| matches!(entry.kind, api::ContextEntryKindView::ToolCall { .. })))
                 }),
             )
             .await
@@ -126,28 +126,33 @@ async fn reconnect_imports_the_original_tool_result_after_envd_link_loss() -> an
             let events = history(api, id).await?;
             let instances = events
                 .iter()
-                .filter(|e| matches!(e.kind, SessionEventKindView::ExternalInstanceStarted { .. }))
+                .filter(|e| {
+                    matches!(
+                        e.kind,
+                        SessionEventKindView::ExternalAgentDiagnostic {
+                            diagnostic: api::ExternalAgentDiagnosticView::InstanceStarted,
+                            ..
+                        }
+                    )
+                })
                 .count();
             ensure!(instances == 1, "reconnect launched another instance");
             ensure!(!events.iter().any(|e| matches!(
                 e.kind,
-                SessionEventKindView::ExternalInstanceLost { .. }
-                    | SessionEventKindView::ExternalJournalGap { .. }
+                SessionEventKindView::ExternalAgentDiagnostic {
+                    diagnostic: api::ExternalAgentDiagnosticView::InstanceLost { .. }
+                        | api::ExternalAgentDiagnosticView::JournalGap { .. },
+                    ..
+                }
             )));
             let results: Vec<_> = events
                 .iter()
-                .filter_map(|e| match &e.kind {
-                    SessionEventKindView::ExternalTranscriptItemCommitted { item }
-                        if item.kind == api::ExternalTranscriptItemKindView::ToolResult =>
-                    {
-                        Some(item)
-                    }
-                    _ => None,
-                })
+                .flat_map(agent_entries)
+                .filter(|entry| entry_kind(entry) == "toolResult")
                 .collect();
             ensure!(
                 results.len() == 1
-                    && results[0].native_id.as_deref() == Some("append")
+                    && results[0].provider_item_id.as_deref() == Some("append")
                     && results[0].text.as_deref() == Some("applied"),
                 "expected one committed tool result"
             );

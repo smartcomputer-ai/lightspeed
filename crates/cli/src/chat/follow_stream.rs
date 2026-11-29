@@ -1,17 +1,19 @@
 use std::{io, time::Duration};
 
 use anyhow::{Result, ensure};
-use api::{SessionEventsReadParams, SessionFollowNotification};
+use api::{
+    EventCursor, SessionEventsReadParams, SessionFollowNotification, SessionFollowRead,
+    SessionFollowUpdate,
+};
 use futures_util::TryStreamExt;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio_util::io::StreamReader;
 
 use crate::api_client::HttpAgentApi;
 
-/// Reads one chat connection and validates the durable cursor as events arrive.
+/// Decodes one follow connection into applicable updates.
 pub(super) struct SessionFollowStream {
     reader: std::pin::Pin<Box<dyn AsyncBufRead + Send>>,
-    cursor: u64,
 }
 
 impl SessionFollowStream {
@@ -20,50 +22,38 @@ impl SessionFollowStream {
         let bytes = response.bytes_stream().map_err(io::Error::other);
         Ok(Self {
             reader: Box::pin(BufReader::new(StreamReader::new(bytes))),
-            cursor,
         })
     }
+
+    /// The next update. An event too large for a frame is read by itself.
     pub(super) async fn next(
         &mut self,
         client: &HttpAgentApi,
         session: &str,
-    ) -> Result<Option<SessionFollowNotification>> {
-        let Some(mut frame) = next_notification(&mut self.reader).await? else {
-            return Ok(None);
-        };
-        if let SessionFollowNotification::Read { after, through } = frame {
-            ensure!(
-                after.seq == self.cursor && after.seq.checked_add(1) == Some(through.seq),
-                "session follow cursor gap"
-            );
-            let page = client
-                .read_session_events(SessionEventsReadParams {
-                    session_id: session.into(),
-                    direction: Default::default(),
-                    after: Some(after),
-                    before: None,
-                    limit: Some(1),
-                    wait_ms: None,
+    ) -> Result<Option<SessionFollowUpdate>> {
+        Ok(match next_notification(&mut self.reader).await? {
+            None => None,
+            Some(SessionFollowNotification::Update(update)) => Some(update),
+            Some(SessionFollowNotification::Read(SessionFollowRead { after, drafts })) => {
+                let page = client
+                    .read_session_events(SessionEventsReadParams {
+                        session_id: session.into(),
+                        direction: Default::default(),
+                        after: Some(after),
+                        before: None,
+                        limit: Some(1),
+                        wait_ms: None,
+                    })
+                    .await?;
+                Some(SessionFollowUpdate {
+                    events: page.events,
+                    through: EventCursor {
+                        seq: after.seq.saturating_add(1),
+                    },
+                    drafts,
                 })
-                .await?;
-            frame = SessionFollowNotification::Events {
-                events: page.events,
-                through,
-            };
-        }
-        if let SessionFollowNotification::Events { events, through } = &frame {
-            ensure!(
-                !events.is_empty()
-                    && events.last().is_some_and(|e| e.cursor.seq == through.seq)
-                    && events
-                        .iter()
-                        .enumerate()
-                        .all(|(i, e)| self.cursor.checked_add(i as u64 + 1) == Some(e.cursor.seq)),
-                "session follow cursor gap"
-            );
-            self.cursor = through.seq;
-        }
-        Ok(Some(frame))
+            }
+        })
     }
 }
 
@@ -120,17 +110,17 @@ async fn next_notification(
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn decodes_heartbeats_and_replacement_snapshot_until_stream_end() {
-        let bytes=b": heartbeat\n\nevent: session/follow/snapshot\ndata: {\"head\":{\"seq\":8},\"revision\":3,\"items\":[]}\n\nevent: session/follow/end\ndata: {}\n\n";
+    #[tokio::test(flavor = "current_thread")]
+    async fn decodes_heartbeats_and_an_update_until_stream_end() {
+        let bytes = b": heartbeat\n\nevent: session/follow/update\ndata: {\"events\":[],\"through\":{\"seq\":8},\"drafts\":[]}\n\nevent: session/follow/end\ndata: {}\n\n";
         let mut reader = BufReader::new(bytes.as_slice());
-        let Some(SessionFollowNotification::Snapshot(snapshot)) =
+        let Some(SessionFollowNotification::Update(update)) =
             next_notification(&mut reader).await.unwrap()
         else {
-            panic!("expected snapshot")
+            panic!("expected an update")
         };
-        assert_eq!(snapshot.head.seq, 8);
-        assert_eq!(snapshot.revision, 3);
+        assert_eq!(update.through.seq, 8);
+        assert!(update.events.is_empty() && update.drafts.is_empty());
         assert!(next_notification(&mut reader).await.unwrap().is_none());
     }
 }

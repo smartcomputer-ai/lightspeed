@@ -152,7 +152,7 @@ pub struct SessionOperationRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SessionOperation {
     ConfigureExternal {
-        options: BTreeMap<String, harness::external::acp::ConfigValue>,
+        options: BTreeMap<String, harness::external::ExternalConfigValue>,
         expected_revision: Option<u64>,
     },
     DiscoverExternalOptions,

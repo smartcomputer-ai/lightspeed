@@ -19,6 +19,8 @@ pub struct ToolsetConfig {
     pub web: WebToolsetConfig,
     pub concurrency: ConcurrencyToolsetConfig,
     pub agent_message: bool,
+    /// Closing a direct child follows the delegation grant itself.
+    pub agent_close: bool,
     pub environment_read: bool,
     pub environment_selection: bool,
 }
@@ -30,6 +32,7 @@ impl ToolsetConfig {
             web: WebToolsetConfig::default(),
             concurrency: ConcurrencyToolsetConfig::default(),
             agent_message: false,
+            agent_close: false,
             environment_read: false,
             environment_selection: false,
         }
@@ -491,6 +494,14 @@ pub fn register_toolset(config: &ToolsetConfig) -> ToolResult<RegisteredToolset>
                 ToolExecutionSpec::new(ToolExecutionClass::RemoteInteractive, true),
             ))?;
         }
+    }
+    if config.agent_close {
+        add(register(
+            crate::agent_close::AGENT_CLOSE_TOOL_ID,
+            BuiltinSettings::default(),
+            ToolParallelism::ParallelSafe,
+            ToolExecutionSpec::new(ToolExecutionClass::RemoteInteractive, true),
+        ))?;
     }
     if config.environment_read || config.environment_selection {
         add(register(
@@ -1024,6 +1035,24 @@ mod tests {
                 .catalog
                 .get(&ToolName::new("agent_message"))
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn agent_close_is_registered_only_with_its_own_flag() {
+        let target = target(ProviderApiKind::OpenAiResponses);
+        let mut config = ToolsetConfig::empty();
+        config.agent_message = true;
+        assert!(
+            !optional_tool_names(&present_toolset(&target, &config).unwrap())
+                .contains(&"agent_close".to_owned())
+        );
+        config.agent_close = true;
+        let toolset = present_toolset(&target, &config).unwrap();
+        assert!(optional_tool_names(&toolset).contains(&"agent_close".to_owned()));
+        assert_eq!(
+            input_schema(&toolset, "agent_close")["required"],
+            json!(["child_session_id"])
         );
     }
 

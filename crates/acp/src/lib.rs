@@ -1,22 +1,53 @@
-//! Deterministic ACP v1 stdio driver for one supervised instance. The caller
-//! persists each outbound command before sending it, scopes its operation ID
-//! to the instance, and commits driver progress with the imported journal cursor.
+//! Deterministic client side of the Agent Client Protocol (ACP) v1 over a
+//! line-framed stdio JSON-RPC 2.0 stream, for one supervised agent instance.
+//! The crate performs no I/O: callers feed it journaled frames and execute the
+//! commands and transcript operations it returns.
+//!
+//! Supported subset:
+//! - Client requests: `initialize` (advertising boolean configuration
+//!   options), `authenticate`, `session/new`, `session/load`,
+//!   `session/set_config_option`, `session/prompt` with text blocks, the
+//!   `session/cancel` notification, and the `_session/steering` extension for
+//!   active-turn input.
+//! - Agent callbacks: `session/request_permission`. Every other callback gets
+//!   a JSON-RPC "method not found" error.
+//! - Notifications: `session/update` with `agent_message_chunk`,
+//!   `agent_thought_chunk`, `user_message_chunk`, `tool_call`,
+//!   `tool_call_update` and `config_option_update`. Other updates are accepted
+//!   and ignored.
+//!
+//! [`AcpDriver`] interprets control semantics. [`TranscriptFold`] coalesces
+//! conversation updates into transcript items. [`PromptBudget`] and
+//! [`AcpCommand::encode`] assemble prompt and steering frames within a byte
+//! limit, so user input never enters driver state.
+//!
+//! The caller persists each outbound command before sending it, scopes its
+//! operation ID to the instance, and commits driver progress with the imported
+//! journal cursor.
 
+use harness::external::ExternalConfigValue;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+use std::fmt::{Display, Formatter};
 use thiserror::Error;
 
 mod config_options;
 mod inbound;
+mod prompt;
 mod steering;
+mod tool_display;
+mod transcript;
 pub use config_options::{
-    ConfigControl, ConfigOption, ConfigValue, MAX_CONFIG_BYTES, SelectChoice, SelectEntry,
+    ConfigControl, ConfigOption, MAX_CONFIG_BYTES, SelectChoice, SelectEntry,
+};
+pub use prompt::{NoteFit, PromptBudget, input_block_bytes};
+use tool_display::tool_display;
+pub use transcript::{
+    Content, FoldStep, ToolStep, TranscriptFold, TranscriptOp, tool_call_item_id,
 };
 mod projection;
-pub use projection::{
-    AcpTextChunk, AcpTextRole, AcpTranscriptPart, project_text, project_transcript_part,
-};
+pub use projection::{AcpTextChunk, AcpTextRole, project_text};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcpCommand {
@@ -37,6 +68,36 @@ pub enum AcpRequestId {
     String(String),
 }
 
+/// A client request whose failure the agent reported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AcpMethod {
+    Initialize,
+    Authenticate,
+    NewSession,
+    LoadSession,
+    SetConfigOption,
+    Prompt,
+}
+
+impl AcpMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Initialize => "initialize",
+            Self::Authenticate => "authenticate",
+            Self::NewSession => "session/new",
+            Self::LoadSession => "session/load",
+            Self::SetConfigOption => "session/set_config_option",
+            Self::Prompt => "session/prompt",
+        }
+    }
+}
+
+impl Display for AcpMethod {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpPermissionOption {
@@ -51,6 +112,25 @@ pub struct AcpPermission {
     pub tool_call_id: String,
     pub title: Option<String>,
     pub options: Vec<AcpPermissionOption>,
+}
+
+impl AcpPermission {
+    /// The offered option that allows this one call, if any.
+    pub fn allow_once(&self) -> Option<&str> {
+        self.option_of_kind("allow_once")
+    }
+
+    /// The offered option that rejects this one call, if any.
+    pub fn reject_once(&self) -> Option<&str> {
+        self.option_of_kind("reject_once")
+    }
+
+    fn option_of_kind(&self, kind: &str) -> Option<&str> {
+        self.options
+            .iter()
+            .find(|option| option.kind == kind)
+            .map(|option| option.option_id.as_str())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,8 +151,9 @@ pub enum AcpFact {
         session_id: String,
         restored: bool,
     },
-    /// The payload stays in the raw batch. Restore replay is omitted from
-    /// the live transcript; it can contain the entire retained history.
+    /// A conversation update; its content is read by [`TranscriptFold`],
+    /// not by the driver. Restore replay is omitted from the live transcript;
+    /// it can contain the entire retained history.
     Update {
         replay: bool,
     },
@@ -82,6 +163,8 @@ pub enum AcpFact {
     },
     PromptEnded {
         stop_reason: String,
+        /// The agent ended the turn because the client cancelled it.
+        cancelled: bool,
     },
     SteeringAccepted {
         request_id: u64,
@@ -91,7 +174,7 @@ pub enum AcpFact {
         reason: String,
     },
     RequestFailed {
-        method: String,
+        method: AcpMethod,
         code: i64,
         message: String,
     },
@@ -114,6 +197,10 @@ pub enum AcpError {
     Frame(String),
     #[error("ACP command sequence exhausted")]
     Exhausted,
+    #[error("only prompt and steering commands carry user input")]
+    Input,
+    #[error("invalid stored tool call snapshot: {0}")]
+    ToolSnapshot(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -135,7 +222,7 @@ enum Phase {
 }
 
 /// Serializable state contains negotiation, correlation, and pending
-/// permission facts. Conversation content remains in the native journal.
+/// permission facts. Conversation content never enters driver state.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcpDriver {
     phase: Phase,
@@ -144,11 +231,9 @@ pub struct AcpDriver {
     auth_methods: Vec<String>,
     session_id: Option<String>,
     permissions: Vec<PendingPermission>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     supports_steering: bool,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pending_steers: BTreeSet<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     config_options: Option<config_options::Catalog>,
 }
 
@@ -157,25 +242,16 @@ impl AcpDriver {
         self.session_id.as_deref()
     }
 
+    /// Advertises boolean configuration options; select options need no capability.
     pub fn initialize(&mut self) -> Result<AcpCommand, AcpError> {
-        self.initialize_with_capabilities(json!({}))
-    }
-
-    pub fn initialize_with_config_options(&mut self) -> Result<AcpCommand, AcpError> {
-        self.initialize_with_capabilities(json!({"session":{"configOptions":{"boolean":{}}}}))
-    }
-
-    fn initialize_with_capabilities(
-        &mut self,
-        capabilities: Value,
-    ) -> Result<AcpCommand, AcpError> {
         if self.phase != Phase::New {
             return Err(AcpError::Phase("initialize"));
         }
         let (id, command) = self.request(
-            "initialize",
+            AcpMethod::Initialize.as_str(),
             json!({
-                "protocolVersion": 1, "clientCapabilities": capabilities,
+                "protocolVersion": 1,
+                "clientCapabilities": {"session":{"configOptions":{"boolean":{}}}},
                 "clientInfo": {"name":"lightspeed","version":"1"}
             }),
         )?;
@@ -190,7 +266,10 @@ impl AcpDriver {
         if !self.auth_methods.iter().any(|id| id == method_id) {
             return Err(AcpError::Unsupported("authentication method"));
         }
-        let (id, command) = self.request("authenticate", json!({"methodId":method_id}))?;
+        let (id, command) = self.request(
+            AcpMethod::Authenticate.as_str(),
+            json!({"methodId":method_id}),
+        )?;
         self.phase = Phase::Authenticating(id);
         Ok(command)
     }
@@ -209,9 +288,9 @@ impl AcpDriver {
                 return Err(AcpError::Unsupported("loadSession"));
             }
             params["sessionId"] = json!(session_id);
-            self.request("session/load", params)?
+            self.request(AcpMethod::LoadSession.as_str(), params)?
         } else {
-            self.request("session/new", params)?
+            self.request(AcpMethod::NewSession.as_str(), params)?
         };
         self.session_id = restore_session_id.map(str::to_owned);
         self.phase = if restore_session_id.is_some() {
@@ -250,7 +329,7 @@ impl AcpDriver {
     pub fn set_config_option(
         &mut self,
         id: &str,
-        value: &ConfigValue,
+        value: &ExternalConfigValue,
     ) -> Result<AcpCommand, AcpError> {
         if self.phase != Phase::Ready {
             return Err(AcpError::Phase("session/set_config_option"));
@@ -262,26 +341,30 @@ impl AcpDriver {
         {
             return Err(AcpError::ConfigOption);
         }
-        let mut params = json!({"sessionId":self.session_id, "configId":id, "value":value});
-        if matches!(value, ConfigValue::Boolean(_)) {
-            params["type"] = json!("boolean");
+        let mut params = json!({"sessionId":self.session_id, "configId":id});
+        match value {
+            ExternalConfigValue::String(value) => params["value"] = json!(value),
+            ExternalConfigValue::Boolean(value) => {
+                params["value"] = json!(value);
+                params["type"] = json!("boolean");
+            }
         }
-        let (request_id, command) = self.request("session/set_config_option", params)?;
+        let (request_id, command) = self.request(AcpMethod::SetConfigOption.as_str(), params)?;
         self.phase = Phase::SettingConfig(request_id);
         Ok(command)
     }
 
-    pub fn prompt(&mut self, text: &str) -> Result<AcpCommand, AcpError> {
+    /// Start a turn. The command carries no input; the sender supplies the
+    /// text blocks through [`AcpCommand::encode`].
+    pub fn prompt(&mut self) -> Result<AcpCommand, AcpError> {
         // A steer targets the adapter's running turn. Starting the next turn
         // before the previous turn's steers settle could redirect that input.
         if self.phase != Phase::Ready || self.has_pending_steers() {
             return Err(AcpError::Phase("session/prompt"));
         }
         let (id, command) = self.request(
-            "session/prompt",
-            json!({
-                "sessionId":self.session_id, "prompt":[{"type":"text","text":text}]
-            }),
+            AcpMethod::Prompt.as_str(),
+            json!({"sessionId":self.session_id, "prompt":[]}),
         )?;
         self.phase = Phase::Prompting {
             id,

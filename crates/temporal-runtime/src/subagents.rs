@@ -901,24 +901,7 @@ impl SubagentService {
     async fn close(&self, session_id: &str) -> Result<(), AgentApiError> {
         let session_id = SessionId::try_new(session_id.to_owned())
             .map_err(|error| AgentApiError::internal(format!("invalid child id: {error}")))?;
-        match self.runtime.close_session(&session_id, true).await {
-            Ok(()) => Ok(()),
-            Err(error) if is_not_found(&error) || is_already_closed(&error) => Ok(()),
-            // Delegated authority is refused for a row that is gone, as well as
-            // for one this execution may not touch.
-            Err(error) if matches!(error.kind, api::AgentApiErrorKind::Forbidden) => {
-                match self
-                    .sessions
-                    .load_session(&session_id)
-                    .await
-                    .map_err(api_projection::map_session_store_error)?
-                {
-                    Some(_) => Err(error),
-                    None => Ok(()),
-                }
-            }
-            Err(error) => Err(error),
-        }
+        close_child(self.sessions.as_ref(), self.runtime.as_ref(), &session_id).await
     }
 
     /// For a path whose own answer matters more than the cleanup. What stays open
@@ -972,6 +955,80 @@ impl SubagentService {
         };
         Ok(truncate_utf8(text, MAX_SUBAGENT_OUTPUT_BYTES))
     }
+}
+
+/// Force-close a child and, through the same close path as a parent's
+/// close, its own descendants. A child that is already gone or closed is
+/// closed.
+async fn close_child(
+    sessions: &dyn SessionStore,
+    runtime: &dyn SubagentChildRuntime,
+    session_id: &SessionId,
+) -> Result<(), AgentApiError> {
+    match runtime.close_session(session_id, true).await {
+        Ok(()) => Ok(()),
+        Err(error) if is_not_found(&error) || is_already_closed(&error) => Ok(()),
+        // Delegated authority is refused for a row that is gone, as well as
+        // for one this caller may not touch.
+        Err(error) if matches!(error.kind, api::AgentApiErrorKind::Forbidden) => {
+            match sessions
+                .load_session(session_id)
+                .await
+                .map_err(api_projection::map_session_store_error)?
+            {
+                Some(_) => Err(error),
+                None => Ok(()),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// What a parent's request to close one of its children came to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnedChildClose {
+    Closed,
+    /// The session is missing or is not a direct child of the caller.
+    NotOwnedChild,
+    /// An assignment on the child still holds its slot; closing would end
+    /// work the parent is still waiting for.
+    AssignmentOutstanding,
+}
+
+/// Close a direct child the parent no longer needs. The same ownership test
+/// as a follow-up assignment applies, except that an already closed child is
+/// closed again, which finishes a sweep of its descendants an earlier close
+/// left incomplete.
+pub async fn close_owned_child(
+    sessions: &dyn SessionStore,
+    runtime: &dyn SubagentChildRuntime,
+    parent_session_id: &SessionId,
+    child_session_id: &SessionId,
+) -> Result<OwnedChildClose, AgentApiError> {
+    let Some(child) = sessions
+        .load_session(child_session_id)
+        .await
+        .map_err(api_projection::map_session_store_error)?
+        .filter(|child| {
+            child
+                .origin
+                .as_ref()
+                .is_some_and(|origin| &origin.parent_session_id == parent_session_id)
+        })
+    else {
+        return Ok(OwnedChildClose::NotOwnedChild);
+    };
+    // A closed child's leftover slot no longer counts, so it never blocks.
+    if child.lifecycle_status != harness::storage::SessionLifecycleStatus::Closed
+        && sessions
+            .child_has_active_assignment(child_session_id)
+            .await
+            .map_err(api_projection::map_session_store_error)?
+    {
+        return Ok(OwnedChildClose::AssignmentOutstanding);
+    }
+    close_child(sessions, runtime, child_session_id).await?;
+    Ok(OwnedChildClose::Closed)
 }
 
 /// Generic `await` argument evaluation shared by the session tool runtime.
@@ -2693,6 +2750,81 @@ mod tests {
             .await
             .expect_err("the row is there and the close was refused");
         assert_eq!(error.kind, AgentApiErrorKind::Forbidden);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_parent_closes_only_its_own_idle_children() {
+        let h = harness(FakeChildRuntime::with_profile("reviewer", 1)).await;
+        let start = reusable_start(&h, "wte:a", None, None).await;
+        let (child, _) = prepared(h.service.prepare(start, 100).await.unwrap());
+        append_lifecycle(&h.sessions, &child.session_id, vec![opened_event()]).await;
+        let parent = SessionId::new("parent");
+        let child_id = SessionId::new(child.session_id.clone());
+        let close = |caller: &SessionId, target: &SessionId| {
+            let (caller, target) = (caller.clone(), target.clone());
+            let (sessions, runtime) = (h.sessions.clone(), h.runtime.clone());
+            async move {
+                close_owned_child(sessions.as_ref(), runtime.as_ref(), &caller, &target)
+                    .await
+                    .expect("close outcome")
+            }
+        };
+
+        assert_eq!(
+            close(&parent, &child_id).await,
+            OwnedChildClose::AssignmentOutstanding
+        );
+        assert_eq!(
+            close(&child_id, &parent).await,
+            OwnedChildClose::NotOwnedChild,
+            "a child cannot close its parent"
+        );
+        assert_eq!(
+            close(&parent, &SessionId::new("agent_missing")).await,
+            OwnedChildClose::NotOwnedChild
+        );
+        assert!(h.runtime.closed.lock().unwrap().is_empty());
+
+        h.service
+            .finish_assignment("wte:a", &parent, false)
+            .await
+            .unwrap();
+        assert_eq!(close(&parent, &child_id).await, OwnedChildClose::Closed);
+        assert_eq!(
+            *h.runtime.closed.lock().unwrap(),
+            [(child.session_id.clone(), true)],
+            "the parent's close path force-closes the child and its descendants"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn closing_an_already_closed_child_succeeds_despite_a_leftover_slot() {
+        let h = harness(FakeChildRuntime::with_profile("reviewer", 1)).await;
+        let start = reusable_start(&h, "wte:a", None, None).await;
+        let (child, _) = prepared(h.service.prepare(start, 100).await.unwrap());
+        // The execution was terminated with its workflow and never released.
+        append_lifecycle(
+            &h.sessions,
+            &child.session_id,
+            vec![
+                opened_event(),
+                harness::CoreAgentEvent::Lifecycle(harness::CoreAgentLifecycleEvent::Closed),
+            ],
+        )
+        .await;
+        *h.runtime.close_error.lock().unwrap() =
+            Some(AgentApiError::rejected("session is already closed"));
+        assert_eq!(
+            close_owned_child(
+                h.sessions.as_ref(),
+                h.runtime.as_ref(),
+                &SessionId::new("parent"),
+                &SessionId::new(child.session_id.clone()),
+            )
+            .await
+            .expect("close outcome"),
+            OwnedChildClose::Closed
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

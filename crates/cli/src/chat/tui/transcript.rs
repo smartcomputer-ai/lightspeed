@@ -4,7 +4,7 @@ use ratatui::text::Line;
 use ratatui::widgets::{Paragraph, Widget, Wrap};
 
 use crate::chat::protocol::{ChatDelta, ChatEvent, ChatProgressStatus, run_stats_summary};
-use crate::chat::protocol::{ChatToolChainView, ChatTurn};
+use crate::chat::protocol::{ChatToolChainView, ChatTurn, ChatTurnStep};
 use crate::chat::tui::cell::{
     CellRenderState, ChatCell, ChatCellKind, ErrorCell, MessageCell, NoticeCell, ReasoningCell,
     RunCell, StartupHeaderCell, ToolChainCell,
@@ -64,41 +64,6 @@ impl TranscriptState {
     pub(crate) fn apply_chat_event(&mut self, event: ChatEvent) {
         match event {
             ChatEvent::LiveDrafts { items: drafts } => self.live_drafts = drafts,
-            ChatEvent::LiveDraftChanges { changes } => {
-                for change in changes {
-                    match change {
-                        api::SessionDraftChange::Put { item } => {
-                            if let Some(old) =
-                                self.live_drafts.iter_mut().find(|d| d.key == item.key)
-                            {
-                                *old = item;
-                            } else {
-                                self.live_drafts.push(item);
-                            }
-                        }
-                        api::SessionDraftChange::Remove { key } => {
-                            self.live_drafts.retain(|d| d.key != key)
-                        }
-                        api::SessionDraftChange::Append {
-                            key,
-                            text,
-                            start_offset,
-                            end_offset,
-                            ..
-                        } => {
-                            if let Some(item) = self.live_drafts.iter_mut().find(|d| d.key == key) {
-                                item.text.push_str(&text);
-                                let skip = start_offset.saturating_sub(item.start_offset) as usize;
-                                if skip > 0 && item.text.is_char_boundary(skip) {
-                                    item.text.drain(..skip);
-                                }
-                                item.start_offset = start_offset;
-                                item.end_offset = end_offset;
-                            }
-                        }
-                    }
-                }
-            }
             ChatEvent::Connected(_) => {}
             ChatEvent::SessionsListed { .. }
             | ChatEvent::SkillsListed { .. }
@@ -566,8 +531,8 @@ enum ReconstructedItem {
 
 fn draft_lines(item: &api::SessionDraftItemView, width: u16) -> Vec<Line<'static>> {
     use crate::chat::tui::cell::{assistant_message_lines, reasoning_lines};
-    // The terminal owns only its visible tail; earlier live bytes are retained
-    // for reconciliation and the complete committed item goes into history.
+    // The terminal shows only the tail of a live item; the complete committed
+    // item goes into history.
     let text = &item.text[item
         .text
         .ceil_char_boundary(item.text.len().saturating_sub(8192))..];
@@ -602,7 +567,7 @@ fn reconstructed_items(turns: Vec<ChatTurn>) -> Vec<ReconstructedItem> {
                 content: reasoning.content,
             });
         }
-        if turn.external_items.is_empty() {
+        if turn.steps.is_empty() {
             if let Some(assistant) = turn.assistant {
                 items.push(ReconstructedItem::Message {
                     id: format!("{turn_id}:assistant:{}", assistant.id),
@@ -611,38 +576,19 @@ fn reconstructed_items(turns: Vec<ChatTurn>) -> Vec<ReconstructedItem> {
                 });
             }
         } else {
-            for item in turn.external_items {
-                let id = format!("{turn_id}:external:{}", item.item_id);
-                let mut content = item.text.unwrap_or_default();
-                if item.text_truncated {
-                    content.push('…');
-                }
-                use api::ExternalTranscriptItemKindView as Kind;
-                match item.kind {
-                    Kind::Reasoning => items.push(ReconstructedItem::Reasoning { id, content }),
-                    Kind::Assistant => items.push(ReconstructedItem::Message {
-                        id,
-                        role: "assistant".into(),
-                        content,
-                    }),
-                    Kind::ToolCall | Kind::ToolResult => {
-                        let label = [item.title, item.status]
-                            .into_iter()
-                            .flatten()
-                            .collect::<Vec<_>>()
-                            .join(" · ");
-                        let content = [label, content]
-                            .into_iter()
-                            .filter(|s| !s.is_empty())
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        items.push(ReconstructedItem::Message {
-                            id,
-                            role: "tool".into(),
-                            content,
-                        });
-                    }
-                }
+            for step in turn.steps {
+                items.push(match step {
+                    ChatTurnStep::Message(message) => ReconstructedItem::Message {
+                        id: format!("{turn_id}:step:{}", message.id),
+                        role: message.role,
+                        content: message.content,
+                    },
+                    ChatTurnStep::Reasoning(reasoning) => ReconstructedItem::Reasoning {
+                        id: format!("{turn_id}:step:{}", reasoning.id),
+                        content: reasoning.content,
+                    },
+                    ChatTurnStep::Tools(chain) => ReconstructedItem::ToolChain { chain },
+                });
             }
         }
         // Only finished runs: a running total would change and re-emit
@@ -721,37 +667,29 @@ mod tests {
     #[test]
     fn sealed_external_reply_replaces_its_draft_and_enters_history_once() {
         let mut transcript = TranscriptState::new(Default::default());
-        let mut item = api::ExternalTranscriptItemView {
-            display: None,
-            duration_ms: None,
-            item_id: "reply".into(),
-            kind: api::ExternalTranscriptItemKindView::Assistant,
-            text: Some("complete reply".into()),
-            text_ref: None,
-            native_ref: None,
-            native_id: None,
-            title: None,
-            status: None,
-            text_truncated: false,
+        let reply = ChatMessageView {
+            id: "reply".into(),
+            role: "assistant".into(),
+            content: "complete reply".into(),
+            ref_: None,
         };
         transcript.apply_chat_event(ChatEvent::LiveDrafts {
             items: vec![api::SessionDraftItemView {
                 key: api::SessionDraftKey {
                     run_id: "run_1".into(),
                     turn_id: None,
-                    item_id: item.item_id.clone(),
+                    item_id: reply.id.clone(),
                     generation: "env".into(),
                 },
                 kind: api::SessionDraftKind::Assistant,
+                call_id: None,
                 text: "partial".into(),
-                start_offset: 0,
-                end_offset: 7,
             }],
         });
         assert!(transcript.drain_pending_history_lines(80).is_empty());
         assert!(transcript.desired_height(80) > 0);
         transcript.apply_chat_event(ChatEvent::LiveDrafts { items: vec![] });
-        let mut turn = ChatTurn {
+        let turn = ChatTurn {
             turn_id: "run_1".into(),
             user: None,
             assistant_reasoning: None,
@@ -759,16 +697,18 @@ mod tests {
             tool_chains: vec![],
             assistant: Some(ChatMessageView {
                 id: "fallback".into(),
-                role: "assistant".into(),
-                content: "complete reply".into(),
-                ref_: None,
+                ..reply.clone()
             }),
-            external_items: vec![item.clone()],
+            steps: vec![
+                ChatTurnStep::Reasoning(ChatReasoningView {
+                    id: "thought".into(),
+                    content: "thinking".into(),
+                    ref_: None,
+                    output_ref: None,
+                }),
+                ChatTurnStep::Message(reply),
+            ],
         };
-        item.kind = api::ExternalTranscriptItemKindView::Reasoning;
-        item.item_id = "thought".into();
-        item.text = Some("thinking".into());
-        turn.external_items.insert(0, item);
         let history = ChatEvent::TranscriptDelta(ChatDelta::ReplaceTurns {
             session_id: "s".into(),
             turns: vec![turn],
@@ -1159,7 +1099,7 @@ mod tests {
         state.apply_chat_event(ChatEvent::TranscriptDelta(ChatDelta::ReplaceTurns {
             session_id: "s-1".into(),
             turns: vec![ChatTurn {
-                external_items: vec![],
+                steps: vec![],
                 turn_id: "turn-1".into(),
                 user: None,
                 assistant_reasoning: None,
@@ -1208,7 +1148,7 @@ mod tests {
         state.apply_chat_event(ChatEvent::TranscriptDelta(ChatDelta::ReplaceTurns {
             session_id: "s-1".into(),
             turns: vec![ChatTurn {
-                external_items: vec![],
+                steps: vec![],
                 turn_id: "turn-1".into(),
                 user: None,
                 assistant_reasoning: None,
@@ -1343,7 +1283,7 @@ mod tests {
         state.apply_chat_event(ChatEvent::TranscriptDelta(ChatDelta::ReplaceTurns {
             session_id: "s-1".into(),
             turns: vec![ChatTurn {
-                external_items: vec![],
+                steps: vec![],
                 turn_id: "turn-1".into(),
                 user: None,
                 assistant_reasoning: None,
@@ -1438,7 +1378,7 @@ mod tests {
         state.apply_chat_event(ChatEvent::TranscriptDelta(ChatDelta::ReplaceTurns {
             session_id: "s-1".into(),
             turns: vec![ChatTurn {
-                external_items: vec![],
+                steps: vec![],
                 turn_id: "turn-1".into(),
                 user: None,
                 assistant_reasoning: Some(ChatReasoningView {
@@ -1505,7 +1445,7 @@ mod tests {
         state.apply_chat_event(ChatEvent::TranscriptDelta(ChatDelta::ReplaceTurns {
             session_id: "s-1".into(),
             turns: vec![ChatTurn {
-                external_items: vec![],
+                steps: vec![],
                 turn_id: "turn-1".into(),
                 user: None,
                 assistant_reasoning: None,
@@ -1526,7 +1466,7 @@ mod tests {
         state.apply_chat_event(ChatEvent::TranscriptDelta(ChatDelta::ReplaceTurns {
             session_id: "s-1".into(),
             turns: vec![ChatTurn {
-                external_items: vec![],
+                steps: vec![],
                 turn_id: "turn-1".into(),
                 user: None,
                 assistant_reasoning: None,
@@ -1647,7 +1587,7 @@ mod tests {
     fn stats_line_follows_finished_turn_only() {
         fn turn(status: api::RunStatus) -> ChatTurn {
             ChatTurn {
-                external_items: vec![],
+                steps: vec![],
                 turn_id: "run-1".into(),
                 user: None,
                 assistant_reasoning: None,

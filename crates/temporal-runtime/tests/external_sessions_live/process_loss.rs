@@ -48,33 +48,35 @@ async fn process_loss(resumable: bool) -> anyhow::Result<()> {
         let mut tools = Vec::new();
         let mut reasoning = Vec::new();
         for event in &events {
+            use api::ExternalAgentDiagnosticView as Diagnostic;
             match &event.kind {
-                SessionEventKindView::ExternalInstanceStarted { instance_id } => {
-                    generations.push(instance_id);
-                }
-                SessionEventKindView::ExternalInstanceLost { instance_id, .. } => {
-                    lost.push(instance_id);
-                }
-                SessionEventKindView::ExternalConversationBound {
-                    conversation_id,
-                    restored,
+                SessionEventKindView::ExternalAgentDiagnostic {
+                    instance_id,
+                    diagnostic: Diagnostic::InstanceStarted,
+                } => generations.push(instance_id),
+                SessionEventKindView::ExternalAgentDiagnostic {
+                    instance_id,
+                    diagnostic: Diagnostic::InstanceLost { .. },
+                } => lost.push(instance_id),
+                SessionEventKindView::ExternalAgentDiagnostic {
+                    diagnostic:
+                        Diagnostic::ConversationBound {
+                            conversation_id,
+                            restored,
+                        },
                     ..
-                } => {
-                    conversations.push((conversation_id.as_str(), *restored));
-                }
-                SessionEventKindView::ExternalTranscriptItemCommitted { item }
-                    if item.native_id.as_deref() == Some("append") =>
-                {
-                    ensure!(event.joins.run_id.as_ref() == Some(&write.id));
-                    tools.push((item.kind, item.status.as_deref(), item.text.as_deref()));
-                }
-                SessionEventKindView::ExternalTranscriptItemCommitted { item }
-                    if item.kind == api::ExternalTranscriptItemKindView::Reasoning =>
-                {
-                    ensure!(event.joins.run_id.as_ref() == Some(&write.id));
-                    reasoning.push(item.text.as_deref());
-                }
+                } => conversations.push((conversation_id.as_str(), *restored)),
                 _ => {}
+            }
+            for entry in agent_entries(event) {
+                if entry.provider_item_id.as_deref() == Some("append") {
+                    ensure!(event.joins.run_id.as_ref() == Some(&write.id));
+                    let status = entry.display.as_ref().map(|step| step.status);
+                    tools.push((entry_kind(entry), status, entry.text.as_deref()));
+                } else if entry_kind(entry) == "reasoning" {
+                    ensure!(event.joins.run_id.as_ref() == Some(&write.id));
+                    reasoning.push(entry.text.as_deref());
+                }
             }
         }
         ensure!(generations.len() == if resumable { 2 } else { 1 });
@@ -90,13 +92,13 @@ async fn process_loss(resumable: bool) -> anyhow::Result<()> {
             ensure!(reasoning == [Some(burst.as_str())]);
         }
         ensure!(conversations == expected);
-        use api::ExternalTranscriptItemKindView::{ToolCall, ToolResult};
+        use api::ToolItemStatus::{Cancelled, Running, Succeeded};
         let result = if resumable {
-            (ToolResult, Some("interrupted"), None)
+            ("toolResult", Some(Cancelled), None)
         } else {
-            (ToolResult, Some("completed"), Some("applied"))
+            ("toolResult", Some(Succeeded), Some("applied"))
         };
-        ensure!(tools == [(ToolCall, Some("in_progress"), None), result]);
+        ensure!(tools == [("toolCall", Some(Running), None), result]);
         Ok(())
     })
     .await

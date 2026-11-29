@@ -1,72 +1,32 @@
-//! Retain only visible text while the provider generates. The terminal response
-//! takes the normal adapter path, including native items, citations and usage.
-use std::{collections::BTreeMap, time::Duration};
+//! Read a streamed Responses generation. Visible text and reasoning-summary
+//! deltas go to the draft preview; the terminal response takes the normal
+//! adapter path, including native items, citations and usage.
+//!
+//! A stream that ends before its terminal event fails as a retryable stream
+//! error, the same disposition as a dropped non-streamed request, so the
+//! attempt is retried as a whole. There is no non-streaming fallback.
+use std::collections::HashMap;
 
-use harness::{
-    LlmGenerationRequest,
-    storage::{DraftBlock, DraftItemKind, DraftSource, SessionDraftStore},
-};
+use harness::storage::DraftItemKind;
 use llm_clients::{
     ApiResponse, HeaderSnapshot, LlmApiError, StreamError, openai::responses as oai,
 };
-use tokio::time::{Instant, sleep_until};
 
-const FLUSH_INTERVAL: Duration = Duration::from_millis(250);
-const FLUSH_BYTES: usize = 64 * 1024;
+use crate::draft_preview::DraftPreview;
 
-struct PendingItem {
-    kind: DraftItemKind,
-    offset: u64,
-    text: String,
-}
+/// Separates reasoning summary parts, as the committed reasoning's display
+/// text joins them.
+const SUMMARY_PART_SEPARATOR: &str = "\n";
 
 pub(super) async fn collect(
     mut stream: oai::ResponseStream,
     status: u16,
     headers: HeaderSnapshot,
-    mut store: Option<&dyn SessionDraftStore>,
-    request: &LlmGenerationRequest,
-    source: &DraftSource,
+    preview: &mut DraftPreview,
 ) -> Result<ApiResponse<oai::Response>, LlmApiError> {
-    let mut items = BTreeMap::<(u64, String), PendingItem>::new();
-    let mut pending_bytes = 0;
-    let mut deadline = Instant::now() + FLUSH_INTERVAL;
+    let mut summary_parts = HashMap::<String, u64>::new();
     loop {
-        if pending_bytes >= FLUSH_BYTES || (pending_bytes > 0 && Instant::now() >= deadline) {
-            for ((_, id), item) in &mut items {
-                let Some(writer) = store else {
-                    break;
-                };
-                if item.text.is_empty() {
-                    continue;
-                }
-                let text = std::mem::take(&mut item.text);
-                let len = text.len() as u64;
-                let block = DraftBlock {
-                    item_id: id.clone(),
-                    kind: item.kind,
-                    offset: item.offset,
-                    text,
-                };
-                if let Err(error) = writer
-                    .append_draft(&request.session_id, source, block)
-                    .await
-                {
-                    // The provider is already executing. A preview failure must
-                    // never start a second paid generation.
-                    tracing::warn!(%error, session = %request.session_id, "could not publish generation draft");
-                    store = None;
-                    break;
-                }
-                item.offset += len;
-            }
-            pending_bytes = 0;
-        }
-        let incoming = tokio::select! {
-            incoming = stream.next_event() => incoming?,
-            () = sleep_until(deadline), if pending_bytes != 0 => continue,
-        };
-        let Some(frame) = incoming else {
+        let Some(frame) = stream.next_event().await? else {
             return Err(StreamError::new(
                 "Responses stream ended before a terminal response",
                 true,
@@ -79,6 +39,13 @@ pub(super) async fn collect(
                 let message = event
                     .error
                     .and_then(|error| error.message)
+                    .or_else(|| {
+                        event
+                            .extra
+                            .get("message")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                    })
                     .unwrap_or_else(|| {
                         "Responses stream failed without a terminal response".into()
                     });
@@ -95,9 +62,6 @@ pub(super) async fn collect(
                 headers,
             });
         }
-        if store.is_none() {
-            continue;
-        }
         let kind = match event.r#type.as_str() {
             "response.output_text.delta" | "response.refusal.delta" => DraftItemKind::Assistant,
             "response.reasoning_summary_text.delta" => DraftItemKind::Reasoning,
@@ -106,21 +70,19 @@ pub(super) async fn collect(
         let (Some(id), Some(delta)) = (event.item_id, event.delta) else {
             continue;
         };
-        if delta.is_empty() {
-            continue;
+        if kind == DraftItemKind::Reasoning
+            && let Some(part) = event
+                .extra
+                .get("summary_index")
+                .and_then(serde_json::Value::as_u64)
+        {
+            match summary_parts.insert(id.clone(), part) {
+                Some(previous) if previous != part => {
+                    preview.push(&id, kind, SUMMARY_PART_SEPARATOR);
+                }
+                _ => {}
+            }
         }
-        if pending_bytes == 0 {
-            deadline = Instant::now() + FLUSH_INTERVAL;
-        }
-        pending_bytes += delta.len();
-        items
-            .entry((event.output_index.unwrap_or(0), id))
-            .or_insert_with(|| PendingItem {
-                kind,
-                offset: 0,
-                text: String::new(),
-            })
-            .text
-            .push_str(&delta);
+        preview.push(&id, kind, &delta);
     }
 }

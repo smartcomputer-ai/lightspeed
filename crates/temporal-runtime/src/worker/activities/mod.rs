@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use temporal_workflow::{
-    ACTIVITY_EXTERNAL_SESSION_IMPORT, ACTIVITY_EXTERNAL_SESSION_OPEN,
+    ACTIVITY_EXTERNAL_SESSION_OPEN, ACTIVITY_EXTERNAL_SESSION_POSITION,
+    ACTIVITY_EXTERNAL_SESSION_PUMP, ACTIVITY_EXTERNAL_SESSION_SEAL,
     ACTIVITY_EXTERNAL_SESSION_SUBMISSION_MATCHES, ACTIVITY_EXTERNAL_SESSION_TRANSPORT,
 };
 
@@ -541,24 +542,34 @@ impl WorkerActivities {
         let state = self.state_for(&ctx).await?;
         external_session::transport(&state, request).await
     }
-    #[activity(name = temporal_workflow::ACTIVITY_EXTERNAL_SESSION_COMMIT)]
-    pub async fn external_session_commit(
+    #[activity(name = ACTIVITY_EXTERNAL_SESSION_PUMP)]
+    pub async fn external_session_pump(
         self: Arc<Self>,
         ctx: ActivityContext,
-        request: temporal_workflow::ExternalCommitRequest,
-    ) -> Result<temporal_workflow::ExternalCommitResult, ActivityError> {
+        request: temporal_workflow::ExternalPumpRequest,
+    ) -> Result<temporal_workflow::ExternalPumpResult, ActivityError> {
         let state = self.state_for(&ctx).await?;
-        external_session::semantic::commit(&state, request).await
+        external_session::import::pump(&ctx, &state, request).await
     }
 
-    #[activity(name = ACTIVITY_EXTERNAL_SESSION_IMPORT)]
-    pub async fn external_session_import(
+    #[activity(name = ACTIVITY_EXTERNAL_SESSION_POSITION)]
+    pub async fn external_session_position(
         self: Arc<Self>,
         ctx: ActivityContext,
-        request: temporal_workflow::ExternalImportRequest,
-    ) -> Result<temporal_workflow::ExternalImportResult, ActivityError> {
+        request: temporal_workflow::ExternalPositionRequest,
+    ) -> Result<temporal_workflow::ExternalPumpResult, ActivityError> {
         let state = self.state_for(&ctx).await?;
-        common::cancellable(&ctx, external_session::import(&state, request)).await
+        external_session::import::position(&state, request).await
+    }
+
+    #[activity(name = ACTIVITY_EXTERNAL_SESSION_SEAL)]
+    pub async fn external_session_seal(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        request: temporal_workflow::ExternalSealRequest,
+    ) -> Result<temporal_workflow::ExternalSealResult, ActivityError> {
+        let state = self.state_for(&ctx).await?;
+        external_session::import::seal(&state, request).await
     }
     #[activity(name = "WorkflowActivities::execute_transcription")]
     pub async fn execute_transcription(

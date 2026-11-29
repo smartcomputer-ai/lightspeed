@@ -462,26 +462,28 @@ async fn session_follow(endpoint: &str, universe: Uuid, writer: &PgStore) -> any
         )
     };
     let mut follow = open(0).await?;
-    let catchup = follow.method("session/follow/events").await?;
-    assert_eq!(catchup["events"][0]["cursor"]["seq"], 1);
-    let snapshot = follow.method("session/follow/snapshot").await?;
-    assert_eq!(snapshot["head"], catchup["through"]);
-    assert_eq!(snapshot["items"].as_array().unwrap().len(), 1);
-    assert_eq!(snapshot["items"][0]["text"], "first");
-    let joins = &catchup["events"][0]["joins"];
+    // The first frame carries the catch-up events and the drafts that hold at their cursor.
+    let first = follow.method("session/follow/update").await?;
+    assert_eq!(first["events"][0]["cursor"]["seq"], 1);
+    assert_eq!(first["through"]["seq"], 1);
+    let put = &first["drafts"][0];
+    assert_eq!(first["drafts"].as_array().unwrap().len(), 1);
+    assert_eq!(put["type"], "put");
+    assert_eq!(put["item"]["text"], "first");
+    let joins = &first["events"][0]["joins"];
     assert_eq!(joins["runId"], "run_1");
     assert_eq!(joins["turnId"], "turn_2");
-    assert_eq!(snapshot["items"][0]["runId"], joins["runId"]);
-    assert_eq!(snapshot["items"][0]["turnId"], joins["turnId"]);
+    assert_eq!(put["item"]["runId"], joins["runId"]);
+    assert_eq!(put["item"]["turnId"], joins["turnId"]);
 
     writer
         .append_draft(&session_id, &source, block(5, " second"))
         .await?;
-    let delta = follow.method("session/follow/delta").await?;
-    assert_eq!(delta["fromRevision"], snapshot["revision"]);
-    assert_eq!(delta["changes"][0]["type"], "append");
-    assert_eq!(delta["changes"][0]["text"], " second");
-    assert_eq!(delta["changes"][0]["fromOffset"], 5);
+    let grown = follow.method("session/follow/update").await?;
+    assert_eq!(grown["events"], json!([]));
+    assert_eq!(grown["through"]["seq"], 1);
+    assert_eq!(grown["drafts"][0]["type"], "append");
+    assert_eq!(grown["drafts"][0]["text"], " second");
 
     drop(follow);
     // A reconnect in the middle of a long message must receive the whole prefix even when a
@@ -492,25 +494,21 @@ async fn session_follow(endpoint: &str, universe: Uuid, writer: &PgStore) -> any
         .await?;
     let expected = format!("first second{suffix}");
     let mut follow = open(1).await?;
-    let snapshot = follow.method("session/follow/snapshot").await?;
-    let first = &snapshot["items"][0];
-    let mut text = first["text"].as_str().unwrap().to_owned();
-    assert_eq!(first["startOffset"], 0);
-    assert_eq!(first["endOffset"], text.len());
+    let restored = follow.method("session/follow/update").await?;
+    assert_eq!(restored["events"], json!([]));
+    let put = &restored["drafts"][0];
+    assert_eq!(put["type"], "put");
+    let mut text = put["item"]["text"].as_str().unwrap().to_owned();
     assert!(text.starts_with("first second"));
     assert!(text.len() <= 64 * 1024);
     while text.len() < expected.len() {
-        let delta = follow.method("session/follow/delta").await?;
-        assert_eq!(delta["fromRevision"], snapshot["revision"]);
-        assert_eq!(delta["revision"], snapshot["revision"]);
-        let change = &delta["changes"][0];
+        let update = follow.method("session/follow/update").await?;
+        assert_eq!(update["through"]["seq"], 1);
+        let change = &update["drafts"][0];
         assert_eq!(change["type"], "append");
-        assert_eq!(change["fromOffset"], text.len());
-        assert_eq!(change["startOffset"], 0);
         let suffix = change["text"].as_str().unwrap();
         assert!(!suffix.is_empty() && suffix.len() <= 64 * 1024);
         text.push_str(suffix);
-        assert_eq!(change["endOffset"], text.len());
     }
     assert_eq!(text, expected);
     let head = writer.load_session(&session_id).await?.unwrap().head;
@@ -521,12 +519,12 @@ async fn session_follow(endpoint: &str, universe: Uuid, writer: &PgStore) -> any
             events: vec![stored(TurnEvent::Cancelled { run_id, turn_id })?],
         })
         .await?;
-    let committed = follow.method("session/follow/events").await?;
+    // The commit and the removal of the draft it replaces arrive in one frame.
+    let committed = follow.method("session/follow/update").await?;
     assert_eq!(committed["through"]["seq"], 2);
-    let retired = follow.method("session/follow/delta").await?;
-    assert_eq!(retired["head"], committed["through"]);
-    assert_eq!(retired["changes"][0]["type"], "remove");
-    assert_eq!(retired["changes"][0]["itemId"], "answer");
+    assert_eq!(committed["events"][0]["cursor"]["seq"], 2);
+    assert_eq!(committed["drafts"][0]["type"], "remove");
+    assert_eq!(committed["drafts"][0]["itemId"], "answer");
     assert!(
         writer
             .read_visible_draft_range(&session_id, &source, "answer", 0, 5)

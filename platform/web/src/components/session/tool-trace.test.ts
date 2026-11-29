@@ -1,7 +1,7 @@
 import { createElement } from "react";
 import { renderToStaticMarkup, renderToString } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import type { SessionEvent } from "@/api";
+import type { SessionEvent, SessionItem } from "@/api";
 import { applyEvents, emptyTranscript, type TranscriptToolCall, type TranscriptToolGroup } from "@/lib/sessions/transcript";
 import {
   ToolGroupTrace,
@@ -34,20 +34,25 @@ describe("tool trace names", () => {
 });
 
 describe("step rows", () => {
-  it("keeps an external command's display when its failed result arrives without metadata", () => {
+  it("shows an external command's failed result with its activity and duration", () => {
     const command = "cargo test --workspace --locked";
-    const committed = (
-      seq: number, item: Extract<SessionEvent["kind"], { type: "externalTranscriptItemCommitted" }>["item"],
-    ): SessionEvent => ({
+    const committed = (seq: number, entry: Omit<SessionItem, "content" | "source">): SessionEvent => ({
       sessionId: "session", cursor: { seq }, observedAtMs: seq, joins: { runId: "run" },
-      kind: { type: "externalTranscriptItemCommitted", item },
+      kind: { type: "externalEntriesCommitted", entries: [{
+        ...entry, content: { blobRef: `sha256:${entry.id}`, mime: "text/plain", providerKind: null },
+        source: { type: "externalAgent", runId: "run" },
+      }] },
+    });
+    const step = (status: "running" | "failed", durationMs?: number) => ({
+      summary: { group: "execute" as const, verb: "Run", target: command },
+      toolName: command, status, isError: status === "failed", ...(durationMs ? { durationMs } : {}),
     });
     const state = applyEvents(emptyTranscript(), [
-      committed(1, { itemId: "call", nativeId: "c1", kind: "toolCall", textTruncated: false,
-        title: command, text: '{"cwd":"/workspace"}', display: { group: "execute", verb: "Run", target: command } }),
-      committed(2, { itemId: "result", nativeId: "c1", kind: "toolResult", textTruncated: false,
-        status: "failed", durationMs: 1200, text: "exit 1" }),
-    ], "external");
+      committed(1, { id: "i-1-call", providerItemId: "c1", kind: { type: "toolCall", callId: "i-1-call", name: command },
+        text: '{"cwd":"/workspace"}', display: step("running") }),
+      committed(2, { id: "i-1-result", providerItemId: "c1", kind: { type: "toolResult", callId: "i-1-call", isError: true },
+        text: "exit 1", display: step("failed", 1200) }),
+    ]);
     const entry = state.entries[0];
     if (entry?.kind !== "tool-group") throw new Error("Expected a tool group");
     const html = render(entry);

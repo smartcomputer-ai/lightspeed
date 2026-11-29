@@ -25,9 +25,10 @@ use crate::api_client::{HttpAgentApi, api_error};
 use crate::chat::preview::compact_preview;
 use crate::chat::protocol::{
     ChatCommand, ChatConnectionInfo, ChatDelta, ChatDraftSettings, ChatErrorView, ChatEvent,
-    ChatMessageView, ChatProgressStatus, ChatRunStats, ChatRunView, ChatSessionLifecycle,
-    ChatSessionSummary, ChatSettingsView, ChatStatus, ChatToolCallDisplayView, ChatToolCallView,
-    ChatToolChainView, ChatToolDisplayGroup, ChatTurn, DEFAULT_CHAT_REASONING_EFFORT,
+    ChatMessageView, ChatProgressStatus, ChatReasoningView, ChatRunStats, ChatRunView,
+    ChatSessionLifecycle, ChatSessionSummary, ChatSettingsView, ChatStatus, ChatToolCallDisplayView,
+    ChatToolCallView, ChatToolChainView, ChatToolDisplayGroup, ChatTurn, ChatTurnStep,
+    DEFAULT_CHAT_REASONING_EFFORT,
     GATEWAY_WORLD_ID, ModelPickerPurpose, run_stats_summary, run_status, session_lifecycle,
     session_lifecycle_text,
 };
@@ -260,7 +261,8 @@ pub(crate) struct ChatSessionDriver {
     turns: Vec<ChatTurn>,
     active_tool_chains: Vec<ChatToolChainView>,
     observed_tool_chains: BTreeMap<String, Vec<ChatToolChainView>>,
-    external_items: BTreeMap<String, Vec<api::ExternalTranscriptItemView>>,
+    /// An external run's agent entries as they commit, until its run detail is read.
+    agent_entries: BTreeMap<String, Vec<ContextEntryView>>,
     /// Run lifecycle facts keyed by run sequence, fed by the event tail and
     /// reconciled against `session/read`; `/steer`, `/interrupt`, and the
     /// model lock derive the active run from this, not the transcript.
@@ -359,7 +361,7 @@ impl ChatSessionDriver {
             turns: Vec::new(),
             active_tool_chains: Vec::new(),
             observed_tool_chains: BTreeMap::new(),
-            external_items: BTreeMap::new(),
+            agent_entries: BTreeMap::new(),
             run_states: BTreeMap::new(),
             finished_turns: BTreeMap::new(),
             session_model: None,
@@ -947,11 +949,10 @@ impl ChatSessionDriver {
                 continue;
             }
             let mut turn = turn_from_summary(summary, &self.settings);
-            turn.external_items = self
-                .external_items
-                .get(&summary.id)
-                .cloned()
-                .unwrap_or_default();
+            turn.steps = agent_steps(
+                &summary.id,
+                self.agent_entries.get(&summary.id).into_iter().flatten(),
+            );
             turn.tool_chains = self
                 .observed_tool_chains
                 .get(&summary.id)
@@ -1052,7 +1053,7 @@ impl ChatSessionDriver {
                 .map_err(api_error)?;
 
             for event in &page.events {
-                self.observe_external_item(event).await;
+                self.observe_agent_entries(event);
                 needs_snapshot |= event_needs_snapshot(&event.kind);
                 saw_activity = true;
                 for update in self.chat_events_from_session_event(event) {
@@ -1074,32 +1075,16 @@ impl ChatSessionDriver {
         Ok(saw_activity)
     }
 
-    async fn observe_external_item(&mut self, event: &SessionEventView) {
-        if let SessionEventKindView::ExternalTranscriptItemCommitted { item } = &event.kind
+    /// Collect an external run's agent entries. Its input renders from the
+    /// run summary, so input entries are not kept.
+    fn observe_agent_entries(&mut self, event: &SessionEventView) {
+        if let SessionEventKindView::ExternalEntriesCommitted { entries } = &event.kind
             && let Some(run) = &event.joins.run_id
         {
-            let mut item = item.clone();
-            if item.text_truncated
-                && let Some(blob_ref) = &item.text_ref
-            {
-                // The event carries a bounded preview. A reader with blob access
-                // can replace it with the complete immutable text on commit.
-                if let Ok(bytes) = self
-                    .api
-                    .read_blob(api::BlobReadParams {
-                        blob_ref: blob_ref.clone(),
-                    })
-                    .await
-                    && let Ok(text) = String::from_utf8(bytes)
-                {
-                    item.text = Some(text);
-                    item.text_truncated = false;
-                }
-            }
-            self.external_items
+            self.agent_entries
                 .entry(run.clone())
                 .or_default()
-                .push(item);
+                .extend(entries.iter().filter(|e| is_agent_entry(e)).cloned());
             self.finished_turns.remove(run);
         }
     }
@@ -1108,8 +1093,54 @@ impl ChatSessionDriver {
         let mut events = Vec::new();
         match &event.kind {
             SessionEventKindView::ExternalAgentMessageAccepted { .. }
-            | SessionEventKindView::ExternalCommandDispatched { .. } => {
+            | SessionEventKindView::ExternalAgentDiagnostic { .. } => {
                 events.extend(external_agent_notice(event));
+            }
+            SessionEventKindView::ExternalConversationLost { reason } => {
+                events.push(self.notice_event(
+                    "conversation-lost",
+                    format!(
+                        "the agent's conversation is lost, so this session cannot run again: {reason}"
+                    ),
+                ));
+            }
+            SessionEventKindView::ExternalEntriesCommitted { entries } => {
+                // A tool step stays the active tool cell until it is terminal,
+                // as a native tool batch does.
+                if let Some(run_id) = &event.joins.run_id
+                    && let Some((call_id, result)) =
+                        entries.iter().rev().find_map(|entry| match &entry.kind {
+                            ContextEntryKindView::ToolCall { call_id, .. } => {
+                                Some((call_id, false))
+                            }
+                            ContextEntryKindView::ToolResult { call_id, .. } => {
+                                Some((call_id, true))
+                            }
+                            _ => None,
+                        })
+                    && let Some(chain) = agent_steps(
+                        run_id,
+                        self.agent_entries.get(run_id).into_iter().flatten(),
+                    )
+                    .into_iter()
+                    .find_map(|step| match step {
+                        ChatTurnStep::Tools(chain) if chain.id == agent_chain_id(run_id, call_id) => {
+                            Some(chain)
+                        }
+                        _ => None,
+                    })
+                {
+                    self.active_tool_chains = vec![chain.clone()];
+                    events.push(ChatEvent::ToolChainsChanged {
+                        session_id: event.session_id.clone(),
+                        chains: vec![chain],
+                    });
+                    events.push(self.status_event(if result {
+                        "tool result received"
+                    } else {
+                        "running tools"
+                    }));
+                }
             }
             SessionEventKindView::RunAccepted { run_id, .. } => {
                 events.push(ChatEvent::RunChanged(self.run_view_from_status(
@@ -1266,14 +1297,6 @@ impl ChatSessionDriver {
             | SessionEventKindView::ToolBatchUnparked { .. }
             | SessionEventKindView::ActiveEnvironmentChanged { .. }
             | SessionEventKindView::ExternalSessionOpened { .. }
-            | SessionEventKindView::ExternalTranscriptItemCommitted { .. }
-            | SessionEventKindView::ExternalUpdatesImported { .. }
-            | SessionEventKindView::ExternalInstanceStarted { .. }
-            | SessionEventKindView::ExternalInstanceStopped { .. }
-            | SessionEventKindView::ExternalInstanceLost { .. }
-            | SessionEventKindView::ExternalCapabilitiesNegotiated { .. }
-            | SessionEventKindView::ExternalConversationBound { .. }
-            | SessionEventKindView::ExternalJournalGap { .. }
             | SessionEventKindView::CodeToolProgress { .. } => {}
         }
         events
@@ -1401,7 +1424,7 @@ impl ChatSessionDriver {
                 .await
                 .map_err(api_error)?;
             for event in &page.events {
-                self.observe_external_item(event).await;
+                self.observe_agent_entries(event);
                 notices.extend(external_agent_notice(event));
                 if let SessionEventKindView::ExternalSessionOpened {
                     environment_id,
@@ -1454,7 +1477,7 @@ impl ChatSessionDriver {
         self.observed_failures.clear();
         self.active_tool_chains.clear();
         self.observed_tool_chains.clear();
-        self.external_items.clear();
+        self.agent_entries.clear();
         self.run_states.clear();
         let mut events = vec![ChatEvent::HistoryReset { session_id }];
         events.extend(self.refresh().await?);
@@ -1499,7 +1522,7 @@ impl ChatSessionDriver {
         self.observed_failures.clear();
         self.active_tool_chains.clear();
         self.observed_tool_chains.clear();
-        self.external_items.clear();
+        self.agent_entries.clear();
         self.run_states.clear();
         let mut events = vec![ChatEvent::HistoryReset { session_id }];
         events.extend(self.refresh().await?);
@@ -1748,7 +1771,7 @@ fn turn_from_summary(summary: &api::RunSummaryView, settings: &ChatDraftSettings
         _ => None,
     };
     ChatTurn {
-        external_items: vec![],
+        steps: vec![],
         turn_id: summary.id.clone(),
         user: preview.clone().map(|content| ChatMessageView {
             id: format!("{}:input:0", summary.id),
@@ -1800,14 +1823,128 @@ fn apply_run_detail(turn: &mut ChatTurn, run: &api::RunView) {
             })
         });
     turn.tool_chains = project_tool_chains(run);
+    if run.entries.iter().any(is_agent_entry) {
+        turn.steps = agent_steps(&run.id, &run.entries);
+    }
     if let Some(view) = turn.run.as_mut() {
         let stats = &mut view.stats;
         stats.usage = run.usage.clone().or(stats.usage.take());
         stats.duration_ms =
             run_duration_ms(run.started_at_ms, run.finished_at_ms).or(stats.duration_ms);
         // A long run's chains are only its latest ones, which is no count of its calls.
-        stats.tool_calls = (!run.earlier_events_omitted)
-            .then(|| turn.tool_chains.iter().map(|chain| chain.calls.len()).sum());
+        let step_chains = turn.steps.iter().filter_map(|step| match step {
+            ChatTurnStep::Tools(chain) => Some(chain),
+            _ => None,
+        });
+        stats.tool_calls = (!run.earlier_events_omitted).then(|| {
+            turn.tool_chains
+                .iter()
+                .chain(step_chains)
+                .map(|chain| chain.calls.len())
+                .sum()
+        });
+    }
+}
+
+/// Whether an entry is an external agent's own output, which external runs
+/// render step by step.
+fn is_agent_entry(entry: &ContextEntryView) -> bool {
+    matches!(
+        entry.source,
+        Some(api::ContextEntrySourceView::ExternalAgent { .. })
+    )
+}
+
+fn agent_chain_id(run_id: &str, call_id: &str) -> String {
+    format!("{run_id}:agent:{call_id}")
+}
+
+/// An external run's agent entries as turn steps, in commit order. A tool
+/// result joins its call's step; one without a visible call becomes its own.
+fn agent_steps<'a>(
+    run_id: &str,
+    entries: impl IntoIterator<Item = &'a ContextEntryView>,
+) -> Vec<ChatTurnStep> {
+    let mut steps = Vec::new();
+    for entry in entries.into_iter().filter(|entry| is_agent_entry(entry)) {
+        let content = || entry.text.clone().or_else(|| entry.preview.clone());
+        match (&entry.kind, &entry.display) {
+            (
+                ContextEntryKindView::Message {
+                    role: ContextMessageRoleView::Assistant,
+                },
+                _,
+            ) => steps.push(ChatTurnStep::Message(ChatMessageView {
+                id: entry.id.clone(),
+                role: "assistant".into(),
+                content: content().unwrap_or_default(),
+                ref_: None,
+            })),
+            (ContextEntryKindView::ReasoningState, _) => {
+                steps.push(ChatTurnStep::Reasoning(ChatReasoningView {
+                    id: entry.id.clone(),
+                    content: content().unwrap_or_default(),
+                    ref_: None,
+                    output_ref: None,
+                }))
+            }
+            (ContextEntryKindView::ToolCall { call_id, .. }, Some(display)) => {
+                let mut call = agent_tool_call(call_id, display);
+                call.arguments_preview = content().map(|text| preview(&text));
+                steps.push(ChatTurnStep::Tools(single_call_chain(
+                    agent_chain_id(run_id, call_id),
+                    call,
+                )));
+            }
+            (ContextEntryKindView::ToolResult { call_id, .. }, Some(display)) => {
+                let id = agent_chain_id(run_id, call_id);
+                let mut result = agent_tool_call(call_id, display);
+                result.result_preview = content().map(|text| preview(&text));
+                result.error = display.is_error.then(content).flatten();
+                let pending = steps.iter_mut().rev().find_map(|step| match step {
+                    ChatTurnStep::Tools(chain) if chain.id == id => Some(chain),
+                    _ => None,
+                });
+                match pending {
+                    Some(chain) => {
+                        let arguments = chain.calls[0].arguments_preview.take();
+                        result.arguments_preview = arguments;
+                        *chain = single_call_chain(id, result);
+                    }
+                    None => steps.push(ChatTurnStep::Tools(single_call_chain(id, result))),
+                }
+            }
+            _ => {}
+        }
+    }
+    steps
+}
+
+fn agent_tool_call(call_id: &str, display: &api::ProviderContextDisplayView) -> ChatToolCallView {
+    ChatToolCallView {
+        id: call_id.to_owned(),
+        tool_id: None,
+        tool_name: display.tool_name.clone(),
+        status: tool_status(display.status),
+        group_index: Some(1),
+        parallel_safe: None,
+        resource_key: None,
+        arguments_preview: None,
+        result_preview: None,
+        error: None,
+        display: Some(tool_display_from_api(&display.summary)),
+    }
+}
+
+fn single_call_chain(id: String, call: ChatToolCallView) -> ChatToolChainView {
+    let calls = vec![call];
+    ChatToolChainView {
+        id,
+        title: "tools 1 calls".to_owned(),
+        status: calls[0].status,
+        reasoning: None,
+        summary: tool_activity_summary(&calls).or_else(|| Some("tools".into())),
+        calls,
     }
 }
 
@@ -1818,6 +1955,16 @@ fn apply_run_failure(turn: &mut ChatTurn, run: &api::RunView) {
         return;
     };
     let reason = run_failure_message(failure.kind, &failure.message);
+    if !turn.steps.is_empty() {
+        // Steps render in place of the reply, so the reason is a step of its own.
+        turn.steps.push(ChatTurnStep::Message(ChatMessageView {
+            id: format!("{}:failure", run.id),
+            role: "assistant".into(),
+            content: reason,
+            ref_: None,
+        }));
+        return;
+    }
     match turn.assistant.as_mut() {
         Some(assistant) => {
             assistant.content.push_str("\n\n");
@@ -1919,8 +2066,12 @@ fn external_agent_notice(event: &SessionEventView) -> Option<ChatEvent> {
             entry.text.as_ref().or(entry.preview.as_ref())?,
             Some(entry.content.blob_ref.clone()),
         ),
-        SessionEventKindView::ExternalCommandDispatched {
-            agent_message_warning: Some(text),
+        SessionEventKindView::ExternalAgentDiagnostic {
+            diagnostic:
+                api::ExternalAgentDiagnosticView::CommandDispatched {
+                    agent_message_warning: Some(text),
+                    ..
+                },
             ..
         } => (text, None),
         _ => return None,
@@ -1939,7 +2090,7 @@ fn external_agent_notice(event: &SessionEventView) -> Option<ChatEvent> {
 fn event_needs_snapshot(kind: &SessionEventKindView) -> bool {
     matches!(
         kind,
-        SessionEventKindView::ExternalTranscriptItemCommitted { .. }
+        SessionEventKindView::ExternalEntriesCommitted { .. }
             | SessionEventKindView::ContextEntriesApplied { .. }
             | SessionEventKindView::ContextEntriesRemoved { .. }
             | SessionEventKindView::ContextEntriesReplaced { .. }
@@ -2340,8 +2491,7 @@ fn print_event(event: &ChatEvent, show_stats: bool) -> Result<()> {
             }
         }
         ChatEvent::TranscriptDelta(ChatDelta::AppendMessage { .. })
-        | ChatEvent::LiveDrafts { .. }
-        | ChatEvent::LiveDraftChanges { .. } => {}
+        | ChatEvent::LiveDrafts { .. } => {}
         ChatEvent::RunChanged(run) => {
             println!("run {} {}", run.id, progress_label(run.status));
         }
@@ -2423,6 +2573,9 @@ fn run_failure_message(kind: api::RunFailureKindView, message: &str) -> String {
         api::RunFailureKindView::ContentFiltered => {
             format!("The provider refused the response: {message}")
         }
+        api::RunFailureKindView::ConversationLost => {
+            format!("The agent's conversation is lost: {message}")
+        }
         _ => message.to_owned(),
     }
 }
@@ -2488,7 +2641,7 @@ mod tests {
             turns: Vec::new(),
             active_tool_chains: Vec::new(),
             observed_tool_chains: BTreeMap::new(),
-            external_items: BTreeMap::new(),
+            agent_entries: BTreeMap::new(),
             run_states: BTreeMap::new(),
             finished_turns: BTreeMap::new(),
             session_model: None,
@@ -2883,21 +3036,58 @@ mod tests {
     }
 
     #[test]
-    fn external_run_shows_projected_output_without_core_context_entries() {
+    fn external_run_renders_its_agent_entries_as_steps_with_joined_tool_calls() {
         let summary: api::RunSummaryView = serde_json::from_value(serde_json::json!({
             "id": "run_1", "status": "completed", "acceptedAtMs": 0,
             "source": {"type": "input", "preview": "hello"}
         }))
         .unwrap();
+        let agent = serde_json::json!({"type": "externalAgent", "runId": "run_1"});
+        let step = |status: &str| {
+            serde_json::json!({
+                "summary": {"group": "execute", "verb": "Run", "target": "ls"},
+                "toolName": "List files", "status": status
+            })
+        };
         let run: api::RunView = serde_json::from_value(serde_json::json!({
             "id": "run_1", "status": "completed",
             "source": {"type": "input", "items": [{"type": "text", "text": "hello"}]},
-            "entries": [], "outputText": "hello from the agent"
+            "entries": [
+                {"id": "item_2_0", "kind": {"type": "message", "role": "user"},
+                 "content": {"blobRef": "in"}, "text": "hello",
+                 "source": {"type": "runInput", "runId": "run_1", "inputIndex": 0}},
+                {"id": "i-3-text", "kind": {"type": "reasoningState"},
+                 "content": {"blobRef": "r"}, "text": "looking", "source": agent},
+                {"id": "i-4-call", "kind": {"type": "toolCall", "callId": "i-4-call", "name": "List files"},
+                 "content": {"blobRef": "a"}, "text": "{\"command\":\"ls\"}",
+                 "display": step("requested"), "source": agent},
+                {"id": "i-4-result", "kind": {"type": "toolResult", "callId": "i-4-call", "isError": false},
+                 "content": {"blobRef": "o"}, "text": "src", "display": step("succeeded"), "source": agent},
+                {"id": "i-6-text", "kind": {"type": "message", "role": "assistant"},
+                 "content": {"blobRef": "m"}, "text": "hello from the agent", "source": agent}
+            ],
+            "outputText": "hello from the agent"
         }))
         .unwrap();
         let mut turn = turn_from_summary(&summary, &ChatDraftSettings::default());
         apply_run_detail(&mut turn, &run);
         assert_eq!(turn.assistant.unwrap().content, "hello from the agent");
+        let [
+            ChatTurnStep::Reasoning(reasoning),
+            ChatTurnStep::Tools(chain),
+            ChatTurnStep::Message(reply),
+        ] = turn.steps.as_slice()
+        else {
+            panic!("expected reasoning, one tool step and the reply: {:?}", turn.steps)
+        };
+        assert_eq!(reasoning.content, "looking");
+        assert_eq!(reply.content, "hello from the agent");
+        assert_eq!(chain.status, ChatProgressStatus::Succeeded);
+        let call = &chain.calls[0];
+        assert_eq!(call.tool_name, "List files");
+        assert!(call.arguments_preview.as_deref().unwrap().contains("ls"));
+        assert_eq!(call.result_preview.as_deref(), Some("src"));
+        assert_eq!(turn.run.unwrap().stats.tool_calls, Some(1));
         assert_eq!(
             super::super::protocol::approval_subject_text(
                 &api::ApprovalSubjectView::ExternalAgent {
@@ -3107,6 +3297,7 @@ mod tests {
                     arguments: Some(r#"{"data":"simba"}"#.into()),
                     output: Some("Echoing your input: simba".into()),
                     error: None,
+                    duration_ms: None,
                 }),
                 citations: Vec::new(),
                 source: None,
@@ -3533,14 +3724,17 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn interactive_chat_receives_follow_draft_suffixes_without_polling() {
-        let snapshot = serde_json::json!({"head":{"seq":0},"revision":1,"items":[
-            {"runId":"run_1","generation":"instance","itemId":"reply","kind":"assistant","text":"a","startOffset":0,"endOffset":1}
-        ]});
-        let delta = serde_json::json!({"head":{"seq":0},"fromRevision":1,"revision":2,"changes":[
-            {"type":"append","runId":"run_1","generation":"instance","itemId":"reply","fromOffset":1,"startOffset":0,"endOffset":2,"text":"b"}
-        ]});
+        let key = serde_json::json!({"runId":"run_1","generation":"instance","itemId":"reply"});
+        let mut item = key.clone();
+        item["kind"] = "assistant".into();
+        item["text"] = "a".into();
+        let mut append = key;
+        append["type"] = "append".into();
+        append["text"] = "b".into();
+        let put = serde_json::json!({"events":[],"through":{"seq":0},"drafts":[{"type":"put","item":item}]});
+        let grow = serde_json::json!({"events":[],"through":{"seq":0},"drafts":[append]});
         let wire = format!(
-            "event: session/follow/snapshot\ndata: {snapshot}\n\nevent: session/follow/delta\ndata: {delta}\n\n"
+            "event: session/follow/update\ndata: {put}\n\nevent: session/follow/update\ndata: {grow}\n\n"
         );
         let (endpoint, server) = mock_api(vec![(
             "session/events/follow",
@@ -3564,7 +3758,7 @@ mod tests {
             matches!(&received[0],ChatEvent::LiveDrafts{items} if items.len()==1 && items[0].text=="a")
         );
         assert!(
-            matches!(&received[1],ChatEvent::LiveDraftChanges{changes} if matches!(&changes[..],[api::SessionDraftChange::Append{text,..}] if text=="b"))
+            matches!(&received[1],ChatEvent::LiveDrafts{items} if items.len()==1 && items[0].text=="ab")
         );
         assert_eq!(server.await.unwrap().len(), 1);
     }
@@ -3608,10 +3802,12 @@ mod tests {
         assert!(message.content.contains("agent reviewer"));
         assert_eq!(message.ref_.as_deref(), Some("note-ref"));
         let dispatch = |warning| {
-            tool_event(SessionEventKindView::ExternalCommandDispatched {
+            tool_event(SessionEventKindView::ExternalAgentDiagnostic {
                 instance_id: "reviewer".into(),
-                operation_id: "prompt".into(),
-                agent_message_warning: warning,
+                diagnostic: api::ExternalAgentDiagnosticView::CommandDispatched {
+                    operation_id: "prompt".into(),
+                    agent_message_warning: warning,
+                },
             })
         };
         assert!(external_agent_notice(&dispatch(None)).is_none());

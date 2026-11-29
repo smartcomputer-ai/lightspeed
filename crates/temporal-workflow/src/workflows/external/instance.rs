@@ -1,14 +1,15 @@
 use super::*;
 use crate::{
-    ExternalImportRequest, ExternalTransportOperation as Operation, ExternalTransportRequest,
+    ExternalPositionRequest, ExternalPumpRequest, ExternalPumpResult, ExternalSealRequest,
+    ExternalTransportOperation as Operation, ExternalTransportRequest,
 };
-use harness::external::{
-    ExternalInteractionOption,
-    acp::{AcpCommand, AcpFact},
-};
+use acp::{AcpCommand, AcpFact, AcpMethod};
+use harness::{RunSource, external::ExternalInteractionOption};
 use sha2::{Digest, Sha256};
 use std::fmt::{Display, Formatter};
 
+/// The agent process can no longer be driven, or a command's outcome is
+/// unknown. The controller fences the process and ends the active run.
 #[derive(Debug)]
 pub(super) struct GenerationError(String);
 impl Display for GenerationError {
@@ -21,32 +22,102 @@ pub(super) fn generation_error(e: impl Display) -> anyhow::Error {
     GenerationError(e.to_string()).into()
 }
 
+/// The agent's recorded conversation cannot be loaded again. Final: the run
+/// fails with this reason and later runs are refused with it.
+#[derive(Debug)]
+pub(super) struct ConversationLostError(String);
+impl Display for ConversationLostError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for ConversationLostError {}
+fn conversation_lost_error(reason: impl Display) -> anyhow::Error {
+    ConversationLostError(reason.to_string()).into()
+}
+
+pub(super) fn conversation_lost_api_error(reason: &str) -> api::AgentApiError {
+    api::AgentApiError::new(api::AgentApiErrorKind::ConversationLost, reason)
+}
+
+const RESTART_REASON: &str = "the session's controller restarted; the outcome of the agent's turn is unknown";
+const IDLE_STOP_REASON: &str =
+    "the agent cannot load its conversation again and its idle process was stopped";
+const ENDED_REASON: &str = "the agent cannot load its conversation again and its process ended";
+const NO_LOAD_REASON: &str = "the agent no longer advertises conversation loading";
+
+async fn transport_to(
+    ctx: &Context,
+    args: &ExternalSessionArgs,
+    instance_id: &str,
+    operation: Operation,
+) -> anyhow::Result<()> {
+    let request = ExternalTransportRequest {
+        environment_id: args.environment_id.clone(),
+        instance_id: instance_id.to_owned(),
+        operation,
+    };
+    ctx.execute_activity(
+        WorkflowActivities::external_session_transport,
+        request,
+        crate::external_environment_activity_options(),
+    )
+    .await
+    .map_err(|e| generation_error(super::super::session::activity_failure_message(&e)))
+}
+
 async fn transport(
     ctx: &Context,
     args: &ExternalSessionArgs,
     s: &Snapshot,
     operation: Operation,
 ) -> anyhow::Result<()> {
-    let retry = if matches!(operation, Operation::Stop | Operation::Ack { .. }) {
-        crate::activity_options()
-    } else {
-        crate::recovery_poll_activity_options()
-    };
-    let request = ExternalTransportRequest {
-        environment_id: args.environment_id.clone(),
-        instance_id: s
-            .instance
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("missing live agent instance"))?,
-        operation,
-    };
-    ctx.execute_activity(
-        WorkflowActivities::external_session_transport,
-        request,
-        retry,
-    )
-    .await
-    .map_err(|e| generation_error(super::super::session::activity_failure_message(&e)))
+    let instance_id = s
+        .log
+        .live_instance()
+        .ok_or_else(|| generation_error("missing live agent instance"))?
+        .to_owned();
+    transport_to(ctx, args, &instance_id, operation).await
+}
+
+/// Continue a controller started for a session with history. It never resumes
+/// the agent's own turn: an in-flight run ends interrupted and a possibly live
+/// process is stopped by its recorded id. The next run starts a fresh process
+/// that loads the recorded conversation.
+pub(super) async fn recover(
+    ctx: &Context,
+    args: &ExternalSessionArgs,
+    s: &mut Snapshot,
+) -> anyhow::Result<()> {
+    if s.log.closed {
+        return Ok(());
+    }
+    if let Some(instance) = s.log.instance.clone() {
+        // The import may be ahead of anything the log shows.
+        let position = position(ctx, args, &instance.id, 0).await?;
+        s.cursor = position.cursor;
+        s.log.head = position.head;
+        if let Some(run) = s.active_run() {
+            s.semantic = Some(SemanticRun {
+                run_id: run,
+                instance_id: instance.id,
+            });
+        }
+    }
+    retire(ctx, args, s).await?;
+    if let Some(run) = s.active_run() {
+        let events = s
+            .log
+            .pending_interactions_of(run)
+            .map(|id| ExternalEvent::InteractionExpired {
+                run_id: run,
+                interaction_id: id.to_owned(),
+            })
+            .collect();
+        append(ctx, args, s, events).await?;
+        finish(ctx, args, s, run, Terminal::Interrupted(RESTART_REASON.into())).await?;
+    }
+    Ok(())
 }
 
 pub(super) async fn begin(
@@ -54,47 +125,77 @@ pub(super) async fn begin(
     args: &ExternalSessionArgs,
     s: &mut Snapshot,
 ) -> anyhow::Result<()> {
-    if s.instance.is_some() {
-        return config::ready(ctx, args, s).await;
+    if let Some(reason) = &s.log.conversation_lost {
+        return Err(conversation_lost_error(reason));
     }
-    if s.conversation.is_some() && !s.can_restore {
-        return Err(generation_error(
-            "external agent cannot restore the lost conversation",
-        ));
+    let mut stop_abandoned = true;
+    if s.log.live_instance().is_some() {
+        // An idle process is not polled. Find out whether it is still there
+        // before handing it the next prompt.
+        match probe(ctx, args, s).await {
+            Ok(()) if s.log.live_instance().is_some() => return config::ready(ctx, args, s).await,
+            Ok(()) => {}
+            Err(error) if error.is::<GenerationError>() => {
+                s.warning = Some(error.to_string());
+                abandon(ctx, args, s, error.to_string()).await?;
+                retire(ctx, args, s).await?;
+                stop_abandoned = false;
+            }
+            Err(error) => return Err(error),
+        }
     }
-    s.generation = s
+    if s.log.conversation.is_some() && !s.log.can_restore {
+        return Err(conversation_lost_error(ENDED_REASON));
+    }
+    if stop_abandoned && let Some(abandoned) = s.log.instance.clone() {
+        // A process given up on may still run. Stop it by its recorded id
+        // before launching its successor; failing that, the environment's
+        // read lease stops it.
+        match transport_to(ctx, args, &abandoned.id, Operation::Stop).await {
+            Ok(()) => {
+                append(
+                    ctx,
+                    args,
+                    s,
+                    vec![ExternalEvent::InstanceStopped {
+                        instance_id: abandoned.id,
+                    }],
+                )
+                .await?;
+            }
+            Err(error) => s.warning = Some(error.to_string()),
+        }
+    }
+    let generation = s
+        .log
         .generation
         .checked_add(1)
         .ok_or_else(|| anyhow::anyhow!("agent generations exhausted"))?;
     let digest = hex::encode(Sha256::digest(ctx.workflow_id().as_bytes()));
-    let instance_id = format!("ls-{digest}-{}", s.generation);
-    s.instance = Some(instance_id.clone());
-    s.cursor = 0;
-    s.restoring = false;
-    s.driver = AcpDriver::default();
-    transport(
-        ctx,
-        args,
-        s,
-        Operation::Start {
-            agent_id: args.agent_id.clone(),
-            cwd: s.cwd.clone(),
-        },
-    )
-    .await?;
+    let instance_id = format!("ls-{digest}-{generation}");
     append(
         ctx,
         args,
         s,
-        vec![ExternalEvent::InstanceStarted { instance_id }],
+        vec![ExternalEvent::InstanceStarted {
+            instance_id: instance_id.clone(),
+        }],
     )
     .await?;
-    let command = if ctx.patched("external-session-config-options") {
-        s.driver.initialize_with_config_options()
-    } else {
-        s.driver.initialize()
-    }
-    .map_err(generation_error)?;
+    s.cursor = 0;
+    s.restoring = false;
+    s.driver = AcpDriver::default();
+    transport_to(
+        ctx,
+        args,
+        &instance_id,
+        Operation::Start {
+            agent_id: args.agent_id.clone(),
+            cwd: s.cwd().to_owned(),
+        },
+    )
+    .await?;
+    let command = s.driver.initialize().map_err(generation_error)?;
     send(ctx, args, s, command, None, None).await
 }
 
@@ -106,27 +207,26 @@ pub(super) async fn send(
     prompt: Option<RunSource>,
     agent_messages: Option<harness::external::ExternalAgentMessageDispatch>,
 ) -> anyhow::Result<()> {
-    let through = agent_messages.as_ref().map(|notes| notes.through);
+    let instance_id = s
+        .log
+        .live_instance()
+        .ok_or_else(|| generation_error("command has no external generation"))?
+        .to_owned();
+    // The dispatch records the notes it carries before the send. A pipe
+    // failure can leave execution uncertain, and a later run must not blindly
+    // replay notes from an attempted prompt into the same restored conversation.
     append(
         ctx,
         args,
         s,
         vec![ExternalEvent::CommandDispatched {
-            run_id: s.active.as_ref().map(|r| r.id),
+            run_id: s.active_run(),
             operation_id: command.operation_id.clone(),
             agent_messages,
-            instance_id: s
-                .instance
-                .clone()
-                .ok_or_else(|| anyhow::anyhow!("command has no external generation"))?,
+            instance_id,
         }],
     )
     .await?;
-    // A pipe failure can leave execution uncertain. A later run must not blindly replay
-    // notes from an attempted prompt into the same restored harness conversation.
-    if let Some(through) = through {
-        s.dispatched_agent_message = through;
-    }
     transport(ctx, args, s, Operation::Send { command, prompt }).await
 }
 
@@ -136,18 +236,19 @@ pub(super) async fn prompt(
     s: &mut Snapshot,
 ) -> anyhow::Result<()> {
     let run = s
+        .log
         .active
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("external prompt without an active run"))?;
     let mut source = run.source.clone();
-    let command = s.driver.prompt("").map_err(generation_error)?;
+    let command = s.driver.prompt().map_err(generation_error)?;
     let mut dispatch = None;
-    if s.last_agent_message > s.dispatched_agent_message {
+    if s.log.last_agent_message > s.log.dispatched_agent_message {
         let request = crate::ExternalPromptNotesRequest {
             session_id: args.session_id.clone(),
             environment_id: args.environment_id.clone(),
-            after: s.dispatched_agent_message,
-            through: s.last_agent_message,
+            after: s.log.dispatched_agent_message,
+            through: s.log.last_agent_message,
             command: command.clone(),
             source: source.clone(),
         };
@@ -168,103 +269,101 @@ pub(super) async fn prompt(
         }
         dispatch = Some(prepared.dispatch);
     }
-    s.active
-        .as_mut()
-        .expect("active run checked above")
-        .prompted = true;
+    s.progress.prompted = true;
     send(ctx, args, s, command, Some(source), dispatch).await
 }
 
-pub(super) enum CommitBoundary {
-    Open,
-    SteeringAccepted,
-    Finalized,
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn commit(
+/// Commit the run's open transcript items from the import state.
+pub(super) async fn seal(
     ctx: &Context,
     args: &ExternalSessionArgs,
     s: &mut Snapshot,
     instance_id: &str,
-    run_id: Option<u64>,
-    from: u64,
-    through: u64,
-    replay: bool,
-    boundary: CommitBoundary,
-    visible_through: Option<u64>,
+    run_id: u64,
 ) -> anyhow::Result<Option<harness::BlobRef>> {
-    let request = crate::ExternalCommitRequest {
+    let request = ExternalSealRequest {
         session_id: args.session_id.clone(),
-        environment_id: args.environment_id.clone(),
-        instance_id: instance_id.into(),
+        instance_id: instance_id.to_owned(),
         run_id,
-        from,
-        through,
-        replay,
-        finalized: matches!(boundary, CommitBoundary::Finalized),
-        steering_accepted: matches!(boundary, CommitBoundary::SteeringAccepted),
-        visible_through,
-        expected_head: s.head.clone(),
+        expected_head: s.log.head.clone(),
         observed_at_ms: now(ctx),
     };
     let result = ctx
         .execute_activity(
-            WorkflowActivities::external_session_commit,
+            WorkflowActivities::external_session_seal,
             request,
             crate::activity_options(),
         )
         .await
         .map_err(|e| anyhow::anyhow!(super::super::session::activity_failure_message(&e)))?;
-    s.head = result.head;
+    s.log.head = result.head;
     Ok(result.output)
 }
 
-async fn commit_prefix(
+/// Where an instance's import stands. Store only.
+async fn position(
     ctx: &Context,
     args: &ExternalSessionArgs,
-    s: &mut Snapshot,
-    instance: &str,
-    run_id: Option<u64>,
-    result: &crate::ExternalImportResult,
-) -> anyhow::Result<()> {
-    if let Some(replay) = result.semantic_replay {
-        // Imports stop at the first control frame, even if more frames arrived
-        // on the same journal page. Seal preceding text before appending the
-        // steering event. The next import owns any subsequent assistant text.
-        let boundary = if result
-            .facts
-            .iter()
-            .any(|fact| matches!(fact, AcpFact::SteeringAccepted { .. }))
-        {
-            CommitBoundary::SteeringAccepted
-        } else {
-            CommitBoundary::Open
-        };
-        commit(
-            ctx,
-            args,
-            s,
-            instance,
-            run_id,
-            s.cursor,
-            result.cursor,
-            replay,
-            boundary,
-            result.visible_through,
-        )
-        .await?;
-        if let Some(run_id) = run_id {
-            s.semantic = Some(SemanticRun {
-                run_id,
-                instance_id: instance.to_owned(),
-                cursor: result.cursor,
-            });
-        }
-    }
-    Ok(())
+    instance_id: &str,
+    cursor: u64,
+) -> anyhow::Result<ExternalPumpResult> {
+    ctx.execute_activity(
+        WorkflowActivities::external_session_position,
+        ExternalPositionRequest {
+            session_id: args.session_id.clone(),
+            instance_id: instance_id.to_owned(),
+            cursor,
+        },
+        crate::activity_options(),
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!(super::super::session::activity_failure_message(&e)))
 }
 
+fn pump_request(
+    ctx: &Context,
+    args: &ExternalSessionArgs,
+    s: &Snapshot,
+    instance_id: &str,
+    run_id: Option<u64>,
+    interpret: bool,
+    wait_ms: u64,
+) -> ExternalPumpRequest {
+    ExternalPumpRequest {
+        session_id: args.session_id.clone(),
+        environment_id: args.environment_id.clone(),
+        instance_id: instance_id.to_owned(),
+        run_id,
+        cursor: s.cursor,
+        expected_head: s.log.head.clone(),
+        // Descriptors enter history on observations only. Polls on a quiet
+        // run and streamed text carry only ACP correlation state.
+        driver: interpret.then(|| {
+            let mut driver = s.driver.clone();
+            driver.clear_config_checkpoint();
+            driver
+        }),
+        replaying: s.restoring,
+        wait_ms,
+        observed_at_ms: now(ctx),
+    }
+}
+
+/// An import failure the store caused is not the environment's fault: it
+/// fences the execution, not just the process.
+fn pump_failure(error: &temporalio_sdk::ActivityExecutionError) -> anyhow::Error {
+    let message = super::super::session::activity_failure_message(error);
+    if super::super::session::activity_failure_has_type(
+        error,
+        crate::EXTERNAL_IMPORT_STORE_REJECTED_ERROR_TYPE,
+    ) {
+        anyhow::anyhow!(message)
+    } else {
+        generation_error(message)
+    }
+}
+
+/// Run the journal pump while a run or a preparation waits on the agent.
 pub(super) async fn poll(
     ctx: &Context,
     args: &ExternalSessionArgs,
@@ -283,191 +382,276 @@ pub(super) async fn poll(
             "external agent timed out preparing session configuration",
         ));
     }
-    if s.active
-        .as_ref()
-        .and_then(|r| r.cancel_at)
-        .is_some_and(|started| now(ctx).saturating_sub(started) >= 10_000)
-    {
+    let cancel_budget = s.progress.cancel_at.map(|started| {
+        millis(timing::CANCEL_ESCALATION).saturating_sub(now_ms.saturating_sub(started))
+    });
+    if cancel_budget == Some(0) {
         return cancel_and_stop(ctx, args, s).await;
     }
     let instance_id = s
-        .instance
-        .clone()
-        .ok_or_else(|| anyhow::anyhow!("external run missing its generation"))?;
-    let wait_ms = s
-        .active
-        .as_ref()
-        .and_then(|r| r.cancel_at)
-        .map_or(20_000, |started| {
-            10_000u64.saturating_sub(now(ctx).saturating_sub(started))
-        });
-    let mut checkpoint = s.driver.clone();
-    // Descriptors enter history on observations only. Polls on a quiet run
-    // and streamed text batches carry only ACP correlation state.
-    checkpoint.clear_config_checkpoint();
-    let poll_budget = config_budget.into_iter().chain(steer_budget).min();
-    let request = ExternalImportRequest {
-        wait_ms: poll_budget.map_or(wait_ms, |budget| wait_ms.min(budget)),
-        drain_replay: None,
-        environment_id: args.environment_id.clone(),
-        instance_id: instance_id.clone(),
-        cursor: s.cursor,
-        driver: checkpoint,
-        run_id: s.active.as_ref().map(|r| r.id),
-    };
-    let mut options = crate::activity_options();
-    if let Some(budget) = poll_budget {
-        // A disconnected envd can otherwise keep a read retrying past the
-        // deadline without ever giving the controller a chance to check it.
-        options.close_timeouts = temporalio_sdk::ActivityCloseTimeouts::ScheduleToClose(
-            std::time::Duration::from_millis(budget),
-        );
-    }
+        .log
+        .live_instance()
+        .ok_or_else(|| generation_error("external run missing its generation"))?
+        .to_owned();
+    // Every deadline bounds the pump, so it fires even while the
+    // environment does not answer.
+    let wait_ms = [steer_budget, config_budget, cancel_budget]
+        .into_iter()
+        .flatten()
+        .fold(millis(timing::POLL_WAIT), u64::min);
+    let run_id = s.active_run();
+    let request = pump_request(ctx, args, s, &instance_id, run_id, true, wait_ms);
     let activity = ctx.execute_activity(
-        WorkflowActivities::external_session_import,
+        WorkflowActivities::external_session_pump,
         request,
-        options,
+        crate::external_pump_activity_options(Duration::from_millis(wait_ms)),
     );
     let pending = ctx.wait_for_state(|w| {
         !w.inbox.is_empty() || (!w.state.config.pending() && !w.config_requests.is_empty())
     });
     let cancelled = ctx.cancelled().fuse();
     pin_mut!(activity, pending, cancelled);
-    // The read acknowledges only the previous committed cursor. A preempted
-    // read leaves this new prefix available when the admission completes.
-    let result=select_biased!{
-        result=activity.as_mut().fuse()=>result,
-        _=pending=>{temporalio_sdk::CancellableFuture::cancel(activity.as_ref().get_ref());return Ok(());},
-        _=cancelled=>{temporalio_sdk::CancellableFuture::cancel(activity.as_ref().get_ref());return Ok(());},
-    }.map_err(|e|generation_error(super::super::session::activity_failure_message(&e)))?;
-    let run_id = s.active.as_ref().map(|r| r.id);
-    commit_prefix(ctx, args, s, &instance_id, run_id, &result).await?;
-    append(ctx, args, s, result.events).await?;
-    s.cursor = result.cursor;
-    let mut driver = result.driver;
-    driver.inherit_config_options(&mut s.driver);
-    s.driver = driver;
-    for fact in result.facts {
-        match fact {
-            AcpFact::Initialized { load_session, .. } => {
-                s.can_restore = load_session;
-                let supports_steering = s.driver.supports_steering();
-                append(
-                    ctx,
-                    args,
-                    s,
-                    vec![ExternalEvent::CapabilitiesNegotiated {
-                        instance_id: instance_id.clone(),
-                        load_session,
-                        supports_steering,
-                    }],
-                )
-                .await?;
-                s.restoring = s.conversation.is_some();
-                let command = s
-                    .driver
-                    .open(&s.cwd, s.conversation.as_deref())
-                    .map_err(generation_error)?;
-                send(ctx, args, s, command, None, None).await?;
+    let finished = select_biased! {
+        result = activity.as_mut().fuse() => Some(result),
+        _ = pending => None,
+        _ = cancelled => None,
+    };
+    let preempted = finished.is_none();
+    let result = match finished {
+        Some(result) => result,
+        None => {
+            // The pump returns what it committed when cancelled. Nothing is
+            // appended until it has.
+            CancellableFuture::cancel(activity.as_ref().get_ref());
+            activity.as_mut().await
+        }
+    };
+    match result {
+        Ok(result) => apply(ctx, args, s, &instance_id, run_id, result).await,
+        Err(error) => {
+            let failure = pump_failure(&error);
+            if !failure.is::<GenerationError>() {
+                return Err(failure);
             }
-            AcpFact::Authenticated => {
-                s.restoring = s.conversation.is_some();
-                let command = s
-                    .driver
-                    .open(&s.cwd, s.conversation.as_deref())
-                    .map_err(generation_error)?;
-                send(ctx, args, s, command, None, None).await?;
-            }
-            AcpFact::ConversationBound {
-                session_id,
-                restored,
-            } => {
-                s.restoring = false;
-                s.conversation = Some(session_id.clone());
-                append(
-                    ctx,
-                    args,
-                    s,
-                    vec![ExternalEvent::ConversationBound {
-                        instance_id: instance_id.clone(),
-                        conversation_id: session_id,
-                        restored,
-                    }],
-                )
-                .await?;
-                config::ready(ctx, args, s).await?;
-            }
-            AcpFact::ConfigOptionSet => config::ready(ctx, args, s).await?,
-            AcpFact::PermissionRequested(permission) => {
-                let run = s.active.as_ref().ok_or_else(|| {
-                    generation_error("unexpected permission without an active run")
-                })?;
-                s.next_permission = s
-                    .next_permission
-                    .checked_add(1)
-                    .ok_or_else(|| anyhow::anyhow!("external approval IDs exhausted"))?;
-                let id = format!("approval_{}", s.next_permission);
-                let event = ExternalEvent::InteractionRequested {
-                    run_id: run.id,
-                    interaction_id: id.clone(),
-                    subject: permission
-                        .title
-                        .clone()
-                        .unwrap_or_else(|| permission.tool_call_id.clone()),
-                    options: permission
-                        .options
-                        .iter()
-                        .map(|o| ExternalInteractionOption {
-                            option_id: o.option_id.clone(),
-                            name: o.name.clone(),
-                            kind: o.kind.clone(),
-                        })
-                        .collect(),
-                };
-                s.permissions.insert(id, permission.into());
-                append(ctx, args, s, vec![event]).await?;
-            }
-            AcpFact::PermissionExpired { .. } => expire(ctx, args, s, vec![fact]).await?,
-            AcpFact::PromptEnded { stop_reason } => {
-                let outcome = if stop_reason == "cancelled" {
-                    Terminal::Cancelled
-                } else {
-                    Terminal::Completed(stop_reason)
-                };
-                steering::finish_prompt(ctx, args, s, outcome).await?;
-            }
-            AcpFact::SteeringAccepted { request_id } => {
-                steering::resolve(ctx, args, s, request_id, None).await?;
-            }
-            AcpFact::SteeringRejected { request_id, reason } => {
-                steering::resolve(ctx, args, s, request_id, Some(reason)).await?;
-            }
-            AcpFact::RequestFailed {
-                method,
-                code,
-                message,
-            } => {
-                let reason = format!("{method}: {message} ({code})");
-                if method == "session/set_config_option" {
-                    config::reject(ctx, args, s, api::AgentApiError::rejected(reason), true)
-                        .await?;
-                } else if method == "session/prompt" && s.active.is_some() {
-                    steering::finish_prompt(ctx, args, s, Terminal::Failed(reason)).await?;
-                } else {
-                    return Err(generation_error(reason));
-                }
-            }
-            AcpFact::Interrupted { .. } => {
-                return Err(generation_error("external agent interrupted"));
-            }
-            AcpFact::Update { .. } => {}
+            // The pump may have committed pages, or a control frame, before
+            // it ended without a result.
+            let position = position(ctx, args, &instance_id, s.cursor).await?;
+            apply(ctx, args, s, &instance_id, run_id, position).await?;
+            if preempted { Ok(()) } else { Err(failure) }
         }
     }
-    for command in result.commands {
-        send(ctx, args, s, command, None, None).await?;
+}
+
+/// Read what an idle process wrote, without importing it.
+async fn probe(ctx: &Context, args: &ExternalSessionArgs, s: &mut Snapshot) -> anyhow::Result<()> {
+    let instance_id = s
+        .log
+        .live_instance()
+        .ok_or_else(|| generation_error("missing live agent instance"))?
+        .to_owned();
+    let request = pump_request(ctx, args, s, &instance_id, None, true, 0);
+    let result = ctx
+        .execute_activity(
+            WorkflowActivities::external_session_pump,
+            request,
+            crate::external_pump_activity_options(Duration::ZERO),
+        )
+        .await
+        .map_err(|e| pump_failure(&e))?;
+    apply(ctx, args, s, &instance_id, None, result).await
+}
+
+/// Take in what a pump committed and act on the control frame it stopped at.
+async fn apply(
+    ctx: &Context,
+    args: &ExternalSessionArgs,
+    s: &mut Snapshot,
+    instance_id: &str,
+    run_id: Option<u64>,
+    result: ExternalPumpResult,
+) -> anyhow::Result<()> {
+    imported(ctx, args, s, instance_id, run_id, &result).await?;
+    if let Some(control) = result.stop.control {
+        let mut driver = control.driver;
+        driver.inherit_config_options(&mut s.driver);
+        s.driver = driver;
+        for fact in control.facts {
+            act(ctx, args, s, instance_id, fact).await?;
+        }
+        for command in control.commands {
+            send(ctx, args, s, command, None, None).await?;
+        }
     }
-    if let Some(reason) = result.lost {
+    if let Some(reason) = result.stop.lost {
         return Err(generation_error(reason));
+    }
+    Ok(())
+}
+
+/// Take in a pump's cursor and head. The pump appends only transcript items
+/// and gaps, which move nothing in the fold but its head. A run whose items
+/// were open under an earlier process has those sealed first.
+async fn imported(
+    ctx: &Context,
+    args: &ExternalSessionArgs,
+    s: &mut Snapshot,
+    instance_id: &str,
+    run_id: Option<u64>,
+    result: &ExternalPumpResult,
+) -> anyhow::Result<()> {
+    let advanced = result.cursor > s.cursor;
+    s.cursor = result.cursor;
+    s.log.head = result.head.clone();
+    if let Some(run_id) = run_id.filter(|_| advanced) {
+        if let Some(earlier) = s
+            .semantic
+            .take_if(|earlier| earlier.instance_id != instance_id || earlier.run_id != run_id)
+        {
+            seal(ctx, args, s, &earlier.instance_id, earlier.run_id).await?;
+        }
+        s.semantic = Some(SemanticRun {
+            run_id,
+            instance_id: instance_id.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+async fn open_conversation(
+    ctx: &Context,
+    args: &ExternalSessionArgs,
+    s: &mut Snapshot,
+) -> anyhow::Result<()> {
+    s.restoring = s.log.conversation.is_some();
+    let conversation = s.log.conversation.clone();
+    let cwd = s.cwd().to_owned();
+    let command = s
+        .driver
+        .open(&cwd, conversation.as_deref())
+        .map_err(|error| match error {
+            acp::AcpError::Unsupported(_) if conversation.is_some() => {
+                conversation_lost_error(NO_LOAD_REASON)
+            }
+            error => generation_error(error),
+        })?;
+    send(ctx, args, s, command, None, None).await
+}
+
+async fn act(
+    ctx: &Context,
+    args: &ExternalSessionArgs,
+    s: &mut Snapshot,
+    instance_id: &str,
+    fact: AcpFact,
+) -> anyhow::Result<()> {
+    match fact {
+        AcpFact::Initialized { load_session, .. } => {
+            let supports_steering = s.driver.supports_steering();
+            append(
+                ctx,
+                args,
+                s,
+                vec![ExternalEvent::CapabilitiesNegotiated {
+                    instance_id: instance_id.to_owned(),
+                    load_session,
+                    supports_steering,
+                }],
+            )
+            .await?;
+            open_conversation(ctx, args, s).await?;
+        }
+        AcpFact::Authenticated => open_conversation(ctx, args, s).await?,
+        AcpFact::ConversationBound {
+            session_id,
+            restored,
+        } => {
+            s.restoring = false;
+            append(
+                ctx,
+                args,
+                s,
+                vec![ExternalEvent::ConversationBound {
+                    instance_id: instance_id.to_owned(),
+                    conversation_id: session_id,
+                    restored,
+                }],
+            )
+            .await?;
+            config::ready(ctx, args, s).await?;
+        }
+        AcpFact::ConfigOptionSet => config::ready(ctx, args, s).await?,
+        AcpFact::PermissionRequested(permission) => {
+            let run = s
+                .active_run()
+                .ok_or_else(|| generation_error("unexpected permission without an active run"))?;
+            let number = s
+                .log
+                .interactions
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("external approval IDs exhausted"))?;
+            let id = format!("approval_{number}");
+            let event = ExternalEvent::InteractionRequested {
+                run_id: run,
+                interaction_id: id.clone(),
+                subject: permission
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| permission.tool_call_id.clone()),
+                options: permission
+                    .options
+                    .iter()
+                    .map(|o| ExternalInteractionOption {
+                        option_id: o.option_id.clone(),
+                        name: o.name.clone(),
+                        kind: o.kind.clone(),
+                    })
+                    .collect(),
+            };
+            s.permissions.insert(id, permission.into());
+            append(ctx, args, s, vec![event]).await?;
+        }
+        AcpFact::PermissionExpired { .. } => expire(ctx, args, s, vec![fact]).await?,
+        AcpFact::PromptEnded {
+            stop_reason,
+            cancelled,
+        } => {
+            let outcome = if cancelled {
+                Terminal::Cancelled
+            } else {
+                Terminal::Completed(stop_reason)
+            };
+            steering::finish_prompt(ctx, args, s, outcome).await?;
+        }
+        AcpFact::SteeringAccepted { request_id } => {
+            steering::resolve(ctx, args, s, request_id, None).await?;
+        }
+        AcpFact::SteeringRejected { request_id, reason } => {
+            steering::resolve(ctx, args, s, request_id, Some(reason)).await?;
+        }
+        AcpFact::RequestFailed {
+            method,
+            code,
+            message,
+        } => {
+            let reason = format!("{method}: {message} ({code})");
+            match method {
+                AcpMethod::SetConfigOption => {
+                    config::reject(ctx, args, s, api::AgentApiError::rejected(reason), true)
+                        .await?;
+                }
+                AcpMethod::Prompt if s.log.active.is_some() => {
+                    steering::finish_prompt(ctx, args, s, Terminal::Failed(reason)).await?;
+                }
+                // Whatever the reason, a conversation that does not load is
+                // never silently replaced by a fresh one.
+                AcpMethod::LoadSession => return Err(conversation_lost_error(reason)),
+                _ => return Err(generation_error(reason)),
+            }
+        }
+        AcpFact::Interrupted { .. } => {
+            return Err(generation_error("external agent interrupted"));
+        }
+        AcpFact::Update { .. } => {}
     }
     Ok(())
 }
@@ -489,11 +673,11 @@ fn expire_events(s: &mut Snapshot, facts: Vec<AcpFact>) -> Vec<ExternalEvent> {
                 .permissions
                 .iter()
                 .find_map(|(id, p)| (p.request_id == request_id).then(|| id.clone()))
-            && let Some(run) = &s.active
+            && let Some(run_id) = s.active_run()
         {
             s.permissions.remove(&id);
             events.push(ExternalEvent::InteractionExpired {
-                run_id: run.id,
+                run_id,
                 interaction_id: id,
             });
         }
@@ -511,71 +695,141 @@ pub(super) async fn cancel_and_stop(
     let transition = s.driver.interrupt();
     expire(ctx, args, s, transition.facts).await?;
     stop(ctx, args, s).await?;
-    if let Some(run) = s.active.take() {
+    if let Some(run) = s.active_run() {
         let outcome = steering::terminal_or(s, Terminal::Cancelled);
         finish(ctx, args, s, run, outcome).await?;
     }
     Ok(())
 }
 
+/// Stop the recorded process by its id, without the log. Used when the log
+/// itself refuses appends.
 pub(super) async fn stop_process(
     ctx: &Context,
     args: &ExternalSessionArgs,
     s: &Snapshot,
 ) -> anyhow::Result<()> {
-    transport(ctx, args, s, Operation::Stop).await
+    let instance = s
+        .log
+        .instance
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("no recorded agent instance"))?;
+    transport_to(ctx, args, &instance.id, Operation::Stop).await
 }
+
+/// Stop the recorded process, import what it wrote while stopping, and record
+/// it stopped. Fails with a [`GenerationError`] if the environment does not
+/// answer within its budgets.
 pub(super) async fn stop(
     ctx: &Context,
     args: &ExternalSessionArgs,
     s: &mut Snapshot,
 ) -> anyhow::Result<()> {
-    if let Some(instance_id) = s.instance.clone() {
-        transport(ctx, args, s, Operation::Stop).await?;
-        let run_id = s.active.as_ref().map(|r| r.id);
-        drain(ctx, args, s, &instance_id, run_id).await?;
+    let Some(instance_id) = s.log.instance.as_ref().map(|i| i.id.clone()) else {
+        return Ok(());
+    };
+    transport_to(ctx, args, &instance_id, Operation::Stop).await?;
+    drain(ctx, args, s, &instance_id).await?;
+    append(
+        ctx,
+        args,
+        s,
+        vec![ExternalEvent::InstanceStopped { instance_id }],
+    )
+    .await?;
+    forget_process(s);
+    Ok(())
+}
+
+/// Drop the protocol state of a process the controller no longer drives,
+/// keeping its last configuration menu for readers.
+fn forget_process(s: &mut Snapshot) {
+    s.config.retire(&s.driver);
+    s.driver = AcpDriver::default();
+    s.cursor = 0;
+    s.restoring = false;
+}
+
+/// [`stop`], tolerating an environment that does not answer: the process is
+/// then recorded lost and keeps its id, so a later start or cleanup can still
+/// stop it.
+pub(super) async fn retire(
+    ctx: &Context,
+    args: &ExternalSessionArgs,
+    s: &mut Snapshot,
+) -> anyhow::Result<()> {
+    match stop(ctx, args, s).await {
+        Err(error) if error.is::<GenerationError>() => {
+            s.warning = Some(error.to_string());
+            abandon(ctx, args, s, error.to_string()).await
+        }
+        result => result,
+    }
+}
+
+/// Give up on the live process. It stays recorded until it is confirmed stopped.
+async fn abandon(
+    ctx: &Context,
+    args: &ExternalSessionArgs,
+    s: &mut Snapshot,
+    reason: String,
+) -> anyhow::Result<()> {
+    if let Some(instance_id) = s.log.live_instance().map(str::to_owned) {
         append(
             ctx,
             args,
             s,
-            vec![ExternalEvent::InstanceStopped { instance_id }],
+            vec![ExternalEvent::InstanceLost {
+                instance_id,
+                reason,
+            }],
         )
         .await?;
-        s.instance = None;
-        s.config.retire(&s.driver);
-        s.driver = AcpDriver::default();
+    }
+    forget_process(s);
+    Ok(())
+}
+
+/// Retire an idle process. One whose agent cannot load its conversation
+/// takes the conversation with it.
+pub(super) async fn retire_idle(
+    ctx: &Context,
+    args: &ExternalSessionArgs,
+    s: &mut Snapshot,
+) -> anyhow::Result<()> {
+    let restorable = s.log.can_restore;
+    s.idle_since = None;
+    stop(ctx, args, s).await?;
+    if !restorable && s.log.conversation.is_some() && s.log.conversation_lost.is_none() {
+        append(
+            ctx,
+            args,
+            s,
+            vec![ExternalEvent::ConversationLost {
+                reason: IDLE_STOP_REASON.into(),
+            }],
+        )
+        .await?;
     }
     Ok(())
 }
+
 pub(super) async fn lost(
     ctx: &Context,
     args: &ExternalSessionArgs,
     s: &mut Snapshot,
     reason: String,
 ) -> anyhow::Result<()> {
-    let run_id = s.active.as_ref().map(|r| r.id);
-    let (events, mut run) = fence(s, &reason);
-    let semantic = s
-        .semantic
-        .as_ref()
-        .is_some_and(|source| Some(source.run_id) == run_id);
+    let (events, run) = fence(s, &reason);
     append(ctx, args, s, events).await?;
-    if !semantic && let Some((run, outcome)) = run.take() {
-        finish(ctx, args, s, run, outcome).await?;
-    }
-    if let Some(instance_id) = s.instance.clone() {
-        let cleanup = async {
-            stop_process(ctx, args, s).await?;
-            drain(ctx, args, s, &instance_id, run_id).await
-        }
-        .await;
-        if let Err(error) = cleanup {
-            if !error.is::<GenerationError>() {
-                return Err(error);
-            }
+    // Drain before finishing so output the instance wrote before it was
+    // lost still belongs to the fenced run.
+    match stop(ctx, args, s).await {
+        Err(error) if error.is::<GenerationError>() => {
             s.warning = Some(error.to_string());
+            forget_process(s);
         }
-        s.instance = None;
+        result => result?,
     }
     if let Some((run, outcome)) = run {
         finish(ctx, args, s, run, outcome).await?;
@@ -583,20 +837,52 @@ pub(super) async fn lost(
     Ok(())
 }
 
+/// The recorded conversation cannot be loaded. The active run fails with the
+/// reason, the process is retired, and the loss is recorded once.
+pub(super) async fn conversation_lost(
+    ctx: &Context,
+    args: &ExternalSessionArgs,
+    s: &mut Snapshot,
+    reason: String,
+) -> anyhow::Result<()> {
+    config::failed_with(ctx, s, conversation_lost_api_error(&reason));
+    steering::interrupt(s);
+    let transition = s.driver.interrupt();
+    expire(ctx, args, s, transition.facts).await?;
+    if s.log.live_instance().is_some() {
+        retire(ctx, args, s).await?;
+    }
+    if s.log.conversation_lost.is_none() {
+        append(
+            ctx,
+            args,
+            s,
+            vec![ExternalEvent::ConversationLost {
+                reason: reason.clone(),
+            }],
+        )
+        .await?;
+    }
+    if let Some(run) = s.active_run() {
+        finish(ctx, args, s, run, Terminal::ConversationLost(reason)).await?;
+    }
+    Ok(())
+}
+
 // A generation with an uncertain write may have executed the prompt.
 // Remove that run permanently and retain only its terminal observation.
-fn fence(s: &mut Snapshot, reason: &str) -> (Vec<ExternalEvent>, Option<(Run, Terminal)>) {
+fn fence(s: &mut Snapshot, reason: &str) -> (Vec<ExternalEvent>, Option<(u64, Terminal)>) {
     steering::interrupt(s);
     let transition = s.driver.interrupt();
     let mut events = expire_events(s, transition.facts);
-    if let Some(instance_id) = s.instance.clone() {
+    if let Some(instance_id) = s.log.live_instance() {
         events.push(ExternalEvent::InstanceLost {
-            instance_id,
+            instance_id: instance_id.to_owned(),
             reason: reason.to_owned(),
         });
     }
-    let run = s.active.take().map(|run| {
-        let outcome = if run.prompted {
+    let run = s.active_run().map(|run| {
+        let outcome = if s.progress.prompted {
             Terminal::Interrupted(reason.to_owned())
         } else {
             Terminal::Failed(reason.to_owned())
@@ -606,49 +892,42 @@ fn fence(s: &mut Snapshot, reason: &str) -> (Vec<ExternalEvent>, Option<(Run, Te
     (events, run)
 }
 
-// Stop takes effect asynchronously at envd. Keep releasing only committed
-// output until the terminal tree and its journal end have both settled.
+// Stop takes effect asynchronously at envd. Keep importing until the
+// terminal tree and its journal end have both settled, within a budget.
 async fn drain(
     ctx: &Context,
     args: &ExternalSessionArgs,
     s: &mut Snapshot,
     instance_id: &str,
-    run_id: Option<u64>,
 ) -> anyhow::Result<()> {
+    let started = now(ctx);
+    let run_id = s.active_run();
     loop {
-        let request = ExternalImportRequest {
-            environment_id: args.environment_id.clone(),
-            instance_id: instance_id.to_owned(),
-            cursor: s.cursor,
-            driver: AcpDriver::default(),
+        let request = pump_request(
+            ctx,
+            args,
+            s,
+            instance_id,
             run_id,
-            wait_ms: 5_000,
-            drain_replay: Some(s.restoring),
-        };
+            false,
+            millis(timing::DRAIN_WAIT),
+        );
         let result = ctx
             .execute_activity(
-                WorkflowActivities::external_session_import,
+                WorkflowActivities::external_session_pump,
                 request,
-                crate::activity_options(),
+                crate::external_pump_activity_options(timing::DRAIN_WAIT),
             )
             .await
-            .map_err(|e| generation_error(super::super::session::activity_failure_message(&e)))?;
-        // A legacy run may already have recorded its terminal event before the
-        // cleanup activity first returns a semantic page after a deployment.
-        // Advance that instance's checkpoint without reopening a completed run.
-        let visible_run = run_id.filter(|id| {
-            s.active.as_ref().is_some_and(|run| run.id == *id)
-                || s.semantic.as_ref().is_some_and(|run| run.run_id == *id)
-        });
-        commit_prefix(ctx, args, s, instance_id, visible_run, &result).await?;
-        append(ctx, args, s, result.events).await?;
-        let advanced = result.cursor > s.cursor;
-        s.cursor = result.cursor;
-        if result.settled {
-            if advanced {
-                transport(ctx, args, s, Operation::Ack { through: s.cursor }).await?;
-            }
+            .map_err(|e| pump_failure(&e))?;
+        imported(ctx, args, s, instance_id, run_id, &result).await?;
+        if result.stop.settled {
             return Ok(());
+        }
+        if now(ctx).saturating_sub(started) >= millis(timing::DRAIN_BUDGET) {
+            return Err(generation_error(
+                "the stopping agent process did not settle in time",
+            ));
         }
     }
 }
@@ -656,12 +935,13 @@ async fn drain(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use harness::{
+        SessionPosition,
+        external::{ExternalInstanceRecord, ExternalRunRecord},
+    };
     use serde_json::json;
 
-    fn receive(
-        driver: &mut AcpDriver,
-        frame: serde_json::Value,
-    ) -> harness::external::acp::AcpTransition {
+    fn receive(driver: &mut AcpDriver, frame: serde_json::Value) -> acp::AcpTransition {
         driver
             .receive(&serde_json::to_vec(&frame).unwrap())
             .unwrap()
@@ -690,7 +970,7 @@ mod tests {
                 "result": {"sessionId": "s"}
             }),
         );
-        driver.prompt("first prompt").unwrap();
+        driver.prompt().unwrap();
         let transition = receive(
             &mut driver,
             json!({
@@ -708,22 +988,33 @@ mod tests {
         else {
             panic!("missing callback")
         };
-        Snapshot {
-            instance: Some("generation-1".into()),
-            conversation: Some("s".into()),
-            can_restore: true,
-            active: Some(Run {
-                id: 7,
-                submission: None,
-                source: RunSource::Input { input: vec![] },
-                notify: vec![],
-                prompted: true,
-                cancel_at: None,
-            }),
+        let mut s = Snapshot {
             permissions: BTreeMap::from([("approval_2".into(), permission.into())]),
             driver,
+            progress: RunProgress {
+                prompted: true,
+                cancel_at: None,
+            },
             ..Default::default()
-        }
+        };
+        s.log.head = Some(SessionPosition {
+            seq: harness::EventSeq::new(9),
+        });
+        s.log.instance = Some(ExternalInstanceRecord {
+            id: "generation-1".into(),
+            lost: None,
+        });
+        s.log.conversation = Some("s".into());
+        s.log.can_restore = true;
+        s.log.active = Some(ExternalRunRecord {
+            id: 7,
+            submission_id: None,
+            source: RunSource::Input { input: vec![] },
+            requested_by: None,
+            notify: vec![],
+            cancellation_requested: false,
+        });
+        s
     }
 
     #[test]
@@ -745,15 +1036,43 @@ mod tests {
         );
         let (run, outcome) = terminal.unwrap();
         assert!(matches!(
-            outcome.event(run.id).0,
+            outcome.clone().event(run).0,
             ExternalEvent::RunInterrupted { run_id: 7, .. }
         ));
-        assert!(s.active.is_none() && s.queued.is_empty() && s.permissions.is_empty());
-        assert!(s.driver.prompt("retry").is_err());
+        assert!(s.permissions.is_empty());
+        assert!(s.driver.prompt().is_err());
+        // Appending the fence and the terminal moves the fold; the run is not requeued.
+        for (seq, event) in events.iter().chain([&outcome.event(run).0]).enumerate() {
+            s.log.apply(
+                &SessionPosition {
+                    seq: harness::EventSeq::new(10 + seq as u64),
+                },
+                event,
+            );
+        }
+        assert!(s.log.active.is_none() && s.log.queued.is_empty());
+        assert!(s.log.live_instance().is_none());
+        assert_eq!(s.log.instance.as_ref().unwrap().id, "generation-1");
         let mut rolled: Snapshot =
             serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
         assert!(fence(&mut rolled, "retry").1.is_none());
-        assert_eq!(rolled.conversation.as_deref(), Some("s"));
+        assert_eq!(rolled.log.conversation.as_deref(), Some("s"));
+    }
+
+    #[test]
+    fn an_unprompted_run_fails_rather_than_reporting_an_interrupted_turn() {
+        let mut s = outstanding();
+        s.progress.prompted = false;
+        let (_, terminal) = fence(&mut s, "launch failed");
+        let (run, outcome) = terminal.unwrap();
+        assert!(matches!(
+            outcome.event(run).0,
+            ExternalEvent::RunFailed {
+                run_id: 7,
+                failure: harness::external::ExternalRunFailure::Agent,
+                ..
+            }
+        ));
     }
 
     #[test]

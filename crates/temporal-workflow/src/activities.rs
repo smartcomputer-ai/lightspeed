@@ -1,5 +1,6 @@
 use crate::{
-    ACTIVITY_EXTERNAL_SESSION_IMPORT, ACTIVITY_EXTERNAL_SESSION_OPEN,
+    ACTIVITY_EXTERNAL_SESSION_OPEN, ACTIVITY_EXTERNAL_SESSION_POSITION,
+    ACTIVITY_EXTERNAL_SESSION_PUMP, ACTIVITY_EXTERNAL_SESSION_SEAL,
     ACTIVITY_EXTERNAL_SESSION_SUBMISSION_MATCHES, ACTIVITY_EXTERNAL_SESSION_TRANSPORT,
 };
 use harness::{
@@ -110,19 +111,27 @@ impl WorkflowActivities {
         unimplemented!("workflow activity definition only")
     }
 
-    #[activity(name = crate::ACTIVITY_EXTERNAL_SESSION_COMMIT)]
-    pub async fn external_session_commit(
+    #[activity(name = ACTIVITY_EXTERNAL_SESSION_PUMP)]
+    pub async fn external_session_pump(
         _ctx: ActivityContext,
-        _request: crate::ExternalCommitRequest,
-    ) -> Result<crate::ExternalCommitResult, ActivityError> {
+        _request: crate::ExternalPumpRequest,
+    ) -> Result<crate::ExternalPumpResult, ActivityError> {
         unimplemented!("workflow activity definition only")
     }
 
-    #[activity(name = ACTIVITY_EXTERNAL_SESSION_IMPORT)]
-    pub async fn external_session_import(
+    #[activity(name = ACTIVITY_EXTERNAL_SESSION_POSITION)]
+    pub async fn external_session_position(
         _ctx: ActivityContext,
-        _request: crate::ExternalImportRequest,
-    ) -> Result<crate::ExternalImportResult, ActivityError> {
+        _request: crate::ExternalPositionRequest,
+    ) -> Result<crate::ExternalPumpResult, ActivityError> {
+        unimplemented!("workflow activity definition only")
+    }
+
+    #[activity(name = ACTIVITY_EXTERNAL_SESSION_SEAL)]
+    pub async fn external_session_seal(
+        _ctx: ActivityContext,
+        _request: crate::ExternalSealRequest,
+    ) -> Result<crate::ExternalSealResult, ActivityError> {
         unimplemented!("workflow activity definition only")
     }
     #[activity(name = ACTIVITY_CODE_PREPARE)]

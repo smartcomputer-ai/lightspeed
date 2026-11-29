@@ -22,6 +22,7 @@ AgentApiErrorKind: TypeAlias = (
     | Literal['sessionCapabilityUnavailable']
     | Literal['sessionBootstrapFailed']
     | Literal['sessionExecutionStopped']
+    | Literal['conversationLost']
     | Literal['environmentNotReady']
     | Literal['responseTooLarge']
     | Literal['operationPending']
@@ -782,6 +783,16 @@ class ContextEntrySourceViewRuntime(TypedDict):
     type: Literal['runtime']
 
 
+class ContextEntrySourceViewExternalAgent(TypedDict):
+    """
+    Produced by an external session's agent during the run: a message,
+    reasoning, a tool call or a tool result. External runs have no turns.
+    """
+
+    runId: str
+    type: Literal['externalAgent']
+
+
 ContextEntrySourceView: TypeAlias = (
     ContextEntrySourceViewContextEdit
     | ContextEntrySourceViewRunInput
@@ -791,6 +802,7 @@ ContextEntrySourceView: TypeAlias = (
     | ContextEntrySourceViewTool
     | ContextEntrySourceViewReasoning
     | ContextEntrySourceViewRuntime
+    | ContextEntrySourceViewExternalAgent
 )
 
 
@@ -1903,35 +1915,89 @@ class EventJoinsView(TypedDict):
     turnId: NotRequired[str | None]
 
 
-class ExternalAssistantPartViewText(TypedDict):
+class ExternalAgentDiagnosticViewInstanceStarted(TypedDict):
     """
-    How an imported batch contributes to assistant messages in the transcript.
-    """
-
-    messageId: NotRequired[str | None]
-    """
-    Native message identity when the harness supplies one.
-    """
-    textIndex: int
-    """
-    Index in this batch's `text` array.
-    """
-    type: Literal['text']
-
-
-class ExternalAssistantPartViewBoundary(TypedDict):
-    """
-    Intervening agent work ends the preceding assistant message.
+    What the supervisor observed about an external session's agent process.
+    Diagnostic only: the transcript and the run lifecycle never depend on it.
     """
 
-    type: Literal['boundary']
+    type: Literal['instanceStarted']
 
 
-ExternalAssistantPartView: TypeAlias = (
-    ExternalAssistantPartViewText | ExternalAssistantPartViewBoundary
+class ExternalAgentDiagnosticViewInstanceStopped(TypedDict):
+    """
+    What the supervisor observed about an external session's agent process.
+    Diagnostic only: the transcript and the run lifecycle never depend on it.
+    """
+
+    type: Literal['instanceStopped']
+
+
+class ExternalAgentDiagnosticViewInstanceLost(TypedDict):
+    """
+    The instance ended without being asked to stop.
+    """
+
+    reason: str
+    type: Literal['instanceLost']
+
+
+class ExternalAgentDiagnosticViewCapabilitiesNegotiated(TypedDict):
+    """
+    What the supervisor observed about an external session's agent process.
+    Diagnostic only: the transcript and the run lifecycle never depend on it.
+    """
+
+    loadSession: bool
+    supportsSteering: bool
+    type: Literal['capabilitiesNegotiated']
+
+
+class ExternalAgentDiagnosticViewConversationBound(TypedDict):
+    """
+    The instance opened a new agent conversation or restored the recorded one.
+    """
+
+    conversationId: str
+    restored: bool
+    type: Literal['conversationBound']
+
+
+class ExternalAgentDiagnosticViewCommandDispatched(TypedDict):
+    """
+    A command was written to the agent.
+    """
+
+    agentMessageWarning: NotRequired[str | None]
+    """
+    Passive agent notes omitted from this prompt due to its delivery limits.
+    """
+    operationId: str
+    type: Literal['commandDispatched']
+
+
+ExternalAgentDiagnosticViewJournalGap = TypedDict(
+    'ExternalAgentDiagnosticViewJournalGap',
+    {
+        'from': int,
+        'through': int,
+        'type': Literal['journalGap'],
+    },
+)
+
+
+ExternalAgentDiagnosticView: TypeAlias = (
+    ExternalAgentDiagnosticViewInstanceStarted
+    | ExternalAgentDiagnosticViewInstanceStopped
+    | ExternalAgentDiagnosticViewInstanceLost
+    | ExternalAgentDiagnosticViewCapabilitiesNegotiated
+    | ExternalAgentDiagnosticViewConversationBound
+    | ExternalAgentDiagnosticViewCommandDispatched
+    | ExternalAgentDiagnosticViewJournalGap
 )
 """
-How an imported batch contributes to assistant messages in the transcript.
+What the supervisor observed about an external session's agent process.
+Diagnostic only: the transcript and the run lifecycle never depend on it.
 """
 
 
@@ -1939,11 +2005,6 @@ ExternalOptionValue: TypeAlias = str | bool
 
 
 ExternalSessionConfigKind: TypeAlias = Literal['external']
-
-
-ExternalTranscriptItemKindView: TypeAlias = Literal[
-    'assistant', 'reasoning', 'toolCall', 'toolResult'
-]
 
 
 class GitHubInstallationView(TypedDict):
@@ -2643,6 +2704,7 @@ RunFailureKindView: TypeAlias = Literal[
     'contentFiltered',
     'limitExceeded',
     'internal',
+    'conversationLost',
 ]
 """
 Why a run failed, as the harness classified it.
@@ -2821,24 +2883,26 @@ class SessionDeleteParams(TypedDict):
 
 
 class SessionDraftChangeAppend(TypedDict):
-    endOffset: int
-    fromOffset: int
     """
-    Append text at this byte offset and discard bytes before startOffset.
+    Extend an existing item's text.
     """
+
     generation: str
     """
     Provider attempt or environment agent instance owning the item.
     """
     itemId: str
     runId: str
-    startOffset: int
     text: str
     turnId: NotRequired[str | None]
     type: Literal['append']
 
 
 class SessionDraftChangeRemove(TypedDict):
+    """
+    Identity of one live item within a follow connection.
+    """
+
     generation: str
     """
     Provider attempt or environment agent instance owning the item.
@@ -2907,71 +2971,25 @@ class SessionEventKindViewExternalSessionOpened(TypedDict):
     type: Literal['externalSessionOpened']
 
 
-SessionEventKindViewExternalUpdatesImported = TypedDict(
-    'SessionEventKindViewExternalUpdatesImported',
-    {
-        'batchRef': str,
-        'driver': str,
-        'from': int,
-        'instanceId': str,
-        'parts': NotRequired[list[ExternalAssistantPartView]],
-        'replay': NotRequired[bool],
-        'text': list[str],
-        'through': int,
-        'type': Literal['externalUpdatesImported'],
-    },
-)
+class SessionEventKindViewExternalAgentDiagnostic(TypedDict):
+    """
+    Supervision of the agent process that serves this external session.
+    """
 
-
-class SessionEventKindViewExternalInstanceStarted(TypedDict):
+    diagnostic: ExternalAgentDiagnosticView
     instanceId: str
-    type: Literal['externalInstanceStarted']
+    type: Literal['externalAgentDiagnostic']
 
 
-class SessionEventKindViewExternalInstanceStopped(TypedDict):
-    instanceId: str
-    type: Literal['externalInstanceStopped']
+class SessionEventKindViewExternalConversationLost(TypedDict):
+    """
+    The external agent's conversation can no longer be loaded, so the
+    session cannot continue it. Final: later runs fail with
+    `conversationLost`. The session stays readable and closable.
+    """
 
-
-class SessionEventKindViewExternalInstanceLost(TypedDict):
-    instanceId: str
     reason: str
-    type: Literal['externalInstanceLost']
-
-
-class SessionEventKindViewExternalCapabilitiesNegotiated(TypedDict):
-    instanceId: str
-    loadSession: bool
-    supportsSteering: NotRequired[bool]
-    type: Literal['externalCapabilitiesNegotiated']
-
-
-class SessionEventKindViewExternalConversationBound(TypedDict):
-    conversationId: str
-    instanceId: str
-    restored: bool
-    type: Literal['externalConversationBound']
-
-
-class SessionEventKindViewExternalCommandDispatched(TypedDict):
-    agentMessageWarning: NotRequired[str | None]
-    """
-    Passive agent notes omitted from this prompt due to its delivery limits.
-    """
-    instanceId: str
-    operationId: str
-    type: Literal['externalCommandDispatched']
-
-
-SessionEventKindViewExternalJournalGap = TypedDict(
-    'SessionEventKindViewExternalJournalGap',
-    {
-        'from': int,
-        'instanceId': str,
-        'through': int,
-        'type': Literal['externalJournalGap'],
-    },
-)
+    type: Literal['externalConversationLost']
 
 
 class SessionEventKindViewSessionOpened(TypedDict):
@@ -3336,21 +3354,6 @@ SessionExecutionFailureView: TypeAlias = Literal[
 How an open session's workflow execution stopped. A session that closed
 normally never reports one.
 """
-
-
-class Params9(TypedDict):
-    after: EventCursor
-    through: EventCursor
-
-
-class SessionFollowNotificationSessionFollowRead(TypedDict):
-    """
-    A single durable event exceeds the frame limit. Apply it using session/events/read
-    with this after cursor and limit 1 before processing the following frames.
-    """
-
-    method: Literal['session/follow/read']
-    params: Params9
 
 
 class SessionFollowParams(TypedDict):
@@ -5497,30 +5500,6 @@ class ExternalSessionConfig(TypedDict):
     type: ExternalSessionConfigKind
 
 
-class ExternalTranscriptItemView(TypedDict):
-    """
-    A semantic item committed by an external agent. References address the complete content.
-    """
-
-    display: NotRequired[ToolCallDisplayView | None]
-    """
-    Activity label and category projected from the agent's tool metadata.
-    """
-    durationMs: NotRequired[int | None]
-    """
-    Elapsed milliseconds reported by the agent or measured between daemon observations of tool progress and completion.
-    """
-    itemId: str
-    kind: ExternalTranscriptItemKindView
-    nativeId: NotRequired[str | None]
-    nativeRef: NotRequired[str | None]
-    status: NotRequired[str | None]
-    text: NotRequired[str | None]
-    textRef: NotRequired[str | None]
-    textTruncated: bool
-    title: NotRequired[str | None]
-
-
 class GenerationConfig(TypedDict):
     """
     Turn-shaping defaults applied to every LLM generation. Per-run overrides
@@ -5775,10 +5754,27 @@ class ProfileListResponse(TypedDict):
 
 
 class ProviderContextDisplayView(TypedDict):
+    """
+    The tool step of a context entry whose tool Lightspeed did not schedule: a
+    provider-hosted tool, or a tool an external agent ran. Scheduled tools report
+    through tool batches instead.
+    """
+
     arguments: NotRequired[str | None]
+    """
+    Absent on an external agent's tool call, whose entry `text` holds them.
+    """
+    durationMs: NotRequired[int | None]
+    """
+    Elapsed milliseconds of the call, when the tool's host reported or
+    observed them. Present only on a finished call.
+    """
     error: NotRequired[str | None]
     isError: NotRequired[bool]
     output: NotRequired[str | None]
+    """
+    Absent on an external agent's tool result, whose entry `text` holds it.
+    """
     status: ToolItemStatus
     summary: ToolCallDisplayView
     toolName: str
@@ -5919,7 +5915,14 @@ class SessionConfigPutResponse(TypedDict):
 
 
 class SessionDraftItemView(TypedDict):
-    endOffset: int
+    """
+    A live item: text a run is still producing, shown until a committed event replaces it.
+    """
+
+    callId: NotRequired[str | None]
+    """
+    For a tool draft, the `callId` of the committed tool call whose output it shows.
+    """
     generation: str
     """
     Provider attempt or environment agent instance owning the item.
@@ -5927,17 +5930,11 @@ class SessionDraftItemView(TypedDict):
     itemId: str
     kind: SessionDraftKind
     runId: str
-    startOffset: int
-    """
-    Half-open UTF-8 byte range represented by text.
-    """
     text: str
+    """
+    The item's text from its first byte. Appends may still extend it.
+    """
     turnId: NotRequired[str | None]
-
-
-class SessionEventKindViewExternalTranscriptItemCommitted(TypedDict):
-    item: ExternalTranscriptItemView
-    type: Literal['externalTranscriptItemCommitted']
 
 
 class SessionEventKindViewTurnGenerationCompleted(TypedDict):
@@ -5995,19 +5992,6 @@ class SessionEventKindViewCodeToolProgress(TypedDict):
     requestId: NotRequired[str | None]
     status: NotRequired[ToolItemStatus | None]
     type: Literal['codeToolProgress']
-
-
-class SessionFollowSnapshot(TypedDict):
-    head: EventCursor
-    """
-    Every durable event through this head precedes this frame.
-    """
-    items: list[SessionDraftItemView]
-    """
-    Complete ordered replacement for previously observed live items. Each text starts at
-    byte zero. Long items continue in bounded append deltas at the same revision.
-    """
-    revision: int
 
 
 class SessionJobCancelEntryView(TypedDict):
@@ -6586,7 +6570,16 @@ class ContextEntryView(TypedDict):
     """
     content: ContentRefView
     display: NotRequired[ProviderContextDisplayView | None]
+    """
+    Tool step of a provider-hosted tool entry, or of an external agent's tool
+    call or result. Absent for tools Lightspeed scheduled, whose status is in
+    their tool batch.
+    """
     id: str
+    """
+    Unique within the session. An external agent's entry carries its
+    transcript item id, which the item's live draft also uses.
+    """
     key: NotRequired[str | None]
     kind: ContextEntryKindView
     origin: NotRequired[str | None]
@@ -6598,7 +6591,8 @@ class ContextEntryView(TypedDict):
     preview: NotRequired[str | None]
     provenanceRef: NotRequired[str | None]
     """
-    Immutable artifact recording this entry's origin or construction.
+    Immutable artifact recording this entry's origin or construction. For
+    an external agent's entry, the agent's native record of the item.
     """
     providerItemId: NotRequired[str | None]
     """
@@ -7067,6 +7061,10 @@ class SessionConfigPutParams(TypedDict):
 
 
 class SessionDraftChangePut(TypedDict):
+    """
+    Add an item at the end of the live list, or replace an existing item's text in place.
+    """
+
     item: SessionDraftItemView
     type: Literal['put']
 
@@ -7083,6 +7081,21 @@ class SessionEventKindViewExternalAgentMessageAccepted(TypedDict):
 
     entry: ContextEntryView
     type: Literal['externalAgentMessageAccepted']
+
+
+class SessionEventKindViewExternalEntriesCommitted(TypedDict):
+    """
+    Conversation content of an external session, in the entry shapes native
+    sessions use: the run's input and accepted steering as user messages, and
+    the agent's messages, reasoning, tool calls and tool results, each coalesced
+    and final. Entry sources tie every entry to its run. A tool call or result
+    carries its status, activity display and duration in `display`. External
+    runs have no turns or tool batches, so no `toolBatch*` or `toolCall*`
+    events accompany these entries.
+    """
+
+    entries: list[ContextEntryView]
+    type: Literal['externalEntriesCommitted']
 
 
 class SessionEventKindViewRunAccepted(TypedDict):
@@ -7137,16 +7150,10 @@ class SessionEventKindViewContextKeyPrefixReplaced(TypedDict):
 
 SessionEventKindView: TypeAlias = (
     SessionEventKindViewExternalAgentMessageAccepted
-    | SessionEventKindViewExternalTranscriptItemCommitted
+    | SessionEventKindViewExternalEntriesCommitted
     | SessionEventKindViewExternalSessionOpened
-    | SessionEventKindViewExternalUpdatesImported
-    | SessionEventKindViewExternalInstanceStarted
-    | SessionEventKindViewExternalInstanceStopped
-    | SessionEventKindViewExternalInstanceLost
-    | SessionEventKindViewExternalCapabilitiesNegotiated
-    | SessionEventKindViewExternalConversationBound
-    | SessionEventKindViewExternalCommandDispatched
-    | SessionEventKindViewExternalJournalGap
+    | SessionEventKindViewExternalAgentDiagnostic
+    | SessionEventKindViewExternalConversationLost
     | SessionEventKindViewSessionOpened
     | SessionEventKindViewSessionConfigChanged
     | SessionEventKindViewWorkflowToolsConfigured
@@ -7234,45 +7241,35 @@ class SessionEventsReadResponse(TypedDict):
     """
 
 
-class Params8(TypedDict):
+class SessionFollowRead(TypedDict):
+    """
+    An update whose single durable event, the one after `after`, exceeds the frame limit.
+    """
+
+    after: EventCursor
+    drafts: list[SessionDraftChange]
+    """
+    Applied after the event, in order.
+    """
+
+
+class SessionFollowUpdate(TypedDict):
+    """
+    One applicable follow frame.
+    """
+
+    drafts: list[SessionDraftChange]
+    """
+    Applied after the events, in order.
+    """
     events: list[SessionEventView]
     """
-    Consecutive durable events, immediately applicable in order.
+    Consecutive durable events after the previous frame, possibly none.
     """
     through: EventCursor
-
-
-class SessionFollowNotificationSessionFollowEvents(TypedDict):
-    method: Literal['session/follow/events']
-    params: Params8
-
-
-class SessionFollowNotificationSessionFollowSnapshot(TypedDict):
-    method: Literal['session/follow/snapshot']
-    params: SessionFollowSnapshot
-
-
-class Params10(TypedDict):
-    changes: list[SessionDraftChange]
-    fromRevision: int
     """
-    Reconnect from the last applied durable cursor if this revision is missing.
+    Durable cursor after this frame.
     """
-    head: EventCursor
-    revision: int
-
-
-class SessionFollowNotificationSessionFollowDelta(TypedDict):
-    method: Literal['session/follow/delta']
-    params: Params10
-
-
-SessionFollowNotification: TypeAlias = (
-    SessionFollowNotificationSessionFollowEvents
-    | SessionFollowNotificationSessionFollowRead
-    | SessionFollowNotificationSessionFollowSnapshot
-    | SessionFollowNotificationSessionFollowDelta
-)
 
 
 class SessionOriginView(TypedDict):
@@ -7667,6 +7664,27 @@ class RunView(TypedDict):
 class SessionDeleteResponse(TypedDict):
     deletedSessionCount: int
     session: SessionSummaryView
+
+
+class SessionFollowNotificationSessionFollowUpdate(TypedDict):
+    method: Literal['session/follow/update']
+    params: SessionFollowUpdate
+
+
+class SessionFollowNotificationSessionFollowRead(TypedDict):
+    """
+    Read the event using session/events/read with this after cursor and limit 1, then
+    apply it and the draft changes as one update through `after + 1`.
+    """
+
+    method: Literal['session/follow/read']
+    params: SessionFollowRead
+
+
+SessionFollowNotification: TypeAlias = (
+    SessionFollowNotificationSessionFollowUpdate
+    | SessionFollowNotificationSessionFollowRead
+)
 
 
 class SessionIntegrationInput(TypedDict):

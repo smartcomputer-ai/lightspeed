@@ -108,7 +108,13 @@ async fn check_round_trip(ctx: &TrialContext) -> anyhow::Result<()> {
     tokio::time::timeout(
         Duration::from_secs(100),
         wait_for_event(&ctx.api, &ctx.id, |e| {
-            matches!(e, SessionEventKindView::ExternalInstanceStopped { .. })
+            matches!(
+                e,
+                SessionEventKindView::ExternalAgentDiagnostic {
+                    diagnostic: api::ExternalAgentDiagnosticView::InstanceStopped,
+                    ..
+                }
+            )
         }),
     )
     .await

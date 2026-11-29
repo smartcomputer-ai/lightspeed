@@ -3475,79 +3475,14 @@
         "kind": "universe"
       },
       "body": null,
-      "description": "Requires Accept: text/event-stream. Streams consecutive durable event pages after the supplied sequence, then an ordered snapshot of active drafts at the same head. Later draft changes name their base revision and UTF-8 byte offsets. On disconnect or revision mismatch, reconnect after the last durable sequence applied. Streams rotate after 15 minutes.",
+      "description": "Requires Accept: text/event-stream. Each connection starts with no live drafts. Every update frame carries consecutive durable events after the supplied sequence, then the draft changes that hold at its cursor; apply both before rendering. A draft whose item a frame commits is removed in that frame. On disconnect, reconnect after the last durable sequence applied and discard the drafts. Streams rotate after 15 minutes.",
       "events": {
         "events": {
-          "session/follow/delta": {
-            "additionalProperties": false,
-            "properties": {
-              "changes": {
-                "items": {
-                  "$ref": "#/schemas/SessionDraftChange"
-                },
-                "type": "array"
-              },
-              "fromRevision": {
-                "description": "Reconnect from the last applied durable cursor if this revision is missing.",
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "head": {
-                "$ref": "#/schemas/EventCursor"
-              },
-              "revision": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "head",
-              "fromRevision",
-              "revision",
-              "changes"
-            ],
-            "type": "object"
-          },
-          "session/follow/events": {
-            "additionalProperties": false,
-            "properties": {
-              "events": {
-                "description": "Consecutive durable events, immediately applicable in order.",
-                "items": {
-                  "$ref": "#/schemas/SessionEventView"
-                },
-                "type": "array"
-              },
-              "through": {
-                "$ref": "#/schemas/EventCursor"
-              }
-            },
-            "required": [
-              "events",
-              "through"
-            ],
-            "type": "object"
-          },
           "session/follow/read": {
-            "additionalProperties": false,
-            "properties": {
-              "after": {
-                "$ref": "#/schemas/EventCursor"
-              },
-              "through": {
-                "$ref": "#/schemas/EventCursor"
-              }
-            },
-            "required": [
-              "after",
-              "through"
-            ],
-            "type": "object"
+            "$ref": "#/schemas/SessionFollowRead"
           },
-          "session/follow/snapshot": {
-            "$ref": "#/schemas/SessionFollowSnapshot"
+          "session/follow/update": {
+            "$ref": "#/schemas/SessionFollowUpdate"
           }
         },
         "resumable": true,
@@ -30653,6 +30588,11 @@
           "type": "string"
         },
         {
+          "const": "conversationLost",
+          "description": "An external session's agent can no longer load its recorded\nconversation, so the session cannot run again. It stays readable and\nclosable; a new session starts a new conversation.",
+          "type": "string"
+        },
+        {
           "const": "environmentNotReady",
           "description": "The environment exists but is not reachable yet: it is still\nprovisioning, its provider is waking or booting it after a data\nroute dial, or its registered daemon is reconnecting. Distinct from\n`Rejected` so clients retry with backoff instead of failing —\npolling and automation callers lean on this for wake-on-use.",
           "type": "string"
@@ -34755,6 +34695,24 @@
             "label"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Produced by an external session's agent during the run: a message,\nreasoning, a tool call or a tool result. External runs have no turns.",
+          "properties": {
+            "runId": {
+              "type": "string"
+            },
+            "type": {
+              "const": "externalAgent",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "runId"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -34780,9 +34738,11 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Tool step of a provider-hosted tool entry, or of an external agent's tool\ncall or result. Absent for tools Lightspeed scheduled, whose status is in\ntheir tool batch."
         },
         "id": {
+          "description": "Unique within the session. An external agent's entry carries its\ntranscript item id, which the item's live draft also uses.",
           "type": "string"
         },
         "key": {
@@ -34808,7 +34768,7 @@
           ]
         },
         "provenanceRef": {
-          "description": "Immutable artifact recording this entry's origin or construction.",
+          "description": "Immutable artifact recording this entry's origin or construction. For\nan external agent's entry, the agent's native record of the item.",
           "type": [
             "string",
             "null"
@@ -39182,47 +39142,144 @@
       },
       "type": "object"
     },
-    "ExternalAssistantPartView": {
-      "description": "How an imported batch contributes to assistant messages in the transcript.",
+    "ExternalAgentDiagnosticView": {
+      "description": "What the supervisor observed about an external session's agent process.\nDiagnostic only: the transcript and the run lifecycle never depend on it.",
       "oneOf": [
         {
           "additionalProperties": false,
           "properties": {
-            "messageId": {
-              "description": "Native message identity when the harness supplies one.",
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "textIndex": {
-              "description": "Index in this batch's `text` array.",
-              "format": "uint",
-              "minimum": 0,
-              "type": "integer"
-            },
             "type": {
-              "const": "text",
-              "type": "string"
-            }
-          },
-          "required": [
-            "type",
-            "textIndex"
-          ],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "description": "Intervening agent work ends the preceding assistant message.",
-          "properties": {
-            "type": {
-              "const": "boundary",
+              "const": "instanceStarted",
               "type": "string"
             }
           },
           "required": [
             "type"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "instanceStopped",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The instance ended without being asked to stop.",
+          "properties": {
+            "reason": {
+              "type": "string"
+            },
+            "type": {
+              "const": "instanceLost",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "loadSession": {
+              "type": "boolean"
+            },
+            "supportsSteering": {
+              "type": "boolean"
+            },
+            "type": {
+              "const": "capabilitiesNegotiated",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "loadSession",
+            "supportsSteering"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The instance opened a new agent conversation or restored the recorded one.",
+          "properties": {
+            "conversationId": {
+              "type": "string"
+            },
+            "restored": {
+              "type": "boolean"
+            },
+            "type": {
+              "const": "conversationBound",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "conversationId",
+            "restored"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A command was written to the agent.",
+          "properties": {
+            "agentMessageWarning": {
+              "description": "Passive agent notes omitted from this prompt due to its delivery limits.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "operationId": {
+              "type": "string"
+            },
+            "type": {
+              "const": "commandDispatched",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "operationId"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Agent output between these journal positions was lost; open items were\ncommitted as they stood.",
+          "properties": {
+            "from": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "through": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "journalGap",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "from",
+            "through"
           ],
           "type": "object"
         }
@@ -39263,92 +39320,6 @@
         "external"
       ],
       "type": "string"
-    },
-    "ExternalTranscriptItemKindView": {
-      "enum": [
-        "assistant",
-        "reasoning",
-        "toolCall",
-        "toolResult"
-      ],
-      "type": "string"
-    },
-    "ExternalTranscriptItemView": {
-      "additionalProperties": false,
-      "description": "A semantic item committed by an external agent. References address the complete content.",
-      "properties": {
-        "display": {
-          "anyOf": [
-            {
-              "$ref": "#/schemas/ToolCallDisplayView"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Activity label and category projected from the agent's tool metadata."
-        },
-        "durationMs": {
-          "description": "Elapsed milliseconds reported by the agent or measured between daemon observations of tool progress and completion.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "itemId": {
-          "type": "string"
-        },
-        "kind": {
-          "$ref": "#/schemas/ExternalTranscriptItemKindView"
-        },
-        "nativeId": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "nativeRef": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "status": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "text": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "textRef": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "textTruncated": {
-          "type": "boolean"
-        },
-        "title": {
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "itemId",
-        "kind",
-        "textTruncated"
-      ],
-      "type": "object"
     },
     "FeaturesConfig": {
       "additionalProperties": false,
@@ -41525,10 +41496,21 @@
     },
     "ProviderContextDisplayView": {
       "additionalProperties": false,
+      "description": "The tool step of a context entry whose tool Lightspeed did not schedule: a\nprovider-hosted tool, or a tool an external agent ran. Scheduled tools report\nthrough tool batches instead.",
       "properties": {
         "arguments": {
+          "description": "Absent on an external agent's tool call, whose entry `text` holds them.",
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "durationMs": {
+          "description": "Elapsed milliseconds of the call, when the tool's host reported or\nobserved them. Present only on a finished call.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
             "null"
           ]
         },
@@ -41543,6 +41525,7 @@
           "type": "boolean"
         },
         "output": {
+          "description": "Absent on an external agent's tool result, whose entry `text` holds it.",
           "type": [
             "string",
             "null"
@@ -41794,6 +41777,11 @@
         {
           "const": "internal",
           "description": "The harness refused a step of this run because of what the session holds.\n`message` is the refusal's own text. The session stays usable, and open\ntool calls were answered as cancelled.",
+          "type": "string"
+        },
+        {
+          "const": "conversationLost",
+          "description": "An external session's agent conversation can no longer be loaded, so\nthe session cannot continue it. Every later run fails the same way;\nthe session stays readable and closable.",
           "type": "string"
         }
       ]
@@ -42776,6 +42764,7 @@
       "oneOf": [
         {
           "additionalProperties": false,
+          "description": "Add an item at the end of the live list, or replace an existing item's text in place.",
           "properties": {
             "item": {
               "$ref": "#/schemas/SessionDraftItemView"
@@ -42793,18 +42782,8 @@
         },
         {
           "additionalProperties": false,
+          "description": "Extend an existing item's text.",
           "properties": {
-            "endOffset": {
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "fromOffset": {
-              "description": "Append text at this byte offset and discard bytes before startOffset.",
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            },
             "generation": {
               "description": "Provider attempt or environment agent instance owning the item.",
               "type": "string"
@@ -42814,11 +42793,6 @@
             },
             "runId": {
               "type": "string"
-            },
-            "startOffset": {
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
             },
             "text": {
               "type": "string"
@@ -42839,15 +42813,13 @@
             "runId",
             "itemId",
             "generation",
-            "fromOffset",
-            "text",
-            "startOffset",
-            "endOffset"
+            "text"
           ],
           "type": "object"
         },
         {
           "additionalProperties": false,
+          "description": "Identity of one live item within a follow connection.",
           "properties": {
             "generation": {
               "description": "Provider attempt or environment agent instance owning the item.",
@@ -42882,11 +42854,14 @@
     },
     "SessionDraftItemView": {
       "additionalProperties": false,
+      "description": "A live item: text a run is still producing, shown until a committed event replaces it.",
       "properties": {
-        "endOffset": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
+        "callId": {
+          "description": "For a tool draft, the `callId` of the committed tool call whose output it shows.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "generation": {
           "description": "Provider attempt or environment agent instance owning the item.",
@@ -42901,13 +42876,8 @@
         "runId": {
           "type": "string"
         },
-        "startOffset": {
-          "description": "Half-open UTF-8 byte range represented by text.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
         "text": {
+          "description": "The item's text from its first byte. Appends may still extend it.",
           "type": "string"
         },
         "turnId": {
@@ -42922,9 +42892,7 @@
         "itemId",
         "generation",
         "kind",
-        "text",
-        "startOffset",
-        "endOffset"
+        "text"
       ],
       "type": "object"
     },
@@ -43070,18 +43038,22 @@
         },
         {
           "additionalProperties": false,
+          "description": "Conversation content of an external session, in the entry shapes native\nsessions use: the run's input and accepted steering as user messages, and\nthe agent's messages, reasoning, tool calls and tool results, each coalesced\nand final. Entry sources tie every entry to its run. A tool call or result\ncarries its status, activity display and duration in `display`. External\nruns have no turns or tool batches, so no `toolBatch*` or `toolCall*`\nevents accompany these entries.",
           "properties": {
-            "item": {
-              "$ref": "#/schemas/ExternalTranscriptItemView"
+            "entries": {
+              "items": {
+                "$ref": "#/schemas/ContextEntryView"
+              },
+              "type": "array"
             },
             "type": {
-              "const": "externalTranscriptItemCommitted",
+              "const": "externalEntriesCommitted",
               "type": "string"
             }
           },
           "required": [
             "type",
-            "item"
+            "entries"
           ],
           "type": "object"
         },
@@ -43119,218 +43091,41 @@
         },
         {
           "additionalProperties": false,
-          "description": "A committed batch in the native format, with assistant text projected on read.",
+          "description": "Supervision of the agent process that serves this external session.",
           "properties": {
-            "batchRef": {
-              "type": "string"
-            },
-            "driver": {
-              "type": "string"
-            },
-            "from": {
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
+            "diagnostic": {
+              "$ref": "#/schemas/ExternalAgentDiagnosticView"
             },
             "instanceId": {
               "type": "string"
             },
-            "parts": {
-              "description": "Ordered text and work boundaries, including boundaries in batches without text.",
-              "items": {
-                "$ref": "#/schemas/ExternalAssistantPartView"
-              },
-              "type": "array"
-            },
-            "replay": {
-              "description": "Replayed history from a restored agent session contributes no new messages.",
-              "type": "boolean"
-            },
-            "text": {
-              "items": {
-                "type": "string"
-              },
-              "type": "array"
-            },
-            "through": {
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            },
             "type": {
-              "const": "externalUpdatesImported",
+              "const": "externalAgentDiagnostic",
               "type": "string"
             }
           },
           "required": [
             "type",
-            "driver",
             "instanceId",
-            "from",
-            "through",
-            "batchRef",
-            "text"
+            "diagnostic"
           ],
           "type": "object"
         },
         {
           "additionalProperties": false,
+          "description": "The external agent's conversation can no longer be loaded, so the\nsession cannot continue it. Final: later runs fail with\n`conversationLost`. The session stays readable and closable.",
           "properties": {
-            "instanceId": {
-              "type": "string"
-            },
-            "type": {
-              "const": "externalInstanceStarted",
-              "type": "string"
-            }
-          },
-          "required": [
-            "type",
-            "instanceId"
-          ],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "instanceId": {
-              "type": "string"
-            },
-            "type": {
-              "const": "externalInstanceStopped",
-              "type": "string"
-            }
-          },
-          "required": [
-            "type",
-            "instanceId"
-          ],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "instanceId": {
-              "type": "string"
-            },
             "reason": {
               "type": "string"
             },
             "type": {
-              "const": "externalInstanceLost",
+              "const": "externalConversationLost",
               "type": "string"
             }
           },
           "required": [
             "type",
-            "instanceId",
             "reason"
-          ],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "instanceId": {
-              "type": "string"
-            },
-            "loadSession": {
-              "type": "boolean"
-            },
-            "supportsSteering": {
-              "type": "boolean"
-            },
-            "type": {
-              "const": "externalCapabilitiesNegotiated",
-              "type": "string"
-            }
-          },
-          "required": [
-            "type",
-            "instanceId",
-            "loadSession"
-          ],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "conversationId": {
-              "type": "string"
-            },
-            "instanceId": {
-              "type": "string"
-            },
-            "restored": {
-              "type": "boolean"
-            },
-            "type": {
-              "const": "externalConversationBound",
-              "type": "string"
-            }
-          },
-          "required": [
-            "type",
-            "instanceId",
-            "conversationId",
-            "restored"
-          ],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "agentMessageWarning": {
-              "description": "Passive agent notes omitted from this prompt due to its delivery limits.",
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "instanceId": {
-              "type": "string"
-            },
-            "operationId": {
-              "type": "string"
-            },
-            "type": {
-              "const": "externalCommandDispatched",
-              "type": "string"
-            }
-          },
-          "required": [
-            "type",
-            "instanceId",
-            "operationId"
-          ],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "from": {
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "instanceId": {
-              "type": "string"
-            },
-            "through": {
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "type": {
-              "const": "externalJournalGap",
-              "type": "string"
-            }
-          },
-          "required": [
-            "type",
-            "instanceId",
-            "from",
-            "through"
           ],
           "type": "object"
         },
@@ -44955,28 +44750,11 @@
           "additionalProperties": false,
           "properties": {
             "method": {
-              "const": "session/follow/events",
+              "const": "session/follow/update",
               "type": "string"
             },
             "params": {
-              "additionalProperties": false,
-              "properties": {
-                "events": {
-                  "description": "Consecutive durable events, immediately applicable in order.",
-                  "items": {
-                    "$ref": "#/schemas/SessionEventView"
-                  },
-                  "type": "array"
-                },
-                "through": {
-                  "$ref": "#/schemas/EventCursor"
-                }
-              },
-              "required": [
-                "events",
-                "through"
-              ],
-              "type": "object"
+              "$ref": "#/schemas/SessionFollowUpdate"
             }
           },
           "required": [
@@ -44987,90 +44765,14 @@
         },
         {
           "additionalProperties": false,
-          "description": "A single durable event exceeds the frame limit. Apply it using session/events/read\nwith this after cursor and limit 1 before processing the following frames.",
+          "description": "Read the event using session/events/read with this after cursor and limit 1, then\napply it and the draft changes as one update through `after + 1`.",
           "properties": {
             "method": {
               "const": "session/follow/read",
               "type": "string"
             },
             "params": {
-              "additionalProperties": false,
-              "properties": {
-                "after": {
-                  "$ref": "#/schemas/EventCursor"
-                },
-                "through": {
-                  "$ref": "#/schemas/EventCursor"
-                }
-              },
-              "required": [
-                "after",
-                "through"
-              ],
-              "type": "object"
-            }
-          },
-          "required": [
-            "method",
-            "params"
-          ],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "method": {
-              "const": "session/follow/snapshot",
-              "type": "string"
-            },
-            "params": {
-              "$ref": "#/schemas/SessionFollowSnapshot"
-            }
-          },
-          "required": [
-            "method",
-            "params"
-          ],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "method": {
-              "const": "session/follow/delta",
-              "type": "string"
-            },
-            "params": {
-              "additionalProperties": false,
-              "properties": {
-                "changes": {
-                  "items": {
-                    "$ref": "#/schemas/SessionDraftChange"
-                  },
-                  "type": "array"
-                },
-                "fromRevision": {
-                  "description": "Reconnect from the last applied durable cursor if this revision is missing.",
-                  "format": "uint64",
-                  "minimum": 0,
-                  "type": "integer"
-                },
-                "head": {
-                  "$ref": "#/schemas/EventCursor"
-                },
-                "revision": {
-                  "format": "uint64",
-                  "minimum": 0,
-                  "type": "integer"
-                }
-              },
-              "required": [
-                "head",
-                "fromRevision",
-                "revision",
-                "changes"
-              ],
-              "type": "object"
+              "$ref": "#/schemas/SessionFollowRead"
             }
           },
           "required": [
@@ -45102,30 +44804,54 @@
       ],
       "type": "object"
     },
-    "SessionFollowSnapshot": {
+    "SessionFollowRead": {
       "additionalProperties": false,
+      "description": "An update whose single durable event, the one after `after`, exceeds the frame limit.",
       "properties": {
-        "head": {
-          "$ref": "#/schemas/EventCursor",
-          "description": "Every durable event through this head precedes this frame."
+        "after": {
+          "$ref": "#/schemas/EventCursor"
         },
-        "items": {
-          "description": "Complete ordered replacement for previously observed live items. Each text starts at\nbyte zero. Long items continue in bounded append deltas at the same revision.",
+        "drafts": {
+          "description": "Applied after the event, in order.",
           "items": {
-            "$ref": "#/schemas/SessionDraftItemView"
+            "$ref": "#/schemas/SessionDraftChange"
           },
           "type": "array"
-        },
-        "revision": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
         }
       },
       "required": [
-        "head",
-        "revision",
-        "items"
+        "after",
+        "drafts"
+      ],
+      "type": "object"
+    },
+    "SessionFollowUpdate": {
+      "additionalProperties": false,
+      "description": "One applicable follow frame.",
+      "properties": {
+        "drafts": {
+          "description": "Applied after the events, in order.",
+          "items": {
+            "$ref": "#/schemas/SessionDraftChange"
+          },
+          "type": "array"
+        },
+        "events": {
+          "description": "Consecutive durable events after the previous frame, possibly none.",
+          "items": {
+            "$ref": "#/schemas/SessionEventView"
+          },
+          "type": "array"
+        },
+        "through": {
+          "$ref": "#/schemas/EventCursor",
+          "description": "Durable cursor after this frame."
+        }
+      },
+      "required": [
+        "events",
+        "through",
+        "drafts"
       ],
       "type": "object"
     },

@@ -1919,7 +1919,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn external_import_retry_confirms_the_original_source_range_and_native_batch() {
+    async fn external_item_retry_confirms_the_original_item_and_its_content() {
         let store = Arc::new(InMemorySessionStore::new());
         let deps = storage_deps(store.clone());
         let session_id = SessionId::new("external-import-retry");
@@ -1937,29 +1937,35 @@ mod tests {
             )
             .await
             .unwrap();
-        let batch_ref = deps
+        let text_ref = deps
             .blobs
-            .put_bytes(br#"{"jsonrpc":"2.0","id":1,"result":{}}"#.to_vec())
+            .put_bytes(b"assistant reply".to_vec())
             .await
             .unwrap();
-        let request = |through, batch_ref| AppendEventsRequest {
+        let request = |item_id: &str, text_ref| AppendEventsRequest {
             session_id: session_id.clone(),
             expected_head: None,
             events: vec![
-                harness::external::ExternalEvent::UpdatesImported {
-                    run_id: Some(1),
+                harness::external::ExternalEvent::TranscriptItemCommitted {
+                    run_id: 1,
                     instance_id: "instance".into(),
-                    from: 1,
-                    through,
-                    batch_ref,
-                    driver: "acp".into(),
-                    replay: false,
+                    item: harness::external::ExternalTranscriptItem {
+                        duration_ms: None,
+                        item_id: item_id.into(),
+                        kind: harness::external::ExternalItemKind::Assistant,
+                        text_ref: Some(text_ref),
+                        native_ref: None,
+                        native_id: None,
+                        title: None,
+                        status: None,
+                        display: None,
+                    },
                 }
                 .uncommitted(5)
                 .unwrap(),
             ],
         };
-        let first = request(2, batch_ref.clone());
+        let first = request("item-1", text_ref.clone());
         let committed = store
             .append(AppendSessionEvents {
                 session_id: session_id.clone(),
@@ -1970,8 +1976,8 @@ mod tests {
             .unwrap();
         assert_eq!(append_events(&deps, first).await.unwrap(), committed);
         for conflict in [
-            request(3, batch_ref),
-            request(2, harness::BlobRef::from_bytes(b"different batch")),
+            request("item-2", text_ref),
+            request("item-1", harness::BlobRef::from_bytes(b"different reply")),
         ] {
             assert_expected_head_mismatch(append_events(&deps, conflict).await.unwrap_err());
         }

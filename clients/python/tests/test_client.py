@@ -17,6 +17,9 @@ from lightspeed import (
     AsyncLightspeedClient,
     LightspeedApiError,
     LightspeedTransportError,
+    SessionFollowFrame,
+    SessionFollowState,
+    apply_session_follow_update,
 )
 from lightspeed import client as implementation
 from lightspeed._http import HTTP_OPERATIONS
@@ -585,7 +588,14 @@ def session_frames(*entries):
     return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=WatchBody(data))
 
 
-async def test_session_follow_reconnects_after_committed_cursor(monkeypatch):
+DRAFT_KEY = {"runId": "run_1", "turnId": "turn_1", "generation": "1", "itemId": "answer"}
+
+
+def put_draft(text):
+    return {"type": "put", "item": {**DRAFT_KEY, "kind": "assistant", "text": text}}
+
+
+async def test_session_follow_reconnects_after_committed_cursor_without_drafts(monkeypatch):
     requests = []
     def handle(request):
         requests.append(request)
@@ -593,10 +603,10 @@ async def test_session_follow_reconnects_after_committed_cursor(monkeypatch):
         head = {"seq": 12}
         if len(requests) == 1:
             return session_frames(
-                ("events", {"events": [{"cursor": head}], "through": head}),
-                ("snapshot", {"head": head, "revision": 1, "items": [{"text": "hé"}]}),
+                ("update", {"events": [{"cursor": head}], "through": head, "drafts": [put_draft("hé")]}),
+                ("update", {"events": [], "through": head, "drafts": [{**DRAFT_KEY, "type": "append", "text": "l"}]}),
             )
-        return session_frames(("snapshot", {"head": head, "revision": 2, "items": [{"text": "héllo"}]}))
+        return session_frames(("update", {"events": [], "through": head, "drafts": [put_draft("héllo")]}))
 
     async def no_delay(_):
         pass
@@ -605,23 +615,25 @@ async def test_session_follow_reconnects_after_committed_cursor(monkeypatch):
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
         client = AsyncLightspeedClient("http://core/api/v1", universe="u", http_client=http)
         follow = client.follow_session("example", after=11)
-        assert (await anext(follow))["method"] == "session/follow/events"
-        assert (await anext(follow))["params"]["revision"] == 1
-        assert (await anext(follow))["params"]["items"] == [{"text": "héllo"}]
+        first = await anext(follow)
+        assert first.events == [{"cursor": {"seq": 12}}]
+        assert first.state.cursor == 12
+        assert [item["text"] for item in first.state.drafts] == ["hé"]
+        assert [item["text"] for item in (await anext(follow)).state.drafts] == ["hél"]
+        resumed = await anext(follow)
+        assert resumed.events == []
+        assert [item["text"] for item in resumed.state.drafts] == ["héllo"]
         await follow.aclose()
     assert [request.url.params["after"] for request in requests] == ["11", "12"]
 
 
-async def test_session_follow_reads_oversize_event_before_snapshot():
+async def test_session_follow_reads_an_oversize_event_with_its_draft_changes():
     head = {"seq": 5}
     entry = {"cursor": head}
 
     def handle(request):
         if request.url.path.endswith("/follow"):
-            return session_frames(
-                ("read", {"after": {"seq": 4}, "through": head}),
-                ("snapshot", {"head": head, "revision": 0, "items": []}),
-            )
+            return session_frames(("read", {"after": {"seq": 4}, "drafts": [put_draft("x")]}))
         assert request.url.path.endswith("/sessions/example/events")
         assert request.url.params["limit"] == "1"
         assert json.loads(request.url.params["after"]) == {"seq": 4}
@@ -630,7 +642,25 @@ async def test_session_follow_reads_oversize_event_before_snapshot():
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
         client = AsyncLightspeedClient("http://core/api/v1", universe="u", http_client=http)
         frames = [frame async for frame in client.follow_session("example", after=4, reconnect=False)]
-        assert frames == [
-            {"method": "session/follow/events", "params": {"events": [entry], "through": head}},
-            {"method": "session/follow/snapshot", "params": {"head": head, "revision": 0, "items": []}},
-        ]
+        assert frames == [SessionFollowFrame(
+            events=[entry],
+            state=SessionFollowState(cursor=5, drafts=({**DRAFT_KEY, "kind": "assistant", "text": "x"},)),
+        )]
+
+
+def test_session_follow_reducer_removes_committed_drafts_and_rejects_gaps():
+    other = {**DRAFT_KEY, "itemId": "thought", "kind": "reasoning", "text": "why"}
+    state = apply_session_follow_update(SessionFollowState(cursor=1), {
+        "events": [], "through": {"seq": 1}, "drafts": [put_draft("a"), put_draft("b"), {"type": "put", "item": other}],
+    })
+    assert [item["text"] for item in state.drafts] == ["b", "why"]
+    state = apply_session_follow_update(state, {
+        "events": [{"cursor": {"seq": 2}}], "through": {"seq": 2}, "drafts": [{**DRAFT_KEY, "type": "remove"}],
+    })
+    assert state == SessionFollowState(cursor=2, drafts=(other,))
+    with pytest.raises(LightspeedTransportError, match="not contiguous"):
+        apply_session_follow_update(state, {"events": [], "through": {"seq": 3}, "drafts": []})
+    with pytest.raises(LightspeedTransportError, match="unknown draft"):
+        apply_session_follow_update(state, {
+            "events": [], "through": {"seq": 2}, "drafts": [{**DRAFT_KEY, "type": "append", "text": "x"}],
+        })

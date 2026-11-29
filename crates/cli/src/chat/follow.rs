@@ -3,11 +3,16 @@
 use super::*;
 use crate::chat::follow_stream::SessionFollowStream;
 use anyhow::ensure;
-use api::{SessionDraftChange, SessionDraftItemView, SessionFollowNotification as Frame};
+use api::{SessionDraftChange, SessionDraftItemView, SessionDraftKey, SessionFollowUpdate};
 use tokio::sync::mpsc;
 
+/// Wait before reconnecting a connection that ended or broke.
+const RECONNECT_DELAY: Duration = Duration::from_secs(5);
+/// Longest wait for a frame before the TUI returns to its command loop.
+const FRAME_POLL: Duration = Duration::from_millis(250);
+
 struct Connection {
-    frames: mpsc::Receiver<Frame>,
+    updates: mpsc::Receiver<SessionFollowUpdate>,
     reader: JoinHandle<()>,
 }
 
@@ -18,22 +23,19 @@ impl Drop for Connection {
 }
 
 impl Connection {
-    fn start(driver: &ChatSessionDriver) -> Self {
-        let client = Arc::clone(&driver.api);
-        let id = driver.session_id.clone();
-        let cursor = driver.event_cursor.map_or(0, |c| c.seq);
-        let (sender, frames) = mpsc::channel(1);
+    fn start(client: Arc<HttpAgentApi>, id: String, cursor: u64) -> Self {
+        let (sender, updates) = mpsc::channel(1);
         let reader = tokio::spawn(async move {
             let Ok(mut stream) = SessionFollowStream::open(&client, &id, cursor).await else {
                 return;
             };
-            while let Ok(Some(frame)) = stream.next(&client, &id).await {
-                if sender.send(frame).await.is_err() {
+            while let Ok(Some(update)) = stream.next(&client, &id).await {
+                if sender.send(update).await.is_err() {
                     break;
                 }
             }
         });
-        Self { frames, reader }
+        Self { updates, reader }
     }
 }
 
@@ -42,7 +44,9 @@ pub(crate) struct InteractiveFollow {
     session: String,
     connection: Option<Connection>,
     retry_after: Option<Instant>,
-    drafts: Drafts,
+    state: FollowState,
+    /// Draft changes not yet shown because the driver had already rendered later events.
+    drafts_changed: bool,
 }
 
 impl InteractiveFollow {
@@ -59,31 +63,39 @@ impl InteractiveFollow {
             };
         }
         if self.connection.is_none() && self.retry_after.is_none_or(|t| t <= Instant::now()) {
-            self.connection = Some(Connection::start(driver));
+            let cursor = driver.event_cursor.map_or(0, |c| c.seq);
+            self.state = FollowState::new(cursor);
+            self.drafts_changed = false;
+            self.connection = Some(Connection::start(
+                Arc::clone(&driver.api),
+                driver.session_id.clone(),
+                cursor,
+            ));
         }
         let mut activity = false;
         if let Some(connection) = &mut self.connection {
-            let received =
-                tokio::time::timeout(Duration::from_millis(250), connection.frames.recv()).await;
-            if let Ok(notification) = received {
-                let applied = match notification {
-                    Some(frame) => self.apply_frame(driver, frame, emit).await?,
+            if let Ok(received) = tokio::time::timeout(FRAME_POLL, connection.updates.recv()).await
+            {
+                let applied = match received {
+                    Some(update) => self.apply_update(driver, update, emit).await?,
                     None => false,
                 };
                 if applied {
                     activity = true;
                 } else {
                     self.connection = None;
-                    self.retry_after = Some(Instant::now() + Duration::from_secs(5));
-                    self.drafts = Drafts::default();
+                    self.retry_after = Some(Instant::now() + RECONNECT_DELAY);
+                    self.state = FollowState::default();
                     emit(ChatEvent::LiveDrafts { items: vec![] });
                 }
             }
             activity |= driver.collect_finished_run_into(emit).await?;
         } else if following {
-            return driver.follow_once(Some(250), emit).await;
+            return driver
+                .follow_once(Some(FRAME_POLL.as_millis() as u64), emit)
+                .await;
         } else {
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            tokio::time::sleep(FRAME_POLL).await;
         }
         Ok(FollowProgress {
             activity,
@@ -91,231 +103,199 @@ impl InteractiveFollow {
         })
     }
 
-    async fn apply_frame(
+    /// Apply one update. `false` asks for a new connection.
+    async fn apply_update(
         &mut self,
         driver: &mut ChatSessionDriver,
-        frame: Frame,
+        update: SessionFollowUpdate,
         emit: &mut impl FnMut(ChatEvent),
     ) -> Result<bool> {
-        let cursor = driver.event_cursor.map_or(0, |c| c.seq);
-        match frame {
-            Frame::Events { events, through } => {
-                let mut refresh = false;
-                for event in events.iter().filter(|e| e.cursor.seq > cursor) {
-                    if event.cursor.seq
-                        != driver.event_cursor.map_or(1, |c| c.seq.saturating_add(1))
-                    {
-                        return Ok(false);
-                    }
-                    refresh |= event_needs_snapshot(&event.kind)
-                        || matches!(event.kind, SessionEventKindView::RunAccepted { .. });
-                    driver.observe_external_item(event).await;
-                    for update in driver.chat_events_from_session_event(event) {
-                        emit(update);
-                    }
-                    driver.event_cursor = Some(event.cursor);
-                    let mut removed = Vec::new();
-                    self.drafts.items.retain(|item| {
-                        let sealed = retires_item(event, &item.key);
-                        if sealed {
-                            removed.push(SessionDraftChange::Remove {
-                                key: item.key.clone(),
-                            });
-                        }
-                        !sealed
-                    });
-                    if !removed.is_empty() {
-                        emit(ChatEvent::LiveDraftChanges { changes: removed });
-                    }
-                }
-                if through.seq > driver.event_cursor.map_or(0, |c| c.seq) {
-                    return Ok(false);
-                }
-                if refresh {
-                    for update in driver.refresh_snapshot().await? {
-                        emit(update);
-                    }
-                }
+        if self.state.apply(&update).is_err() {
+            return Ok(false);
+        }
+        self.drafts_changed |= !update.drafts.is_empty();
+        // Other driver reads can render events before this connection delivers them.
+        let mut refresh = false;
+        for event in &update.events {
+            let cursor = driver.event_cursor.map_or(0, |c| c.seq);
+            if event.cursor.seq <= cursor {
+                continue;
             }
-            Frame::Snapshot(snapshot) => {
-                if snapshot.head.seq < cursor {
-                    return Ok(true);
-                }
-                if snapshot.head.seq != cursor {
-                    return Ok(false);
-                }
-                self.drafts.revision = Some(snapshot.revision);
-                self.drafts.items = snapshot.items.iter().map(DraftRange::from).collect();
-                emit(ChatEvent::LiveDrafts {
-                    items: snapshot.items,
-                });
+            if event.cursor.seq != cursor + 1 {
+                return Ok(false);
             }
-            Frame::Delta {
-                head,
-                from_revision,
-                revision,
-                changes,
-            } => {
-                if head.seq < cursor {
-                    return Ok(true);
-                }
-                if head.seq != cursor
-                    || self
-                        .drafts
-                        .apply(from_revision, revision, &changes)
-                        .is_err()
-                {
-                    return Ok(false);
-                }
-                emit(ChatEvent::LiveDraftChanges { changes });
+            refresh |= event_needs_snapshot(&event.kind)
+                || matches!(event.kind, SessionEventKindView::RunAccepted { .. });
+            driver.observe_agent_entries(event);
+            for chat in driver.chat_events_from_session_event(event) {
+                emit(chat);
             }
-            Frame::Read { .. } => return Ok(false),
+            driver.event_cursor = Some(event.cursor);
+        }
+        // Drafts hold at the frame's cursor; show them once the transcript is there too.
+        if self.drafts_changed && update.through.seq >= driver.event_cursor.map_or(0, |c| c.seq) {
+            self.drafts_changed = false;
+            emit(ChatEvent::LiveDrafts {
+                items: self.state.drafts.clone(),
+            });
+        }
+        if refresh {
+            for chat in driver.refresh_snapshot().await? {
+                emit(chat);
+            }
         }
         Ok(true)
     }
 }
 
-fn retires_item(event: &SessionEventView, key: &api::SessionDraftKey) -> bool {
-    match &event.kind {
-        SessionEventKindView::ExternalTranscriptItemCommitted { item } => {
-            event.joins.run_id.as_ref() == Some(&key.run_id) && item.item_id == key.item_id
-        }
-        SessionEventKindView::TurnGenerationCompleted {
-            run_id, turn_id, ..
-        }
-        | SessionEventKindView::TurnCancelled { run_id, turn_id } => {
-            &key.run_id == run_id && key.turn_id.as_ref() == Some(turn_id)
-        }
-        SessionEventKindView::RunCompleted { run_id, .. }
-        | SessionEventKindView::RunCancelled { run_id, .. }
-        | SessionEventKindView::RunFailed { run_id, .. } => &key.run_id == run_id,
-        _ => false,
-    }
+/// One connection's durable cursor and live drafts in display order.
+#[derive(Debug, Default)]
+struct FollowState {
+    cursor: u64,
+    drafts: Vec<SessionDraftItemView>,
 }
 
-struct DraftRange {
-    key: api::SessionDraftKey,
-    start_offset: u64,
-    end_offset: u64,
-}
-
-impl From<&SessionDraftItemView> for DraftRange {
-    fn from(item: &SessionDraftItemView) -> Self {
+impl FollowState {
+    fn new(cursor: u64) -> Self {
         Self {
-            key: item.key.clone(),
-            start_offset: item.start_offset,
-            end_offset: item.end_offset,
+            cursor,
+            drafts: Vec::new(),
         }
     }
-}
 
-#[derive(Default)]
-struct Drafts {
-    revision: Option<u64>,
-    items: Vec<DraftRange>,
-}
-impl Drafts {
-    fn apply(&mut self, from: u64, to: u64, changes: &[SessionDraftChange]) -> Result<()> {
+    /// Apply the update's events and then its draft changes. An update that does not
+    /// continue this connection leaves the state unusable; reconnect.
+    fn apply(&mut self, update: &SessionFollowUpdate) -> Result<()> {
         ensure!(
-            self.revision == Some(from)
-                && (to > from
-                    || (to == from
-                        && !changes.is_empty()
-                        && changes
-                            .iter()
-                            .all(|change| matches!(change, SessionDraftChange::Append { .. })))),
-            "draft revision gap"
+            update.through.seq.checked_sub(self.cursor) == Some(update.events.len() as u64)
+                && update
+                    .events
+                    .iter()
+                    .zip(self.cursor + 1..)
+                    .all(|(event, seq)| event.cursor.seq == seq),
+            "session follow cursor gap"
         );
-        for change in changes {
+        self.cursor = update.through.seq;
+        for change in &update.drafts {
             match change {
-                SessionDraftChange::Put { item } => {
-                    ensure!(
-                        item.start_offset.checked_add(item.text.len() as u64)
-                            == Some(item.end_offset),
-                        "draft byte range mismatch"
-                    );
-                    if let Some(old) = self.items.iter_mut().find(|d| d.key == item.key) {
-                        *old = item.into();
-                    } else {
-                        self.items.push(item.into());
-                    }
+                SessionDraftChange::Put { item } => match self.position(&item.key) {
+                    Some(index) => self.drafts[index] = item.clone(),
+                    None => self.drafts.push(item.clone()),
+                },
+                SessionDraftChange::Append { key, text } => {
+                    let index = self
+                        .position(key)
+                        .ok_or_else(|| anyhow!("session follow appended to an unknown draft"))?;
+                    self.drafts[index].text.push_str(text);
                 }
-                SessionDraftChange::Remove { key } => self.items.retain(|d| &d.key != key),
-                SessionDraftChange::Append {
-                    key,
-                    from_offset,
-                    text,
-                    start_offset,
-                    end_offset,
-                } => {
-                    let old = self
-                        .items
-                        .iter_mut()
-                        .find(|d| &d.key == key)
-                        .ok_or_else(|| anyhow!("unknown draft"))?;
-                    ensure!(
-                        old.end_offset == *from_offset
-                            && *start_offset >= old.start_offset
-                            && start_offset <= end_offset
-                            && from_offset.checked_add(text.len() as u64) == Some(*end_offset),
-                        "draft append range mismatch"
-                    );
-                    old.start_offset = *start_offset;
-                    old.end_offset = *end_offset;
+                SessionDraftChange::Remove { key } => {
+                    let index = self
+                        .position(key)
+                        .ok_or_else(|| anyhow!("session follow removed an unknown draft"))?;
+                    self.drafts.remove(index);
                 }
             }
         }
-        self.revision = Some(to);
         Ok(())
+    }
+
+    fn position(&self, key: &SessionDraftKey) -> Option<usize> {
+        self.drafts.iter().position(|item| &item.key == key)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use api::{SessionDraftKey, SessionDraftKind};
+    use api::{EventCursor, SessionDraftKind};
 
-    fn assistant(text: &str) -> SessionDraftItemView {
-        SessionDraftItemView {
-            key: SessionDraftKey {
-                run_id: "run_1".into(),
-                turn_id: None,
-                item_id: "item".into(),
-                generation: "instance".into(),
+    fn key(item: &str) -> SessionDraftKey {
+        SessionDraftKey {
+            run_id: "run_1".into(),
+            turn_id: None,
+            item_id: item.into(),
+            generation: "instance".into(),
+        }
+    }
+
+    fn put(item: &str, text: &str) -> SessionDraftChange {
+        SessionDraftChange::Put {
+            item: SessionDraftItemView {
+                key: key(item),
+                kind: SessionDraftKind::Assistant,
+                call_id: None,
+                text: text.into(),
             },
-            kind: SessionDraftKind::Assistant,
-            text: text.into(),
-            start_offset: 0,
-            end_offset: text.len() as u64,
+        }
+    }
+
+    fn update(
+        events: &[u64],
+        through: u64,
+        drafts: Vec<SessionDraftChange>,
+    ) -> SessionFollowUpdate {
+        SessionFollowUpdate {
+            events: events
+                .iter()
+                .map(|&seq| SessionEventView {
+                    cursor: EventCursor { seq },
+                    session_id: "session".into(),
+                    observed_at_ms: seq,
+                    joins: Default::default(),
+                    kind: SessionEventKindView::SessionClosed,
+                })
+                .collect(),
+            through: EventCursor { seq: through },
+            drafts,
         }
     }
 
     #[test]
-    fn successive_updates_trim_utf8_and_remove_the_provisional_item() {
-        let item = assistant("éx");
-        let mut state = Drafts {
-            revision: Some(10),
-            items: vec![(&item).into()],
-        };
+    fn appends_extend_text_and_a_committing_frame_removes_its_draft() {
+        let mut state = FollowState::new(3);
         state
-            .apply(
-                10,
-                10,
-                &[SessionDraftChange::Append {
-                    key: item.key.clone(),
-                    from_offset: 3,
-                    start_offset: 2,
-                    end_offset: 7,
-                    text: "🙂".into(),
-                }],
-            )
+            .apply(&update(&[], 3, vec![put("reply", "é"), put("other", "x")]))
             .unwrap();
-        assert_eq!(state.items[0].end_offset, 7);
-        assert_eq!(state.items[0].start_offset, 2);
-        assert!(state.apply(11, 13, &[]).is_err());
         state
-            .apply(10, 14, &[SessionDraftChange::Remove { key: item.key }])
+            .apply(&update(
+                &[],
+                3,
+                vec![
+                    SessionDraftChange::Append {
+                        key: key("reply"),
+                        text: "🙂".into(),
+                    },
+                    put("other", "y"),
+                ],
+            ))
             .unwrap();
-        assert!(state.items.is_empty());
+        let texts: Vec<_> = state.drafts.iter().map(|d| d.text.as_str()).collect();
+        assert_eq!(texts, ["é🙂", "y"]);
+        state
+            .apply(&update(
+                &[4],
+                4,
+                vec![SessionDraftChange::Remove { key: key("reply") }],
+            ))
+            .unwrap();
+        assert_eq!(state.cursor, 4);
+        assert_eq!(state.drafts.len(), 1);
+    }
+
+    #[test]
+    fn gaps_and_changes_to_unknown_drafts_are_rejected() {
+        let mut state = FollowState::new(3);
+        assert!(state.apply(&update(&[5], 5, vec![])).is_err());
+        assert!(state.apply(&update(&[], 4, vec![])).is_err());
+        let mut state = FollowState::new(3);
+        assert!(
+            state
+                .apply(&update(
+                    &[],
+                    3,
+                    vec![SessionDraftChange::Remove { key: key("gone") }]
+                ))
+                .is_err()
+        );
     }
 }

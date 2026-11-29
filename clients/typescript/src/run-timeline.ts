@@ -1,6 +1,7 @@
 import type {
   ContextEntryView,
   ContextMessageRoleView,
+  ProviderContextDisplayView,
   RunView,
   ToolCallView,
 } from "./generated/types.js";
@@ -21,6 +22,12 @@ export interface RunTimelineTool {
   call: ToolCallView | null;
   callEntry: ContextEntryView | null;
   resultEntry: ContextEntryView | null;
+  /**
+   * The step of a call Lightspeed did not schedule, such as an external
+   * agent's: its status, activity and duration, from the result entry once that
+   * commits. Null for a scheduled call, which `call` reports.
+   */
+  step: ProviderContextDisplayView | null;
 }
 
 /**
@@ -53,6 +60,7 @@ export function runTimeline(run: RunView): RunTimelineItem[] {
       call: view?.call ?? null,
       callEntry: null,
       resultEntry: null,
+      step: null,
     };
     tools.set(callId, tool);
     items.push(tool);
@@ -68,12 +76,18 @@ export function runTimeline(run: RunView): RunTimelineItem[] {
       case "reasoningState":
         items.push({ type: "reasoning", entry });
         break;
-      case "toolCall":
-        toolFor(kind.callId, kind.name).callEntry = entry;
+      case "toolCall": {
+        const tool = toolFor(kind.callId, kind.name);
+        tool.callEntry = entry;
+        tool.step = tool.step ?? entry.display ?? null;
         break;
-      case "toolResult":
-        toolFor(kind.callId, "unknown").resultEntry = entry;
+      }
+      case "toolResult": {
+        const tool = toolFor(kind.callId, entry.display?.toolName ?? "unknown");
+        tool.resultEntry = entry;
+        tool.step = entry.display ?? tool.step;
         break;
+      }
       default:
         items.push({ type: "other", entry });
     }

@@ -3,15 +3,12 @@
 //! through the production driver and a fresh envd journal.
 
 use super::*;
-use harness::external::acp::{AcpCommand, AcpDriver, AcpFact, AcpTextRole, project_text};
+use ::acp::{AcpCommand, AcpDriver, AcpFact, AcpTextRole, project_text};
 
-async fn send_command(daemon: &Daemon, command: AcpCommand) {
+async fn send_command(daemon: &Daemon, command: AcpCommand, input: &[String]) {
     assert_eq!(
         daemon
-            .send(
-                &command.operation_id,
-                &serde_json::to_vec(&command.frame).unwrap()
-            )
+            .send(&command.operation_id, &command.encode(input).unwrap())
             .await
             .unwrap(),
         AgentSendOutcome::Written,
@@ -34,7 +31,7 @@ impl Peer {
                     let line = message(entry);
                     let step = self.driver.receive(line).expect("valid ACP frame");
                     for command in step.commands {
-                        send_command(daemon, command).await;
+                        send_command(daemon, command, &[]).await;
                     }
                     for fact in step.facts {
                         match &fact {
@@ -101,10 +98,10 @@ async fn preinstalled_agent_completes_an_acp_prompt_through_envd() {
         driver: AcpDriver::default(),
         cursor: 0,
     };
-    send_command(&daemon, peer.driver.initialize().unwrap()).await;
+    send_command(&daemon, peer.driver.initialize().unwrap(), &[]).await;
     peer.until(&daemon, |fact| matches!(fact, AcpFact::Initialized { .. }))
         .await;
-    send_command(&daemon, peer.driver.open(&cwd, None).unwrap()).await;
+    send_command(&daemon, peer.driver.open(&cwd, None).unwrap(), &[]).await;
     peer.until(&daemon, |fact| {
         matches!(
             fact,
@@ -126,13 +123,14 @@ async fn preinstalled_agent_completes_an_acp_prompt_through_envd() {
             .unwrap()
             .trim_start_matches("ls-agent-")
     );
-    let done = |fact: &AcpFact| matches!(fact,AcpFact::PromptEnded {stop_reason} if stop_reason == "end_turn");
+    let done = |fact: &AcpFact| matches!(fact,AcpFact::PromptEnded {stop_reason, ..} if stop_reason == "end_turn");
     let first = format!(
         "Remember the identifier {token} for my next question. Respond with exactly READY. Use no tools."
     );
-    send_command(&daemon, peer.driver.prompt(&first).unwrap()).await;
+    send_command(&daemon, peer.driver.prompt().unwrap(), &[first]).await;
     assert_eq!(peer.until(&daemon, done).await.trim(), "READY");
-    send_command(&daemon,peer.driver.prompt("What identifier did I ask you to remember? Reply with exactly the identifier and use no tools.").unwrap()).await;
+    let second = "What identifier did I ask you to remember? Reply with exactly the identifier and use no tools.";
+    send_command(&daemon, peer.driver.prompt().unwrap(), &[second.into()]).await;
     assert_eq!(peer.until(&daemon, done).await.trim(), token);
     daemon.stop(peer.cursor).await;
 }

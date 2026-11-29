@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+acp = { path = "../acp" }
 api = { path = "../api" }
 bots = { path = "../bots" }
 harness = { path = "../harness", features = ["contract"] }

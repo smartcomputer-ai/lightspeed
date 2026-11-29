@@ -845,6 +845,7 @@ fn provider_context_entry_serializes_mcp_display() {
             arguments: Some(r#"{"data":"simba"}"#.to_owned()),
             output: Some("Echoing your input: simba".to_owned()),
             error: None,
+            duration_ms: None,
         }),
         citations: Vec::new(),
         source: None,
@@ -1274,4 +1275,43 @@ fn gone_error_carries_the_permanent_universe_record() {
     assert_eq!(value["deletedUniverse"]["handle"], "old");
     let decoded: AgentApiError = serde_json::from_value(value).unwrap();
     assert_eq!(decoded.deleted_universe.as_deref(), Some(&record));
+}
+
+#[test]
+fn external_session_content_and_supervision_use_the_shared_wire_shapes() {
+    let entries: Vec<ContextEntryView> = serde_json::from_value(json!([{
+        "id": "ls-1-4-call",
+        "kind": {"type": "toolCall", "callId": "ls-1-4-call", "name": "Run tests"},
+        "content": {"blobRef": "sha256:args", "mime": "text/plain", "providerKind": null},
+        "source": {"type": "externalAgent", "runId": "run_2"},
+        "display": {
+            "summary": {"group": "execute", "verb": "Run", "target": "cargo test"},
+            "toolName": "Run tests", "status": "running"
+        }
+    }]))
+    .unwrap();
+    let committed = serde_json::to_value(SessionEventKindView::ExternalEntriesCommitted {
+        entries: entries.clone(),
+    })
+    .unwrap();
+    assert_eq!(committed["type"], "externalEntriesCommitted");
+    assert_eq!(committed["entries"][0]["source"]["type"], "externalAgent");
+    assert!(committed["entries"][0]["display"].get("durationMs").is_none());
+
+    let lost = serde_json::to_value(SessionEventKindView::ExternalAgentDiagnostic {
+        instance_id: "ls-1".into(),
+        diagnostic: ExternalAgentDiagnosticView::InstanceLost {
+            reason: "exited".into(),
+        },
+    })
+    .unwrap();
+    assert_eq!(
+        lost,
+        json!({"type": "externalAgentDiagnostic", "instanceId": "ls-1",
+               "diagnostic": {"type": "instanceLost", "reason": "exited"}})
+    );
+    assert_eq!(
+        serde_json::to_value(RunFailureKindView::ConversationLost).unwrap(),
+        "conversationLost"
+    );
 }

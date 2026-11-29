@@ -238,7 +238,8 @@ impl From<AgentApiError> for Failure {
             AgentApiErrorKind::Conflict
             | AgentApiErrorKind::ModelDefaultUnset
             | AgentApiErrorKind::SessionBootstrapFailed
-            | AgentApiErrorKind::SessionExecutionStopped => StatusCode::CONFLICT,
+            | AgentApiErrorKind::SessionExecutionStopped
+            | AgentApiErrorKind::ConversationLost => StatusCode::CONFLICT,
             AgentApiErrorKind::Rejected | AgentApiErrorKind::SessionCapabilityUnavailable => {
                 StatusCode::UNPROCESSABLE_ENTITY
             }

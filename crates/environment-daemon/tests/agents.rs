@@ -143,6 +143,21 @@ impl Daemon {
         (self.child, self.client) = Self::launch(self.directory.path()).await;
     }
 
+    async fn restart_after_terminate(&mut self) {
+        let pid = self
+            .child
+            .id()
+            .and_then(|id| rustix::process::Pid::from_raw(id as i32))
+            .expect("running envd");
+        rustix::process::kill_process(pid, rustix::process::Signal::TERM).expect("signal envd");
+        let status = timeout(DEADLINE, self.child.wait())
+            .await
+            .expect("graceful shutdown deadline")
+            .expect("wait for envd");
+        assert!(status.success(), "envd shutdown status {status}");
+        (self.child, self.client) = Self::launch(self.directory.path()).await;
+    }
+
     fn start_params(&self) -> StartAgentParams {
         let discovery = self.client.initialize_response();
         let agents = &discovery
@@ -469,5 +484,27 @@ async fn a_crash_during_a_partial_write_preserves_the_journal_and_reports_unknow
             .unwrap()
             .running_agent_count,
         0
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn daemon_shutdown_stops_agents_through_the_graceful_stop_path() {
+    let mut daemon = Daemon::script(
+        "trap 'printf \"%s\\n\" terminated; exit 0' TERM; printf 'ready\\n'; sleep 30 & wait",
+        None,
+    )
+    .await;
+    let start = daemon.start_params();
+    daemon.client.start_agent(&start).await.unwrap();
+    let page = daemon.read(0, None, 5_000).await;
+    assert_eq!(message(&page.entries[0]), b"ready");
+    daemon.restart_after_terminate().await;
+    let page = daemon.read(0, None, 0).await;
+    assert_eq!(page.state, AgentInstanceState::Stopped {});
+    let lines: Vec<_> = page.entries.iter().map(message).collect();
+    assert_eq!(lines, [b"ready".as_slice(), b"terminated"]);
+    assert_eq!(
+        daemon.client.start_agent(&start).await.unwrap().state,
+        AgentInstanceState::Stopped {}
     );
 }

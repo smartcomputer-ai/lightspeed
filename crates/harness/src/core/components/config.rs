@@ -1908,18 +1908,6 @@ mod tests {
     }
 
     #[test]
-    fn historical_per_agent_grants_do_not_enable_all_environment_agents() {
-        let stored = serde_json::json!({
-            "agents": [{"profile_id": "reviewer"}],
-            "external_agents": [{"name": "assistant", "environment_id": "dev", "agent_id": "codex"}],
-        });
-        let policy: SubagentsFeature = serde_json::from_value(stored).expect("stored feature");
-        assert!(policy.agent_allowed("reviewer"));
-        assert!(!policy.allow_environment_agents);
-        validate_subagents_feature(&policy).unwrap();
-    }
-
-    #[test]
     fn subagent_run_timeout_is_unset_by_default_unbounded_when_set_and_never_zero() {
         assert_eq!(SubagentLimits::default().run_timeout_ms, None);
 

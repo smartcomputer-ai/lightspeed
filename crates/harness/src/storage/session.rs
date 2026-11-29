@@ -652,6 +652,12 @@ pub trait SessionStore: Send + Sync {
         execution_id: &str,
     ) -> Result<Option<SessionId>, SessionStoreError>;
 
+    /// Whether any assignment on this child still holds its slot.
+    async fn child_has_active_assignment(
+        &self,
+        child_session_id: &SessionId,
+    ) -> Result<bool, SessionStoreError>;
+
     /// Fence late reservations, including one that has not yet reached storage.
     /// Return the original child on retries so cleanup can resume after a crash.
     async fn release_subagent_assignment(
@@ -1109,6 +1115,19 @@ impl SessionStore for InMemorySessionStore {
             .get(execution_id)
             .filter(|slot| !slot.released)
             .and_then(|slot| slot.child.clone()))
+    }
+
+    async fn child_has_active_assignment(
+        &self,
+        child_session_id: &SessionId,
+    ) -> Result<bool, SessionStoreError> {
+        let inner = self.inner.read().map_err(|_| SessionStoreError::Store {
+            message: "session store read lock poisoned".into(),
+        })?;
+        Ok(inner
+            .assignments
+            .values()
+            .any(|slot| !slot.released && slot.child.as_ref() == Some(child_session_id)))
     }
 
     async fn release_subagent_assignment(
@@ -1899,6 +1918,9 @@ fn in_memory_active_assignments(
         .values()
         .filter(|slot| !slot.released)
         .filter_map(|slot| inner.records.get(slot.child.as_ref()?))
+        // A closed child runs nothing, so a slot its execution never released
+        // (one terminated with its workflow) heals when the child closes.
+        .filter(|child| child.lifecycle_status != SessionLifecycleStatus::Closed)
         .filter(|child| {
             child
                 .origin
@@ -3034,6 +3056,62 @@ mod tests {
         assign("edit", idle, true)
             .await
             .expect("released assignment frees capacity while the child stays open");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_closed_child_frees_a_slot_its_assignment_never_released() {
+        let store = InMemorySessionStore::new();
+        let root = SessionId::new("root");
+        let spec = CreateSession {
+            session_id: root.clone(),
+            display_name: None,
+            metadata: Default::default(),
+            origin: None,
+            delete_after_close_ms: None,
+            created_at_ms: 1,
+        };
+        store.create_session(spec.clone()).await.unwrap();
+        let limits = SubagentLimits {
+            max_concurrent: 1,
+            ..Default::default()
+        };
+        let child = |id: &str| CreateSession {
+            session_id: SessionId::new(id),
+            origin: Some(subagent_origin("root", "root", 1, limits)),
+            ..spec.clone()
+        };
+        let assign = async |id: &str, spec: CreateSession| {
+            store
+                .reserve_subagent_assignment(
+                    id,
+                    &crate::SubmissionId::new(id),
+                    spec,
+                    SessionEngine::Core,
+                    false,
+                )
+                .await
+        };
+        assign("orphaned", child("orphan")).await.unwrap();
+        assert!(
+            store
+                .child_has_active_assignment(&SessionId::new("orphan"))
+                .await
+                .unwrap()
+        );
+        assert!(matches!(
+            assign("next", child("next")).await,
+            Err(SessionStoreError::OriginLimitExceeded { .. })
+        ));
+        close_session(&store, "orphan").await;
+        assign("next", child("next"))
+            .await
+            .expect("the closed child's unreleased slot no longer counts");
+        assert!(
+            !store
+                .child_has_active_assignment(&SessionId::new("root"))
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

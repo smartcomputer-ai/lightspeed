@@ -8,6 +8,7 @@ pub mod anthropic_messages;
 pub mod blob_io;
 mod catalog_prompts;
 mod compaction;
+mod draft_preview;
 pub mod error;
 pub mod executor;
 pub mod mcp;
@@ -25,6 +26,7 @@ pub use anthropic_messages::{
     ANTHROPIC_MESSAGES_INPUT_MESSAGE_PROVIDER_KIND, AnthropicMessagesApi,
     AnthropicMessagesLlmAdapter,
 };
+pub use draft_preview::DraftPreview;
 pub use error::{LlmAdapterError, LlmAdapterResult};
 pub use executor::{LlmAdapterRegistry, LlmCompactionAdapter, LlmGenerationAdapter, LlmRuntime};
 pub use mcp::{

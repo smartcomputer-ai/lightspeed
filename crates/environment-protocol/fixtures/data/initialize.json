@@ -72,7 +72,9 @@
         "maxReadBytes": 4194304,
         "maxUnacknowledgedBytes": 1073741824,
         "maxStderrBytes": 65536,
-        "stopGraceMs": 5000
+        "stopGraceMs": 5000,
+        "readLeaseMs": 1800000,
+        "recordRetentionMs": 604800000
       },
       "filesystem": {
         "maxReadFileBytes": 8388608,

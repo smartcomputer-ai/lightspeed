@@ -65,15 +65,14 @@ async fn native_draft_survives_follow_reconnect_and_commits_once() -> anyhow::Re
     );
     let model_server = tokio::spawn(async move { axum::serve(provider, router).await });
     let adapter =
-        OpenAiResponsesLlmAdapter::new(Arc::new(oai::Client::new(config)?), store.clone())
-            .with_draft_store(store.clone());
+        OpenAiResponsesLlmAdapter::new(Arc::new(oai::Client::new(config)?), store.clone());
     let registry = LlmAdapterRegistry::new()
         .with_generation_adapter(ProviderApiKind::OpenAiResponses, Arc::new(adapter));
     let activities = WorkerActivities::for_universe(
         live_universe_id()?,
         ActivityState::from_pg_store(
             store.clone(),
-            Arc::new(LlmRuntime::new(registry)),
+            Arc::new(LlmRuntime::new(registry).with_draft_store(store.clone())),
             Arc::new(FakeTools::new(store.clone())),
         ),
     );

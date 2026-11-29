@@ -1280,7 +1280,7 @@ mod tests {
             ChatEvent::TranscriptDelta(ChatDelta::ReplaceTurns {
                 session_id: options.session_id.clone(),
                 turns: vec![ChatTurn {
-                    external_items: vec![],
+                    steps: vec![],
                     turn_id: "p3a-shell".into(),
                     user: Some(ChatMessageView {
                         id: "p3a-user".into(),

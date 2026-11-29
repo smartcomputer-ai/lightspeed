@@ -1,4 +1,5 @@
 use super::*;
+use harness::external::ExternalConfigValue as ConfigValue;
 
 fn bytes(frame: Value) -> Vec<u8> {
     serde_json::to_vec(&frame).unwrap()
@@ -16,7 +17,6 @@ fn update(session: &str, text: &str) -> Vec<u8> {
 fn initialized() -> AcpDriver {
     let mut driver = AcpDriver::default();
     let req = driver.initialize().unwrap();
-    assert_eq!(req.frame["params"]["clientCapabilities"], json!({}));
     driver
         .receive(&response(
             &req,
@@ -26,7 +26,7 @@ fn initialized() -> AcpDriver {
         .unwrap();
     driver
 }
-fn ready() -> AcpDriver {
+pub(crate) fn ready() -> AcpDriver {
     let mut driver = initialized();
     let cmd = driver.open("/work", None).unwrap();
     driver
@@ -50,7 +50,7 @@ fn permission(driver: &mut AcpDriver, id: Value) -> AcpPermission {
 #[test]
 fn two_turns_replay_identically_from_checkpoint_and_keep_native_text_out_of_state() {
     let mut driver = ready();
-    let command = driver.prompt("first").unwrap();
+    let command = driver.prompt().unwrap();
     let line = update("s", "first answer");
     assert_eq!(
         driver.receive(&line).unwrap().facts,
@@ -69,8 +69,8 @@ fn two_turns_replay_identically_from_checkpoint_and_keep_native_text_out_of_stat
         driver.receive(&ended).unwrap(),
         replay.receive(&ended).unwrap()
     );
-    let second = driver.prompt("second").unwrap();
-    assert_eq!(second, replay.prompt("second").unwrap());
+    let second = driver.prompt().unwrap();
+    assert_eq!(second, replay.prompt().unwrap());
     assert_ne!(command.operation_id, second.operation_id);
     assert_eq!(second.frame["params"]["sessionId"], "s");
     let output = update("s", "second answer");
@@ -99,7 +99,7 @@ fn load_replay_is_identified_until_the_corresponding_response() {
             restored: true
         }]
     );
-    driver.prompt("continue").unwrap();
+    driver.prompt().unwrap();
     assert_eq!(
         driver.receive(&update("prior", "new")).unwrap().facts,
         [AcpFact::Update { replay: false }]
@@ -109,7 +109,7 @@ fn load_replay_is_identified_until_the_corresponding_response() {
 #[test]
 fn decisions_and_cancel_keep_numeric_and_string_permissions_distinct() {
     let mut driver = ready();
-    let cmd = driver.prompt("task").unwrap();
+    let cmd = driver.prompt().unwrap();
     let numeric = permission(&mut driver, json!(2));
     let string = permission(&mut driver, json!("2"));
     assert_eq!(
@@ -146,7 +146,8 @@ fn decisions_and_cancel_keep_numeric_and_string_permissions_distinct() {
             .unwrap()
             .facts,
         [AcpFact::PromptEnded {
-            stop_reason: "cancelled".into()
+            stop_reason: "cancelled".into(),
+            cancelled: true,
         }]
     );
 }
@@ -154,7 +155,7 @@ fn decisions_and_cancel_keep_numeric_and_string_permissions_distinct() {
 #[test]
 fn unknown_delivery_interrupts_once_and_late_completion_cannot_revive_work() {
     let mut driver = ready();
-    let cmd = driver.prompt("task").unwrap();
+    let cmd = driver.prompt().unwrap();
     let pending = permission(&mut driver, json!(7));
     assert_eq!(
         driver.interrupt().facts,
@@ -174,7 +175,7 @@ fn unknown_delivery_interrupts_once_and_late_completion_cannot_revive_work() {
             .unwrap(),
         AcpTransition::default()
     );
-    assert!(driver.prompt("task").is_err());
+    assert!(driver.prompt().is_err());
 }
 
 #[test]
@@ -186,7 +187,11 @@ fn unsupported_methods_get_rpc_errors_and_failed_setup_can_authenticate_then_ret
     );
     assert!(matches!(
         &d.receive(&error).unwrap().facts[..],
-        [AcpFact::RequestFailed { code: -32000, .. }]
+        [AcpFact::RequestFailed {
+            method: AcpMethod::NewSession,
+            code: -32000,
+            ..
+        }]
     ));
     assert!(d.authenticate("other").is_err());
     let auth = d.authenticate("account").unwrap();
@@ -209,7 +214,7 @@ fn unsupported_methods_get_rpc_errors_and_failed_setup_can_authenticate_then_ret
 #[test]
 fn config_options_follow_the_bound_conversation_and_setter_acknowledgements() {
     let mut driver = AcpDriver::default();
-    let init = driver.initialize_with_config_options().unwrap();
+    let init = driver.initialize().unwrap();
     assert_eq!(
         init.frame["params"]["clientCapabilities"]["session"]["configOptions"],
         json!({"boolean":{}})
@@ -243,7 +248,7 @@ fn config_options_follow_the_bound_conversation_and_setter_acknowledgements() {
         set.frame["params"],
         json!({"sessionId":"s","configId":"backend","value":"b"})
     );
-    assert!(matches!(driver.prompt("race"), Err(AcpError::Phase(_))));
+    assert!(matches!(driver.prompt(), Err(AcpError::Phase(_))));
     let ack = response(&set, json!({"configOptions":[flag]}));
     let mut restored: AcpDriver =
         serde_json::from_slice(&serde_json::to_vec(&driver).unwrap()).unwrap();
@@ -265,7 +270,7 @@ fn config_options_follow_the_bound_conversation_and_setter_acknowledgements() {
         json!({"sessionId":"s","configId":"my.flag","type":"boolean","value":true})
     );
     driver.receive(&bytes(json!({"jsonrpc":"2.0","id":set.frame["id"],"error":{"code":-32602,"message":"unavailable"}}))).unwrap();
-    driver.prompt("continue with existing settings").unwrap();
+    driver.prompt().unwrap();
     let update = bytes(
         json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{
             "sessionUpdate":"config_option_update","configOptions":[model]
@@ -364,15 +369,12 @@ fn steering_requires_an_advertised_active_turn_only_policy() {
         assert_eq!(steering::supports_active_turn_steering(&init), expected);
     }
     let mut driver = ready();
-    driver.prompt("work").unwrap();
-    assert!(matches!(
-        driver.steer("change"),
-        Err(AcpError::Unsupported(_))
-    ));
+    driver.prompt().unwrap();
+    assert!(matches!(driver.steer(), Err(AcpError::Unsupported(_))));
 }
 
-#[test]
-fn steering_replies_are_correlated_across_prompt_completion_and_replay() {
+/// A bound conversation with an agent that supports active-turn steering.
+pub(crate) fn steerable() -> AcpDriver {
     let mut driver = AcpDriver::default();
     let init = driver.initialize().unwrap();
     let result = json!({"protocolVersion":1,"_meta":{"steering":{"supported":true,"idleBehaviors":["promptRequired"]}}});
@@ -382,21 +384,28 @@ fn steering_replies_are_correlated_across_prompt_completion_and_replay() {
     driver
         .receive(&response(&open, json!({"sessionId":"s"})))
         .unwrap();
-    assert!(matches!(driver.steer("too early"), Err(AcpError::Phase(_))));
-    let prompt = driver.prompt("first").unwrap();
-    let (first_id, first) = driver.steer("focus on the tests").unwrap();
+    driver
+}
+
+#[test]
+fn steering_replies_are_correlated_across_prompt_completion_and_replay() {
+    let mut driver = steerable();
+    assert!(matches!(driver.steer(), Err(AcpError::Phase(_))));
+    let prompt = driver.prompt().unwrap();
+    let (first_id, first) = driver.steer().unwrap();
+    let encoded: Value =
+        serde_json::from_slice(&first.encode(&["focus on the tests".into()]).unwrap()).unwrap();
     assert_eq!(
-        first.frame,
+        encoded,
         json!({
             "jsonrpc":"2.0", "id":first_id, "method":"_session/steering",
             "params":{"sessionId":"s","prompt":[{"type":"text","text":"focus on the tests"}],
                       "_meta":{"steering":{"idleBehavior":"promptRequired"}}}
         })
     );
-    let (second_id, second) = driver.steer("stop after the unit test").unwrap();
-    let (third_id, _) = driver.steer("one more detail").unwrap();
+    let (second_id, second) = driver.steer().unwrap();
+    let (third_id, _) = driver.steer().unwrap();
     let checkpoint = serde_json::to_string(&driver).unwrap();
-    assert!(!checkpoint.contains("focus on the tests"));
     let mut restored = serde_json::from_str::<AcpDriver>(&checkpoint).unwrap();
     for d in [&mut driver, &mut restored] {
         let rejected = bytes(
@@ -418,21 +427,44 @@ fn steering_replies_are_correlated_across_prompt_completion_and_replay() {
             }]
         );
         assert!(d.cancel().is_ok());
-        assert!(matches!(d.steer("too late"), Err(AcpError::Phase(_))));
+        assert!(matches!(d.steer(), Err(AcpError::Phase(_))));
         assert!(matches!(
             d.receive(&response(&prompt, json!({"stopReason":"cancelled"})))
                 .unwrap()
                 .facts
                 .as_slice(),
-            [AcpFact::PromptEnded { .. }]
+            [AcpFact::PromptEnded {
+                cancelled: true,
+                ..
+            }]
         ));
-        assert!(matches!(d.prompt("next"), Err(AcpError::Phase(_))));
+        assert!(matches!(d.prompt(), Err(AcpError::Phase(_))));
         assert!(
             matches!(d.receive(&response(&second, json!({"outcome":"promptRequired","reason":"noRunningTurn"}))).unwrap().facts.as_slice(),
             [AcpFact::SteeringRejected {request_id, ..}] if *request_id == second_id)
         );
         assert!(!d.has_pending_steers());
-        d.prompt("next").unwrap();
+        d.prompt().unwrap();
     }
     assert_eq!(driver, restored);
+}
+
+#[test]
+fn permissions_name_their_single_use_allow_and_reject_options() {
+    let mut driver = ready();
+    driver.prompt().unwrap();
+    let mut permission = permission(&mut driver, json!(3));
+    assert_eq!(permission.allow_once(), Some("once"));
+    assert_eq!(permission.reject_once(), None);
+    permission.options.push(AcpPermissionOption {
+        option_id: "never".into(),
+        kind: "reject_always".into(),
+        name: "Never".into(),
+    });
+    permission.options.push(AcpPermissionOption {
+        option_id: "no".into(),
+        kind: "reject_once".into(),
+        name: "No".into(),
+    });
+    assert_eq!(permission.reject_once(), Some("no"));
 }

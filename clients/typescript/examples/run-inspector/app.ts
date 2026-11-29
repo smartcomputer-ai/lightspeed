@@ -193,16 +193,21 @@ function timelineItem(item: RunTimelineItem): Node {
 }
 
 function toolItem(tool: RunTimelineTool): Node {
-  const { call } = tool;
-  const failed = call?.isError || call?.status === "failed";
+  // A call Lightspeed scheduled reports through `call`; any other, such as an
+  // external agent's, through its step and the text of its entries.
+  const { call, step } = tool;
+  const status = call?.status ?? step?.status ?? "unknown";
+  const durationMs = call?.durationMs ?? step?.durationMs;
+  const failed = call?.isError || step?.isError || status === "failed";
   const box = h("div", { class: "item" },
     h("strong", {
-      text: `${tool.name} · ${call?.status ?? "unknown"}${call?.durationMs != null ? ` · ${call.durationMs} ms` : ""}`,
+      text: `${tool.name} · ${status}${durationMs != null ? ` · ${durationMs} ms` : ""}`,
       ...(failed ? { class: "failed" } : {}),
     }),
-    h("pre", { text: call?.arguments ?? "" }),
+    h("pre", { text: call?.arguments ?? tool.callEntry?.text ?? "" }),
   );
-  if (call?.output) box.append(h("pre", { text: call.output }));
+  const output = call?.output ?? tool.resultEntry?.text;
+  if (output) box.append(h("pre", { text: output }));
   // A tool's output in the run is a bounded preview; the whole of it is a blob.
   const outputRef = call?.outputRef;
   if (call?.outputPreviewTruncated && outputRef) {

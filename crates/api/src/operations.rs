@@ -31,6 +31,10 @@ pub enum AgentApiErrorKind {
     /// has stopped, so nothing can serve it. Nothing restarts it behind the caller:
     /// `session/restart`, or a retried `session/start` with its id, brings it back.
     SessionExecutionStopped,
+    /// An external session's agent can no longer load its recorded
+    /// conversation, so the session cannot run again. It stays readable and
+    /// closable; a new session starts a new conversation.
+    ConversationLost,
     /// The environment exists but is not reachable yet: it is still
     /// provisioning, its provider is waking or booting it after a data
     /// route dial, or its registered daemon is reconnecting. Distinct from
@@ -295,7 +299,7 @@ macro_rules! for_each_universe_operation {
         ["Share a session with the universe", "Moves an unshared root session to universe visibility, one way; its delegated children follow it. Refused on a bot's session, a delegated child, and a session already shared. Core applies it for any caller of the method; who may share is the caller's gate's decision."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ShareSession),
         http: (POST, "/api/v1/universes/{universe}/sessions/{sessionId}/share", [("sessionId", "sessionId")], [], Json, Ok),
     $crate::METHOD_SESSION_EVENTS_FOLLOW => follow_session($crate::SessionFollowParams) -> () =>
-        ["Follow one session transcript", "Requires Accept: text/event-stream. Streams consecutive durable event pages after the supplied sequence, then an ordered snapshot of active drafts at the same head. Later draft changes name their base revision and UTF-8 byte offsets. On disconnect or revision mismatch, reconnect after the last durable sequence applied. Streams rotate after 15 minutes."], streaming: $crate::SESSION_FOLLOW_NOTIFICATIONS, access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
+        ["Follow one session transcript", "Requires Accept: text/event-stream. Each connection starts with no live drafts. Every update frame carries consecutive durable events after the supplied sequence, then the draft changes that hold at its cursor; apply both before rendering. A draft whose item a frame commits is removed in that frame. On disconnect, reconnect after the last durable sequence applied and discard the drafts. Streams rotate after 15 minutes."], streaming: $crate::SESSION_FOLLOW_NOTIFICATIONS, access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
         http: (GET, "/api/v1/universes/{universe}/sessions/{sessionId}/follow", [("sessionId", "sessionId")], ["after"], Sse, Ok),
     $crate::METHOD_SESSION_EVENTS_READ => read_session_events($crate::SessionEventsReadParams) -> $crate::SessionEventsReadResponse =>
         ["Read the session event stream", "Returns chronological events. Forward (default) follows after and supports long-polling. Backward reads the latest window below before (or the head); pass nextCursor as before until complete. Follow live events after the initial backward headCursor. Windows may split runs/tool batches; keep historical reconstruction separate from live controls."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),

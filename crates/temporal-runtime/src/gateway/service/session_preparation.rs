@@ -24,6 +24,7 @@ impl SessionPreparationService {
             .subagents
             .as_ref()
             .is_some_and(harness::SubagentsFeature::can_delegate);
+        config.agent_close = config.agent_message;
         config.environment_read = features.environments.is_some();
         config.environment_selection = features
             .environments

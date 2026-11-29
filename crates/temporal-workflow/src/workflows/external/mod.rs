@@ -1,5 +1,15 @@
 //! Session controller for a locally configured harness. It owns the public
 //! run queue, the ACP generation, and the committed environment journal cursor.
+//!
+//! Durable controller state is the fold of the session log
+//! ([`ExternalSessionState`]): every event this controller appends is applied
+//! to it, and a controller started for a session with history folds the stored
+//! log. Continue-as-new carries the fold with the protocol correlation and the
+//! receipts that the log does not record.
+//!
+//! The controller never appends while a journal pump is committing. A pump is
+//! the only other writer of the log; a preempted pump is cancelled and awaited
+//! until it returns what it committed.
 mod admissions;
 mod config;
 mod instance;
@@ -7,7 +17,7 @@ mod steering;
 
 use std::{
     collections::{BTreeMap, VecDeque},
-    time::UNIX_EPOCH,
+    time::{Duration, UNIX_EPOCH},
 };
 
 use super::WorkflowContextExt;
@@ -16,29 +26,59 @@ use crate::{
     AgentQueuedRunSummary, AgentSessionStatus, AppendEventsRequest, ExternalOpenRequest,
     ExternalSessionArgs, WorkflowActivities,
 };
+use acp::{AcpDriver, AcpPermission, AcpRequestId};
 use futures::{FutureExt, pin_mut, select_biased};
 use harness::{
-    RunSource, RunStatus, SessionPosition, SubmissionId,
-    external::{
-        ExternalEvent,
-        acp::{AcpDriver, AcpPermission, AcpRequestId},
-    },
+    RunStatus,
+    external::{ExternalEvent, ExternalRunFailure, ExternalSessionState},
 };
 use serde::{Deserialize, Serialize};
 use temporalio_macros::{workflow, workflow_methods};
 use temporalio_sdk::{
-    ContinueAsNewOptions, SyncWorkflowContext, WorkflowContext, WorkflowContextView, WorkflowResult,
+    CancellableFuture, ContinueAsNewOptions, SyncWorkflowContext, WorkflowContext,
+    WorkflowContextView, WorkflowResult,
 };
 
 type Context = WorkflowContext<ExternalSessionWorkflow>;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct Run {
-    id: u64,
-    submission: Option<SubmissionId>,
-    source: RunSource,
-    notify: Vec<harness::RunTerminalNotifyIntent>,
+/// Controller timing, in one place.
+mod timing {
+    use std::time::Duration;
+
+    /// A cancelled prompt that has not ended by then is stopped with its process.
+    pub(super) const CANCEL_ESCALATION: Duration = Duration::from_secs(10);
+    /// Longest one journal pump waits while a run or a preparation is in flight.
+    pub(super) const POLL_WAIT: Duration = Duration::from_secs(20);
+    /// Longest one drain pump waits for a stopping process to settle.
+    pub(super) const DRAIN_WAIT: Duration = Duration::from_secs(5);
+    /// Longest a stopping process may take to settle before it is abandoned.
+    pub(super) const DRAIN_BUDGET: Duration = Duration::from_secs(60);
+    /// How long an ended prompt waits for the agent to acknowledge its steering.
+    pub(super) const STEER_ACK_GRACE: Duration = Duration::from_secs(10);
+    /// How long a configuration preparation may take.
+    pub(super) const CONFIG_PREPARATION: Duration = Duration::from_secs(60);
+    /// An idle process whose agent can load its conversation again retires
+    /// after this; the next run loads the conversation in a fresh process.
+    pub(super) const RESTORABLE_IDLE_RETIREMENT: Duration = Duration::from_secs(60);
+    /// An idle process whose agent cannot load its conversation is stopped
+    /// after this, which loses the conversation. It must stay below envd's read
+    /// lease, which would stop the process anyway.
+    pub(super) const NON_RESTORABLE_IDLE_STOP: Duration = Duration::from_secs(15 * 60);
+}
+
+/// Finished runs and refused admissions kept for status readers.
+const MAX_RETAINED_SUMMARIES: usize = 256;
+
+fn millis(duration: Duration) -> u64 {
+    duration.as_millis().try_into().unwrap_or(u64::MAX)
+}
+
+/// What the log does not record about the active run.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct RunProgress {
+    /// A prompt for the run may have reached the agent.
     prompted: bool,
+    /// When cancellation was requested.
     cancel_at: Option<u64>,
 }
 
@@ -52,52 +92,33 @@ struct PendingPermission {
 }
 impl From<AcpPermission> for PendingPermission {
     fn from(permission: AcpPermission) -> Self {
-        let offered = |kind: &str| {
-            permission
-                .options
-                .iter()
-                .find(|o| o.kind == kind)
-                .map(|o| o.option_id.clone())
-        };
         Self {
+            allow_once: permission.allow_once().map(str::to_owned),
+            reject_once: permission.reject_once().map(str::to_owned),
             request_id: permission.request_id,
-            allow_once: offered("allow_once"),
-            reject_once: offered("reject_once"),
         }
     }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Snapshot {
-    head: Option<SessionPosition>,
-    cwd: String,
-    next_run: u64,
-    next_permission: u64,
-    generation: u64,
-    instance: Option<String>,
+    /// The fold of the session log.
+    log: ExternalSessionState,
     driver: AcpDriver,
-    #[serde(default)]
     config: config::Settings,
-    conversation: Option<String>,
-    can_restore: bool,
+    /// The live process is loading the recorded conversation; its replay is
+    /// retained history and is not imported.
     restoring: bool,
     idle_since: Option<u64>,
+    /// Journal position of the live process committed through.
     cursor: u64,
-    /// Highest committed note and highest note assigned to a prompt dispatch.
-    /// Note content stays in the session log across workflow rollovers.
-    #[serde(default)]
-    last_agent_message: u64,
-    #[serde(default)]
-    dispatched_agent_message: u64,
-    // Set only by new import results; old recorded activities replay their original appends.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The run whose transcript items may be open in the import state.
+    #[serde(skip_serializing_if = "Option::is_none")]
     semantic: Option<SemanticRun>,
-    active: Option<Run>,
-    queued: VecDeque<Run>,
+    progress: RunProgress,
     permissions: BTreeMap<String, PendingPermission>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     steers: BTreeMap<u64, steering::Pending>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     ending: Option<steering::Ending>,
     finished: VecDeque<AgentFinishedRunSummary>,
     failures: VecDeque<AgentAdmissionFailure>,
@@ -107,22 +128,21 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
-    fn check_agent_message_head(&self, observed: u64) -> Result<(), harness::CommandRejection> {
-        // The sender reads the recipient head before looking for a keyed receipt.
-        // An intervening note can invalidate that read. Agent output cannot.
-        let head = self.head.as_ref().map_or(0, |head| head.seq.as_u64());
-        if (self.last_agent_message..=head).contains(&observed) {
-            Ok(())
-        } else {
-            let revision = if observed > head {
-                head
-            } else {
-                self.last_agent_message
-            };
-            Err(harness::CommandRejection::context_revision_conflict(
-                observed, revision,
-            ))
-        }
+    fn active_run(&self) -> Option<u64> {
+        self.log.active.as_ref().map(|run| run.id)
+    }
+
+    fn cwd(&self) -> &str {
+        self.log
+            .binding
+            .as_ref()
+            .and_then(|binding| binding.cwd.as_deref())
+            .unwrap_or_default()
+    }
+
+    /// A run or a preparation is waiting on the agent.
+    fn busy(&self) -> bool {
+        self.log.active.is_some() || self.config.pending()
     }
 }
 
@@ -130,7 +150,6 @@ impl Snapshot {
 struct SemanticRun {
     run_id: u64,
     instance_id: String,
-    cursor: u64,
 }
 
 #[workflow]
@@ -158,38 +177,45 @@ impl ExternalSessionWorkflow {
             ))
             .into());
         }
-        let mut state = args
-            .continuation
-            .take()
-            .map(|state| *state)
-            .unwrap_or_default();
         ctx.state_mut(|w| w.session_id = args.session_id.to_string());
+        let mut state = match args.continuation.take() {
+            Some(state) => *state,
+            None => {
+                let request = ExternalOpenRequest {
+                    args: args.clone(),
+                    observed_at_ms: now(ctx),
+                };
+                let opened = ctx
+                    .execute_activity(
+                        WorkflowActivities::external_session_open,
+                        request,
+                        crate::recovery_poll_activity_options(),
+                    )
+                    .await
+                    .map_err(|error| {
+                        let message = super::session::activity_failure_message(&error);
+                        ctx.state_mut(|w| w.opening_error = Some(message.clone()));
+                        fatal(ctx, anyhow::anyhow!(message))
+                    })?;
+                let mut state = Snapshot {
+                    log: opened.state,
+                    ..Snapshot::default()
+                };
+                instance::recover(ctx, &args, &mut state)
+                    .await
+                    .map_err(|e| fatal(ctx, e))?;
+                state
+            }
+        };
         ctx.state_mut(|w| w.state.operations = state.operations.clone());
-        if state.head.is_none() {
-            let request = ExternalOpenRequest {
-                args: args.clone(),
-                observed_at_ms: now(ctx),
-            };
-            let opened = ctx
-                .execute_activity(
-                    WorkflowActivities::external_session_open,
-                    request,
-                    crate::recovery_poll_activity_options(),
-                )
-                .await
-                .map_err(|error| {
-                    let message = super::session::activity_failure_message(&error);
-                    ctx.state_mut(|w| w.opening_error = Some(message.clone()));
-                    fatal(ctx, anyhow::anyhow!(message))
-                })?;
-            state.cwd = opened.cwd;
-            state.head = Some(opened.head);
-            state.config.revision = u64::from(!args.options.is_empty());
-            state.config.overrides = std::mem::take(&mut args.options);
-        }
-        let outcome = drive(ctx, &mut args, &mut state).await;
+        let outcome = if state.log.closed {
+            ctx.state_mut(|w| w.state = state.clone());
+            Ok(())
+        } else {
+            drive(ctx, &mut args, &mut state).await
+        };
         if matches!(outcome, Err(temporalio_sdk::WorkflowTermination::Failed(_)))
-            && state.instance.is_some()
+            && state.log.instance.is_some()
         {
             // A rejected session append cannot be fixed by appending cleanup
             // events. The environment can still stop the process by its durable ID.
@@ -257,15 +283,18 @@ impl ExternalSessionWorkflow {
     }
     #[query(name = "external_config_options")]
     pub fn config_options(&self, _ctx: &WorkflowContextView) -> crate::ExternalConfigOptions {
-        self.state.config.snapshot(&self.state.driver)
+        self.state
+            .config
+            .snapshot(&self.state.driver, &self.state.log)
     }
     #[query(name = "status")]
     pub fn status(&self, _ctx: &WorkflowContextView) -> AgentSessionStatus {
         let s = &self.state;
+        let initialized = s.log.head.is_some();
         AgentSessionStatus {
             session_id: self.session_id.clone(),
-            initialized: s.head.is_some(),
-            ready: s.head.is_some() && !s.closing,
+            initialized,
+            ready: initialized && !s.closing && !s.log.closed,
             setup_error: self.opening_error.clone().map(api::AgentApiError::rejected),
             pending_admissions: self.inbox.len(),
             pending_submission_ids: self
@@ -282,23 +311,24 @@ impl ExternalSessionWorkflow {
             pending_tool_batch_unparks: 0,
             active_waits: s.permissions.len(),
             pending_emissions: 0,
-            active_run: s.active.as_ref().map(|r| AgentActiveRunSummary {
+            active_run: s.log.active.as_ref().map(|r| AgentActiveRunSummary {
                 run_id: r.id,
-                status: if r.cancel_at.is_some() {
+                status: if r.cancellation_requested {
                     RunStatus::Cancelling
                 } else {
                     RunStatus::Running
                 },
-                submission_id: r.submission.clone(),
+                submission_id: r.submission_id.clone(),
                 active_turn_id: None,
                 active_tool_batch_id: None,
             }),
             queued_runs: s
+                .log
                 .queued
                 .iter()
                 .map(|r| AgentQueuedRunSummary {
                     run_id: r.id,
-                    submission_id: r.submission.clone(),
+                    submission_id: r.submission_id.clone(),
                     input: r.source.input().to_vec(),
                 })
                 .collect(),
@@ -321,6 +351,8 @@ fn fatal(ctx: &Context, error: anyhow::Error) -> temporalio_sdk::ApplicationFail
     ctx.state_mut(|w| w.fatal = Some(error.to_string()));
     temporalio_sdk::ApplicationFailure::new(error)
 }
+
+/// Append events at the folded head and apply them to the fold.
 async fn append(
     ctx: &Context,
     args: &ExternalSessionArgs,
@@ -333,7 +365,7 @@ async fn append(
     let timestamp = now(ctx);
     let request = AppendEventsRequest {
         session_id: args.session_id.clone(),
-        expected_head: s.head.clone(),
+        expected_head: s.log.head.clone(),
         events: events
             .iter()
             .map(|event| event.uncommitted(timestamp))
@@ -347,37 +379,41 @@ async fn append(
         )
         .await
         .map_err(|error| super::session::append_failure(&error))?;
-    s.head = Some(
-        result
-            .entries
-            .last()
-            .ok_or_else(|| anyhow::anyhow!("missing external append receipt"))?
-            .position
-            .clone(),
-    );
+    if result.entries.len() != events.len() {
+        anyhow::bail!("external append receipt does not match its events");
+    }
+    for (entry, event) in result.entries.iter().zip(&events) {
+        s.log.apply(&entry.position, event);
+    }
     Ok(())
 }
 
 // A storage failure fences the execution. A transport failure fences the
-// generation and tells the caller that its outstanding prompt may have run.
+// generation and tells the caller that its outstanding prompt may have run. A
+// conversation the agent cannot load again ends the session's runs for good.
 async fn handle(
     ctx: &Context,
     args: &ExternalSessionArgs,
     s: &mut Snapshot,
     result: anyhow::Result<()>,
 ) -> WorkflowResult<()> {
-    if let Err(error) = result {
-        if error.is::<instance::GenerationError>() {
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if error.is::<instance::ConversationLostError>() => {
+            instance::conversation_lost(ctx, args, s, error.to_string())
+                .await
+                .map_err(|e| fatal(ctx, e).into())
+        }
+        Err(error) if error.is::<instance::GenerationError>() => {
             config::failed(ctx, s, &error.to_string());
             instance::lost(ctx, args, s, error.to_string())
                 .await
-                .map_err(|e| fatal(ctx, e))?;
-        } else {
-            return Err(fatal(ctx, error).into());
+                .map_err(|e| fatal(ctx, e).into())
         }
+        Err(error) => Err(fatal(ctx, error).into()),
     }
-    Ok(())
 }
+
 async fn close(ctx: &Context, args: &ExternalSessionArgs, s: &mut Snapshot) -> anyhow::Result<()> {
     ctx.state_mut(|w| {
         w.state.closing = true;
@@ -396,12 +432,13 @@ async fn close(ctx: &Context, args: &ExternalSessionArgs, s: &mut Snapshot) -> a
     steering::interrupt(s);
     let interrupted = s.driver.interrupt();
     instance::expire(ctx, args, s, interrupted.facts).await?;
-    instance::stop(ctx, args, s).await?;
-    if let Some(run) = s.active.take() {
+    // An unreachable environment must not keep the session open.
+    instance::retire(ctx, args, s).await?;
+    if let Some(run) = s.active_run() {
         let outcome = steering::terminal_or(s, Terminal::Cancelled);
         finish(ctx, args, s, run, outcome).await?;
     }
-    while let Some(run) = s.queued.pop_front() {
+    while let Some(run) = s.log.queued.front().map(|run| run.id) {
         finish(ctx, args, s, run, Terminal::Cancelled).await?;
     }
     append(ctx, args, s, vec![ExternalEvent::Closed {}]).await
@@ -412,38 +449,31 @@ enum Terminal {
     Completed(String),
     Failed(String),
     Interrupted(String),
+    ConversationLost(String),
     Cancelled,
 }
 
+/// End an accepted run, active or queued, and tell everyone it promised to.
 async fn finish(
     ctx: &Context,
     args: &ExternalSessionArgs,
     s: &mut Snapshot,
-    run: Run,
+    id: u64,
     outcome: Terminal,
 ) -> anyhow::Result<()> {
-    let id = run.id;
-    let output = if s
-        .semantic
-        .as_ref()
-        .is_some_and(|source| source.run_id == id)
-    {
-        let source = s.semantic.take().unwrap();
-        instance::commit(
-            ctx,
-            args,
-            s,
-            &source.instance_id,
-            Some(id),
-            source.cursor,
-            source.cursor,
-            true,
-            instance::CommitBoundary::Finalized,
-            None,
-        )
-        .await?
-    } else {
-        None
+    let run = s
+        .log
+        .run(id)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("external run {id} is not open"))?;
+    let output = match s.semantic.take() {
+        Some(source) if source.run_id == id => {
+            instance::seal(ctx, args, s, &source.instance_id, id).await?
+        }
+        other => {
+            s.semantic = other;
+            None
+        }
     };
     let (mut event, status) = outcome.event(id);
     let output = if let ExternalEvent::RunCompleted { output_ref, .. } = &mut event {
@@ -453,20 +483,23 @@ async fn finish(
         None
     };
     append(ctx, args, s, vec![event]).await?;
+    if s.log.active.is_none() {
+        s.progress = RunProgress::default();
+    }
     s.finished.push_back(AgentFinishedRunSummary {
         run_id: id,
         status,
-        submission_id: run.submission,
+        submission_id: run.submission_id,
         output: output.clone(),
     });
-    if s.finished.len() > 256 {
+    if s.finished.len() > MAX_RETAINED_SUMMARIES {
         s.finished.pop_front();
     }
     for intent in run.notify {
         let envelope = harness::EmissionEnvelope::run_terminal(
             args.universe_id,
             args.session_id.clone(),
-            s.head.as_ref().unwrap().seq,
+            s.log.head.as_ref().expect("a terminal was appended").seq,
             intent.token,
             harness::RunId::new(id),
             status,
@@ -531,47 +564,85 @@ async fn drive(
             args.continuation = Some(Box::new(state.clone()));
             ctx.continue_as_new(args.clone(), ContinueAsNewOptions::default())?;
         }
-        if state.active.is_none()
-            && !state.config.pending()
-            && let Some(run) = state.queued.pop_front()
+        if !state.busy()
+            && let Some(run) = state.log.queued.front().cloned()
         {
             append(
                 ctx,
                 args,
                 state,
-                vec![ExternalEvent::RunStarted { run_id: run.id }],
+                vec![
+                    ExternalEvent::RunStarted { run_id: run.id },
+                    ExternalEvent::InputCommitted {
+                        run_id: run.id,
+                        steering_seq: None,
+                        input: run.source.input().to_vec(),
+                    },
+                ],
             )
             .await
             .map_err(|e| fatal(ctx, e))?;
             state.idle_since = None;
-            state.active = Some(run);
+            state.progress = RunProgress::default();
             let result = instance::begin(ctx, args, state).await;
             handle(ctx, args, state, result).await?;
             continue;
         }
-        if state.instance.is_some() {
-            if state.active.is_none()
-                && !state.config.pending()
-                && idle_retirement_due(state, now(ctx))
-            {
-                let result = instance::stop(ctx, args, state).await;
-                handle(ctx, args, state, result).await?;
-                continue;
-            }
-            let result = instance::poll(ctx, args, state).await;
+        if state.busy() {
+            let result = if state.log.live_instance().is_some() {
+                instance::poll(ctx, args, state).await
+            } else {
+                Err(instance::generation_error(
+                    "external run has no agent process",
+                ))
+            };
             handle(ctx, args, state, result).await?;
             continue;
         }
-        let wait = ctx.wait_for_state(|w| !w.inbox.is_empty() || !w.config_requests.is_empty());
-        let cancel = ctx.cancelled().fuse();
-        pin_mut!(wait, cancel);
-        select_biased! {_=cancel=>{},_=wait=>{}}
+        // Idle: no run and no preparation. The process is not polled; the
+        // controller waits for work or for its retirement.
+        let retirement = if state.log.live_instance().is_some() {
+            let now_ms = now(ctx);
+            let idle_since = *state.idle_since.get_or_insert(now_ms);
+            let limit = millis(if state.log.can_restore {
+                timing::RESTORABLE_IDLE_RETIREMENT
+            } else {
+                timing::NON_RESTORABLE_IDLE_STOP
+            });
+            let idle = now_ms.saturating_sub(idle_since);
+            if idle >= limit {
+                let result = instance::retire_idle(ctx, args, state).await;
+                handle(ctx, args, state, result).await?;
+                continue;
+            }
+            Some(Duration::from_millis(limit - idle))
+        } else {
+            None
+        };
+        wait_for_work(ctx, retirement).await;
     }
 }
 
-fn idle_retirement_due(s: &mut Snapshot, now_ms: u64) -> bool {
-    let idle_since = *s.idle_since.get_or_insert(now_ms);
-    s.can_restore && now_ms.saturating_sub(idle_since) >= 60_000
+/// Wait for an admission, a preparation, cancellation or the retirement timer.
+async fn wait_for_work(ctx: &Context, retirement: Option<Duration>) {
+    let wait = ctx.wait_for_state(|w| !w.inbox.is_empty() || !w.config_requests.is_empty());
+    let cancel = ctx.cancelled().fuse();
+    pin_mut!(wait, cancel);
+    match retirement {
+        Some(duration) => {
+            let timer = ctx.timer_with_manual_cancellation(duration);
+            pin_mut!(timer);
+            let fired = select_biased! {
+                _ = cancel => false,
+                _ = wait => false,
+                _ = timer.as_mut().fuse() => true,
+            };
+            if !fired {
+                CancellableFuture::cancel(timer.as_ref().get_ref());
+            }
+        }
+        None => select_biased! {_ = cancel => {}, _ = wait => {}},
+    }
 }
 
 impl Terminal {
@@ -586,7 +657,19 @@ impl Terminal {
                 RunStatus::Completed,
             ),
             Terminal::Failed(reason) => (
-                ExternalEvent::RunFailed { run_id: id, reason },
+                ExternalEvent::RunFailed {
+                    run_id: id,
+                    reason,
+                    failure: ExternalRunFailure::Agent,
+                },
+                RunStatus::Failed,
+            ),
+            Terminal::ConversationLost(reason) => (
+                ExternalEvent::RunFailed {
+                    run_id: id,
+                    reason,
+                    failure: ExternalRunFailure::ConversationLost,
+                },
                 RunStatus::Failed,
             ),
             Terminal::Interrupted(reason) => (
@@ -604,35 +687,47 @@ impl Terminal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use harness::SessionPosition;
+
     #[test]
-    fn note_fences_survive_rollover_and_ignore_unrelated_stream_updates() {
-        let snapshot = Snapshot {
-            head: Some(SessionPosition {
-                seq: harness::EventSeq::new(120),
-            }),
-            last_agent_message: 45,
-            dispatched_agent_message: 11,
-            ..Snapshot::default()
-        };
+    fn controller_state_survives_rollover_with_its_note_fences() {
+        let mut snapshot = Snapshot::default();
+        snapshot.log.head = Some(SessionPosition {
+            seq: harness::EventSeq::new(120),
+        });
+        snapshot.log.last_agent_message = 45;
+        snapshot.log.dispatched_agent_message = 11;
+        snapshot.progress.prompted = true;
         let restored: Snapshot =
             serde_json::from_value(serde_json::to_value(snapshot).unwrap()).unwrap();
-        assert_eq!(restored.dispatched_agent_message, 11);
-        assert!(restored.check_agent_message_head(45).is_ok());
+        assert_eq!(restored.log.dispatched_agent_message, 11);
+        assert!(restored.progress.prompted);
+        assert!(restored.log.check_agent_message_head(45).is_ok());
         assert_eq!(
-            restored.check_agent_message_head(44).unwrap_err().kind,
+            restored.log.check_agent_message_head(44).unwrap_err().kind,
             harness::CommandRejectionKind::RevisionConflict
         );
-        assert!(restored.check_agent_message_head(121).is_err());
+        assert!(restored.log.check_agent_message_head(121).is_err());
     }
+
     #[test]
-    fn retire_only_a_resumable_instance_after_the_idle_grace() {
-        let mut s = Snapshot::default();
-        assert!(!idle_retirement_due(&mut s, 1));
-        assert!(!idle_retirement_due(&mut s, 120_001));
-        s.can_restore = true;
-        s.idle_since = None;
-        assert!(!idle_retirement_due(&mut s, 200_000));
-        assert!(!idle_retirement_due(&mut s, 259_999));
-        assert!(idle_retirement_due(&mut s, 260_000));
+    fn idle_stops_stay_below_the_environment_read_lease() {
+        // envd stops a process with no read or send for 30 minutes.
+        assert!(timing::NON_RESTORABLE_IDLE_STOP < Duration::from_secs(30 * 60));
+        assert!(timing::RESTORABLE_IDLE_RETIREMENT < timing::NON_RESTORABLE_IDLE_STOP);
+    }
+
+    #[test]
+    fn a_conversation_loss_fails_the_run_with_its_typed_reason() {
+        let (event, status) = Terminal::ConversationLost("gone".into()).event(3);
+        assert_eq!(status, RunStatus::Failed);
+        assert_eq!(
+            event,
+            ExternalEvent::RunFailed {
+                run_id: 3,
+                reason: "gone".into(),
+                failure: ExternalRunFailure::ConversationLost,
+            }
+        );
     }
 }

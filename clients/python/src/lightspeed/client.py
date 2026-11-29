@@ -22,9 +22,10 @@ from ._generated import OPERATION_INFO, GeneratedClient
 from ._http import HTTP_OPERATIONS
 from ._options import UNSET, HeaderProvider, HeadersInput, Unset
 from .errors import LightspeedApiError, LightspeedTransportError
+from .follow import SessionFollowFrame, SessionFollowState, apply_session_follow_update
 from .types import (
     AgentNotification,
-    SessionFollowNotification,
+    SessionFollowUpdate,
     UniverseWatchParams,
     BlobPutParams,
     BlobPutResult,
@@ -423,22 +424,28 @@ class AsyncLightspeedClient(GeneratedClient):
     async def follow_session(
         self, session_id: str, *, after: int = 0, headers: HeadersInput | None = None,
         reconnect: bool = True,
-    ) -> AsyncIterator[SessionFollowNotification]:
-        """Follow committed transcript events and live drafts, resuming after the last event."""
+    ) -> AsyncIterator[SessionFollowFrame]:
+        """Follow committed events and live drafts.
+
+        Each frame carries the events it committed and the state after it. A reconnect
+        resumes after the last applied event and starts again with no drafts.
+        """
         async with aclosing(self._stream_notifications(
             "session/events/follow", {"sessionId": session_id, "after": after}, headers, reconnect,
         )) as stream:
-            async for event in stream:
-                yield cast(SessionFollowNotification, event)
+            async for frame in stream:
+                yield cast(SessionFollowFrame, frame)
 
     async def _stream_notifications(
         self, operation: str, params: dict[str, Any], headers: HeadersInput | None, reconnect: bool,
-    ) -> AsyncGenerator[AgentNotification | SessionFollowNotification]:
-        limit = (2 if operation == "universe/watch" else 16) * 1024 * 1024
+    ) -> AsyncGenerator[AgentNotification | SessionFollowFrame]:
+        follow = operation == "session/events/follow"
+        limit = (16 if follow else 2) * 1024 * 1024
         attempts = 0
         while True:
             response = None
             try:
+                state = SessionFollowState(cursor=params["after"]) if follow else None
                 request = await self._build_request(operation, params, headers)
                 request.extensions["timeout"] = {"connect": 15.0, "read": 45.0, "write": 15.0, "pool": 15.0}
                 response = await self._send(request, stream=True)
@@ -447,39 +454,31 @@ class AsyncLightspeedClient(GeneratedClient):
                     self._response_json(response)
                 if not response.headers.get("content-type", "").startswith("text/event-stream"):
                     raise LightspeedTransportError("Response was not an event stream", status=response.status_code)
-                revision = None
-                end_event = "watch/end" if operation == "universe/watch" else "session/follow/end"
+                end_event = "session/follow/end" if follow else "watch/end"
                 notifications = cast(list[str], OPERATION_INFO[operation]["notifications"])
                 async for event, message in _event_stream_frames(response, limit):
                     if event == end_event:
                         break
                     if event not in notifications:
                         raise LightspeedTransportError("Unknown stream notification")
-                    if event == "session/follow/read":
-                        cursor = params["after"]
-                        if message["after"]["seq"] != cursor or message["through"]["seq"] != cursor + 1:
-                            raise LightspeedTransportError("Invalid session follow read cursor")
-                        page = await self.read_events(
-                            params["sessionId"], after={"seq": cursor}, limit=1, headers=headers,
-                        )
-                        message = {"events": page.get("events", []), "through": message["through"]}
-                        event = "session/follow/events"
-                    if event == "session/follow/events":
-                        events = message["events"]
-                        cursor = params["after"]
-                        if (not events or events[-1]["cursor"] != message["through"] or
-                                any(item["cursor"]["seq"] != cursor + i for i, item in enumerate(events, 1))):
-                            raise LightspeedTransportError("Session follow history is not contiguous")
-                        params["after"] = message["through"]["seq"]
-                    elif event in ("session/follow/snapshot", "session/follow/delta"):
-                        if (message["head"]["seq"] != params["after"] or
-                                (event == "session/follow/delta" and
-                                 (message["fromRevision"] != revision or revision is None or
-                                  message["revision"] < revision))):
-                            raise LightspeedTransportError("Session follow snapshot is out of date", transient=True)
-                        revision = message["revision"]
                     attempts = 0
-                    yield cast(AgentNotification | SessionFollowNotification, {"method": event, "params": message})
+                    if state is None:
+                        yield cast(AgentNotification, {"method": event, "params": message})
+                        continue
+                    if event == "session/follow/read":
+                        # The one event after `after` was too large for a frame.
+                        read_after = message["after"]["seq"]
+                        page = await self.read_events(
+                            params["sessionId"], after={"seq": read_after}, limit=1, headers=headers,
+                        )
+                        message = {
+                            "events": page.get("events", []), "through": {"seq": read_after + 1},
+                            "drafts": message["drafts"],
+                        }
+                    update = cast(SessionFollowUpdate, message)
+                    state = apply_session_follow_update(state, update)
+                    params["after"] = state.cursor
+                    yield SessionFollowFrame(events=update["events"], state=state)
             except LightspeedApiError as error:
                 if (operation != "session/events/follow" or not reconnect or
                         (error.status < 500 and error.status not in (408, 429))):

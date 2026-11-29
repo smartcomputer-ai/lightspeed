@@ -437,6 +437,9 @@ pub enum ToolCallDisplayGroup {
     Other,
 }
 
+/// The tool step of a context entry whose tool Lightspeed did not schedule: a
+/// provider-hosted tool, or a tool an external agent ran. Scheduled tools report
+/// through tool batches instead.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderContextDisplayView {
@@ -445,12 +448,18 @@ pub struct ProviderContextDisplayView {
     pub status: ToolItemStatus,
     #[serde(default)]
     pub is_error: bool,
+    /// Absent on an external agent's tool call, whose entry `text` holds them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arguments: Option<String>,
+    /// Absent on an external agent's tool result, whose entry `text` holds it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Elapsed milliseconds of the call, when the tool's host reported or
+    /// observed them. Present only on a finished call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
 }
 
 /// A source the assistant cited, in the same shape for every provider. The
@@ -635,6 +644,8 @@ pub struct ContextEntryView {
     /// Other values are allowed; omission means unknown. Not an authorization identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+    /// Unique within the session. An external agent's entry carries its
+    /// transcript item id, which the item's live draft also uses.
     pub id: ItemId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
@@ -643,7 +654,8 @@ pub struct ContextEntryView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    /// Immutable artifact recording this entry's origin or construction.
+    /// Immutable artifact recording this entry's origin or construction. For
+    /// an external agent's entry, the agent's native record of the item.
     pub provenance_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     /// Native item identity derived from the payload, when present.
@@ -656,6 +668,9 @@ pub struct ContextEntryView {
     /// its original content through `blobs/read`. Messages and reasoning are full.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub text_truncated: bool,
+    /// Tool step of a provider-hosted tool entry, or of an external agent's tool
+    /// call or result. Absent for tools Lightspeed scheduled, whose status is in
+    /// their tool batch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<ProviderContextDisplayView>,
     /// Sources this assistant message cites, derived from its own native
@@ -716,6 +731,11 @@ pub enum ContextEntrySourceView {
     },
     Runtime {
         label: String,
+    },
+    /// Produced by an external session's agent during the run: a message,
+    /// reasoning, a tool call or a tool result. External runs have no turns.
+    ExternalAgent {
+        run_id: RunId,
     },
 }
 

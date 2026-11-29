@@ -1,7 +1,9 @@
 import { createContext, useContext, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import type { TranscriptSection } from "@/lib/sessions/run-sections";
 import { prefersReducedMotion, subscribeReducedMotion } from "@/lib/reduced-motion";
+import { RevealStore } from "@/lib/sessions/reveal";
 import { cn } from "@/lib/utils";
+import { RevealContext, type RevealScope } from "./text-reveal";
 
 const MotionContext = createContext<(key: string) => boolean>(() => false);
 
@@ -16,6 +18,11 @@ export function TranscriptMotionProvider({ sections, ready, historyRevision, chi
   const previous = useRef({ ready: false, historyRevision, seen: new Set<string>() });
   const animateNew = ready && previous.current.ready && previous.current.historyRevision === historyRevision;
   const canAnimate = (key: string) => animateNew && !previous.current.seen.has(key);
+  // Live text is paced by playheads that outlast their rows. Unlike an
+  // entrance, writing is not held back while the box around it enters.
+  const arrival = useRef(canAnimate);
+  arrival.current = canAnimate;
+  const [reveal] = useState<RevealScope>(() => ({ store: new RevealStore(), arrived: (key) => arrival.current(key) }));
 
   useLayoutEffect(() => {
     const seen = previous.current.seen;
@@ -33,7 +40,11 @@ export function TranscriptMotionProvider({ sections, ready, historyRevision, chi
     previous.current.historyRevision = historyRevision;
   }, [sections, ready, historyRevision]);
 
-  return <MotionContext.Provider value={canAnimate}>{children}</MotionContext.Provider>;
+  return (
+    <RevealContext.Provider value={reveal}>
+      <MotionContext.Provider value={canAnimate}>{children}</MotionContext.Provider>
+    </RevealContext.Provider>
+  );
 }
 
 export function TranscriptEntrance({ motionKey, immediate = false, className, children }: {

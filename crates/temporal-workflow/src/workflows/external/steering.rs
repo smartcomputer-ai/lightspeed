@@ -1,5 +1,5 @@
 use super::*;
-use harness::{Attribution, ContextEntryInput, RunId};
+use harness::{Attribution, ContextEntryInput, RunId, RunSource, SubmissionId};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Pending {
@@ -49,10 +49,9 @@ pub(super) async fn admit(
         return Ok(());
     }
     if s.ending.is_some()
-        || !s
-            .active
-            .as_ref()
-            .is_some_and(|r| r.id == pending.run_id.as_u64() && r.prompted && r.cancel_at.is_none())
+        || s.active_run() != Some(pending.run_id.as_u64())
+        || !s.progress.prompted
+        || s.progress.cancel_at.is_some()
     {
         reject(
             s,
@@ -75,7 +74,7 @@ pub(super) async fn admit(
     // Validate the encoded command against the environment's byte limit before
     // touching the live driver's request state. Payload bytes stay inside activities.
     let mut driver = s.driver.clone();
-    let (request_id, command) = driver.steer("").map_err(instance::generation_error)?;
+    let (request_id, command) = driver.steer().map_err(instance::generation_error)?;
     let request = crate::ExternalSteeringRequest {
         session_id: args.session_id.clone(),
         environment_id: args.environment_id.clone(),
@@ -159,16 +158,27 @@ pub(super) async fn resolve(
     if let Some(reason) = rejection {
         reject(s, pending, api::AgentApiError::rejected(reason));
     } else {
+        // The append is fenced on the current head, so the steering event takes
+        // the next sequence, which is its steering id.
+        let steering_seq = s.log.head.as_ref().map_or(1, |head| head.seq.as_u64() + 1);
+        let run_id = pending.run_id.as_u64();
         append(
             ctx,
             args,
             s,
-            vec![ExternalEvent::SteeringAccepted {
-                run_id: pending.run_id.as_u64(),
-                input: pending.input,
-                submission_id: pending.submission_id,
-                requested_by: pending.requested_by,
-            }],
+            vec![
+                ExternalEvent::SteeringAccepted {
+                    run_id,
+                    input: pending.input.clone(),
+                    submission_id: pending.submission_id,
+                    requested_by: pending.requested_by,
+                },
+                ExternalEvent::InputCommitted {
+                    run_id,
+                    steering_seq: Some(steering_seq),
+                    input: pending.input,
+                },
+            ],
         )
         .await?;
     }
@@ -188,14 +198,13 @@ pub(super) async fn finish_prompt(
 ) -> anyhow::Result<()> {
     if s.steers.is_empty() {
         let run = s
-            .active
-            .take()
+            .active_run()
             .ok_or_else(|| instance::generation_error("prompt completion without an active run"))?;
         return finish(ctx, args, s, run, outcome).await;
     }
     s.ending = Some(Ending {
         outcome,
-        deadline_ms: now(ctx).saturating_add(10_000),
+        deadline_ms: now(ctx).saturating_add(millis(timing::STEER_ACK_GRACE)),
     });
     Ok(())
 }

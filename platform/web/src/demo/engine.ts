@@ -208,6 +208,20 @@ export function applyEntries(
   return pushEvent(session, { type: "contextEntriesApplied", baseRevision, revision, entries }, joins, at);
 }
 
+/// Commit an external agent's conversation entries the way the projection
+/// does: the run's input, then the agent's output. They never enter the
+/// session's model context; the external agent keeps its own.
+function commitExternalEntries(
+  session: SessionRecord,
+  entries: ContextEntryView[],
+  joins: EventJoinsView,
+  at = Date.now(),
+): SessionEventView {
+  const run = joins.runId ? session.runs.get(joins.runId) : undefined;
+  if (run) run.entries = [...(run.entries ?? []), ...entries];
+  return pushEvent(session, { type: "externalEntriesCommitted", entries }, joins, at);
+}
+
 export function readEvents(
   session: SessionRecord,
   after: number | null,
@@ -460,17 +474,18 @@ export function startRun(
     pushEvent(session, { type: "runStarted", runId: run.id }, joins);
     session.turns += 1;
     if (session.view.engine === "external") {
+      commitExternalEntries(
+        session,
+        inputEntries(store, input.text, input.media ?? [], { type: "runInput", inputIndex: 0, runId: run.id }, input.origin),
+        joins,
+      );
       const echoReply: Step = {
         delayMs: 500,
         apply: (at) => {
-          const update = { sessionUpdate: "agent_message_chunk", content: { type: "text", text: input.text } };
-          const frame = { jsonrpc: "2.0", method: "session/update", params: { sessionId: session.view.id, update } };
-          const batchRef = store.putText(JSON.stringify(frame) + "\n");
-          pushEvent(session, {
-            type: "externalUpdatesImported", instanceId: session.view.id, driver: "acp-v1",
-            from: session.turns, through: session.turns, text: [input.text], parts: [{ type: "text", textIndex: 0 }], batchRef,
-          }, joins, at);
-          run.outputText = input.text;
+          const reply = contextMessage(`${session.view.id}-${session.turns}-text`, "assistant", input.text,
+            { type: "externalAgent", runId: run.id });
+          reply.content = { ...reply.content, blobRef: store.putText(input.text) };
+          commitExternalEntries(session, [reply], joins, at);
         },
       };
       schedule(session, run, [echoReply], () => {
@@ -637,9 +652,7 @@ export function finishRun(
   run.pendingApprovals = [];
   session.parked?.delete(run.id);
   const joins = { runId: run.id };
-  if (status === "completed" && session.view.engine === "external") {
-    pushEvent(session, { type: "runCompleted", runId: run.id }, joins, at);
-  } else if (status === "completed") {
+  if (status === "completed") {
     completeRunOutput(session, run, at);
   } else if (status === "cancelled") {
     pushEvent(session, { type: "runCancelled", runId: run.id }, joins, at);

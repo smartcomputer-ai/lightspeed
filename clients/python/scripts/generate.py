@@ -110,7 +110,7 @@ def validate_python_helpers(inventory: dict, methods: dict, schema: dict) -> Non
                 raise ValueError(f"manual helper {python_name} must accept the complete run source")
         result = ast.unparse(function.returns) if function.returns else ""
         if entry["transfer"] == "sse":
-            expected = {"universe/watch": "AsyncIterator[AgentNotification]", "session/events/follow": "AsyncIterator[SessionFollowNotification]"}[operation]
+            expected = {"universe/watch": "AsyncIterator[AgentNotification]", "session/events/follow": "AsyncIterator[SessionFollowFrame]"}[operation]
         else:
             expected = entry["result"]["type"]
         if result != expected:

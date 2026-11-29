@@ -15,6 +15,7 @@ import { MediaStrip } from "@/components/session/media";
 import { cn } from "@/lib/utils";
 import { TranscriptEntrance } from "./transcript-motion";
 import { ReplyCopyMenu } from "./reply-copy-menu";
+import { revealSlot, useTextReveal } from "./text-reveal";
 
 /// Full-width transcript rows without avatars. User inputs use muted bands;
 /// assistant output is plain rendered text, with compact tool and lifecycle markers.
@@ -34,20 +35,22 @@ export function TranscriptEntryView({
     case "agent-note":
       return <UserBand text={entry.text} senderSessionId={entry.senderSessionId} />;
     case "message":
-      return <TranscriptEntrance motionKey={entry.key} immediate={entry.local}>{entry.role === "user" ? (
-        <UserBand
-          text={entry.text}
-          origin={entry.origin}
-          steering={entry.steering === true}
-          media={entry.media}
-        />
+      return entry.role === "user" ? (
+        <TranscriptEntrance motionKey={entry.key} immediate={entry.local}>
+          <UserBand
+            text={entry.text}
+            origin={entry.origin}
+            steering={entry.steering === true}
+            media={entry.media}
+          />
+        </TranscriptEntrance>
       ) : (
         <AssistantMessage entry={entry} copyable={copyable} />
-      )}</TranscriptEntrance>;
+      );
     case "system":
       return <SystemChips entries={[entry]} />;
     case "reasoning":
-      return <ReasoningTrace text={entry.text} />;
+      return <Reasoning entry={entry} />;
     case "tool-group":
       return <ToolGroupTrace group={entry} loadFullText={loadFullText} />;
     case "run-summary":
@@ -69,36 +72,50 @@ export function TranscriptEntryView({
   }
 }
 
+/// Assistant text. While it streams it is written out at a steady pace with
+/// its newest words fading in, and the committed message that replaces a
+/// draft carries on from the same word without a second entrance.
 function AssistantMessage({ entry, copyable }: {
   entry: Extract<TranscriptEntry, { kind: "message" }>;
   copyable: boolean;
 }) {
   const contentRef = useRef<HTMLDivElement>(null);
+  const reveal = useTextReveal(entry.key, entry.text, revealSlot(entry.runId, "assistant"));
+  const written = reveal.text.length === entry.text.length;
   return (
-    <Message>
-      <MessageContent className={copyable ? "pr-12" : undefined}>
-        <Bubble variant="ghost" className="max-w-full">
-          <BubbleContent>
-            <div ref={contentRef}>
-              <MarkdownContent>{entry.text}</MarkdownContent>
-              {entry.citations?.length ? (
-                <div className="mt-3 flex flex-wrap gap-2 border-t pt-3 pb-1 text-xs text-muted-foreground">
-                  <span className="font-medium">Sources</span>{" "}
-                  {entry.citations.map((citation, index) => (
-                    <a key={`${citation.url}:${index}`} href={citation.url} target="_blank" rel="noreferrer"
-                      title={citation.citedText ?? undefined} className="text-primary underline underline-offset-4">
-                      {citation.title || citationHost(citation.url)}{" "}
-                    </a>
-                  ))}
-                </div>
-              ) : null}
-            </div>
-          </BubbleContent>
-        </Bubble>
-      </MessageContent>
-      {copyable && <ReplyCopyMenu contentRef={contentRef} text={entry.text} citations={entry.citations} />}
-    </Message>
+    <TranscriptEntrance motionKey={entry.key} immediate={entry.local || reveal.writing}>
+      <Message>
+        <MessageContent className={copyable ? "pr-12" : undefined}>
+          <Bubble variant="ghost" className="max-w-full">
+            <BubbleContent>
+              <div ref={contentRef}>
+                <MarkdownContent freshFrom={reveal.freshFrom}>{reveal.text}</MarkdownContent>
+                {written && entry.citations?.length ? (
+                  <div className="mt-3 flex flex-wrap gap-2 border-t pt-3 pb-1 text-xs text-muted-foreground">
+                    <span className="font-medium">Sources</span>{" "}
+                    {entry.citations.map((citation, index) => (
+                      <a key={`${citation.url}:${index}`} href={citation.url} target="_blank" rel="noreferrer"
+                        title={citation.citedText ?? undefined} className="text-primary underline underline-offset-4">
+                        {citation.title || citationHost(citation.url)}{" "}
+                      </a>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            </BubbleContent>
+          </Bubble>
+        </MessageContent>
+        {copyable && <ReplyCopyMenu contentRef={contentRef} text={entry.text} citations={entry.citations} />}
+      </Message>
+    </TranscriptEntrance>
   );
+}
+
+/// Thinking is written at the same pace as a reply, without the fade: it is
+/// secondary text, usually read through its one-line title.
+function Reasoning({ entry }: { entry: Extract<TranscriptEntry, { kind: "reasoning" }> }) {
+  const reveal = useTextReveal(entry.key, entry.text, revealSlot(entry.runId, "reasoning"));
+  return <ReasoningTrace text={reveal.text} title={entry.text} />;
 }
 
 /// Context entries that are not conversation: instructions and catalog

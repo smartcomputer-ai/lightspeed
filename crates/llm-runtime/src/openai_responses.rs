@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 use crate::tool_catalog::LoweredToolChoice;
 use crate::{
     blob_io::{put_json, put_text, read_json, read_text},
+    draft_preview::DraftPreview,
     error::{LlmAdapterError, LlmAdapterResult},
     executor::{LlmCompactionAdapter, LlmGenerationAdapter},
     mcp::{McpInventoryResolver, UnconfiguredMcpInventoryResolver, injected_runtime_tools},
@@ -56,6 +57,8 @@ pub trait OpenAiResponsesApi: Send + Sync {
         endpoint: Option<&llm_clients::EndpointOverride>,
     ) -> Result<ApiResponse<oai::Response>, llm_clients::LlmApiError>;
 
+    /// Every generation goes through this. The default answers with one
+    /// complete response, which suits a client that cannot stream.
     async fn generate_stream(
         &self,
         request: oai::CreateResponseRequest,
@@ -109,7 +112,6 @@ impl OpenAiResponsesApi for oai::Client {
 pub struct OpenAiResponsesLlmAdapter {
     client: Arc<dyn OpenAiResponsesApi>,
     blobs: Arc<dyn BlobStore>,
-    drafts: Option<Arc<dyn harness::storage::SessionDraftStore>>,
     /// Store the raw provider request and response of every generation as
     /// unrooted debug blobs. Off by default: each request carries the whole
     /// context, so the dumps grow quadratically with turn count.
@@ -124,20 +126,11 @@ impl OpenAiResponsesLlmAdapter {
         Self {
             client,
             blobs,
-            drafts: None,
             debug_dumps: false,
             secrets: Arc::new(UnconfiguredSecretResolver),
             provider_keys: Arc::new(NoStoredModelProviders),
             inventory: Arc::new(UnconfiguredMcpInventoryResolver),
         }
-    }
-
-    pub fn with_draft_store(
-        mut self,
-        drafts: Arc<dyn harness::storage::SessionDraftStore>,
-    ) -> Self {
-        self.drafts = Some(drafts);
-        self
     }
 
     pub fn with_secret_resolver(mut self, secrets: Arc<dyn SecretResolver>) -> Self {
@@ -195,17 +188,10 @@ impl OpenAiResponsesLlmAdapter {
 
 #[async_trait]
 impl LlmGenerationAdapter for OpenAiResponsesLlmAdapter {
-    async fn generate(
+    async fn generate_previewed(
         &self,
         request: LlmGenerationRequest,
-    ) -> LlmAdapterResult<LlmGenerationExecution> {
-        self.generate_attempt(request, 1).await
-    }
-
-    async fn generate_attempt(
-        &self,
-        request: LlmGenerationRequest,
-        attempt: u32,
+        preview: &mut DraftPreview,
     ) -> LlmAdapterResult<LlmGenerationExecution> {
         if request.request.model.api_kind != ProviderApiKind::OpenAiResponses {
             return Err(LlmAdapterError::RequestKindMismatch {
@@ -251,39 +237,18 @@ impl LlmGenerationAdapter for OpenAiResponsesLlmAdapter {
             .as_ref()
             .and_then(|p| p.endpoint.as_ref())
             .map(|e| &e.transport);
-        let response = if let Some(drafts) = &self.drafts {
-            let source = harness::storage::DraftSource::Native {
-                run_id: request.run_id.as_u64(),
-                turn_id: request.turn_id.as_u64(),
-                attempt,
-            };
-            let preview = match drafts
-                .begin_draft_attempt(&request.session_id, &source)
-                .await
-            {
-                Ok(()) => Some(drafts.as_ref()),
-                Err(error) => {
-                    tracing::warn!(%error, session = %request.session_id, "could not start generation draft");
-                    None
-                }
-            };
-            match self
-                .client
-                .generate_stream(send_request, auth, endpoint)
-                .await
-            {
-                Ok(oai::GenerationResponse::Complete(response)) => Ok(*response),
-                Ok(oai::GenerationResponse::Streaming {
-                    stream,
-                    status,
-                    headers,
-                }) => {
-                    streaming::collect(*stream, status, headers, preview, &request, &source).await
-                }
-                Err(error) => Err(error),
-            }
-        } else {
-            self.client.create(send_request, auth, endpoint).await
+        let response = match self
+            .client
+            .generate_stream(send_request, auth, endpoint)
+            .await
+        {
+            Ok(oai::GenerationResponse::Complete(response)) => Ok(*response),
+            Ok(oai::GenerationResponse::Streaming {
+                stream,
+                status,
+                headers,
+            }) => streaming::collect(*stream, status, headers, preview).await,
+            Err(error) => Err(error),
         };
         let response = match response {
             Ok(response) => response,

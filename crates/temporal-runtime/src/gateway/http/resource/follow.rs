@@ -1,10 +1,13 @@
 //! Session-specific SSE. Invalidation hints are coalesced while backpressure parks the reader.
-//! The captured head fences every event page sent before the matching draft snapshot.
+//! Each frame is consistent at its cursor: the draft changes sent with an event page come
+//! from a snapshot taken at that page's last event. A page that stops short of the snapshot
+//! head removes every draft instead, so a committed item never stays live as a draft.
 use std::{convert::Infallible, io, sync::Arc, time::Duration};
 
 use api::{
-    AgentApiError, EventCursor, SessionFollowNotification as Frame, SessionFollowParams,
-    SessionFollowSnapshot,
+    AgentApiError, EventCursor, SessionDraftChange, SessionEventView,
+    SessionFollowNotification as Frame, SessionFollowParams, SessionFollowRead,
+    SessionFollowUpdate,
 };
 use api_projection::{map_session_store_error, project_stored_entry};
 use axum::response::{
@@ -21,13 +24,14 @@ use tokio::{sync::watch, time::Instant};
 use crate::gateway::watch::Permit;
 
 mod drafts;
-use drafts::{Captured, draft_update, preserves_order, snapshot};
+use drafts::{Captured, Plan, Window, clear, snapshot};
 const PAGE_SIZE: usize = 32;
 // Leave room for the event name, SSE framing, and the enclosing JSON object.
-const MAX_EVENTS_BYTES: usize = 16 * 1024 * 1024 - 1024;
+const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024 - 1024;
 const COALESCE: Duration = Duration::from_millis(75);
 const REPAIR: Duration = Duration::from_secs(5);
 const LIFETIME: Duration = Duration::from_secs(15 * 60);
+const KEEP_ALIVE: Duration = Duration::from_secs(15);
 
 pub(super) async fn open(
     store: Arc<PgStore>,
@@ -51,7 +55,7 @@ pub(super) async fn open(
         .ok_or_else(|| AgentApiError::not_found(format!("session not found: {session}")))?;
     let target = snapshot(store.as_ref(), &session).await?;
     let cursor = params.after.unwrap_or(0);
-    if cursor > target.view.head.seq {
+    if cursor > target.head {
         return Err(AgentApiError::invalid_request(
             "after exceeds the session head",
         ));
@@ -62,7 +66,8 @@ pub(super) async fn open(
         engine: record.engine,
         cursor,
         target: Some(target),
-        published: None,
+        published: Vec::new(),
+        opened: false,
         events_wake,
         drafts_wake,
         _permit: permit,
@@ -86,7 +91,7 @@ pub(super) async fn open(
         Some((Ok::<_, Infallible>(event), state))
     });
     let mut response = Sse::new(stream)
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .keep_alive(KeepAlive::new().interval(KEEP_ALIVE))
         .into_response();
     response
         .headers_mut()
@@ -117,8 +122,12 @@ struct Feed {
     session: SessionId,
     engine: SessionEngine,
     cursor: u64,
+    /// The snapshot this connection is converging on, until it has been sent completely.
     target: Option<Captured>,
-    published: Option<SessionFollowSnapshot>,
+    /// What the client holds for each live item.
+    published: Vec<Window>,
+    /// Every connection sends at least one frame, which establishes its draft state.
+    opened: bool,
     events_wake: watch::Receiver<u64>,
     drafts_wake: watch::Receiver<u64>,
     _permit: Permit,
@@ -128,59 +137,74 @@ impl Feed {
     async fn next(&mut self) -> Result<Frame, AgentApiError> {
         loop {
             if let Some(target) = &self.target {
-                if self.cursor > target.view.head.seq
-                    || self
-                        .published
-                        .as_ref()
-                        .is_some_and(|prior| prior.revision > target.view.revision)
-                {
-                    return Err(AgentApiError::internal(
-                        "session follow cursor or revision regressed",
-                    ));
+                if self.cursor > target.head {
+                    return Err(AgentApiError::internal("session follow cursor regressed"));
                 }
-                if self.cursor < target.view.head.seq {
+                // Draft changes only accompany a page that can reach the snapshot head.
+                let plan = if target.head - self.cursor <= PAGE_SIZE as u64 {
+                    match target
+                        .plan(self.store.as_ref(), &self.session, &self.published)
+                        .await?
+                    {
+                        Some(plan) => Some(plan),
+                        None => {
+                            self.recapture().await?;
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
+                if self.cursor < target.head {
+                    let removals = clear(&self.published);
+                    let reserve = byte_count(&removals)?.max(match &plan {
+                        Some(plan) => byte_count(&plan.changes)?,
+                        None => 0,
+                    });
                     let page = event_page(
                         self.store.as_ref(),
                         self.store.as_ref(),
                         self.engine,
                         &self.session,
                         self.cursor,
-                        target.view.head.seq,
-                        MAX_EVENTS_BYTES,
+                        target.head,
+                        MAX_FRAME_BYTES.saturating_sub(reserve),
                     )
                     .await?;
-                    self.cursor = match &page {
-                        Frame::Events { through, .. } | Frame::Read { through, .. } => through.seq,
-                        _ => unreachable!("event page advances the durable cursor"),
+                    let through = match &page {
+                        Page::Events(_, through) => *through,
+                        Page::Oversize => self.cursor + 1,
                     };
-                    return Ok(page);
+                    let drafts = match plan {
+                        Some(plan) if through == target.head => self.publish(plan),
+                        _ => {
+                            self.published.clear();
+                            removals
+                        }
+                    };
+                    let after = EventCursor { seq: self.cursor };
+                    self.cursor = through;
+                    self.opened = true;
+                    return Ok(match page {
+                        Page::Events(events, through) => Frame::Update(SessionFollowUpdate {
+                            events,
+                            through: EventCursor { seq: through },
+                            drafts,
+                        }),
+                        Page::Oversize => Frame::Read(SessionFollowRead { after, drafts }),
+                    });
                 }
-                let prior = self
-                    .published
-                    .as_ref()
-                    .filter(|old| preserves_order(old, &target.view));
-                let Some((page, complete)) = target
-                    .visible_page(self.store.as_ref(), &self.session, prior)
-                    .await?
-                else {
-                    self.published = None;
-                    self.target = Some(snapshot(self.store.as_ref(), &self.session).await?);
-                    continue;
-                };
-                let frame = prior.map_or_else(
-                    || Some(Frame::Snapshot(page.clone())),
-                    |old| draft_update(old, &page),
-                );
-                self.published = Some(page);
-                if complete {
-                    self.target = None;
+                let plan = plan.expect("a caught-up connection plans its drafts");
+                let drafts = self.publish(plan);
+                if !drafts.is_empty() || !self.opened {
+                    self.opened = true;
+                    return Ok(Frame::Update(SessionFollowUpdate {
+                        events: vec![],
+                        through: EventCursor { seq: self.cursor },
+                        drafts,
+                    }));
                 }
-                if let Some(frame) = frame {
-                    return Ok(frame);
-                }
-                if !complete {
-                    continue;
-                }
+                continue;
             }
 
             // Consume hints before reading, so a concurrent update wakes the next refresh.
@@ -192,9 +216,36 @@ impl Feed {
             tokio::time::sleep(COALESCE).await;
             self.events_wake.borrow_and_update();
             self.drafts_wake.borrow_and_update();
-            self.target = Some(snapshot(self.store.as_ref(), &self.session).await?);
+            self.recapture().await?;
         }
     }
+
+    async fn recapture(&mut self) -> Result<(), AgentApiError> {
+        self.target = Some(snapshot(self.store.as_ref(), &self.session).await?);
+        Ok(())
+    }
+
+    /// Record what the client holds after `plan`, and stop converging once it is complete.
+    fn publish(&mut self, plan: Plan) -> Vec<SessionDraftChange> {
+        self.published = plan.published;
+        if plan.complete {
+            self.target = None;
+        }
+        plan.changes
+    }
+}
+
+enum Page {
+    Events(Vec<SessionEventView>, u64),
+    /// The next event alone exceeds the budget.
+    Oversize,
+}
+
+fn byte_count(value: &impl serde::Serialize) -> Result<usize, AgentApiError> {
+    let mut bytes = ByteCount(0);
+    serde_json::to_writer(&mut bytes, value)
+        .map_err(|err| AgentApiError::internal(err.to_string()))?;
+    Ok(bytes.0)
 }
 
 async fn event_page(
@@ -205,7 +256,7 @@ async fn event_page(
     after: u64,
     through: u64,
     budget: usize,
-) -> Result<Frame, AgentApiError> {
+) -> Result<Page, AgentApiError> {
     let page = sessions
         .read_range(ReadSessionEventRange {
             session_id: session.clone(),
@@ -227,19 +278,14 @@ async fn event_page(
         let event = project_stored_entry(blobs, engine, session, entry).await?;
         // Some historical events contain full messages. Count their serialized bytes without
         // allocating another full copy just to decide whether the event fits a frame.
-        let mut bytes = ByteCount(1);
-        serde_json::to_writer(&mut bytes, &event)
-            .map_err(|err| AgentApiError::internal(err.to_string()))?;
-        if bytes.0 > budget - size {
+        let bytes = byte_count(&event)? + 1;
+        if bytes > budget - size {
             if events.is_empty() {
-                return Ok(Frame::Read {
-                    after: EventCursor { seq },
-                    through: EventCursor { seq: seq + 1 },
-                });
+                return Ok(Page::Oversize);
             }
             break;
         }
-        size += bytes.0;
+        size += bytes;
         seq += 1;
         events.push(event);
     }
@@ -248,10 +294,7 @@ async fn event_page(
             "session follow received an incomplete event range",
         ));
     }
-    Ok(Frame::Events {
-        events,
-        through: EventCursor { seq },
-    })
+    Ok(Page::Events(events, seq))
 }
 
 struct ByteCount(usize);
@@ -318,23 +361,17 @@ mod tests {
                 budget,
             )
         };
-        let Frame::Events { events, through } = page(0, MAX_EVENTS_BYTES).await.unwrap() else {
+        let Page::Events(events, through) = page(0, MAX_FRAME_BYTES).await.unwrap() else {
             panic!("first durable page")
         };
         assert_eq!(events.len(), PAGE_SIZE);
-        assert_eq!(through.seq, PAGE_SIZE as u64);
-        assert_eq!(
-            page(through.seq, 1).await.unwrap(),
-            Frame::Read {
-                after: through,
-                through: EventCursor { seq: 33 }
-            }
-        );
-        let Frame::Events { events, through } = page(33, MAX_EVENTS_BYTES).await.unwrap() else {
+        assert_eq!(through, PAGE_SIZE as u64);
+        assert!(matches!(page(through, 1).await.unwrap(), Page::Oversize));
+        let Page::Events(events, through) = page(33, MAX_FRAME_BYTES).await.unwrap() else {
             panic!("last durable page")
         };
         assert_eq!(events[0].cursor.seq, 34);
         assert_eq!(events.last().unwrap().cursor.seq, 39);
-        assert_eq!(through.seq, 39);
+        assert_eq!(through, 39);
     }
 }

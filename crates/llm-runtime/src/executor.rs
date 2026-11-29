@@ -3,27 +3,33 @@ use std::{collections::BTreeMap, sync::Arc};
 use async_trait::async_trait;
 use harness::{
     ContextCompactionRequest, ContextCompactionResult, CoreAgentIoError, CoreAgentLlm,
-    LlmGenerationRequest, LlmGenerationResult, ProviderApiKind,
+    LlmGenerationRequest, LlmGenerationResult, ProviderApiKind, storage::SessionDraftStore,
 };
 
 use crate::{
+    draft_preview::DraftPreview,
     error::{LlmAdapterError, LlmAdapterResult},
     result::LlmGenerationExecution,
 };
 
 #[async_trait]
 pub trait LlmGenerationAdapter: Send + Sync {
+    /// Run one provider attempt. Visible text and reasoning go to `preview`
+    /// while the provider streams them; the result always comes from the
+    /// provider's final response, never from the preview.
+    async fn generate_previewed(
+        &self,
+        request: LlmGenerationRequest,
+        preview: &mut DraftPreview,
+    ) -> LlmAdapterResult<LlmGenerationExecution>;
+
+    /// Run one provider attempt that nobody follows live.
     async fn generate(
         &self,
         request: LlmGenerationRequest,
-    ) -> LlmAdapterResult<LlmGenerationExecution>;
-
-    async fn generate_attempt(
-        &self,
-        request: LlmGenerationRequest,
-        _attempt: u32,
     ) -> LlmAdapterResult<LlmGenerationExecution> {
-        self.generate(request).await
+        self.generate_previewed(request, &mut DraftPreview::disabled())
+            .await
     }
 }
 
@@ -101,11 +107,22 @@ impl LlmAdapterRegistry {
 #[derive(Clone)]
 pub struct LlmRuntime {
     registry: LlmAdapterRegistry,
+    drafts: Option<Arc<dyn SessionDraftStore>>,
 }
 
 impl LlmRuntime {
     pub fn new(registry: LlmAdapterRegistry) -> Self {
-        Self { registry }
+        Self {
+            registry,
+            drafts: None,
+        }
+    }
+
+    /// Publish a display-only preview of every generation to `drafts` while
+    /// its provider streams.
+    pub fn with_draft_store(mut self, drafts: Arc<dyn SessionDraftStore>) -> Self {
+        self.drafts = Some(drafts);
+        self
     }
 
     async fn generate_request(
@@ -125,8 +142,11 @@ impl LlmRuntime {
             });
         };
 
+        // The preview lives exactly as long as this attempt. A retry starts
+        // a preview under its own attempt number, which replaces this one's.
+        let mut preview = DraftPreview::start(self.drafts.as_ref(), &request, attempt);
         adapter
-            .generate_attempt(request, attempt)
+            .generate_previewed(request, &mut preview)
             .await
             .map(|execution| execution.result)
             .map_err(io_error_from_adapter_error)
@@ -244,9 +264,10 @@ mod tests {
 
     #[async_trait]
     impl LlmGenerationAdapter for FailingAdapter {
-        async fn generate(
+        async fn generate_previewed(
             &self,
             _request: LlmGenerationRequest,
+            _preview: &mut DraftPreview,
         ) -> LlmAdapterResult<LlmGenerationExecution> {
             Err(LlmAdapterError::Provider {
                 source: Box::new(self.error.clone()),

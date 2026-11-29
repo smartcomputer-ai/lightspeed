@@ -1437,59 +1437,38 @@ pub enum CodeToolProgressPhase {
     ScopeClosed,
 }
 
-/// How an imported batch contributes to assistant messages in the transcript.
+/// What the supervisor observed about an external session's agent process.
+/// Diagnostic only: the transcript and the run lifecycle never depend on it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(
     tag = "type",
     rename_all = "camelCase",
     rename_all_fields = "camelCase"
 )]
-pub enum ExternalAssistantPartView {
-    Text {
-        /// Index in this batch's `text` array.
-        text_index: usize,
-        /// Native message identity when the harness supplies one.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        message_id: Option<String>,
+pub enum ExternalAgentDiagnosticView {
+    InstanceStarted,
+    InstanceStopped,
+    /// The instance ended without being asked to stop.
+    InstanceLost { reason: String },
+    CapabilitiesNegotiated {
+        load_session: bool,
+        supports_steering: bool,
     },
-    /// Intervening agent work ends the preceding assistant message.
-    Boundary,
-}
-
-/// A semantic item committed by an external agent. References address the complete content.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct ExternalTranscriptItemView {
-    /// Activity label and category projected from the agent's tool metadata.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub display: Option<ToolCallDisplayView>,
-    /// Elapsed milliseconds reported by the agent or measured between daemon observations of tool progress and completion.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub duration_ms: Option<u64>,
-    pub item_id: String,
-    pub kind: ExternalTranscriptItemKindView,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub text: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub text_ref: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub native_ref: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub native_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub status: Option<String>,
-    pub text_truncated: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub enum ExternalTranscriptItemKindView {
-    Assistant,
-    Reasoning,
-    ToolCall,
-    ToolResult,
+    /// The instance opened a new agent conversation or restored the recorded one.
+    ConversationBound {
+        conversation_id: String,
+        restored: bool,
+    },
+    /// A command was written to the agent.
+    CommandDispatched {
+        operation_id: String,
+        /// Passive agent notes omitted from this prompt due to its delivery limits.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_message_warning: Option<String>,
+    },
+    /// Agent output between these journal positions was lost; open items were
+    /// committed as they stood.
+    JournalGap { from: u64, through: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1503,8 +1482,15 @@ pub enum SessionEventKindView {
     ExternalAgentMessageAccepted {
         entry: Box<ContextEntryView>,
     },
-    ExternalTranscriptItemCommitted {
-        item: ExternalTranscriptItemView,
+    /// Conversation content of an external session, in the entry shapes native
+    /// sessions use: the run's input and accepted steering as user messages, and
+    /// the agent's messages, reasoning, tool calls and tool results, each coalesced
+    /// and final. Entry sources tie every entry to its run. A tool call or result
+    /// carries its status, activity display and duration in `display`. External
+    /// runs have no turns or tool batches, so no `toolBatch*` or `toolCall*`
+    /// events accompany these entries.
+    ExternalEntriesCommitted {
+        entries: Vec<ContextEntryView>,
     },
     /// A supervised harness started a session on an environment.
     ExternalSessionOpened {
@@ -1513,53 +1499,16 @@ pub enum SessionEventKindView {
         driver: String,
         cwd: Option<String>,
     },
-    /// A committed batch in the native format, with assistant text projected on read.
-    ExternalUpdatesImported {
-        driver: String,
+    /// Supervision of the agent process that serves this external session.
+    ExternalAgentDiagnostic {
         instance_id: String,
-        from: u64,
-        through: u64,
-        batch_ref: String,
-        text: Vec<String>,
-        /// Replayed history from a restored agent session contributes no new messages.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        replay: bool,
-        /// Ordered text and work boundaries, including boundaries in batches without text.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        parts: Vec<ExternalAssistantPartView>,
+        diagnostic: ExternalAgentDiagnosticView,
     },
-    ExternalInstanceStarted {
-        instance_id: String,
-    },
-    ExternalInstanceStopped {
-        instance_id: String,
-    },
-    ExternalInstanceLost {
-        instance_id: String,
+    /// The external agent's conversation can no longer be loaded, so the
+    /// session cannot continue it. Final: later runs fail with
+    /// `conversationLost`. The session stays readable and closable.
+    ExternalConversationLost {
         reason: String,
-    },
-    ExternalCapabilitiesNegotiated {
-        instance_id: String,
-        load_session: bool,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        supports_steering: bool,
-    },
-    ExternalConversationBound {
-        instance_id: String,
-        conversation_id: String,
-        restored: bool,
-    },
-    ExternalCommandDispatched {
-        instance_id: String,
-        operation_id: String,
-        /// Passive agent notes omitted from this prompt due to its delivery limits.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        agent_message_warning: Option<String>,
-    },
-    ExternalJournalGap {
-        instance_id: String,
-        from: u64,
-        through: u64,
     },
 
     SessionOpened {
@@ -1949,6 +1898,10 @@ pub enum RunFailureKindView {
     /// `message` is the refusal's own text. The session stays usable, and open
     /// tool calls were answered as cancelled.
     Internal,
+    /// An external session's agent conversation can no longer be loaded, so
+    /// the session cannot continue it. Every later run fails the same way;
+    /// the session stays readable and closable.
+    ConversationLost,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

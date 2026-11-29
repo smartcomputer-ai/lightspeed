@@ -163,7 +163,7 @@
           },
           {
             "additionalProperties": false,
-            "description": "Requested stop has completed.",
+            "description": "A stop has completed: `agent/stop`, an expired read lease or a\ndeliberate daemon shutdown.",
             "properties": {
               "kind": {
                 "const": "stopped",
@@ -223,7 +223,7 @@
                 "type": "string"
               },
               "receivedMs": {
-                "description": "Monotonic milliseconds since stdout capture began for this instance.\nOlder retained journal entries may omit this observation.",
+                "description": "Monotonic milliseconds since stdout capture began for this instance.",
                 "format": "uint64",
                 "minimum": 0,
                 "type": "integer"
@@ -237,7 +237,8 @@
             "required": [
               "kind",
               "seq",
-              "data"
+              "data",
+              "receivedMs"
             ],
             "type": "object"
           },
@@ -307,6 +308,18 @@
             "minimum": 0,
             "type": "integer"
           },
+          "readLeaseMs": {
+            "description": "A running instance with neither `agent/read` nor `agent/send` for this\nlong is stopped. An in-flight read holds the lease while it waits.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "recordRetentionMs": {
+            "description": "How long a terminal, fully consumed instance remains readable before\nits record expires.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "stopGraceMs": {
             "description": "Grace before forced tree termination; zero for `immediateKill`.",
             "format": "uint64",
@@ -320,7 +333,9 @@
           "maxReadBytes",
           "maxUnacknowledgedBytes",
           "maxStderrBytes",
-          "stopGraceMs"
+          "stopGraceMs",
+          "readLeaseMs",
+          "recordRetentionMs"
         ],
         "type": "object"
       },

@@ -10,6 +10,8 @@
 
 use std::sync::Arc;
 
+mod streaming;
+
 use async_trait::async_trait;
 use harness::{
     ANTHROPIC_MESSAGES_COMPACTION_PROVIDER_KIND, CompactionPolicy, ContextCompactionRequest,
@@ -32,6 +34,7 @@ use serde_json::{Value, json};
 use crate::tool_catalog::LoweredToolChoice;
 use crate::{
     blob_io::{put_json, put_text, read_json, read_text},
+    draft_preview::DraftPreview,
     error::{LlmAdapterError, LlmAdapterResult},
     executor::{LlmCompactionAdapter, LlmGenerationAdapter},
     mcp::{McpInventoryResolver, UnconfiguredMcpInventoryResolver, injected_runtime_tools},
@@ -101,6 +104,18 @@ pub trait AnthropicMessagesApi: Send + Sync {
         request: am::CreateMessageRequest,
         auth: Option<llm_clients::RequestAuth<'_>>,
     ) -> Result<ApiResponse<am::Message>, llm_clients::LlmApiError>;
+
+    /// Every generation call goes through this. The default answers with one
+    /// complete message, which suits a client that cannot stream.
+    async fn generate_stream(
+        &self,
+        request: am::CreateMessageRequest,
+        auth: Option<llm_clients::RequestAuth<'_>>,
+    ) -> Result<am::GenerationResponse, llm_clients::LlmApiError> {
+        self.create(request, auth)
+            .await
+            .map(|response| am::GenerationResponse::Complete(Box::new(response)))
+    }
 }
 
 #[async_trait]
@@ -111,6 +126,14 @@ impl AnthropicMessagesApi for am::Client {
         auth: Option<llm_clients::RequestAuth<'_>>,
     ) -> Result<ApiResponse<am::Message>, llm_clients::LlmApiError> {
         am::Client::create_with_auth(self, request, auth).await
+    }
+
+    async fn generate_stream(
+        &self,
+        request: am::CreateMessageRequest,
+        auth: Option<llm_clients::RequestAuth<'_>>,
+    ) -> Result<am::GenerationResponse, llm_clients::LlmApiError> {
+        am::Client::generate_stream(self, request, auth).await
     }
 }
 
@@ -212,9 +235,10 @@ impl AnthropicMessagesLlmAdapter {
 
 #[async_trait]
 impl LlmGenerationAdapter for AnthropicMessagesLlmAdapter {
-    async fn generate(
+    async fn generate_previewed(
         &self,
         request: LlmGenerationRequest,
+        preview: &mut DraftPreview,
     ) -> LlmAdapterResult<LlmGenerationExecution> {
         if request.request.model.api_kind != ProviderApiKind::AnthropicMessages {
             return Err(LlmAdapterError::RequestKindMismatch {
@@ -262,12 +286,20 @@ impl LlmGenerationAdapter for AnthropicMessagesLlmAdapter {
             }
             let response = match self
                 .client
-                .create(
+                .generate_stream(
                     send_request.clone(),
                     provider.as_ref().map(|provider| provider.as_request_auth()),
                 )
                 .await
             {
+                Ok(am::GenerationResponse::Complete(response)) => Ok(*response),
+                Ok(am::GenerationResponse::Streaming {
+                    stream,
+                    accumulator,
+                }) => streaming::collect(*stream, accumulator, responses.len(), preview).await,
+                Err(error) => Err(error),
+            };
+            let response = match response {
                 Ok(response) => response,
                 Err(error) => {
                     if let Some(rejection) = error.request_rejection() {

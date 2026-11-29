@@ -349,7 +349,10 @@ async fn review_twice(
             support::live::wait_for_event(api.as_ref(), &child.session_id, |event| {
                 matches!(
                     event,
-                    api::SessionEventKindView::ExternalInstanceStopped { .. }
+                    api::SessionEventKindView::ExternalAgentDiagnostic {
+                        diagnostic: api::ExternalAgentDiagnosticView::InstanceStopped,
+                        ..
+                    }
                 )
             }),
         )

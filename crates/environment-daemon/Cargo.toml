@@ -63,6 +63,7 @@ windows-sys = { version = "0.61", features = [
 libc = "0.2"
 
 [dev-dependencies]
+acp = { path = "../acp" }
 store-fs = { path = "../store-fs" }
 vfs = { path = "../vfs" }
 harness = { path = "../harness" }

@@ -1,9 +1,9 @@
 //! Shared live session items. Writers serialize with the durable session append.
+mod external_import;
 mod visible;
 use async_trait::async_trait;
 use harness::{
     event_kind,
-    external::kind as external_kind,
     session::{SessionId, SessionPosition, StoredSessionEntry},
     storage::*,
 };
@@ -18,6 +18,11 @@ use crate::{
 
 const BLOCK: i64 = 16 * 1024;
 const MAX_RANGE: usize = 1024 * 1024;
+/// Longest a native preview write waits for the session row lock, which every
+/// durable session append also takes.
+const NATIVE_DRAFT_LOCK_TIMEOUT: &str = "2s";
+/// Longest any one statement of a native preview write may run.
+const NATIVE_DRAFT_STATEMENT_TIMEOUT: &str = "5s";
 
 type Tx<'a> = Transaction<'a, Postgres>;
 type Result<T> = std::result::Result<T, SessionStoreError>;
@@ -392,6 +397,17 @@ impl PgStore {
         let run = u64_to_i64(*run_id, "run_id")?;
         let turn = u64_to_i64(*turn_id, "turn_id")?;
         let mut tx = self.pool.begin().await.map_err(db)?;
+        // A preview write gives way to the session's durable appends rather
+        // than queue behind them; its writer disables the preview instead.
+        sqlx::query(
+            "SELECT set_config('lock_timeout', $1, true),
+                    set_config('statement_timeout', $2, true)",
+        )
+        .bind(NATIVE_DRAFT_LOCK_TIMEOUT)
+        .bind(NATIVE_DRAFT_STATEMENT_TIMEOUT)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
         let (engine, _) = lock_session(&mut tx, universe, session).await?;
         if engine != "core" {
             return Err(rejected("native drafts require a core session"));
@@ -422,39 +438,6 @@ impl PgStore {
         }
         Ok(())
     }
-}
-
-async fn checkpoint(
-    tx: &mut Tx<'_>,
-    universe: Uuid,
-    session: &SessionId,
-    instance: &str,
-) -> Result<ExternalDraftCheckpoint> {
-    let row = sqlx::query(
-        "SELECT previous_cursor, through_cursor, finalized, result_head, state
-         FROM session_draft_checkpoints
-         WHERE universe_id = $1 AND session_id = $2 AND instance_id = $3",
-    )
-    .bind(universe)
-    .bind(session.as_str())
-    .bind(instance)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(db)?;
-    let Some(row) = row else {
-        return Ok(ExternalDraftCheckpoint::default());
-    };
-    let cursor = row.get::<i64, _>("through_cursor") as u64;
-    Ok(ExternalDraftCheckpoint {
-        cursor,
-        state: row.get("state"),
-        receipt: Some(ExternalDraftReceipt {
-            from: row.get::<i64, _>("previous_cursor") as u64,
-            through: cursor,
-            finalized: row.get("finalized"),
-            head: session_position_from_i64(row.get("result_head"))?,
-        }),
-    })
 }
 
 #[async_trait]
@@ -529,7 +512,23 @@ impl SessionDraftStore for PgStore {
         })
     }
 
-    async fn read_external_draft(
+    async fn external_import_state(
+        &self,
+        session: &SessionId,
+        instance_id: &str,
+    ) -> Result<ExternalImportState> {
+        self.load_external_import(session, instance_id).await
+    }
+
+    async fn commit_external_import(
+        &self,
+        session: &SessionId,
+        commit: ExternalImportCommit,
+    ) -> Result<Option<SessionPosition>> {
+        self.commit_import(session, commit).await
+    }
+
+    async fn read_external_import_item(
         &self,
         session: &SessionId,
         instance_id: &str,
@@ -537,213 +536,7 @@ impl SessionDraftStore for PgStore {
         offset: u64,
         limit: usize,
     ) -> Result<Vec<u8>> {
-        if limit > MAX_RANGE {
-            return Err(rejected("draft read exceeds 1 MiB"));
-        }
-        let mut tx = self.pool.begin().await.map_err(db)?;
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            .execute(&mut *tx)
+        self.read_import_item(session, instance_id, item_id, offset, limit)
             .await
-            .map_err(db)?;
-        let row: Option<(i64, i64)> = sqlx::query_as(
-            "SELECT i.id, i.byte_length
-             FROM session_draft_items i
-             JOIN sessions s USING(universe_id, session_id)
-             WHERE i.universe_id = $1 AND i.session_id = $2 AND i.turn_id IS NULL AND i.generation = $3 AND
-                 i.item_id = $4 AND s.deleted_at_ms IS NULL",
-        )
-        .bind(self.config.universe_id)
-        .bind(session.as_str())
-        .bind(instance_id)
-        .bind(item_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(db)?;
-        let (item, len) = row.ok_or_else(|| rejected("external draft item is unavailable"))?;
-        let start = u64_to_i64(offset, "draft offset")?.min(len);
-        let result = bytes(
-            &mut tx,
-            item,
-            start,
-            start.saturating_add(limit as i64).min(len),
-        )
-        .await?;
-        tx.commit().await.map_err(db)?;
-        Ok(result)
-    }
-
-    async fn external_draft_checkpoint(
-        &self,
-        session: &SessionId,
-        instance_id: &str,
-    ) -> Result<ExternalDraftCheckpoint> {
-        let mut tx = self.pool.begin().await.map_err(db)?;
-        let result = checkpoint(&mut tx, self.config.universe_id, session, instance_id).await?;
-        tx.commit().await.map_err(db)?;
-        Ok(result)
-    }
-
-    async fn apply_external_draft_page(
-        &self,
-        session: &SessionId,
-        page: ExternalDraftPage,
-    ) -> Result<Option<SessionPosition>> {
-        let universe = self.config.universe_id;
-        let mut tx = self.pool.begin().await.map_err(db)?;
-        let (engine, head) = lock_session(&mut tx, universe, session).await?;
-        if engine != "external" {
-            return Err(rejected("journal drafts require an external session"));
-        }
-        let prior = checkpoint(&mut tx, universe, session, &page.instance_id).await?;
-        if let Some(receipt) = &prior.receipt
-            && receipt.from == page.expected_cursor
-            && receipt.through == page.through
-            && receipt.finalized == page.finalized
-            // Separate flushes can cover the same empty interval when a new
-            // run ends before the agent emits any native frame.
-            && !(page.expected_cursor == page.through && page.expected_head == head && head != receipt.head)
-        {
-            return Ok(receipt.head.clone());
-        }
-        if head != page.expected_head {
-            return Err(SessionStoreError::ExpectedHeadMismatch {
-                session_id: session.clone(),
-                expected: page.expected_head,
-                actual: head,
-            });
-        }
-        if page.through < page.expected_cursor
-            || (page.through == page.expected_cursor && !page.finalized)
-        {
-            return Err(rejected("draft page does not advance the journal"));
-        }
-        if prior.cursor != page.expected_cursor {
-            // A pre-upgrade session may already have acknowledged raw imports.
-            let legacy_cursor: Option<String> = if prior.receipt.is_none() {
-                sqlx::query_scalar(
-                    "SELECT entry_json #>> '{event,payload,through}'
-                     FROM session_events
-                     WHERE universe_id = $1 AND session_id = $2
-                       AND event_kind = ANY($3)
-                       AND entry_json #>> '{event,payload,instance_id}' = $4
-                     ORDER BY seq DESC LIMIT 1",
-                )
-                .bind(universe)
-                .bind(session.as_str())
-                .bind([external_kind::UPDATES_IMPORTED, external_kind::GAP].as_slice())
-                .bind(&page.instance_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(db)?
-            } else {
-                None
-            };
-            if legacy_cursor != Some(page.expected_cursor.to_string()) {
-                return Err(rejected(
-                    "draft page does not follow the journal checkpoint",
-                ));
-            }
-        }
-        if serde_json::to_vec(&page.checkpoint)
-            .map_err(|_| rejected("invalid draft checkpoint"))?
-            .len()
-            > MAX_RANGE
-        {
-            return Err(rejected("draft checkpoint exceeds 1 MiB"));
-        }
-        let mut changed = false;
-        for mutation in page.mutations {
-            let run = u64_to_i64(
-                page.run_id
-                    .ok_or_else(|| rejected("draft item needs a run id"))?,
-                "run_id",
-            )?;
-            let scope = Scope {
-                universe,
-                session,
-                run,
-                turn: None,
-                generation: &page.instance_id,
-            };
-            match mutation {
-                DraftMutation::Append(block) => {
-                    let visible = block.kind != DraftItemKind::Native;
-                    changed |= append_block(&mut tx, &scope, block).await? && visible;
-                }
-                DraftMutation::Retire { item_id } => {
-                    let removed: Option<String> = sqlx::query_scalar(
-                        "DELETE
-                         FROM session_draft_items
-                         WHERE universe_id = $1 AND session_id = $2 AND run_id = $3 AND turn_id IS NULL AND generation =
-                             $4 AND item_id = $5
-                         RETURNING kind",
-                    )
-                    .bind(universe)
-                    .bind(session.as_str())
-                    .bind(run)
-                    .bind(&page.instance_id)
-                    .bind(item_id)
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(db)?;
-                    changed |= removed.is_some_and(|kind| kind != "native");
-                }
-            }
-        }
-        let (result_head, mut changes) = if page.events.is_empty() {
-            (head, Vec::new())
-        } else {
-            let (result, changes) = self
-                .append_session_in_tx(
-                    &mut tx,
-                    AppendSessionEvents {
-                        session_id: session.clone(),
-                        expected_head: head.clone(),
-                        events: page.events,
-                    },
-                )
-                .await?;
-            (
-                result
-                    .entries
-                    .last()
-                    .map(|entry| entry.position.clone())
-                    .or(head),
-                changes,
-            )
-        };
-        if changed {
-            bump(&mut tx, universe, session).await?;
-            changes.push(Change::new(
-                universe,
-                ChangeKind::SessionDraft,
-                session.as_str(),
-            ));
-        }
-        sqlx::query(
-            "INSERT INTO session_draft_checkpoints(universe_id, session_id, instance_id, previous_cursor,
-                 through_cursor, finalized, result_head, state)
-             VALUES($1, $2, $3, $4, $5, $6, $7, $8)
-             ON CONFLICT(universe_id, session_id, instance_id)
-             DO UPDATE SET previous_cursor = EXCLUDED.previous_cursor, through_cursor =
-                 EXCLUDED.through_cursor, finalized = EXCLUDED.finalized, result_head = EXCLUDED.result_head,
-                 state = EXCLUDED.state",
-        )
-        .bind(universe)
-        .bind(session.as_str())
-        .bind(page.instance_id)
-        .bind(u64_to_i64(page.expected_cursor, "journal cursor")?)
-        .bind(u64_to_i64(page.through, "journal cursor")?)
-        .bind(page.finalized)
-        .bind(result_head.as_ref().map(|p| p.seq.as_u64() as i64))
-        .bind(page.checkpoint)
-        .execute(&mut *tx)
-        .await
-        .map_err(db)?;
-        tx.commit().await.map_err(db)?;
-        for change in changes {
-            self.changes.publish(change);
-        }
-        Ok(result_head)
     }
 }

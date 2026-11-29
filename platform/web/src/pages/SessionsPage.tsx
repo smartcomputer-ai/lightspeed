@@ -1507,7 +1507,7 @@ export function SessionDetail({
       ),
     refetchInterval: (query) => sessionMayBeRunning(query.state.data) ? SESSION_LIVENESS_REFRESH_MS : false,
   });
-  const tail = useSessionTail(universeId, sessionId, session.data?.engine);
+  const tail = useSessionTail(universeId, sessionId);
   const title = session.data?.displayName ?? sessionId.slice(0, 24);
   // Embedded, the surrounding page names what is open.
   useDocumentTitle(embedded ? [] : [title]);

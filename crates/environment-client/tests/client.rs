@@ -223,7 +223,7 @@ async fn advertised_agent_accepts_a_send_during_a_journal_read() {
         )
         .await;
         let page = json!({
-            "entries": [{"kind": "message", "seq": 1, "data": "e30="}],
+            "entries": [{"kind": "message", "seq": 1, "receivedMs": 7, "data": "e30="}],
             "next": 1, "end": 1, "state": running
         });
         send(&mut socket, Response::success(read.id, &page)).await;
@@ -288,7 +288,7 @@ async fn advertised_agent_accepts_a_send_during_a_journal_read() {
         [AgentJournalEntry::Message {
             seq: 1,
             data,
-            received_ms: None
+            received_ms: 7
         }]
     );
     assert_eq!((page.next, page.end), (1, 1));

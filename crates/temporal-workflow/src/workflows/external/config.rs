@@ -2,16 +2,16 @@ use super::*;
 use crate::{
     SessionOperation, SessionOperationOutcome, SessionOperationReceipt, SessionOperationRequest,
 };
+use acp::ConfigOption;
 use api::{AgentApiError, ProfileApplySummary};
-use harness::external::acp::{ConfigOption, ConfigValue};
+use harness::external::ExternalConfigValue as ConfigValue;
 use std::collections::BTreeSet;
 
 type Overrides = BTreeMap<String, ConfigValue>;
 
+/// Preparation progress. The committed revision and overrides are in the log.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(super) struct Settings {
-    pub(super) revision: u64,
-    pub(super) overrides: Overrides,
     // Keep the last discovery result available between its receipt and its query
     // even if the idle-retirement timer fires in between.
     retired_options: Vec<ConfigOption>,
@@ -48,7 +48,9 @@ impl Settings {
             .as_ref()
             .map(|p| p.started_at_ms)
             .or_else(|| self.attempt.as_ref().map(|a| a.started_at_ms));
-        started.map(|start| 60_000u64.saturating_sub(at.saturating_sub(start)))
+        started.map(|start| {
+            millis(timing::CONFIG_PREPARATION).saturating_sub(at.saturating_sub(start))
+        })
     }
 
     fn fail(&mut self, last_set_rejected: bool) -> Option<SessionOperationReceipt> {
@@ -62,15 +64,19 @@ impl Settings {
         self.retired_options = driver.config_options().to_vec();
     }
 
-    pub(super) fn snapshot(&self, driver: &AcpDriver) -> crate::ExternalConfigOptions {
+    pub(super) fn snapshot(
+        &self,
+        driver: &AcpDriver,
+        log: &ExternalSessionState,
+    ) -> crate::ExternalConfigOptions {
         crate::ExternalConfigOptions {
             options: if driver.session_id().is_some() {
                 driver.config_options().to_vec()
             } else {
                 self.retired_options.clone()
             },
-            overrides: self.overrides.clone(),
-            revision: self.revision,
+            overrides: log.config_overrides.clone(),
+            revision: log.config_revision,
             requires_confirmation: self.partial_write,
         }
     }
@@ -82,9 +88,11 @@ fn receipt(
     receipt: SessionOperationReceipt,
     result: Result<ProfileApplySummary, AgentApiError>,
 ) {
+    // The receipt's reader queries the menu and revision right away.
     ctx.state_mut(|w| {
         w.state.config = s.config.clone();
         w.state.driver = s.driver.clone();
+        w.state.log = s.log.clone();
         w.state
             .operations
             .insert(SessionOperationOutcome { receipt, result })
@@ -123,12 +131,12 @@ pub(super) async fn start(
     if !matches!(ctx.state(|w| w.state.operations.lookup(&token)), Ok(None)) {
         return Ok(());
     }
-    let busy = s.active.is_some() || !s.queued.is_empty();
+    let busy = s.log.active.is_some() || !s.log.queued.is_empty();
     let desired = match request.operation {
         SessionOperation::DiscoverExternalOptions
             if busy
-                && s.instance.is_some()
-                && s.conversation.is_some()
+                && s.log.live_instance().is_some()
+                && s.log.conversation.is_some()
                 && s.driver.session_id().is_some()
                 && !s.restoring =>
         {
@@ -151,7 +159,7 @@ pub(super) async fn start(
             options,
             expected_revision,
         } => {
-            if expected_revision.is_some_and(|want| want != s.config.revision) {
+            if expected_revision.is_some_and(|want| want != s.log.config_revision) {
                 receipt(
                     ctx,
                     s,
@@ -183,8 +191,12 @@ pub(super) async fn start(
 }
 
 pub(super) fn failed(ctx: &Context, s: &mut Snapshot, reason: &str) {
+    failed_with(ctx, s, AgentApiError::rejected(reason));
+}
+
+pub(super) fn failed_with(ctx: &Context, s: &mut Snapshot, error: AgentApiError) {
     if let Some(token) = s.config.fail(false) {
-        receipt(ctx, s, token, Err(AgentApiError::rejected(reason)));
+        receipt(ctx, s, token, Err(error));
     }
 }
 
@@ -198,7 +210,7 @@ pub(super) async fn reject(
     if let Some(token) = s.config.fail(last_set_rejected) {
         receipt(ctx, s, token, Err(error.clone()));
     }
-    if let Some(run) = s.active.take() {
+    if let Some(run) = s.active_run() {
         finish(ctx, args, s, run, Terminal::Failed(error.message)).await?;
     }
     Ok(())
@@ -268,7 +280,7 @@ pub(super) async fn ready(
             discovered(ctx, s, pending.receipt);
             return Ok(());
         }
-    } else if s.active.is_none() {
+    } else if s.log.active.is_none() {
         return Ok(());
     } else if s.config.partial_write {
         return reject(ctx, args, s, AgentApiError::rejected("external settings were partially applied; save the session configuration before starting a run"), false).await;
@@ -278,7 +290,7 @@ pub(super) async fn ready(
         .pending
         .as_ref()
         .and_then(|p| p.desired.as_ref())
-        .unwrap_or(&s.config.overrides);
+        .unwrap_or(&s.log.config_overrides);
     if !target.is_empty()
         && let Err(error) = check_menu(&s.driver)
     {
@@ -321,24 +333,21 @@ pub(super) async fn ready(
             s.config.attempt = None;
             if let Some(pending) = s.config.pending.take() {
                 let desired = pending.desired.expect("discovery handled above");
-                let changed = desired != s.config.overrides;
+                let changed = desired != s.log.config_overrides;
                 if changed {
-                    let revision =
-                        s.config.revision.checked_add(1).ok_or_else(|| {
-                            anyhow::anyhow!("external config revisions exhausted")
-                        })?;
+                    let revision = s.log.config_revision.checked_add(1).ok_or_else(|| {
+                        anyhow::anyhow!("external config revisions exhausted")
+                    })?;
                     append(
                         ctx,
                         args,
                         s,
                         vec![ExternalEvent::ConfigChanged {
                             revision,
-                            options: desired.clone(),
+                            options: desired,
                         }],
                     )
                     .await?;
-                    s.config.overrides = desired;
-                    s.config.revision = revision;
                 }
                 s.config.partial_write = false;
                 receipt(
@@ -361,7 +370,7 @@ pub(super) async fn ready(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harness::external::acp::ConfigControl;
+    use acp::ConfigControl;
 
     fn option(id: &str, current: bool) -> ConfigOption {
         ConfigOption {
@@ -443,8 +452,6 @@ mod tests {
         .receipt()
         .unwrap();
         Settings {
-            revision: 7,
-            overrides: Overrides::from([("existing".into(), ConfigValue::Boolean(true))]),
             pending: Some(Preparation {
                 receipt: token,
                 started_at_ms: 2,
@@ -468,16 +475,23 @@ mod tests {
             (1, false, true),
         ] {
             let original = preparing(writes);
+            let log = ExternalSessionState {
+                config_revision: 7,
+                config_overrides: Overrides::from([(
+                    "existing".into(),
+                    ConfigValue::Boolean(true),
+                )]),
+                ..Default::default()
+            };
             let mut restored: Settings =
                 serde_json::from_slice(&serde_json::to_vec(&original).unwrap()).unwrap();
             assert_eq!(restored.remaining_ms(60_001), Some(1));
             assert_eq!(restored.remaining_ms(60_002), Some(0));
             assert_eq!(restored.fail(definitive).unwrap().operation_id, "update");
-            let view = restored.snapshot(&AcpDriver::default());
+            let view = restored.snapshot(&AcpDriver::default(), &log);
             assert_eq!(view.requires_confirmation, blocked);
-            assert_eq!(view.overrides, original.overrides);
-            assert_eq!(restored.revision, 7);
-            assert_eq!(restored.overrides, original.overrides);
+            assert_eq!(view.overrides, log.config_overrides);
+            assert_eq!(view.revision, 7);
             assert!(!restored.pending());
             assert_eq!(restored.remaining_ms(100_000), None);
             assert!(restored.fail(false).is_none());

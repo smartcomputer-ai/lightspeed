@@ -172,13 +172,16 @@ export function StepRow({
   );
 }
 
-export function ReasoningTrace({ text }: { text: string }) {
+/// `text` may be the part written so far while thinking streams; the row's
+/// title then comes from `title`, the text as it arrived, so it never shows a
+/// half-written heading.
+export function ReasoningTrace({ text, title = text }: { text: string; title?: string }) {
   return (
     <StepRow
       icon={<ThinkingIcon />}
       tone="text-muted-foreground"
       verb="Thinking"
-      target={reasoningTitle(text)}
+      target={reasoningTitle(title)}
       targetTitle=""
       ariaLabel="Thinking"
     >
