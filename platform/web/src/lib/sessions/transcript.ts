@@ -100,7 +100,8 @@ export function runFailureText(summary: Pick<TranscriptRunSummary, "error" | "fa
 export interface TranscriptToolCall {
   callId: string;
   toolId?: string | null;
-  /// The original name returned by the model, preserved across model changes.
+  /// External harnesses supply a display title in place of a model-facing tool name.
+  external?: true;
   toolName: string;
   status: ToolItemStatus;
   argumentsJson?: string | null;
@@ -177,8 +178,8 @@ export interface TranscriptState {
   activeRun: ActiveRun | null;
   /// Runs accepted behind the active run, in start order.
   queuedRuns: QueuedRun[];
-  /// Bumped on run and compaction lifecycle changes so the page can refresh
-  /// the authoritative session view (queued runs, outcomes, compaction status).
+  /// Bumped when run state, compaction, or the external agent's capabilities
+  /// change so the page can refresh the authoritative session view.
   runRevision: number;
   closed: boolean;
   /// One standalone operation, whose marker evolves from queued to finished.
@@ -340,6 +341,12 @@ export function applyEvents(
       case "externalAgentMessageAccepted":
         applyItems(next, [kind.entry]);
         break;
+      case "externalInstanceStarted":
+      case "externalInstanceStopped":
+      case "externalInstanceLost":
+      case "externalCapabilitiesNegotiated":
+        next.runRevision += 1;
+        break;
       case "contextEntriesApplied":
       case "contextKeyPrefixReplaced":
         applyItems(next, kind.entries);
@@ -349,11 +356,7 @@ export function applyEvents(
           next.runBySubmission.set(kind.submissionId, String(kind.runId));
         }
         if (engine === "external") {
-          next.pendingExternalInputs.set(kind.runId, kind.source.entries.flatMap((input, index) =>
-            input.kind.type === "message" && input.kind.role === "user" ? [{
-              kind: "message", key: `evt-${event.cursor.seq}-input-${index}`, role: "user", runId: kind.runId,
-              text: input.preview ?? "", origin: input.origin ?? undefined, contentRef: input.content.blobRef,
-            }] : []));
+          next.pendingExternalInputs.set(kind.runId, externalInputMessages(event, kind.runId, kind.source.entries));
         }
         enqueueRun(next, String(kind.runId));
         break;
@@ -372,6 +375,9 @@ export function applyEvents(
       case "runSteeringAccepted":
         if (event.joins.submissionId) {
           next.steeringBySubmission.set(event.joins.submissionId, kind.steeringId);
+        }
+        if (engine === "external") {
+          next.entries.push(...externalInputMessages(event, kind.runId, kind.input, kind.steeringId));
         }
         next.runRevision += 1;
         break;
@@ -543,6 +549,17 @@ export function applyEvents(
   return next;
 }
 
+function externalInputMessages(
+  event: SessionEvent, runId: string,
+  inputs: Extract<SessionEvent["kind"], { type: "runSteeringAccepted" }>["input"], steeringId?: string,
+): Extract<TranscriptEntry, { kind: "message" }>[] {
+  return inputs.flatMap((input, index) => input.kind.type === "message" && input.kind.role === "user" ? [{
+    kind: "message", key: `evt-${event.cursor.seq}-input-${index}`, role: "user", runId,
+    text: input.preview ?? "", origin: input.origin ?? undefined, contentRef: input.content.blobRef,
+    ...(steeringId ? { steeringId, steering: true } : {}),
+  }] : []);
+}
+
 function applyExternalItem(
   state: TranscriptState, runId: string,
   item: Extract<SessionEvent["kind"], { type: "externalTranscriptItemCommitted" }>["item"],
@@ -568,12 +585,12 @@ function applyExternalItem(
   if (!state.toolCallByCallId.has(callId)) {
     const index = createToolGroup(state, item.itemId, "running", runId);
     appendToolCall(state, index, {
-      callId, toolName: item.title ?? "Tool call", status: "running", isError: false,
-      continuation: completed,
+      callId, external: true, toolName: item.title ?? "Tool call", status: "running",
+      isError: false, continuation: completed, display: item.display,
     });
   }
   updateToolCall(state, callId, call => completed ? {
-    ...call, toolName: item.title ?? call.toolName,
+    ...call, toolName: item.title ?? call.toolName, display: item.display ?? call.display,
     status: item.status === "completed" ? "succeeded" : item.status === "failed" ? "failed" : "cancelled",
     isError: item.status === "failed", output: text, outputContentRef: item.textRef ?? undefined,
     outputTruncated: item.textTruncated, durationMs: item.durationMs ?? undefined,

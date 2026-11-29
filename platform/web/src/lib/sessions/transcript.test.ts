@@ -51,6 +51,19 @@ it("shows an external agent note delivery warning once without adding a message 
   expect(state.entries).toEqual([{ kind: "marker", key: "evt-2", text: warning, tone: "muted" }]);
 });
 
+it("renders acknowledged external steering once in the targeted run when reopening history", () => {
+  const steer = {
+    ...event(2, { type: "runSteeringAccepted", runId: "run-1", steeringId: "s1", input: [{
+      kind: { type: "message", role: "user" }, content: { blobRef: "blob:steer" }, preview: "Focus on tests",
+    }] }),
+    joins: { runId: "run-1", submissionId: "submit-1" },
+  };
+  const state = applyEvents(emptyTranscript(), [steer, steer], "external");
+  expect(state.steeringBySubmission.get("submit-1")).toBe("s1");
+  expect(state.entries).toMatchObject([{ kind: "message", role: "user", runId: "run-1",
+    text: "Focus on tests", steering: true, steeringId: "s1" }]);
+});
+
 it.each([undefined, 0, 37])("uses the ACP result duration (%s) when folding committed items", (durationMs) => {
   type Item = Extract<EventKind, { type: "externalTranscriptItemCommitted" }>["item"];
   const committed = (seq: number, item: Omit<Item, "textTruncated">): SessionEvent => ({

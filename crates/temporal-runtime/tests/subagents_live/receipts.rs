@@ -187,12 +187,15 @@ async fn concurrent_notes_and_lost_acknowledgements_land_once() -> anyhow::Resul
                 api::AgentApiErrorKind::Rejected
             );
         }
-        let mut config = before.config.unwrap();
+        let mut config = before
+            .config
+            .and_then(api::SessionConfigDocument::into_core)
+            .unwrap();
         config.features.as_mut().unwrap().subagents = None;
         api.put_session_config(api::SessionConfigPutParams {
             session_id: parent.to_string(),
             expected_config_revision: Some(before.config_revision),
-            config,
+            config: config.into(),
         })
         .await?;
         let mut stale_grant = call(&parent, "old-grant");

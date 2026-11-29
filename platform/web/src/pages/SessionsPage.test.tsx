@@ -512,6 +512,25 @@ describe("composer", () => {
     expect(steers[1]![2]).toEqual(steers[0]![2]);
   });
 
+  it("offers steering for an active external run after its adapter negotiates support", async () => {
+    mocks.session = { id: "session", engine: "external", activity: "working" } as SessionView;
+    transcript.activeRun = { runId: "active-run", label: "running", cancelling: false };
+    mocks.api.mockResolvedValue({ steeringId: "s1", run: { id: "active-run", status: "running" } });
+    await show(pathway);
+    await type("Focus on the failing test");
+    await enter({ ctrlKey: true });
+    expect(container.textContent).toContain("hasn’t advertised support");
+    expect(input().value).toBe("Focus on the failing test");
+    expect(mocks.api).not.toHaveBeenCalled();
+
+    mocks.session = { ...mocks.session, supportsSteering: true };
+    await show(pathway);
+    await enter({ ctrlKey: true });
+    expect(mocks.api).toHaveBeenCalledWith("POST", expect.stringContaining("/runs/active-run/steer"),
+      { text: "Focus on the failing test", submissionId: expect.any(String) });
+    expect(input().value).toBe("");
+  });
+
   it.each(["message", "queue", "steer"] as const)("clears a submitted %s and resumes following only after acceptance", async (mode) => {
     if (mode !== "message") {
       transcript.activeRun = { runId: "active-run", label: "running", cancelling: false };

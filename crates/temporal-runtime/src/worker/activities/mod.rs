@@ -501,6 +501,16 @@ impl WorkerActivities {
         external_session::prompt_notes(&state, request).await
     }
 
+    #[activity(name = temporal_workflow::ACTIVITY_EXTERNAL_SESSION_PREPARE_STEERING)]
+    pub async fn external_session_prepare_steering(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        request: temporal_workflow::ExternalSteeringRequest,
+    ) -> Result<temporal_workflow::ExternalSteeringPreparation, ActivityError> {
+        let state = self.state_for(&ctx).await?;
+        external_session::prepare_steering(&state, request).await
+    }
+
     #[activity(name = ACTIVITY_EXTERNAL_SESSION_SUBMISSION_MATCHES)]
     pub async fn external_session_submission_matches(
         self: Arc<Self>,

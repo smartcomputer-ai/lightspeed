@@ -8475,6 +8475,42 @@
         }
       ]
     },
+    "ExternalOptionValue": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "boolean"
+        }
+      ]
+    },
+    "ExternalSessionConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "options": {
+          "additionalProperties": {
+            "$ref": "#/definitions/ExternalOptionValue"
+          },
+          "description": "Explicit overrides. Omitted IDs follow the harness's settings.",
+          "type": "object"
+        },
+        "type": {
+          "$ref": "#/definitions/ExternalSessionConfigKind"
+        }
+      },
+      "required": [
+        "type",
+        "options"
+      ],
+      "type": "object"
+    },
+    "ExternalSessionConfigKind": {
+      "enum": [
+        "external"
+      ],
+      "type": "string"
+    },
     "ExternalTranscriptItemKindView": {
       "enum": [
         "assistant",
@@ -8487,6 +8523,17 @@
     "ExternalTranscriptItemView": {
       "description": "A semantic item committed by an external agent. References address the complete content.",
       "properties": {
+        "display": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ToolCallDisplayView"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Activity label and category projected from the agent's tool metadata."
+        },
         "durationMs": {
           "description": "Elapsed milliseconds reported by the agent or measured between daemon observations of tool progress and completion.",
           "format": "uint64",
@@ -11335,7 +11382,7 @@
     "RunSteerParams": {
       "properties": {
         "items": {
-          "description": "Steering input, same vocabulary as run input. Delivered to the model\nat the next turn boundary of the run; it does not interrupt the\nin-flight turn or wake a parked run. If the run fails before that\nboundary, the input still enters context and the next run sees it as\nhistory. Cancelling the run drops it.",
+          "description": "Steering input, same vocabulary as run input. Delivered to the model\nat the next turn boundary of the run; it does not interrupt the\nin-flight turn or wake a parked run. If the run fails before that\nboundary, the input still enters context and the next run sees it as\nhistory. Cancelling the run drops it. External agents that advertise\nsteering accept user text and acknowledge injection into the active prompt.",
           "items": {
             "$ref": "#/definitions/InputItem"
           },
@@ -11784,11 +11831,168 @@
       },
       "type": "object"
     },
-    "SessionConfigPutParams": {
-      "description": "Replace the session config with a complete document. Anything omitted\nfrom the document reverts to defaults; an absent feature is revoked.\nRequires an idle session; putting an identical document is a no-op that\nleaves the revision untouched.",
+    "SessionConfigChoice": {
+      "properties": {
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "value",
+        "name"
+      ],
+      "type": "object"
+    },
+    "SessionConfigDocument": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ExternalSessionConfig"
+        },
+        {
+          "$ref": "#/definitions/SessionConfig"
+        }
+      ],
+      "description": "A session's configuration. The Lightspeed engine uses its existing sparse\ndocument. An external engine stores selected values by the harness's option ID."
+    },
+    "SessionConfigOption": {
+      "oneOf": [
+        {
+          "properties": {
+            "category": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "currentValue": {
+              "type": "string"
+            },
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "options": {
+              "items": {
+                "$ref": "#/definitions/SessionConfigSelectEntry"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "select",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "name",
+            "currentValue",
+            "options"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "category": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "currentValue": {
+              "type": "boolean"
+            },
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "type": {
+              "const": "boolean",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "name",
+            "currentValue"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "SessionConfigOptionsParams": {
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "SessionConfigOptionsResponse": {
       "properties": {
         "config": {
-          "$ref": "#/definitions/SessionConfig"
+          "$ref": "#/definitions/ExternalSessionConfig"
+        },
+        "configRevision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "options": {
+          "description": "Settings advertised by this harness session, in its preferred order.",
+          "items": {
+            "$ref": "#/definitions/SessionConfigOption"
+          },
+          "type": "array"
+        },
+        "requiresConfirmation": {
+          "default": false,
+          "description": "A previous write may have changed the harness before it failed. Save\nthe desired configuration successfully before starting another run.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "configRevision",
+        "config",
+        "options"
+      ],
+      "type": "object"
+    },
+    "SessionConfigPutParams": {
+      "description": "Replace the configuration of an idle session. For core sessions, an\nabsent feature is revoked and an omitted model preserves the current model.\nFor external sessions, removing an option releases the override. The harness\ndetermines its effective value and can retain its current setting.\nPutting an identical document leaves the revision untouched.",
+      "properties": {
+        "config": {
+          "$ref": "#/definitions/SessionConfigDocument"
         },
         "expectedConfigRevision": {
           "description": "Checked against the session's current config revision when present;\nabsent replaces unconditionally.",
@@ -11819,6 +12023,35 @@
         "session"
       ],
       "type": "object"
+    },
+    "SessionConfigSelectEntry": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/SessionConfigChoice"
+        },
+        {
+          "properties": {
+            "group": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "options": {
+              "items": {
+                "$ref": "#/definitions/SessionConfigChoice"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "group",
+            "name",
+            "options"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "SessionDeleteParams": {
       "properties": {
@@ -12307,6 +12540,9 @@
               "type": "string"
             },
             "loadSession": {
+              "type": "boolean"
+            },
+            "supportsSteering": {
               "type": "boolean"
             },
             "type": {
@@ -15182,12 +15418,13 @@
         "config": {
           "anyOf": [
             {
-              "$ref": "#/definitions/SessionConfig"
+              "$ref": "#/definitions/SessionConfigDocument"
             },
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Must match the selected engine. External overrides are stored at creation\nand applied when the harness conversation runs."
         },
         "deleteAfterCloseMs": {
           "description": "Root-owned automatic soft deletion measured from close. Absent inherits a\nprofile default, explicit null keeps the tree, and a duration overrides\nthe profile.",
@@ -15358,6 +15595,13 @@
           ],
           "description": "Last observed stopped workflow execution, cleared on recovery."
         },
+        "externalAgentId": {
+          "description": "Environment-defined agent ID selected when an external session opened.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "id": {
           "type": "string"
         },
@@ -15520,13 +15764,13 @@
         "config": {
           "anyOf": [
             {
-              "$ref": "#/definitions/SessionConfig"
+              "$ref": "#/definitions/SessionConfigDocument"
             },
             {
               "type": "null"
             }
           ],
-          "description": "The stored sparse config document, exactly as last put (model and\nfeature versions materialized at admission). Effective tool reality\nis visible via `active_tools`."
+          "description": "The stored sparse config document. Core sessions materialize the model\nand feature versions at admission. External sessions carry only explicit\noverrides. Discover their effective values with `session/config/options`."
         },
         "configRevision": {
           "format": "uint64",
@@ -15616,6 +15860,10 @@
             "$ref": "#/definitions/RunSummaryView"
           },
           "type": "array"
+        },
+        "supportsSteering": {
+          "description": "Whether this engine can inject user input into its active run. External\nsessions acquire this capability when the current agent negotiates it.",
+          "type": "boolean"
         },
         "updatedAtMs": {
           "format": "uint64",

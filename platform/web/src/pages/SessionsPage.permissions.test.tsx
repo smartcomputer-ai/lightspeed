@@ -5,14 +5,17 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 const { organizationActions, universeActions } = await vi.hoisted(() => import("@lightspeed-ai/platform-shared"));
-import { SessionsPage } from "./SessionsPage";
+import { SessionDetail, SessionsPage } from "./SessionsPage";
 import { PermissionIdentityProvider } from "@/lib/permissions";
 import type { ModelDefaults } from "@/api";
 import { settleQueries } from "@/test/settle-queries";
 
-const mocks = vi.hoisted(() => ({ api: vi.fn(), role: "contributor" }));
+const mocks = vi.hoisted(() => ({ api: vi.fn(), role: "contributor", externalSessions: false }));
 vi.mock("@/api", async (original) => ({ ...await original<typeof import("@/api")>(), api: mocks.api }));
-vi.mock("@/lib/universes", () => ({ useActiveUniverse: () => ({ universe: { id: "universe", role: mocks.role, actions: [...universeActions([mocks.role as never])] }, handle: "universe", isLoading: false }) }));
+vi.mock("@/lib/universes", () => ({
+  useFeature: (key: string) => key === "externalSessions" && mocks.externalSessions,
+  useActiveUniverse: () => ({ universe: { id: "universe", role: mocks.role, actions: [...universeActions([mocks.role as never])] }, handle: "universe", isLoading: false }),
+}));
 vi.mock("@/components/provider-readiness-banner", () => ({ ProviderReadinessBanner: () => null }));
 vi.mock("@/components/ui/select", () => {
   // Exercise the page's selection behavior without popup positioning in jsdom.
@@ -40,6 +43,7 @@ beforeEach(() => {
   vi.stubGlobal("PointerEvent", MouseEvent);
   window.localStorage.clear();
   mocks.role = "contributor";
+  mocks.externalSessions = false;
   defaults = { revision: 1, agentRun: { providerId: "openai", apiKind: "openai:responses", model: "gpt-6-sol" }, speechToText: null };
   mocks.api.mockReset().mockImplementation(async (method: string, path: string) => {
     if (path.includes("/sessions?")) return { sessions };
@@ -61,8 +65,8 @@ afterEach(async () => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
-async function show() {
-  await act(async () => root.render(<QueryClientProvider client={client}><PermissionIdentityProvider userId="user" platformAdmin={false}><MemoryRouter><SessionsPage /></MemoryRouter></PermissionIdentityProvider></QueryClientProvider>));
+async function show(page = <SessionsPage />) {
+  await act(async () => root.render(<QueryClientProvider client={client}><PermissionIdentityProvider userId="user" platformAdmin={false}><MemoryRouter>{page}</MemoryRouter></PermissionIdentityProvider></QueryClientProvider>));
   await act(async () => { await vi.advanceTimersByTimeAsync(5); });
   await act(async () => { await vi.advanceTimersByTimeAsync(5); });
 }
@@ -129,16 +133,22 @@ it("blocks creation without a default but allows a profile's own model", async (
 
 
 it("offers contributors only default or saved-profile creation", async () => {
+  mocks.externalSessions = true;
   const dialog = await openCreate();
   expect(dialog.textContent).toContain("choose an existing profile");
   expect(dialog.textContent).not.toContain("Customize setup");
   expect(dialog.textContent).not.toContain("Environment agent");
 });
 
-it("still offers operators an ad hoc setup", async () => {
+it("offers operators native creation while external sessions are switched off", async () => {
   mocks.role = "operator";
   const dialog = await openCreate();
   expect(dialog.textContent).toContain("Customize setup");
+  expect(dialog.querySelector('[aria-label="Session engine"]')).toBeNull();
+  expect(dialog.textContent).not.toContain("Environment agent");
+  expect(mocks.api.mock.calls.some(([, path]) => String(path).endsWith("/agents"))).toBe(false);
+  await act(async () => button(dialog, "Create").click());
+  expect(mocks.api.mock.calls.find(([method]) => method === "POST")?.[2]).toEqual({ profile: { kind: "inline", profile: {} } });
 });
 
 const button = (dialog: HTMLElement, text: string) => [...dialog.querySelectorAll("button")].find((item) => item.textContent === text)!;
@@ -171,6 +181,7 @@ function environmentCatalog() {
 
 it("starts an advertised environment agent without a core model or profile", async () => {
   mocks.role = "operator";
+  mocks.externalSessions = true;
   defaults.agentRun = null;
   environmentCatalog();
   const dialog = await openCreate();
@@ -197,6 +208,7 @@ it("starts an advertised environment agent without a core model or profile", asy
 
 it("discovers a sleeping environment only after explicit selection", async () => {
   mocks.role = "operator";
+  mocks.externalSessions = true;
   environmentCatalog();
   const dialog = await openCreate();
   await act(async () => button(dialog, "Environment agent").click());
@@ -215,6 +227,7 @@ it("discovers a sleeping environment only after explicit selection", async () =>
 
 it("clears the old selection when an environment advertises no agents", async () => {
   mocks.role = "operator";
+  mocks.externalSessions = true;
   environmentCatalog();
   const dialog = await openCreate();
   await act(async () => button(dialog, "Environment agent").click());
@@ -274,4 +287,68 @@ it.each([true, false])("shows the selected profile's resolved model while retain
   expect(create.disabled).toBe(!hasDefault);
   await selectProfile("");
   expect(dialog.textContent).toContain("Universe default:");
+});
+
+async function showExternalSession(role: "operator" | "viewer") {
+  mocks.role = role;
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+  const config = { type: "external", options: { runtime: "vendor-runtime" } };
+  const fallback = mocks.api.getMockImplementation()!;
+  mocks.api.mockImplementation(async (method: string, path: string, ...args) => {
+    if (path.endsWith("/sessions/own")) {
+      return { ...sessions[0], engine: "external", activity: "idle", config, configRevision: 2, runs: [] };
+    }
+    if (path.endsWith("/config/options")) return {
+      config, configRevision: 2, options: [
+        { id: "runtime", name: "Runtime", category: "model", type: "select", currentValue: "vendor-runtime",
+          options: [{ value: "vendor-runtime", name: "Installed model" }] },
+        { id: "trace", name: "Trace files", type: "boolean", currentValue: false },
+      ],
+    };
+    if (path.includes("/sessions?")) return { sessions: [] };
+    return fallback(method, path, ...args);
+  });
+  await show(<SessionDetail universeId="universe" handle="universe" sessionId="own" />);
+  await settleQueries(client);
+}
+
+function discoveryRequests() {
+  return mocks.api.mock.calls.filter(([, path]) => String(path).endsWith("/config/options"));
+}
+
+it("opens the full external settings sheet from the composer's model picker", async () => {
+  await showExternalSession("operator");
+  expect(discoveryRequests()).toHaveLength(0);
+  const picker = container.querySelector<HTMLButtonElement>('button[aria-label^="Model"]')!;
+  await act(async () => picker.click());
+  await settleQueries(client);
+  expect(discoveryRequests()).toHaveLength(1);
+  expect(document.body.textContent).not.toContain("Trace files");
+  const link = button(document.body, "Session settings…");
+  await act(async () => link.click());
+  await settleQueries(client);
+  const sheet = [...document.body.querySelectorAll<HTMLElement>('[role="dialog"]')]
+    .find((dialog) => dialog.querySelector("h2")?.textContent === "Session settings")!;
+  expect(sheet).toBeTruthy();
+  expect(sheet.textContent).toContain("vendor-runtime");
+  expect(discoveryRequests()).toHaveLength(1);
+  await act(async () => sheet.querySelector<HTMLButtonElement>('button[aria-label="Agent settings"]')!.click());
+  await settleQueries(client);
+  expect(sheet.querySelector('[role="switch"]')).not.toBeNull();
+  expect(sheet.textContent).toContain("Trace files");
+});
+
+it("lets a viewer inspect an external session's saved overrides without waking its agent", async () => {
+  await showExternalSession("viewer");
+  expect(container.querySelector('button[aria-label^="Model"]')).toBeNull();
+  const actions = container.querySelector<HTMLButtonElement>('[aria-label="Session actions"]')!;
+  await act(async () => actions.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })));
+  const settings = [...document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')]
+    .find((item) => item.textContent?.trim() === "Session settings")!;
+  await act(async () => settings.click());
+  await settleQueries(client);
+  const sheet = document.body.querySelector<HTMLElement>('[role="dialog"]')!;
+  expect(sheet.textContent).toContain("vendor-runtime");
+  expect(sheet.querySelector('button[aria-label="Agent settings"]')).toBeNull();
+  expect(discoveryRequests()).toHaveLength(0);
 });

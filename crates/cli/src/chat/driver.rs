@@ -340,7 +340,7 @@ impl ChatSessionDriver {
                     config: options
                         .external_engine
                         .is_none()
-                        .then(|| session_start_config(&options.draft_settings)),
+                        .then(|| session_start_config(&options.draft_settings).into()),
                     profile: options.profile.clone(),
                     delete_after_close_ms: None,
                     access: None,
@@ -1439,7 +1439,7 @@ impl ChatSessionDriver {
                 config: self
                     .external_engine
                     .is_none()
-                    .then(|| session_start_config(&self.settings)),
+                    .then(|| session_start_config(&self.settings).into()),
                 ..Default::default()
             })
             .await
@@ -1658,6 +1658,7 @@ impl ChatSessionDriver {
         self.session_model = session
             .config
             .as_ref()
+            .and_then(api::SessionConfigDocument::as_core)
             .and_then(|config| config.model.clone());
         if self.settings.route_requested {
             self.validate_route(&self.settings.provider, &self.settings.api_kind)?;
@@ -2076,11 +2077,13 @@ fn summary_from_session(session: &SessionView) -> ChatSessionSummary {
         provider: session
             .config
             .as_ref()
+            .and_then(api::SessionConfigDocument::as_core)
             .and_then(|config| config.model.as_ref())
             .map(|model| model.provider_id.clone()),
         model: session
             .config
             .as_ref()
+            .and_then(api::SessionConfigDocument::as_core)
             .and_then(|config| config.model.as_ref())
             .map(|model| model.model.clone()),
         active_run: session

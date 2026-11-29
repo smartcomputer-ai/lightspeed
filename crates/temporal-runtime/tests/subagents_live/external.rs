@@ -410,11 +410,14 @@ async fn verify_detached_child(
     };
     let runs_before = read(child).await?.session.runs.len();
     let prior = read(parent).await?.session;
-    let mut config = prior.config.unwrap();
+    let mut config = prior
+        .config
+        .and_then(api::SessionConfigDocument::into_core)
+        .unwrap();
     config.features.as_mut().unwrap().environments = None;
     api.put_session_config(api::SessionConfigPutParams {
         session_id: parent.to_string(),
-        config,
+        config: config.into(),
         expected_config_revision: Some(prior.config_revision),
     })
     .await?;

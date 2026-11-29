@@ -63,9 +63,12 @@ fn session_start_params(
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
         display_name: None,
-        config: model.map(|model| SessionConfig {
-            model: Some(model_to_api(model)),
-            ..SessionConfig::default()
+        config: model.map(|model| {
+            SessionConfig {
+                model: Some(model_to_api(model)),
+                ..SessionConfig::default()
+            }
+            .into()
         }),
         profile: None,
         delete_after_close_ms: None,
@@ -110,7 +113,7 @@ async fn started_session_with_a_tool(
         ..SessionConfig::default()
     };
     api.start_session(SessionStartParams {
-        config: Some(config),
+        config: Some(config.into()),
         ..session_start_params(session_id, None)
     })
     .await?;

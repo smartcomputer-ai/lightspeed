@@ -523,30 +523,33 @@ async fn run_matrix_client(
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
         display_name: None,
-        config: Some(SessionConfig {
-            model: Some(model_to_api(&model)),
-            features: Some(FeaturesConfig {
-                mcp: Some(api::McpFeature {
-                    version: api::CURRENT_FEATURE_VERSION,
-                    servers: vec![
-                        McpServerAttachment {
-                            server_id: ids.small.clone(),
-                            tools: None,
-                        },
-                        McpServerAttachment {
-                            server_id: ids.large.clone(),
-                            tools: None,
-                        },
-                        McpServerAttachment {
-                            server_id: ids.selected.clone(),
-                            tools: None,
-                        },
-                    ],
+        config: Some(
+            SessionConfig {
+                model: Some(model_to_api(&model)),
+                features: Some(FeaturesConfig {
+                    mcp: Some(api::McpFeature {
+                        version: api::CURRENT_FEATURE_VERSION,
+                        servers: vec![
+                            McpServerAttachment {
+                                server_id: ids.small.clone(),
+                                tools: None,
+                            },
+                            McpServerAttachment {
+                                server_id: ids.large.clone(),
+                                tools: None,
+                            },
+                            McpServerAttachment {
+                                server_id: ids.selected.clone(),
+                                tools: None,
+                            },
+                        ],
+                    }),
+                    ..FeaturesConfig::default()
                 }),
-                ..FeaturesConfig::default()
-            }),
-            ..SessionConfig::default()
-        }),
+                ..SessionConfig::default()
+            }
+            .into(),
+        ),
         profile: None,
         delete_after_close_ms: None,
         integration: None,
@@ -1668,17 +1671,18 @@ async fn run_unavailable_server_live_client(
         }),
         ..SessionConfig::default()
     };
-    let start_params = |session_id: Option<String>, config| SessionStartParams {
-        engine: None,
-        access: None,
-        metadata: Default::default(),
-        session_id,
-        display_name: None,
-        config,
-        profile: None,
-        delete_after_close_ms: None,
-        integration: None,
-    };
+    let start_params =
+        |session_id: Option<String>, config: Option<SessionConfig>| SessionStartParams {
+            engine: None,
+            access: None,
+            metadata: Default::default(),
+            session_id,
+            display_name: None,
+            config: config.map(Into::into),
+            profile: None,
+            delete_after_close_ms: None,
+            integration: None,
+        };
 
     let server_id = format!("degrade_{unique}");
     api.put_mcp_server(put_server(
@@ -1759,14 +1763,14 @@ async fn run_unavailable_server_live_client(
     api.put_session_config(SessionConfigPutParams {
         session_id: session_id.as_str().to_owned(),
         expected_config_revision: None,
-        config: edited,
+        config: edited.into(),
     })
     .await?;
     let refused = api
         .put_session_config(SessionConfigPutParams {
             session_id: session_id.as_str().to_owned(),
             expected_config_revision: None,
-            config: attaching(&[&server_id, &disabled_id]),
+            config: attaching(&[&server_id, &disabled_id]).into(),
         })
         .await
         .expect_err("the put newly names a disabled server");
@@ -1840,7 +1844,8 @@ async fn run_unavailable_server_live_client(
                 ..Default::default()
             });
             chosen
-        },
+        }
+        .into(),
     })
     .await?;
     let view = read_session_view(&api, &session_id).await?;
@@ -1868,7 +1873,7 @@ async fn run_unavailable_server_live_client(
     api.put_session_config(SessionConfigPutParams {
         session_id: session_id.as_str().to_owned(),
         expected_config_revision: None,
-        config: attaching(&[&server_id]),
+        config: attaching(&[&server_id]).into(),
     })
     .await?;
     assert_eq!(
@@ -2217,10 +2222,13 @@ async fn run_approval_live_client(
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
         display_name: None,
-        config: Some(SessionConfig {
-            model: Some(model_to_api(&model)),
-            ..SessionConfig::default()
-        }),
+        config: Some(
+            SessionConfig {
+                model: Some(model_to_api(&model)),
+                ..SessionConfig::default()
+            }
+            .into(),
+        ),
         profile: None,
         delete_after_close_ms: None,
         integration: None,
@@ -2392,20 +2400,23 @@ async fn run_runtime_mcp_live_client(
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
         display_name: None,
-        config: Some(SessionConfig {
-            model: Some(model_to_api(&model)),
-            features: Some(FeaturesConfig {
-                mcp: Some(api::McpFeature {
-                    version: api::CURRENT_FEATURE_VERSION,
-                    servers: vec![api::McpServerAttachment {
-                        server_id: server_id.clone(),
-                        tools: None,
-                    }],
+        config: Some(
+            SessionConfig {
+                model: Some(model_to_api(&model)),
+                features: Some(FeaturesConfig {
+                    mcp: Some(api::McpFeature {
+                        version: api::CURRENT_FEATURE_VERSION,
+                        servers: vec![api::McpServerAttachment {
+                            server_id: server_id.clone(),
+                            tools: None,
+                        }],
+                    }),
+                    ..FeaturesConfig::default()
                 }),
-                ..FeaturesConfig::default()
-            }),
-            ..SessionConfig::default()
-        }),
+                ..SessionConfig::default()
+            }
+            .into(),
+        ),
         profile: None,
         delete_after_close_ms: None,
         integration: None,
@@ -2551,10 +2562,13 @@ async fn run_mcp_live_client(
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
         display_name: None,
-        config: Some(SessionConfig {
-            model: Some(model_to_api(&model)),
-            ..SessionConfig::default()
-        }),
+        config: Some(
+            SessionConfig {
+                model: Some(model_to_api(&model)),
+                ..SessionConfig::default()
+            }
+            .into(),
+        ),
         profile: None,
         delete_after_close_ms: None,
         integration: None,
@@ -2570,7 +2584,11 @@ async fn run_mcp_live_client(
         })
         .await?
         .session;
-    let mut linked_config = session.config.clone().expect("session config");
+    let mut linked_config = session
+        .config
+        .clone()
+        .and_then(api::SessionConfigDocument::into_core)
+        .expect("session config");
     let mut features = linked_config.features.clone().unwrap_or_default();
     features.mcp = Some(api::McpFeature {
         version: api::CURRENT_FEATURE_VERSION,
@@ -2584,7 +2602,7 @@ async fn run_mcp_live_client(
         .put_session_config(SessionConfigPutParams {
             session_id: session_id.as_str().to_owned(),
             expected_config_revision: Some(session.config_revision),
-            config: linked_config.clone(),
+            config: linked_config.clone().into(),
         })
         .await?;
     let linked_view = read_session_view(&api, &session_id).await?;
@@ -2632,7 +2650,7 @@ async fn run_mcp_live_client(
     api.put_session_config(SessionConfigPutParams {
         session_id: session_id.as_str().to_owned(),
         expected_config_revision: Some(linked.session.config_revision),
-        config: unlinked_config,
+        config: unlinked_config.into(),
     })
     .await?;
     let unlinked_view = read_session_view(&api, &session_id).await?;
@@ -3065,23 +3083,26 @@ async fn run_mixed_batch_live_client(
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
         display_name: None,
-        config: Some(SessionConfig {
-            model: Some(model_to_api(&model)),
-            features: Some(FeaturesConfig {
-                timers: Some(TimersFeature {
-                    version: api::CURRENT_FEATURE_VERSION,
+        config: Some(
+            SessionConfig {
+                model: Some(model_to_api(&model)),
+                features: Some(FeaturesConfig {
+                    timers: Some(TimersFeature {
+                        version: api::CURRENT_FEATURE_VERSION,
+                    }),
+                    mcp: Some(api::McpFeature {
+                        version: api::CURRENT_FEATURE_VERSION,
+                        servers: vec![api::McpServerAttachment {
+                            server_id: server_id.clone(),
+                            tools: None,
+                        }],
+                    }),
+                    ..FeaturesConfig::default()
                 }),
-                mcp: Some(api::McpFeature {
-                    version: api::CURRENT_FEATURE_VERSION,
-                    servers: vec![api::McpServerAttachment {
-                        server_id: server_id.clone(),
-                        tools: None,
-                    }],
-                }),
-                ..FeaturesConfig::default()
-            }),
-            ..SessionConfig::default()
-        }),
+                ..SessionConfig::default()
+            }
+            .into(),
+        ),
         profile: None,
         delete_after_close_ms: None,
         integration: None,

@@ -8,6 +8,8 @@ mod follow;
 mod process_loss;
 #[path = "external_sessions_live/reconnect.rs"]
 mod reconnect;
+#[path = "external_sessions_live/settings.rs"]
+mod settings;
 mod support;
 #[path = "external_sessions_live/worker_restart.rs"]
 mod worker_restart;
@@ -156,9 +158,80 @@ async fn permission_decisions_and_cancellation_reach_the_harness() -> anyhow::Re
     .await
 }
 
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires local Postgres, Temporal and python3 for the scripted ACP agent"]
+async fn external_steering_reaches_the_active_prompt_once() -> anyhow::Result<()> {
+    trial(recovery_peer("steering"), Trial::Normal, async |ctx| {
+        let api = ctx.api.as_ref();
+        let id = &ctx.id;
+        let run = start_text_run(api, id, "wait for my instruction").await?;
+        wait_until(
+            "the ACP prompt to start",
+            Duration::from_secs(25),
+            async || Ok(ctx.work.join("awaiting-steer").exists()),
+        )
+        .await?;
+        let instruction = "finish with the unit test";
+        let steer = api::RunSteerParams {
+            session_id: id.to_string(),
+            run_id: run.id.clone(),
+            submission_id: Some("steer-once".into()),
+            items: vec![api::InputItem::Text {
+                text: instruction.into(),
+                origin: None,
+                provenance_ref: None,
+            }],
+        };
+        let (receipt, retry) =
+            tokio::try_join!(api.steer_run(steer.clone()), api.steer_run(steer.clone()))?;
+        ensure!(retry.steering_id == receipt.steering_id);
+        let terminal = wait_for_terminal_run(api, id, &run.id).await?;
+        ensure!(terminal.status == api::RunStatus::Completed, "{terminal:?}");
+        let answer = format!("Received {instruction}");
+        ensure!(terminal.output_text.as_deref() == Some(answer.as_str()));
+        let replay = api.steer_run(steer).await?;
+        ensure!(replay.steering_id == receipt.steering_id && replay.run.id == run.id);
+        ensure!(fs::read_to_string(ctx.work.join("effects"))? == format!("{instruction}\n"));
+        let events = history(api, id).await?;
+        let transcript: Vec<_> = events
+            .iter()
+            .filter(|event| event.joins.run_id.as_ref() == Some(&run.id))
+            .filter_map(|event| match &event.kind {
+                SessionEventKindView::ExternalTranscriptItemCommitted { item }
+                    if item.kind == api::ExternalTranscriptItemKindView::Assistant =>
+                {
+                    item.text.as_deref()
+                }
+                SessionEventKindView::RunSteeringAccepted {
+                    steering_id, input, ..
+                } => {
+                    assert_eq!(steering_id, &receipt.steering_id);
+                    let [entry] = input.as_slice() else {
+                        panic!("unexpected steering input: {input:?}")
+                    };
+                    entry.preview.as_deref()
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(transcript, ["Working.", instruction, answer.as_str()]);
+        Ok(())
+    })
+    .await
+}
+
 async fn trial(
     argv: Vec<String>,
     scenario: Trial,
+    exercise: impl AsyncFnOnce(&TrialContext) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    trial_with_config(argv, scenario, None, exercise).await
+}
+
+async fn trial_with_config(
+    argv: Vec<String>,
+    scenario: Trial,
+    config: Option<api::ExternalSessionConfig>,
     exercise: impl AsyncFnOnce(&TrialContext) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let _lock = LIVE_TEST_LOCK.lock().await;
@@ -252,7 +325,7 @@ async fn trial(
             socket,
         };
         let result = async {
-            open_session(&ctx, &catalog_url).await?;
+            open_session(&ctx, &catalog_url, config).await?;
             exercise(&ctx).await
         }
         .await;
@@ -300,7 +373,11 @@ async fn trial(
     result
 }
 
-async fn open_session(ctx: &TrialContext, catalog_url: &str) -> anyhow::Result<()> {
+async fn open_session(
+    ctx: &TrialContext,
+    catalog_url: &str,
+    config: Option<api::ExternalSessionConfig>,
+) -> anyhow::Result<()> {
     let api = ctx.api.as_ref();
     let id = &ctx.id;
     let catalog = reqwest::get(catalog_url)
@@ -321,6 +398,7 @@ async fn open_session(ctx: &TrialContext, catalog_url: &str) -> anyhow::Result<(
     );
     let params = api::SessionStartParams {
         session_id: Some(id.to_string()),
+        config: config.map(Into::into),
         engine: Some(api::SessionEngineInput::External {
             environment_id: ctx.environment.clone(),
             agent_id: agent.agent_id.clone(),

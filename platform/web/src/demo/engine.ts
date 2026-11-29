@@ -280,7 +280,7 @@ export function newSession(
 ): SessionRecord {
   const at = init.createdAtMs ?? Date.now();
   const id = init.id ?? store.nextId("session");
-  const config = init.external ? null : init.config ?? { model: { ...DEFAULT_MODEL } };
+  const config = init.external ? { type: "external", options: {} } : init.config ?? { model: { ...DEFAULT_MODEL } };
   const retentionRootSessionId = init.origin
     ? universe.sessions.get(init.origin.parentSessionId)?.view.retention.rootSessionId ?? id
     : id;
@@ -315,6 +315,7 @@ export function newSession(
   };
   const record: SessionRecord = {
     view,
+    externalAgentId: init.external?.agentId,
     events: [],
     activeContext: { revision: 0, entries: [] },
     instructions: null,

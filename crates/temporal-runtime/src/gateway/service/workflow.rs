@@ -1006,7 +1006,7 @@ fn run_start_pending_error(submission_id: &SubmissionId) -> AgentApiError {
 }
 
 /// The expired wait of a steering. As with a run start, the signal is still queued.
-fn steering_pending_error(run_id: RunId, submission_id: &SubmissionId) -> AgentApiError {
+pub(super) fn steering_pending_error(run_id: RunId, submission_id: &SubmissionId) -> AgentApiError {
     pending_submission_error(
         format!(
             "steering has not been admitted yet and can still land on {}; retry with submission id {submission_id}",

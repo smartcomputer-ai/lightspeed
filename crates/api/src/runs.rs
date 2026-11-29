@@ -205,7 +205,8 @@ pub struct RunSteerParams {
     /// at the next turn boundary of the run; it does not interrupt the
     /// in-flight turn or wake a parked run. If the run fails before that
     /// boundary, the input still enters context and the next run sees it as
-    /// history. Cancelling the run drops it.
+    /// history. Cancelling the run drops it. External agents that advertise
+    /// steering accept user text and acknowledge injection into the active prompt.
     pub items: Vec<InputItem>,
     /// Client-supplied idempotency key. Retrying with the same id and the same items
     /// lands the steering once and returns its original id; reusing the id with other

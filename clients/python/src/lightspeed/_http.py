@@ -433,18 +433,54 @@ HTTP_OPERATIONS: dict[str, Any] = {'universe/watch': {'access': {'action': 'read
                   'summary': 'List sessions',
                   'target': None,
                   'transfer': 'json'},
+ 'session/config/options': {'access': {'action': 'configureSession',
+                                       'kind': 'universe'},
+                            'description': "Returns the harness's current "
+                                           "settings and this session's saved "
+                                           'overrides. May wake the selected '
+                                           'external agent. Requires an open '
+                                           'external session.',
+                            'events': None,
+                            'group': 'session',
+                            'method': 'POST',
+                            'operationId': 'session/config/options',
+                            'parameters': [{'in': 'path',
+                                            'name': 'universe',
+                                            'required': True,
+                                            'schema': {'description': 'Universe '
+                                                                      'UUID or '
+                                                                      'active '
+                                                                      'handle.',
+                                                       'type': 'string'}},
+                                           {'in': 'path',
+                                            'name': 'sessionId',
+                                            'required': True,
+                                            'schema': {'type': 'string'}}],
+                            'params': {'schema': {'$ref': 'api.schema.json#/definitions/SessionConfigOptionsParams'},
+                                       'type': 'SessionConfigOptionsParams'},
+                            'path': '/api/v1/universes/{universe}/sessions/{sessionId}/config/options',
+                            'pathFields': [{'field': 'sessionId',
+                                            'parameter': 'sessionId'}],
+                            'queryFields': [],
+                            'result': {'schema': {'$ref': 'api.schema.json#/definitions/SessionConfigOptionsResponse'},
+                                       'type': 'SessionConfigOptionsResponse'},
+                            'role': 'operator',
+                            'scope': 'universe',
+                            'success': 'ok',
+                            'summary': 'Discover external session settings',
+                            'target': 'sessionId',
+                            'transfer': 'json'},
  'session/config/put': {'access': {'action': 'configureSession',
                                    'kind': 'universe'},
-                        'description': 'Replaces the complete sparse config '
-                                       'while the session is idle. Use the '
-                                       'current config revision for safe '
-                                       'read-modify-write; omitted features '
-                                       'are revoked, an omitted model '
-                                       'preserves the current model, and an '
-                                       'identical document is a no-op. A newly '
-                                       'attached MCP server must be usable; a '
-                                       'held one that has gone away only drops '
-                                       'out of later runs.',
+                        'description': "Replaces the idle session's config. "
+                                       'Pass expectedConfigRevision to guard '
+                                       'edits. Identical puts preserve the '
+                                       'revision. In core, omitted features '
+                                       'are revoked, an omitted model is '
+                                       'preserved, and new MCP attachments '
+                                       'must be usable. Removing an external '
+                                       'option releases its override; the '
+                                       'harness may retain its current value.',
                         'events': None,
                         'group': 'session',
                         'method': 'PUT',
@@ -1456,12 +1492,14 @@ HTTP_OPERATIONS: dict[str, Any] = {'universe/watch': {'access': {'action': 'read
                                        'run; the model sees it at the next '
                                        'turn boundary without interrupting the '
                                        'in-flight turn. A parked run holds it '
-                                       'without waking. Rejected for queued, '
-                                       'cancelling, or finished runs. Supply '
-                                       'submissionId so a retry lands once; a '
-                                       'wait that runs out fails with '
-                                       'operationPending and the steering can '
-                                       'still land.',
+                                       'without waking. External agents must '
+                                       'advertise steering and acknowledge '
+                                       'injection into the active prompt. '
+                                       'Rejected for queued, cancelling, or '
+                                       'finished runs. Supply submissionId so '
+                                       'a retry lands once; a wait that runs '
+                                       'out fails with operationPending and '
+                                       'the steering can still land.',
                         'events': None,
                         'group': 'session',
                         'method': 'POST',

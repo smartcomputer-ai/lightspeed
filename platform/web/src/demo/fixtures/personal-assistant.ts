@@ -9,7 +9,7 @@
 import type { SecretGrant } from "@/api";
 import type { SessionSummaryView } from "@lightspeed-ai/sdk";
 import { appendExchange, appendScriptedRun, closeSession, newSession, refreshDemoCompactionView } from "../engine";
-import { type DemoResponder, type DemoStore, type DemoToolCall, type DemoTurn, type SessionRecord, type UniverseState } from "../store";
+import { basicSessionSummary, type DemoResponder, type DemoStore, type DemoToolCall, type DemoTurn, type SessionRecord, type UniverseState } from "../store";
 import {
   BOT_TOOLS,
   DAY_MS,
@@ -38,7 +38,6 @@ import {
   eventLog,
   hex,
   inboxTrigger,
-  lineageChild,
   controlledSession,
   mcpCall,
   mcpServer,
@@ -2060,10 +2059,7 @@ function seedResearch(store: DemoStore, universe: UniverseState): void {
   }).id;
   closeAt(nudge, t(11, 3));
 
-  const descendants: SessionSummaryView[] = [
-    lineageChild(beacon, PROFILE.researcher, 1),
-    lineageChild(orbit, PROFILE.researcher, 1),
-  ];
+  const descendants: SessionSummaryView[] = [beacon, orbit].map(basicSessionSummary);
   const state = botState({
     bot: record,
     sessions: [botSession(mainSession, "main"), botSession(pricing, "event", pricingRef.label), botSession(nudge, "event", nudgeRef.label)],

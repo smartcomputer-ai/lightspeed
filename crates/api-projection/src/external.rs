@@ -109,6 +109,109 @@ async fn text_prefix(
     Ok((text.to_owned(), truncated))
 }
 
+fn acp_tool_display(update: &Value) -> Option<ToolCallDisplayView> {
+    use ToolCallDisplayGroup::{Edit, Execute, Explore, Mcp, Other};
+
+    let input = &update["rawInput"];
+    let title = update["title"].as_str().filter(|s| !s.is_empty());
+    let path = || {
+        first_string(input, &["file_path", "path"])
+            .or_else(|| first_string(&update["locations"][0], &["path"]))
+    };
+    let (group, verb, target) = match update["kind"].as_str()? {
+        "read" => (Explore, "Read", path()),
+        "search" => (
+            Explore,
+            "Search",
+            first_string(input, &["query", "pattern"]),
+        ),
+        "fetch" => (Explore, "Fetch", first_string(input, &["url"])),
+        "edit" => (Edit, "Edit", path()),
+        "delete" => (Edit, "Delete", path()),
+        "move" => (Edit, "Move", path()),
+        "execute" if input["server"].is_string() && input["tool"].is_string() => (
+            Mcp,
+            input["server"].as_str()?,
+            first_string(input, &["tool"]),
+        ),
+        "execute" => {
+            let command = command_display(input);
+            // A shell adapter may supply a more readable title with the shell
+            // invocation stripped from the start of the raw command.
+            let target = match (&command, title) {
+                (Some(command), Some(title)) if command.ends_with(title) => Some(title.to_owned()),
+                (None, Some(title)) => Some(title.to_owned()),
+                _ => command,
+            };
+            (Execute, "Run", target)
+        }
+        _ => (Other, "Tool call", None),
+    };
+    // Some adapters supply only a descriptive title such as "List files in src".
+    let verb = if target.is_none() {
+        title.unwrap_or(verb)
+    } else {
+        verb
+    };
+    Some(ToolCallDisplayView {
+        group,
+        verb: verb.chars().take(512).collect(),
+        target: target.map(|s| s.chars().take(MAX_INLINE_TEXT_BYTES).collect()),
+        detail: None,
+    })
+}
+
+async fn external_tool_display(
+    blobs: &dyn BlobStore,
+    item: &harness::external::ExternalTranscriptItem,
+) -> Result<Option<ToolCallDisplayView>, AgentApiError> {
+    let Some(reference) = item.native_ref.as_ref().filter(|_| {
+        matches!(
+            item.kind,
+            ExternalItemKind::ToolCall | ExternalItemKind::ToolResult
+        )
+    }) else {
+        return Ok(None);
+    };
+    // The terminal snapshot can contain the entire command output. Keep the
+    // read bounded; clients retain the original call's display on large results.
+    let bytes = blobs
+        .read_blob_range(reference, 0, 64 * 1024)
+        .await
+        .map_err(map_blob_store_error)?;
+    Ok(serde_json::from_slice(&bytes)
+        .ok()
+        .and_then(|value| acp_tool_display(&value)))
+}
+
+async fn input_views(
+    blobs: &dyn BlobStore,
+    input: &[ContextEntryInput],
+) -> Result<Vec<ContextEntryInputView>, AgentApiError> {
+    let mut entries = project_context_entry_inputs(input);
+    for (view, entry) in entries.iter_mut().zip(input) {
+        if view.preview.is_none() {
+            let mut bytes = blobs
+                .read_blob_range(&entry.content.content_ref, 0, MAX_INLINE_TEXT_BYTES + 1)
+                .await
+                .map_err(map_blob_store_error)?;
+            let truncated = bytes.len() > MAX_INLINE_TEXT_BYTES;
+            bytes.truncate(MAX_INLINE_TEXT_BYTES);
+            // Input was validated as UTF-8 on admission; the range may
+            // end inside the last character.
+            let prefix = std::str::from_utf8(&bytes).unwrap_or_else(|e| {
+                std::str::from_utf8(&bytes[..e.valid_up_to()]).expect("valid UTF-8 prefix")
+            });
+            view.preview = Some(if truncated {
+                format!("{prefix}…")
+            } else {
+                prefix.to_owned()
+            });
+        }
+    }
+    Ok(entries)
+}
+
 pub(super) async fn project_entry(
     blobs: &dyn BlobStore,
     session_id: &SessionId,
@@ -162,6 +265,7 @@ pub(super) async fn project_entry(
             };
             SessionEventKindView::ExternalTranscriptItemCommitted {
                 item: api::ExternalTranscriptItemView {
+                    display: external_tool_display(blobs, &item).await?,
                     duration_ms: item.duration_ms,
                     item_id: item.item_id,
                     native_id: item.native_id,
@@ -197,6 +301,12 @@ pub(super) async fn project_entry(
             driver,
             cwd,
         },
+        ExternalEvent::ConfigChanged { revision, .. } => {
+            SessionEventKindView::SessionConfigChanged {
+                model: None,
+                revision,
+            }
+        }
         ExternalEvent::Closed {} => SessionEventKindView::SessionClosed,
         ExternalEvent::RunAccepted {
             run_id,
@@ -206,32 +316,25 @@ pub(super) async fn project_entry(
             ..
         } => {
             joins.submission_id = submission_id.map(|v| v.as_str().to_owned());
-            let mut entries = project_context_entry_inputs(source.input());
-            for (view, entry) in entries.iter_mut().zip(source.input()) {
-                if view.preview.is_none() {
-                    let mut bytes = blobs
-                        .read_blob_range(&entry.content.content_ref, 0, MAX_INLINE_TEXT_BYTES + 1)
-                        .await
-                        .map_err(map_blob_store_error)?;
-                    let truncated = bytes.len() > MAX_INLINE_TEXT_BYTES;
-                    bytes.truncate(MAX_INLINE_TEXT_BYTES);
-                    // Input was validated as UTF-8 on admission; the range may
-                    // end inside the last character.
-                    let prefix = std::str::from_utf8(&bytes).unwrap_or_else(|e| {
-                        std::str::from_utf8(&bytes[..e.valid_up_to()]).expect("valid UTF-8 prefix")
-                    });
-                    view.preview = Some(if truncated {
-                        format!("{prefix}…")
-                    } else {
-                        prefix.to_owned()
-                    });
-                }
-            }
-
+            let entries = input_views(blobs, source.input()).await?;
             SessionEventKindView::RunAccepted {
                 run_id: id(run_id),
                 submission_id: joins.submission_id.clone(),
                 source: RunAcceptedSourceView::Input { entries },
+                requested_by: attribution(requested_by.as_ref()),
+            }
+        }
+        ExternalEvent::SteeringAccepted {
+            run_id,
+            submission_id,
+            input,
+            requested_by,
+        } => {
+            joins.submission_id = Some(submission_id.as_str().to_owned());
+            SessionEventKindView::RunSteeringAccepted {
+                run_id: id(run_id),
+                steering_id: api_steering_id(harness::SteeringId::new(entry.position.seq.as_u64())),
+                input: input_views(blobs, &input).await?,
                 requested_by: attribution(requested_by.as_ref()),
             }
         }
@@ -315,9 +418,11 @@ pub(super) async fn project_entry(
         ExternalEvent::CapabilitiesNegotiated {
             instance_id,
             load_session,
+            supports_steering,
         } => SessionEventKindView::ExternalCapabilitiesNegotiated {
             instance_id,
             load_session,
+            supports_steering,
         },
         ExternalEvent::ConversationBound {
             instance_id,
@@ -813,6 +918,28 @@ mod tests {
                 assert_eq!(item.text.as_deref(), Some(long.as_str()));
             }
         }
+    }
+
+    #[test]
+    fn external_tool_display_uses_the_reported_activity_and_preserves_custom_titles() {
+        use serde_json::json;
+        let read = acp_tool_display(&json!({
+            "kind":"read", "title":"Read file", "locations":[{"path":"/work/README.md"}]
+        }))
+        .unwrap();
+        assert_eq!(read.group, ToolCallDisplayGroup::Explore);
+        assert_eq!(read.verb, "Read");
+        assert_eq!(read.target.as_deref(), Some("/work/README.md"));
+        let run = acp_tool_display(&json!({
+            "kind":"execute", "title":"cargo test", "rawInput":{"command":"cargo test","cwd":"/work"}
+        })).unwrap();
+        assert_eq!(run.group, ToolCallDisplayGroup::Execute);
+        assert_eq!(run.verb, "Run");
+        assert_eq!(run.target.as_deref(), Some("cargo test"));
+        let custom = acp_tool_display(&json!({"kind":"other","title":"Consult teammate"})).unwrap();
+        assert_eq!(custom.group, ToolCallDisplayGroup::Other);
+        assert_eq!(custom.verb, "Consult teammate");
+        assert!(custom.target.is_none());
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -77,6 +77,10 @@ pub(super) async fn open(
 ) -> Result<ExternalOpenResult, ActivityError> {
     let args = request.args;
     let store = &state.storage().sessions;
+    let initial_config = (!args.options.is_empty()).then(|| ExternalEvent::ConfigChanged {
+        revision: 1,
+        options: args.options.clone(),
+    });
     let record = store
         .load_session(&args.session_id)
         .await
@@ -100,7 +104,7 @@ pub(super) async fn open(
             .read_after(ReadSessionEvents {
                 session_id: args.session_id.clone(),
                 after: None,
-                limit: 1,
+                limit: 2,
             })
             .await
             .map_err(session_store_failure)?;
@@ -118,10 +122,17 @@ pub(super) async fn open(
                     .working_directory
                     .as_ref()
                     .is_none_or(|want| want == &cwd)
-                && record.head.as_ref() == Some(&entry.position)
+                && page
+                    .entries
+                    .get(1)
+                    .map(|entry| ExternalCodec.decode_event(&entry.event))
+                    .transpose()
+                    .map_err(invalid)?
+                    == initial_config
+                && record.head.as_ref() == page.entries.last().map(|entry| &entry.position)
             {
                 return Ok(ExternalOpenResult {
-                    head: entry.position.clone(),
+                    head: record.head.expect("verified nonempty opening history"),
                     cwd,
                 });
             }
@@ -176,18 +187,17 @@ pub(super) async fn open(
         AppendEventsRequest {
             session_id: args.session_id,
             expected_head: None,
-            events: vec![
-                opened
-                    .uncommitted(request.observed_at_ms)
-                    .map_err(invalid)?,
-            ],
+            events: std::iter::once(opened)
+                .chain(initial_config)
+                .map(|event| event.uncommitted(request.observed_at_ms).map_err(invalid))
+                .collect::<Result<_, _>>()?,
         },
     )
     .await?;
     let entry = result
         .entries
         .into_iter()
-        .next()
+        .next_back()
         .ok_or_else(|| invalid(anyhow::anyhow!("missing session open receipt")))?;
     Ok(ExternalOpenResult {
         head: entry.position,
@@ -601,6 +611,64 @@ fn capture(
     Ok(result)
 }
 
+pub(super) async fn prepare_steering(
+    state: &ActivityState,
+    request: temporal_workflow::ExternalSteeringRequest,
+) -> Result<temporal_workflow::ExternalSteeringPreparation, ActivityError> {
+    use temporal_workflow::ExternalSteeringPreparation::{AlreadyDelivered, Ready, Rejected};
+    if let Some(receipt) = state
+        .storage()
+        .sessions
+        .external_submission_event(
+            &request.session_id,
+            &request.submission_id,
+            Some(request.run_id),
+        )
+        .await
+        .map_err(session_store_failure)?
+    {
+        let ExternalEvent::SteeringAccepted { input, .. } = ExternalCodec
+            .decode_event(&receipt.event)
+            .map_err(invalid)?
+        else {
+            return Err(invalid(anyhow::anyhow!(
+                "unexpected external steering receipt"
+            )));
+        };
+        return Ok(if input == request.input {
+            AlreadyDelivered
+        } else {
+            Rejected(api::AgentApiError::conflict(
+                "submission ID already belongs to different steering input",
+            ))
+        });
+    }
+
+    let client = client(state, &request.environment_id).await?;
+    let limit = client
+        .initialize_response()
+        .limits
+        .agent
+        .as_ref()
+        .ok_or_else(|| invalid(anyhow::anyhow!("agent capabilities unavailable")))?
+        .max_message_bytes;
+    let mut budget = PromptBudget::new(request.command.frame, limit)
+        .map_err(invalid)?
+        .remaining;
+    for (index, entry) in request.input.iter().enumerate() {
+        let size = text_block_size(state, entry, budget).await?;
+        let Some(remaining) =
+            size.and_then(|size| budget.checked_sub(size + u64::from(index != 0)))
+        else {
+            return Ok(Rejected(api::AgentApiError::invalid_request(
+                "steering exceeds the environment's agent message limit",
+            )));
+        };
+        budget = remaining;
+    }
+    Ok(Ready)
+}
+
 pub(super) async fn submission_matches(
     state: &ActivityState,
     request: temporal_workflow::ExternalSubmissionRequest,
@@ -713,6 +781,66 @@ mod tests {
                 .unwrap()
                 .contains("native private output")
         );
+    }
+
+    #[test]
+    fn journal_reads_carry_menu_changes_once_and_preserve_explicit_clears() {
+        let update = |body: Value| {
+            encoded(json!({
+                "jsonrpc": "2.0", "method": "session/update",
+                "params": {"sessionId": "s", "update": body},
+            }))
+        };
+        let mut driver = AcpDriver::default();
+        let init = driver.initialize_with_config_options().unwrap();
+        driver
+            .receive(&encoded(json!({
+                "jsonrpc": "2.0", "id": init.frame["id"],
+                "result": {"protocolVersion": 1},
+            })))
+            .unwrap();
+        let open = driver.open("/work", None).unwrap();
+        driver
+            .receive(&encoded(json!({
+                "jsonrpc": "2.0", "id": open.frame["id"],
+                "result": {"sessionId": "s", "configOptions": [{
+                    "type": "boolean", "id": "fast", "name": "Custom harness setting",
+                    "currentValue": false,
+                }]},
+            })))
+            .unwrap();
+        let mut checkpoint = driver.clone();
+        checkpoint.clear_config_checkpoint();
+        let mut request_data = request(checkpoint);
+        assert!(
+            !serde_json::to_string(&request_data)
+                .unwrap()
+                .contains("Custom harness setting")
+        );
+        let message = update(json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type":"text", "text": "hello"},
+        }));
+        let quiet = capture(request_data.clone(), page(vec![line(1, &message)], 1)).unwrap();
+        assert!(
+            !serde_json::to_string(&quiet)
+                .unwrap()
+                .contains("Custom harness setting")
+        );
+        request_data.cursor = quiet.cursor;
+        let mut kept = quiet.driver;
+        kept.inherit_config_options(&mut driver);
+        assert_eq!(kept.config_options().len(), 1);
+        let clear = update(json!({"sessionUpdate":"config_option_update", "configOptions":[]}));
+        let cleared = capture(
+            request_data,
+            page(vec![line(2, &clear), line(3, &message)], 3),
+        )
+        .unwrap();
+        assert!(cleared.lost.is_none());
+        let mut cleared = cleared.driver;
+        cleared.inherit_config_options(&mut kept);
+        assert!(cleared.config_options().is_empty());
     }
 
     #[test]

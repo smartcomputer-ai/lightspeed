@@ -1,7 +1,8 @@
 import { createElement } from "react";
 import { renderToStaticMarkup, renderToString } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import type { TranscriptToolCall, TranscriptToolGroup } from "@/lib/sessions/transcript";
+import type { SessionEvent } from "@/api";
+import { applyEvents, emptyTranscript, type TranscriptToolCall, type TranscriptToolGroup } from "@/lib/sessions/transcript";
 import {
   ToolGroupTrace,
   TranscriptLinksContext,
@@ -33,6 +34,37 @@ describe("tool trace names", () => {
 });
 
 describe("step rows", () => {
+  it("keeps an external command's display when its failed result arrives without metadata", () => {
+    const command = "cargo test --workspace --locked";
+    const committed = (
+      seq: number, item: Extract<SessionEvent["kind"], { type: "externalTranscriptItemCommitted" }>["item"],
+    ): SessionEvent => ({
+      sessionId: "session", cursor: { seq }, observedAtMs: seq, joins: { runId: "run" },
+      kind: { type: "externalTranscriptItemCommitted", item },
+    });
+    const state = applyEvents(emptyTranscript(), [
+      committed(1, { itemId: "call", nativeId: "c1", kind: "toolCall", textTruncated: false,
+        title: command, text: '{"cwd":"/workspace"}', display: { group: "execute", verb: "Run", target: command } }),
+      committed(2, { itemId: "result", nativeId: "c1", kind: "toolResult", textTruncated: false,
+        status: "failed", durationMs: 1200, text: "exit 1" }),
+    ], "external");
+    const entry = state.entries[0];
+    if (entry?.kind !== "tool-group") throw new Error("Expected a tool group");
+    const html = render(entry);
+    expect(text(html)).toBe(`Run ${command} failed · 1.2s`);
+    expect(html).toContain('data-icon-role="ExecuteToolIcon"');
+    expect(html).toContain("text-blue-700");
+    expect(html).toContain('class="text-amber-700 dark:text-amber-300">failed</span>');
+    expect(html).not.toContain("destructive");
+  });
+
+  it("shows an unclassified external title once without appending its working directory", () => {
+    const html = render(group([call({
+      external: true, toolName: "Inspect the workspace", argumentsJson: '{"cwd":"/workspace"}',
+    })]));
+    expect(text(html)).toBe("Inspect the workspace");
+  });
+
   it("gives code orchestration a distinct icon and color without showing the source", () => {
     const html = render(group([call({
       toolName: "code_execute", argumentsJson: '{"code":"text(secret)"}',

@@ -235,7 +235,7 @@ describe("prepared contributor sessions", () => {
   });
 
   it.each([
-    "session/config/put", "session/profiles/apply", "session/metadata/put",
+    "session/config/options", "session/config/put", "session/profiles/apply", "session/metadata/put",
     "session/environments/activate", "session/environments/deactivate",
     "profiles/create", "profiles/put", "profiles/delete",
   ] as const)("keeps %s out of contributor access, including owned sessions", async (method) => {
@@ -260,7 +260,8 @@ describe("prepared contributor sessions", () => {
     const calls = core({ own: { visibility: "restricted", createdBy: { kind: "actor", id: "alice" } } });
     await as(role).call("session/start", { profile: { kind: "inline", profile: { config: {} } } } as never);
     await as(role).call("session/config/put", { sessionId: "own", config: {} } as never);
-    expect(calls.map((call) => call.method)).toContain("session/config/put");
+    await as(role).call("session/config/options", { sessionId: "own" });
+    expect(calls.map((call) => call.method)).toEqual(expect.arrayContaining(["session/config/put", "session/config/options"]));
   });
 });
 

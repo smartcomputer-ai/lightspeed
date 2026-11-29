@@ -11,6 +11,7 @@ export const OPERATIONS = [
   "session/start",
   "session/read",
   "session/list",
+  "session/config/options",
   "session/config/put",
   "session/rename",
   "session/metadata/put",
@@ -196,13 +197,21 @@ export const OPERATION_INFO = {
     summary: "List sessions",
     description: "Returns a cursor-paginated summary list ordered by most recent update, optionally narrowed by filters such as visibleTo, which keeps sessions whose root is shared with the universe or was created by that actor. An unknown parameter is refused. Pages may shift while sessions are changing.",
   },
+  "session/config/options": {
+    scope: "universe",
+    streaming: false,
+    notifications: [],
+    access: {"action":"configureSession","kind":"universe"},
+    summary: "Discover external session settings",
+    description: "Returns the harness's current settings and this session's saved overrides. May wake the selected external agent. Requires an open external session.",
+  },
   "session/config/put": {
     scope: "universe",
     streaming: false,
     notifications: [],
     access: {"action":"configureSession","kind":"universe"},
     summary: "Replace session configuration",
-    description: "Replaces the complete sparse config while the session is idle. Use the current config revision for safe read-modify-write; omitted features are revoked, an omitted model preserves the current model, and an identical document is a no-op. A newly attached MCP server must be usable; a held one that has gone away only drops out of later runs.",
+    description: "Replaces the idle session's config. Pass expectedConfigRevision to guard edits. Identical puts preserve the revision. In core, omitted features are revoked, an omitted model is preserved, and new MCP attachments must be usable. Removing an external option releases its override; the harness may retain its current value.",
   },
   "session/rename": {
     scope: "universe",
@@ -354,7 +363,7 @@ export const OPERATION_INFO = {
     notifications: [],
     access: {"action":"controlSession","kind":"universe"},
     summary: "Steer the active run",
-    description: "Injects input into the named active run; the model sees it at the next turn boundary without interrupting the in-flight turn. A parked run holds it without waking. Rejected for queued, cancelling, or finished runs. Supply submissionId so a retry lands once; a wait that runs out fails with operationPending and the steering can still land.",
+    description: "Injects input into the named active run; the model sees it at the next turn boundary without interrupting the in-flight turn. A parked run holds it without waking. External agents must advertise steering and acknowledge injection into the active prompt. Rejected for queued, cancelling, or finished runs. Supply submissionId so a retry lands once; a wait that runs out fails with operationPending and the steering can still land.",
   },
   "session/skills/list": {
     scope: "universe",
@@ -1345,9 +1354,18 @@ export interface OperationMap {
     result: Api.SessionListResponse;
   };
   /**
+   * Discover external session settings
+   *
+   * Returns the harness's current settings and this session's saved overrides. May wake the selected external agent. Requires an open external session.
+   */
+  "session/config/options": {
+    params: Api.SessionConfigOptionsParams;
+    result: Api.SessionConfigOptionsResponse;
+  };
+  /**
    * Replace session configuration
    *
-   * Replaces the complete sparse config while the session is idle. Use the current config revision for safe read-modify-write; omitted features are revoked, an omitted model preserves the current model, and an identical document is a no-op. A newly attached MCP server must be usable; a held one that has gone away only drops out of later runs.
+   * Replaces the idle session's config. Pass expectedConfigRevision to guard edits. Identical puts preserve the revision. In core, omitted features are revoked, an omitted model is preserved, and new MCP attachments must be usable. Removing an external option releases its override; the harness may retain its current value.
    */
   "session/config/put": {
     params: Api.SessionConfigPutParams;
@@ -1518,7 +1536,7 @@ export interface OperationMap {
   /**
    * Steer the active run
    *
-   * Injects input into the named active run; the model sees it at the next turn boundary without interrupting the in-flight turn. A parked run holds it without waking. Rejected for queued, cancelling, or finished runs. Supply submissionId so a retry lands once; a wait that runs out fails with operationPending and the steering can still land.
+   * Injects input into the named active run; the model sees it at the next turn boundary without interrupting the in-flight turn. A parked run holds it without waking. External agents must advertise steering and acknowledge injection into the active prompt. Rejected for queued, cancelling, or finished runs. Supply submissionId so a retry lands once; a wait that runs out fails with operationPending and the steering can still land.
    */
   "session/runs/steer": {
     params: Api.RunSteerParams;

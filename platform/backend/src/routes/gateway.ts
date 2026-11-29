@@ -27,7 +27,7 @@ import {
   type McpServerView,
   type ModelListParams,
   type ProfileSource,
-  type SessionConfig,
+  type SessionConfigPutParams,
 } from "@lightspeed-ai/sdk";
 import { schema } from "@lightspeed-ai/platform-db";
 import {
@@ -799,6 +799,17 @@ export function gatewayRoutes(ctx: AppContext) {
     });
   });
 
+  // The agent may start to answer this request. Only discover options when
+  // someone opens the picker.
+  app.post("/:id/sessions/:sessionId/config/options", async (c) => {
+    const access = await universeForRequest(ctx, c, c.req.param("id"));
+    if (!access) return c.json({ error: "not found" }, 404);
+    return withApiErrors(c, async () => {
+      const client = universeClient(ctx.env, access.universe, access.caller);
+      return c.json(await client.call("session/config/options", { sessionId: c.req.param("sessionId") }));
+    });
+  });
+
   /// Session config is a sparse whole document with optimistic concurrency.
   app.put("/:id/sessions/:sessionId/config", async (c) => {
     const access = await universeForRequest(ctx, c, c.req.param("id"));
@@ -813,7 +824,7 @@ export function gatewayRoutes(ctx: AppContext) {
       const client = universeClient(ctx.env, access.universe, access.caller);
       const response = await client.call("session/config/put", {
         sessionId: c.req.param("sessionId"),
-        config: body.data.config as SessionConfig,
+        config: body.data.config as SessionConfigPutParams["config"],
         expectedConfigRevision: body.data.expectedConfigRevision,
       });
       const current = await client.call("session/read", {

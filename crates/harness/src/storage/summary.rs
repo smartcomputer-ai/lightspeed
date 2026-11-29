@@ -8,14 +8,22 @@ use crate::{
     session::StoredSessionEntry,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SessionSummary {
+    /// Immutable launch definition selected by an external session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_agent_id: Option<String>,
     pub activity_phase: Option<String>,
     pub activity_since_ms: Option<u64>,
     pub last_run: Option<LastRun>,
+    /// Last committed external config, projected on append so reads work offline.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_config: Option<ExternalConfigSummary>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub external_supports_steering: bool,
     /// Highest accepted external run, including queued runs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latest_external_run_id: Option<u64>,
@@ -31,6 +39,12 @@ pub struct SessionSummary {
     pub last_message_origin: Option<String>,
     pub active_environment_id: Option<String>,
     pub attachments: Attachments,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalConfigSummary {
+    pub revision: u64,
+    pub options: BTreeMap<String, crate::external::acp::ConfigValue>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,6 +142,11 @@ pub fn affects_projection(kind: &str) -> bool {
         || matches!(
             kind,
             external_kind::OPENED
+                | external_kind::CAPABILITIES_NEGOTIATED
+                | external_kind::INSTANCE_STARTED
+                | external_kind::INSTANCE_STOPPED
+                | external_kind::INSTANCE_LOST
+                | external_kind::CONFIG_CHANGED
                 | external_kind::CLOSED
                 | external_kind::RUN_ACCEPTED
                 | external_kind::RUN_STARTED
@@ -310,9 +329,27 @@ pub fn project_summary(
 fn project_external(record: &mut SessionRecord, event: ExternalEvent, at_ms: u64) {
     let summary = &mut record.summary;
     match event {
-        ExternalEvent::Opened { environment_id, .. } => {
+        ExternalEvent::Opened {
+            agent_id,
+            environment_id,
+            ..
+        } => {
+            summary.external_agent_id = Some(agent_id);
             summary.active_environment_id = Some(environment_id.clone());
             summary.attachments.environments = vec![environment_id];
+        }
+        ExternalEvent::CapabilitiesNegotiated {
+            supports_steering, ..
+        } => {
+            summary.external_supports_steering = supports_steering;
+        }
+        ExternalEvent::InstanceStarted { .. }
+        | ExternalEvent::InstanceStopped { .. }
+        | ExternalEvent::InstanceLost { .. } => {
+            summary.external_supports_steering = false;
+        }
+        ExternalEvent::ConfigChanged { revision, options } => {
+            summary.external_config = Some(ExternalConfigSummary { revision, options });
         }
         ExternalEvent::RunAccepted { run_id, .. } => {
             summary.latest_external_run_id = Some(

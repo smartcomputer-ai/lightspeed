@@ -2,6 +2,42 @@ use super::*;
 use crate::AgentAdmissionFailureKind;
 use harness::{ApprovalDecision, CoreAgentCommand};
 
+pub(super) fn record_failure(
+    s: &mut Snapshot,
+    correlation_token: Option<String>,
+    submission_id: Option<SubmissionId>,
+    error: api::AgentApiError,
+    rejection: Option<harness::CommandRejection>,
+) {
+    s.failures.push_back(AgentAdmissionFailure {
+        message: error.message.clone(),
+        preparation_error: Some(error),
+        submission_id,
+        correlation_token,
+        kind: AgentAdmissionFailureKind::RejectedCommand,
+        rejection,
+    });
+    if s.failures.len() > 256 {
+        s.failures.pop_front();
+    }
+}
+
+pub(super) fn is_user_text(input: &[harness::ContextEntryInput]) -> bool {
+    !input.is_empty()
+        && input.iter().all(|entry| {
+            matches!(
+                entry.kind,
+                harness::ContextEntryKind::Message {
+                    role: harness::ContextMessageRole::User
+                }
+            ) && entry
+                .content
+                .media_type
+                .as_deref()
+                .is_none_or(|m| m.starts_with("text/"))
+        })
+}
+
 pub(super) async fn admit(
     ctx: &Context,
     args: &ExternalSessionArgs,
@@ -9,20 +45,9 @@ pub(super) async fn admit(
     admission: AgentAdmission,
 ) -> anyhow::Result<()> {
     let token = admission.correlation_token;
-    let record_failure = |s: &mut Snapshot, submission, error: api::AgentApiError, rejection| {
-        s.failures.push_back(AgentAdmissionFailure {
-            message: error.message.clone(),
-            preparation_error: Some(error),
-            submission_id: submission,
-            correlation_token: token.clone(),
-            kind: AgentAdmissionFailureKind::RejectedCommand,
-            rejection,
-        });
-        if s.failures.len() > 256 {
-            s.failures.pop_front();
-        }
+    let reject = |s: &mut Snapshot, submission, error| {
+        record_failure(s, token.clone(), submission, error, None)
     };
-    let reject = |s: &mut Snapshot, submission, error| record_failure(s, submission, error, None);
     match admission.command {
         CoreAgentCommand::UpsertContext {
             expected_revision: Some(observed_head),
@@ -32,6 +57,7 @@ pub(super) async fn admit(
             if let Err(rejection) = s.check_agent_message_head(observed_head) {
                 record_failure(
                     s,
+                    token.clone(),
                     None,
                     api::AgentApiError::conflict(&rejection.message),
                     Some(rejection),
@@ -54,20 +80,7 @@ pub(super) async fn admit(
         }
         CoreAgentCommand::RequestRun(r) => {
             let input = r.source.input();
-            if input.is_empty()
-                || input.iter().any(|entry| {
-                    !matches!(
-                        entry.kind,
-                        harness::ContextEntryKind::Message {
-                            role: harness::ContextMessageRole::User
-                        }
-                    ) || entry
-                        .content
-                        .media_type
-                        .as_deref()
-                        .is_some_and(|m| !m.starts_with("text/"))
-                })
-            {
+            if !is_user_text(input) {
                 reject(
                     s,
                     r.submission_id,
@@ -150,6 +163,26 @@ pub(super) async fn admit(
                 cancel_at: None,
             });
         }
+        CoreAgentCommand::RequestRunSteering {
+            run_id,
+            submission_id,
+            input,
+            requested_by,
+        } => {
+            steering::admit(
+                ctx,
+                args,
+                s,
+                steering::Pending {
+                    run_id,
+                    submission_id,
+                    input,
+                    requested_by,
+                    tokens: token.into_iter().collect(),
+                },
+            )
+            .await?;
+        }
         CoreAgentCommand::CancelRun {
             run_id,
             requested_by,
@@ -171,6 +204,7 @@ pub(super) async fn admit(
             } else if let Some(run) = &mut s.active
                 && run.id == id
                 && run.cancel_at.is_none()
+                && s.ending.is_none()
             {
                 let prompted = run.prompted;
                 run.cancel_at = Some(now(ctx));

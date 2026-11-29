@@ -911,31 +911,41 @@ fn a_fixed_machine_is_declared_released_and_given_a_chosen_id() {
 
 #[test]
 fn config_replacement_checks_the_requested_revision_and_outputs_one_document() {
-    let runtime = Runtime::start(|method, params| match method {
-        "session/read" => {
-            json!({"session":session(json!({"limits":{"maxTurns":3}})),"hasOlderRuns":false})
-        }
-        "session/config/put" => {
-            assert_eq!(params["config"], json!({"limits":{"maxTurns":11}}));
-            assert_eq!(params["expectedConfigRevision"], 42);
-            json!({"session":{"id":"s1","lifecycleStatus":"open","activity":"idle","configRevision":43,"contextRevision":9}})
-        }
-        _ => panic!("unexpected request {method}"),
-    });
-    let file = runtime.directory.path().join("config.json");
-    std::fs::write(&file, r#"{"limits":{"maxTurns":11}}"#).unwrap();
-    let output = runtime.json(&[
-        "session",
-        "config",
-        "put",
-        "s1",
-        "--file",
-        file.to_str().unwrap(),
-        "--expected-revision",
-        "42",
-        "--json",
-    ]);
-    assert_eq!(output["session"]["configRevision"], 43);
+    for replacement in [
+        json!({"limits":{"maxTurns":11}}),
+        json!({"type":"external","options":{"custom.model":"local","preview":false}}),
+    ] {
+        let expected = replacement.clone();
+        let runtime = Runtime::start(move |method, params| match method {
+            "session/read" => {
+                let mut view = session(expected.clone());
+                if expected.get("type").is_some() {
+                    view["engine"] = json!("external");
+                }
+                json!({"session":view,"hasOlderRuns":false})
+            }
+            "session/config/put" => {
+                assert_eq!(params["config"], expected);
+                assert_eq!(params["expectedConfigRevision"], 42);
+                json!({"session":{"id":"s1","lifecycleStatus":"open","activity":"idle","configRevision":43,"contextRevision":9}})
+            }
+            _ => panic!("unexpected request {method}"),
+        });
+        let file = runtime.directory.path().join("config.json");
+        std::fs::write(&file, serde_json::to_vec(&replacement).unwrap()).unwrap();
+        let output = runtime.json(&[
+            "session",
+            "config",
+            "put",
+            "s1",
+            "--file",
+            file.to_str().unwrap(),
+            "--expected-revision",
+            "42",
+            "--json",
+        ]);
+        assert_eq!(output["session"]["configRevision"], 43);
+    }
 }
 
 #[test]

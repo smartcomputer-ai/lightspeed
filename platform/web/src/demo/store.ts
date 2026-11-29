@@ -105,6 +105,7 @@ export interface ResponderContext {
 export type DemoResponder = (input: string, context: ResponderContext) => DemoTurn;
 
 export interface SessionRecord {
+  externalAgentId?: string;
   view: SessionView;
   events: SessionEventView[];
   activeContext: { revision: number; entries: ContextEntryView[] };
@@ -357,13 +358,12 @@ export class DemoStore {
   }
 }
 
-export function sessionSummary(record: SessionRecord): SessionSummary {
+export function basicSessionSummary(record: SessionRecord): SessionSummary {
   const view = record.view;
-  const lastMessagePreview = lastMessagePreviewOf(record.events);
-  const lastRun = lastRunOf(record);
   return {
     id: view.id,
     engine: view.engine,
+    ...(record.externalAgentId ? { externalAgentId: record.externalAgentId } : {}),
     displayName: view.displayName ?? null,
     metadata: view.metadata ?? {},
     createdAtMs: view.createdAtMs,
@@ -375,6 +375,15 @@ export function sessionSummary(record: SessionRecord): SessionSummary {
     origin: view.origin ?? null,
     access: view.access,
     activity: view.activity,
+  };
+}
+
+export function sessionSummary(record: SessionRecord): SessionSummary {
+  const view = record.view;
+  const lastMessagePreview = lastMessagePreviewOf(record.events);
+  const lastRun = lastRunOf(record);
+  return {
+    ...basicSessionSummary(record),
     ...(lastMessagePreview ? { lastMessagePreview } : {}),
     ...(view.executionFailure ? { executionFailure: view.executionFailure } : {}),
     ...(lastRun ? { lastRun } : {}),

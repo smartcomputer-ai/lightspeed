@@ -348,6 +348,7 @@ fn pinned_provider_route(session: &SessionView) -> Option<(&str, &str)> {
     session
         .config
         .as_ref()?
+        .as_core()?
         .model
         .as_ref()
         .map(|model| (model.provider_id.as_str(), model.api_kind.as_str()))
@@ -963,6 +964,7 @@ mod tests {
             .cloned();
         SessionView {
             engine: api::SessionEngine::Core,
+            supports_steering: true,
             execution_failure: None,
             access: api::ResourceAccessSummary {
                 visibility: api::Visibility::Universe,
@@ -1452,14 +1454,17 @@ mod tests {
     fn pinned_provider_route_comes_from_the_session_config() {
         let mut session = session_view(SessionLifecycleStatus::Open, Vec::new());
         assert_eq!(pinned_provider_route(&session), None);
-        session.config = Some(api::SessionConfig {
-            model: Some(api::ModelConfig {
-                provider_id: "anthropic".to_owned(),
-                api_kind: "anthropic:messages".to_owned(),
-                model: "claude-opus-5".to_owned(),
-            }),
-            ..Default::default()
-        });
+        session.config = Some(
+            api::SessionConfig {
+                model: Some(api::ModelConfig {
+                    provider_id: "anthropic".to_owned(),
+                    api_kind: "anthropic:messages".to_owned(),
+                    model: "claude-opus-5".to_owned(),
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
         assert_eq!(
             pinned_provider_route(&session),
             Some(("anthropic", "anthropic:messages"))

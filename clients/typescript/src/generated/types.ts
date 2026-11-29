@@ -929,6 +929,8 @@ export type ExternalAssistantPartView =
   | {
       type: "boundary";
     };
+export type ExternalOptionValue = string | boolean;
+export type ExternalSessionConfigKind = "external";
 export type ExternalTranscriptItemKindView = "assistant" | "reasoning" | "toolCall" | "toolResult";
 /**
  * A universe's model selection for a particular use. Protocol and purpose
@@ -1092,6 +1094,11 @@ export type RunSummarySourceView = {
   type: "input";
 };
 /**
+ * A session's configuration. The Lightspeed engine uses its existing sparse
+ * document. An external engine stores selected values by the harness's option ID.
+ */
+export type SessionConfigDocument = ExternalSessionConfig | SessionConfig;
+/**
  * Completion contract for one workflow-tool invocation. Joined tools park
  * the original call on one runtime-owned reply; Promises exposes handles for
  * model-controlled concurrency.
@@ -1183,6 +1190,31 @@ export type RunStartSource = {
   items: InputItem[];
   type: "input";
 };
+export type SessionConfigOption =
+  | {
+      category?: string | null;
+      currentValue: string;
+      description?: string | null;
+      id: string;
+      name: string;
+      options: SessionConfigSelectEntry[];
+      type: "select";
+    }
+  | {
+      category?: string | null;
+      currentValue: boolean;
+      description?: string | null;
+      id: string;
+      name: string;
+      type: "boolean";
+    };
+export type SessionConfigSelectEntry =
+  | SessionConfigChoice
+  | {
+      group: string;
+      name: string;
+      options: SessionConfigChoice[];
+    };
 export type SessionDraftChange =
   | {
       item: SessionDraftItemView;
@@ -1282,6 +1314,7 @@ export type SessionEventKindView =
   | {
       instanceId: string;
       loadSession: boolean;
+      supportsSteering?: boolean;
       type: "externalCapabilitiesNegotiated";
     }
   | {
@@ -1763,6 +1796,10 @@ export interface SessionSummaryView {
    * Last observed stopped workflow execution, cleared on recovery.
    */
   executionFailure?: SessionExecutionFailureView | null;
+  /**
+   * Environment-defined agent ID selected when an external session opened.
+   */
+  externalAgentId?: string | null;
   id: string;
   /**
    * Observation time when the preview message entered the event log.
@@ -4834,10 +4871,23 @@ export interface EventJoinsView {
   toolCallId?: string | null;
   turnId?: string | null;
 }
+export interface ExternalSessionConfig {
+  /**
+   * Explicit overrides. Omitted IDs follow the harness's settings.
+   */
+  options: {
+    [k: string]: ExternalOptionValue;
+  };
+  type: ExternalSessionConfigKind;
+}
 /**
  * A semantic item committed by an external agent. References address the complete content.
  */
 export interface ExternalTranscriptItemView {
+  /**
+   * Activity label and category projected from the agent's tool metadata.
+   */
+  display?: ToolCallDisplayView | null;
   /**
    * Elapsed milliseconds reported by the agent or measured between daemon observations of tool progress and completion.
    */
@@ -5170,11 +5220,11 @@ export interface SessionView {
   activity: SessionActivity;
   closedAtMs?: number | null;
   /**
-   * The stored sparse config document, exactly as last put (model and
-   * feature versions materialized at admission). Effective tool reality
-   * is visible via `active_tools`.
+   * The stored sparse config document. Core sessions materialize the model
+   * and feature versions at admission. External sessions carry only explicit
+   * overrides. Discover their effective values with `session/config/options`.
    */
-  config?: SessionConfig | null;
+  config?: SessionConfigDocument | null;
   configRevision: number;
   createdAtMs: number;
   displayName?: string | null;
@@ -5213,6 +5263,11 @@ export interface SessionView {
   origin?: SessionOriginView | null;
   retention: SessionRetentionView;
   runs?: RunSummaryView[];
+  /**
+   * Whether this engine can inject user input into its active run. External
+   * sessions acquire this capability when the current agent negotiates it.
+   */
+  supportsSteering?: boolean;
   updatedAtMs: number;
 }
 /**
@@ -5565,7 +5620,8 @@ export interface RunSteerParams {
    * at the next turn boundary of the run; it does not interrupt the
    * in-flight turn or wake a parked run. If the run fails before that
    * boundary, the input still enters context and the next run sees it as
-   * history. Cancelling the run drops it.
+   * history. Cancelling the run drops it. External agents that advertise
+   * steering accept user text and acknowledge injection into the active prompt.
    */
   items: InputItem[];
   /**
@@ -5603,14 +5659,36 @@ export interface SessionCloseParams {
 export interface SessionCloseResponse {
   session: SessionMutationView;
 }
+export interface SessionConfigChoice {
+  description?: string | null;
+  name: string;
+  value: string;
+}
+export interface SessionConfigOptionsParams {
+  sessionId: string;
+}
+export interface SessionConfigOptionsResponse {
+  config: ExternalSessionConfig;
+  configRevision: number;
+  /**
+   * Settings advertised by this harness session, in its preferred order.
+   */
+  options: SessionConfigOption[];
+  /**
+   * A previous write may have changed the harness before it failed. Save
+   * the desired configuration successfully before starting another run.
+   */
+  requiresConfirmation?: boolean;
+}
 /**
- * Replace the session config with a complete document. Anything omitted
- * from the document reverts to defaults; an absent feature is revoked.
- * Requires an idle session; putting an identical document is a no-op that
- * leaves the revision untouched.
+ * Replace the configuration of an idle session. For core sessions, an
+ * absent feature is revoked and an omitted model preserves the current model.
+ * For external sessions, removing an option releases the override. The harness
+ * determines its effective value and can retain its current setting.
+ * Putting an identical document leaves the revision untouched.
  */
 export interface SessionConfigPutParams {
-  config: SessionConfig;
+  config: SessionConfigDocument;
   /**
    * Checked against the session's current config revision when present;
    * absent replaces unconditionally.
@@ -5886,7 +5964,11 @@ export interface SessionStartParams {
    * means unshared until `session/share`; a retry keeps the original.
    */
   access?: AccessInput | null;
-  config?: SessionConfig | null;
+  /**
+   * Must match the selected engine. External overrides are stored at creation
+   * and applied when the harness conversation runs.
+   */
+  config?: SessionConfigDocument | null;
   /**
    * Root-owned automatic soft deletion measured from close. Absent inherits a
    * profile default, explicit null keeps the tree, and a duration overrides

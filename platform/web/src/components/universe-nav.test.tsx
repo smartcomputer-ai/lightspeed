@@ -4,18 +4,18 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-const { organizationActions, universeActions } = await vi.hoisted(() => import("@lightspeed-ai/platform-shared"));
+const { effectiveFeatures, organizationActions, universeActions } = await vi.hoisted(() => import("@lightspeed-ai/platform-shared"));
 import type { UniverseAction } from "@lightspeed-ai/platform-shared";
 import { PermissionIdentityProvider } from "@/lib/permissions";
 import { SettingsIndexRedirect, settingsIndexPath } from "./universe-nav";
 import { settleQueries } from "@/test/settle-queries";
 
 const mocks = vi.hoisted(() => ({ api: vi.fn(), role: "viewer" }));
-const ALL_ON = vi.hoisted(() => ({ bots: true }));
+const BOTS_ON = effectiveFeatures({ bots: true });
 vi.mock("@/api", async (original) => ({ ...await original<typeof import("@/api")>(), api: mocks.api }));
 vi.mock("@/lib/universes", async (original) => ({
   ...await original<typeof import("@/lib/universes")>(),
-  useActiveUniverse: () => ({ universe: { id: "universe", handle: "test", name: "Test", role: mocks.role, actions: [...universeActions([mocks.role as never])], features: ALL_ON }, handle: "test", isLoading: false }),
+  useActiveUniverse: () => ({ universe: { id: "universe", handle: "test", name: "Test", role: mocks.role, actions: [...universeActions([mocks.role as never])], features: BOTS_ON }, handle: "test", isLoading: false }),
 }));
 
 const ROLE_ACTIONS: Record<string, UniverseAction[]> = {
@@ -32,7 +32,7 @@ const DESTINATIONS: [string, string][] = [
 ];
 
 it.each(DESTINATIONS)("resolves bare settings for a %s to %s", (role, path) => {
-  expect(settingsIndexPath({ handle: "test", features: ALL_ON }, (action) => ROLE_ACTIONS[role]!.includes(action))).toBe(path);
+  expect(settingsIndexPath({ handle: "test", features: BOTS_ON }, (action) => ROLE_ACTIONS[role]!.includes(action))).toBe(path);
 });
 
 it("treats a universe that names no feature states as having every feature off", () => {
@@ -44,10 +44,10 @@ it("treats a universe that names no feature states as having every feature off",
 
 it("lands on the universe home when no settings page is on, sessions when bots are off", () => {
   const operator = (action: UniverseAction) => ROLE_ACTIONS.operator!.includes(action);
-  expect(settingsIndexPath({ handle: "test", features: { bots: true } }, operator))
+  expect(settingsIndexPath({ handle: "test", features: effectiveFeatures({ bots: true }) }, operator))
     .toBe("/u/test/bots");
   const viewer = (action: UniverseAction) => ROLE_ACTIONS.viewer!.includes(action);
-  expect(settingsIndexPath({ handle: "test", features: { bots: false } }, viewer))
+  expect(settingsIndexPath({ handle: "test", features: effectiveFeatures({}) }, viewer))
     .toBe("/u/test/sessions");
 });
 

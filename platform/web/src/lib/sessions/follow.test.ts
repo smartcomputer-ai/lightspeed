@@ -1,5 +1,8 @@
 import { expect, it } from "vitest";
-import { consumeFollow } from "./follow";
+import type { SessionDraftItemView } from "@lightspeed-ai/sdk";
+import type { SessionEvent } from "@/api";
+import { consumeFollow, withFollowDrafts } from "./follow";
+import { applyEvents, emptyTranscript } from "./transcript";
 
 const head = {seq: 2};
 const key = { generation: "attempt1", runId:"run_1", turnId:"turn_1", itemId:"m" };
@@ -17,7 +20,7 @@ it("applies byte ranges and replaces drafts when a message commits", async () =>
   }], ["events",{events:[{cursor:{seq:3}}],through:{seq:3}}], ["delta",{
     head:{seq:3},fromRevision:2,revision:3,changes:[{...key,type:"remove"}]
   }]]), 2, () => { throw new Error("unexpected read"); }, (_, head) => heads.push(head),
-    drafts => { output.push(drafts.map(d => "text" in d ? d.text : "")); });
+    drafts => { output.push(withFollowDrafts(emptyTranscript(), drafts).entries.map(d => "text" in d ? d.text : "")); });
   expect(output).toEqual([["Hé"],["…éllo"],[]]);
   expect(heads).toEqual([3]);
 });
@@ -34,7 +37,47 @@ it("restores the whole draft across same-revision snapshot hydration frames", as
     ["delta",{head,fromRevision:7,revision:7,changes:[{...key,type:"append",text:prefix,startOffset:0,fromOffset:end,endOffset:end*2}]}]];
   let latest: string | undefined;
   await consumeFollow(stream(frames), 2, () => {throw new Error();}, () => {}, drafts => {
-    latest = drafts[0]?.kind === "message" ? drafts[0].text : undefined;
+    latest = drafts[0]?.text;
   });
   expect(latest).toBe(prefix + prefix);
+});
+
+it("folds each ACP tool draft into its original row as output arrives and commits", () => {
+  const runId = "run_1";
+  const call = (seq: number, title: string): SessionEvent => ({
+    sessionId: "session", joins: { runId }, cursor: { seq }, observedAtMs: seq,
+    kind: { type: "externalTranscriptItemCommitted", item: {
+      kind: "toolCall", itemId: `instance-${seq}-call`, nativeId: `native-${seq}`, title, textTruncated: false,
+    } },
+  });
+  const draft = (seq: number, text: string): SessionDraftItemView => ({
+    kind: "tool", itemId: `instance-${seq}-result`, generation: "instance", runId,
+    startOffset: 0, endOffset: text.length, text,
+  });
+  const state = applyEvents(emptyTranscript(), [call(1, "Build A"), call(2, "Build B")], "external");
+  const title = draft(1, "Build A");
+  const output = draft(2, "Compiling B");
+  expect(withFollowDrafts(state, [output, title]).entries).toMatchObject([
+    { key: "instance-1-call", calls: [{ toolName: "Build A" }] },
+    { key: "instance-2-call", calls: [{ toolName: "Build B", output: "Compiling B" }] },
+  ]);
+  expect(withFollowDrafts(state, [output, title]).entries[0]).toBe(state.entries[0]);
+  expect(state.entries[1]).not.toHaveProperty("calls.0.output");
+  const result: SessionEvent = {
+    ...call(3, "Build B"),
+    kind: { type: "externalTranscriptItemCommitted", item: {
+      kind: "toolResult", itemId: output.itemId, nativeId: "native-2",
+      status: "failed", text: "Build B failed", textTruncated: false, durationMs: 1200,
+    } },
+  };
+  const committed = applyEvents(state, [result], "external");
+  expect(withFollowDrafts(committed, [title]).entries).toMatchObject([
+    { key: "instance-1-call", calls: [{ toolName: "Build A", status: "running" }] },
+    { key: "instance-2-call", calls: [{ status: "failed", output: "Build B failed", durationMs: 1200 }] },
+  ]);
+  expect(withFollowDrafts(emptyTranscript(), [output]).entries).toMatchObject([
+    { kind: "tool-group", runId, calls: [{ status: "running", output: "Compiling B" }] },
+  ]);
+  const resultOnly = applyEvents(emptyTranscript(), [result], "external");
+  expect(withFollowDrafts(resultOnly, [output]).entries).toEqual(resultOnly.entries);
 });

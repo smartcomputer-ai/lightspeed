@@ -7,6 +7,7 @@ export const MEMBER_OPERATIONS: ReadonlySet<string> = new Set([
   "session/start",
   "session/read",
   "session/list",
+  "session/config/options",
   "session/config/put",
   "session/rename",
   "session/metadata/put",

@@ -10,6 +10,7 @@ export const HELPERS = [
   ["session/list", "listSessions"],
   ["session/rename", "renameSession", "sessionId"],
   ["session/metadata/put", "putSessionMetadata", "sessionId"],
+  ["session/config/options", "getSessionConfigOptions", "sessionId"],
   ["session/config/put", "putSessionConfig", "sessionId"],
   ["session/share", "shareSession", "sessionId"],
   ["session/restart", "restartSession", "sessionId"],

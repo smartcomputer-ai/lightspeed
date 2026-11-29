@@ -1,8 +1,8 @@
-import { LightspeedTransportError, type SessionEngine } from "@lightspeed-ai/sdk";
+import { LightspeedTransportError, type SessionDraftItemView, type SessionEngine } from "@lightspeed-ai/sdk";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { SessionEventsPage, SessionRunView } from "@/api";
-import { emptyTranscript, type TranscriptEntry, type TranscriptState } from "./transcript";
-import { consumeFollow } from "./follow";
+import { emptyTranscript, type TranscriptState } from "./transcript";
+import { consumeFollow, withFollowDrafts } from "./follow";
 import { TranscriptWindow } from "./transcript-window";
 import { isTransientReadError } from "@/lib/read-errors";
 import { readResponseBody } from "@/lib/response-body";
@@ -53,9 +53,9 @@ export function useSessionTail(universeId: string, sessionId: string, engine: Se
     let cursor = 0;
     let before: number | null = null;
     let live = false;
-    let drafts: TranscriptEntry[] = [];
+    let drafts: SessionDraftItemView[] = [];
     let awaitingDrafts = false;
-    const visible = () => drafts.length ? { ...window.state, entries: [...window.state.entries, ...drafts] } : window.state;
+    const visible = () => withFollowDrafts(window.state, drafts);
     let loadingOlder = false;
     let historyRevision = 0;
     setTail({ ...initialState(), scope });

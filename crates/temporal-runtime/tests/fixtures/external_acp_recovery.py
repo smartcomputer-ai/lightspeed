@@ -22,12 +22,16 @@ can_load = mode == "resumable"
 saved = Path("conversation-id")
 effects = Path("effects")
 conversation = None
+prompt_id = None
 for line in sys.stdin:
     frame = json.loads(line)
     method = frame["method"]
     params = frame["params"]
     if method == "initialize":
-        send(id=frame["id"], result={"protocolVersion": 1, "agentCapabilities": {"loadSession": can_load}})
+        result = {"protocolVersion": 1, "agentCapabilities": {"loadSession": can_load}}
+        if mode == "steering":
+            result["_meta"] = {"steering": {"supported": True, "idleBehaviors": ["promptRequired"]}}
+        send(id=frame["id"], result=result)
     elif method == "session/new":
         conversation = str(uuid4())
         with saved.open("x") as f:
@@ -44,7 +48,10 @@ for line in sys.stdin:
         if conversation is None or params["sessionId"] != conversation:
             raise ValueError("prompt has no matching conversation")
         prompt = params["prompt"][0]["text"]
-        if prompt == "append one line":
+        if mode == "steering" and prompt == "wait for my instruction":
+            prompt_id = frame["id"]
+            Path("awaiting-steer").touch()
+        elif prompt == "append one line":
             if mode == "ephemeral":
                 # More than one 64-entry import page may remain when the peer exits.
                 for n in range(80):
@@ -72,5 +79,20 @@ for line in sys.stdin:
             send(id=frame["id"], result={"stopReason": "end_turn"})
         else:
             raise ValueError("unexpected prompt")
+    elif mode == "steering" and method == "_session/steering":
+        assert params["sessionId"] == conversation
+        assert params["_meta"]["steering"]["idleBehavior"] == "promptRequired"
+        text = params["prompt"][0]["text"]
+        with effects.open("a") as f:
+            f.write(text + "\n")
+        if prompt_id is None:
+            send(id=frame["id"], result={"outcome": "promptRequired", "reason": "noRunningTurn"})
+        else:
+            # No user echo or message IDs. Feed both sides of the ACK in one burst.
+            update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": "Working."})
+            send(id=frame["id"], result={"outcome": "injected"})
+            update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": "Received " + text})
+            send(id=prompt_id, result={"stopReason": "end_turn"})
+            prompt_id = None
     else:
         raise ValueError(f"unexpected method {method}")

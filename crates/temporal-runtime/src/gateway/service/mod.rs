@@ -2094,6 +2094,28 @@ impl AgentApiService for GatewayAgentApi {
         self.apply_profile_to_session(params).await
     }
 
+    async fn session_config_options(
+        &self,
+        params: SessionConfigOptionsParams,
+    ) -> Result<SessionConfigOptionsResponse, AgentApiError> {
+        self.authorize_method(
+            METHOD_SESSION_CONFIG_OPTIONS,
+            Some(ResourceRef::Session(params.session_id.clone())),
+        )
+        .await?;
+        let session_id = SessionId::try_new(params.session_id).map_err(|error| {
+            AgentApiError::invalid_request(format!("invalid session id: {error}"))
+        })?;
+        let record = self.load_session_record(&session_id).await?;
+        if record.engine != harness::storage::SessionEngine::External {
+            return Err(AgentApiError::new(
+                AgentApiErrorKind::SessionCapabilityUnavailable,
+                "live configuration options require an external session",
+            ));
+        }
+        self.discover_external_options(&record).await
+    }
+
     async fn put_session_config(
         &self,
         params: SessionConfigPutParams,
@@ -2106,7 +2128,20 @@ impl AgentApiService for GatewayAgentApi {
         let session_id = SessionId::try_new(params.session_id).map_err(|error| {
             AgentApiError::invalid_request(format!("invalid session id: {error}"))
         })?;
-        let loaded = self.load_session_state(&session_id).await?;
+        let record = self.load_session_record(&session_id).await?;
+        let config = match (record.engine, params.config) {
+            (harness::storage::SessionEngine::Core, SessionConfigDocument::Core(config)) => *config,
+            (
+                harness::storage::SessionEngine::External,
+                SessionConfigDocument::External(config),
+            ) => {
+                return self
+                    .put_external_config(&record, config, params.expected_config_revision)
+                    .await;
+            }
+            _ => return Err(external::config_engine_mismatch()),
+        };
+        let loaded = self.load_core_state(record).await?;
         if loaded.state.lifecycle.status != CoreAgentStatus::Open {
             return Err(AgentApiError::rejected(format!(
                 "session is not open: {session_id}"
@@ -2126,7 +2161,7 @@ impl AgentApiService for GatewayAgentApi {
             }
         }
         let config = harness_session_config_from_api(
-            params.config,
+            config,
             model_defaults::current_session_model(&loaded.state)?,
         )?;
         config
@@ -3306,7 +3341,19 @@ impl AgentApiService for GatewayAgentApi {
                 "session/runs/steer requires at least one input item",
             ));
         }
-        let loaded = self.load_session_state(&session_id).await?;
+        let submission_id = match params.submission_id {
+            Some(submission_id) => SubmissionId::try_new(submission_id).map_err(|error| {
+                AgentApiError::invalid_request(format!("invalid submission id: {error}"))
+            })?,
+            None => self.allocate_submission_id(),
+        };
+        let record = self.load_session_record(&session_id).await?;
+        if record.engine == harness::storage::SessionEngine::External {
+            return self
+                .steer_external_run(&record, requested_run_id, &params.items, submission_id)
+                .await;
+        }
+        let loaded = self.load_core_state(record).await?;
         if loaded.state.lifecycle.status != CoreAgentStatus::Open {
             return Err(AgentApiError::rejected(format!(
                 "session is not open: {session_id}"
@@ -3354,12 +3401,6 @@ impl AgentApiService for GatewayAgentApi {
                 )));
             }
         }
-        let submission_id = match params.submission_id {
-            Some(submission_id) => SubmissionId::try_new(submission_id).map_err(|error| {
-                AgentApiError::invalid_request(format!("invalid submission id: {error}"))
-            })?,
-            None => self.allocate_submission_id(),
-        };
         let input = run_input_from_api(self.store.as_ref(), &params.items).await?;
         if let (Some(config), Some(active)) = (
             loaded.state.lifecycle.config.as_ref(),

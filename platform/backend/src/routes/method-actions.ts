@@ -89,6 +89,7 @@ export const METHOD_ACTIONS: Readonly<Record<string, CoreUniverseAction>> = {
   "profiles/put": "manageProfile",
   "profiles/read": "read",
   "session/close": "closeSession",
+  "session/config/options": "configureSession",
   "session/config/put": "configureSession",
   "session/context/append": "controlSession",
   "session/context/compact": "controlSession",
@@ -132,6 +133,7 @@ export const METHOD_ACTIONS: Readonly<Record<string, CoreUniverseAction>> = {
 /** Methods that act on one session, named by `sessionId`. */
 export const SESSION_TARGET_OPERATIONS: ReadonlySet<string> = new Set([
   "session/close",
+  "session/config/options",
   "session/config/put",
   "session/context/append",
   "session/context/compact",

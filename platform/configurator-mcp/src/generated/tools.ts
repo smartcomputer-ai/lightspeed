@@ -62,12 +62,13 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
         "config": {
           "anyOf": [
             {
-              "$ref": "#/definitions/SessionConfig"
+              "$ref": "#/definitions/SessionConfigDocument"
             },
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Must match the selected engine. External overrides are stored at creation\nand applied when the harness conversation runs."
         },
         "deleteAfterCloseMs": {
           "description": "Root-owned automatic soft deletion measured from close. Absent inherits a\nprofile default, explicit null keeps the tree, and a duration overrides\nthe profile.",
@@ -463,6 +464,44 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
             }
           },
           "type": "object"
+        },
+        "ExternalOptionValue": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "ExternalSessionConfig": {
+          "additionalProperties": {
+            "not": {}
+          },
+          "properties": {
+            "options": {
+              "additionalProperties": {
+                "$ref": "#/definitions/ExternalOptionValue"
+              },
+              "description": "Explicit overrides. Omitted IDs follow the harness's settings.",
+              "type": "object"
+            },
+            "type": {
+              "$ref": "#/definitions/ExternalSessionConfigKind"
+            }
+          },
+          "required": [
+            "type",
+            "options"
+          ],
+          "type": "object"
+        },
+        "ExternalSessionConfigKind": {
+          "enum": [
+            "external"
+          ],
+          "type": "string"
         },
         "FeaturesConfig": {
           "additionalProperties": {
@@ -897,6 +936,17 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
             }
           },
           "type": "object"
+        },
+        "SessionConfigDocument": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ExternalSessionConfig"
+            },
+            {
+              "$ref": "#/definitions/SessionConfig"
+            }
+          ],
+          "description": "A session's configuration. The Lightspeed engine uses its existing sparse\ndocument. An external engine stores selected values by the harness's option ID."
         },
         "SessionEngineInput": {
           "description": "The external launch is owned and advertised by the selected environment.",
@@ -1400,19 +1450,43 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
     }
   },
   {
+    "name": "lightspeed_session_config_options",
+    "method": "session/config/options",
+    "group": "session",
+    "summary": "Discover external session settings",
+    "description": "Returns the harness's current settings and this session's saved overrides. May wake the selected external agent. Requires an open external session.",
+    "paramsType": "SessionConfigOptionsParams",
+    "resultType": "SessionConfigOptionsResponse",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "additionalProperties": {
+        "not": {}
+      },
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "type": "object"
+    }
+  },
+  {
     "name": "lightspeed_session_config_put",
     "method": "session/config/put",
     "group": "session",
     "summary": "Replace session configuration",
-    "description": "Replaces the complete sparse config while the session is idle. Use the current config revision for safe read-modify-write; omitted features are revoked, an omitted model preserves the current model, and an identical document is a no-op. A newly attached MCP server must be usable; a held one that has gone away only drops out of later runs.",
+    "description": "Replaces the idle session's config. Pass expectedConfigRevision to guard edits. Identical puts preserve the revision. In core, omitted features are revoked, an omitted model is preserved, and new MCP attachments must be usable. Removing an external option releases its override; the harness may retain its current value.",
     "paramsType": "SessionConfigPutParams",
     "resultType": "SessionConfigPutResponse",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
-      "description": "Replace the session config with a complete document. Anything omitted\nfrom the document reverts to defaults; an absent feature is revoked.\nRequires an idle session; putting an identical document is a no-op that\nleaves the revision untouched.",
+      "description": "Replace the configuration of an idle session. For core sessions, an\nabsent feature is revoked and an omitted model preserves the current model.\nFor external sessions, removing an option releases the override. The harness\ndetermines its effective value and can retain its current setting.\nPutting an identical document leaves the revision untouched.",
       "properties": {
         "config": {
-          "$ref": "#/definitions/SessionConfig"
+          "$ref": "#/definitions/SessionConfigDocument"
         },
         "expectedConfigRevision": {
           "description": "Checked against the session's current config revision when present;\nabsent replaces unconditionally.",
@@ -1755,6 +1829,44 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           },
           "type": "object"
         },
+        "ExternalOptionValue": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "ExternalSessionConfig": {
+          "additionalProperties": {
+            "not": {}
+          },
+          "properties": {
+            "options": {
+              "additionalProperties": {
+                "$ref": "#/definitions/ExternalOptionValue"
+              },
+              "description": "Explicit overrides. Omitted IDs follow the harness's settings.",
+              "type": "object"
+            },
+            "type": {
+              "$ref": "#/definitions/ExternalSessionConfigKind"
+            }
+          },
+          "required": [
+            "type",
+            "options"
+          ],
+          "type": "object"
+        },
+        "ExternalSessionConfigKind": {
+          "enum": [
+            "external"
+          ],
+          "type": "string"
+        },
         "FeaturesConfig": {
           "additionalProperties": {
             "not": {}
@@ -2041,6 +2153,17 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
             }
           },
           "type": "object"
+        },
+        "SessionConfigDocument": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ExternalSessionConfig"
+            },
+            {
+              "$ref": "#/definitions/SessionConfig"
+            }
+          ],
+          "description": "A session's configuration. The Lightspeed engine uses its existing sparse\ndocument. An external engine stores selected values by the harness's option ID."
         },
         "SubagentAgentRef": {
           "additionalProperties": {
@@ -3628,14 +3751,14 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
     "method": "session/runs/steer",
     "group": "session",
     "summary": "Steer the active run",
-    "description": "Injects input into the named active run; the model sees it at the next turn boundary without interrupting the in-flight turn. A parked run holds it without waking. Rejected for queued, cancelling, or finished runs. Supply submissionId so a retry lands once; a wait that runs out fails with operationPending and the steering can still land.",
+    "description": "Injects input into the named active run; the model sees it at the next turn boundary without interrupting the in-flight turn. A parked run holds it without waking. External agents must advertise steering and acknowledge injection into the active prompt. Rejected for queued, cancelling, or finished runs. Supply submissionId so a retry lands once; a wait that runs out fails with operationPending and the steering can still land.",
     "paramsType": "RunSteerParams",
     "resultType": "RunSteerResponse",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "properties": {
         "items": {
-          "description": "Steering input, same vocabulary as run input. Delivered to the model\nat the next turn boundary of the run; it does not interrupt the\nin-flight turn or wake a parked run. If the run fails before that\nboundary, the input still enters context and the next run sees it as\nhistory. Cancelling the run drops it.",
+          "description": "Steering input, same vocabulary as run input. Delivered to the model\nat the next turn boundary of the run; it does not interrupt the\nin-flight turn or wake a parked run. If the run fails before that\nboundary, the input still enters context and the next run sees it as\nhistory. Cancelling the run drops it. External agents that advertise\nsteering accept user text and acknowledge injection into the active prompt.",
           "items": {
             "$ref": "#/definitions/InputItem"
           },

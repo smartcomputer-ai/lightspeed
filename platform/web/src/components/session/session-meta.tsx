@@ -12,7 +12,7 @@ import {
   MetaDetailsList,
   MetaDetailsRow,
 } from "@/components/meta-details";
-import { BotIcon, ManagedIcon, ParentAgentIcon, PrivateIcon, SessionCloseIcon, SharedIcon, ShowMoreIcon, SubAgentIcon } from "@/icons";
+import { AnthropicLogo, BotIcon, CommandIcon, ManagedIcon, OpenAiLogo, ParentAgentIcon, PrivateIcon, SessionCloseIcon, SharedIcon, ShowMoreIcon, SubAgentIcon, type IconComponent } from "@/icons";
 import type { MetaItem, MetaPlace, MetaTone } from "@/components/meta-toolbar";
 
 /// The places of the page: its header and the strip under it.
@@ -26,6 +26,7 @@ const PAGE: MetaPlace[] = ["header", "strip"];
 ///   parent agent  -      x      x     leftmost; its state on click
 ///   activity      -      x      x     Stopped, Working, Waiting (a row has its dot)
 ///   closed        x      x      x
+///   external agent x     -      -     which environment agent runs this session
 ///   controller    x      x      x     the bot or integration that drives it
 ///   sub-agents    x      x      -     how many, the first by name; on the page it lists them on click
 ///   sharing      (x)     x      x     a row marks a shared root session only
@@ -36,7 +37,7 @@ const PAGE: MetaPlace[] = ["header", "strip"];
 /// What a session's meta items are built from: the summary any list has,
 /// and what a session's page knows besides.
 export interface SessionMetaInput {
-  session: Pick<SessionSummary, "id" | "access" | "activity" | "lifecycleStatus" | "lifecycleControlled" | "closedAtMs" | "retention" | "origin">
+  session: Pick<SessionSummary, "id" | "access" | "activity" | "lifecycleStatus" | "lifecycleControlled" | "closedAtMs" | "retention" | "origin" | "engine" | "externalAgentId">
     & Partial<Pick<SessionView, "executionFailure">>;
   /// Sub-agent sessions under it, when known; `more` when there are more
   /// than counted, `first` the first one's name.
@@ -59,6 +60,13 @@ export const SESSION_META = {
 } as const;
 
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? "" : "s"}`;
+
+const agentMarks = new Map<string, { name: string; icon: IconComponent }>([
+  ["codex", { name: "Codex", icon: OpenAiLogo }],
+  ["claude", { name: "Claude", icon: AnthropicLogo }],
+  ["claude-code", { name: "Claude Code", icon: AnthropicLogo }],
+  ["pi", { name: "Pi", icon: CommandIcon }],
+]);
 
 /// A date and time in the viewer's locale, for tooltips.
 function whenLabel(ms: number): string {
@@ -122,6 +130,19 @@ export function sessionMetaItems({ session, subAgents, controller, lineage, line
     items.push({
       key: SESSION_META.activity, label: "Working", value: "Working", tone: "success", pulse: true, priority: 10, places: PAGE,
       tooltip: "Working: a run is in progress",
+    });
+  }
+
+  if (session.engine === "external") {
+    const origin = session.origin?.agent;
+    const id = session.externalAgentId ?? (origin && "external" in origin ? origin.external.agentId : undefined);
+    const mark = agentMarks.get(id?.toLowerCase() ?? "");
+    const name = mark?.name ?? id ?? "ACP";
+    items.push({
+      key: "external-agent", label: id ? `External session running ${name}` : "External ACP session",
+      icon: mark?.icon ?? CommandIcon,
+      value: <span className="block max-w-24 truncate">{name}</span>,
+      priority: 11, places: ["list"],
     });
   }
 

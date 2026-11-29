@@ -1251,6 +1251,35 @@ async fn external_session_engine_catalog_and_import_roots_survive_reload() {
     assert_eq!(record.engine, external.engine);
     assert_eq!(record.lifecycle_status, SessionLifecycleStatus::Open);
     assert_eq!(record.summary.latest_external_run_id, Some(1));
+    assert_eq!(record.summary.external_agent_id.as_deref(), Some("peer"));
+    // Catalogs written before the agent ID was materialized still have the
+    // immutable opening event, including for sessions whose agent is offline.
+    sqlx::query("UPDATE session_summary SET summary_json=summary_json-'external_agent_id' WHERE universe_id=$1 AND session_id=$2")
+        .bind(pg.config().universe_id)
+        .bind(session_id.as_str())
+        .execute(pg.pool())
+        .await
+        .unwrap();
+    let [listed] = &pg
+        .list_sessions(ListSessions {
+            limit: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .sessions[..]
+    else {
+        panic!("expected one external session");
+    };
+    assert_eq!(listed.summary.external_agent_id.as_deref(), Some("peer"));
+    let changed = pg
+        .session_summaries_by_ids(&[session_id.to_string()])
+        .await
+        .unwrap();
+    assert_eq!(
+        changed[0].0.summary.external_agent_id.as_deref(),
+        Some("peer")
+    );
     assert_eq!(
         record.summary.last_run.unwrap().status,
         harness::storage::summary::LastRunStatus::Interrupted

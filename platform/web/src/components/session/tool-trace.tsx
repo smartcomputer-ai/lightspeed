@@ -148,22 +148,17 @@ export function StepRow({
           <span className={cn("flex size-3.5 shrink-0 items-center justify-center [&_svg]:size-3.5", tone)}>
             {icon}
           </span>
-          <span className={cn("shrink-0 font-medium", tone)}>{verb}</span>
-          {target && (
-            <span
-              className={cn("min-w-0 truncate text-foreground/85", cancelled && "line-through")}
-              title={targetTitle ?? target}
-            >
-              {target}
-            </span>
-          )}
+          <span className="min-w-0 truncate" title={targetTitle ?? target ?? verb}>
+            <span className={cn("font-medium", tone)}>{verb}</span>
+            {target && <span className={cn("ml-2 text-foreground/85", cancelled && "line-through")}>{target}</span>}
+          </span>
           {detail && <span className="min-w-0 shrink-[2] truncate text-muted-foreground">{detail}</span>}
         </button>
         {extra}
         {right !== undefined && right !== null && (
           <span
             className={cn(
-              "flex shrink-0 items-center gap-1 text-xs tabular-nums text-muted-foreground [&_svg]:size-3",
+              "flex shrink-0 items-center gap-1 whitespace-nowrap text-xs tabular-nums text-muted-foreground [&_svg]:size-3",
               highlightFailure && "text-destructive",
             )}
           >
@@ -293,8 +288,10 @@ function ToolCallRow({
   const elapsed = useElapsed(call.startedAtMs, running);
 
   const Icon = running ? LoadingIcon : callIcon(call);
-  const verb = call.continuation ? "Tool activity" : (display?.verb ?? call.toolName);
-  const rawTarget = display?.target ?? toolTarget(call.argumentsJson);
+  const verb = display?.verb ?? (call.continuation && !call.external ? "Tool activity" : call.toolName);
+  // External titles already describe the action. Their raw input may contain
+  // unrelated strings, such as the shell's working directory.
+  const rawTarget = display?.target ?? (call.external ? null : toolTarget(call.argumentsJson));
   const target = rawTarget ? presentTarget(call, rawTarget, links) : null;
   const detail = call.continuation ? "started before the loaded history" : display?.detail;
   const childSession = group === "agent" ? subagentSessionId(call.output) : null;
@@ -410,7 +407,9 @@ function ToolCallDetail({
         <Tabs defaultValue={defaultTab} className="min-w-0 max-w-full gap-1.5">
           <TabsList variant="line" className="h-6 text-xs">
             {input && <TabsTrigger value="input" className="text-xs">Arguments</TabsTrigger>}
-            {output && <TabsTrigger value="output" className="text-xs">{failed ? "Error" : "Result"}</TabsTrigger>}
+            {output && <TabsTrigger value="output" className="text-xs">
+              {failed ? "Error" : isTerminalToolStatus(call.status) ? "Result" : "Output"}
+            </TabsTrigger>}
             {effects && <TabsTrigger value="effects" className="text-xs">Effects</TabsTrigger>}
           </TabsList>
           {input && (

@@ -1079,6 +1079,7 @@ fn test_session(id: SessionId, lifecycle_status: SessionLifecycleStatus) -> Sess
     let retention = test_session_retention(&id);
     SessionView {
         engine: SessionEngine::Core,
+        supports_steering: true,
         execution_failure: None,
         access: test_access_summary(),
         activity: SessionActivity::Idle,

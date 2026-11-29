@@ -186,6 +186,10 @@ pub(in crate::worker::activities) async fn commit(
     }
     if request.finalized {
         page.finish_items().await?;
+    } else if request.steering_accepted {
+        // Some adapters never echo the user message. A confirmed injection
+        // separates assistant messages while outstanding tool calls continue.
+        page.finish_text().await?;
     }
     let events = page
         .events

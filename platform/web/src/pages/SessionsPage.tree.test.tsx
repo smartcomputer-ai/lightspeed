@@ -56,13 +56,44 @@ const rows = () => [...container.querySelectorAll("li a")].map((link) => link.ge
 const caret = (label: string) => [...container.querySelectorAll<HTMLButtonElement>('[data-slot="list-row-caret"]')]
   .filter((button) => button.getAttribute("aria-label") === label);
 
-it("lists each session's sub-agents behind a caret after its title, one level at a time", async () => {
+async function showList() {
   await act(async () => root.render(
     <QueryClientProvider client={client}><PermissionIdentityProvider userId="user" platformAdmin={false}><MemoryRouter>
       <SessionsPage />
     </MemoryRouter></PermissionIdentityProvider></QueryClientProvider>,
   ));
   for (let i = 0; i < 3; i++) await act(async () => { await vi.advanceTimersByTimeAsync(5); });
+}
+
+it("identifies external sessions by agent in the session list, including delegated and custom agents", async () => {
+  const external = (id: string, externalAgentId?: string): SessionSummary => ({
+    ...session(id), engine: "external", externalAgentId,
+  });
+  const child = session("custom", "native");
+  const rows = [
+    session("native"), external("code", "codex"), external("chat", "claude"), external("p", "pi"), external("legacy"),
+    { ...child, engine: "external", origin: { ...child.origin!, agent: { external: {
+      agentId: "build-reviewer", environmentId: "local",
+    } } } } satisfies SessionSummary,
+  ];
+  const catalog = mocks.api.getMockImplementation()!;
+  mocks.api.mockImplementation((method, path) => path.includes("/sessions?") ? { sessions: rows } : catalog(method, path));
+  await showList();
+  await act(async () => caret("Show 1 sub-agent")[0]!.click());
+  const mark = (id: string) => container.querySelector(`li a[href$="/${id}"] [data-meta-item="external-agent"]`);
+  expect(mark("native")).toBeNull();
+  for (const [id, name, icon] of [
+    ["code", "Codex", "OpenAiLogo"], ["chat", "Claude", "AnthropicLogo"], ["p", "Pi", "CommandIcon"],
+    ["custom", "build-reviewer", "CommandIcon"], ["legacy", "ACP", "CommandIcon"],
+  ] as const) {
+    expect(mark(id)?.textContent).toBe(name);
+    expect(mark(id)?.getAttribute("aria-label")).toBe(id === "legacy" ? "External ACP session" : `External session running ${name}`);
+    expect(mark(id)?.querySelector(`[data-icon-role="${icon}"]`)).not.toBeNull();
+  }
+});
+
+it("lists each session's sub-agents behind a caret after its title, one level at a time", async () => {
+  await showList();
   expect(container.querySelector('[data-list-expand="title"]')).not.toBeNull();
   // Nothing is selected: every session starts closed.
   expect(rows()).toEqual(["root", "other"]);

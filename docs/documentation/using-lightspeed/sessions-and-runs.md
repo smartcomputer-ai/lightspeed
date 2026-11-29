@@ -50,11 +50,17 @@ An external session runs the agent that an environment advertises under its
 and adds its launch definition to envd. The first supported driver is ACP.
 See [Configured agents](../reference/environment-protocol.md#configured-agents).
 
-As an Operator or Owner, open **Sessions → New session → Environment agent**.
+An Owner can enable **External sessions** under **Settings → General → Features**
+for the universe. The switch defaults off and controls the **Environment agent**
+choice in the web session creator. Existing external sessions remain in the
+session list, marked with their agent, and can be reopened there.
+
+With the switch enabled, an Operator or Owner can open
+**Sessions → New session → Environment agent**.
 Choose an environment and one of the agents it advertises, then choose
 **Create**. Looking up agents on a powered-down provisioned environment can
 wake it. Send follow-ups and answer permission requests in the session
-transcript. Reopen the same session from **Sessions** to continue.
+transcript.
 
 From the CLI, list the agents on your environment and use one of the
 returned IDs to start a chat. For example:
@@ -99,12 +105,61 @@ detail view. Read the event pages for the complete transcript. To continue
 the conversation, submit another run
 with the same session ID and a fresh submission ID.
 
-The harness selects its model and tools. Use `session/runs/cancel` to request
+Use `session/runs/cancel` to request
 cancellation and `session/runs/approvals/decide` to answer an ACP permission
 request. Approval selects the offered one-time permission. Rejection declines the
 request. An interrupted prompt reports a failed run with failure kind
 `agentInterrupted`. Inspect its transcript before submitting another run
 because the harness may already have acted.
+
+### Choose external agent settings
+
+Open **Session settings** from the session header or actions menu to see the
+saved agent overrides. Anyone who can read the session can inspect them without
+starting the harness. While the session is idle, an Operator or Owner can
+choose **Configure agent** in the **Agent** section to load the effective
+settings, edit a custom control, or release an override.
+
+For a quick model or reasoning change, open the model picker in the composer.
+It shows the choices the harness advertises. A selection applies to the
+session and carries into later runs. Choose **Session settings…** in the
+picker to reach the full configuration. Opening the picker or choosing
+**Configure agent** can start the harness or restore its conversation without using a
+model turn.
+
+In the SDK, call `getSessionConfigOptions(session.id)` to read the effective
+settings, explicit overrides and revision together. Each control has its own
+`id`, `currentValue` and display name. To set a value, use the exact option ID
+and choice value returned by that session. Select controls accept strings and
+boolean controls accept booleans. This example saves a model selected from
+the advertised choices.
+
+```typescript
+const { config, configRevision } = await client.getSessionConfigOptions(session.id);
+await client.putSessionConfig(session.id, {
+  expectedConfigRevision: configRevision,
+  config: { ...config, options: { ...config.options, [modelOption.id]: selectedValue } },
+});
+```
+
+Here `modelOption` is the advertised model control and `selectedValue` is one
+of its choices. Fetch the options again after a save. Changing the model can
+also change the available reasoning levels. If another editor saved first,
+reload the options and revision before retrying.
+
+`session/read` returns the saved overrides. Omitting an ID from the replacement
+releases that override and lets the harness manage the value. Its current
+selection can stay in effect. If you supplied overrides at session creation,
+the agent can report a different effective value until the first run. Lightspeed
+checks the saved choices before sending a prompt, including after restoration.
+
+If a harness accepts part of a multi-setting edit and then rejects the rest,
+the saved revision stays the same and discovery returns
+`requiresConfirmation: true`. Choose **Configure agent** in **Session settings**
+to see what the harness applied. You can reapply your saved overrides or release them and accept the
+agent's current settings before the next run. If the advertised controls exceed
+the 128 KiB settings limit, discovery reports `responseTooLarge`. An agent can
+still run with its own settings.
 
 ## Share a session with the universe
 
@@ -145,9 +200,16 @@ Suppose the release editor is checking a long document. Queue
 “Focus the current review on compatibility claims” when you want to change
 the review already in progress.
 
-Steering reaches the agent at its next model turn. It does not interrupt a
-model response or tool call already executing. If the run is waiting for a
-promise, steering waits with it; it does not wake the run by itself.
+In a Lightspeed session, the agent reads steering at its next model turn.
+An in-progress tool call or model response continues. A run waiting for a
+promise reads the instruction after it resumes.
+
+In an environment agent session, the composer offers steering when the
+attached adapter advertises support for sending input into its active
+prompt. The adapter decides when the agent reads it. If the prompt ends
+before delivery, the agent cannot take the instruction in that run. Press
+Enter to send a follow-up as a separate run. Enter also works with adapters
+that only accept new prompts.
 
 Cancellation stops further work and requests cancellation of active model and
 tool activities. It does not undo effects that have already happened, such as
@@ -300,17 +362,17 @@ those conversations. **Metadata filters** accept `key=value` pairs, and
 
 Metadata is a descriptive map, for example `project=acorn` and
 `purpose=release-review`. It does not grant access or instruct the model.
-Open **Session settings** to inspect metadata, custom instructions, model
-configuration, and attached resources. Viewers and Contributors see a read-only
-form: sections still expand, but values cannot be changed and **Apply setup**
-is hidden.
+In a Lightspeed session, open **Session settings** to inspect metadata, custom
+instructions, model configuration, and attached resources. Viewers and
+Contributors can expand sections in the read-only form. For an environment
+agent, see [Choose external agent settings](#choose-external-agent-settings).
 
 Operators and Owners can edit the setup and choose **Apply setup**. Changes to
 the agent's working setup require an open session with no active or queued
 runs. The composer's per-message model and reasoning choices, including saving
 a model choice as the session default, also require an Operator or Owner.
 
-A session keeps its configured provider identity and API kind for its entire
+A Lightspeed session keeps its configured provider identity and API kind for its entire
 lifetime, including before its first run. You can switch to any model within
 that route, such as between OpenAI models, and switch back later. Changing
 provider or API kind requires a new session because conversation context may

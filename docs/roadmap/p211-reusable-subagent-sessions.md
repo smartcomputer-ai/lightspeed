@@ -47,6 +47,34 @@ Sub-agents created internally by a harness belong to that harness.
   must preserve the native conversation binding or report that the conversation
   cannot resume.
 
+## External session configuration
+
+The session list identifies external sessions by their environment agent.
+The universe's **External sessions** switch defaults off and controls
+creation from the web session dialog. Existing sessions remain accessible.
+Native sessions can delegate to environment agents under their own
+`allowEnvironmentAgents` grant.
+
+Native and external sessions use the same start, read and configuration
+replacement operations. An external session stores explicit overrides by
+harness option ID. A settings read prepares the ACP conversation on demand and
+returns the current catalog of select and boolean controls alongside the saved
+overrides and their revision. A regular session read is independent of the
+agent process. Options belong to the individual conversation, including when
+the session is a delegated child. A parent delegates work under its existing
+grant. Users with configuration access can edit the child's settings while idle.
+
+The Session settings dialog shows the saved overrides to readers. Operators
+can choose Configure agent to discover live controls. The composer provides
+shortcuts for the advertised model and reasoning controls. Both surfaces
+update the same session configuration and use its revision to guard writes.
+
+ACP returns a full options snapshot after each change. The workflow checks
+the harness's effective selections before accepting a replacement, and checks
+saved overrides before dispatching a prompt after restoration. Harnesses own
+their model IDs, custom controls and defaults. Clearing an override gives
+control of its value back to the harness.
+
 ## Storage and recovery
 
 The child session's origin records its parent, the invocation that created it
@@ -72,6 +100,13 @@ with `parent`, or an open direct child or sibling by session ID. For siblings,
 the gateway checks both pinned delegate bindings against the shared parent's
 current grant. Only parents assign work or cancel an assignment. User steering
 stays in the addressed parent run, including while it waits in `agent_run`.
+
+Users can also steer a run directly from its external session. The ACP
+driver negotiates active-prompt steering with each new adapter process.
+The workflow targets the current prompt and records an accepted instruction
+in the session transcript after the adapter acknowledges delivery. A late
+instruction cannot start another run. Enter in the composer queues a
+separate run on every adapter.
 
 The agent catalog lists stable session IDs, labels, delegates and relationships
 in ID order. It omits closed sessions on refresh. Native leaves also receive

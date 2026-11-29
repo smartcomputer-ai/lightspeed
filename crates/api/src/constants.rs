@@ -14,6 +14,7 @@ pub const METHOD_INITIALIZE: &str = "initialize";
 pub const METHOD_SESSION_START: &str = "session/start";
 pub const METHOD_SESSION_READ: &str = "session/read";
 pub const METHOD_SESSION_LIST: &str = "session/list";
+pub const METHOD_SESSION_CONFIG_OPTIONS: &str = "session/config/options";
 pub const METHOD_SESSION_CONFIG_PUT: &str = "session/config/put";
 pub const METHOD_SESSION_RENAME: &str = "session/rename";
 pub const METHOD_SESSION_METADATA_PUT: &str = "session/metadata/put";

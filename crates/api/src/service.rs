@@ -75,6 +75,11 @@ pub trait AgentApiService: Send + Sync {
         params: ProfileApplyParams,
     ) -> Result<ProfileApplyResponse, AgentApiError>;
 
+    async fn session_config_options(
+        &self,
+        params: SessionConfigOptionsParams,
+    ) -> Result<SessionConfigOptionsResponse, AgentApiError>;
+
     async fn put_session_config(
         &self,
         params: SessionConfigPutParams,

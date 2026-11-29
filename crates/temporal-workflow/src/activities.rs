@@ -78,6 +78,14 @@ impl WorkflowActivities {
     ) -> Result<crate::ExternalPromptNotes, ActivityError> {
         unimplemented!("workflow activity definition only")
     }
+    #[activity(name = crate::ACTIVITY_EXTERNAL_SESSION_PREPARE_STEERING)]
+    pub async fn external_session_prepare_steering(
+        _ctx: ActivityContext,
+        _request: crate::ExternalSteeringRequest,
+    ) -> Result<crate::ExternalSteeringPreparation, ActivityError> {
+        unimplemented!("workflow activity definition only")
+    }
+
     #[activity(name = ACTIVITY_EXTERNAL_SESSION_SUBMISSION_MATCHES)]
     pub async fn external_session_submission_matches(
         _ctx: ActivityContext,

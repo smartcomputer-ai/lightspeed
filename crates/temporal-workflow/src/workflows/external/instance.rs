@@ -55,21 +55,12 @@ pub(super) async fn begin(
     s: &mut Snapshot,
 ) -> anyhow::Result<()> {
     if s.instance.is_some() {
-        return prompt(ctx, args, s).await;
+        return config::ready(ctx, args, s).await;
     }
     if s.conversation.is_some() && !s.can_restore {
-        let run = s
-            .active
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("missing active external run"))?;
-        return finish(
-            ctx,
-            args,
-            s,
-            run,
-            Terminal::Failed("external agent cannot restore the lost conversation".into()),
-        )
-        .await;
+        return Err(generation_error(
+            "external agent cannot restore the lost conversation",
+        ));
     }
     s.generation = s
         .generation
@@ -98,7 +89,12 @@ pub(super) async fn begin(
         vec![ExternalEvent::InstanceStarted { instance_id }],
     )
     .await?;
-    let command = s.driver.initialize().map_err(generation_error)?;
+    let command = if ctx.patched("external-session-config-options") {
+        s.driver.initialize_with_config_options()
+    } else {
+        s.driver.initialize()
+    }
+    .map_err(generation_error)?;
     send(ctx, args, s, command, None, None).await
 }
 
@@ -134,7 +130,11 @@ pub(super) async fn send(
     transport(ctx, args, s, Operation::Send { command, prompt }).await
 }
 
-async fn prompt(ctx: &Context, args: &ExternalSessionArgs, s: &mut Snapshot) -> anyhow::Result<()> {
+pub(super) async fn prompt(
+    ctx: &Context,
+    args: &ExternalSessionArgs,
+    s: &mut Snapshot,
+) -> anyhow::Result<()> {
     let run = s
         .active
         .as_ref()
@@ -175,6 +175,12 @@ async fn prompt(ctx: &Context, args: &ExternalSessionArgs, s: &mut Snapshot) -> 
     send(ctx, args, s, command, Some(source), dispatch).await
 }
 
+pub(super) enum CommitBoundary {
+    Open,
+    SteeringAccepted,
+    Finalized,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn commit(
     ctx: &Context,
@@ -185,7 +191,7 @@ pub(super) async fn commit(
     from: u64,
     through: u64,
     replay: bool,
-    finalized: bool,
+    boundary: CommitBoundary,
     visible_through: Option<u64>,
 ) -> anyhow::Result<Option<harness::BlobRef>> {
     let request = crate::ExternalCommitRequest {
@@ -196,7 +202,8 @@ pub(super) async fn commit(
         from,
         through,
         replay,
-        finalized,
+        finalized: matches!(boundary, CommitBoundary::Finalized),
+        steering_accepted: matches!(boundary, CommitBoundary::SteeringAccepted),
         visible_through,
         expected_head: s.head.clone(),
         observed_at_ms: now(ctx),
@@ -222,6 +229,18 @@ async fn commit_prefix(
     result: &crate::ExternalImportResult,
 ) -> anyhow::Result<()> {
     if let Some(replay) = result.semantic_replay {
+        // Imports stop at the first control frame, even if more frames arrived
+        // on the same journal page. Seal preceding text before appending the
+        // steering event. The next import owns any subsequent assistant text.
+        let boundary = if result
+            .facts
+            .iter()
+            .any(|fact| matches!(fact, AcpFact::SteeringAccepted { .. }))
+        {
+            CommitBoundary::SteeringAccepted
+        } else {
+            CommitBoundary::Open
+        };
         commit(
             ctx,
             args,
@@ -231,7 +250,7 @@ async fn commit_prefix(
             s.cursor,
             result.cursor,
             replay,
-            false,
+            boundary,
             result.visible_through,
         )
         .await?;
@@ -251,6 +270,19 @@ pub(super) async fn poll(
     args: &ExternalSessionArgs,
     s: &mut Snapshot,
 ) -> anyhow::Result<()> {
+    let now_ms = now(ctx);
+    let steer_budget = steering::remaining_ms(s, now_ms);
+    if steer_budget == Some(0) {
+        return Err(generation_error(
+            "external steering acknowledgement timed out after prompt completion",
+        ));
+    }
+    let config_budget = s.config.remaining_ms(now_ms);
+    if config_budget == Some(0) {
+        return Err(generation_error(
+            "external agent timed out preparing session configuration",
+        ));
+    }
     if s.active
         .as_ref()
         .and_then(|r| r.cancel_at)
@@ -269,21 +301,36 @@ pub(super) async fn poll(
         .map_or(20_000, |started| {
             10_000u64.saturating_sub(now(ctx).saturating_sub(started))
         });
+    let mut checkpoint = s.driver.clone();
+    // Descriptors enter history on observations only. Polls on a quiet run
+    // and streamed text batches carry only ACP correlation state.
+    checkpoint.clear_config_checkpoint();
+    let poll_budget = config_budget.into_iter().chain(steer_budget).min();
     let request = ExternalImportRequest {
-        wait_ms,
+        wait_ms: poll_budget.map_or(wait_ms, |budget| wait_ms.min(budget)),
         drain_replay: None,
         environment_id: args.environment_id.clone(),
         instance_id: instance_id.clone(),
         cursor: s.cursor,
-        driver: s.driver.clone(),
+        driver: checkpoint,
         run_id: s.active.as_ref().map(|r| r.id),
     };
+    let mut options = crate::activity_options();
+    if let Some(budget) = poll_budget {
+        // A disconnected envd can otherwise keep a read retrying past the
+        // deadline without ever giving the controller a chance to check it.
+        options.close_timeouts = temporalio_sdk::ActivityCloseTimeouts::ScheduleToClose(
+            std::time::Duration::from_millis(budget),
+        );
+    }
     let activity = ctx.execute_activity(
         WorkflowActivities::external_session_import,
         request,
-        crate::activity_options(),
+        options,
     );
-    let pending = ctx.wait_for_state(|w| !w.inbox.is_empty());
+    let pending = ctx.wait_for_state(|w| {
+        !w.inbox.is_empty() || (!w.state.config.pending() && !w.config_requests.is_empty())
+    });
     let cancelled = ctx.cancelled().fuse();
     pin_mut!(activity, pending, cancelled);
     // The read acknowledges only the previous committed cursor. A preempted
@@ -297,11 +344,14 @@ pub(super) async fn poll(
     commit_prefix(ctx, args, s, &instance_id, run_id, &result).await?;
     append(ctx, args, s, result.events).await?;
     s.cursor = result.cursor;
-    s.driver = result.driver;
+    let mut driver = result.driver;
+    driver.inherit_config_options(&mut s.driver);
+    s.driver = driver;
     for fact in result.facts {
         match fact {
             AcpFact::Initialized { load_session, .. } => {
                 s.can_restore = load_session;
+                let supports_steering = s.driver.supports_steering();
                 append(
                     ctx,
                     args,
@@ -309,6 +359,7 @@ pub(super) async fn poll(
                     vec![ExternalEvent::CapabilitiesNegotiated {
                         instance_id: instance_id.clone(),
                         load_session,
+                        supports_steering,
                     }],
                 )
                 .await?;
@@ -344,8 +395,9 @@ pub(super) async fn poll(
                     }],
                 )
                 .await?;
-                prompt(ctx, args, s).await?;
+                config::ready(ctx, args, s).await?;
             }
+            AcpFact::ConfigOptionSet => config::ready(ctx, args, s).await?,
             AcpFact::PermissionRequested(permission) => {
                 let run = s.active.as_ref().ok_or_else(|| {
                     generation_error("unexpected permission without an active run")
@@ -377,16 +429,18 @@ pub(super) async fn poll(
             }
             AcpFact::PermissionExpired { .. } => expire(ctx, args, s, vec![fact]).await?,
             AcpFact::PromptEnded { stop_reason } => {
-                let run = s
-                    .active
-                    .take()
-                    .ok_or_else(|| generation_error("prompt completion without an active run"))?;
                 let outcome = if stop_reason == "cancelled" {
                     Terminal::Cancelled
                 } else {
                     Terminal::Completed(stop_reason)
                 };
-                finish(ctx, args, s, run, outcome).await?;
+                steering::finish_prompt(ctx, args, s, outcome).await?;
+            }
+            AcpFact::SteeringAccepted { request_id } => {
+                steering::resolve(ctx, args, s, request_id, None).await?;
+            }
+            AcpFact::SteeringRejected { request_id, reason } => {
+                steering::resolve(ctx, args, s, request_id, Some(reason)).await?;
             }
             AcpFact::RequestFailed {
                 method,
@@ -394,10 +448,11 @@ pub(super) async fn poll(
                 message,
             } => {
                 let reason = format!("{method}: {message} ({code})");
-                if method == "session/prompt"
-                    && let Some(run) = s.active.take()
-                {
-                    finish(ctx, args, s, run, Terminal::Failed(reason)).await?;
+                if method == "session/set_config_option" {
+                    config::reject(ctx, args, s, api::AgentApiError::rejected(reason), true)
+                        .await?;
+                } else if method == "session/prompt" && s.active.is_some() {
+                    steering::finish_prompt(ctx, args, s, Terminal::Failed(reason)).await?;
                 } else {
                     return Err(generation_error(reason));
                 }
@@ -451,11 +506,14 @@ pub(super) async fn cancel_and_stop(
     args: &ExternalSessionArgs,
     s: &mut Snapshot,
 ) -> anyhow::Result<()> {
+    config::failed(ctx, s, "external run cancelled");
+    steering::interrupt(s);
     let transition = s.driver.interrupt();
     expire(ctx, args, s, transition.facts).await?;
     stop(ctx, args, s).await?;
     if let Some(run) = s.active.take() {
-        finish(ctx, args, s, run, Terminal::Cancelled).await?;
+        let outcome = steering::terminal_or(s, Terminal::Cancelled);
+        finish(ctx, args, s, run, outcome).await?;
     }
     Ok(())
 }
@@ -484,6 +542,7 @@ pub(super) async fn stop(
         )
         .await?;
         s.instance = None;
+        s.config.retire(&s.driver);
         s.driver = AcpDriver::default();
     }
     Ok(())
@@ -527,6 +586,7 @@ pub(super) async fn lost(
 // A generation with an uncertain write may have executed the prompt.
 // Remove that run permanently and retain only its terminal observation.
 fn fence(s: &mut Snapshot, reason: &str) -> (Vec<ExternalEvent>, Option<(Run, Terminal)>) {
+    steering::interrupt(s);
     let transition = s.driver.interrupt();
     let mut events = expire_events(s, transition.facts);
     if let Some(instance_id) = s.instance.clone() {
@@ -541,7 +601,7 @@ fn fence(s: &mut Snapshot, reason: &str) -> (Vec<ExternalEvent>, Option<(Run, Te
         } else {
             Terminal::Failed(reason.to_owned())
         };
-        (run, outcome)
+        (run, steering::terminal_or(s, outcome))
     });
     (events, run)
 }

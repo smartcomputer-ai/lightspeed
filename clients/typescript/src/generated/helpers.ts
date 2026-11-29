@@ -14,6 +14,7 @@ export const CLIENT_HELPERS = {
   listSessions: "session/list",
   renameSession: "session/rename",
   putSessionMetadata: "session/metadata/put",
+  getSessionConfigOptions: "session/config/options",
   putSessionConfig: "session/config/put",
   shareSession: "session/share",
   restartSession: "session/restart",
@@ -229,9 +230,18 @@ export abstract class LightspeedHelpers {
   }
 
   /**
+   * Discover external session settings
+   *
+   * Returns the harness's current settings and this session's saved overrides. May wake the selected external agent. Requires an open external session.
+   */
+  getSessionConfigOptions(sessionId: Api.SessionConfigOptionsParams["sessionId"], options: Omit<Api.SessionConfigOptionsParams, "sessionId"> & CallOptions = {}): Promise<Api.SessionConfigOptionsResponse> {
+    return this.invoke("session/config/options", { sessionId }, options);
+  }
+
+  /**
    * Replace session configuration
    *
-   * Replaces the complete sparse config while the session is idle. Use the current config revision for safe read-modify-write; omitted features are revoked, an omitted model preserves the current model, and an identical document is a no-op. A newly attached MCP server must be usable; a held one that has gone away only drops out of later runs.
+   * Replaces the idle session's config. Pass expectedConfigRevision to guard edits. Identical puts preserve the revision. In core, omitted features are revoked, an omitted model is preserved, and new MCP attachments must be usable. Removing an external option releases its override; the harness may retain its current value.
    */
   putSessionConfig(sessionId: Api.SessionConfigPutParams["sessionId"], options: Omit<Api.SessionConfigPutParams, "sessionId"> & CallOptions): Promise<Api.SessionConfigPutResponse> {
     return this.invoke("session/config/put", { sessionId }, options);

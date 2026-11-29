@@ -1,8 +1,76 @@
 //! Gateway operations shared by sessions whose agent is supervised by envd.
 use super::*;
 use api_projection::external::{ExternalRun, external_runs};
-use harness::external::{ExternalCodec, ExternalEvent};
+use harness::external::{ExternalCodec, ExternalEvent, acp};
 use harness::storage::{ReadRunRecordEntries, SessionEngine as StoredEngine, SessionRecord};
+
+pub(super) fn config_engine_mismatch() -> AgentApiError {
+    AgentApiError::new(
+        AgentApiErrorKind::SessionCapabilityUnavailable,
+        "configuration document does not match the session engine",
+    )
+}
+
+pub(super) fn parse_config(
+    config: ExternalSessionConfig,
+) -> Result<BTreeMap<String, acp::ConfigValue>, AgentApiError> {
+    // This document is retained in Temporal input and in the read projection.
+    // A selection cannot use more space than the advertised menu.
+    if serde_json::to_vec(&config.options)
+        .map_err(|e| AgentApiError::internal(e.to_string()))?
+        .len()
+        > acp::MAX_CONFIG_BYTES
+    {
+        return Err(AgentApiError::invalid_request(
+            "external settings exceed 128 KiB",
+        ));
+    }
+    config
+        .options
+        .into_iter()
+        .map(|(id, value)| {
+            if id.trim().is_empty() {
+                return Err(AgentApiError::invalid_request("empty external option ID"));
+            }
+            input::reject_nul("option ID", &id)?;
+            let value = match value {
+                ExternalOptionValue::String(value) => {
+                    input::reject_nul("option value", &value)?;
+                    acp::ConfigValue::String(value)
+                }
+                ExternalOptionValue::Boolean(value) => acp::ConfigValue::Boolean(value),
+            };
+            Ok((id, value))
+        })
+        .collect()
+}
+
+fn external_config_view(options: BTreeMap<String, acp::ConfigValue>) -> ExternalSessionConfig {
+    ExternalSessionConfig {
+        kind: ExternalSessionConfigKind::External,
+        options: options
+            .into_iter()
+            .map(|(id, value)| {
+                let value = match value {
+                    acp::ConfigValue::String(value) => ExternalOptionValue::String(value),
+                    acp::ConfigValue::Boolean(value) => ExternalOptionValue::Boolean(value),
+                };
+                (id, value)
+            })
+            .collect(),
+    }
+}
+
+fn require_open(record: &SessionRecord) -> Result<(), AgentApiError> {
+    if record.lifecycle_status == harness::storage::SessionLifecycleStatus::Open {
+        Ok(())
+    } else {
+        Err(AgentApiError::rejected(format!(
+            "session is not open: {}",
+            record.session_id
+        )))
+    }
+}
 
 pub(super) fn engine_view(engine: StoredEngine) -> api::SessionEngine {
     match engine {
@@ -21,12 +89,69 @@ pub(super) fn mutation_view(record: &SessionRecord) -> SessionMutationView {
         },
         head_cursor: record.head.as_ref().map(|h| event_cursor(h.seq)),
         activity: api_projection::record_activity(record),
-        config_revision: 0,
+        config_revision: record
+            .summary
+            .external_config
+            .as_ref()
+            .map_or(0, |config| config.revision),
         context_revision: 0,
     }
 }
 
 impl GatewayAgentApi {
+    pub(super) async fn put_external_config(
+        &self,
+        record: &SessionRecord,
+        config: ExternalSessionConfig,
+        expected_revision: Option<u64>,
+    ) -> Result<SessionConfigPutResponse, AgentApiError> {
+        require_open(record)?;
+        self.prepare_session_operation(
+            &record.session_id,
+            temporal_workflow::SessionOperation::ConfigureExternal {
+                options: parse_config(config)?,
+                expected_revision,
+            },
+        )
+        .await?;
+        let session = self.session_mutation_view_by_id(&record.session_id).await?;
+        Ok(SessionConfigPutResponse { session })
+    }
+
+    pub(super) async fn discover_external_options(
+        &self,
+        record: &SessionRecord,
+    ) -> Result<SessionConfigOptionsResponse, AgentApiError> {
+        require_open(record)?;
+        self.prepare_session_operation(
+            &record.session_id,
+            temporal_workflow::SessionOperation::DiscoverExternalOptions,
+        )
+        .await?;
+        let snapshot = self
+            .client
+            .get_workflow_handle::<temporal_workflow::ExternalSessionWorkflow>(
+                self.workflow_id_for(&record.session_id),
+            )
+            .query(
+                temporal_workflow::ExternalSessionWorkflow::config_options,
+                (),
+                WorkflowQueryOptions::default(),
+            )
+            .await
+            .map_err(map_workflow_query_error)?;
+        // The driver and public API use the same wire shape for supported controls.
+        let options = serde_json::to_value(snapshot.options)
+            .and_then(serde_json::from_value)
+            .map_err(|e| AgentApiError::internal(e.to_string()))?;
+        Ok(SessionConfigOptionsResponse {
+            config_revision: snapshot.revision,
+            config: external_config_view(snapshot.overrides),
+            requires_confirmation: snapshot.requires_confirmation,
+            options,
+        })
+    }
+
     pub(super) async fn external_record(
         &self,
         id: &SessionId,
@@ -283,6 +408,7 @@ impl GatewayAgentApi {
         };
         let view = SessionView {
             engine: api::SessionEngine::External,
+            supports_steering: record.summary.external_supports_steering,
             id: mutation.id,
             display_name: record.display_name,
             metadata: record.metadata,
@@ -293,8 +419,11 @@ impl GatewayAgentApi {
             retention,
             access,
             lifecycle_controlled: record.lifecycle_controlled,
-            config_revision: 0,
-            config: None,
+            config_revision: mutation.config_revision,
+            config: Some(
+                external_config_view(record.summary.external_config.unwrap_or_default().options)
+                    .into(),
+            ),
             created_at_ms: record.created_at_ms,
             updated_at_ms: record.updated_at_ms,
             runs: page.runs,
@@ -351,16 +480,7 @@ impl GatewayAgentApi {
             ));
         }
         let RunStartSource::Input { items } = source;
-        if items
-            .iter()
-            .any(|i| !matches!(i, InputItem::Text { .. } | InputItem::TextRef { .. }))
-        {
-            return Err(AgentApiError::new(
-                AgentApiErrorKind::SessionCapabilityUnavailable,
-                "this external driver accepts text input",
-            ));
-        }
-        let input = run_input_from_api(self.store.as_ref(), &items).await?;
+        let input = self.external_text_input(&items).await?;
         let source = harness::RunRequestSource::Input { input };
         let delegated_assignment = assignment_notifications.is_some();
         let notify = run_terminal_notify_intents(
@@ -427,6 +547,134 @@ impl GatewayAgentApi {
             .wait_for_run_accepted(&record.session_id, &submission, &token)
             .await?;
         Ok(RunStartResponse { run })
+    }
+
+    async fn external_text_input(
+        &self,
+        items: &[InputItem],
+    ) -> Result<Vec<ContextEntryInput>, AgentApiError> {
+        if items
+            .iter()
+            .any(|i| !matches!(i, InputItem::Text { .. } | InputItem::TextRef { .. }))
+        {
+            return Err(AgentApiError::new(
+                AgentApiErrorKind::SessionCapabilityUnavailable,
+                "this external driver accepts text input",
+            ));
+        }
+        run_input_from_api(self.store.as_ref(), items).await
+    }
+
+    pub(super) async fn steer_external_run(
+        &self,
+        record: &SessionRecord,
+        run_id: RunId,
+        items: &[InputItem],
+        submission_id: SubmissionId,
+    ) -> Result<RunSteerResponse, AgentApiError> {
+        let session_id = &record.session_id;
+        let run = self.external_run(record, run_id).await?;
+        let input = self.external_text_input(items).await?;
+        if let Some(receipt) = self
+            .external_steering_receipt(session_id, run_id, &submission_id, &input)
+            .await?
+        {
+            return Ok(receipt);
+        }
+        require_open(record)?;
+        if !matches!(run.status, api::RunStatus::Running | api::RunStatus::Parked)
+            || record.summary.active_external_run_id != Some(run_id.as_u64())
+        {
+            return Err(AgentApiError::rejected(format!(
+                "external run is not active for steering: {}",
+                api_run_id(run_id)
+            )));
+        }
+        if !record.summary.external_supports_steering {
+            return Err(AgentApiError::new(
+                AgentApiErrorKind::SessionCapabilityUnavailable,
+                "this external agent does not advertise live steering",
+            ));
+        }
+        let token = self
+            .submit_core_command(
+                session_id,
+                CoreAgentCommand::RequestRunSteering {
+                    run_id,
+                    submission_id: submission_id.clone(),
+                    input: input.clone(),
+                    requested_by: self.requested_by()?,
+                },
+            )
+            .await?;
+        let deadline = Instant::now() + self.operation_timeout;
+        let mut changes = self.store.changes().subscribe(
+            self.universe_id(),
+            store_pg::changes::ChangeKind::Session,
+            session_id.as_str(),
+        );
+        loop {
+            let current = self.load_session_record(session_id).await?;
+            let status = self.query_status_optional(session_id).await;
+            // A concurrent retry can reach the workflow after this submission
+            // landed and its run finished. The durable receipt takes precedence.
+            if let Some(receipt) = self
+                .external_steering_receipt(session_id, run_id, &submission_id, &input)
+                .await?
+            {
+                return Ok(receipt);
+            }
+            if let Some(status) = status? {
+                workflow::check_command_status(&status, &token)?;
+            }
+            if current.summary.active_external_run_id != Some(run_id.as_u64()) {
+                // A lost agent may have received the request before it disconnected.
+                return Err(AgentApiError::rejected(format!(
+                    "external run ended without a confirmed steering result: {}",
+                    api_run_id(run_id)
+                )));
+            }
+            if Instant::now() >= deadline {
+                return Err(workflow::steering_pending_error(run_id, &submission_id));
+            }
+            store_pg::changes::wait_for_change(&mut changes, self.poll_interval).await;
+        }
+    }
+
+    async fn external_steering_receipt(
+        &self,
+        session_id: &SessionId,
+        run_id: RunId,
+        submission_id: &SubmissionId,
+        input: &[ContextEntryInput],
+    ) -> Result<Option<RunSteerResponse>, AgentApiError> {
+        let Some(entry) = self
+            .store
+            .external_submission_event(session_id, submission_id, Some(run_id))
+            .await
+            .map_err(map_session_store_error)?
+        else {
+            return Ok(None);
+        };
+        let ExternalEvent::SteeringAccepted {
+            input: original, ..
+        } = ExternalCodec
+            .decode_event(&entry.event)
+            .map_err(|e| AgentApiError::internal(e.to_string()))?
+        else {
+            return Err(AgentApiError::internal(
+                "unexpected external steering receipt",
+            ));
+        };
+        if original != input {
+            return Err(AgentApiError::conflict(
+                "submission ID already belongs to different steering input",
+            ));
+        }
+        Ok(Some(RunSteerResponse {
+            steering_id: api_steering_id(harness::SteeringId::new(entry.position.seq.as_u64())),
+            run: self.project_run_summary_by_id(session_id, run_id).await?,
+        }))
     }
 
     pub(super) async fn cancel_external_run(
@@ -712,4 +960,47 @@ fn permission_outcome(
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn published_controls_preserve_driver_ids_grouping_and_current_values() {
+        let menu = json!([
+            {"type":"select","id":"x-agent/tune","name":"Tune","description":"Tune the agent","category":"thought_level","currentValue":"b",
+             "options":[{"group":"fast","name":"Fast modes","options":[{"value":"b","name":"Balanced","description":"Balanced mode"}]}]},
+            {"type":"boolean","id":"x-agent/hints","name":"Hints","currentValue":false}
+        ]);
+        let driver: Vec<acp::ConfigOption> = serde_json::from_value(menu.clone()).unwrap();
+        let public: Vec<SessionConfigOption> =
+            serde_json::from_value(serde_json::to_value(driver).unwrap()).unwrap();
+        assert_eq!(serde_json::to_value(public).unwrap(), menu);
+    }
+
+    #[test]
+    fn config_overrides_round_trip_without_coercion_and_reject_invalid_storage_input() {
+        let document = json!({"type": "external", "options": {"a/β": "false", "b": false}});
+        let parsed = parse_config(serde_json::from_value(document.clone()).unwrap()).unwrap();
+        assert_eq!(
+            serde_json::to_value(external_config_view(parsed)).unwrap(),
+            document
+        );
+
+        for options in [
+            json!({" ": true}),
+            json!({"\0": true}),
+            json!({"field": "\0"}),
+            json!({"field": "x".repeat(acp::MAX_CONFIG_BYTES)}),
+        ] {
+            let config =
+                serde_json::from_value(json!({"type": "external", "options": options})).unwrap();
+            assert_eq!(
+                parse_config(config).unwrap_err().kind,
+                AgentApiErrorKind::InvalidRequest
+            );
+        }
+    }
 }

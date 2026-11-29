@@ -205,3 +205,234 @@ fn unsupported_methods_get_rpc_errors_and_failed_setup_can_authenticate_then_ret
     let extension = bytes(json!({"jsonrpc":"2.0","method":"_progress","params":{}}));
     assert_eq!(d.receive(&extension).unwrap(), AcpTransition::default());
 }
+
+#[test]
+fn config_options_follow_the_bound_conversation_and_setter_acknowledgements() {
+    let mut driver = AcpDriver::default();
+    let init = driver.initialize_with_config_options().unwrap();
+    assert_eq!(
+        init.frame["params"]["clientCapabilities"]["session"]["configOptions"],
+        json!({"boolean":{}})
+    );
+    driver
+        .receive(&response(
+            &init,
+            json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true}}),
+        ))
+        .unwrap();
+    let open = driver.open("/work", Some("s")).unwrap();
+    let flag = json!({"id":"my.flag","name":"Flag","type":"boolean","currentValue":false});
+    let model = json!({"id":"backend","category":"model","name":"Model","type":"select","currentValue":"a",
+        "options":[{"group":"local","name":"Local","options":[{"value":"a","name":"A"},{"value":"b","name":"B"}]}]});
+    driver
+        .receive(&response(
+            &open,
+            json!({"configOptions":[model,flag,{"id":"future","type":"slider"}]}),
+        ))
+        .unwrap();
+    assert_eq!(driver.config_options().len(), 2);
+    let b = ConfigValue::String("b".into());
+    assert_eq!(
+        driver
+            .set_config_option("backend", &ConfigValue::Boolean(true))
+            .unwrap_err(),
+        AcpError::ConfigOption
+    );
+    let set = driver.set_config_option("backend", &b).unwrap();
+    assert_eq!(
+        set.frame["params"],
+        json!({"sessionId":"s","configId":"backend","value":"b"})
+    );
+    assert!(matches!(driver.prompt("race"), Err(AcpError::Phase(_))));
+    let ack = response(&set, json!({"configOptions":[flag]}));
+    let mut restored: AcpDriver =
+        serde_json::from_slice(&serde_json::to_vec(&driver).unwrap()).unwrap();
+    assert_eq!(
+        driver.receive(&ack).unwrap().facts,
+        [AcpFact::ConfigOptionSet]
+    );
+    restored.receive(&ack).unwrap();
+    assert_eq!(driver, restored);
+    assert_eq!(
+        driver.set_config_option("backend", &b).unwrap_err(),
+        AcpError::ConfigOption
+    );
+    let set = driver
+        .set_config_option("my.flag", &ConfigValue::Boolean(true))
+        .unwrap();
+    assert_eq!(
+        set.frame["params"],
+        json!({"sessionId":"s","configId":"my.flag","type":"boolean","value":true})
+    );
+    driver.receive(&bytes(json!({"jsonrpc":"2.0","id":set.frame["id"],"error":{"code":-32602,"message":"unavailable"}}))).unwrap();
+    driver.prompt("continue with existing settings").unwrap();
+    let update = bytes(
+        json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{
+            "sessionUpdate":"config_option_update","configOptions":[model]
+        }}}),
+    );
+    driver.receive(&update).unwrap();
+    assert_eq!(driver.config_options()[0].id, "backend");
+    assert_eq!(driver.config_options().len(), 1);
+}
+
+#[test]
+fn setting_catalogs_bound_checkpoint_size_and_discard_ambiguous_controls() {
+    let raw = json!({"id":"flag","name":"Flag","type":"boolean","currentValue":true});
+    let another = json!({"id":"flag","name":"Other","type":"boolean","currentValue":false});
+    let mut large = raw.clone();
+    large["name"] = json!("x".repeat(128 * 1024));
+    assert_eq!(
+        config_options::supported_options(&[large]),
+        config_options::Catalog::TooLarge
+    );
+    assert_eq!(
+        config_options::supported_options(&[raw, another]),
+        config_options::Catalog::Options(vec![])
+    );
+}
+
+#[test]
+fn journal_checkpoints_send_options_only_when_the_harness_replaces_them() {
+    let mut previous = ready();
+    let notify = |options| {
+        bytes(
+            json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{
+                "sessionUpdate":"config_option_update","configOptions":options
+            }}}),
+        )
+    };
+    previous
+        .receive(&notify(
+            json!([{"type":"boolean","id":"preview","name":"Preview","currentValue":false}]),
+        ))
+        .unwrap();
+    let mut poll = previous.clone();
+    poll.clear_config_checkpoint();
+    assert!(
+        serde_json::to_value(&poll)
+            .unwrap()
+            .get("config_options")
+            .is_none()
+    );
+    poll.receive(&update("s", "hello")).unwrap();
+    assert!(
+        serde_json::to_value(&poll)
+            .unwrap()
+            .get("config_options")
+            .is_none()
+    );
+    poll.inherit_config_options(&mut previous);
+    assert_eq!(poll.config_options().len(), 1);
+    let mut empty = poll.clone();
+    empty.clear_config_checkpoint();
+    empty.receive(&notify(json!([]))).unwrap();
+    empty.inherit_config_options(&mut poll);
+    assert_eq!(
+        serde_json::to_value(&empty).unwrap()["config_options"],
+        json!({"Options":[]})
+    );
+}
+
+#[test]
+fn steering_requires_an_advertised_active_turn_only_policy() {
+    for (agent, version, supported, expected) in [
+        ("@agentclientprotocol/codex-acp", "2.3.9", true, false),
+        ("@agentclientprotocol/codex-acp", "2.4.0-rc.1", true, false),
+        ("@agentclientprotocol/codex-acp", "2.4.0", true, true),
+        (
+            "@agentclientprotocol/claude-agent-acp",
+            "0.64.2",
+            true,
+            false,
+        ),
+        (
+            "@agentclientprotocol/claude-agent-acp",
+            "0.112.0",
+            true,
+            true,
+        ),
+        (
+            "@agentclientprotocol/claude-agent-acp",
+            "0.112.0",
+            false,
+            false,
+        ),
+        ("custom", "1.0.0", true, false),
+    ] {
+        let init = json!({"agentInfo":{"name":agent,"version":version},"_meta":{"steering":{"supported":supported}}});
+        assert_eq!(steering::supports_active_turn_steering(&init), expected);
+    }
+    let mut driver = ready();
+    driver.prompt("work").unwrap();
+    assert!(matches!(
+        driver.steer("change"),
+        Err(AcpError::Unsupported(_))
+    ));
+}
+
+#[test]
+fn steering_replies_are_correlated_across_prompt_completion_and_replay() {
+    let mut driver = AcpDriver::default();
+    let init = driver.initialize().unwrap();
+    let result = json!({"protocolVersion":1,"_meta":{"steering":{"supported":true,"idleBehaviors":["promptRequired"]}}});
+    driver.receive(&response(&init, result)).unwrap();
+    assert!(driver.supports_steering());
+    let open = driver.open("/work", None).unwrap();
+    driver
+        .receive(&response(&open, json!({"sessionId":"s"})))
+        .unwrap();
+    assert!(matches!(driver.steer("too early"), Err(AcpError::Phase(_))));
+    let prompt = driver.prompt("first").unwrap();
+    let (first_id, first) = driver.steer("focus on the tests").unwrap();
+    assert_eq!(
+        first.frame,
+        json!({
+            "jsonrpc":"2.0", "id":first_id, "method":"_session/steering",
+            "params":{"sessionId":"s","prompt":[{"type":"text","text":"focus on the tests"}],
+                      "_meta":{"steering":{"idleBehavior":"promptRequired"}}}
+        })
+    );
+    let (second_id, second) = driver.steer("stop after the unit test").unwrap();
+    let (third_id, _) = driver.steer("one more detail").unwrap();
+    let checkpoint = serde_json::to_string(&driver).unwrap();
+    assert!(!checkpoint.contains("focus on the tests"));
+    let mut restored = serde_json::from_str::<AcpDriver>(&checkpoint).unwrap();
+    for d in [&mut driver, &mut restored] {
+        let rejected = bytes(
+            json!({"jsonrpc":"2.0","id":third_id,"error":{"code":-32602,"message":"invalid input"}}),
+        );
+        assert_eq!(
+            d.receive(&rejected).unwrap().facts,
+            [AcpFact::SteeringRejected {
+                request_id: third_id,
+                reason: "invalid input (-32602)".into()
+            }]
+        );
+        assert_eq!(
+            d.receive(&response(&first, json!({"outcome":"injected"})))
+                .unwrap()
+                .facts,
+            [AcpFact::SteeringAccepted {
+                request_id: first_id
+            }]
+        );
+        assert!(d.cancel().is_ok());
+        assert!(matches!(d.steer("too late"), Err(AcpError::Phase(_))));
+        assert!(matches!(
+            d.receive(&response(&prompt, json!({"stopReason":"cancelled"})))
+                .unwrap()
+                .facts
+                .as_slice(),
+            [AcpFact::PromptEnded { .. }]
+        ));
+        assert!(matches!(d.prompt("next"), Err(AcpError::Phase(_))));
+        assert!(
+            matches!(d.receive(&response(&second, json!({"outcome":"promptRequired","reason":"noRunningTurn"}))).unwrap().facts.as_slice(),
+            [AcpFact::SteeringRejected {request_id, ..}] if *request_id == second_id)
+        );
+        assert!(!d.has_pending_steers());
+        d.prompt("next").unwrap();
+    }
+    assert_eq!(driver, restored);
+}

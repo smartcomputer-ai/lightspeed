@@ -1935,29 +1935,15 @@ How an imported batch contributes to assistant messages in the transcript.
 """
 
 
+ExternalOptionValue: TypeAlias = str | bool
+
+
+ExternalSessionConfigKind: TypeAlias = Literal['external']
+
+
 ExternalTranscriptItemKindView: TypeAlias = Literal[
     'assistant', 'reasoning', 'toolCall', 'toolResult'
 ]
-
-
-class ExternalTranscriptItemView(TypedDict):
-    """
-    A semantic item committed by an external agent. References address the complete content.
-    """
-
-    durationMs: NotRequired[int | None]
-    """
-    Elapsed milliseconds reported by the agent or measured between daemon observations of tool progress and completion.
-    """
-    itemId: str
-    kind: ExternalTranscriptItemKindView
-    nativeId: NotRequired[str | None]
-    nativeRef: NotRequired[str | None]
-    status: NotRequired[str | None]
-    text: NotRequired[str | None]
-    textRef: NotRequired[str | None]
-    textTruncated: bool
-    title: NotRequired[str | None]
 
 
 class GitHubInstallationView(TypedDict):
@@ -2787,6 +2773,34 @@ class SessionCloseParams(TypedDict):
     sessionId: str
 
 
+class SessionConfigChoice(TypedDict):
+    description: NotRequired[str | None]
+    name: str
+    value: str
+
+
+class SessionConfigOptionBoolean(TypedDict):
+    category: NotRequired[str | None]
+    currentValue: bool
+    description: NotRequired[str | None]
+    id: str
+    name: str
+    type: Literal['boolean']
+
+
+class SessionConfigOptionsParams(TypedDict):
+    sessionId: str
+
+
+class SessionConfigSelectEntry1(TypedDict):
+    group: str
+    name: str
+    options: list[SessionConfigChoice]
+
+
+SessionConfigSelectEntry: TypeAlias = SessionConfigChoice | SessionConfigSelectEntry1
+
+
 class SessionDeleteParams(TypedDict):
     cascade: NotRequired[bool]
     """
@@ -2881,11 +2895,6 @@ class SessionEnvironmentDeactivateParams(TypedDict):
 SessionEventDirection: TypeAlias = Literal['forward', 'backward']
 
 
-class SessionEventKindViewExternalTranscriptItemCommitted(TypedDict):
-    item: ExternalTranscriptItemView
-    type: Literal['externalTranscriptItemCommitted']
-
-
 class SessionEventKindViewExternalSessionOpened(TypedDict):
     """
     A supervised harness started a session on an environment.
@@ -2933,6 +2942,7 @@ class SessionEventKindViewExternalInstanceLost(TypedDict):
 class SessionEventKindViewExternalCapabilitiesNegotiated(TypedDict):
     instanceId: str
     loadSession: bool
+    supportsSteering: NotRequired[bool]
     type: Literal['externalCapabilitiesNegotiated']
 
 
@@ -5479,6 +5489,38 @@ class EnvironmentView(TypedDict):
     updatedAtMs: int
 
 
+class ExternalSessionConfig(TypedDict):
+    options: dict[str, ExternalOptionValue]
+    """
+    Explicit overrides. Omitted IDs follow the harness's settings.
+    """
+    type: ExternalSessionConfigKind
+
+
+class ExternalTranscriptItemView(TypedDict):
+    """
+    A semantic item committed by an external agent. References address the complete content.
+    """
+
+    display: NotRequired[ToolCallDisplayView | None]
+    """
+    Activity label and category projected from the agent's tool metadata.
+    """
+    durationMs: NotRequired[int | None]
+    """
+    Elapsed milliseconds reported by the agent or measured between daemon observations of tool progress and completion.
+    """
+    itemId: str
+    kind: ExternalTranscriptItemKindView
+    nativeId: NotRequired[str | None]
+    nativeRef: NotRequired[str | None]
+    status: NotRequired[str | None]
+    text: NotRequired[str | None]
+    textRef: NotRequired[str | None]
+    textTruncated: bool
+    title: NotRequired[str | None]
+
+
 class GenerationConfig(TypedDict):
     """
     Turn-shaping defaults applied to every LLM generation. Per-run overrides
@@ -5807,7 +5849,8 @@ class RunSteerParams(TypedDict):
     at the next turn boundary of the run; it does not interrupt the
     in-flight turn or wake a parked run. If the run fails before that
     boundary, the input still enters context and the next run sees it as
-    history. Cancelling the run drops it.
+    history. Cancelling the run drops it. External agents that advertise
+    steering accept user text and acknowledge injection into the active prompt.
     """
     runId: str
     """
@@ -5844,6 +5887,33 @@ class SessionCloseResponse(TypedDict):
     session: SessionMutationView
 
 
+class SessionConfigOptionSelect(TypedDict):
+    category: NotRequired[str | None]
+    currentValue: str
+    description: NotRequired[str | None]
+    id: str
+    name: str
+    options: list[SessionConfigSelectEntry]
+    type: Literal['select']
+
+
+SessionConfigOption: TypeAlias = SessionConfigOptionSelect | SessionConfigOptionBoolean
+
+
+class SessionConfigOptionsResponse(TypedDict):
+    config: ExternalSessionConfig
+    configRevision: int
+    options: list[SessionConfigOption]
+    """
+    Settings advertised by this harness session, in its preferred order.
+    """
+    requiresConfirmation: NotRequired[bool]
+    """
+    A previous write may have changed the harness before it failed. Save
+    the desired configuration successfully before starting another run.
+    """
+
+
 class SessionConfigPutResponse(TypedDict):
     session: SessionMutationView
 
@@ -5863,6 +5933,11 @@ class SessionDraftItemView(TypedDict):
     """
     text: str
     turnId: NotRequired[str | None]
+
+
+class SessionEventKindViewExternalTranscriptItemCommitted(TypedDict):
+    item: ExternalTranscriptItemView
+    type: Literal['externalTranscriptItemCommitted']
 
 
 class SessionEventKindViewTurnGenerationCompleted(TypedDict):
@@ -6966,15 +7041,23 @@ class SessionConfig(TypedDict):
     """
 
 
+SessionConfigDocument: TypeAlias = ExternalSessionConfig | SessionConfig
+"""
+A session's configuration. The Lightspeed engine uses its existing sparse
+document. An external engine stores selected values by the harness's option ID.
+"""
+
+
 class SessionConfigPutParams(TypedDict):
     """
-    Replace the session config with a complete document. Anything omitted
-    from the document reverts to defaults; an absent feature is revoked.
-    Requires an idle session; putting an identical document is a no-op that
-    leaves the revision untouched.
+    Replace the configuration of an idle session. For core sessions, an
+    absent feature is revoked and an omitted model preserves the current model.
+    For external sessions, removing an option releases the override. The harness
+    determines its effective value and can retain its current setting.
+    Putting an identical document leaves the revision untouched.
     """
 
-    config: SessionConfig
+    config: SessionConfigDocument
     expectedConfigRevision: NotRequired[int | None]
     """
     Checked against the session's current config revision when present;
@@ -7257,6 +7340,10 @@ class SessionSummaryView(TypedDict):
     executionFailure: NotRequired[SessionExecutionFailureView | None]
     """
     Last observed stopped workflow execution, cleared on recovery.
+    """
+    externalAgentId: NotRequired[str | None]
+    """
+    Environment-defined agent ID selected when an external session opened.
     """
     id: str
     lastMessageAtMs: NotRequired[int | None]
@@ -7615,7 +7702,11 @@ class SessionStartParams(TypedDict):
     Audience of the new session, set atomically with its creation. Absent
     means unshared until `session/share`; a retry keeps the original.
     """
-    config: NotRequired[SessionConfig | None]
+    config: NotRequired[SessionConfigDocument | None]
+    """
+    Must match the selected engine. External overrides are stored at creation
+    and applied when the harness conversation runs.
+    """
     deleteAfterCloseMs: NotRequired[int | None]
     """
     Root-owned automatic soft deletion measured from close. Absent inherits a
@@ -7678,11 +7769,11 @@ class SessionView(TypedDict):
     an approval. Lists carry the same value.
     """
     closedAtMs: NotRequired[int | None]
-    config: NotRequired[SessionConfig | None]
+    config: NotRequired[SessionConfigDocument | None]
     """
-    The stored sparse config document, exactly as last put (model and
-    feature versions materialized at admission). Effective tool reality
-    is visible via `active_tools`.
+    The stored sparse config document. Core sessions materialize the model
+    and feature versions at admission. External sessions carry only explicit
+    overrides. Discover their effective values with `session/config/options`.
     """
     configRevision: int
     createdAtMs: int
@@ -7720,6 +7811,11 @@ class SessionView(TypedDict):
     """
     retention: SessionRetentionView
     runs: NotRequired[list[RunSummaryView]]
+    supportsSteering: NotRequired[bool]
+    """
+    Whether this engine can inject user input into its active run. External
+    sessions acquire this capability when the current agent negotiates it.
+    """
     updatedAtMs: int
 
 

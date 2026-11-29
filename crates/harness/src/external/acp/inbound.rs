@@ -2,7 +2,6 @@
 //! control semantics; the original payload remains available to readers.
 
 use super::*;
-use std::collections::BTreeSet;
 
 fn invalid(reason: &str) -> AcpError {
     AcpError::Frame(reason.to_owned())
@@ -44,7 +43,8 @@ impl AcpDriver {
         let mut transition = AcpTransition::default();
         if method == "session/update" {
             let session = text(params, "sessionId")?;
-            text(&params["update"], "sessionUpdate")?;
+            let update = &params["update"];
+            let kind = text(update, "sessionUpdate")?;
             // Agents may announce commands before session/new replies.
             // Any early updates and the eventual response must agree.
             match self.session_id() {
@@ -53,6 +53,13 @@ impl AcpDriver {
                     self.session_id = Some(session.to_owned());
                 }
                 _ => return Err(invalid("update for an unbound session")),
+            }
+            if kind == "config_option_update" {
+                self.config_options = Some(config_options::supported_options(
+                    update["configOptions"]
+                        .as_array()
+                        .ok_or_else(|| invalid("configOptions"))?,
+                ));
             }
             transition.facts.push(AcpFact::Update {
                 replay: matches!(self.phase, Phase::Loading(_)),
@@ -146,11 +153,28 @@ impl AcpDriver {
     }
 
     fn response(&mut self, frame: &Value) -> Result<AcpTransition, AcpError> {
+        let error = if let Some(error) = frame.get("error") {
+            if frame.get("result").is_some() {
+                return Err(invalid("response has both result and error"));
+            }
+            let code = error["code"]
+                .as_i64()
+                .ok_or_else(|| invalid("error.code"))?;
+            Some((code, text(error, "message")?))
+        } else {
+            None
+        };
+        if let Some(id) = frame["id"].as_u64()
+            && self.pending_steers.contains(&id)
+        {
+            return self.steering_response(id, &frame["result"], error);
+        }
         let (id, method) = match self.phase {
             Phase::Initializing(id) => (id, "initialize"),
             Phase::Authenticating(id) => (id, "authenticate"),
             Phase::Opening(id) => (id, "session/new"),
             Phase::Loading(id) => (id, "session/load"),
+            Phase::SettingConfig(id) => (id, "session/set_config_option"),
             Phase::Prompting { id, .. } => (id, "session/prompt"),
             _ => return Err(invalid("response without an outstanding request")),
         };
@@ -158,16 +182,10 @@ impl AcpDriver {
             return Err(invalid("unmatched response id"));
         }
         let mut transition = AcpTransition::default();
-        if let Some(error) = frame.get("error") {
-            if frame.get("result").is_some() {
-                return Err(invalid("response has both result and error"));
-            }
-            let code = error["code"]
-                .as_i64()
-                .ok_or_else(|| invalid("error.code"))?;
-            let message = text(error, "message")?.to_owned();
+        if let Some((code, message)) = error {
             self.phase = match self.phase {
                 Phase::Initializing(_) => Phase::Interrupted,
+                Phase::SettingConfig(_) => Phase::Ready,
                 Phase::Prompting { .. } => {
                     self.expire_permissions(&mut transition)?;
                     Phase::Ready
@@ -180,7 +198,7 @@ impl AcpDriver {
             transition.facts.push(AcpFact::RequestFailed {
                 method: method.to_owned(),
                 code,
-                message,
+                message: message.to_owned(),
             });
             return Ok(transition);
         }
@@ -210,6 +228,7 @@ impl AcpDriver {
                 };
                 self.phase = Phase::Initialized;
                 self.load_session = load_session;
+                self.supports_steering = steering::supports_active_turn_steering(result);
                 self.auth_methods = auth_methods.clone();
                 AcpFact::Initialized {
                     load_session,
@@ -232,12 +251,24 @@ impl AcpDriver {
                 if self.session_id().is_some_and(|known| known != session_id) {
                     return Err(invalid("bound session differs from journal updates"));
                 }
+                if let Some(options) = result["configOptions"].as_array() {
+                    self.config_options = Some(config_options::supported_options(options));
+                }
                 self.session_id = Some(session_id.clone());
                 self.phase = Phase::Ready;
                 AcpFact::ConversationBound {
                     session_id,
                     restored,
                 }
+            }
+            Phase::SettingConfig(_) => {
+                self.config_options = Some(config_options::supported_options(
+                    result["configOptions"]
+                        .as_array()
+                        .ok_or_else(|| invalid("setter response missing configOptions"))?,
+                ));
+                self.phase = Phase::Ready;
+                AcpFact::ConfigOptionSet
             }
             Phase::Prompting { .. } => {
                 let stop_reason = text(result, "stopReason")?.to_owned();

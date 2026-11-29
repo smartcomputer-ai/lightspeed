@@ -73,13 +73,16 @@ async fn temporal_live_anthropic_run_learns_capacity_and_switches_models() -> an
                 metadata: Default::default(),
                 session_id: Some(session_id.as_str().to_owned()),
                 display_name: None,
-                config: Some(SessionConfig {
-                    model: Some(session_model(
-                        &env::var("ANTHROPIC_LIVE_MODEL")
-                            .unwrap_or_else(|_| "claude-opus-5".to_owned()),
-                    )),
-                    ..SessionConfig::default()
-                }),
+                config: Some(
+                    SessionConfig {
+                        model: Some(session_model(
+                            &env::var("ANTHROPIC_LIVE_MODEL")
+                                .unwrap_or_else(|_| "claude-opus-5".to_owned()),
+                        )),
+                        ..SessionConfig::default()
+                    }
+                    .into(),
+                ),
                 profile: None,
                 delete_after_close_ms: None,
                 integration: None,

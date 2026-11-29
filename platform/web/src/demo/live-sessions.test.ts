@@ -40,8 +40,14 @@ it("discovers an environment agent, starts it, and retains its reply on reopen",
   const started = await post("/sessions", { engine });
   expect(started.status).toBe(200);
   const session = await started.json();
-  expect(session).toMatchObject({ engine: "external", config: null, activeEnvironmentId: environment.environmentId });
+  const config = { type: "external", options: {} };
+  expect(session).toMatchObject({ engine: "external", config, activeEnvironmentId: environment.environmentId });
+  const listed = await (await app.request(base + "/sessions")).json();
+  expect(listed.sessions).toContainEqual(expect.objectContaining({
+    id: session.id, engine: "external", externalAgentId: "echo",
+  }));
   const path = `/sessions/${session.id}`;
+  expect(await (await post(path + "/config/options", {})).json()).toEqual({ config, configRevision: 0, options: [], requiresConfirmation: false });
   const sent = await post(path + "/messages", { text: "canary", submissionId: "first" });
   expect(sent.status).toBe(200);
   const { run } = await sent.json();

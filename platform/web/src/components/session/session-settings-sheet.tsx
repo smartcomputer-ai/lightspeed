@@ -15,6 +15,7 @@ import {
   sameMetadata,
   type MetadataRow,
 } from "@/components/session/metadata-editor";
+import { ExternalAgentSettings } from "./external-agent-settings";
 import { SetupEditorSection } from "@/components/session/setup-editor-section";
 import {
   normalizeSessionConfig,
@@ -68,26 +69,41 @@ export function SessionSettingsDialog({
   const canConfigure = useActionPermissions(universeId).can("configureSession");
   const integration = session?.integration;
   const controlled = session?.lifecycleControlled === true;
+  const external = session?.engine === "external";
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="h-[min(92dvh,900px)] grid-rows-[auto_minmax(0,1fr)_auto] gap-0 p-0 sm:max-w-5xl">
+      <DialogContent className={external
+        ? "max-h-[92dvh] grid-rows-[auto_minmax(0,1fr)] gap-0 p-0 sm:max-w-xl"
+        : "h-[min(92dvh,900px)] grid-rows-[auto_minmax(0,1fr)_auto] gap-0 p-0 sm:max-w-5xl"}>
         <DialogHeader className="border-b p-6 pr-14">
           <DialogTitle>Session settings</DialogTitle>
           <DialogDescription>
-            {!canConfigure ? "View this session’s configuration. Operator permission is required to change it." : controlled
-              ? `Edit configuration directly. Lifecycle and chat delivery remain managed by ${controlledSessionOwnerLabel(integration)}.`
-              : "Edit this live session directly, then apply the setup in one operation."}
+            {!canConfigure ? "View this session’s configuration. Operator permission is required to change it." : external
+              ? "Changes are saved immediately and apply to future runs in this session."
+              : controlled
+                ? `Edit configuration directly. Lifecycle and chat delivery remain managed by ${controlledSessionOwnerLabel(integration)}.`
+                : "Edit this live session directly, then apply the setup in one operation."}
           </DialogDescription>
         </DialogHeader>
-        <LiveSessionSetup
-          universeId={universeId}
-          sessionId={sessionId}
-          session={session}
-          runActive={runActive}
-          enabled={open}
-          onApplied={() => onOpenChange(false)}
-        />
+        {external ? (
+          open && <ExternalAgentSettings
+            key={session.id}
+            universeId={universeId}
+            session={session}
+            runActive={runActive}
+            canConfigure={canConfigure}
+          />
+        ) : (
+          <LiveSessionSetup
+            universeId={universeId}
+            sessionId={sessionId}
+            session={session}
+            runActive={runActive}
+            enabled={open}
+            onApplied={() => onOpenChange(false)}
+          />
+        )}
       </DialogContent>
     </Dialog>
   );

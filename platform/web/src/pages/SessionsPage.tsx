@@ -124,6 +124,7 @@ import type { RunView } from "@lightspeed-ai/sdk";
 import { postUntilAccepted } from "@/lib/sessions/held-request";
 import { queuedMessage, queuedRecoverySubmissionId, readQueuedRecovery, steeringWasNotSubmitted, storeQueuedRecovery, type QueuedMessageRecovery } from "@/lib/sessions/queued-message";
 import { useSessionConfigEditorOptions } from "@/lib/sessions/editor-options";
+import { externalAgentSettingsIdle } from "@/lib/sessions/external-agent-settings";
 import { controlledSessionBotId, controlledSessionOwnerLabel } from "@/lib/sessions/lifecycle-controller";
 import {
   resourceFeatureDisableReasons,
@@ -1035,7 +1036,9 @@ function NewSessionDialog({
   const permissions = useActionPermissions(universeId);
   const canSetRetention = permissions.can("setSessionRetention");
   const canConfigure = permissions.can("configureSession");
-  const canStartAgent = permissions.can("createSession") && canConfigure && permissions.can("useResource");
+  const externalSessionsEnabled = useFeature("externalSessions");
+  const canStartAgent = externalSessionsEnabled && canConfigure
+    && permissions.can("createSession") && permissions.can("useResource");
   const [engine, setEngine] = useState<"core" | "external">("core");
   const external = canStartAgent && engine === "external";
   const [displayName, setDisplayName] = useState("");
@@ -1492,7 +1495,6 @@ export function SessionDetail({
   sessionHref?: (sessionId: string) => string;
 }) {
   const dictation = useDictationAvailability(universeId);
-  const modelDiscovery = useModelDiscovery(universeId);
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const session = useQuery({
@@ -1540,7 +1542,11 @@ export function SessionDetail({
   const mayDelete = useSessionDeletePermission(universeId);
   const canControl = permissions.can("controlSession");
   const coreSession = session.data?.engine !== "external";
-  const canConfigure = coreSession && permissions.can("configureSession");
+  const coreConfigAvailable = Boolean(session.data) && coreSession;
+  const modelDiscovery = useModelDiscovery(universeId, coreConfigAvailable);
+  const canViewSettings = Boolean(session.data) && permissions.can("read");
+  const canConfigure = canViewSettings && permissions.can("configureSession");
+  const canConfigureCore = coreSession && canConfigure;
   const canStop = permissions.can("stopSession");
   const canClose = mayClose(session.data?.access);
   const canDelete = mayDelete(session.data?.access);
@@ -1628,7 +1634,8 @@ export function SessionDetail({
     null;
   const runActive = runInProgress(tail.transcript) || resolvedPending.length > 0;
   const stopping = stoppingRunId !== null && steerTargetRunId === stoppingRunId;
-  const canSteer = coreSession && canControl && steerTargetRunId !== null && !(activeRun?.cancelling ?? false) && !stopping;
+  const supportsSteering = coreSession || session.data?.supportsSteering === true;
+  const canSteer = supportsSteering && canControl && steerTargetRunId !== null && !(activeRun?.cancelling ?? false) && !stopping;
   const queuedItems: QueuedRunItem[] = [
     ...submissionView.queuedRuns.map((run) => {
       const sent = resolvedPending.find((message) => message.runId === run.runId);
@@ -1689,7 +1696,7 @@ export function SessionDetail({
     lineage,
     lineageHref: sessionHref ?? ((target: string) => `/u/${handle}/sessions/${target}`),
     resources: resourcesShown
-      ? sessionResourceItems({ resources, handle, universeId, onConfigure: !embedded && canConfigure ? () => setSettingsOpen(true) : undefined })
+      ? sessionResourceItems({ resources, handle, universeId, onConfigure: !embedded && canConfigureCore ? () => setSettingsOpen(true) : undefined })
       : [],
   }) : [];
   const showStrip = SHOW_META_STRIP && meta.length > 0 && (resourcesShown || hasLineage(lineage));
@@ -1770,7 +1777,7 @@ export function SessionDetail({
             text,
             submissionId,
             ...(message.attachments.length ? { attachments: message.attachments.map(wireAttachment) } : {}),
-            ...(canConfigure && message.options ? { options: message.options } : {}),
+            ...(canConfigureCore && message.options ? { options: message.options } : {}),
           },
         ),
         () => currentScope.current === submissionScope,
@@ -1831,7 +1838,7 @@ export function SessionDetail({
   /// The composer's model choice becomes the session default. Config
   /// replacement needs an idle session and the revision last read.
   const saveModelDefault = async (config: Record<string, unknown>) => {
-    if (!canConfigure) return;
+    if (!canConfigureCore) return;
     const current = session.data;
     if (!current) return;
     const updated = await api<SessionView>(
@@ -2103,14 +2110,14 @@ export function SessionDetail({
 
   return (
     <>
-      <ProviderReadinessBanner universeId={universeId} handle={handle} model={modelFromConfig(session.data?.config)} enabled={Boolean(session.data)} />
+      <ProviderReadinessBanner universeId={universeId} handle={handle} model={modelFromConfig(session.data?.config)} enabled={coreConfigAvailable} />
       {session.data?.executionFailure && (
         <div role="alert" className="flex items-center gap-3 border-b bg-destructive/10 px-4 py-2 text-sm text-destructive">
           <span className="min-w-0 flex-1">
             {EXECUTION_FAILURE_TEXT[session.data.executionFailure]} Its history is intact, but nothing is running and new messages will fail.
             {restartSession.error && ` Restart failed: ${restartSession.error.message}`}
           </span>
-          {canConfigure && (
+          {canConfigureCore && (
             <Button
               size="sm"
               variant="outline"
@@ -2161,7 +2168,7 @@ export function SessionDetail({
               sessionId={sessionId}
               metadata={session.data?.metadata}
               open={owningBotHref ? { label: "Open in bot", href: owningBotHref, icon: <BotIcon /> } : undefined}
-              onSettings={coreSession && permissions.can("read") ? () => setSettingsOpen(true) : undefined}
+              onSettings={canViewSettings ? () => setSettingsOpen(true) : undefined}
               onCompact={coreSession && canControl && session.data && !closed ? compaction.compact : undefined}
               compactionLabel={compaction.label}
               onShare={canShare ? () => setShareOpen(true) : undefined}
@@ -2347,7 +2354,7 @@ export function SessionDetail({
         <QueuedRunsBar
           items={queuedItems}
           onCancel={canStop ? (runId) => void cancelQueued(runId) : undefined}
-          onSteer={canControl && canStop && (!controlledGate || directInput) ? (runId) => void steerQueued(runId) : undefined}
+          onSteer={supportsSteering && canControl && canStop && (!controlledGate || directInput) ? (runId) => void steerQueued(runId) : undefined}
           canSteer={canSteer && steeringQueued === null}
         />
       )}
@@ -2376,6 +2383,7 @@ export function SessionDetail({
         draftKey={sessionDraftKey(universeId, sessionId)}
         runActive={runActive}
         canSteer={canSteer}
+        steeringUnavailableReason={supportsSteering ? undefined : "This agent hasn’t advertised support for steering an active run."}
         stopping={stopping}
         canStop={canStop && !closed}
         disabled={!canControl || closed || (controlledGate && !directInput)}
@@ -2406,10 +2414,14 @@ export function SessionDetail({
           </div>
         ) : undefined}
         attachments={coreSession ? { universeId, apiKind: modelFromConfig(session.data?.config)?.apiKind } : undefined}
-        model={canConfigure && session.data?.config ? {
+        externalSettings={session.data?.engine === "external" && !closed && canConfigure ? {
+          universeId, sessionId, idle: externalAgentSettingsIdle(session.data, runActive),
+          onOpenSettings: () => setSettingsOpen(true),
+        } : undefined}
+        model={canConfigureCore && session.data?.config ? {
           config: session.data.config,
           models: modelDiscovery.data?.models,
-          canSaveDefault: canConfigure && !closed,
+          canSaveDefault: !closed,
           onSaveDefault: saveModelDefault,
         } : undefined}
         error={sendError}
@@ -2417,7 +2429,7 @@ export function SessionDetail({
         onSend={(message, mode) => void send(message, mode)}
         onStop={() => void stop()}
       />
-      {!embedded && permissions.can("read") && (
+      {canViewSettings && (!embedded || !coreSession) && (
         <SessionSettingsDialog
           universeId={universeId}
           sessionId={sessionId}

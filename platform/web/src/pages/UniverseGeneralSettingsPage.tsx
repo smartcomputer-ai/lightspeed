@@ -79,9 +79,6 @@ export function UniverseGeneralSettingsPage() {
   );
 }
 
-/// What this universe offers its members. A switched-off feature is hidden
-/// and its requests are refused; the runtime is not told, so what already
-/// runs keeps running.
 function FeaturesCard({ universe }: { universe: Universe }) {
   const queryClient = useQueryClient();
   const change = useMutation({
@@ -94,8 +91,8 @@ function FeaturesCard({ universe }: { universe: Universe }) {
       <CardHeader>
         <CardTitle>Features</CardTitle>
         <CardDescription>
-          A feature that is off is hidden and unavailable to everyone in this
-          universe. Running bots continue until they are paused or closed.
+          These settings apply to everyone in this universe. Running bots
+          continue until they are paused or closed.
         </CardDescription>
       </CardHeader>
       <CardContent className="grid gap-4">
@@ -119,7 +116,7 @@ function FeaturesCard({ universe }: { universe: Universe }) {
               </div>
               <Switch
                 id={id}
-                checked={universe.features[key]}
+                checked={universe.features[key] ?? feature.default}
                 disabled={missing.length > 0 || change.isPending}
                 onCheckedChange={(checked) => change.mutate({ [key]: checked })}
               />

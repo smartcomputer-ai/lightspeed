@@ -315,10 +315,66 @@ async fn catalog_replays_pending_interactions_queued_cancellation_and_interrupte
     assert_eq!(catalog.lifecycle_status, SessionLifecycleStatus::Closed);
     assert_eq!(catalog.activity, SessionActivity::Idle);
     assert_eq!(catalog.summary, replay.summary);
+    assert_eq!(catalog.summary.external_agent_id.as_deref(), Some("peer"));
     assert_eq!(catalog.summary.latest_external_run_id, Some(2));
     assert_eq!(catalog.summary.active_external_run_id, None);
     assert_eq!(
         catalog.summary.last_run.unwrap().status,
         LastRunStatus::Interrupted
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stored_summary_follows_external_config_replacements_and_clears() {
+    let store = InMemorySessionStore::new();
+    let original = store
+        .create_session_with_engine(create("external-settings"), SessionEngine::External)
+        .await
+        .unwrap();
+    assert!(original.summary.external_config.is_none());
+    let options: std::collections::BTreeMap<_, _> = [
+        (
+            "agent/model".into(),
+            acp::ConfigValue::String("fast".into()),
+        ),
+        ("stream".into(), acp::ConfigValue::Boolean(false)),
+    ]
+    .into();
+    let mut head = None;
+    let mut replay = original.clone();
+    for (revision, expected) in [(1, options), (2, Default::default())] {
+        let mut events = vec![];
+        if head.is_none() {
+            events.push(opened().uncommitted(1).unwrap());
+        }
+        events.push(
+            ExternalEvent::ConfigChanged {
+                revision,
+                options: expected.clone(),
+            }
+            .uncommitted(revision + 1)
+            .unwrap(),
+        );
+        let committed = store
+            .append(AppendSessionEvents {
+                session_id: original.session_id.clone(),
+                expected_head: head,
+                events,
+            })
+            .await
+            .unwrap();
+        for entry in &committed.entries {
+            project_summary(&mut replay, entry, |_| None);
+        }
+        let record = store
+            .load_session(&original.session_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let config = record.summary.external_config.as_ref().unwrap();
+        assert_eq!(config.revision, revision);
+        assert_eq!(config.options, expected);
+        assert_eq!(replay.summary, record.summary);
+        head = record.head;
+    }
 }

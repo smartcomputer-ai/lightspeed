@@ -5,6 +5,10 @@ use super::*;
 pub struct SessionView {
     #[serde(default)]
     pub engine: SessionEngine,
+    /// Whether this engine can inject user input into its active run. External
+    /// sessions acquire this capability when the current agent negotiates it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_steering: bool,
     pub id: SessionId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
@@ -32,11 +36,11 @@ pub struct SessionView {
     /// True only when the session's integration names a lifecycle controller.
     pub lifecycle_controlled: bool,
     pub config_revision: u64,
-    /// The stored sparse config document, exactly as last put (model and
-    /// feature versions materialized at admission). Effective tool reality
-    /// is visible via `active_tools`.
+    /// The stored sparse config document. Core sessions materialize the model
+    /// and feature versions at admission. External sessions carry only explicit
+    /// overrides. Discover their effective values with `session/config/options`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub config: Option<SessionConfig>,
+    pub config: Option<SessionConfigDocument>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
     #[serde(default)]

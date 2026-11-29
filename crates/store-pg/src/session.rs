@@ -53,8 +53,30 @@ const SESSION_COLUMNS: &str = r#"
     updated_at_ms
 "#;
 
-/// Persistent display projection; an absent row has the empty, idle defaults.
-const SESSION_SUMMARY: &str = "(SELECT to_jsonb(ss) FROM session_summary ss WHERE ss.universe_id = sessions.universe_id AND ss.session_id = sessions.session_id) AS summary_row";
+// Older external projections predate the agent ID. Their immutable opening
+// event is always at seq 1, so the fallback is a single primary-key lookup.
+// Use the same projection in list/watch, individual reads and locked updates.
+macro_rules! summary_row {
+    ($external:literal) => {
+        concat!(
+            "CASE WHEN ",
+            $external,
+            " AND NOT (ss.summary_json ? 'external_agent_id')
+             THEN jsonb_set(to_jsonb(ss), '{summary_json,external_agent_id}', COALESCE((
+                 SELECT e.entry_json #> '{event,payload,agent_id}' FROM session_events e
+                 WHERE e.universe_id=ss.universe_id AND e.session_id=ss.session_id
+                   AND e.seq=1 AND e.event_kind='lightspeed.external.session.opened'
+             ), 'null'::jsonb))
+             ELSE to_jsonb(ss) END"
+        )
+    };
+}
+const CATALOG_SUMMARY: &str = summary_row!("s.engine='external'");
+const SESSION_SUMMARY: &str = concat!(
+    "(SELECT ",
+    summary_row!("sessions.engine='external'"),
+    " FROM session_summary ss WHERE ss.universe_id=sessions.universe_id AND ss.session_id=sessions.session_id) AS summary_row"
+);
 const NO_SUMMARY: &str = "NULL::jsonb AS summary_row";
 
 impl PgStore {
@@ -409,7 +431,7 @@ impl PgStore {
             .join(", ");
         let access = crate::access::session_summary_columns();
         let root = crate::access::SESSION_ROOT_JOIN;
-        let query = format!("SELECT {columns}, to_jsonb(ss) AS summary_row, {access}
+        let query = format!("SELECT {columns}, {CATALOG_SUMMARY} AS summary_row, {access}
             FROM sessions s
             LEFT JOIN session_summary ss ON ss.universe_id=s.universe_id AND ss.session_id=s.session_id
             {root}
@@ -499,7 +521,7 @@ impl PgStore {
             .join(", ");
         let query = format!(
             r#"
-            SELECT {session_columns}, to_jsonb(ss) AS summary_row, {summary_columns}
+            SELECT {session_columns}, {CATALOG_SUMMARY} AS summary_row, {summary_columns}
             FROM sessions s
             LEFT JOIN session_summary ss ON ss.universe_id = s.universe_id AND ss.session_id = s.session_id
             {root_join}
@@ -1614,23 +1636,38 @@ impl SessionStore for PgStore {
         rows.iter().map(session_entry_from_row).collect()
     }
 
-    async fn external_run_submission(
+    async fn external_submission_event(
         &self,
         session_id: &SessionId,
         submission_id: &harness::SubmissionId,
+        steer_run: Option<harness::RunId>,
     ) -> Result<Option<StoredSessionEntry>, SessionStoreError> {
         self.load_session_required(session_id).await?;
-        let row = sqlx::query(
-            "SELECT entry_json FROM session_events WHERE universe_id=$1 AND session_id=$2
-            AND event_kind='lightspeed.external.run.accepted'
-            AND entry_json #>> '{event,payload,submission_id}' = $3 ORDER BY seq LIMIT 1",
-        )
-        .bind(self.config.universe_id)
-        .bind(session_id.as_str())
-        .bind(submission_id.as_str())
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|error| session_sql_error("find external run by submission", error))?;
+        let query = if let Some(run) = steer_run {
+            sqlx::query(
+                "SELECT entry_json FROM session_events WHERE universe_id=$1 AND session_id=$2
+                 AND event_kind='lightspeed.external.run.steering_accepted'
+                 AND entry_json #>> '{event,payload,submission_id}' = $3
+                 AND entry_json #>> '{joins,run_id}' = $4 ORDER BY seq LIMIT 1",
+            )
+            .bind(self.config.universe_id)
+            .bind(session_id.as_str())
+            .bind(submission_id.as_str())
+            .bind(run.as_u64().to_string())
+        } else {
+            sqlx::query(
+                "SELECT entry_json FROM session_events WHERE universe_id=$1 AND session_id=$2
+                 AND event_kind='lightspeed.external.run.accepted'
+                 AND entry_json #>> '{event,payload,submission_id}' = $3 ORDER BY seq LIMIT 1",
+            )
+            .bind(self.config.universe_id)
+            .bind(session_id.as_str())
+            .bind(submission_id.as_str())
+        };
+        let row = query
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|error| session_sql_error("find external submission", error))?;
         row.as_ref().map(session_entry_from_row).transpose()
     }
 
@@ -2184,11 +2221,14 @@ async fn load_summary_in_tx(
     universe_id: Uuid,
     record: &mut SessionRecord,
 ) -> Result<(), SessionStoreError> {
-    let value = sqlx::query_scalar(
-        "SELECT to_jsonb(ss) FROM session_summary ss WHERE universe_id=$1 AND session_id=$2",
-    )
+    let value = sqlx::query_scalar(concat!(
+        "SELECT ",
+        summary_row!("$3::boolean"),
+        " FROM session_summary ss WHERE universe_id=$1 AND session_id=$2"
+    ))
     .bind(universe_id)
     .bind(record.session_id.as_str())
+    .bind(record.engine == SessionEngine::External)
     .fetch_optional(&mut **tx)
     .await
     .map_err(|error| session_sql_error("load locked session summary", error))?;

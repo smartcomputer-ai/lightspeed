@@ -226,7 +226,7 @@ async fn killed_code_worker_recovers_on_another_process_without_replaying_javasc
                     code_mode: Some(api::CodeModeFeature { timeout_ms: 90_000, ..Default::default() }),
                     timers: Some(api::TimersFeature { version: api::CURRENT_FEATURE_VERSION }),
                     ..Default::default()
-                }), ..Default::default() }),
+                }), ..Default::default() }.into()),
                 integration: None,
             }).await?;
             let result = async {

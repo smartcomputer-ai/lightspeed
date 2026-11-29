@@ -4,9 +4,15 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use thiserror::Error;
 
+mod config_options;
 mod inbound;
+mod steering;
+pub use config_options::{
+    ConfigControl, ConfigOption, ConfigValue, MAX_CONFIG_BYTES, SelectChoice, SelectEntry,
+};
 mod projection;
 pub use projection::{
     AcpTextChunk, AcpTextRole, AcpTranscriptPart, project_text, project_transcript_part,
@@ -60,6 +66,7 @@ pub enum AcpFact {
         auth_methods: Vec<String>,
     },
     Authenticated,
+    ConfigOptionSet,
     ConversationBound {
         session_id: String,
         restored: bool,
@@ -75,6 +82,13 @@ pub enum AcpFact {
     },
     PromptEnded {
         stop_reason: String,
+    },
+    SteeringAccepted {
+        request_id: u64,
+    },
+    SteeringRejected {
+        request_id: u64,
+        reason: String,
     },
     RequestFailed {
         method: String,
@@ -92,6 +106,8 @@ pub enum AcpError {
     Phase(&'static str),
     #[error("the agent did not advertise {0}")]
     Unsupported(&'static str),
+    #[error("unknown or unsupported ACP configuration option or value")]
+    ConfigOption,
     #[error("unknown permission request or option")]
     Permission,
     #[error("invalid ACP frame: {0}")]
@@ -109,6 +125,7 @@ enum Phase {
     Authenticating(u64),
     Opening(u64),
     Loading(u64),
+    SettingConfig(u64),
     Ready,
     Prompting {
         id: u64,
@@ -127,6 +144,12 @@ pub struct AcpDriver {
     auth_methods: Vec<String>,
     session_id: Option<String>,
     permissions: Vec<PendingPermission>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    supports_steering: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pending_steers: BTreeSet<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    config_options: Option<config_options::Catalog>,
 }
 
 impl AcpDriver {
@@ -135,13 +158,24 @@ impl AcpDriver {
     }
 
     pub fn initialize(&mut self) -> Result<AcpCommand, AcpError> {
+        self.initialize_with_capabilities(json!({}))
+    }
+
+    pub fn initialize_with_config_options(&mut self) -> Result<AcpCommand, AcpError> {
+        self.initialize_with_capabilities(json!({"session":{"configOptions":{"boolean":{}}}}))
+    }
+
+    fn initialize_with_capabilities(
+        &mut self,
+        capabilities: Value,
+    ) -> Result<AcpCommand, AcpError> {
         if self.phase != Phase::New {
             return Err(AcpError::Phase("initialize"));
         }
         let (id, command) = self.request(
             "initialize",
             json!({
-                "protocolVersion": 1, "clientCapabilities": {},
+                "protocolVersion": 1, "clientCapabilities": capabilities,
                 "clientInfo": {"name":"lightspeed","version":"1"}
             }),
         )?;
@@ -188,8 +222,59 @@ impl AcpDriver {
         Ok(command)
     }
 
-    pub fn prompt(&mut self, text: &str) -> Result<AcpCommand, AcpError> {
+    pub fn config_options(&self) -> &[ConfigOption] {
+        match self.config_options.as_ref() {
+            Some(config_options::Catalog::Options(options)) => options,
+            _ => &[],
+        }
+    }
+
+    pub fn config_options_too_large(&self) -> bool {
+        matches!(self.config_options, Some(config_options::Catalog::TooLarge))
+    }
+
+    /// Journal interpretation needs only the protocol state. Omitting the
+    /// catalog makes an ordinary poll independent of its serialized size.
+    pub fn clear_config_checkpoint(&mut self) {
+        self.config_options = None;
+    }
+
+    /// A response or notification can replace the catalog with an empty list.
+    /// Only absence means this import carried no configuration update.
+    pub fn inherit_config_options(&mut self, previous: &mut AcpDriver) {
+        if self.config_options.is_none() {
+            self.config_options = previous.config_options.take();
+        }
+    }
+
+    pub fn set_config_option(
+        &mut self,
+        id: &str,
+        value: &ConfigValue,
+    ) -> Result<AcpCommand, AcpError> {
         if self.phase != Phase::Ready {
+            return Err(AcpError::Phase("session/set_config_option"));
+        }
+        if !self
+            .config_options()
+            .iter()
+            .any(|option| option.id == id && option.accepts(value))
+        {
+            return Err(AcpError::ConfigOption);
+        }
+        let mut params = json!({"sessionId":self.session_id, "configId":id, "value":value});
+        if matches!(value, ConfigValue::Boolean(_)) {
+            params["type"] = json!("boolean");
+        }
+        let (request_id, command) = self.request("session/set_config_option", params)?;
+        self.phase = Phase::SettingConfig(request_id);
+        Ok(command)
+    }
+
+    pub fn prompt(&mut self, text: &str) -> Result<AcpCommand, AcpError> {
+        // A steer targets the adapter's running turn. Starting the next turn
+        // before the previous turn's steers settle could redirect that input.
+        if self.phase != Phase::Ready || self.has_pending_steers() {
             return Err(AcpError::Phase("session/prompt"));
         }
         let (id, command) = self.request(
@@ -257,6 +342,7 @@ impl AcpDriver {
         }
         let prompt_active = matches!(self.phase, Phase::Prompting { .. });
         self.phase = Phase::Interrupted;
+        self.pending_steers.clear();
         let mut facts: Vec<_> = self
             .permissions
             .drain(..)

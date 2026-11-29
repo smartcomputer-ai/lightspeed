@@ -131,12 +131,13 @@ impl<'a> CoreAgentProjector<'a> {
         let active_run = self.project_active_run_summary(params.state).await?;
 
         let config = match params.state.lifecycle.config.as_ref() {
-            Some(config) => Some(self.project_session_config(config).await?),
+            Some(config) => Some(self.project_session_config(config).await?.into()),
             None => None,
         };
 
         let session = SessionView {
             engine: api::SessionEngine::Core,
+            supports_steering: true,
             // Store facts only: session/read adds what Temporal says.
             execution_failure: None,
             access: params.access.clone(),
@@ -3543,6 +3544,7 @@ pub fn session_summary_details(
 ) -> api::SessionSummaryDetails {
     use harness::storage::summary::LastRunStatus;
     api::SessionSummaryDetails {
+        external_agent_id: summary.external_agent_id.clone(),
         activity_phase: summary.activity_phase.clone(),
         activity_since_ms: summary.activity_since_ms,
         last_run: summary

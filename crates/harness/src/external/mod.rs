@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod kind {
     pub const PREFIX: &str = "lightspeed.external.";
+    pub const CONFIG_CHANGED: &str = "lightspeed.external.session.config_changed";
     pub const OPENED: &str = "lightspeed.external.session.opened";
     pub const AGENT_MESSAGE_ACCEPTED: &str = "lightspeed.external.agent_message.accepted";
     pub const CLOSED: &str = "lightspeed.external.session.closed";
@@ -22,6 +23,7 @@ pub mod kind {
         "lightspeed.external.instance.capabilities_negotiated";
     pub const CONVERSATION_BOUND: &str = "lightspeed.external.conversation.bound";
     pub const RUN_ACCEPTED: &str = "lightspeed.external.run.accepted";
+    pub const STEERING_ACCEPTED: &str = "lightspeed.external.run.steering_accepted";
     pub const RUN_STARTED: &str = "lightspeed.external.run.started";
     pub const CANCELLATION_REQUESTED: &str = "lightspeed.external.run.cancellation_requested";
     pub const RUN_COMPLETED: &str = "lightspeed.external.run.completed";
@@ -37,7 +39,9 @@ pub mod kind {
     pub const TRANSCRIPT_ITEM_COMMITTED: &str = "lightspeed.external.transcript.item_committed";
     pub const ALL: &[&str] = &[
         OPENED,
+        CONFIG_CHANGED,
         AGENT_MESSAGE_ACCEPTED,
+        STEERING_ACCEPTED,
         CLOSED,
         INSTANCE_STARTED,
         INSTANCE_STOPPED,
@@ -157,6 +161,13 @@ pub enum ExternalEvent {
         driver: String,
         cwd: Option<String>,
     },
+    /// The full set of explicit overrides. The launch document can establish
+    /// revision one before a conversation exists. Later edits record accepted values.
+    #[serde(rename = "lightspeed.external.session.config_changed")]
+    ConfigChanged {
+        revision: u64,
+        options: std::collections::BTreeMap<String, acp::ConfigValue>,
+    },
     #[serde(rename = "lightspeed.external.session.closed")]
     Closed {},
     #[serde(rename = "lightspeed.external.instance.started")]
@@ -169,6 +180,8 @@ pub enum ExternalEvent {
     CapabilitiesNegotiated {
         instance_id: String,
         load_session: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        supports_steering: bool,
     },
     #[serde(rename = "lightspeed.external.conversation.bound")]
     ConversationBound {
@@ -183,6 +196,14 @@ pub enum ExternalEvent {
         source: RunSource,
         requested_by: Option<Attribution>,
         notify_on_terminal: Vec<RunTerminalNotifyIntent>,
+    },
+    /// Recorded only after the agent confirms injection into the active prompt.
+    #[serde(rename = "lightspeed.external.run.steering_accepted")]
+    SteeringAccepted {
+        run_id: u64,
+        submission_id: SubmissionId,
+        input: Vec<ContextEntryInput>,
+        requested_by: Option<Attribution>,
     },
     #[serde(rename = "lightspeed.external.run.started")]
     RunStarted { run_id: u64 },
@@ -254,6 +275,7 @@ impl ExternalEvent {
         match self {
             Self::TranscriptItemCommitted { run_id, .. }
             | Self::RunAccepted { run_id, .. }
+            | Self::SteeringAccepted { run_id, .. }
             | Self::RunStarted { run_id, .. }
             | Self::CancellationRequested { run_id, .. }
             | Self::RunCompleted { run_id, .. }

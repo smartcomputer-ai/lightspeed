@@ -108,11 +108,27 @@ Returns a cursor-paginated summary list ordered by most recent update, optionall
 - Group: `session`
 - Role: `viewer`
 
+### `session/config/options`
+
+**Discover external session settings**
+
+Returns the harness's current settings and this session's saved overrides. May wake the selected external agent. Requires an open external session.
+
+- HTTP: `POST /api/v1/universes/{universe}/sessions/{sessionId}/config/options`
+- Success: `200`
+- Transfer: `json`
+- Query: none
+- Path input fields: `sessionId` → `sessionId`
+- Request body: empty JSON object or no body
+- Access: `{"action":"configureSession","kind":"universe"}`
+- Group: `session`
+- Role: `operator`
+
 ### `session/config/put`
 
 **Replace session configuration**
 
-Replaces the complete sparse config while the session is idle. Use the current config revision for safe read-modify-write; omitted features are revoked, an omitted model preserves the current model, and an identical document is a no-op. A newly attached MCP server must be usable; a held one that has gone away only drops out of later runs.
+Replaces the idle session's config. Pass expectedConfigRevision to guard edits. Identical puts preserve the revision. In core, omitted features are revoked, an omitted model is preserved, and new MCP attachments must be usable. Removing an external option releases its override; the harness may retain its current value.
 
 - HTTP: `PUT /api/v1/universes/{universe}/sessions/{sessionId}/config`
 - Success: `200`
@@ -417,7 +433,7 @@ Approves or rejects pending MCP tool calls on the named active run. Valid decisi
 
 **Steer the active run**
 
-Injects input into the named active run; the model sees it at the next turn boundary without interrupting the in-flight turn. A parked run holds it without waking. Rejected for queued, cancelling, or finished runs. Supply submissionId so a retry lands once; a wait that runs out fails with operationPending and the steering can still land.
+Injects input into the named active run; the model sees it at the next turn boundary without interrupting the in-flight turn. A parked run holds it without waking. External agents must advertise steering and acknowledge injection into the active prompt. Rejected for queued, cancelling, or finished runs. Supply submissionId so a retry lands once; a wait that runs out fails with operationPending and the steering can still land.
 
 - HTTP: `POST /api/v1/universes/{universe}/sessions/{sessionId}/runs/{runId}/steer`
 - Success: `200`

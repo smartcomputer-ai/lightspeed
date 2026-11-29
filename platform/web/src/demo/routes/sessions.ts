@@ -338,6 +338,17 @@ export function sessionRoutes(store: DemoStore): Hono {
     return c.json(await waitForEvents(found.session, after, Math.min(limit, 500), Math.min(waitMs, 30_000), c.req.raw.signal));
   });
 
+  app.post("/:id/sessions/:sessionId/config/options", (c) => {
+    const found = lookup(c);
+    if (!found) return notFound(c, "not found in engine");
+    if (!demoUniverseActions(store, found.universe).has("configureSession")) return c.json({ error: "Operator permission is required." }, 403);
+    const { view } = found.session;
+    if (view.engine !== "external") return badRequest(c, "Options require an external session.");
+    if (view.lifecycleStatus === "closed" || view.activity !== "idle") return conflict(c, "Agent settings require an open, idle session.");
+    // The demo's echo agent advertises no configuration controls.
+    return c.json({ configRevision: view.configRevision, config: view.config, options: [], requiresConfirmation: false });
+  });
+
   /// Whole-document replace with optimistic concurrency, applied at once:
   /// the demo has no turn boundary to wait for.
   app.put("/:id/sessions/:sessionId/config", async (c) => {
@@ -355,6 +366,15 @@ export function sessionRoutes(store: DemoStore): Hono {
         `engine conflict: expected config revision ${body.expectedConfigRevision}, got ${session.view.configRevision}`,
       );
     }
+    if (session.view.engine === "external") {
+      if (!demoUniverseActions(store, found.universe).has("configureSession")) return c.json({ error: "Operator permission is required." }, 403);
+      if (session.view.lifecycleStatus === "closed" || session.view.activity !== "idle") return conflict(c, "Agent settings require an open, idle session.");
+      if (body.config.type !== "external" || !isRecord(body.config.options) || Object.keys(body.config.options).length || Object.keys(body.config).length !== 2) {
+        return badRequest(c, "The echo agent accepts an external configuration with an empty options map.");
+      }
+      return c.json(session.view);
+    }
+    if (body.config.type === "external") return badRequest(c, "External configuration requires an external session.");
     const config = sessionConfig(body.config, modelOf(session.view.config));
     if (!config) return badRequest(c, "Session has no model.");
     session.view.config = config;

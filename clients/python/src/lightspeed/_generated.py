@@ -16,6 +16,7 @@ OPERATIONS = (
     'session/start',
     'session/read',
     'session/list',
+    'session/config/options',
     'session/config/put',
     'session/rename',
     'session/metadata/put',
@@ -175,7 +176,8 @@ OPERATION_INFO = {
     'session/start': {'scope': 'universe', 'access': {'action': 'createSession', 'kind': 'universe'}, 'summary': 'Start a session', 'description': 'Creates a session, unshared unless access says universe, with optional config, profile and immutable integration. Explicit values override profile metadata and retention; the default environment attachment becomes active. Retrying an id returns it and restarts a stopped execution from its log, unless integrated. Failed setup closes a server-allocated id.', 'streaming': False, 'notifications': []},
     'session/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read a session', 'description': 'Returns stored state plus a bounded newest-first run-summary page, and needs no worker. An open session whose execution has stopped reports executionFailure. Follow nextRunCursor with session/runs/list when hasOlderRuns is true; use session/events/read for the transcript.', 'streaming': False, 'notifications': []},
     'session/list': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'List sessions', 'description': 'Returns a cursor-paginated summary list ordered by most recent update, optionally narrowed by filters such as visibleTo, which keeps sessions whose root is shared with the universe or was created by that actor. An unknown parameter is refused. Pages may shift while sessions are changing.', 'streaming': False, 'notifications': []},
-    'session/config/put': {'scope': 'universe', 'access': {'action': 'configureSession', 'kind': 'universe'}, 'summary': 'Replace session configuration', 'description': 'Replaces the complete sparse config while the session is idle. Use the current config revision for safe read-modify-write; omitted features are revoked, an omitted model preserves the current model, and an identical document is a no-op. A newly attached MCP server must be usable; a held one that has gone away only drops out of later runs.', 'streaming': False, 'notifications': []},
+    'session/config/options': {'scope': 'universe', 'access': {'action': 'configureSession', 'kind': 'universe'}, 'summary': 'Discover external session settings', 'description': "Returns the harness's current settings and this session's saved overrides. May wake the selected external agent. Requires an open external session.", 'streaming': False, 'notifications': []},
+    'session/config/put': {'scope': 'universe', 'access': {'action': 'configureSession', 'kind': 'universe'}, 'summary': 'Replace session configuration', 'description': "Replaces the idle session's config. Pass expectedConfigRevision to guard edits. Identical puts preserve the revision. In core, omitted features are revoked, an omitted model is preserved, and new MCP attachments must be usable. Removing an external option releases its override; the harness may retain its current value.", 'streaming': False, 'notifications': []},
     'session/rename': {'scope': 'universe', 'access': {'action': 'controlSession', 'kind': 'universe'}, 'summary': 'Rename a session', 'description': 'Sets the display name, or clears it when displayName is omitted.', 'streaming': False, 'notifications': []},
     'session/metadata/put': {'scope': 'universe', 'access': {'action': 'configureSession', 'kind': 'universe'}, 'summary': 'Replace session metadata', 'description': 'Replaces the complete descriptive key/value map (bounded like session/start); an omitted or empty map clears it. Record-only: the event log and updatedAtMs are untouched.', 'streaming': False, 'notifications': []},
     'session/retention/put': {'scope': 'universe', 'access': {'action': 'setSessionRetention', 'kind': 'universe'}, 'summary': 'Replace session retention', 'description': 'Sets the positive close-relative automatic soft-deletion duration on a retention root, or clears it with null. Delegated children inherit the root policy and cannot override it. Retention does not permanently delete stored history.', 'streaming': False, 'notifications': []},
@@ -194,7 +196,7 @@ OPERATION_INFO = {
     'session/runs/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read one session run', 'description': "Projects one run from its events. A run past the server's detail limit keeps its opening and its most recent turns and sets earlierEventsOmitted; session/events/read has the rest.", 'streaming': False, 'notifications': []},
     'session/runs/cancel': {'scope': 'universe', 'access': {'action': 'stopSession', 'kind': 'universe'}, 'summary': 'Cancel a run', 'description': 'Requests cancellation of the named queued or active run and returns its summary; observe session events for terminal completion. In-flight model and tool activity is aborted; no grace turn runs.', 'streaming': False, 'notifications': []},
     'session/runs/approvals/decide': {'scope': 'universe', 'access': {'action': 'controlSession', 'kind': 'universe'}, 'summary': 'Decide pending run approvals', 'description': 'Approves or rejects pending MCP tool calls on the named active run. Valid decisions apply independently; the run resumes only after every pending approval has a decision. A decision whose wait runs out reports status pending and can still apply.', 'streaming': False, 'notifications': []},
-    'session/runs/steer': {'scope': 'universe', 'access': {'action': 'controlSession', 'kind': 'universe'}, 'summary': 'Steer the active run', 'description': 'Injects input into the named active run; the model sees it at the next turn boundary without interrupting the in-flight turn. A parked run holds it without waking. Rejected for queued, cancelling, or finished runs. Supply submissionId so a retry lands once; a wait that runs out fails with operationPending and the steering can still land.', 'streaming': False, 'notifications': []},
+    'session/runs/steer': {'scope': 'universe', 'access': {'action': 'controlSession', 'kind': 'universe'}, 'summary': 'Steer the active run', 'description': 'Injects input into the named active run; the model sees it at the next turn boundary without interrupting the in-flight turn. A parked run holds it without waking. External agents must advertise steering and acknowledge injection into the active prompt. Rejected for queued, cancelling, or finished runs. Supply submissionId so a retry lands once; a wait that runs out fails with operationPending and the steering can still land.', 'streaming': False, 'notifications': []},
     'session/skills/list': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'List available session skills', 'description': 'Returns separate VFS and environment catalogs with source, reference, availability, readable skill paths, and warnings. Refreshes only when open with no active or queued run, without waking environments. Absent catalogs are omitted.', 'streaming': False, 'notifications': []},
     'session/profiles/apply': {'scope': 'universe', 'access': {'action': 'configureSession', 'kind': 'universe'}, 'summary': 'Apply a profile to a session', 'description': "Applies a named or inline profile's config, instructions, and environment setup to an existing session; mutating profile sections require it to be open and idle. Pass current revisions to guard concurrent changes.", 'streaming': False, 'notifications': []},
     'session/environments/activate': {'scope': 'universe', 'access': {'action': 'configureSession', 'kind': 'universe'}, 'summary': 'Activate a session environment', 'description': 'Selects an attached, live universe environment for environment-targeted tools while the session is idle.', 'streaming': False, 'notifications': []},
@@ -318,6 +320,7 @@ CLIENT_HELPERS = {
     'list_sessions': 'session/list',
     'rename_session': 'session/rename',
     'put_session_metadata': 'session/metadata/put',
+    'get_session_config_options': 'session/config/options',
     'put_session_config': 'session/config/put',
     'share_session': 'session/share',
     'restart_session': 'session/restart',
@@ -490,6 +493,9 @@ class GeneratedClient:
     @overload
     async def call(self, method: Literal['session/list'], params: Api.SessionListParams | None = None,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.SessionListResponse: ...
+    @overload
+    async def call(self, method: Literal['session/config/options'], params: Api.SessionConfigOptionsParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.SessionConfigOptionsResponse: ...
     @overload
     async def call(self, method: Literal['session/config/put'], params: Api.SessionConfigPutParams,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.SessionConfigPutResponse: ...
@@ -1019,7 +1025,7 @@ class GeneratedClient:
         params: dict[str, Any] = {}
         return cast(ClientConnectionResponse, await self._invoke('initialize', params, headers))
 
-    async def start_session(self, *, access: Api.AccessInput | None | Unset = UNSET, config: Api.SessionConfig | None | Unset = UNSET, delete_after_close_ms: int | None | Unset = UNSET, display_name: str | None | Unset = UNSET, engine: Api.SessionEngineInput | None | Unset = UNSET, integration: Api.SessionIntegrationInput | None | Unset = UNSET, metadata: dict[str, str] | Unset = UNSET, profile: Api.ProfileSource | None | Unset = UNSET, session_id: str | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.SessionStartResponse:
+    async def start_session(self, *, access: Api.AccessInput | None | Unset = UNSET, config: Api.SessionConfigDocument | None | Unset = UNSET, delete_after_close_ms: int | None | Unset = UNSET, display_name: str | None | Unset = UNSET, engine: Api.SessionEngineInput | None | Unset = UNSET, integration: Api.SessionIntegrationInput | None | Unset = UNSET, metadata: dict[str, str] | Unset = UNSET, profile: Api.ProfileSource | None | Unset = UNSET, session_id: str | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.SessionStartResponse:
         """Start a session
 
         Creates a session, unshared unless access says universe, with optional config, profile and
@@ -1030,6 +1036,8 @@ class GeneratedClient:
         Args:
             access: Audience of the new session, set atomically with its creation. Absent means
                 unshared until `session/share`; a retry keeps the original.
+            config: Must match the selected engine. External overrides are stored at creation and
+                applied when the harness conversation runs.
             delete_after_close_ms: Root-owned automatic soft deletion measured from close. Absent
                 inherits a profile default, explicit null keeps the tree, and a duration overrides
                 the profile.
@@ -1158,13 +1166,23 @@ class GeneratedClient:
         params['sessionId'] = session_id
         return cast(Api.SessionMetadataPutResponse, await self._invoke('session/metadata/put', params, headers))
 
-    async def put_session_config(self, session_id: str, *, config: Api.SessionConfig, expected_config_revision: int | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.SessionConfigPutResponse:
+    async def get_session_config_options(self, session_id: str, *, headers: HeadersInput | None = None) -> Api.SessionConfigOptionsResponse:
+        """Discover external session settings
+
+        Returns the harness's current settings and this session's saved overrides. May wake the
+        selected external agent. Requires an open external session.
+        """
+        params: dict[str, Any] = {}
+        params['sessionId'] = session_id
+        return cast(Api.SessionConfigOptionsResponse, await self._invoke('session/config/options', params, headers))
+
+    async def put_session_config(self, session_id: str, *, config: Api.SessionConfigDocument, expected_config_revision: int | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.SessionConfigPutResponse:
         """Replace session configuration
 
-        Replaces the complete sparse config while the session is idle. Use the current config
-        revision for safe read-modify-write; omitted features are revoked, an omitted model
-        preserves the current model, and an identical document is a no-op. A newly attached MCP
-        server must be usable; a held one that has gone away only drops out of later runs.
+        Replaces the idle session's config. Pass expectedConfigRevision to guard edits. Identical
+        puts preserve the revision. In core, omitted features are revoked, an omitted model is
+        preserved, and new MCP attachments must be usable. Removing an external option releases its
+        override; the harness may retain its current value.
 
         Args:
             expected_config_revision: Checked against the session's current config revision when

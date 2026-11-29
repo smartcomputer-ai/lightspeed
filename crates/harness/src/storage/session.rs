@@ -859,6 +859,17 @@ pub trait SessionStore: Send + Sync {
         &self,
         session_id: &SessionId,
         submission_id: &crate::SubmissionId,
+    ) -> Result<Option<StoredSessionEntry>, SessionStoreError> {
+        self.external_submission_event(session_id, submission_id, None)
+            .await
+    }
+
+    /// The original run admission, or a confirmed steering on the named run.
+    async fn external_submission_event(
+        &self,
+        session_id: &SessionId,
+        submission_id: &crate::SubmissionId,
+        steer_run: Option<RunId>,
     ) -> Result<Option<StoredSessionEntry>, SessionStoreError>;
 
     async fn load_checkpoint(
@@ -1782,10 +1793,11 @@ impl SessionStore for InMemorySessionStore {
         Ok(entries)
     }
 
-    async fn external_run_submission(
+    async fn external_submission_event(
         &self,
         session_id: &SessionId,
         submission_id: &crate::SubmissionId,
+        steer_run: Option<RunId>,
     ) -> Result<Option<StoredSessionEntry>, SessionStoreError> {
         let inner = self.inner.read().map_err(|_| SessionStoreError::Store {
             message: "session store read lock poisoned".into(),
@@ -1800,7 +1812,15 @@ impl SessionStore for InMemorySessionStore {
         Ok(entries
             .iter()
             .find(|entry| {
-                entry.event.kind == crate::external::kind::RUN_ACCEPTED
+                let matches = match steer_run {
+                    Some(run) => {
+                        entry.event.kind == crate::external::kind::STEERING_ACCEPTED
+                            && entry.event.payload.get("run_id").and_then(|id| id.as_u64())
+                                == Some(run.as_u64())
+                    }
+                    None => entry.event.kind == crate::external::kind::RUN_ACCEPTED,
+                };
+                matches
                     && entry
                         .event
                         .payload

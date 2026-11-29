@@ -681,6 +681,9 @@ impl GatewayAgentApi {
                 .map_err(map_session_store_error)?
         {
             if record.engine == harness::storage::SessionEngine::External {
+                if matches!(config, Some(SessionConfigDocument::Core(_))) {
+                    return Err(external::config_engine_mismatch());
+                }
                 if admitted.is_some() {
                     return Err(AgentApiError::conflict(
                         "external session has no lifecycle integration",
@@ -702,15 +705,11 @@ impl GatewayAgentApi {
             cwd,
         }) = engine
         {
-            if config.is_some()
-                || profile.is_some()
-                || admitted.is_some()
-                || close_on_terminal
-                || auto_reject_approvals
+            if profile.is_some() || admitted.is_some() || close_on_terminal || auto_reject_approvals
             {
                 return Err(AgentApiError::new(
                     AgentApiErrorKind::SessionCapabilityUnavailable,
-                    "external session creation accepts an environment, agent and working directory",
+                    "external sessions do not support Lightspeed profiles or lifecycle integrations",
                 ));
             }
             let delete_after_close_ms = delete_after_close_ms.flatten();
@@ -724,11 +723,25 @@ impl GatewayAgentApi {
                 agent_id,
                 cwd,
             );
+            args.options = match config {
+                Some(SessionConfigDocument::External(config)) => external::parse_config(config)?,
+                Some(SessionConfigDocument::Core(_)) => {
+                    return Err(external::config_engine_mismatch());
+                }
+                None => BTreeMap::new(),
+            };
             args.display_name = display_name;
             args.metadata = metadata;
             args.delete_after_close_ms = delete_after_close_ms;
             return self.create_external_session(args, visibility).await;
         }
+        let config = config
+            .map(|document| {
+                document
+                    .into_core()
+                    .ok_or_else(external::config_engine_mismatch)
+            })
+            .transpose()?;
         // Recover the original intent before resolving a mutable named profile.
         if client_supplied_id
             && let Some(loaded) = lifecycle

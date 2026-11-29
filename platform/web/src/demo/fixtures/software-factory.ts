@@ -9,7 +9,7 @@
 import type { Environment, GitHubApp, SecretGrant, SessionOrigin } from "@/api";
 import type { BotEventOutcome, ModelConfig, SessionSummaryView } from "@lightspeed-ai/sdk";
 import { activeRun, appendExchange, appendScriptedRun, closeSession, hurryRun, newSession, refreshDemoCompactionView, startRun } from "../engine";
-import { type DemoResponder, type DemoStore, type DemoToolCall, type DemoTurn, type SessionRecord, type UniverseState } from "../store";
+import { basicSessionSummary, type DemoResponder, type DemoStore, type DemoToolCall, type DemoTurn, type SessionRecord, type UniverseState } from "../store";
 import {
   BOT_TOOLS,
   DAY_MS,
@@ -290,24 +290,6 @@ function subagentSession(store: DemoStore, universe: UniverseState, init: Subage
     activeEnvironmentId: init.environmentId,
     createdAtMs: init.createdAtMs,
   });
-}
-
-/// One descendant as the bot state's flat list carries it; profile and
-/// depth already travel on the session's own `origin`.
-function lineageChild(session: SessionRecord): SessionSummaryView {
-  const view = session.view;
-  return {
-    access: view.access,
-    activity: view.activity,
-    id: view.id,
-    displayName: view.displayName ?? null,
-    createdAtMs: view.createdAtMs,
-    updatedAtMs: view.updatedAtMs,
-    lifecycleStatus: view.lifecycleStatus === "closed" ? "closed" : "open",
-    retention: view.retention,
-    lifecycleControlled: view.lifecycleControlled,
-    origin: view.origin ?? null,
-  };
 }
 
 // ---------------------------------------------------------------------------
@@ -3392,13 +3374,7 @@ function seedImplementer(store: DemoStore, universe: UniverseState): void {
     },
   }).id;
 
-  const descendants: SessionSummaryView[] = [
-    lineageChild(exploreBucket),
-    lineageChild(testsBucket),
-    lineageChild(conventions),
-    lineageChild(exploreConfig),
-    lineageChild(testsMetrics),
-  ];
+  const descendants: SessionSummaryView[] = [exploreBucket, testsBucket, conventions, exploreConfig, testsMetrics].map(basicSessionSummary);
   universe.bots.set(BOT.implementer, {
     bot: record,
     triggers: new Map(triggers.map((entry) => [entry.triggerId, entry])),

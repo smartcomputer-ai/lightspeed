@@ -200,7 +200,7 @@ operation without adding organization ownership.
 | initialize | `initialize` |
 | Sessions | `startSession`, `readSession`, `listSessions`, `renameSession`, `shareSession`, `restartSession`, `closeSession`, `deleteSession` |
 | session/metadata | `putSessionMetadata` |
-| session/config | `putSessionConfig` |
+| session/config | `getSessionConfigOptions`, `putSessionConfig` |
 | session/runs | `listRuns`, `readRun`, `cancelRun`, `decideApprovals`, `startRun`, `steerRun` |
 | session/context | `appendContext`, `compactContext`, `removeContext`, `replaceContext` |
 | session/profiles | `applyProfile` |
@@ -240,7 +240,7 @@ operation without adding organization ownership.
 | deployment/environment-provider-bindings | `listDeploymentEnvironmentProviderBindings` |
 | deployment/environment-providers | `putEnvironmentProvider`, `listEnvironmentProviders`, `readEnvironmentProvider`, `deleteEnvironmentProvider`, `putUniverseEnvironmentProviderBinding`, `deleteUniverseEnvironmentProviderBinding` |
 | universe | `watch` |
-| session/events | `readEvents` |
+| session/events | `readEvents`, `followSession` |
 
 Native Platform helpers use `client.platform` and typed parameter objects:
 

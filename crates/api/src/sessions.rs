@@ -41,8 +41,10 @@ pub struct SessionStartParams {
     /// `session/list`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, String>,
+    /// Must match the selected engine. External overrides are stored at creation
+    /// and applied when the harness conversation runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub config: Option<SessionConfig>,
+    pub config: Option<SessionConfigDocument>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<ProfileSource>,
     /// Root-owned automatic soft deletion measured from close. Absent inherits a
@@ -765,10 +767,11 @@ pub struct SessionMutationView {
     pub context_revision: u64,
 }
 
-/// Replace the session config with a complete document. Anything omitted
-/// from the document reverts to defaults; an absent feature is revoked.
-/// Requires an idle session; putting an identical document is a no-op that
-/// leaves the revision untouched.
+/// Replace the configuration of an idle session. For core sessions, an
+/// absent feature is revoked and an omitted model preserves the current model.
+/// For external sessions, removing an option releases the override. The harness
+/// determines its effective value and can retain its current setting.
+/// Putting an identical document leaves the revision untouched.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionConfigPutParams {
@@ -777,7 +780,7 @@ pub struct SessionConfigPutParams {
     /// absent replaces unconditionally.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_config_revision: Option<u64>,
-    pub config: SessionConfig,
+    pub config: SessionConfigDocument,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1457,6 +1460,9 @@ pub enum ExternalAssistantPartView {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ExternalTranscriptItemView {
+    /// Activity label and category projected from the agent's tool metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<ToolCallDisplayView>,
     /// Elapsed milliseconds reported by the agent or measured between daemon observations of tool progress and completion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
@@ -1535,6 +1541,8 @@ pub enum SessionEventKindView {
     ExternalCapabilitiesNegotiated {
         instance_id: String,
         load_session: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        supports_steering: bool,
     },
     ExternalConversationBound {
         instance_id: String,
@@ -2001,6 +2009,9 @@ mod compaction_wire_tests {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, rename_all = "camelCase")]
 pub struct SessionSummaryDetails {
+    /// Environment-defined agent ID selected when an external session opened.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_agent_id: Option<String>,
     /// Open vocabulary: awaiting while a run is parked on promises. Approval waiting remains in activity.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub activity_phase: Option<String>,

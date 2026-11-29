@@ -336,7 +336,10 @@ async fn put_workspace_attachment(
         .session;
     let mut config = session
         .config
-        .ok_or_else(|| anyhow::anyhow!("session is missing config"))?;
+        .and_then(api::SessionConfigDocument::into_core)
+        .ok_or_else(|| {
+            anyhow::anyhow!("attaching a VFS workspace requires a Lightspeed session")
+        })?;
     let vfs = config
         .features
         .get_or_insert_with(Default::default)
@@ -354,7 +357,7 @@ async fn put_workspace_attachment(
     api.put_session_config(api::SessionConfigPutParams {
         session_id,
         expected_config_revision: Some(session.config_revision),
-        config,
+        config: config.into(),
     })
     .await
     .map_err(crate::api_client::api_error)

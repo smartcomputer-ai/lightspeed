@@ -1,7 +1,9 @@
 //! Session controller for a locally configured harness. It owns the public
 //! run queue, the ACP generation, and the committed environment journal cursor.
 mod admissions;
+mod config;
 mod instance;
+mod steering;
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -74,6 +76,8 @@ pub(crate) struct Snapshot {
     generation: u64,
     instance: Option<String>,
     driver: AcpDriver,
+    #[serde(default)]
+    config: config::Settings,
     conversation: Option<String>,
     can_restore: bool,
     restoring: bool,
@@ -91,6 +95,10 @@ pub(crate) struct Snapshot {
     active: Option<Run>,
     queued: VecDeque<Run>,
     permissions: BTreeMap<String, PendingPermission>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    steers: BTreeMap<u64, steering::Pending>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ending: Option<steering::Ending>,
     finished: VecDeque<AgentFinishedRunSummary>,
     failures: VecDeque<AgentAdmissionFailure>,
     operations: crate::SessionOperationReceipts,
@@ -131,6 +139,7 @@ pub struct ExternalSessionWorkflow {
     session_id: String,
     state: Snapshot,
     inbox: VecDeque<AgentAdmission>,
+    config_requests: VecDeque<crate::SessionOperationRequest>,
     opening_error: Option<String>,
     fatal: Option<String>,
 }
@@ -175,6 +184,8 @@ impl ExternalSessionWorkflow {
                 })?;
             state.cwd = opened.cwd;
             state.head = Some(opened.head);
+            state.config.revision = u64::from(!args.options.is_empty());
+            state.config.overrides = std::mem::take(&mut args.options);
         }
         let outcome = drive(ctx, &mut args, &mut state).await;
         if matches!(outcome, Err(temporalio_sdk::WorkflowTermination::Failed(_)))
@@ -206,6 +217,23 @@ impl ExternalSessionWorkflow {
         if let Ok(receipt) = request.receipt()
             && matches!(self.state.operations.lookup(&receipt), Ok(None))
         {
+            if self.state.closing {
+                self.state
+                    .operations
+                    .insert(crate::SessionOperationOutcome {
+                        receipt,
+                        result: Err(api::AgentApiError::rejected("external session is closing")),
+                    });
+                return;
+            }
+            if matches!(
+                request.operation,
+                crate::SessionOperation::DiscoverExternalOptions
+                    | crate::SessionOperation::ConfigureExternal { .. }
+            ) {
+                self.config_requests.push_back(request);
+                return;
+            }
             self.state
                 .operations
                 .insert(crate::SessionOperationOutcome {
@@ -226,6 +254,10 @@ impl ExternalSessionWorkflow {
         crate::SessionOperationStatus {
             outcome: self.state.operations.lookup(&receipt),
         }
+    }
+    #[query(name = "external_config_options")]
+    pub fn config_options(&self, _ctx: &WorkflowContextView) -> crate::ExternalConfigOptions {
+        self.state.config.snapshot(&self.state.driver)
     }
     #[query(name = "status")]
     pub fn status(&self, _ctx: &WorkflowContextView) -> AgentSessionStatus {
@@ -336,6 +368,7 @@ async fn handle(
 ) -> WorkflowResult<()> {
     if let Err(error) = result {
         if error.is::<instance::GenerationError>() {
+            config::failed(ctx, s, &error.to_string());
             instance::lost(ctx, args, s, error.to_string())
                 .await
                 .map_err(|e| fatal(ctx, e))?;
@@ -346,11 +379,27 @@ async fn handle(
     Ok(())
 }
 async fn close(ctx: &Context, args: &ExternalSessionArgs, s: &mut Snapshot) -> anyhow::Result<()> {
+    ctx.state_mut(|w| {
+        w.state.closing = true;
+        for request in w.config_requests.drain(..) {
+            if let Ok(receipt) = request.receipt()
+                && matches!(w.state.operations.lookup(&receipt), Ok(None))
+            {
+                w.state.operations.insert(crate::SessionOperationOutcome {
+                    receipt,
+                    result: Err(api::AgentApiError::rejected("external session is closing")),
+                });
+            }
+        }
+    });
+    config::failed(ctx, s, "external session is closing");
+    steering::interrupt(s);
     let interrupted = s.driver.interrupt();
     instance::expire(ctx, args, s, interrupted.facts).await?;
     instance::stop(ctx, args, s).await?;
     if let Some(run) = s.active.take() {
-        finish(ctx, args, s, run, Terminal::Cancelled).await?;
+        let outcome = steering::terminal_or(s, Terminal::Cancelled);
+        finish(ctx, args, s, run, outcome).await?;
     }
     while let Some(run) = s.queued.pop_front() {
         finish(ctx, args, s, run, Terminal::Cancelled).await?;
@@ -358,6 +407,7 @@ async fn close(ctx: &Context, args: &ExternalSessionArgs, s: &mut Snapshot) -> a
     append(ctx, args, s, vec![ExternalEvent::Closed {}]).await
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
 enum Terminal {
     Completed(String),
     Failed(String),
@@ -388,7 +438,7 @@ async fn finish(
             source.cursor,
             source.cursor,
             true,
-            true,
+            instance::CommitBoundary::Finalized,
             None,
         )
         .await?
@@ -466,14 +516,23 @@ async fn drive(
             });
             continue;
         }
-        if ctx.continue_as_new_suggested()
-            || ctx.history_length() >= crate::DEFAULT_CONTINUE_AS_NEW_HISTORY_THRESHOLD
+        if !state.config.pending()
+            && let Some(request) = ctx.state_mut(|w| w.config_requests.pop_front())
+        {
+            let result = config::start(ctx, args, state, request).await;
+            handle(ctx, args, state, result).await?;
+            continue;
+        }
+        if (ctx.continue_as_new_suggested()
+            || ctx.history_length() >= crate::DEFAULT_CONTINUE_AS_NEW_HISTORY_THRESHOLD)
+            && ctx.state(|w| w.config_requests.is_empty())
         {
             state.operations = ctx.state(|w| w.state.operations.clone());
             args.continuation = Some(Box::new(state.clone()));
             ctx.continue_as_new(args.clone(), ContinueAsNewOptions::default())?;
         }
         if state.active.is_none()
+            && !state.config.pending()
             && let Some(run) = state.queued.pop_front()
         {
             append(
@@ -491,7 +550,10 @@ async fn drive(
             continue;
         }
         if state.instance.is_some() {
-            if state.active.is_none() && idle_retirement_due(state, now(ctx)) {
+            if state.active.is_none()
+                && !state.config.pending()
+                && idle_retirement_due(state, now(ctx))
+            {
                 let result = instance::stop(ctx, args, state).await;
                 handle(ctx, args, state, result).await?;
                 continue;
@@ -500,7 +562,7 @@ async fn drive(
             handle(ctx, args, state, result).await?;
             continue;
         }
-        let wait = ctx.wait_for_state(|w| !w.inbox.is_empty());
+        let wait = ctx.wait_for_state(|w| !w.inbox.is_empty() || !w.config_requests.is_empty());
         let cancel = ctx.cancelled().fuse();
         pin_mut!(wait, cancel);
         select_biased! {_=cancel=>{},_=wait=>{}}
