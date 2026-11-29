@@ -137,7 +137,7 @@ it("offers contributors only default or saved-profile creation", async () => {
   const dialog = await openCreate();
   expect(dialog.textContent).toContain("choose an existing profile");
   expect(dialog.textContent).not.toContain("Customize setup");
-  expect(dialog.textContent).not.toContain("Environment agent");
+  expect(dialog.textContent).not.toContain("External Agent");
 });
 
 it("offers operators native creation while external sessions are switched off", async () => {
@@ -145,7 +145,7 @@ it("offers operators native creation while external sessions are switched off", 
   const dialog = await openCreate();
   expect(dialog.textContent).toContain("Customize setup");
   expect(dialog.querySelector('[aria-label="Session engine"]')).toBeNull();
-  expect(dialog.textContent).not.toContain("Environment agent");
+  expect(dialog.textContent).not.toContain("External Agent");
   expect(mocks.api.mock.calls.some(([, path]) => String(path).endsWith("/agents"))).toBe(false);
   await act(async () => button(dialog, "Create").click());
   expect(mocks.api.mock.calls.find(([method]) => method === "POST")?.[2]).toEqual({ profile: { kind: "inline", profile: {} } });
@@ -185,9 +185,13 @@ it("starts an advertised environment agent without a core model or profile", asy
   defaults.agentRun = null;
   environmentCatalog();
   const dialog = await openCreate();
+  expect(button(dialog, "Lightspeed").getAttribute("aria-pressed")).toBe("true");
+  expect(button(dialog, "External Agent").getAttribute("aria-pressed")).toBe("false");
   expect(button(dialog, "Create").disabled).toBe(true);
-  await act(async () => button(dialog, "Environment agent").click());
+  await act(async () => button(dialog, "External Agent").click());
   await settleQueries(client);
+  expect(button(dialog, "Lightspeed").getAttribute("aria-pressed")).toBe("false");
+  expect(button(dialog, "External Agent").getAttribute("aria-pressed")).toBe("true");
   expect(dialog.textContent).not.toContain("Offline machine");
   expect(dialog.textContent).not.toContain("Profile");
   expect(button(dialog, "Create").disabled).toBe(true);
@@ -211,7 +215,7 @@ it("discovers a sleeping environment only after explicit selection", async () =>
   mocks.externalSessions = true;
   environmentCatalog();
   const dialog = await openCreate();
-  await act(async () => button(dialog, "Environment agent").click());
+  await act(async () => button(dialog, "External Agent").click());
   await settleQueries(client);
   expect(dialog.textContent).toContain("Sleeping machine · suspended (wakes on selection)");
   const reads = () => mocks.api.mock.calls.filter(([, path]) => String(path).endsWith("/environments/sleeping/agents"));
@@ -230,7 +234,7 @@ it("clears the old selection when an environment advertises no agents", async ()
   mocks.externalSessions = true;
   environmentCatalog();
   const dialog = await openCreate();
-  await act(async () => button(dialog, "Environment agent").click());
+  await act(async () => button(dialog, "External Agent").click());
   await settleQueries(client);
   await choose(dialog.querySelector("select")!, "dev box");
   await choose(dialog.querySelectorAll("select")[1]!, "codex");

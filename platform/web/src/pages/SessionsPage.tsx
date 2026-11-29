@@ -36,6 +36,7 @@ import {
   type SessionView,
 } from "@/api";
 import { Button } from "@/components/ui/button";
+import { ButtonGroup } from "@/components/ui/button-group";
 import { Badge } from "@/components/ui/badge";
 import { Checkbox } from "@/components/ui/checkbox";
 import { DropdownMenuItem } from "@/components/ui/dropdown-menu";
@@ -1214,15 +1215,15 @@ function NewSessionDialog({
               </DialogDescription>
             </DialogHeader>
             {canStartAgent && (
-              <div role="group" aria-label="Session engine" className="flex gap-2">
+              <ButtonGroup aria-label="Session engine" checkMarks>
                 {(["core", "external"] as const).map((value) => (
-                  <Button key={value} type="button" size="sm" variant={engine === value ? "secondary" : "outline"}
+                  <Button key={value} type="button" size="sm"
                     aria-pressed={engine === value} disabled={create.isPending}
                     onClick={() => { setEngine(value); setError(null); }}>
-                    {value === "core" ? "Lightspeed" : "Environment agent"}
+                    {value === "core" ? "Lightspeed" : "External Agent"}
                   </Button>
                 ))}
-              </div>
+              </ButtonGroup>
             )}
             {external ? (
               <EnvironmentAgentForm universeId={universeId} error={error} pending={create.isPending}
