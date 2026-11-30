@@ -303,7 +303,10 @@ export function newSession(
     : universe.sessions.get(retentionRootSessionId)?.view.access ?? demoAccess();
   const view: SessionView = {
     id,
-    ...(init.external ? { engine: "external" } : {}),
+    ...(init.external ? {
+      engine: "external", externalAgentId: init.external.agentId,
+      ...(init.external.cwd ? { externalCwd: init.external.cwd } : {}),
+    } : {}),
     access,
     activity: "idle",
     displayName: init.displayName ?? null,
@@ -329,7 +332,6 @@ export function newSession(
   };
   const record: SessionRecord = {
     view,
-    externalAgentId: init.external?.agentId,
     events: [],
     activeContext: { revision: 0, entries: [] },
     instructions: null,

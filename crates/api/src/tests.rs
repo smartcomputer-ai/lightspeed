@@ -1026,6 +1026,32 @@ fn session_execution_failure_serializes_camel_case_and_is_omitted_when_absent() 
 }
 
 #[test]
+fn session_view_exposes_the_external_launch_when_known() {
+    let session = test_session("session_1".to_owned(), SessionLifecycleStatus::Open);
+    let core = serde_json::to_value(&session).unwrap();
+    assert!(core.get("externalAgentId").is_none());
+    assert!(core.get("externalCwd").is_none());
+    assert_eq!(
+        serde_json::from_value::<SessionView>(core).unwrap(),
+        session
+    );
+
+    let external = SessionView {
+        engine: SessionEngine::External,
+        external_agent_id: Some("codex".to_owned()),
+        external_cwd: Some("/work".to_owned()),
+        ..session
+    };
+    let value = serde_json::to_value(&external).unwrap();
+    assert_eq!(value["externalAgentId"], "codex");
+    assert_eq!(value["externalCwd"], "/work");
+    assert_eq!(
+        serde_json::from_value::<SessionView>(value).unwrap(),
+        external
+    );
+}
+
+#[test]
 fn run_lifecycle_statuses_keep_cancelling_distinct() {
     assert_eq!(
         serde_json::to_value(RunStatus::Cancelling).expect("serialize status"),
@@ -1080,6 +1106,8 @@ fn test_session(id: SessionId, lifecycle_status: SessionLifecycleStatus) -> Sess
     let retention = test_session_retention(&id);
     SessionView {
         engine: SessionEngine::Core,
+        external_agent_id: None,
+        external_cwd: None,
         supports_steering: true,
         execution_failure: None,
         access: test_access_summary(),

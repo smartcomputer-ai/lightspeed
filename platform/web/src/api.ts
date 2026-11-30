@@ -2,6 +2,7 @@ import type { FeatureStates, OrganizationAction, UniverseAction, UniverseRole, U
 export type { ToolAttachmentView, ModelConfig, ModelDefaults, ModelDefaultsPutParams } from "@lightspeed-ai/sdk";
 import type {
   SessionSummaryView as WireSessionSummary,
+  SessionView as WireSessionView,
   Attribution,
   ResourceAccessSummary,
   SessionActivity,
@@ -469,7 +470,9 @@ export interface DeclaredWorkflowTool {
 }
 
 export interface SessionView {
-  engine?: WireSessionSummary["engine"];
+  engine?: WireSessionView["engine"];
+  externalAgentId?: WireSessionView["externalAgentId"];
+  externalCwd?: WireSessionView["externalCwd"];
   supportsSteering?: boolean;
   access: ResourceAccessSummary;
   /// What the session is doing now: idle, working, or waiting for approval.

@@ -8,8 +8,13 @@ import { ApiError, type SessionView } from "@/api";
 import { waitForUi } from "@/test/wait-for-ui";
 import { ExternalAgentSettings } from "./external-agent-settings";
 
-const mocks = vi.hoisted(() => ({ api: vi.fn() }));
+const mocks = vi.hoisted(() => ({ api: vi.fn(), retention: true, environments: [] as unknown[] }));
 vi.mock("@/api", async (original) => ({ ...await original<typeof import("@/api")>(), api: mocks.api }));
+vi.mock("@/lib/permissions", () => ({ useActionPermissions: () => ({ can: (action: string) => action !== "setSessionRetention" || mocks.retention }) }));
+vi.mock("@/lib/environments", async (original) => ({
+  ...await original<typeof import("@/lib/environments")>(),
+  openEnvironmentsQuery: () => ({ queryKey: ["environments", "u"], queryFn: async () => mocks.environments }),
+}));
 // Expose the choices and group labels as native controls in jsdom.
 vi.mock("@/components/ui/select", async () => {
   const { Children, isValidElement } = await import("react");
@@ -47,6 +52,8 @@ let client: QueryClient;
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   mocks.api.mockReset();
+  mocks.retention = true;
+  mocks.environments = [];
   mount = document.createElement("div");
   document.body.appendChild(mount);
   root = createRoot(mount);
@@ -58,12 +65,13 @@ afterEach(async () => {
   mount.remove();
   vi.unstubAllGlobals();
 });
-async function render(idle = true, canConfigure = true, overrides: Record<string, string | boolean> = {}) {
+async function render(idle = true, canConfigure = true, overrides: Record<string, string | boolean> = {}, fields: Partial<SessionView> = {}) {
   const session: SessionView = {
     createdAtMs: 0, updatedAtMs: 0, configRevision: 0, lifecycleControlled: false,
     access: { visibility: "restricted" }, retention: { rootSessionId: "s" },
     id: "s", engine: "external", lifecycleStatus: "open", activity: idle ? "idle" : "working",
     config: { type: "external", options: overrides },
+    ...fields,
   };
   await act(async () => root.render(<QueryClientProvider client={client}>
     <ExternalAgentSettings universeId="u" session={session} runActive={!idle} canConfigure={canConfigure} />
@@ -80,6 +88,27 @@ async function pick(value: string) {
   await act(async () => { select.value = value; select.dispatchEvent(new Event("change", { bubbles: true })); });
 }
 const trigger = 'button[aria-label="Agent settings"]';
+const savedList = 'dl[aria-label="Saved overrides"]';
+function facts() {
+  return Object.fromEntries([...mount.querySelectorAll('dl[aria-label="Launch"] > div')]
+    .map((row) => [row.querySelector("dt")!.textContent, row.querySelector("dd")!.textContent]));
+}
+async function openPanel(title: string) {
+  const panel = [...mount.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")].find((button) => button.textContent?.includes(title));
+  expect(panel, title).toBeTruthy();
+  await act(async () => panel!.click());
+}
+async function type(selector: string, value: string) {
+  const input = mount.querySelector<HTMLInputElement>(selector);
+  expect(input, selector).toBeTruthy();
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+    input!.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+function button(text: string) {
+  return [...mount.querySelectorAll<HTMLButtonElement>("button")].find((candidate) => candidate.textContent?.trim() === text);
+}
 
 it("discovers on open, preserves sparse overrides, and rereads dependent controls after each edit", async () => {
   let current = options(7, "a");
@@ -201,11 +230,92 @@ it("disables discovery during runs and retries an unavailable agent only on requ
 });
 
 it("shows saved overrides to readers without contacting the agent", async () => {
-  await render(true, false, { "vendor/model": "a", trace: false });
-  expect([...mount.querySelectorAll("dt")].map((entry) => entry.textContent)).toEqual(["vendor/model", "trace"]);
-  expect([...mount.querySelectorAll("dd")].map((entry) => entry.textContent)).toEqual(["a", "false"]);
-  expect(mount.querySelector("button")).toBeNull();
+  await render(true, false, { "vendor/model": "a", trace: false }, { metadata: { team: "infra" } });
+  expect([...mount.querySelectorAll(`${savedList} dt`)].map((entry) => entry.textContent)).toEqual(["vendor/model", "trace"]);
+  expect([...mount.querySelectorAll(`${savedList} dd`)].map((entry) => entry.textContent)).toEqual(["a", "false"]);
+  expect(mount.querySelector(trigger)).toBeNull();
+  await openPanel("Session metadata");
+  expect(mount.querySelector<HTMLInputElement>('[aria-label="Metadata value 1"]')).toMatchObject({ value: "infra", disabled: true });
+  expect(button("Save session data")).toBeUndefined();
   expect(mocks.api).not.toHaveBeenCalled();
+});
+
+it("names the agent, environment, and working directory the session was launched with", async () => {
+  mocks.environments = [{ environmentId: "build", displayName: "Build machine", status: "ready" }];
+  await render(true, true, {}, { externalAgentId: "codex", activeEnvironmentId: "build", externalCwd: "/work/repo" });
+  await waitForUi(() => expect(facts()).toEqual({
+    Agent: "Codexcodex", Environment: "Build machinebuild", "Working directory": "/work/repo",
+  }));
+
+  mocks.environments = [];
+  client.clear();
+  await render(true, true, {}, { externalAgentId: "vendor-agent", activeEnvironmentId: "gone" });
+  await waitForUi(() => expect(facts()).toEqual({
+    Agent: "vendor-agent", Environment: "gone", "Working directory": "Environment default",
+  }));
+  expect(mocks.api).not.toHaveBeenCalled();
+});
+
+it("replaces the stored override list with the live controls and restores it when they close", async () => {
+  mocks.api.mockResolvedValue(options(3, "b"));
+  await render(true, true, { "vendor/model": "b", trace: false });
+  expect(mount.querySelector(savedList)).toBeTruthy();
+  await click(trigger);
+  expect(mount.querySelector(savedList)).toBeTruthy();
+  await waitForUi(() => expect(mount.querySelector("select")?.value).toBe("b"));
+  expect(mount.querySelector(savedList)).toBeNull();
+  expect(mount.textContent).not.toContain("Saved overrides");
+  expect(mount.querySelector('[aria-label="Remove override for Model"]')).toBeTruthy();
+  await click(trigger);
+  expect(mount.querySelector("select")).toBeNull();
+  expect(mount.querySelector(savedList)).toBeTruthy();
+});
+
+it("keeps the stored override list in view when the agent cannot be reached", async () => {
+  mocks.api.mockRejectedValue(new Error("Environment offline"));
+  await render(true, true, { trace: true });
+  await click(trigger);
+  await waitForUi(() => expect(mount.querySelector('[role="alert"]')?.textContent).toBe("Environment offline"));
+  expect([...mount.querySelectorAll(`${savedList} dt`)].map((entry) => entry.textContent)).toEqual(["trace"]);
+});
+
+it("saves metadata and automatic deletion together without contacting the agent", async () => {
+  const stored = { metadata: { team: "infra" }, retention: { rootSessionId: "s", deleteAfterCloseMs: 86_400_000 } };
+  mocks.api.mockResolvedValue({ id: "s" });
+  await render(true, true, {}, stored);
+  const save = () => button("Save session data")!;
+  expect(save().disabled).toBe(true);
+
+  await openPanel("Session metadata");
+  await type('[aria-label="Metadata value 1"]', "platform");
+  await openPanel("Automatic deletion");
+  expect(mount.querySelector<HTMLInputElement>("#session-retention-days")?.value).toBe("1");
+  await type("#session-retention-days", "-1");
+  expect(mount.textContent).toContain("must be a positive number of days");
+  expect(save().disabled).toBe(true);
+  await type("#session-retention-days", "2");
+  await act(async () => save().click());
+
+  await waitForUi(() => expect(mount.querySelector('[role="status"]')?.textContent).toBe("Saved."));
+  const base = "/api/ui/universes/u/sessions/s";
+  expect(mocks.api.mock.calls).toEqual([
+    ["PUT", `${base}/metadata`, { metadata: { team: "platform" } }],
+    ["PUT", `${base}/retention`, { deleteAfterCloseMs: 172_800_000 }],
+  ]);
+  expect(save().disabled).toBe(true);
+});
+
+it("offers metadata alone without retention permission and points a delegated child at its root", async () => {
+  mocks.retention = false;
+  await render();
+  expect(mount.textContent).toContain("Session metadata");
+  expect(mount.textContent).not.toContain("Automatic deletion");
+
+  mocks.retention = true;
+  await render(true, true, {}, { retention: { rootSessionId: "bot:v1:root" } });
+  await openPanel("Automatic deletion");
+  expect(mount.querySelector("#session-retention-days")).toBeNull();
+  expect(mount.querySelector("a")?.getAttribute("href")).toBe("./bot%3Av1%3Aroot");
 });
 
 it("requires a new user action to discover again after the session becomes idle", async () => {

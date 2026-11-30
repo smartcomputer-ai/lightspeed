@@ -24,7 +24,7 @@ fn opened() -> ExternalEvent {
         environment_id: "dev".into(),
         agent_id: "peer".into(),
         driver: "acp".into(),
-        cwd: None,
+        cwd: Some("/work".into()),
     }
 }
 
@@ -331,6 +331,7 @@ async fn catalog_replays_pending_interactions_queued_cancellation_and_interrupte
     assert_eq!(catalog.activity, SessionActivity::Idle);
     assert_eq!(catalog.summary, replay.summary);
     assert_eq!(catalog.summary.external_agent_id.as_deref(), Some("peer"));
+    assert_eq!(catalog.summary.external_cwd.as_deref(), Some("/work"));
     assert_eq!(catalog.summary.latest_external_run_id, Some(2));
     assert_eq!(catalog.summary.active_external_run_id, None);
     assert_eq!(

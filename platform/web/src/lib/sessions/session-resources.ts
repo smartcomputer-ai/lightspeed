@@ -1,9 +1,8 @@
 import type { Environment } from "@/api";
 import type { McpServerOption, WorkspaceOption } from "@/components/session/session-config-editor";
 
-/// What a session can reach, read from its stored configuration and named
-/// from the universe catalogs. Everything here is a grant, not usage: it says
-/// what the agent may do, not what it did.
+/// Resources available to a session from its stored configuration and active
+/// environment, named from the universe catalogs.
 
 export type ResourceTone = "ok" | "idle" | "busy" | "problem";
 
@@ -78,7 +77,7 @@ export function sessionResources(
   const features = record(record(config).features);
   const result: SessionResources = { timers: "timers" in features };
 
-  if ("environments" in features) {
+  if ("environments" in features || activeEnvironmentId) {
     const feature = record(features.environments);
     // A stored session always names its environments; a profile's `inherit`
     // attachment is resolved to the parent's id when the sub-agent starts.
@@ -97,8 +96,8 @@ export function sessionResources(
         tone: known ? environmentTone(known.status) : catalogs.environments ? "problem" : "idle",
       }];
     });
-    // The active environment may come from outside the attachment list
-    // (activated by the API or a profile); show it all the same.
+    // External sessions select their host directly, without a feature grant.
+    // Core sessions can also select an environment outside the attachment list.
     if (activeEnvironmentId && !items.some((item) => item.active)) {
       const known = catalogs.environments?.find((environment) => environment.environmentId === activeEnvironmentId);
       items.unshift({

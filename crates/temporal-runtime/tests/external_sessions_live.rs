@@ -369,9 +369,13 @@ async fn open_session(
     };
     api.start_session(params.clone()).await?;
     api.start_session(params).await?;
+    let view = read_session_view(api, id).await?;
     ensure!(
-        read_session_view(api, id).await?.engine == api::SessionEngine::External,
-        "session/read did not identify the external engine"
+        view.engine == api::SessionEngine::External
+            && view.external_agent_id.as_deref() == Some(agent.agent_id.as_str())
+            && view.external_cwd.is_none()
+            && view.active_environment_id.as_deref() == Some(ctx.environment.as_str()),
+        "session/read did not identify the external agent and environment: {view:?}"
     );
     Ok(())
 }

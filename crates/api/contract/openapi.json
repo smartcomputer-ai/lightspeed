@@ -15783,6 +15783,20 @@
             ],
             "description": "Set by `session/read` when the session is still open but its workflow\nexecution has stopped. Nothing is running and the rest of the view is\nthe stored log, so `activity` can still say what it last did. Lists do not check\nthe execution, so a list and a read of the same session can differ."
           },
+          "externalAgentId": {
+            "description": "Environment-defined agent ID selected when an external session opened.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "externalCwd": {
+            "description": "Working directory an external session's agent was launched in. Absent\nwhen the launch left it to the environment daemon.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "id": {
             "type": "string"
           },

@@ -293,15 +293,21 @@ it.each([true, false])("shows the selected profile's resolved model while retain
   expect(dialog.textContent).toContain("Universe default:");
 });
 
-async function showExternalSession(role: "operator" | "viewer") {
+async function showExternalSession(role: "operator" | "viewer", activity: "idle" | "working" = "idle") {
   mocks.role = role;
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
   const config = { type: "external", options: { runtime: "vendor-runtime" } };
   const fallback = mocks.api.getMockImplementation()!;
   mocks.api.mockImplementation(async (method: string, path: string, ...args) => {
     if (path.endsWith("/sessions/own")) {
-      return { ...sessions[0], engine: "external", activity: "idle", config, configRevision: 2, runs: [] };
+      return {
+        ...sessions[0], engine: "external", externalAgentId: "codex", activeEnvironmentId: "build",
+        activity, config, configRevision: 2, runs: [],
+      };
     }
+    if (path.includes("/environments?")) return { environments: [
+      { environmentId: "build", displayName: "Build machine", status: "ready" },
+    ], nextAfter: null };
     if (path.endsWith("/config/options")) return {
       config, configRevision: 2, options: [
         { id: "runtime", name: "Runtime", category: "model", type: "select", currentValue: "vendor-runtime",
@@ -319,6 +325,15 @@ async function showExternalSession(role: "operator" | "viewer") {
 function discoveryRequests() {
   return mocks.api.mock.calls.filter(([, path]) => String(path).endsWith("/config/options"));
 }
+
+it("shows the agent first and preserves the order of the normal pills on a directly opened external session", async () => {
+  await showExternalSession("operator", "working");
+  const header = container.querySelector('[data-place="header"][aria-label="Session details"]')!;
+  const pills = [...header.querySelectorAll("[data-meta-item]")];
+  expect(pills.map((pill) => pill.textContent)).toEqual(["Codex", "Working", "Private", "Build machine"]);
+  expect(pills[0]?.querySelector('[data-icon-role="OpenAiLogo"]')).not.toBeNull();
+  expect(discoveryRequests()).toHaveLength(0);
+});
 
 it("opens the full external settings sheet from the composer's model picker", async () => {
   await showExternalSession("operator");
@@ -345,11 +360,11 @@ it("opens the full external settings sheet from the composer's model picker", as
 it("lets a viewer inspect an external session's saved overrides without waking its agent", async () => {
   await showExternalSession("viewer");
   expect(container.querySelector('button[aria-label^="Model"]')).toBeNull();
-  const actions = container.querySelector<HTMLButtonElement>('[aria-label="Session actions"]')!;
-  await act(async () => actions.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })));
-  const settings = [...document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')]
-    .find((item) => item.textContent?.trim() === "Session settings")!;
-  await act(async () => settings.click());
+  const header = container.querySelector('[data-place="header"][aria-label="Session details"]')!;
+  expect([...header.querySelectorAll("[data-meta-item]")].map((pill) => pill.textContent))
+    .toEqual(["Codex", "Private", "Build machine"]);
+  const agent = container.querySelector<HTMLButtonElement>('button[data-meta-item="external-agent"]')!;
+  await act(async () => agent.click());
   await settleQueries(client);
   const sheet = document.body.querySelector<HTMLElement>('[role="dialog"]')!;
   expect(sheet.textContent).toContain("vendor-runtime");

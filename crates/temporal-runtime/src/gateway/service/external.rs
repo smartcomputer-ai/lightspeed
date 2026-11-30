@@ -547,6 +547,8 @@ impl GatewayAgentApi {
         };
         let view = SessionView {
             engine: api::SessionEngine::External,
+            external_agent_id: record.summary.external_agent_id,
+            external_cwd: record.summary.external_cwd,
             supports_steering: record.summary.external_supports_steering,
             id: mutation.id,
             display_name: record.display_name,

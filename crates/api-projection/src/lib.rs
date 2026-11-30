@@ -137,6 +137,8 @@ impl<'a> CoreAgentProjector<'a> {
 
         let session = SessionView {
             engine: api::SessionEngine::Core,
+            external_agent_id: None,
+            external_cwd: None,
             supports_steering: true,
             // Store facts only: session/read adds what Temporal says.
             execution_failure: None,

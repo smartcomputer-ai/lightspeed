@@ -52,6 +52,24 @@ it("shows configuration and instructions without edit or apply controls to reade
   expect(dialog.querySelector<HTMLInputElement>('[aria-label="Metadata value 1"]')?.disabled).toBe(true);
   expect(mocks.api.mock.calls.every(([method]) => method === "GET")).toBe(true);
 });
+it("applies edited metadata with the rest of a Lightspeed session's setup", async () => {
+  mocks.configure = true;
+  const dialog = await show();
+  const metadata = [...dialog.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent?.includes("Session metadata"))!;
+  await act(async () => metadata.click());
+  const value = dialog.querySelector<HTMLInputElement>('[aria-label="Metadata value 1"]')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(value, "audit");
+    value.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  const apply = [...dialog.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === "Apply setup")!;
+  expect(apply.disabled).toBe(false);
+  await act(async () => apply.click());
+  await waitForUi(() => expect(mocks.api).toHaveBeenCalledWith(
+    "PUT", "/api/ui/universes/universe/sessions/session/metadata", { metadata: { purpose: "audit" } },
+  ));
+  expect(mocks.api.mock.calls.filter(([method]) => method !== "GET")).toHaveLength(1);
+});
 it("keeps session settings editable for operators", async () => {
   mocks.configure = true;
   const dialog = await show();

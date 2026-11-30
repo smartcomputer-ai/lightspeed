@@ -5,6 +5,13 @@ use super::*;
 pub struct SessionView {
     #[serde(default)]
     pub engine: SessionEngine,
+    /// Environment-defined agent ID selected when an external session opened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_agent_id: Option<String>,
+    /// Working directory an external session's agent was launched in. Absent
+    /// when the launch left it to the environment daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_cwd: Option<String>,
     /// Whether this engine can inject user input into its active run. External
     /// sessions acquire this capability when the current agent negotiates it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

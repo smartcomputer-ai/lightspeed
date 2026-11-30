@@ -965,6 +965,8 @@ mod tests {
             .cloned();
         SessionView {
             engine: api::SessionEngine::Core,
+            external_agent_id: None,
+            external_cwd: None,
             supports_steering: true,
             execution_failure: None,
             access: api::ResourceAccessSummary {

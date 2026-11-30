@@ -105,7 +105,6 @@ export interface ResponderContext {
 export type DemoResponder = (input: string, context: ResponderContext) => DemoTurn;
 
 export interface SessionRecord {
-  externalAgentId?: string;
   view: SessionView;
   events: SessionEventView[];
   activeContext: { revision: number; entries: ContextEntryView[] };
@@ -363,7 +362,7 @@ export function basicSessionSummary(record: SessionRecord): SessionSummary {
   return {
     id: view.id,
     engine: view.engine,
-    ...(record.externalAgentId ? { externalAgentId: record.externalAgentId } : {}),
+    ...(view.externalAgentId ? { externalAgentId: view.externalAgentId } : {}),
     displayName: view.displayName ?? null,
     metadata: view.metadata ?? {},
     createdAtMs: view.createdAtMs,

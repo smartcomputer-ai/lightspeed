@@ -93,10 +93,18 @@ close it. Start a new session and carry over any context the agent needs.
 
 ### Choose external agent settings
 
-Open **Session settings** to see saved overrides. While the session is idle,
-an Operator or Owner can choose **Configure agent** in the **Agent** section
-to see the agent's current settings and change them. Choose **Remove override**
-to let the agent manage that setting again.
+Open **Session settings**, or select the agent's name in the session header.
+The **Agent** section names the agent, its environment, and its working
+directory. These are chosen when the session is created and cannot be changed
+afterward.
+
+**Saved overrides** lists the settings this session pins, by the agent's own
+setting IDs. Any setting not listed follows the agent's own configuration.
+
+While the session is idle, an Operator or Owner can choose **Configure agent**
+to load the agent's current settings. The live controls replace the saved
+list. Each change is saved immediately and applies to later runs. Choose
+**Remove override** to let the agent manage that setting again.
 
 The composer's model picker shows the model and reasoning choices the agent
 offers. A selection applies to later runs in the same session. Opening the
@@ -106,6 +114,11 @@ conversation.
 If the agent only applies part of a change, return to **Configure agent** to
 see what took effect. Reapply the saved overrides or remove them to keep the
 agent's current settings before starting another run.
+
+Under **Session data**, an Operator or Owner can edit **Session metadata**, and
+an Owner can set **Automatic deletion**, the same as in a Lightspeed session.
+Choose **Save session data** to store both. Saving them does not contact the
+agent.
 
 ## Share a session with the universe
 
@@ -319,8 +332,9 @@ Metadata is a descriptive map, for example `project=acorn` and
 `purpose=release-review`. It does not grant access or instruct the model.
 In a Lightspeed session, open **Session settings** to inspect metadata, custom
 instructions, model configuration, and attached resources. Viewers and
-Contributors can expand sections in the read-only form. For an external
-agent, see [Choose external agent settings](#choose-external-agent-settings).
+Contributors can expand sections in the read-only form. An external session
+shows its agent, saved overrides, and metadata instead; see
+[Choose external agent settings](#choose-external-agent-settings).
 
 Operators and Owners can edit the setup and choose **Apply setup**. Changes to
 the agent's working setup require an open session with no active or queued

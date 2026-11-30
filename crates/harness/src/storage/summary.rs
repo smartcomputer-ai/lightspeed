@@ -16,6 +16,10 @@ pub struct SessionSummary {
     /// Immutable launch definition selected by an external session.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub external_agent_id: Option<String>,
+    /// Working directory the external agent was launched in. Absent when the
+    /// launch left it to the environment daemon.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_cwd: Option<String>,
     pub activity_phase: Option<String>,
     pub activity_since_ms: Option<u64>,
     pub last_run: Option<LastRun>,
@@ -332,9 +336,11 @@ fn project_external(record: &mut SessionRecord, event: ExternalEvent, at_ms: u64
         ExternalEvent::Opened {
             agent_id,
             environment_id,
+            cwd,
             ..
         } => {
             summary.external_agent_id = Some(agent_id);
+            summary.external_cwd = cwd;
             summary.active_environment_id = Some(environment_id.clone());
             summary.attachments.environments = vec![environment_id];
         }

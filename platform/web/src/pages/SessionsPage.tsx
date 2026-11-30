@@ -1696,6 +1696,7 @@ export function SessionDetail({
       : { bot: false, label: managerLabel },
     lineage,
     lineageHref: sessionHref ?? ((target: string) => `/u/${handle}/sessions/${target}`),
+    onOpenAgentSettings: !coreSession && canViewSettings ? () => setSettingsOpen(true) : undefined,
     resources: resourcesShown
       ? sessionResourceItems({ resources, handle, universeId, onConfigure: !embedded && canConfigureCore ? () => setSettingsOpen(true) : undefined })
       : [],

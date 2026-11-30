@@ -720,7 +720,8 @@ export function SessionConfigEditor({
   );
 }
 
-function ExpandableSetupPanel({
+/** A collapsed card for one optional group of session-level settings. */
+export function ExpandableSetupPanel({
   title,
   description,
   icon: Icon,

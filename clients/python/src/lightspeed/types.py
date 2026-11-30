@@ -7805,6 +7805,15 @@ class SessionView(TypedDict):
     the stored log, so `activity` can still say what it last did. Lists do not check
     the execution, so a list and a read of the same session can differ.
     """
+    externalAgentId: NotRequired[str | None]
+    """
+    Environment-defined agent ID selected when an external session opened.
+    """
+    externalCwd: NotRequired[str | None]
+    """
+    Working directory an external session's agent was launched in. Absent
+    when the launch left it to the environment daemon.
+    """
     id: str
     integration: NotRequired[SessionIntegrationInput | None]
     """

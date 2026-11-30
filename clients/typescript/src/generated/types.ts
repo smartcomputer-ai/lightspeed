@@ -5186,6 +5186,15 @@ export interface SessionView {
    * the execution, so a list and a read of the same session can differ.
    */
   executionFailure?: SessionExecutionFailureView | null;
+  /**
+   * Environment-defined agent ID selected when an external session opened.
+   */
+  externalAgentId?: string | null;
+  /**
+   * Working directory an external session's agent was launched in. Absent
+   * when the launch left it to the environment daemon.
+   */
+  externalCwd?: string | null;
   id: string;
   /**
    * Immutable workflow integration. A lifecycle controller indicates external

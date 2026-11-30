@@ -1,13 +1,12 @@
 import { useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
-import type { EnvironmentAgentListResponse, SessionEngineInput } from "@lightspeed-ai/sdk";
-import { api } from "@/api";
+import type { SessionEngineInput } from "@lightspeed-ai/sdk";
 import { Button } from "@/components/ui/button";
 import { DialogFooter } from "@/components/ui/dialog";
 import { Field, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { openEnvironmentsQuery } from "@/lib/environments";
+import { canCheckEnvironmentAgents, checkEnvironmentAgents, openEnvironmentsQuery } from "@/lib/environments";
 
 export type EnvironmentAgentSelection = Extract<SessionEngineInput, { type: "external" }>;
 
@@ -25,13 +24,11 @@ export function EnvironmentAgentForm({
   const [agentId, setAgentId] = useState("");
   const [cwd, setCwd] = useState("");
   const environments = useQuery(openEnvironmentsQuery(universeId));
-  const available = environments.data?.filter((item) => item.status === "ready" ||
-    (item.source.type === "provisioned" && ["paused", "suspended", "stopped"].includes(item.status))) ?? [];
+  const available = environments.data?.filter(canCheckEnvironmentAgents) ?? [];
   const environment = available.find((item) => item.environmentId === environmentId);
   const agents = useQuery({
     queryKey: ["environment-agents", universeId, environmentId],
-    queryFn: () => api<EnvironmentAgentListResponse>("GET",
-      `/api/ui/universes/${universeId}/environments/${encodeURIComponent(environmentId)}/agents`),
+    queryFn: () => checkEnvironmentAgents(universeId, environmentId),
     enabled: Boolean(environment),
     retry: false,
   });

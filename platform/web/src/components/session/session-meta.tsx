@@ -12,8 +12,9 @@ import {
   MetaDetailsList,
   MetaDetailsRow,
 } from "@/components/meta-details";
-import { AnthropicLogo, BotIcon, CommandIcon, ManagedIcon, OpenAiLogo, ParentAgentIcon, PrivateIcon, SessionCloseIcon, SharedIcon, ShowMoreIcon, SubAgentIcon, type IconComponent } from "@/icons";
+import { BotIcon, ManagedIcon, ParentAgentIcon, PrivateIcon, SessionCloseIcon, SharedIcon, ShowMoreIcon, SubAgentIcon, type IconComponent } from "@/icons";
 import type { MetaItem, MetaPlace, MetaTone } from "@/components/meta-toolbar";
+import { agentMark } from "@/lib/agent-marks";
 
 /// The places of the page: its header and the strip under it.
 const PAGE: MetaPlace[] = ["header", "strip"];
@@ -23,10 +24,10 @@ const PAGE: MetaPlace[] = ["header", "strip"];
 /// header more, the strip under the header everything.
 ///
 ///                list  header  strip
-///   parent agent  -      x      x     leftmost; its state on click
+///   external agent x     x      x     which environment agent runs this session
+///   parent agent  -      x      x     its state on click
 ///   activity      -      x      x     Stopped, Working, Waiting (a row has its dot)
 ///   closed        x      x      x
-///   external agent x     -      -     which environment agent runs this session
 ///   controller    x      x      x     the bot or integration that drives it
 ///   sub-agents    x      x      -     how many, the first by name; on the page it lists them on click
 ///   sharing      (x)     x      x     a row marks a shared root session only
@@ -51,6 +52,7 @@ export interface SessionMetaInput {
   lineageHref?: (sessionId: string) => string;
   /// What it can reach, as items (see sessionResourceItems).
   resources?: MetaItem[];
+  onOpenAgentSettings?: () => void;
 }
 
 /// The keys of the meta items callers single out.
@@ -61,12 +63,15 @@ export const SESSION_META = {
 
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? "" : "s"}`;
 
-const agentMarks = new Map<string, { name: string; icon: IconComponent }>([
-  ["codex", { name: "Codex", icon: OpenAiLogo }],
-  ["claude", { name: "Claude", icon: AnthropicLogo }],
-  ["claude-code", { name: "Claude Code", icon: AnthropicLogo }],
-  ["pi", { name: "Pi", icon: CommandIcon }],
-]);
+/// The environment agent an external session runs: its advertised ID, and
+/// the name and mark of the agents this UI knows.
+export function externalAgentIdentity(session: Pick<SessionSummary, "externalAgentId" | "origin">): {
+  id?: string; name: string; icon: IconComponent;
+} {
+  const origin = session.origin?.agent;
+  const id = session.externalAgentId ?? (origin && "external" in origin ? origin.external.agentId : undefined);
+  return { id, ...agentMark(id) };
+}
 
 /// A date and time in the viewer's locale, for tooltips.
 function whenLabel(ms: number): string {
@@ -97,11 +102,22 @@ export function compactSessionId(id: string, length = 18): string {
 }
 
 /// The session's meta items, most important first in each group.
-export function sessionMetaItems({ session, subAgents, controller, lineage, lineageHref, resources = [] }: SessionMetaInput): MetaItem[] {
+export function sessionMetaItems({ session, subAgents, controller, lineage, lineageHref, resources = [], onOpenAgentSettings }: SessionMetaInput): MetaItem[] {
   const items: MetaItem[] = [];
   const closed = session.lifecycleStatus === "closed";
 
-  // The agent that delegated to it, leftmost: where this session came from.
+  if (session.engine === "external") {
+    const { id, name, icon } = externalAgentIdentity(session);
+    const label = id ? `External session running ${name}` : "External ACP session";
+    items.push({
+      key: "external-agent", label, icon,
+      value: <span className="block max-w-24 truncate">{name}</span>, text: name,
+      tooltip: onOpenAgentSettings ? `${label} · Session settings` : label,
+      onSelect: onOpenAgentSettings, priority: 11,
+    });
+  }
+
+  // The agent that delegated to it: where this session came from.
   if (lineage?.parent && lineageHref) {
     const parent = lineage.parent;
     items.push({
@@ -130,19 +146,6 @@ export function sessionMetaItems({ session, subAgents, controller, lineage, line
     items.push({
       key: SESSION_META.activity, label: "Working", value: "Working", tone: "success", pulse: true, priority: 10, places: PAGE,
       tooltip: "Working: a run is in progress",
-    });
-  }
-
-  if (session.engine === "external") {
-    const origin = session.origin?.agent;
-    const id = session.externalAgentId ?? (origin && "external" in origin ? origin.external.agentId : undefined);
-    const mark = agentMarks.get(id?.toLowerCase() ?? "");
-    const name = mark?.name ?? id ?? "ACP";
-    items.push({
-      key: "external-agent", label: id ? `External session running ${name}` : "External ACP session",
-      icon: mark?.icon ?? CommandIcon,
-      value: <span className="block max-w-24 truncate">{name}</span>,
-      priority: 11, places: ["list"],
     });
   }
 

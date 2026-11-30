@@ -8,14 +8,14 @@ import {
   type SessionInstructionState,
   type SessionView,
 } from "@/api";
-import {
-  MetadataEditor,
-  metadataToRows,
-  rowsToMetadata,
-  sameMetadata,
-  type MetadataRow,
-} from "@/components/session/metadata-editor";
+import { MetadataEditor } from "@/components/session/metadata-editor";
 import { ExternalAgentSettings } from "./external-agent-settings";
+import {
+  SESSION_METADATA_DESCRIPTION,
+  SESSION_RETENTION_DESCRIPTION,
+  SessionRetentionField,
+  useSessionDataDraft,
+} from "./session-data-settings";
 import { SetupEditorSection } from "@/components/session/setup-editor-section";
 import {
   normalizeSessionConfig,
@@ -25,7 +25,6 @@ import {
   type SessionConfig,
 } from "@/components/session/session-config-editor";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import {
   Select,
@@ -80,7 +79,7 @@ export function SessionSettingsDialog({
           <DialogTitle>Session settings</DialogTitle>
           <DialogDescription>
             {!canConfigure ? "View this session’s configuration. Operator permission is required to change it." : external
-              ? "Changes are saved immediately and apply to future runs in this session."
+              ? "The agent this session runs, its settings, and the session’s own data."
               : controlled
                 ? `Edit configuration directly. Lifecycle and chat delivery remain managed by ${controlledSessionOwnerLabel(integration)}.`
                 : "Edit this live session directly, then apply the setup in one operation."}
@@ -143,31 +142,11 @@ function LiveSessionSetup({
   const [originalInstructions, setOriginalInstructions] = useState<string | undefined>();
   const [activeEnvironmentDraft, setActiveEnvironmentDraft] = useState<string | null>(null);
   const [originalActiveEnvironmentId, setOriginalActiveEnvironmentId] = useState<string | null>(null);
-  const [metadataRows, setMetadataRows] = useState<MetadataRow[]>([]);
-  const [originalMetadata, setOriginalMetadata] = useState<Record<string, string>>({});
-  const canSetRetention = useActionPermissions(universeId).can("setSessionRetention");
-  const [retentionDaysDraft, setRetentionDaysDraft] = useState("");
-  const [originalRetentionDays, setOriginalRetentionDays] = useState("");
+  const data = useSessionDataDraft(universeId, sessionId, session);
+  const { retentionError } = data;
   const [configError, setConfigError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const configBase = useRef({ revision: 0, config: undefined as SessionConfig | undefined });
-  const metadataKey = JSON.stringify(session?.metadata ?? {});
-  const retentionKey = JSON.stringify(session?.retention ?? {});
-
-  useEffect(() => {
-    if (!session) return;
-    const metadata = session.metadata ?? {};
-    setMetadataRows(metadataToRows(metadata));
-    setOriginalMetadata(metadata);
-  }, [metadataKey]);
-
-  useEffect(() => {
-    if (!session) return;
-    const duration = session.retention.deleteAfterCloseMs;
-    const days = duration == null ? "" : String(duration / 86_400_000);
-    setRetentionDaysDraft(days);
-    setOriginalRetentionDays(days);
-  }, [retentionKey]);
 
   useEffect(() => {
     if (!session) return;
@@ -200,15 +179,7 @@ function LiveSessionSetup({
     && originalInstructions !== undefined
     && instructionsDraft !== originalInstructions;
   const activeEnvironmentDirty = activeEnvironmentDraft !== originalActiveEnvironmentId;
-  const metadataDraft = rowsToMetadata(metadataRows);
-  const metadataDirty = !sameMetadata(metadataDraft, originalMetadata);
-  const retentionDirty = retentionDaysDraft.trim() !== originalRetentionDays;
-  const retentionDays = retentionDaysDraft.trim() ? Number(retentionDaysDraft) : null;
-  const retentionError = retentionDays !== null
-    && (!Number.isFinite(retentionDays) || retentionDays <= 0)
-      ? "Automatic deletion must be a positive number of days."
-      : null;
-  const dirty = configDirty || instructionsDirty || activeEnvironmentDirty || metadataDirty || retentionDirty;
+  const dirty = configDirty || instructionsDirty || activeEnvironmentDirty || data.dirty;
   const pinnedProviderId = stringField(record(session?.config).model, "providerId");
   const pinnedApiKind = stringField(record(session?.config).model, "apiKind");
   const environmentError = activeEnvironmentSelectionError(
@@ -271,26 +242,7 @@ function LiveSessionSetup({
         );
       }
 
-      if (metadataDirty) {
-        // A complete map: the put replaces, an empty map clears.
-        await api<SessionView>(
-          "PUT",
-          `/api/ui/universes/${universeId}/sessions/${sessionId}/metadata`,
-          { metadata: metadataDraft },
-        );
-      }
-
-      if (retentionDirty && canSetRetention) {
-        await api<SessionView>(
-          "PUT",
-          `/api/ui/universes/${universeId}/sessions/${sessionId}/retention`,
-          {
-            deleteAfterCloseMs: retentionDays === null
-              ? null
-              : Math.round(retentionDays * 86_400_000),
-          },
-        );
-      }
+      await data.write();
     },
     onSuccess: async () => {
       setError(null);
@@ -370,41 +322,22 @@ function LiveSessionSetup({
               })}
               metadataSetup={(
                 <MetadataEditor
-                  rows={metadataRows}
-                  onChange={setMetadataRows}
+                  rows={data.metadataRows}
+                  onChange={data.setMetadataRows}
                   disabled={!canConfigure || save.isPending}
                 />
               )}
-              metadataDescription="Descriptive key/value pairs for finding this session in the list. Keys are limited to 64 bytes, values to 256 bytes, and the lightspeed. prefix is reserved."
-              retentionSetup={canSetRetention && (session?.retention.rootSessionId === sessionId ? (
-                <div className="grid max-w-xs gap-1.5">
-                  <label className="text-xs font-medium" htmlFor="session-retention-days">
-                    Delete after close (days)
-                  </label>
-                  <Input
-                    id="session-retention-days"
-                    type="number"
-                    min="0.000001"
-                    step="any"
-                    value={retentionDaysDraft}
-                    onChange={(event) => setRetentionDaysDraft(event.target.value)}
-                    placeholder="Keep until manually deleted"
-                    disabled={!canConfigure || save.isPending}
-                  />
-                  <p className="text-xs text-muted-foreground">
-                    Deletes this session and its delegated children after the root closes. Leave blank to keep the tree.
-                  </p>
-                  {retentionError && <p className="text-xs text-destructive">{retentionError}</p>}
-                </div>
-              ) : (
-                <p className="text-sm text-muted-foreground">
-                  Retained with root session{" "}
-                  <a className="font-mono underline" href={`../${session?.retention.rootSessionId}`}>
-                    {session?.retention.rootSessionId}
-                  </a>. Change automatic deletion from the root.
-                </p>
-              ))}
-              retentionDescription="Delete the retained session tree automatically after its root session closes."
+              metadataDescription={SESSION_METADATA_DESCRIPTION}
+              retentionSetup={data.canSetRetention && (
+                <SessionRetentionField
+                  session={session}
+                  value={data.retentionDays}
+                  error={retentionError}
+                  disabled={!canConfigure || save.isPending}
+                  onChange={data.setRetentionDays}
+                />
+              )}
+              retentionDescription={SESSION_RETENTION_DESCRIPTION}
               environmentSetup={(
                 <ActiveEnvironmentEditor
                   embedded

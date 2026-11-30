@@ -1193,7 +1193,7 @@ async fn external_session_engine_catalog_and_import_roots_survive_reload() {
         environment_id: "dev".into(),
         agent_id: "peer".into(),
         driver: "acp".into(),
-        cwd: None,
+        cwd: Some("/work".into()),
     }
     .uncommitted(1)
     .unwrap();
@@ -1256,6 +1256,7 @@ async fn external_session_engine_catalog_and_import_roots_survive_reload() {
     assert_eq!(record.lifecycle_status, SessionLifecycleStatus::Open);
     assert_eq!(record.summary.latest_external_run_id, Some(1));
     assert_eq!(record.summary.external_agent_id.as_deref(), Some("peer"));
+    assert_eq!(record.summary.external_cwd.as_deref(), Some("/work"));
     assert_eq!(
         record.summary.last_run.unwrap().status,
         harness::storage::summary::LastRunStatus::Interrupted
