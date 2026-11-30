@@ -133,11 +133,11 @@ pub(crate) async fn handle(args: ChatArgs) -> Result<()> {
     let session_id = if args.resume {
         super::recent::resume_id(&HttpAgentApi::from_active()).await?
     } else if args.new {
-        new_session_id()
+        new_session_id(external_engine.as_ref())
     } else if let Some(session_id) = args.session.as_ref() {
         validate_session_id(session_id)?
     } else {
-        new_session_id()
+        new_session_id(external_engine.as_ref())
     };
 
     let message = (!args.message.is_empty()).then(|| args.message.join(" "));
@@ -1453,7 +1453,7 @@ impl ChatSessionDriver {
                 action: Some("wait for the current run to finish first".into()),
             })]);
         }
-        let session_id = new_session_id();
+        let session_id = new_session_id(self.external_engine.as_ref());
         self.api
             .start_session(SessionStartParams {
                 engine: self.external_engine.clone(),
@@ -2906,6 +2906,12 @@ mod tests {
         driver.new_session().await.unwrap();
         let requests = server.await.unwrap();
         let start = &requests[3]["params"];
+        assert!(
+            start["sessionId"]
+                .as_str()
+                .unwrap()
+                .starts_with("session_ext_")
+        );
         assert_eq!(
             start["engine"],
             json!({"type":"external","environmentId":"box","agentId":"codex","cwd":"/work"})

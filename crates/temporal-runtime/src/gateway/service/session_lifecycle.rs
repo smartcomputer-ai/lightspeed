@@ -339,8 +339,12 @@ impl<T: SessionLifecycleIo> SessionLifecycle<'_, T> {
 }
 
 impl GatewayAgentApi {
-    fn allocate_session_id(&self) -> SessionId {
-        SessionId::new(format!("session_{}", uuid::Uuid::new_v4().simple()))
+    fn allocate_session_id(engine: Option<&SessionEngineInput>) -> SessionId {
+        let prefix = match engine {
+            Some(SessionEngineInput::External { .. }) => "session_ext_",
+            _ => "session_",
+        };
+        SessionId::new(format!("{prefix}{}", uuid::Uuid::new_v4().simple()))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -629,7 +633,7 @@ impl GatewayAgentApi {
                     AgentApiError::invalid_request(format!("invalid session id: {error}"))
                 })?
             }
-            None => self.allocate_session_id(),
+            None => Self::allocate_session_id(engine.as_ref()),
         };
         // Bot sessions and delegated children are the runtime's to create.
         if self.current_controller().is_none()
@@ -1074,6 +1078,24 @@ fn validate_session_integration_retry(
 mod tests {
     use super::*;
     use std::{collections::VecDeque, sync::Mutex};
+
+    #[test]
+    fn allocated_session_ids_distinguish_external_sessions() {
+        let external = SessionEngineInput::External {
+            environment_id: "devbox".into(),
+            agent_id: "codex".into(),
+            cwd: None,
+        };
+        for (engine, prefix) in [
+            (None, "session_"),
+            (Some(&SessionEngineInput::Core), "session_"),
+            (Some(&external), "session_ext_"),
+        ] {
+            let session_id = GatewayAgentApi::allocate_session_id(engine);
+            let suffix = session_id.as_str().strip_prefix(prefix).unwrap();
+            uuid::Uuid::parse_str(suffix).expect("a UUID follows the session prefix");
+        }
+    }
 
     enum Step {
         Load(Result<Box<LoadedSession>, AgentApiError>),
