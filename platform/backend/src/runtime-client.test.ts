@@ -14,6 +14,15 @@ afterEach(() => vi.unstubAllGlobals());
 
 type Access = { visibility: "universe" | "restricted"; createdBy?: { kind: "actor"; id: string } };
 
+const route = { providerId: "openai", apiKind: "openai:responses" };
+/// The configuration and revision every fixture session reads back with.
+const storedConfig = {
+  model: { ...route, model: "gpt-small" },
+  generation: { reasoningEffort: "low", maxOutputTokens: 4096 },
+  features: { vfs: {} },
+};
+const storedRevision = 7;
+
 /// A core that knows `sessions` by id and records every call it receives.
 function core(sessions: Record<string, Access> = {}) {
   const calls: { method: string; params: Record<string, unknown>; headers: Headers; universe: string | undefined }[] = [];
@@ -26,7 +35,7 @@ function core(sessions: Record<string, Access> = {}) {
       if (!access) {
         return problemResponse({ type: "about:blank", title: "not found", detail: "not found", status: 404, kind: "notFound" });
       }
-      return Response.json({ session: { id: request.params.sessionId, access } });
+      return Response.json({ session: { id: request.params.sessionId, access, config: storedConfig, configRevision: storedRevision } });
     }
     return Response.json({});
   }));
@@ -210,7 +219,7 @@ describe("prepared contributor sessions", () => {
   });
 
   it.each([
-    "session/config/put", "session/profiles/apply", "session/metadata/put",
+    "session/profiles/apply", "session/metadata/put",
     "session/environments/activate", "session/environments/deactivate",
     "profiles/create", "profiles/put", "profiles/delete",
   ] as const)("keeps %s out of contributor access, including owned sessions", async (method) => {
@@ -221,14 +230,29 @@ describe("prepared contributor sessions", () => {
     expect(calls).toHaveLength(0);
   });
 
-  it("allows contributor runs but refuses per-run configuration overrides", async () => {
+  it("allows contributor runs but refuses per-run overrides beyond the model choice", async () => {
     const calls = core({ own: { visibility: "restricted", createdBy: { kind: "actor", id: "alice" } } });
     const params = { sessionId: "own", source: { type: "input", items: [] } } as const;
-    const error = await refusal(as("contributor").call("session/runs/start", { ...params, config: {} } as never));
-    expect((error as GateRefusal).status).toBe(403);
-    expect(calls).toHaveLength(0);
+    for (const config of [
+      { limits: { maxTurns: 1 } },
+      { generation: { reasoningEffort: "high", maxOutputTokens: 1 } },
+      { model: { providerId: "anthropic", apiKind: "anthropic:messages", model: "claude" } },
+      { model: { ...route, model: "gpt-large", extra: true } },
+    ]) {
+      const error = await refusal(as("contributor").call("session/runs/start", { ...params, config } as never));
+      expect((error as GateRefusal).status, JSON.stringify(config)).toBe(403);
+    }
+    expect(calls.every((call) => call.method === "session/read")).toBe(true);
+    calls.length = 0;
     await as("contributor").call("session/runs/start", params as never);
     expect(calls.map((call) => call.method)).toEqual(["session/read", "session/runs/start"]);
+  });
+
+  it("refuses viewers a run override before reaching core", async () => {
+    const calls = core({ own: { visibility: "restricted", createdBy: { kind: "actor", id: "alice" } } });
+    const error = await refusal(as("viewer").call("session/runs/start", { sessionId: "own", source: { type: "input", items: [] }, config: { model: { ...route, model: "gpt-large" } } } as never));
+    expect((error as GateRefusal).status).toBe(403);
+    expect(calls).toHaveLength(0);
   });
 
   it.each(["operator", "owner"] as const)("preserves custom creation and configuration for %s", async (role) => {
@@ -415,5 +439,95 @@ describe("transcription ownership", () => {
     await as("contributor").call("transcriptions/read", { transcriptionId: "draft" });
     await as("contributor").call("transcriptions/cancel", { transcriptionId: "draft" });
     expect(calls).toEqual(["transcriptions/read", "transcriptions/read", "transcriptions/cancel"]);
+  });
+});
+
+describe("creator model choice", () => {
+  const sessions = (shared: boolean, creator = "alice"): Record<string, Access> => ({
+    s: { visibility: shared ? "universe" : "restricted", createdBy: { kind: "actor", id: creator } },
+  });
+  const run = (config: unknown) => ({ sessionId: "s", source: { type: "input", items: [] }, config }) as never;
+  const put = (config: unknown, expectedConfigRevision: number | undefined = storedRevision) =>
+    ({ sessionId: "s", config, ...(expectedConfigRevision === undefined ? {} : { expectedConfigRevision }) }) as never;
+
+  for (const shared of [false, true]) {
+    it(`lets a contributor change the model and effort of its own session, shared=${shared}`, async () => {
+      const calls = core(sessions(shared));
+      await as("contributor").call("session/runs/start", run({ model: { ...route, model: "gpt-large" }, generation: { reasoningEffort: "high" } }));
+      expect(calls.at(-1)).toMatchObject({ method: "session/runs/start", params: { config: { model: { model: "gpt-large" } } } });
+      await as("contributor").call("session/config/put", put({ ...storedConfig, model: { ...route, model: "gpt-large" } }));
+      expect(calls.at(-1)).toMatchObject({ method: "session/config/put", params: { expectedConfigRevision: storedRevision } });
+      await as("contributor").call("session/config/put", put({
+        features: { vfs: {} }, generation: { maxOutputTokens: 4096, reasoningEffort: "high" }, model: storedConfig.model,
+      }));
+      expect(calls.at(-1)?.method).toBe("session/config/put");
+    });
+  }
+
+  it("lets the effort be chosen where the session stored no generation defaults", async () => {
+    const calls = core(sessions(false));
+    const { generation: _generation, ...bare } = storedConfig;
+    // The stored document keeps maxOutputTokens, so dropping the whole
+    // generation section is a configuration change, not a model choice.
+    expect(await refusal(as("contributor").call("session/config/put", put(bare)))).toBeInstanceOf(GateRefusal);
+    await as("contributor").call("session/config/put", put({ ...storedConfig, generation: { maxOutputTokens: 4096 } }));
+    expect(calls.at(-1)?.method).toBe("session/config/put");
+  });
+
+  it("pins a configuration replacement to the revision it checked", async () => {
+    const calls = core(sessions(false));
+    await as("contributor").call("session/config/put", put(storedConfig, undefined));
+    expect(calls.at(-1)?.params.expectedConfigRevision).toBe(storedRevision);
+    const stale = await refusal(as("contributor").call("session/config/put", put(storedConfig, storedRevision - 1)));
+    expect((stale as GateRefusal).status).toBe(409);
+  });
+
+  it("refuses every other configuration change", async () => {
+    const calls = core(sessions(false));
+    for (const config of [
+      undefined,
+      "model",
+      { ...storedConfig, features: {} },
+      { ...storedConfig, limits: { maxTurns: 3 } },
+      { ...storedConfig, generation: { reasoningEffort: "high", maxOutputTokens: 1 } },
+      { ...storedConfig, generation: { reasoningEffort: "high", maxOutputTokens: 4096, processingTier: "flex" } },
+      { ...storedConfig, generation: "high" },
+      { ...storedConfig, generation: { ...storedConfig.generation, reasoningEffort: { tier: "high" } } },
+      { ...storedConfig, model: { providerId: "anthropic", apiKind: "anthropic:messages", model: "claude" } },
+      { ...storedConfig, model: { ...route, apiKind: "openai:completions", model: "gpt-large" } },
+    ]) {
+      const error = await refusal(as("contributor").call("session/config/put", put(config)));
+      expect((error as GateRefusal).status, JSON.stringify(config)).toBe(403);
+    }
+    expect(calls.every((call) => call.method === "session/read")).toBe(true);
+    calls.length = 0;
+    expect(await refusal(as("contributor").call("session/config/put", { sessionId: "s" } as never))).toBeInstanceOf(GateRefusal);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("leaves other members' sessions to those who may configure them", async () => {
+    const calls = core(sessions(true, "bob"));
+    const change = { ...storedConfig, model: { ...route, model: "gpt-large" } };
+    expect((await refusal(as("contributor").call("session/config/put", put(change))) as GateRefusal).status).toBe(403);
+    expect((await refusal(as("contributor").call("session/runs/start", run({ model: change.model }))) as GateRefusal).status).toBe(403);
+    expect(calls.every((call) => call.method === "session/read")).toBe(true);
+    core(sessions(false, "bob"));
+    expect((await refusal(as("contributor").call("session/config/put", put(change))) as GateRefusal).status).toBe(404);
+    const viewer = core(sessions(false));
+    expect((await refusal(as("viewer").call("session/config/put", put(change))) as GateRefusal).message).toBe("universe permission required: configureSession");
+    expect(viewer).toHaveLength(0);
+  });
+
+  it("leaves operators' configuration unrestricted", async () => {
+    const calls = core(sessions(true, "bob"));
+    await as("operator").call("session/config/put", put({ limits: { maxTurns: 3 } }));
+    await as("operator").call("session/runs/start", run({ limits: { maxTurns: 1 } }));
+    expect(calls.map((call) => call.method)).toEqual(["session/read", "session/config/put", "session/read", "session/runs/start"]);
+    expect(calls[1]!.params.expectedConfigRevision).toBe(storedRevision);
+  });
+
+  it("asks the HTTP proxy for the body of a contributor's configuration change", () => {
+    expect(as("contributor").needsPolicyBody("session/config/put")).toBe(true);
+    expect(as("operator").needsPolicyBody("session/config/put")).toBe(false);
   });
 });

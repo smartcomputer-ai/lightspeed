@@ -100,6 +100,22 @@ describe("shared resource API admission", () => {
     expect(JSON.parse(forwarded)).toEqual({ displayName: "Work", profile: { kind: "named", profileId: "saved" }, deleteAfterCloseMs: null });
     expect((await api.request(path("/sessions"), { method: "POST", body: '{"profile":{"kind":"inline","profile":{"instructions":"override"}}}' })).status).toBe(403);
   });
+  it("inspects a contributor's configuration change and admits only its own model choice", async () => {
+    const model = { providerId: "openai", apiKind: "openai:responses", model: "gpt-small" };
+    let forwarded = "";
+    runtime(async (url, init) => {
+      if (url.pathname.endsWith("/sessions/s")) return Response.json({ session: { access: { visibility: "restricted", createdBy: { kind: "actor", id: "alice" } }, config: { model }, configRevision: 4 } });
+      forwarded = await new Response(init.body).text();
+      return Response.json({ session: { id: "s" } });
+    });
+    const api = app("contributor");
+    const put = (config: unknown) => api.request(path("/sessions/s/config"), { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ config }) });
+    expect((await put({ model: { ...model, model: "gpt-large" }, generation: { reasoningEffort: "high" } })).status).toBe(200);
+    expect(JSON.parse(forwarded)).toEqual({ config: { model: { ...model, model: "gpt-large" }, generation: { reasoningEffort: "high" } }, expectedConfigRevision: 4 });
+    forwarded = "";
+    expect((await put({ model, features: { web: {} } })).status).toBe(403);
+    expect(forwarded).toBe("");
+  });
   it("rejects path-owned body fields and unsafe integers before rewriting", async () => {
     const calls = runtime(); const api = app("contributor");
     expect((await api.request(path("/sessions/s/runs"), { method: "POST", body: '{"sessionId":"another","source":{"type":"input","items":[]}}' })).status).toBe(400);

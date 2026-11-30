@@ -12,8 +12,9 @@ retains both the work and its history when you leave the page.
 Use Contributor, Operator or Owner access in the universe for the web
 procedures below. To control an existing private session, you must be its
 creator or an Owner; shared sessions can be controlled by Contributors and
-above. Changing session setup or per-message model and reasoning options
-requires an Operator or Owner. If you haven't completed a task yet, start with
+above. A session's creator with Contributor access can switch its model and
+reasoning effort; changing the rest of its setup requires an Operator or Owner.
+If you haven't completed a task yet, start with
 [Build your first agent](../getting-started/first-agent.md).
 
 ## Start and continue a session
@@ -245,7 +246,9 @@ is hidden.
 Operators and Owners can edit the setup and choose **Apply setup**. Changes to
 the agent's working setup require an open session with no active or queued
 runs. The composer's per-message model and reasoning choices, including saving
-a model choice as the session default, also require an Operator or Owner.
+a model choice as the session default, are available to the session's creator
+with Contributor access, and to Operators and Owners. They pick from models on
+the session's existing route.
 
 A session keeps its configured provider identity and API kind for its entire
 lifetime, including before its first run. You can switch to any model within

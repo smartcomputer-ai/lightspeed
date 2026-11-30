@@ -7,9 +7,12 @@ import type { SessionView } from "@/api";
 import { SessionSettingsDialog } from "./session-settings-sheet";
 import { waitForUi } from "@/test/wait-for-ui";
 
-const mocks = vi.hoisted(() => ({ api: vi.fn(), configure: false }));
+const mocks = vi.hoisted(() => ({ api: vi.fn(), configure: false, chooseModel: false }));
 vi.mock("@/api", async (original) => ({ ...await original<typeof import("@/api")>(), api: mocks.api }));
-vi.mock("@/lib/permissions", () => ({ useActionPermissions: () => ({ can: (action: string) => action === "configureSession" && mocks.configure }) }));
+vi.mock("@/lib/permissions", () => ({
+  useActionPermissions: () => ({ can: (action: string) => action === "configureSession" && mocks.configure }),
+  useSessionModelPermission: () => () => mocks.configure || mocks.chooseModel,
+}));
 vi.mock("@/lib/sessions/editor-options", () => ({ useSessionConfigEditorOptions: () => ({}) }));
 let root: Root;
 let container: HTMLDivElement;
@@ -17,6 +20,7 @@ let client: QueryClient;
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   mocks.configure = false;
+  mocks.chooseModel = false;
   mocks.api.mockReset().mockImplementation(async (_method: string, path: string) => path.endsWith("/instructions") ? { text: "Saved instructions", active: [] } : []);
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   container = document.createElement("div");
@@ -51,6 +55,13 @@ it("shows configuration and instructions without edit or apply controls to reade
   await act(async () => metadata.click());
   expect(dialog.querySelector<HTMLInputElement>('[aria-label="Metadata value 1"]')?.disabled).toBe(true);
   expect(mocks.api.mock.calls.every(([method]) => method === "GET")).toBe(true);
+});
+it("points a session's creator to the composer for model changes", async () => {
+  mocks.chooseModel = true;
+  const dialog = await show();
+  expect(dialog.querySelector("textarea")?.readOnly).toBe(true);
+  expect(dialog.textContent).toContain("you can switch its model and effort from the message box");
+  expect(dialog.textContent).not.toContain("Apply setup");
 });
 it("keeps session settings editable for operators", async () => {
   mocks.configure = true;

@@ -40,7 +40,7 @@ Each role includes the permissions of the roles above it in this table.
 | Role | What it allows |
 | --- | --- |
 | **Viewer** | Read visible sessions and browse universe resources. |
-| **Contributor** | Start a session from the universe defaults or an existing profile, continue or stop work, decide tool approvals, invoke bots, and edit workspace files. |
+| **Contributor** | Start a session from the universe defaults or an existing profile, switch the model and reasoning effort of sessions they started, continue or stop work, decide tool approvals, invoke bots, and edit workspace files. |
 | **Operator** | Configure sessions and run options, create and edit profiles and bots, manage resources such as environments and MCP servers, and create workspaces. |
 | **Owner** | Manage universe settings and access, read and control all sessions, and delete an unprotected universe. |
 

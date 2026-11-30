@@ -9,6 +9,7 @@ import { sessionDraftKey } from "@/lib/sessions/draft";
 import { applyEvents, emptyTranscript, reconcileRuns } from "@/lib/sessions/transcript";
 import { SessionDetail } from "./SessionsPage";
 import { settings } from "@/lib/settings";
+import { canChooseSessionModel, type UniverseAction } from "@lightspeed-ai/platform-shared";
 
 const mocks = vi.hoisted(() => ({
   permissions: new Set<string>(),
@@ -32,6 +33,9 @@ vi.mock("@/lib/permissions", () => ({
   useActionPermissions: () => ({ can: (action: string) => mocks.permissions.has(action), isLoading: mocks.permissionLoading }),
   useSessionDeletePermission: () => () => mocks.permissions.has("deleteSession"),
   useSessionClosePermission: () => () => mocks.permissions.has("closeSession"),
+  useSessionModelPermission: () => (access: SessionView["access"] | undefined) => !!access && canChooseSessionModel(
+    mocks.permissions as Set<UniverseAction>, access.createdBy?.kind === "actor" && access.createdBy.id === "user",
+  ),
   usePermissionIdentity: () => "user",
   useUniverseRole: () => "contributor",
 }));
@@ -795,6 +799,28 @@ describe("session action permissions", () => {
     expect(input().disabled).toBe(true);
     expect(container.querySelector('[aria-label="Session settings"]')).toBeNull();
     expect(mocks.api).not.toHaveBeenCalled();
+  });
+
+  it("lets a contributor switch the model of its own session only", async () => {
+    const picker = () => container.querySelector('[aria-label^="Model: "]');
+    const ownedBy = (id: string) => ({
+      id: "session", lifecycleControlled: false, lifecycleStatus: "open", activity: "idle", configRevision: 1,
+      config: { model: { providerId: "openai", apiKind: "openai:responses", model: "gpt-small" } },
+      access: { visibility: "universe", createdBy: { kind: "actor", id } },
+    }) as unknown as SessionView;
+    mocks.permissions = new Set(["read", "controlSession", "chooseSessionModel"]);
+    mocks.session = ownedBy("user");
+    await show("session");
+    expect(picker()).not.toBeNull();
+    expect(container.querySelector('[aria-label="Session settings"]')).toBeNull();
+
+    mocks.session = ownedBy("someone-else");
+    await show("session");
+    expect(picker()).toBeNull();
+
+    mocks.permissions = new Set(["read", "controlSession", "configureSession"]);
+    await show("session");
+    expect(picker()).not.toBeNull();
   });
 
   it("removes controls when the member's role no longer permits them", async () => {

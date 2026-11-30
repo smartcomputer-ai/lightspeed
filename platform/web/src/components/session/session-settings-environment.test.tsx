@@ -9,7 +9,7 @@ import { waitForUi } from "@/test/wait-for-ui";
 
 const mocks = vi.hoisted(() => ({ api: vi.fn() }));
 vi.mock("@/api", async (original) => ({ ...await original<typeof import("@/api")>(), api: mocks.api }));
-vi.mock("@/lib/permissions", () => ({ useActionPermissions: () => ({ can: () => true }) }));
+vi.mock("@/lib/permissions", () => ({ useActionPermissions: () => ({ can: () => true }), useSessionModelPermission: () => () => true }));
 vi.mock("@/lib/sessions/editor-options", () => ({ useSessionConfigEditorOptions: () => ({}) }));
 // Every select becomes a native control; jsdom cannot lay out the popup.
 vi.mock("@/components/ui/select", async () => {
