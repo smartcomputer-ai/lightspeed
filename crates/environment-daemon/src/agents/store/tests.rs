@@ -18,30 +18,15 @@ fn limits() -> AgentLimits {
         stop_grace_ms: 100,
         read_lease_ms: 1_000,
         record_retention_ms: RETENTION_MS,
+        unread_retention_ms: UNREAD_RETENTION_MS,
     }
 }
 
 const RETENTION_MS: u64 = 60_000;
+const UNREAD_RETENTION_MS: u64 = 600_000;
 
-/// Opens the store once no other process shares its lock. A sibling test that
-/// spawns a process holds a copy of every open descriptor, the lock among
-/// them, from its fork until the exec closes it, so a reopen right after a
-/// drop can briefly see the lock taken.
 fn reopen(dir: &Path, limits: AgentLimits) -> anyhow::Result<AgentStore> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        match AgentStore::open(dir, limits.clone()) {
-            Err(error)
-                if error
-                    .to_string()
-                    .starts_with("cannot acquire agent journal lock")
-                    && std::time::Instant::now() < deadline =>
-            {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            result => return result,
-        }
-    }
+    AgentStore::open(dir, limits)
 }
 
 fn start() -> StartAgentParams {
@@ -112,10 +97,6 @@ async fn reservations_and_receipts_survive_restart() {
         SendReservation::New
     );
     assert!(store.append(id, line(b"done"), 42).await.unwrap());
-    assert!(
-        AgentStore::open(dir.path(), limits()).is_err(),
-        "only one daemon can own this database"
-    );
     drop(store);
 
     let store = reopen(dir.path(), limits()).unwrap();
@@ -219,7 +200,7 @@ async fn failed_appends_roll_back_and_missing_ranges_are_explicit() {
     // Fail between inserting a line and advancing its journal sequence.
     {
         let inner = store.0.lock().await;
-        inner.connection.execute_batch("CREATE TRIGGER fail_head BEFORE UPDATE OF head ON instances BEGIN SELECT RAISE(ABORT, 'injected failure'); END").unwrap();
+        inner.connection.execute_batch("CREATE TRIGGER fail_head BEFORE UPDATE OF head ON agent_instances BEGIN SELECT RAISE(ABORT, 'injected failure'); END").unwrap();
     }
     assert_eq!(
         store.append(id, line(b"bad"), 42).await.unwrap_err().kind(),
@@ -241,7 +222,10 @@ async fn failed_appends_roll_back_and_missing_ranges_are_explicit() {
         .lock()
         .await
         .connection
-        .execute("DELETE FROM messages WHERE id=?1 AND seq=2", [id.as_str()])
+        .execute(
+            "DELETE FROM agent_messages WHERE id=?1 AND seq=2",
+            [id.as_str()],
+        )
         .unwrap();
     let result = store.read(&read(id)).await.unwrap();
     assert_eq!(
@@ -360,7 +344,7 @@ async fn consumed_terminal_instances_expire_into_tombstones() {
     assert_eq!(
         store.expire(after_retention()).await.unwrap(),
         0,
-        "an unread journal keeps its instance"
+        "an unread journal outlasts the record retention"
     );
     store
         .read(&ReadAgentParams {
@@ -389,8 +373,8 @@ async fn consumed_terminal_instances_expire_into_tombstones() {
         .await
         .connection
         .query_row(
-            "SELECT (SELECT COUNT(*) FROM instances) + (SELECT COUNT(*) FROM messages)
-             + (SELECT COUNT(*) FROM sends) + (SELECT COUNT(*) FROM diagnostics)",
+            "SELECT (SELECT COUNT(*) FROM agent_instances) + (SELECT COUNT(*) FROM agent_messages)
+             + (SELECT COUNT(*) FROM agent_sends) + (SELECT COUNT(*) FROM agent_diagnostics)",
             [],
             |row| row.get(0),
         )
@@ -405,6 +389,43 @@ async fn consumed_terminal_instances_expire_into_tombstones() {
     assert_eq!(
         reopened.state(&other).await.unwrap_err().data,
         ErrorData::NotFound { reason: None }
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn unread_journals_expire_after_the_unread_retention_and_tombstones_are_forgotten() {
+    let dir = TempDir::new().unwrap();
+    let (store, request) = running(dir.path()).await;
+    let id = &request.instance_id;
+    assert!(store.append(id, line(b"out"), 1).await.unwrap());
+    store
+        .set_state(id, AgentInstanceState::Stopped {})
+        .await
+        .unwrap();
+    let ended = now_ms();
+    assert_eq!(
+        store
+            .expire(ended + UNREAD_RETENTION_MS as i64 - 1_000)
+            .await
+            .unwrap(),
+        0
+    );
+    let expired_at = ended + UNREAD_RETENTION_MS as i64 + 1_000;
+    assert_eq!(store.expire(expired_at).await.unwrap(), 1);
+    assert!(expired(store.state(id).await.unwrap_err()));
+
+    let forgotten_at = expired_at + (TOMBSTONE_RETENTIONS * RETENTION_MS) as i64;
+    store.expire(forgotten_at - 1).await.unwrap();
+    assert!(expired(store.state(id).await.unwrap_err()));
+    store.expire(forgotten_at).await.unwrap();
+    assert_eq!(
+        store.state(id).await.unwrap_err().data,
+        ErrorData::NotFound { reason: None }
+    );
+    assert_eq!(
+        store.reserve_start(&request, true).await.unwrap(),
+        StartReservation::New,
+        "a forgotten ID can start again"
     );
 }
 

@@ -177,12 +177,12 @@ impl Manager {
 }
 
 impl AgentManager {
-    pub(crate) fn has_store(state_dir: &Path) -> bool {
-        AgentStore::exists(&state_dir.join("agents"))
+    pub(crate) fn has_records(state_dir: &Path) -> anyhow::Result<bool> {
+        AgentStore::has_records(state_dir)
     }
 
     pub(crate) fn new(config: AgentConfig) -> anyhow::Result<Self> {
-        let store = AgentStore::open(&config.state_dir.join("agents"), config.limits.clone())?;
+        let store = AgentStore::open(&config.state_dir, config.limits.clone())?;
         Ok(Self {
             inner: Arc::new(Manager {
                 config,

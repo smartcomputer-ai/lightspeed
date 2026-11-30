@@ -649,7 +649,7 @@ for reuse. Disk use also includes database overhead and retained operation
 receipts. On a fresh state directory, envd advertises the capability when it has
 a launch file. `limits.agent` advertises the two configured limits along with
 `maxReadEntries`, `maxReadBytes`, `maxStderrBytes`, `stopGraceMs`, `readLeaseMs`,
-and `recordRetentionMs`.
+`recordRetentionMs`, and `unreadRetentionMs`.
 
 ### Agent calls
 
@@ -696,10 +696,14 @@ Start and send receipts remain with the instance record after acknowledgement.
 An ended instance can expire after `limits.agent.recordRetentionMs` (seven days
 on envd), measured from when it ended. It is eligible once the journal has been
 acknowledged through its end or read through its end after the instance ended.
+An ended instance whose journal was never consumed to its end expires after
+`limits.agent.unreadRetentionMs` instead (30 days on envd).
 envd checks expiry at startup and before each `agent/start`. It removes the
 expired journal, receipts, and diagnostics, and records the expired ID. A request
 for that ID, including `agent/start`, returns `notFound` with reason `expired`.
-An instance ID the daemon has never seen returns `notFound` without a reason.
+envd forgets an expired ID after four times the record retention.
+An instance ID the daemon has never seen, or has forgotten, returns `notFound`
+without a reason.
 
 ### Paths and confinement
 
@@ -879,15 +883,14 @@ recheck `create` and `ifMatch` at commit. Existing-tree materialization is
 refused at begin, or at commit if a destination appeared during the operation.
 
 Transfer journals tag native path encoding: Unix bytes or Windows UTF-16LE.
-Legacy untagged records are Unix records. Foreign or undecodable records are
-quarantined, never interpreted as native cleanup paths. A daemon restart fails
+Foreign or undecodable records are quarantined, never interpreted as native
+cleanup paths. A daemon restart fails
 interrupted operations and retries staging/spool cleanup; a sharing violation
 retains the cleanup record even after its receipt expires. A restart during
 commit reports an uncertain outcome because publication may already have
 occurred. Completed captures retain their inventories with their receipts.
-Windows flushes journal files before write-through replacement; this recovery
-contract covers daemon restart and does not promise directory durability after
-power loss.
+On every platform a journal write is committed to disk before its call
+returns.
 
 ## Registration channel
 

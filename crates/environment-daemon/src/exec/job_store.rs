@@ -1,13 +1,16 @@
-//! Job records and output on disk, written by one thread of their own.
+//! Job records and output, written by one thread of their own.
 //!
-//! Each job has a directory `<jobs>/<jobId>/` with `record.json`, its
-//! summary (rewritten only on state transitions), and its output as
-//! append-only framed logs: `output.head` holds the bytes below the head
-//! cap, `output.tail` the bytes after it. The tail log is compacted to the
+//! A job's record, its summary (rewritten only on state transitions), is a
+//! row in the daemon's record database. Its output is bytes on disk: a
+//! directory `<jobs>/<jobId>/` of append-only framed logs, where
+//! `output.head` holds the bytes below the head cap and `output.tail` the
+//! bytes after it. The tail log is compacted to the
 //! newest tail-cap bytes once it holds twice that, so a verbose job writes
 //! O(output) bytes in total and never more than the cap plus slack stays on
-//! disk. Writes are buffered and flushed on an interval and when the job
-//! finishes; nothing here runs on the runtime thread.
+//! disk. Output is buffered and flushed on an interval and when the job
+//! finishes. Records survive the daemon as soon as they are written and
+//! reach the disk with a later database sync. Nothing here runs on the
+//! runtime thread.
 //!
 //! Output waits for the store thread in a per-job pending buffer, not in
 //! the command queue: of the bytes past the head cap only the newest
@@ -25,14 +28,15 @@ use std::{
 };
 
 use environment_protocol::{data::exec::OutputStream, ids::JobId};
+use rusqlite::Connection;
 use tokio::sync::oneshot;
 
 use super::log::OutputLog;
+use crate::state_db::{self, Durability, StateDbError};
 
 /// How often buffered output reaches the disk while a job runs.
 const FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 
-const RECORD_FILE: &str = "record.json";
 const HEAD_FILE: &str = "output.head";
 const TAIL_FILE: &str = "output.tail";
 
@@ -42,7 +46,7 @@ const FRAME_HEADER_BYTES: usize = 13;
 enum Command {
     WriteRecord {
         job_id: JobId,
-        record: Vec<u8>,
+        record: String,
         done: Option<oneshot::Sender<()>>,
     },
     /// The job has pending output.
@@ -52,7 +56,7 @@ enum Command {
     /// Flushes and closes the job's output, then writes its final record.
     Finish {
         job_id: JobId,
-        record: Vec<u8>,
+        record: String,
         done: oneshot::Sender<()>,
     },
     Remove {
@@ -87,14 +91,58 @@ pub(crate) struct JobStore {
     sender: mpsc::Sender<Command>,
 }
 
+/// The job records of one daemon. The connection that reconciles them at
+/// startup becomes the store thread's.
+pub(crate) struct JobRecords {
+    connection: Connection,
+}
+
+impl JobRecords {
+    pub fn open(state_dir: &Path) -> Result<Self, StateDbError> {
+        Ok(Self {
+            connection: state_db::connect(state_dir, Durability::Buffered)?,
+        })
+    }
+
+    /// Every record as its job id and encoded record.
+    pub fn all(&self) -> rusqlite::Result<Vec<(String, String)>> {
+        let mut statement = self.connection.prepare("SELECT id, record FROM jobs")?;
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect()
+    }
+
+    pub fn write(&self, job_id: &str, record: &str) -> rusqlite::Result<()> {
+        self.connection.execute(
+            "INSERT INTO jobs(id, record) VALUES (?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET record = excluded.record",
+            [job_id, record],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove(&self, job_id: &str) -> rusqlite::Result<()> {
+        self.connection
+            .execute("DELETE FROM jobs WHERE id = ?1", [job_id])?;
+        Ok(())
+    }
+}
+
 impl JobStore {
-    /// Starts the store thread for job directories under `root`. Output at
-    /// offsets below `head_cap` goes to the head log, the rest to the tail
-    /// log, which keeps at least the newest `tail_cap` bytes.
-    pub fn start(root: PathBuf, head_cap: u64, tail_cap: u64) -> std::io::Result<Self> {
+    /// Starts the store thread over `records`, with output directories
+    /// under `root`. Output at offsets below `head_cap` goes to the head
+    /// log, the rest to the tail log, which keeps at least the newest
+    /// `tail_cap` bytes.
+    pub fn start(
+        records: JobRecords,
+        root: PathBuf,
+        head_cap: u64,
+        tail_cap: u64,
+    ) -> std::io::Result<Self> {
         let (sender, receiver) = mpsc::channel();
         let pending = PendingOutput::default();
         let writer = Writer {
+            records,
             root: root.clone(),
             head_cap,
             tail_cap,
@@ -117,8 +165,8 @@ impl JobStore {
         &self.root
     }
 
-    /// Queues a record write; the receiver answers once it is on disk.
-    pub fn write_record(&self, job_id: &JobId, record: Vec<u8>) -> oneshot::Receiver<()> {
+    /// Queues a record write; the receiver answers once it is committed.
+    pub fn write_record(&self, job_id: &JobId, record: String) -> oneshot::Receiver<()> {
         let (done, written) = oneshot::channel();
         self.send(Command::WriteRecord {
             job_id: job_id.clone(),
@@ -129,7 +177,7 @@ impl JobStore {
     }
 
     /// Queues a record write without waiting.
-    pub fn queue_record(&self, job_id: &JobId, record: Vec<u8>) {
+    pub fn queue_record(&self, job_id: &JobId, record: String) {
         self.send(Command::WriteRecord {
             job_id: job_id.clone(),
             record,
@@ -159,8 +207,8 @@ impl JobStore {
     }
 
     /// Flushes the job's output and writes its final record; answers once
-    /// both are on disk.
-    pub async fn finish(&self, job_id: &JobId, record: Vec<u8>) {
+    /// both are done.
+    pub async fn finish(&self, job_id: &JobId, record: String) {
         let (done, written) = oneshot::channel();
         self.send(Command::Finish {
             job_id: job_id.clone(),
@@ -245,6 +293,7 @@ impl Pending {
 }
 
 struct Writer {
+    records: JobRecords,
     root: PathBuf,
     head_cap: u64,
     tail_cap: u64,
@@ -334,6 +383,13 @@ impl Writer {
             Command::Remove { job_id } => {
                 lock(&self.pending).remove(&job_id);
                 self.open.remove(&job_id);
+                // The record goes first: output without a record is swept
+                // at the next start, a record without output would answer
+                // for output it no longer has.
+                if let Err(error) = self.records.remove(job_id.as_str()) {
+                    eprintln!("lightspeed-envd: could not remove job {job_id}: {error}");
+                    return;
+                }
                 let dir = self.root.join(job_id.as_str());
                 if let Err(error) = std::fs::remove_dir_all(&dir)
                     && error.kind() != std::io::ErrorKind::NotFound
@@ -344,15 +400,8 @@ impl Writer {
         }
     }
 
-    fn write_record(&self, job_id: &JobId, record: &[u8]) {
-        let dir = self.root.join(job_id.as_str());
-        let result = std::fs::create_dir_all(&dir).and_then(|()| {
-            let path = dir.join(RECORD_FILE);
-            let temp = dir.join(format!("{RECORD_FILE}.tmp"));
-            std::fs::write(&temp, record)?;
-            std::fs::rename(&temp, &path)
-        });
-        if let Err(error) = result {
+    fn write_record(&self, job_id: &JobId, record: &str) {
+        if let Err(error) = self.records.write(job_id.as_str(), record) {
             eprintln!("lightspeed-envd: could not persist job {job_id}: {error}");
         }
     }
@@ -522,7 +571,8 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn output_round_trips_with_head_tail_and_bounded_disk_use() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let store = JobStore::start(temp.path().to_owned(), 1000, 1000).expect("store");
+        let records = JobRecords::open(temp.path()).expect("records");
+        let store = JobStore::start(records, temp.path().to_owned(), 1000, 1000).expect("store");
         let job_id = JobId::new("verbose").unwrap();
         // 200 KiB through 8 KiB appends against a 1000-byte tail.
         let mut offset = 0u64;
@@ -531,7 +581,7 @@ mod tests {
             store.append(&job_id, offset, OutputStream::Stdout, &data);
             offset += data.len() as u64;
         }
-        store.finish(&job_id, b"{}".to_vec()).await;
+        store.finish(&job_id, "{}".to_owned()).await;
         let dir = temp.path().join("verbose");
         assert!(
             file_len(&dir.join(TAIL_FILE))
@@ -542,7 +592,8 @@ mod tests {
             file_len(&dir.join(HEAD_FILE)),
             1000 + FRAME_HEADER_BYTES as u64
         );
-        assert_eq!(std::fs::read(dir.join(RECORD_FILE)).unwrap(), b"{}");
+        let stored = || JobRecords::open(temp.path()).unwrap().all().unwrap();
+        assert_eq!(stored(), [("verbose".to_owned(), "{}".to_owned())]);
 
         let log = load_output(&dir, offset, 2000).expect("load");
         assert_eq!(log.end(), offset);
@@ -559,9 +610,10 @@ mod tests {
 
         store.remove(&job_id);
         let _ = store
-            .write_record(&JobId::new("other").unwrap(), b"{}".to_vec())
+            .write_record(&JobId::new("other").unwrap(), "{}".to_owned())
             .await;
         assert!(!dir.exists(), "commands run in order");
+        assert_eq!(stored(), [("other".to_owned(), "{}".to_owned())]);
     }
 
     #[test]

@@ -74,7 +74,8 @@
         "maxStderrBytes": 65536,
         "stopGraceMs": 5000,
         "readLeaseMs": 1800000,
-        "recordRetentionMs": 604800000
+        "recordRetentionMs": 604800000,
+        "unreadRetentionMs": 2592000000
       },
       "filesystem": {
         "maxReadFileBytes": 8388608,

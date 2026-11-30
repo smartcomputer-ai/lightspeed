@@ -8,8 +8,6 @@
 //! live group whose leader is gone is still the recorded one; a live leader
 //! must also match its recorded start time.
 
-use std::path::Path;
-
 use environment_protocol::ids::DaemonInstanceId;
 use serde::{Deserialize, Serialize};
 
@@ -58,16 +56,6 @@ impl SpawnRecord {
     pub fn group_survives(&self) -> bool {
         self.group().alive()
     }
-}
-
-/// Writes `value` as JSON to `path` through a sibling temporary file, so a
-/// crash leaves either the old or the new content.
-pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
-    let bytes = serde_json::to_vec(value).map_err(std::io::Error::other)?;
-    let mut temp = path.as_os_str().to_owned();
-    temp.push(".tmp");
-    std::fs::write(&temp, bytes)?;
-    std::fs::rename(&temp, path)
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]

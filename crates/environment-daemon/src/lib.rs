@@ -12,6 +12,7 @@ mod process_group;
 mod redaction;
 pub mod registration;
 pub mod server;
+mod state_db;
 pub mod upgrade;
 #[cfg(windows)]
 mod windows_security;
@@ -81,6 +82,9 @@ struct RuntimeInner {
     next_connection_id: AtomicU64,
     activity: Arc<ActivityClock>,
     shutdown: CancellationToken,
+    /// Declared last, so the claim on the state directory outlives the
+    /// managers' connections.
+    _state_owner: state_db::StateOwner,
 }
 
 /// Monotonic record of the last data-plane activity. Deliberately not a
@@ -133,6 +137,7 @@ impl DaemonRuntime {
     pub fn new(mut config: DaemonConfig) -> anyhow::Result<Self> {
         install_crypto_provider();
         config.state_dir = config::prepare_state_dir(&config.state_dir)?;
+        let state_owner = state_db::acquire(&config.state_dir)?;
         let default_cwd = environment_path(&config.cwd).context("cwd")?;
         let home_directory = home_directory(&config);
         let instance_id = mint_instance_id()?;
@@ -231,6 +236,7 @@ impl DaemonRuntime {
                 next_connection_id: AtomicU64::new(1),
                 activity,
                 shutdown: CancellationToken::new(),
+                _state_owner: state_owner,
             }),
         })
     }

@@ -24,10 +24,11 @@
 //! of journal acknowledgements. A terminal instance whose journal has been
 //! acknowledged through its end, or read through its end after it ended, is
 //! retained for `limits.agent.recordRetentionMs` from the end of the instance.
+//! A journal never consumed to its end is retained for
+//! `limits.agent.unreadRetentionMs` from the end of the instance instead.
 //! Then its journal, receipts and diagnostics are released together and a
-//! tombstone remains: requests for that ID return `notFound` (`expired`),
-//! including attempts to start that ID again. A journal never consumed to its
-//! end is retained.
+//! tombstone remains for a while: requests for that ID return `notFound`
+//! (`expired`), including attempts to start that ID again.
 
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use thiserror::Error;
@@ -94,6 +95,10 @@ pub struct AgentLimits {
     /// How long a terminal, fully consumed instance remains readable before
     /// its record expires.
     pub record_retention_ms: u64,
+    /// How long a terminal instance whose journal was never consumed to its
+    /// end remains readable before its record expires. At least
+    /// `recordRetentionMs`.
+    pub unread_retention_ms: u64,
 }
 
 /// `agent/start` reserves the instance ID durably before spawning. Repeating
@@ -438,6 +443,7 @@ mod tests {
             stop_grace_ms: 100,
             read_lease_ms: 1_800_000,
             record_retention_ms: 604_800_000,
+            unread_retention_ms: 2_592_000_000,
         };
         let page = serde_json::from_value(json!({
             "state": {"kind": "interrupted"},

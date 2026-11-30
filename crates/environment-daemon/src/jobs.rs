@@ -48,19 +48,15 @@ use crate::{
     dispatch::RequestContext,
     exec::{
         AfterExit, ExecOptions, Execution, OutputSink, PreparedCommand,
-        job_store::{JobStore, load_output},
+        job_store::{JobRecords, JobStore, load_output},
         log::OutputLog,
         outcome::describe_exit,
-        spawn_record::{SpawnRecord, write_json_atomic},
+        spawn_record::SpawnRecord,
         validate_command,
     },
     filesystem::Confinement,
     process_group,
 };
-
-/// Version of the persisted job record; a record of another version is
-/// quarantined.
-const JOB_RECORD_FORMAT: u32 = 1;
 
 /// Terminal jobs whose output stays in memory after completion or a load.
 const MAX_CACHED_OUTPUTS: usize = 16;
@@ -71,7 +67,7 @@ pub struct JobConfig {
     pub cwd: PathBuf,
     /// Resolves every `cwd` when the job starts running.
     pub confinement: Arc<Confinement>,
-    /// Records and output live in `<state_dir>/jobs`.
+    /// Holds the record database; output lives in `<state_dir>/jobs`.
     pub state_dir: PathBuf,
     /// Daemon variables no child inherits.
     pub scrubbed_env: Vec<String>,
@@ -144,7 +140,6 @@ impl OutputSink for JobOutput {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct StoredJob {
-    format: u32,
     job_id: JobId,
     request_id: JobRequestId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -206,8 +201,8 @@ impl StoredJob {
         }
     }
 
-    fn encode(&self) -> Vec<u8> {
-        serde_json::to_vec(self).expect("job records encode")
+    fn encode(&self) -> String {
+        serde_json::to_string(self).expect("job records encode")
     }
 }
 
@@ -235,20 +230,22 @@ impl JobManager {
         }
     }
     /// Loads job summaries and reconciles what an earlier instance left.
-    /// Never fails on a record: unreadable ones are quarantined.
+    /// Never fails on a record: unreadable ones are dropped.
     pub fn new(config: JobConfig) -> anyhow::Result<Self> {
         let jobs_dir = config.state_dir.join("jobs");
         std::fs::create_dir_all(&jobs_dir)?;
-        let quarantine_dir = config.state_dir.join("jobs-quarantine");
+        let records = JobRecords::open(&config.state_dir)?;
         let boot = process_group::boot_id();
         let now = now_ms();
         let mut state = JobsState::default();
-        for entry in std::fs::read_dir(&jobs_dir)? {
-            let path = entry?.path();
-            let mut record = match load_record(&path) {
+        for (id, stored) in records.all()? {
+            let mut record = match decode_record(&id, &stored) {
                 Ok(record) => record,
                 Err(reason) => {
-                    quarantine(&path, &quarantine_dir, &reason);
+                    eprintln!("lightspeed-envd: dropping unreadable job record {id}: {reason}");
+                    if let Err(error) = records.remove(&id) {
+                        eprintln!("lightspeed-envd: could not drop job record {id}: {error}");
+                    }
                     continue;
                 }
             };
@@ -270,10 +267,10 @@ impl JobManager {
                 record.finished_at_ms = Some(now);
                 // The last record predates the output the job produced.
                 let cap = config.limits.max_retained_output_bytes;
-                if let Ok(log) = load_output(&path, record.output_end_bytes, cap) {
+                if let Ok(log) = load_output(&jobs_dir.join(&id), record.output_end_bytes, cap) {
                     record.output_end_bytes = log.end();
                 }
-                if let Err(error) = write_json_atomic(&path.join("record.json"), &record) {
+                if let Err(error) = records.write(&id, &record.encode()) {
                     eprintln!(
                         "lightspeed-envd: could not persist interrupted job {}: {error}",
                         record.job_id
@@ -291,8 +288,9 @@ impl JobManager {
                 },
             );
         }
+        remove_orphan_output(&jobs_dir, &state.jobs);
         let cap = config.limits.max_retained_output_bytes;
-        let store = JobStore::start(jobs_dir, cap / 2, cap - cap / 2)?;
+        let store = JobStore::start(records, jobs_dir, cap / 2, cap - cap / 2)?;
         Ok(Self {
             inner: Arc::new(JobsInner {
                 config,
@@ -353,7 +351,6 @@ impl JobManager {
                 let seq = state.next_seq;
                 state.next_seq += 1;
                 let record = StoredJob {
-                    format: JOB_RECORD_FORMAT,
                     job_id: job.job_id.clone(),
                     request_id: params.request_id.clone(),
                     name: job.name,
@@ -946,8 +943,8 @@ impl JobManager {
             record.output_end_bytes = log.end();
             record
         };
-        // The output and the record are on disk before anyone sees the job
-        // terminal, so a later load from disk finds everything.
+        // The output and the record are written before anyone sees the job
+        // terminal, so a later load finds everything.
         self.inner
             .store
             .finish(&job_id, final_record.encode())
@@ -1336,43 +1333,42 @@ fn status_name(status: JobStatus) -> &'static str {
     }
 }
 
-/// Reads one job directory's record.
-fn load_record(dir: &Path) -> Result<StoredJob, String> {
-    if !dir.is_dir() {
-        return Err("not a job directory".to_owned());
-    }
-    let bytes = std::fs::read(dir.join("record.json")).map_err(|error| error.to_string())?;
-    let record: StoredJob = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-    if record.format != JOB_RECORD_FORMAT {
-        return Err(format!(
-            "record format {} is not {JOB_RECORD_FORMAT}",
-            record.format
-        ));
-    }
-    if dir.file_name().and_then(|name| name.to_str()) != Some(record.job_id.as_str()) {
-        return Err("the directory does not match the job id".to_owned());
+/// Decodes the record stored under `id`.
+fn decode_record(id: &str, stored: &str) -> Result<StoredJob, String> {
+    let record: StoredJob = serde_json::from_str(stored).map_err(|error| error.to_string())?;
+    if record.job_id.as_str() != id {
+        return Err("the record does not match its job id".to_owned());
     }
     Ok(record)
 }
 
-/// Moves an unreadable job aside so it never blocks startup again.
-fn quarantine(path: &Path, quarantine_dir: &Path, reason: &str) {
-    let name = path
-        .file_name()
-        .map_or_else(|| "job".into(), |name| name.to_string_lossy().into_owned());
-    let target = quarantine_dir.join(format!("{name}.{}", now_ms()));
-    let moved =
-        std::fs::create_dir_all(quarantine_dir).and_then(|()| std::fs::rename(path, &target));
-    match moved {
-        Ok(()) => eprintln!(
-            "lightspeed-envd: quarantined unreadable job record {} ({reason}) at {}",
-            path.display(),
-            target.display()
-        ),
-        Err(error) => eprintln!(
-            "lightspeed-envd: could not quarantine unreadable job record {} ({reason}): {error}",
-            path.display()
-        ),
+/// Removes output no record answers for: of a job whose record was removed
+/// just before the daemon stopped, or dropped as unreadable.
+fn remove_orphan_output(jobs_dir: &Path, jobs: &BTreeMap<JobId, JobEntry>) {
+    let Ok(entries) = std::fs::read_dir(jobs_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let known = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| JobId::new(name).ok())
+            .is_some_and(|job_id| jobs.contains_key(&job_id));
+        if known {
+            continue;
+        }
+        let path = entry.path();
+        let removed = if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        if let Err(error) = removed {
+            eprintln!(
+                "lightspeed-envd: could not remove orphaned job output {}: {error}",
+                path.display()
+            );
+        }
     }
 }
 
@@ -2233,19 +2229,36 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn unreadable_records_are_quarantined_instead_of_failing_startup() {
+    async fn unreadable_records_and_orphaned_output_are_dropped_at_startup() {
         let fixture = fixture();
-        let bad = fixture.state_dir.join("jobs").join("broken");
-        std::fs::create_dir_all(&bad).unwrap();
-        std::fs::write(bad.join("record.json"), b"{not json").unwrap();
-        std::fs::write(fixture.state_dir.join("jobs").join("stray.json"), b"{}").unwrap();
+        fixture
+            .manager
+            .start(&ctx(), start("kept", vec![job("kept", "echo kept")]))
+            .await
+            .unwrap();
+        finished(&fixture.manager, &["kept"]).await;
+        let jobs_dir = fixture.state_dir.join("jobs");
+        let records = JobRecords::open(&fixture.state_dir).unwrap();
+        records.write("broken", "{not json").unwrap();
+        std::fs::create_dir_all(jobs_dir.join("broken")).unwrap();
+        std::fs::create_dir_all(jobs_dir.join("orphan")).unwrap();
+        std::fs::write(jobs_dir.join("stray.json"), b"{}").unwrap();
+
         let restarted = manager_at(&fixture.root, &fixture.state_dir, limits());
         assert_eq!(restarted.running_count().await, 0);
-        assert!(!bad.exists());
-        let quarantined = std::fs::read_dir(fixture.state_dir.join("jobs-quarantine"))
+        let stored: Vec<String> = records
+            .all()
             .unwrap()
-            .count();
-        assert_eq!(quarantined, 2);
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(stored, ["kept"]);
+        let mut output: Vec<_> = std::fs::read_dir(&jobs_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        output.sort();
+        assert_eq!(output, ["kept"]);
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -35,7 +35,7 @@ impl AgentStore {
             }
             let (live, head, backlog): (bool, i64, u64) = tx
                 .query_row(
-                    "SELECT live, head, backlog FROM instances WHERE id = ?1",
+                    "SELECT live, head, backlog FROM agent_instances WHERE id = ?1",
                     [id.as_str()],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
@@ -52,11 +52,11 @@ impl AgentStore {
                 .checked_add(1)
                 .ok_or(StoreError::Invalid("stdout sequence overflow"))?;
             tx.execute(
-                "INSERT INTO messages(id,seq,body,received_ms) VALUES(?1,?2,?3,?4)",
+                "INSERT INTO agent_messages(id,seq,body,received_ms) VALUES(?1,?2,?3,?4)",
                 params![id.as_str(), seq, body, received_ms],
             )?;
             tx.execute(
-                "UPDATE instances SET head=?2, backlog=backlog+?3 WHERE id=?1",
+                "UPDATE agent_instances SET head=?2, backlog=backlog+?3 WHERE id=?1",
                 params![id.as_str(), seq, cost],
             )?;
             Ok(true)
@@ -76,7 +76,7 @@ impl AgentStore {
         self.transaction(move |tx, limits| {
             let (live, previous_end): (bool, u64) = tx
                 .query_row(
-                    "SELECT live,stderr_end FROM instances WHERE id=?1",
+                    "SELECT live,stderr_end FROM agent_instances WHERE id=?1",
                     [id.as_str()],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
@@ -91,16 +91,16 @@ impl AgentStore {
             let keep = (data.len() as u64).min(limits.max_stderr_bytes) as usize;
             if keep != 0 {
                 tx.execute(
-                    "INSERT INTO diagnostics(id,end_offset,body) VALUES(?1,?2,?3)",
+                    "INSERT INTO agent_diagnostics(id,end_offset,body) VALUES(?1,?2,?3)",
                     params![id.as_str(), end, &data[data.len() - keep..]],
                 )?;
             }
             tx.execute(
-                "UPDATE instances SET stderr_end=?2 WHERE id=?1",
+                "UPDATE agent_instances SET stderr_end=?2 WHERE id=?1",
                 params![id.as_str(), end],
             )?;
             tx.execute(
-                "DELETE FROM diagnostics WHERE id=?1 AND end_offset<=?2",
+                "DELETE FROM agent_diagnostics WHERE id=?1 AND end_offset<=?2",
                 params![id.as_str(), end.saturating_sub(limits.max_stderr_bytes)],
             )?;
             Ok(())
@@ -146,7 +146,7 @@ impl AgentStore {
                 bool,
             )> = tx
                 .query_row(
-                    "SELECT state,head,ack,stderr_end,drained FROM instances WHERE id=?1",
+                    "SELECT state,head,ack,stderr_end,drained FROM agent_instances WHERE id=?1",
                     [id],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
@@ -165,15 +165,15 @@ impl AgentStore {
                 }
                 if ack > acknowledged {
                     tx.execute(
-                        "UPDATE instances SET ack = ?2, backlog = CASE WHEN ?2 = head THEN 0
+                        "UPDATE agent_instances SET ack = ?2, backlog = CASE WHEN ?2 = head THEN 0
                          ELSE backlog - (
                              SELECT COALESCE(SUM(length(body) + 1), 0)
-                             FROM messages WHERE id = ?1 AND seq <= ?2
+                             FROM agent_messages WHERE id = ?1 AND seq <= ?2
                          ) END WHERE id = ?1",
                         params![id, ack],
                     )?;
                     tx.execute(
-                        "DELETE FROM messages WHERE id=?1 AND seq<=?2",
+                        "DELETE FROM agent_messages WHERE id=?1 AND seq<=?2",
                         params![id, ack],
                     )?;
                     acknowledged = ack;
@@ -198,7 +198,7 @@ impl AgentStore {
             // A settled journal read through its end may expire after the
             // record retention, even if the final page is never acknowledged.
             if !drained && !is_live(&page.state) && page.next == page.end {
-                tx.execute("UPDATE instances SET drained=1 WHERE id=?1", [id])?;
+                tx.execute("UPDATE agent_instances SET drained=1 WHERE id=?1", [id])?;
             }
             Ok(page)
         })
@@ -214,7 +214,7 @@ fn read_stderr(
 ) -> Result<AgentStderrTail, StoreError> {
     let start = end.saturating_sub(wanted);
     let mut bytes = Vec::new();
-    let mut stmt = tx.prepare("SELECT end_offset, body FROM diagnostics WHERE id=?1 AND end_offset>?2 ORDER BY end_offset")?;
+    let mut stmt = tx.prepare("SELECT end_offset, body FROM agent_diagnostics WHERE id=?1 AND end_offset>?2 ORDER BY end_offset")?;
     let mut rows = stmt.query(params![id, start])?;
     while let Some(row) = rows.next()? {
         let chunk_end: u64 = row.get(0)?;
@@ -260,7 +260,7 @@ fn fill_page(
         return Ok(());
     }
     let mut stmt = tx.prepare(
-        "SELECT seq,body,received_ms FROM messages WHERE id=?1 AND seq>?2 ORDER BY seq LIMIT ?3",
+        "SELECT seq,body,received_ms FROM agent_messages WHERE id=?1 AND seq>?2 ORDER BY seq LIMIT ?3",
     )?;
     let mut rows = stmt.query(params![
         request.instance_id.as_str(),

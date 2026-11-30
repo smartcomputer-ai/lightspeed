@@ -325,6 +325,12 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "unreadRetentionMs": {
+          "description": "How long a terminal instance whose journal was never consumed to its\nend remains readable before its record expires. At least\n`recordRetentionMs`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
         }
       },
       "required": [
@@ -335,7 +341,8 @@
         "maxStderrBytes",
         "stopGraceMs",
         "readLeaseMs",
-        "recordRetentionMs"
+        "recordRetentionMs",
+        "unreadRetentionMs"
       ],
       "type": "object"
     },

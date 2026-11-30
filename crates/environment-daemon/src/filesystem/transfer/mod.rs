@@ -55,7 +55,7 @@ use environment_protocol::{
 
 use super::{confinement::Confinement, io_error, search::check_quota};
 use capture::{Capture, ReadFailure};
-use journal::Record;
+use journal::{Journal, Record};
 use publish::{ChunkFailure, Kind, Publish};
 
 /// Content hashed or copied by one `transfer/advance`.
@@ -87,7 +87,9 @@ pub(crate) struct Transfers {
 
 struct Shared {
     confinement: Arc<Confinement>,
-    journal: PathBuf,
+    journal: Journal,
+    /// Upload spools, under `<state_dir>/transfers`.
+    spools: PathBuf,
     ceilings: TransferCeilings,
     writable: bool,
     active: Mutex<BTreeMap<TransferOperationId, Arc<Operation>>>,
@@ -135,30 +137,32 @@ enum Found {
 }
 
 impl Transfers {
-    /// Journal under `<state_dir>/transfers`. Operations a restart
-    /// interrupted are recorded as failed (`aborted`) and their staging is
-    /// discarded.
+    /// Records in the daemon's database, upload spools under
+    /// `<state_dir>/transfers`. Operations a restart interrupted are
+    /// recorded as failed (`aborted`) and their staging is discarded.
     pub fn new(
         confinement: Arc<Confinement>,
         ceilings: TransferCeilings,
         writable: bool,
     ) -> Result<Self, ProtocolError> {
-        let journal = confinement.state_dir().join("transfers");
+        let spools = confinement.state_dir().join("transfers");
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
             std::fs::DirBuilder::new()
                 .recursive(true)
                 .mode(super::os::PRIVATE_DIRECTORY_MODE)
-                .create(&journal)
-                .map_err(|error| io_error(error, journal.display()))?;
+                .create(&spools)
+                .map_err(|error| io_error(error, spools.display()))?;
         }
         #[cfg(windows)]
-        crate::windows_security::prepare_private_directory(&journal)
-            .map_err(|error| io_error(error, journal.display()))?;
+        crate::windows_security::prepare_private_directory(&spools)
+            .map_err(|error| io_error(error, spools.display()))?;
+        let journal = Journal::open(confinement.state_dir())?;
         let shared = Arc::new(Shared {
             confinement,
             journal,
+            spools,
             ceilings,
             writable,
             active: Mutex::new(BTreeMap::new()),
@@ -254,7 +258,7 @@ impl Shared {
         if let Some(operation) = self.active_map().get(id).cloned() {
             return Ok(Found::Active(operation));
         }
-        let Some(record) = journal::read(&self.journal, id)? else {
+        let Some(record) = self.journal.read(id)? else {
             return Err(ProtocolError::not_found(format!("unknown transfer {id}")));
         };
         if !record.status.phase.is_finished() {
@@ -291,7 +295,7 @@ impl Shared {
         {
             let mut state = operation.lock();
             if let Some(record) = &state.unpersisted {
-                if let Err(error) = journal::write(&self.journal, &operation.id, record) {
+                if let Err(error) = self.journal.write(&operation.id, record) {
                     eprintln!(
                         "lightspeed-envd: journaling the receipt of transfer {}: {error}",
                         operation.id
@@ -369,7 +373,7 @@ impl Shared {
             spool,
             committing: false,
         };
-        if let Err(error) = journal::write(&self.journal, &operation.id, &record) {
+        if let Err(error) = self.journal.write(&operation.id, &record) {
             eprintln!(
                 "lightspeed-envd: journaling the receipt of transfer {}: {error}",
                 operation.id
@@ -461,8 +465,7 @@ impl Shared {
         // The record names the staging directory before it exists, so an
         // exit at any later point leaves nothing a restart cannot find.
         let recorded = admitted.and_then(|()| {
-            journal::write(
-                &self.journal,
+            self.journal.write(
                 &id,
                 &Record {
                     format: journal::JournalFormat::native(),
@@ -482,7 +485,7 @@ impl Shared {
         if let Work::Publish(publish) = &mut work
             && let Err(error) = publish.create_stage()
         {
-            journal::remove(&self.journal, &id);
+            self.journal.remove(&id);
             drop(active);
             discard(work);
             return Err(error);
@@ -546,7 +549,7 @@ impl Shared {
             let status = operation.lock().status.clone();
             return answer_finished_or_active(status, Call::Begin).map(Some);
         }
-        match journal::read(&self.journal, id)? {
+        match self.journal.read(id)? {
             None => Ok(None),
             Some(record) if record.params != *params => Err(in_use()),
             Some(_) => match self.find(id)? {
@@ -648,8 +651,8 @@ impl Shared {
         };
         let spool = tempfile::Builder::new()
             .prefix(&format!("{}.spool-", params.operation_id))
-            .tempdir_in(&self.journal)
-            .map_err(|error| io_error(error, self.journal.display()))?;
+            .tempdir_in(&self.spools)
+            .map_err(|error| io_error(error, self.spools.display()))?;
         let publish = Publish::begin(confinement, destination, kind, limits, spool)?;
         let segments = publish.destination_segments.clone();
         Ok((Work::Publish(Box::new(publish)), Some(segments)))
@@ -685,12 +688,9 @@ impl Shared {
         )?;
         let retained = |status: TransferStatus| {
             let index = params.index as usize;
-            let page = journal::read_inventory(
-                &self.journal,
-                &params.operation_id,
-                index,
-                params.limit as usize,
-            )?;
+            let page =
+                self.journal
+                    .read_inventory(&params.operation_id, index, params.limit as usize)?;
             let Some((entries, more)) = page else {
                 return Err(phase_error("the transfer is finished"));
             };
@@ -947,13 +947,14 @@ impl Shared {
                     // The inventory is retained before the receipt that
                     // answers for it.
                     Work::Capture(capture) if state.status.phase == TransferPhase::Inventory => {
-                        journal::write_inventory(&shared.journal, &operation.id, &capture.entries)
+                        shared
+                            .journal
+                            .write_inventory(&operation.id, &capture.entries)
                     }
                     Work::Publish(publish) if state.status.phase == TransferPhase::Ready => {
                         // Recorded first: a restart during the commit must
                         // not claim that nothing was published.
-                        journal::write(
-                            &shared.journal,
+                        shared.journal.write(
                             &operation.id,
                             &Record {
                                 format: journal::JournalFormat::native(),
@@ -995,23 +996,22 @@ impl Shared {
     /// Convert operations left active by an earlier daemon instance and
     /// drop expired receipts.
     fn recover(&self) {
-        for (id, record) in journal::all(&self.journal) {
+        for (id, record) in self.journal.all() {
             if !record.status.phase.is_finished() {
                 self.interrupted(&id, record);
             } else {
                 self.settle_receipt(&id, record, journal::now_ms());
             }
         }
-        journal::remove_orphan_inventories(&self.journal);
         // Spools of operations without a record (a crash between creating
         // the spool and the first journal write).
-        if let Ok(entries) = std::fs::read_dir(&self.journal) {
+        if let Ok(entries) = std::fs::read_dir(&self.spools) {
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
                 if let Some((id, _)) = name.split_once(".spool-")
                     && let Ok(id) = TransferOperationId::new(id)
-                    && journal::read(&self.journal, &id).ok().flatten().is_none()
+                    && self.journal.read(&id).ok().flatten().is_none()
                 {
                     let _ = std::fs::remove_dir_all(entry.path());
                 }
@@ -1027,7 +1027,7 @@ impl Shared {
             record.stage = Some(stage);
         }
         if let Some(spool) = record.spool.take()
-            && spool.parent() == Some(self.journal.as_path())
+            && spool.parent() == Some(self.spools.as_path())
             && let Err(error) = std::fs::remove_dir_all(&spool)
             && error.kind() != std::io::ErrorKind::NotFound
         {
@@ -1046,13 +1046,13 @@ impl Shared {
         if expired {
             self.release(&mut record);
             if record.stage.is_none() && record.spool.is_none() {
-                journal::remove(&self.journal, id);
-            } else if let Err(error) = journal::write(&self.journal, id, &record) {
+                self.journal.remove(id);
+            } else if let Err(error) = self.journal.write(id, &record) {
                 eprintln!("lightspeed-envd: retaining transfer cleanup {id}: {error}");
             }
         } else if record.stage.is_some() || record.spool.is_some() {
             self.release(&mut record);
-            if let Err(error) = journal::write(&self.journal, id, &record) {
+            if let Err(error) = self.journal.write(id, &record) {
                 eprintln!("lightspeed-envd: settling the receipt of transfer {id}: {error}");
             }
         }
@@ -1076,7 +1076,7 @@ impl Shared {
         record.status.deadline_at_ms = None;
         record.status.receipt_expires_at_ms =
             Some(journal::now_ms().saturating_add(self.retention_ms()));
-        if let Err(error) = journal::write(&self.journal, id, &record) {
+        if let Err(error) = self.journal.write(id, &record) {
             eprintln!("lightspeed-envd: recording interrupted transfer {id}: {error}");
         }
         record.status
@@ -1103,7 +1103,7 @@ impl Shared {
         // removal of their staging had its time.
         let finished_before = now.saturating_sub(SWEEP_INTERVAL.as_millis() as i64);
         let retention = self.retention_ms();
-        for (id, record) in journal::all(&self.journal) {
+        for (id, record) in self.journal.all() {
             let due = record.status.receipt_expires_at_ms.is_none_or(|expires| {
                 expires <= now || expires.saturating_sub(retention) <= finished_before
             });

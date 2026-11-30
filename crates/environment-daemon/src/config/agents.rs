@@ -29,6 +29,10 @@ const AGENT_READ_LEASE: Duration = Duration::from_secs(30 * 60);
 /// How long a terminal, fully consumed instance keeps its record, journal
 /// tail and send receipts, matching the job record retention.
 const AGENT_RECORD_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// How long a terminal instance nobody read to its end keeps the same. An
+/// abandoned journal may hold `maxUnacknowledgedBytes`, so it cannot stay
+/// for good.
+const AGENT_UNREAD_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 #[derive(Clone)]
 pub(crate) struct AgentLaunch {
@@ -68,7 +72,7 @@ impl AgentSettings {
             Ok(file) => serde_json::from_reader(std::io::BufReader::new(file))
                 .with_context(|| format!("decode {}", path.display()))?,
             Err(error) if error.kind() == ErrorKind::NotFound => {
-                if !crate::agents::AgentManager::has_store(state_dir) {
+                if !crate::agents::AgentManager::has_records(state_dir)? {
                     return Ok(None);
                 }
                 // The previous catalog may have been removed; its instances are still readable.
@@ -152,6 +156,7 @@ impl AgentSettings {
                 stop_grace_ms: 5000,
                 read_lease_ms: AGENT_READ_LEASE.as_millis() as u64,
                 record_retention_ms: AGENT_RECORD_RETENTION.as_millis() as u64,
+                unread_retention_ms: AGENT_UNREAD_RETENTION.as_millis() as u64,
             },
         })
     }

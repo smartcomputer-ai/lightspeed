@@ -19,7 +19,10 @@ keep the same identity:
 
 Give each daemon its own state directory and keep it outside the working
 directory. If two daemons share one identity, the newer connection replaces
-the older. Keep state directories out of shared images and volumes.
+the older. Keep state directories out of shared images and volumes. Put the
+directory on a local disk, not a network file share: the daemon keeps a
+SQLite database there, and a second daemon started on the same directory
+refuses to start.
 
 File tools protect the daemon state and registration key file. Other readable
 secrets are accessible inside the daemon's filesystem root, including the

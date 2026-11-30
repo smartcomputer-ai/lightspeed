@@ -1,13 +1,9 @@
-//! Transactional instance, input receipt and stdout journal storage. A single
-//! daemon owns this database. Each operation runs off the Tokio runtime and
-//! returns only after SQLite commits its effects.
+//! Transactional instance, input receipt and stdout journal storage in the
+//! daemon's record database. Each operation runs off the Tokio runtime and
+//! returns only after SQLite commits its effects to disk.
 mod journal;
 
-use std::{
-    fs::{File, OpenOptions},
-    path::Path,
-    sync::Arc,
-};
+use std::{path::Path, sync::Arc};
 
 use environment_protocol::{
     data::agent::{
@@ -21,9 +17,11 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::sync::Mutex;
 
-use crate::{exec::spawn_record::SpawnRecord, process_group};
-
-const DATABASE: &str = "journal.sqlite3";
+use crate::{
+    exec::spawn_record::SpawnRecord,
+    process_group,
+    state_db::{self, Durability},
+};
 
 #[derive(Clone)]
 pub(super) struct AgentStore(Arc<Mutex<Inner>>);
@@ -31,8 +29,6 @@ pub(super) struct AgentStore(Arc<Mutex<Inner>>);
 struct Inner {
     connection: Connection,
     limits: AgentLimits,
-    // Keep the lock until the SQLite connection closes.
-    _owner: File,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -70,61 +66,27 @@ impl StoreError {
 }
 
 impl AgentStore {
-    pub(super) fn exists(dir: &Path) -> bool {
-        dir.join(DATABASE).exists()
+    /// An earlier daemon left instances or expired ids here.
+    pub(super) fn has_records(state_dir: &Path) -> anyhow::Result<bool> {
+        let connection = state_db::connect(state_dir, Durability::Buffered)?;
+        Ok(connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_instances)
+                 OR EXISTS(SELECT 1 FROM agent_expired)",
+            [],
+            |row| row.get(0),
+        )?)
     }
 
-    pub(super) fn open(dir: &Path, limits: AgentLimits) -> anyhow::Result<Self> {
-        std::fs::create_dir_all(dir)?;
-        let owner = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(dir.join("owner.lock"))?;
-        owner
-            .try_lock()
-            .map_err(|error| anyhow::anyhow!("cannot acquire agent journal lock: {error}"))?;
-        let mut connection = Connection::open(dir.join(DATABASE))?;
-        connection.execute_batch("
-            PRAGMA journal_mode = WAL;
-            PRAGMA synchronous = FULL;
-            PRAGMA foreign_keys = ON;
-            CREATE TABLE IF NOT EXISTS instances (
-                id TEXT PRIMARY KEY, request TEXT NOT NULL, state TEXT NOT NULL,
-                live INTEGER NOT NULL, spawn TEXT,
-                head INTEGER NOT NULL DEFAULT 0, ack INTEGER NOT NULL DEFAULT 0,
-                backlog INTEGER NOT NULL DEFAULT 0 CHECK(backlog >= 0),
-                stderr_end INTEGER NOT NULL DEFAULT 0,
-                terminal_ms INTEGER, drained INTEGER NOT NULL DEFAULT 0,
-                CHECK((live = 1) = (terminal_ms IS NULL))
-            );
-            CREATE INDEX IF NOT EXISTS live_instances ON instances(id) WHERE live = 1;
-            CREATE INDEX IF NOT EXISTS ended_instances ON instances(terminal_ms) WHERE live = 0;
-            CREATE TABLE IF NOT EXISTS messages (
-                id TEXT NOT NULL REFERENCES instances(id), seq INTEGER NOT NULL, body BLOB NOT NULL,
-                received_ms INTEGER NOT NULL, PRIMARY KEY(id, seq)
-            ) WITHOUT ROWID;
-            CREATE TABLE IF NOT EXISTS sends (
-                id TEXT NOT NULL REFERENCES instances(id), operation TEXT NOT NULL,
-                fingerprint BLOB NOT NULL, outcome TEXT CHECK(outcome IN ('written','unknown')),
-                PRIMARY KEY(id, operation)
-            ) WITHOUT ROWID;
-            CREATE INDEX IF NOT EXISTS pending_sends ON sends(id) WHERE outcome IS NULL;
-            CREATE TABLE IF NOT EXISTS diagnostics (
-                id TEXT NOT NULL REFERENCES instances(id), end_offset INTEGER NOT NULL, body BLOB NOT NULL,
-                PRIMARY KEY(id, end_offset)
-            ) WITHOUT ROWID;
-            CREATE TABLE IF NOT EXISTS expired (id TEXT PRIMARY KEY) WITHOUT ROWID;
-        ")?;
+    pub(super) fn open(state_dir: &Path, limits: AgentLimits) -> anyhow::Result<Self> {
+        let mut connection = state_db::connect(state_dir, Durability::Synced)?;
         Self::recover(&mut connection)?;
         {
             let tx = connection.transaction()?;
-            expire(&tx, now_ms(), limits.record_retention_ms)?;
+            expire(&tx, now_ms(), &limits)?;
             tx.commit()?;
         }
         let largest: Option<u64> =
-            connection.query_row("SELECT MAX(length(body)) FROM messages", [], |row| {
+            connection.query_row("SELECT MAX(length(body)) FROM agent_messages", [], |row| {
                 row.get(0)
             })?;
         if let Some(size) = largest
@@ -134,19 +96,16 @@ impl AgentStore {
                 "agent journal has a retained {size}-byte message; raise maxMessageBytes to at least {size} and acknowledge the message before lowering it"
             );
         }
-        Ok(Self(Arc::new(Mutex::new(Inner {
-            connection,
-            limits,
-            _owner: owner,
-        }))))
+        Ok(Self(Arc::new(Mutex::new(Inner { connection, limits }))))
     }
 
     fn recover(connection: &mut Connection) -> Result<(), StoreError> {
         let tx = connection.transaction()?;
         {
             let boot = process_group::boot_id();
-            let mut stmt =
-                tx.prepare("SELECT spawn FROM instances WHERE live = 1 AND spawn IS NOT NULL")?;
+            let mut stmt = tx.prepare(
+                "SELECT spawn FROM agent_instances WHERE live = 1 AND spawn IS NOT NULL",
+            )?;
             for spawn in stmt.query_map([], |row| row.get::<_, String>(0))? {
                 let record: SpawnRecord = serde_json::from_str(&spawn?)?;
                 if record.same_boot(boot.as_deref()) {
@@ -155,7 +114,7 @@ impl AgentStore {
             }
         }
         tx.execute(
-            "UPDATE instances SET state = ?1, live = 0, spawn = NULL, terminal_ms = ?2
+            "UPDATE agent_instances SET state = ?1, live = 0, spawn = NULL, terminal_ms = ?2
              WHERE live = 1",
             params![
                 serde_json::to_string(&AgentInstanceState::Interrupted {})?,
@@ -163,7 +122,7 @@ impl AgentStore {
             ],
         )?;
         tx.execute(
-            "UPDATE sends SET outcome = 'unknown' WHERE outcome IS NULL",
+            "UPDATE agent_sends SET outcome = 'unknown' WHERE outcome IS NULL",
             [],
         )?;
         tx.commit()?;
@@ -179,9 +138,7 @@ impl AgentStore {
         // workers merely waiting for this connection.
         let mut inner = Arc::clone(&self.0).lock_owned().await;
         tokio::task::spawn_blocking(move || {
-            let Inner {
-                connection, limits, ..
-            } = &mut *inner;
+            let Inner { connection, limits } = &mut *inner;
             let tx = connection.transaction()?;
             let value = operation(&tx, limits)?;
             tx.commit()?;
@@ -201,7 +158,7 @@ impl AgentStore {
         self.transaction(move |tx, _| {
             let record = tx
                 .query_row(
-                    "SELECT request, state FROM instances WHERE id = ?1",
+                    "SELECT request, state FROM agent_instances WHERE id = ?1",
                     [params.instance_id.as_str()],
                     |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
                 )
@@ -227,7 +184,7 @@ impl AgentStore {
                 .into());
             }
             tx.execute(
-                "INSERT INTO instances(id, request, state, live) VALUES (?1, ?2, ?3, 1)",
+                "INSERT INTO agent_instances(id, request, state, live) VALUES (?1, ?2, ?3, 1)",
                 params![
                     params.instance_id.as_str(),
                     serde_json::to_string(&params)?,
@@ -247,7 +204,7 @@ impl AgentStore {
         let id = id.clone();
         self.transaction(move |tx, _| {
             let changed = tx.execute(
-                "UPDATE instances SET spawn = ?2 WHERE id = ?1 AND live = 1",
+                "UPDATE agent_instances SET spawn = ?2 WHERE id = ?1 AND live = 1",
                 params![id.as_str(), serde_json::to_string(&spawn)?],
             )?;
             if changed != 1 {
@@ -289,7 +246,7 @@ impl AgentStore {
                 return Err(StoreError::Invalid("invalid instance state transition"));
             }
             tx.execute(
-                "UPDATE instances SET state = ?2, live = ?3,
+                "UPDATE agent_instances SET state = ?2, live = ?3,
                  spawn = CASE WHEN ?3 THEN spawn ELSE NULL END,
                  terminal_ms = CASE WHEN ?3 THEN NULL ELSE ?4 END WHERE id = ?1",
                 params![
@@ -304,10 +261,10 @@ impl AgentStore {
         .await
     }
 
-    /// Release terminal, fully consumed instances past the record retention
-    /// at `now_ms`, leaving a tombstone for each. Returns how many expired.
+    /// Release terminal instances past their retention at `now_ms`, leaving
+    /// a tombstone for each. Returns how many expired.
     pub(super) async fn expire(&self, now_ms: i64) -> Result<usize, ProtocolError> {
-        self.transaction(move |tx, limits| expire(tx, now_ms, limits.record_retention_ms))
+        self.transaction(move |tx, limits| expire(tx, now_ms, limits))
             .await
     }
 
@@ -323,7 +280,7 @@ impl AgentStore {
             let digest = Sha256::digest(data.as_bytes());
             let previous = tx
                 .query_row(
-                    "SELECT fingerprint, outcome FROM sends WHERE id = ?1 AND operation = ?2",
+                    "SELECT fingerprint, outcome FROM agent_sends WHERE id = ?1 AND operation = ?2",
                     params![id.as_str(), operation.as_str()],
                     |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Option<String>>(1)?)),
                 )
@@ -357,7 +314,7 @@ impl AgentStore {
                 .into());
             }
             tx.execute(
-                "INSERT INTO sends(id, operation, fingerprint) VALUES (?1, ?2, ?3)",
+                "INSERT INTO agent_sends(id, operation, fingerprint) VALUES (?1, ?2, ?3)",
                 params![id.as_str(), operation.as_str(), digest.as_slice()],
             )?;
             Ok(SendReservation::New)
@@ -379,7 +336,7 @@ impl AgentStore {
                 AgentSendOutcome::Unknown => "unknown",
             };
             let changed = tx.execute(
-                "UPDATE sends SET outcome = ?3 WHERE id = ?1 AND operation = ?2
+                "UPDATE agent_sends SET outcome = ?3 WHERE id = ?1 AND operation = ?2
                  AND (outcome IS NULL OR outcome = ?3)",
                 params![id.as_str(), operation.as_str(), outcome],
             )?;
@@ -395,7 +352,7 @@ impl AgentStore {
 fn state(tx: &Transaction<'_>, id: &AgentInstanceId) -> Result<AgentInstanceState, StoreError> {
     let stored: Option<String> = tx
         .query_row(
-            "SELECT state FROM instances WHERE id = ?1",
+            "SELECT state FROM agent_instances WHERE id = ?1",
             [id.as_str()],
             |row| row.get(0),
         )
@@ -418,7 +375,7 @@ fn missing_instance(tx: &Transaction<'_>, id: &AgentInstanceId) -> StoreError {
 
 fn is_expired(tx: &Transaction<'_>, id: &AgentInstanceId) -> Result<bool, StoreError> {
     Ok(tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM expired WHERE id = ?1)",
+        "SELECT EXISTS(SELECT 1 FROM agent_expired WHERE id = ?1)",
         [id.as_str()],
         |row| row.get(0),
     )?)
@@ -435,29 +392,51 @@ fn expired_instance(id: &AgentInstanceId) -> ProtocolError {
     )
 }
 
+/// A tombstone outlives its instance's record by this many record
+/// retentions. After that the ID is unknown again.
+const TOMBSTONE_RETENTIONS: u64 = 4;
+
 /// Deletes each expired instance with its journal, receipts and diagnostics
-/// in the caller's transaction. A journal never consumed to its end keeps
-/// its instance.
-fn expire(tx: &Transaction<'_>, now_ms: i64, retention_ms: u64) -> Result<usize, StoreError> {
-    let cutoff = now_ms.saturating_sub(i64::try_from(retention_ms).unwrap_or(i64::MAX));
+/// in the caller's transaction, and forgets old tombstones. A consumed
+/// journal expires after the record retention, one never consumed to its
+/// end after the unread retention.
+fn expire(tx: &Transaction<'_>, now_ms: i64, limits: &AgentLimits) -> Result<usize, StoreError> {
+    let before =
+        |retention_ms: u64| now_ms.saturating_sub(i64::try_from(retention_ms).unwrap_or(i64::MAX));
     let ids = tx
         .prepare(
-            "SELECT id FROM instances WHERE live = 0 AND terminal_ms <= ?1
-             AND (ack = head OR drained = 1)",
+            "SELECT id FROM agent_instances WHERE live = 0 AND (
+                 (terminal_ms <= ?1 AND (ack = head OR drained = 1)) OR terminal_ms <= ?2
+             )",
         )?
-        .query_map([cutoff], |row| row.get::<_, String>(0))?
+        .query_map(
+            [
+                before(limits.record_retention_ms),
+                before(limits.unread_retention_ms),
+            ],
+            |row| row.get::<_, String>(0),
+        )?
         .collect::<Result<Vec<_>, _>>()?;
     for id in &ids {
         for statement in [
-            "DELETE FROM messages WHERE id = ?1",
-            "DELETE FROM sends WHERE id = ?1",
-            "DELETE FROM diagnostics WHERE id = ?1",
-            "DELETE FROM instances WHERE id = ?1",
-            "INSERT INTO expired(id) VALUES (?1)",
+            "DELETE FROM agent_messages WHERE id = ?1",
+            "DELETE FROM agent_sends WHERE id = ?1",
+            "DELETE FROM agent_diagnostics WHERE id = ?1",
+            "DELETE FROM agent_instances WHERE id = ?1",
         ] {
             tx.prepare_cached(statement)?.execute([id])?;
         }
+        tx.prepare_cached("INSERT INTO agent_expired(id, expired_ms) VALUES (?1, ?2)")?
+            .execute(params![id, now_ms])?;
     }
+    tx.execute(
+        "DELETE FROM agent_expired WHERE expired_ms <= ?1",
+        [before(
+            limits
+                .record_retention_ms
+                .saturating_mul(TOMBSTONE_RETENTIONS),
+        )],
+    )?;
     Ok(ids.len())
 }
 
