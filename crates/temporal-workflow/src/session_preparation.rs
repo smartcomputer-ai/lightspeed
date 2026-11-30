@@ -7,26 +7,6 @@ use harness::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const ACTIVE_ENVIRONMENT_CATALOG_KEY: &str = "runtime.catalog.active_environment";
-
-/// Only the selected attachment's access and working directory scope its platform observation.
-pub fn active_environment_platform_origin(
-    feature: Option<&harness::EnvironmentsFeature>,
-    selected: Option<&harness::EnvironmentId>,
-) -> Option<String> {
-    let attachment = feature?.attachment(selected?.as_str())?;
-    let scope = serde_json::to_vec(&(
-        &attachment.environment_id,
-        attachment.access,
-        &attachment.working_directory,
-    ))
-    .expect("environment platform scope is serializable");
-    Some(format!(
-        "runtime.environment.platform:{}",
-        harness::BlobRef::from_bytes(&scope)
-    ))
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionToolsetSource {
     pub config: SessionConfig,

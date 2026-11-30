@@ -55,24 +55,25 @@ pub(super) async fn refresh_context(
     let current_environments = request.active_catalogs.get(&ContextEntryKey::new(
         tools::catalog::ENVIRONMENT_CATALOG_CONTEXT_KEY,
     ));
+    let subagents = request.subagents.as_ref();
+    let discover_agents = subagents.is_some_and(|grant| grant.allow_environment_agents);
     let mut commands = Vec::new();
-    let environment_sources = crate::environments::sources::refresh(
-        deps.blobs.as_ref(),
+    let environment_sources = crate::environments::sources::Discovery::new(
         deps.environment_resolver.as_ref(),
         deps.environment_gateway.as_ref(),
-        &request.session_id,
         request.environments.as_ref(),
         request.active_environment_id.as_ref(),
+    )
+    .refresh(
+        deps.blobs.as_ref(),
+        &request.session_id,
         request.active_catalogs.get(&ContextEntryKey::new(
             tools::skills::environment::ENVIRONMENT_SKILL_CATALOG_CONTEXT_KEY,
         )),
+        discover_agents,
     )
     .await
     .map_err(activity_error)?;
-    let current_platform = request.active_catalogs.get(&ContextEntryKey::new(
-        temporal_workflow::ACTIVE_ENVIRONMENT_CATALOG_KEY,
-    ));
-    commands.extend(environment_sources.platform.commands(current_platform));
     if let Some(command) = environment_sources.skill_command {
         commands.push(command);
     }
@@ -101,16 +102,13 @@ pub(super) async fn refresh_context(
 
     // Sub-agent catalog: follows the grant, refreshed like the
     // skill catalog so profile description edits land at the next run.
-    let subagents = request.subagents.as_ref();
     let is_child = request
         .session_id
         .as_str()
         .starts_with(temporal_workflow::SUBAGENT_SESSION_ID_PREFIX);
     let snapshot = if subagents.is_some() || is_child {
         let environments = request.environments.as_ref();
-        let external_agents = if let Some(attachments) =
-            environments.filter(|_| subagents.is_some_and(|s| s.allow_environment_agents))
-        {
+        let external_agents = if let Some(attachments) = environments.filter(|_| discover_agents) {
             let observations = crate::environments::sources::attached_agent_ids(
                 deps.environment_resolver.as_ref(),
                 deps.environment_gateway.as_ref(),

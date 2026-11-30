@@ -761,7 +761,7 @@
           "type": "function"
         },
         {
-          "description": "Read live details and this session's access for an environment. Omit environment_id to inspect the active environment; provide an attached environment reference (short handle or full ID) to inspect another environment.",
+          "description": "Read an attached environment's status, access, working directory, and reported platform and execution capabilities. Call this before composing a platform-specific command when you need the OS, shell, or path convention. Omit environment_id for the active environment, or pass an attached environment reference. This lookup does not wake a stopped machine.",
           "name": "environment_read",
           "parameters": {
             "additionalProperties": false,
@@ -1427,7 +1427,7 @@
           "type": "function"
         },
         {
-          "description": "Read live details and this session's access for an environment. Omit environment_id to inspect the active environment; provide an attached environment reference (short handle or full ID) to inspect another environment.",
+          "description": "Read an attached environment's status, access, working directory, and reported platform and execution capabilities. Call this before composing a platform-specific command when you need the OS, shell, or path convention. Omit environment_id for the active environment, or pass an attached environment reference. This lookup does not wake a stopped machine.",
           "name": "environment_read",
           "parameters": {
             "additionalProperties": false,
@@ -2147,7 +2147,7 @@
           "type": "function"
         },
         {
-          "description": "Read live details and this session's access for an environment. Omit environment_id to inspect the active environment; provide an attached environment reference (short handle or full ID) to inspect another environment.",
+          "description": "Read an attached environment's status, access, working directory, and reported platform and execution capabilities. Call this before composing a platform-specific command when you need the OS, shell, or path convention. Omit environment_id for the active environment, or pass an attached environment reference. This lookup does not wake a stopped machine.",
           "name": "environment_read",
           "parameters": {
             "additionalProperties": false,
@@ -4634,7 +4634,7 @@
           "cache_control": {
             "type": "ephemeral"
           },
-          "description": "Read live details and this session's access for an environment. Omit environment_id to inspect the active environment; provide an attached environment reference (short handle or full ID) to inspect another environment.",
+          "description": "Read an attached environment's status, access, working directory, and reported platform and execution capabilities. Call this before composing a platform-specific command when you need the OS, shell, or path convention. Omit environment_id for the active environment, or pass an attached environment reference. This lookup does not wake a stopped machine.",
           "input_schema": {
             "additionalProperties": false,
             "properties": {
@@ -5299,7 +5299,7 @@
           "cache_control": {
             "type": "ephemeral"
           },
-          "description": "Read live details and this session's access for an environment. Omit environment_id to inspect the active environment; provide an attached environment reference (short handle or full ID) to inspect another environment.",
+          "description": "Read an attached environment's status, access, working directory, and reported platform and execution capabilities. Call this before composing a platform-specific command when you need the OS, shell, or path convention. Omit environment_id for the active environment, or pass an attached environment reference. This lookup does not wake a stopped machine.",
           "input_schema": {
             "additionalProperties": false,
             "properties": {
@@ -5684,7 +5684,7 @@
           "name": "environment_list"
         },
         {
-          "description": "Read live details and this session's access for an environment. Omit environment_id to inspect the active environment; provide an attached environment reference (short handle or full ID) to inspect another environment.",
+          "description": "Read an attached environment's status, access, working directory, and reported platform and execution capabilities. Call this before composing a platform-specific command when you need the OS, shell, or path convention. Omit environment_id for the active environment, or pass an attached environment reference. This lookup does not wake a stopped machine.",
           "input_schema": {
             "additionalProperties": false,
             "properties": {
@@ -7679,7 +7679,7 @@
         },
         {
           "function": {
-            "description": "Read live details and this session's access for an environment. Omit environment_id to inspect the active environment; provide an attached environment reference (short handle or full ID) to inspect another environment.",
+            "description": "Read an attached environment's status, access, working directory, and reported platform and execution capabilities. Call this before composing a platform-specific command when you need the OS, shell, or path convention. Omit environment_id for the active environment, or pass an attached environment reference. This lookup does not wake a stopped machine.",
             "name": "environment_read",
             "parameters": {
               "additionalProperties": false,
@@ -8397,7 +8397,7 @@
         },
         {
           "function": {
-            "description": "Read live details and this session's access for an environment. Omit environment_id to inspect the active environment; provide an attached environment reference (short handle or full ID) to inspect another environment.",
+            "description": "Read an attached environment's status, access, working directory, and reported platform and execution capabilities. Call this before composing a platform-specific command when you need the OS, shell, or path convention. Omit environment_id for the active environment, or pass an attached environment reference. This lookup does not wake a stopped machine.",
             "name": "environment_read",
             "parameters": {
               "additionalProperties": false,
@@ -9148,7 +9148,7 @@
         },
         {
           "function": {
-            "description": "Read live details and this session's access for an environment. Omit environment_id to inspect the active environment; provide an attached environment reference (short handle or full ID) to inspect another environment.",
+            "description": "Read an attached environment's status, access, working directory, and reported platform and execution capabilities. Call this before composing a platform-specific command when you need the OS, shell, or path convention. Omit environment_id for the active environment, or pass an attached environment reference. This lookup does not wake a stopped machine.",
             "name": "environment_read",
             "parameters": {
               "additionalProperties": false,

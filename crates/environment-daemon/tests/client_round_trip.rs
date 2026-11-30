@@ -216,7 +216,7 @@ async fn model_tools_with_powershell_seven_and_git_bash() {
 async fn windows_model_task(required: &[environment_protocol::data::platform::ShellKind]) {
     use environment_protocol::data::{
         job::{JobReadEntry, JobReadRequest, JobStatus, ReadJobsParams},
-        platform::ShellKind,
+        platform::{OperatingSystem, ShellKind},
     };
     use harness::storage::InMemoryBlobStore;
     use serde_json::json;
@@ -231,6 +231,15 @@ async fn windows_model_task(required: &[environment_protocol::data::platform::Sh
     initialized
         .validate_platform()
         .expect("consistent discovery");
+    assert_eq!(initialized.platform.os, OperatingSystem::Windows);
+    assert!(
+        initialized
+            .capabilities
+            .filesystem
+            .as_ref()
+            .unwrap()
+            .transfer
+    );
     for kind in required {
         assert!(
             initialized
@@ -263,10 +272,6 @@ async fn windows_model_task(required: &[environment_protocol::data::platform::Sh
             .any(|shell| shell.kind == ShellKind::Bash)
     );
     let cwd = wire_path(&project);
-    let facts = tools::environment::platform::describe("native-windows", initialized);
-    assert!(facts.contains("Operating system: Windows"));
-    assert!(facts.contains("environment_read"));
-    assert!(!facts.contains("transfers are unavailable"));
     let (_, ctx) = RemoteEnvironmentConnection::new(daemon.client.clone())
         .with_cwd(tools::fs::FsPath::from_environment(cwd.clone()))
         .into_contexts(Arc::new(InMemoryBlobStore::new()));

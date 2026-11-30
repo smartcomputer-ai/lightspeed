@@ -25,8 +25,8 @@ use tools::{
     environment::control::{
         EnvironmentActivateArgs, EnvironmentActivateOutput, EnvironmentDeactivateArgs,
         EnvironmentDeactivateOutput, EnvironmentListArgs, EnvironmentListOutput,
-        EnvironmentModelView, EnvironmentReadArgs, is_environment_control_tool,
-        is_environment_selection_tool,
+        EnvironmentModelView, EnvironmentReadArgs, EnvironmentReadOutput,
+        is_environment_control_tool, is_environment_selection_tool,
     },
     environment::jobs::{
         DEFAULT_JOB_OUTPUT_BYTES, JOB_RUN_WORKFLOW_SEMANTIC_TYPE, JOB_RUN_WORKFLOW_TOOL_ID,
@@ -1182,19 +1182,19 @@ impl SessionTools {
                         .await;
                     }
                 };
-                let mut output =
-                    environment_model_view(attachment, Some(&environment), active, policy);
-                if output.working_directory.is_none()
-                    && let Some(gateway) = self.environment_gateway.as_ref()
-                {
-                    output.working_directory =
-                        crate::environments::sources::observe_default_working_directory(
+                let view = environment_model_view(attachment, Some(&environment), active, policy);
+                let observed = match &self.environment_gateway {
+                    Some(gateway) => {
+                        crate::environments::sources::observe_environment(
                             resolver,
                             gateway,
                             &environment,
                         )
-                        .await;
-                }
+                        .await
+                    }
+                    None => None,
+                };
+                let output = EnvironmentReadOutput::new(view, observed);
                 self.succeeded_tool_result(
                     call,
                     &output,
@@ -5292,12 +5292,78 @@ mod tests {
                 assert_eq!(view["status"], expected_status);
                 assert!(view.get("provider_id").is_none(), "{tool_name}: {view}");
                 assert!(view.get("observed_at_ms").is_none(), "{tool_name}: {view}");
+                assert!(view.get("platform").is_none(), "{tool_name}: {view}");
+                assert!(view.get("capabilities").is_none(), "{tool_name}: {view}");
                 match expected_message {
                     Some(message) => assert_eq!(view["status_message"], message),
                     None => assert!(view.get("status_message").is_none(), "{tool_name}: {view}"),
                 }
             }
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn environment_read_inspects_an_attached_machine_with_a_configured_directory() {
+        use environment_protocol::jsonrpc;
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway = crate::environments::gateway::EnvironmentGatewayClientConfig::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            "test",
+        );
+        let endpoint = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+            let message = socket.next().await.unwrap().unwrap();
+            let jsonrpc::Message::Request(request) =
+                jsonrpc::parse(message.to_text().unwrap()).unwrap()
+            else {
+                panic!("expected an initialize request");
+            };
+            assert_eq!(request.method, "initialize");
+            let fixture: serde_json::Value = serde_json::from_str(include_str!(
+                "../../../environment-protocol/fixtures/data/initialize.json"
+            ))
+            .unwrap();
+            let response = jsonrpc::Response::success(request.id, &fixture["response"]);
+            socket
+                .send(Message::Text(response.to_text().into()))
+                .await
+                .unwrap();
+            // Let the client close after it has read the observation.
+            let _ = socket.next().await;
+        });
+
+        let blobs = Arc::new(InMemoryBlobStore::new());
+        let registry = Arc::new(InMemoryEnvironmentRegistryStore::new());
+        register_test_environment_provider(registry.as_ref(), "allowed").await;
+        let target = "environment-allowed-2";
+        open_test_environment(registry.as_ref(), target, "allowed", 10).await;
+        let runtime = SessionTools::new(blobs.clone(), Arc::new(TestCatalog::default()))
+            .with_environment_resolver(test_resolver(registry))
+            .with_environment_gateway(gateway);
+        let args = br#"{"environment_id":"environment-allowed-2"}"#;
+        blobs.put_bytes(args.to_vec()).await.unwrap();
+        let mut request = per_call_request("environment_read", args, &[]);
+        request.active_environment_id = Some(EnvironmentId::new("environment-allowed-1"));
+        let mut policy = test_environment_policy(&["environment-allowed-1", target]);
+        policy.environments[1].working_directory = Some("/project".into());
+        request.environment_policy = Some(policy);
+        let result = runtime.invoke_call(request).await.unwrap();
+        assert_eq!(result.status, ToolCallStatus::Succeeded);
+        let content = blobs
+            .read_bytes(&visible_tool_result_ref(&result))
+            .await
+            .unwrap();
+        let view: serde_json::Value = serde_json::from_slice(&content).unwrap();
+        assert_eq!(view["environment_id"], target);
+        assert_eq!(view["active"], false);
+        assert_eq!(view["working_directory"], "/project");
+        assert_eq!(view["platform"]["defaultShell"], "bash");
+        assert_eq!(view["capabilities"]["process"]["pty"], true);
+        endpoint.await.unwrap();
     }
 
     #[tokio::test(flavor = "current_thread")]

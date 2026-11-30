@@ -193,15 +193,13 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            crate::environments::sources::refresh(
-                &blobs,
+            Discovery::new(
                 None,
                 None,
-                &SessionId::new("session"),
                 Some(&feature),
                 Some(&EnvironmentId::new("machine")),
-                None,
             )
+            .refresh(&blobs, &SessionId::new("session"), None, false)
             .await
             .unwrap()
             .prompt_entries

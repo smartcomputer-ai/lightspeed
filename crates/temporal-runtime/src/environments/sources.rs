@@ -136,113 +136,89 @@ impl Discovery<'_> {
 }
 
 pub(crate) struct Publication {
-    pub platform: PlatformObservation,
     pub agent_ids: Result<Vec<String>, ObservationError>,
     pub skill_command: Option<CoreAgentCommand>,
     pub prompt_entries: BTreeMap<ContextEntryKey, ContextEntryInput>,
 }
 
-pub(crate) enum PlatformObservation {
-    Observed(ContextEntryInput),
-    Unavailable { scope: String },
-    Clear,
-}
-
-impl PlatformObservation {
-    pub fn commands(self, current: Option<&ContextEntryInput>) -> Vec<CoreAgentCommand> {
-        let key = temporal_workflow::ACTIVE_ENVIRONMENT_CATALOG_KEY;
-        let mut commands = Vec::new();
-        match self {
-            Self::Observed(entry) => {
-                // Clear every version from a previous scope, including legacy observations
-                // that predate scoped publication. A normal catalog upsert retains them.
-                let stale = current.filter(|old| old.origin != entry.origin);
-                commands.extend(tools::catalog::clear_catalog_command(stale, key));
-                commands.extend(tools::catalog::catalog_publication_command(
-                    current, key, entry,
-                ));
-            }
-            Self::Unavailable { scope }
-                if current.and_then(|entry| entry.origin.as_deref()) == Some(scope.as_str()) => {}
-            _ => commands.extend(tools::catalog::clear_catalog_command(current, key)),
+impl<'a> Discovery<'a> {
+    pub(crate) fn new(
+        resolver: Option<&'a EnvironmentResolver>,
+        gateway: Option<&'a EnvironmentGatewayClientConfig>,
+        feature: Option<&'a EnvironmentsFeature>,
+        environment_id: Option<&'a EnvironmentId>,
+    ) -> Self {
+        Self {
+            resolver,
+            gateway,
+            feature,
+            environment_id,
+            connection: None,
+            connection_error: None,
         }
-        commands
     }
-}
 
-#[tracing::instrument(skip_all, fields(%session_id, environment_id = ?environment_id))]
-pub(crate) async fn refresh(
-    blobs: &dyn BlobStore,
-    resolver: Option<&EnvironmentResolver>,
-    gateway: Option<&EnvironmentGatewayClientConfig>,
-    session_id: &SessionId,
-    feature: Option<&EnvironmentsFeature>,
-    environment_id: Option<&EnvironmentId>,
-    current_skills: Option<&ContextEntryInput>,
-) -> Result<Publication, BlobStoreError> {
-    let _total = PhaseTimer::new("total");
-    let mut discovery = Discovery {
-        resolver,
-        gateway,
-        feature,
-        environment_id,
-        connection: None,
-        connection_error: None,
-    };
-    let result = async {
-        let scope = temporal_workflow::active_environment_platform_origin(feature, environment_id);
-        let (platform, agent_ids) =
-            match tokio::time::timeout(Duration::from_secs(4), discovery.connection()).await {
-                Ok(Ok(connection)) => {
-                    let id = environment_id.expect("connected environment");
-                    let entry = tools::environment::platform::catalog_entry(
-                        blobs,
-                        id.as_str(),
-                        &connection.initialized,
-                        scope.expect("connected environment has an attached scope"),
-                    )
-                    .await?;
-                    (
-                        PlatformObservation::Observed(entry),
-                        Ok(agent_ids(&connection.initialized)),
-                    )
+    #[tracing::instrument(skip_all, fields(%session_id, environment_id = ?self.environment_id))]
+    pub(crate) async fn refresh(
+        mut self,
+        blobs: &dyn BlobStore,
+        session_id: &SessionId,
+        current_skills: Option<&ContextEntryInput>,
+        discover_agents: bool,
+    ) -> Result<Publication, BlobStoreError> {
+        let _total = PhaseTimer::new("total");
+        let result = async {
+            let observe_agents = discover_agents
+                && self
+                    .feature
+                    .zip(self.environment_id)
+                    .is_some_and(|(feature, id)| {
+                        feature
+                            .attachment(id.as_str())
+                            .is_some_and(|a| a.access.allows_exec())
+                    });
+            let has_sources = self.environment_id.is_some()
+                && self
+                    .feature
+                    .is_some_and(|feature| feature.skills.is_some() || feature.prompts.is_some());
+            // Share one bounded handshake across the discovery sources, including failures.
+            let agent_ids = if observe_agents || has_sources {
+                let observation = tokio::time::timeout(Duration::from_secs(4), self.connection())
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(ObservationError::Unavailable(
+                            "environment discovery timed out".into(),
+                        ))
+                    });
+                match observation {
+                    Ok(connection) if observe_agents => Ok(agent_ids(&connection.initialized)),
+                    Ok(_) => Ok(Vec::new()),
+                    Err(error) => {
+                        self.discard_connection();
+                        self.connection_error = Some(error.clone());
+                        Err(error)
+                    }
                 }
-                failure => {
-                    let error = match failure {
-                        Ok(Err(error)) => error,
-                        Err(_) => ObservationError::Unavailable(
-                            "environment platform discovery timed out".into(),
-                        ),
-                        Ok(Ok(_)) => unreachable!("successful discovery handled above"),
-                    };
-                    discovery.discard_connection();
-                    let observation = match (&error, scope) {
-                        (ObservationError::Unavailable(_), Some(scope)) => {
-                            PlatformObservation::Unavailable { scope }
-                        }
-                        _ => PlatformObservation::Clear,
-                    };
-                    discovery.connection_error = Some(error.clone());
-                    (observation, Err(error))
-                }
+            } else {
+                Ok(Vec::new())
             };
-        let skill_command =
-            crate::environments::skills::refresh(blobs, &mut discovery, session_id, current_skills)
-                .await?;
-        let prompt_entries = crate::environments::prompts::refresh(blobs, &mut discovery).await?;
-        Ok(Publication {
-            platform,
-            agent_ids,
-            skill_command,
-            prompt_entries,
-        })
+            let skill_command =
+                crate::environments::skills::refresh(blobs, &mut self, session_id, current_skills)
+                    .await?;
+            let prompt_entries = crate::environments::prompts::refresh(blobs, &mut self).await?;
+            Ok(Publication {
+                agent_ids,
+                skill_command,
+                prompt_entries,
+            })
+        }
+        .await;
+        if let Some(connection) = self.connection.take() {
+            let _close = PhaseTimer::new("close");
+            let _ = tokio::time::timeout(Duration::from_secs(1), connection.client.close()).await;
+        }
+        result
     }
-    .await;
-    if let Some(connection) = discovery.connection.take() {
-        let _close = PhaseTimer::new("close");
-        let _ = tokio::time::timeout(Duration::from_secs(1), connection.client.close()).await;
-    }
-    result
 }
 
 fn agent_ids(initialized: &InitializeResponse) -> Vec<String> {
@@ -389,19 +365,19 @@ async fn connect(
     })
 }
 
-/// The effective default is a live fact. A status read still succeeds when the
-/// machine is asleep or the handshake cannot complete.
-pub(crate) async fn observe_default_working_directory(
+/// Read daemon facts without waking the machine. The registry still supplies
+/// status when there is no live connection.
+pub(crate) async fn observe_environment(
     resolver: &EnvironmentResolver,
     gateway: &EnvironmentGatewayClientConfig,
     environment: &environments::EnvironmentRecord,
-) -> Option<String> {
+) -> Option<InitializeResponse> {
     let observe = async {
         let (client, initialized) = connect_for_observation(resolver, gateway, environment)
             .await
             .ok()?;
         let _ = client.close().await;
-        Some(initialized.default_cwd.to_native())
+        Some(initialized)
     };
     tokio::time::timeout(Duration::from_secs(4), observe)
         .await

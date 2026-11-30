@@ -1,5 +1,9 @@
 //! Live universe-environment discovery and session selection tool contracts.
 
+use environment_protocol::data::{
+    handshake::{FilesystemCapabilities, InitializeResponse, JobCapabilities, ProcessCapabilities},
+    platform::PlatformFacts,
+};
 use harness::ToolId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -45,6 +49,54 @@ pub struct EnvironmentModelView {
     pub status_message: Option<String>,
 }
 
+#[derive(Clone, Debug, Serialize, schemars::JsonSchema)]
+pub struct EnvironmentReadOutput {
+    #[serde(flatten)]
+    pub environment: EnvironmentModelView,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub platform: Option<PlatformFacts>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub home_directory: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<EnvironmentExecutionCapabilities>,
+}
+
+/// The daemon's execution support. The session's access is reported separately.
+#[derive(Clone, Debug, Serialize, schemars::JsonSchema)]
+pub struct EnvironmentExecutionCapabilities {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filesystem: Option<FilesystemCapabilities>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub process: Option<ProcessCapabilities>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job: Option<JobCapabilities>,
+}
+
+impl EnvironmentReadOutput {
+    pub fn new(environment: EnvironmentModelView, observed: Option<InitializeResponse>) -> Self {
+        let mut output = Self {
+            environment,
+            platform: None,
+            home_directory: None,
+            capabilities: None,
+        };
+        if let Some(observed) = observed {
+            output
+                .environment
+                .working_directory
+                .get_or_insert_with(|| observed.default_cwd.to_native());
+            output.platform = Some(observed.platform);
+            output.home_directory = observed.home_directory.map(|home| home.to_native());
+            output.capabilities = Some(EnvironmentExecutionCapabilities {
+                filesystem: observed.capabilities.filesystem,
+                process: observed.capabilities.process,
+                job: observed.capabilities.job,
+            });
+        }
+        output
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct EnvironmentListOutput {
     pub environments: Vec<EnvironmentModelView>,
@@ -84,7 +136,7 @@ pub fn environment_control_tool_definitions(
 ) -> ToolResult<Vec<crate::runtime::FunctionDefinition>> {
     let mut tools = vec![(
         ENVIRONMENT_READ_TOOL_NAME,
-        "Read live details and this session's access for an environment. Omit environment_id to inspect the active environment; provide an attached environment reference (short handle or full ID) to inspect another environment.",
+        "Read an attached environment's status, access, working directory, and reported platform and execution capabilities. Call this before composing a platform-specific command when you need the OS, shell, or path convention. Omit environment_id for the active environment, or pass an attached environment reference. This lookup does not wake a stopped machine.",
         optional_environment_id_schema(),
     )];
     if selection {
@@ -119,7 +171,7 @@ fn function_definition(
 ) -> ToolResult<crate::runtime::FunctionDefinition> {
     let output_schema = match name {
         ENVIRONMENT_READ_TOOL_NAME => {
-            crate::definitions::output_schema_for::<EnvironmentModelView>()
+            crate::definitions::output_schema_for::<EnvironmentReadOutput>()
         }
         ENVIRONMENT_LIST_TOOL_NAME => {
             crate::definitions::output_schema_for::<EnvironmentListOutput>()
@@ -196,6 +248,50 @@ mod tests {
             serde_json::from_value(json!({ "environment_id": "environment_1" }))
                 .expect("explicit read args");
         assert_eq!(explicit.environment_id.as_deref(), Some("environment_1"));
+    }
+
+    #[test]
+    fn read_reports_machine_facts_and_keeps_the_attachment_directory() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../environment-protocol/fixtures/data/initialize.json"
+        ))
+        .unwrap();
+        let observed: InitializeResponse =
+            serde_json::from_value(fixture["response"].clone()).unwrap();
+        let view = EnvironmentModelView {
+            environment_id: "devbox".into(),
+            display_name: None,
+            status: Some("ready".into()),
+            access: "exec".into(),
+            default: false,
+            working_directory: None,
+            active: true,
+            status_message: None,
+        };
+        let default_directory = observed.default_cwd.to_native();
+        let mut configured = view.clone();
+        configured.working_directory = Some("/project".into());
+        for (view, directory) in [(view, default_directory.as_str()), (configured, "/project")] {
+            let output =
+                serde_json::to_value(EnvironmentReadOutput::new(view, Some(observed.clone())))
+                    .unwrap();
+            let definition = environment_control_tool_definitions(false)
+                .unwrap()
+                .remove(0);
+            jsonschema::validator_for(&definition.output_schema.unwrap())
+                .unwrap()
+                .validate(&output)
+                .expect("environment_read output matches its advertised schema");
+            assert_eq!(output["environment_id"], "devbox");
+            assert_eq!(output["working_directory"], directory);
+            assert_eq!(output["platform"]["os"], "linux");
+            assert_eq!(output["platform"]["pathConvention"], "posix");
+            assert_eq!(output["platform"]["defaultShell"], "bash");
+            assert_eq!(output["platform"]["shells"][0]["executable"], "/bin/bash");
+            assert_eq!(output["capabilities"]["process"]["pty"], true);
+            assert_eq!(output["capabilities"]["filesystem"]["transfer"], true);
+            assert!(output["capabilities"].get("agent").is_none());
+        }
     }
 
     #[test]

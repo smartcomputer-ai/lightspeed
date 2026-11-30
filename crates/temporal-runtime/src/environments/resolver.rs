@@ -567,6 +567,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn environment_discovery_shares_connection_preserves_freshness_and_never_wakes() {
+        use crate::environments::sources::{Discovery, observe_environment};
         use harness::{
             CoreAgentCommand,
             storage::{BlobStore, InMemoryBlobStore},
@@ -602,18 +603,16 @@ mod tests {
             }],
             ..Default::default()
         };
+        let refresh_sources = async |config, selection, current| {
+            Discovery::new(Some(&resolver), Some(&gateway), Some(config), selection)
+                .refresh(&blobs, &session_id, current, false)
+                .await
+                .unwrap()
+        };
         let refresh = async |current| {
-            crate::environments::sources::refresh(
-                &blobs,
-                Some(&resolver),
-                Some(&gateway),
-                &session_id,
-                Some(&feature),
-                Some(&environment_id),
-                current,
-            )
-            .await
-            .map(|publication| publication.skill_command)
+            refresh_sources(&feature, Some(&environment_id), current)
+                .await
+                .skill_command
         };
         let entry = |command| match command {
             Some(CoreAgentCommand::UpsertContext { entry, .. }) => entry,
@@ -631,27 +630,25 @@ mod tests {
         // Neither a provisioning nor a paused environment is dialed:
         // discovery never wakes a machine and never writes the row.
         let before = store.read_environment(&environment_id).await.unwrap();
-        let unavailable = entry(refresh(None).await.unwrap());
+        let unavailable = entry(refresh(None).await);
         assert_eq!(route.counts(), (0, 0, 0));
         assert_eq!(
             store.read_environment(&environment_id).await.unwrap(),
             before
         );
-        assert!(refresh(Some(&unavailable)).await.unwrap().is_none());
+        assert!(refresh(Some(&unavailable)).await.is_none());
         open(&store, &environment_id, 20).await;
         observe(&store, &environment_id, PowerState::Paused, 21).await;
-        assert!(refresh(Some(&unavailable)).await.unwrap().is_none());
+        assert!(refresh(Some(&unavailable)).await.is_none());
         let paused = resolver.read(&environment_id).await.unwrap();
         assert!(
-            crate::environments::sources::observe_default_working_directory(
-                &resolver, &gateway, &paused
-            )
-            .await
-            .is_none()
+            observe_environment(&resolver, &gateway, &paused)
+                .await
+                .is_none()
         );
         assert_eq!(route.counts(), (0, 0, 0));
         observe(&store, &environment_id, PowerState::Running, 22).await;
-        let available = entry(refresh(Some(&unavailable)).await.unwrap());
+        let available = entry(refresh(Some(&unavailable)).await);
         let catalog = catalog_of(&available).await;
         assert_eq!(
             catalog.availability,
@@ -662,21 +659,28 @@ mod tests {
         // a separate metadata call: one connection, one handshake, one scan.
         assert_eq!(route.counts(), (1, 1, 1));
         let ready = resolver.read(&environment_id).await.unwrap();
-        let cwd = crate::environments::sources::observe_default_working_directory(
-            &resolver, &gateway, &ready,
-        )
-        .await;
-        assert_eq!(cwd.as_deref(), root.to_str());
+        let observation = observe_environment(&resolver, &gateway, &ready)
+            .await
+            .unwrap();
+        assert_eq!(
+            Some(observation.default_cwd.to_native().as_str()),
+            root.to_str()
+        );
+        assert_eq!(
+            Some(observation.home_directory.unwrap().to_native().as_str()),
+            root.to_str()
+        );
+        assert!(observation.capabilities.filesystem.is_some());
         // An unchanged root answers by fingerprint and reuses the cached skills.
-        assert!(refresh(Some(&available)).await.unwrap().is_none());
+        assert!(refresh(Some(&available)).await.is_none());
         assert_eq!(route.unchanged_roots.load(SeqCst), 1);
         std::fs::write(&skill_path, doc.replace("body", "edit")).unwrap();
         assert!(
-            refresh(Some(&available)).await.unwrap().is_none(),
+            refresh(Some(&available)).await.is_none(),
             "body changes do not publish"
         );
         std::fs::write(&skill_path, doc.replace("Review code.", "Review changes.")).unwrap();
-        let edited = entry(refresh(Some(&available)).await.unwrap());
+        let edited = entry(refresh(Some(&available)).await);
         assert_ne!(edited.content, available.content);
         // Both sources share setup, but retain their own scans and observe every edit.
         let mut both = feature.clone();
@@ -686,23 +690,12 @@ mod tests {
         let prompt_key = harness::ContextEntryKey::new(
             tools::prompts::environment::ENVIRONMENT_PROMPT_CONTEXT_KEY,
         );
-        let refresh_sources = async |config, current| {
-            crate::environments::sources::refresh(
-                &blobs,
-                Some(&resolver),
-                Some(&gateway),
-                &session_id,
-                Some(config),
-                Some(&environment_id),
-                current,
-            )
-            .await
-            .unwrap()
-        };
+        let selected =
+            async |config, current| refresh_sources(config, Some(&environment_id), current).await;
         for text in ["First instructions", "Updated instructions"] {
             std::fs::write(&prompt_path, text).unwrap();
             let before = route.counts();
-            let result = refresh_sources(&both, Some(&edited)).await;
+            let result = selected(&both, Some(&edited)).await;
             assert!(result.skill_command.is_none());
             assert_eq!(route.counts(), (before.0 + 1, before.1 + 1, before.2 + 2));
             assert_eq!(
@@ -719,51 +712,35 @@ mod tests {
             environments: feature.environments.clone(),
             ..Default::default()
         };
-        let result = refresh_sources(&prompts_only, None).await;
-        let platform_entry = entry(result.platform.commands(None).pop());
-        let mut legacy = platform_entry.clone();
-        legacy.origin = Some(format!("runtime.environment:{environment_id}"));
-        let migrated =
-            crate::environments::sources::PlatformObservation::Observed(platform_entry.clone())
-                .commands(Some(&legacy));
-        assert!(matches!(
-            migrated.as_slice(),
-            [
-                CoreAgentCommand::RemoveContext { .. },
-                CoreAgentCommand::UpsertContext { .. }
-            ]
-        ));
+        let result = selected(&prompts_only, None).await;
         assert!(result.skill_command.is_none());
         assert!(result.prompt_entries.contains_key(&prompt_key));
         assert_eq!(route.counts(), (before.0 + 1, before.1 + 1, before.2 + 1));
 
         let before = route.counts();
-        let disabled_feature = harness::EnvironmentsFeature::default();
-        let disabled = refresh_sources(&disabled_feature, None).await;
-        assert!(matches!(
-            disabled.platform.commands(Some(&platform_entry)).as_slice(),
-            [CoreAgentCommand::RemoveContext { .. }]
-        ));
+        let disabled_feature = harness::EnvironmentsFeature {
+            environments: feature.environments.clone(),
+            ..Default::default()
+        };
+        let disabled = selected(&disabled_feature, None).await;
         assert!(disabled.skill_command.is_none());
         assert!(disabled.prompt_entries.is_empty());
         assert_eq!(
             route.counts(),
             before,
-            "unattached environments are not dialed"
+            "refresh without discovery sources requires no daemon connection"
         );
         let mut controller_owned = edited.clone();
         controller_owned.origin = Some("controller".into());
-        let result = refresh_sources(&feature, Some(&controller_owned)).await;
-        assert!(result.platform.commands(Some(&platform_entry)).is_empty());
+        let result = selected(&feature, Some(&controller_owned)).await;
         assert!(result.skill_command.is_none());
         assert!(result.prompt_entries.is_empty());
         assert_eq!(
             route.counts(),
             (before.0 + 1, before.1 + 1, before.2),
-            "platform discovery connects without scanning controller-owned sources"
+            "discovery leaves controller-owned sources alone"
         );
-        let result = refresh_sources(&both, Some(&controller_owned)).await;
-        assert!(result.platform.commands(Some(&platform_entry)).is_empty());
+        let result = selected(&both, Some(&controller_owned)).await;
         assert!(result.skill_command.is_none());
         assert!(result.prompt_entries.contains_key(&prompt_key));
         assert_eq!(route.counts(), (before.0 + 2, before.1 + 2, before.2 + 1));
@@ -772,7 +749,7 @@ mod tests {
         // on a fresh connection.
         route.stall_skills.store(true, SeqCst);
         let before = route.counts();
-        let result = refresh_sources(&both, Some(&edited)).await;
+        let result = selected(&both, Some(&edited)).await;
         let failed_skills = entry(result.skill_command);
         let failed_catalog = catalog_of(&failed_skills).await;
         assert_eq!(
@@ -800,7 +777,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(&skill_path, vec![b'x'; 65537]).unwrap();
-        let degraded = entry(refresh(Some(&edited)).await.unwrap());
+        let degraded = entry(refresh(Some(&edited)).await);
         let catalog = catalog_of(&degraded).await;
         assert_eq!(
             catalog.availability,
@@ -830,11 +807,7 @@ mod tests {
         // unavailable, with no scan.
         route.unsupported.store(true, SeqCst);
         let before = route.counts().2;
-        let result = refresh_sources(&feature, Some(&degraded)).await;
-        assert!(matches!(
-            result.platform.commands(Some(&platform_entry)).as_slice(),
-            [CoreAgentCommand::UpsertContext { .. }]
-        ));
+        let result = selected(&feature, Some(&degraded)).await;
         let unsupported = entry(result.skill_command);
         assert_eq!(route.counts().2, before);
         assert_eq!(
@@ -843,7 +816,7 @@ mod tests {
         );
         route.unsupported.store(false, SeqCst);
         std::fs::remove_file(&skill_path).unwrap();
-        let empty = entry(refresh(Some(&unsupported)).await.unwrap());
+        let empty = entry(refresh(Some(&unsupported)).await);
         let catalog = catalog_of(&empty).await;
         assert!(catalog.skills.is_empty());
         assert_eq!(
@@ -851,36 +824,13 @@ mod tests {
             EnvironmentSkillAvailability::Available
         );
         // Deselection removes only this catalog key.
-        let cleared = crate::environments::sources::refresh(
-            &blobs,
-            Some(&resolver),
-            Some(&gateway),
-            &session_id,
-            Some(&feature),
-            None,
-            Some(&empty),
-        )
-        .await
-        .unwrap();
+        let cleared = refresh_sources(&feature, None, Some(&empty)).await;
         assert!(
             matches!(cleared.skill_command, Some(CoreAgentCommand::RemoveContext { key, .. }) if key.as_str() == "runtime.catalog.skills.environment")
         );
         let mut denied = feature.clone();
         denied.environments.clear();
-        let denied_entry = entry(
-            crate::environments::sources::refresh(
-                &blobs,
-                Some(&resolver),
-                Some(&gateway),
-                &session_id,
-                Some(&denied),
-                Some(&environment_id),
-                Some(&available),
-            )
-            .await
-            .unwrap()
-            .skill_command,
-        );
+        let denied_entry = entry(selected(&denied, Some(&available)).await.skill_command);
         let denied_catalog = catalog_of(&denied_entry).await;
         assert_eq!(
             denied_catalog.availability,
@@ -893,8 +843,7 @@ mod tests {
         route.stall.store(true, SeqCst);
         let before = route.counts();
         let start = std::time::Instant::now();
-        let result = refresh_sources(&both, Some(&available)).await;
-        assert!(result.platform.commands(Some(&platform_entry)).is_empty());
+        let result = selected(&both, Some(&available)).await;
         let timed_out = entry(result.skill_command);
         assert!(
             start.elapsed() < std::time::Duration::from_secs(6),
@@ -903,7 +852,7 @@ mod tests {
         assert_eq!(
             route.counts(),
             (before.0 + 1, before.1, before.2),
-            "failed platform discovery is shared by skills and prompts"
+            "failed discovery is shared by skills and prompts"
         );
         assert_eq!(
             catalog_of(&timed_out).await.availability,
@@ -912,34 +861,6 @@ mod tests {
         assert_eq!(timed_out.content, available.content);
         observe(&store, &environment_id, PowerState::Paused, 23).await;
         let before = route.counts();
-        for (access, cwd) in [
-            (harness::EnvironmentAccess::Exec, None),
-            (harness::EnvironmentAccess::Read, Some("/other".to_owned())),
-        ] {
-            let mut changed = feature.clone();
-            changed.environments[0].access = access;
-            changed.environments[0].working_directory = cwd;
-            let result = crate::environments::sources::refresh(
-                &blobs,
-                Some(&resolver),
-                Some(&gateway),
-                &session_id,
-                Some(&changed),
-                Some(&environment_id),
-                None,
-            )
-            .await
-            .unwrap();
-            assert!(matches!(
-                result.platform.commands(Some(&platform_entry)).as_slice(),
-                [CoreAgentCommand::RemoveContext { .. }]
-            ));
-        }
-        assert_eq!(
-            route.counts(),
-            before,
-            "checking the changed scope cannot wake the environment"
-        );
         store
             .begin_close_environment(BeginCloseEnvironment {
                 environment_id: environment_id.clone(),
@@ -948,11 +869,12 @@ mod tests {
             })
             .await
             .unwrap();
-        let closed = refresh_sources(&feature, None).await;
-        assert!(matches!(
-            closed.platform.commands(Some(&platform_entry)).as_slice(),
-            [CoreAgentCommand::RemoveContext { .. }]
-        ));
+        let closed = resolver.read(&environment_id).await.unwrap();
+        assert!(
+            observe_environment(&resolver, &gateway, &closed)
+                .await
+                .is_none()
+        );
         assert_eq!(route.counts(), before);
         task.abort();
     }

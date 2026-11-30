@@ -106,6 +106,29 @@ the parent supplies the profile ID and the brief.
 For an environment reviewer, replace `agent` with an `environment_agent`
 object containing the catalog's `environment_id` and `agent_id`.
 
+An environment operator can advertise `codex-fast` for quick checks and
+`codex-review` for deeper reviews on the same `devbox` environment. Each ID
+can launch the same installed agent with its own model and reasoning defaults.
+See [Configured agents](../reference/environment-protocol.md#configured-agents).
+
+For a deeper review, the parent passes this brief to `agent_run` or
+`agent_delegate`.
+
+```json
+{
+  "environment_agent": {
+    "environment_id": "devbox",
+    "agent_id": "codex-review"
+  },
+  "input": "Compare release-notes.md with changes.md in your working directory. Report unsupported claims and omissions.",
+  "label": "Review Acorn release notes"
+}
+```
+
+A new child uses the selected agent's defaults. Operators and Owners can
+change the options the agent exposes while the child is idle. Those changes
+apply to later assignments. See [External agent settings](sessions-and-runs.md#choose-external-agent-settings).
+
 For an asynchronous review, the parent passes the returned promise ID to `await`.
 
 ```json
