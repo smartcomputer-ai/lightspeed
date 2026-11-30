@@ -121,12 +121,13 @@ you can send the next task. The kinds are:
 
 A failed run's input stays in the model's context, so input the model cannot accept,
 such as an image sent to a text-only model, fails every later run the same way. When the
-latest run has failed and nothing is running or queued, a Contributor or above sees
-**Repair** below it in the session chat. It lists the entries the error names and the
+latest run has failed, nothing is running or queued, and the error names an entry or the
+failed runs sent an attachment, a Contributor or above sees **Repair** below it in the
+session chat. It lists the entries the error names and the
 input of every failed run since the last completed one. For each one, choose **Redact** to replace it with the standard
 placeholder, **Replace with text** to write what the model sees instead, or **Keep**.
 The transcript still shows the original; only the active context changes. Send your
-next message once the repair is done. The CLI does the same with
+next message once the repair is done; the card then goes away. The CLI does the same with
 [context repair](cli.md#repair-rejected-context).
 
 **Max turns** under the model setup's run controls limits the turns a run may start. It
