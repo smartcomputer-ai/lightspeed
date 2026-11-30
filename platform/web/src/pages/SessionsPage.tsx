@@ -1,6 +1,7 @@
 import { useWatchConnected } from "@/lib/universe-watch";
 import { DeleteSessionDialog } from "@/components/session/delete-session-dialog";
 import { useSessionCompaction } from "@/lib/sessions/compaction";
+import { repairOffer } from "@/lib/sessions/context-repair";
 import { useDictationAvailability } from "@/lib/use-dictation";
 import { ShareSessionDialog, useCanShareSession, useSessionOwner } from "@/components/session/sharing";
 import { SessionDot } from "@/components/activity-dot";
@@ -103,6 +104,7 @@ import {
   type QueuedRunItem,
 } from "@/components/session/transcript-view";
 import { RunSectionView } from "@/components/session/run-section";
+import { ContextRepairCard } from "@/components/session/context-repair";
 import { TranscriptMotionProvider } from "@/components/session/transcript-motion";
 import { TranscriptLinksContext, type TranscriptLinks } from "@/components/session/tool-trace";
 import { projectSubmissions, submissionReducer, type LocalSubmission } from "@/lib/sessions/submissions";
@@ -1623,6 +1625,13 @@ export function SessionDetail({
       })),
   ];
   const closed = session.data?.lifecycleStatus === "closed";
+  const repair = repairOffer({
+    canControl,
+    closed,
+    busy: runActive || queuedItems.length > 0 || Boolean(sessionActiveRun),
+    runs: sessionRuns,
+    entries: session.data?.activeContext?.entries,
+  });
   const integration = session.data?.integration;
   const controlled = session.data?.lifecycleControlled === true;
   const managerLabel = controlledSessionOwnerLabel(integration);
@@ -2267,6 +2276,17 @@ export function SessionDetail({
                   )}
                 </MessageScrollerItem>
               ))}
+              {repair && (
+                <MessageScrollerItem messageId={`context-repair-${repair.run.id}`}>
+                  <ContextRepairCard
+                    key={repair.run.id}
+                    universeId={universeId}
+                    sessionId={sessionId}
+                    run={repair.run}
+                    targets={repair.targets}
+                  />
+                </MessageScrollerItem>
+              )}
               {[...notices, ...submissionView.notices].map((notice) => (
                 <MessageScrollerItem key={notice.id} messageId={notice.id}>
                   <TranscriptEntryView

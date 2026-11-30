@@ -277,6 +277,8 @@ standard placeholder. Only active user messages and tool results can be
 replaced. List the context again before continuing. Original events and blobs
 remain in retained history. If the problem is the size of the full context
 window, see [Manage long conversations](sessions-and-runs.md#manage-long-conversations).
+In the web session chat, **Repair** below a failed run does the same for the failed
+runs' input and any entry the error names; see [When a run fails](sessions-and-runs.md#when-a-run-fails).
 
 ## Provision environments from the CLI
 

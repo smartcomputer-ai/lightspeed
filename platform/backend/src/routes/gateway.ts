@@ -162,6 +162,18 @@ const sessionInstructionsPutSchema = z.object({
   text: z.string().max(1_000_000).nullable(),
 });
 
+/// Text replacements for active user messages or tool results, by context
+/// entry id. The runtime refuses them during an active run.
+const sessionContextReplaceSchema = z.object({
+  entries: z
+    .array(z.object({
+      entryId: z.string().regex(/^item_[0-9]+$/),
+      text: z.string().min(1).max(1_000_000),
+    }).strict())
+    .min(1)
+    .max(100),
+}).strict();
+
 const environmentIdlePolicySchema = z.object({
   pauseAfterMs: z.number().int().positive().optional(),
   suspendAfterMs: z.number().int().positive().optional(),
@@ -577,6 +589,22 @@ export function gatewayRoutes(ctx: AppContext) {
     return withApiErrors(c, async () => {
       const response = await universeClient(ctx.env, access.universe, access.caller).call("session/context/compact", {
         sessionId: c.req.param("sessionId"),
+      });
+      return c.json(response);
+    });
+  });
+
+  /// Repair rejected context: replace active entries' content with text, in
+  /// place. Original events and blobs stay in retained history.
+  app.post("/:id/sessions/:sessionId/context/replace", async (c) => {
+    const access = await universeForRequest(ctx, c, c.req.param("id"));
+    if (!access) return c.json({ error: "not found" }, 404);
+    const body = await parseBody(c, sessionContextReplaceSchema);
+    if (!body.ok) return body.response;
+    return withApiErrors(c, async () => {
+      const response = await universeClient(ctx.env, access.universe, access.caller).call("session/context/replace", {
+        sessionId: c.req.param("sessionId"),
+        entries: body.data.entries.map(({ entryId, text }) => ({ entryId, item: { type: "text" as const, text } })),
       });
       return c.json(response);
     });

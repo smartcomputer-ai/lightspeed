@@ -483,7 +483,7 @@ export interface SessionView {
   activeEnvironmentId?: string | null;
   config?: Record<string, unknown> | null;
   configRevision: number;
-  activeContext?: { compaction?: ContextCompactionView | null };
+  activeContext?: { compaction?: ContextCompactionView | null; entries?: ContextEntryView[] };
   integration?: SessionIntegration | null;
   origin?: SessionOrigin | null;
   /// Bounded newest-first run summary page. Authoritative for recent run
