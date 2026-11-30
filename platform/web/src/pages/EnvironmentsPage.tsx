@@ -716,8 +716,6 @@ function AssignCredentialDialog({
                 onValueChange={(value) => {
                   setSourceValue(value as string);
                   setError(null);
-                  const suggested = sources.find((s) => s.value === value)?.suggestedEnvName;
-                  if (suggested && !envName.trim()) setEnvName(suggested);
                 }}
               >
                 <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>

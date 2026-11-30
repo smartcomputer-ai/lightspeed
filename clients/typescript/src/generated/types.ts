@@ -3635,8 +3635,8 @@ export interface CredentialGrantImportParams {
   grantId?: string | null;
   /**
    * Non-secret, caller-defined metadata stored on the grant and returned
-   * by reads (for example which product a pasted subscription token
-   * belongs to). Must be a JSON object; never put secret material here.
+   * by reads (for example which system a pasted token belongs to). Must
+   * be a JSON object; never put secret material here.
    */
   metadata?: {
     [k: string]: unknown;

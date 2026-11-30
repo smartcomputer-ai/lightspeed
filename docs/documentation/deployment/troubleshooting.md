@@ -134,8 +134,7 @@ provider returned a completion without usage data for Lightspeed to record.
 
 A disabled or unusable universe provider record blocks a
 deployment fallback key. Removing the record permits fallback again, so do
-not confuse removal with disabling access. A coding-agent subscription login
-also does not authenticate Lightspeed's own session inference. Follow
+not confuse removal with disabling access. Follow
 [Models and credentials](../using-lightspeed/models-and-credentials.md).
 
 If session creation reports `modelDefaultUnset`, select an explicit session

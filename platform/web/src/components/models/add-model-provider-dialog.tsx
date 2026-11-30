@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { BackIcon } from "@/icons";
-import type { SecretProvider, SubscriptionImportResult } from "@/api";
+import type { SecretProvider } from "@/api";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -10,7 +10,6 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { subscriptionBinding } from "@/lib/subscriptions";
 import {
   MODEL_PROVIDER_CATALOG,
   modelProviderDefinition,
@@ -21,7 +20,6 @@ import {
   OpenAiCompatibleForm,
   ProviderModelList,
 } from "./model-api-key";
-import { SubscriptionForm } from "./subscription";
 import type { ConnectedModelProvider } from "./use-model-providers";
 
 /// Two-step dialog: pick a model provider from the catalog, then configure it.
@@ -47,11 +45,7 @@ export function AddModelProviderDialog({
   useEffect(() => {
     if (open && initialKind) setSelected(initialKind);
   }, [open, initialKind]);
-  const [done, setDone] = useState<
-    | { type: "subscription"; result: SubscriptionImportResult }
-    | { type: "modelKey"; provider: SecretProvider }
-    | null
-  >(null);
+  const [done, setDone] = useState<SecretProvider | null>(null);
   const alreadyConnected = (kind: ModelProviderKind) =>
     connected.some((c) => c.kind === kind);
 
@@ -93,8 +87,8 @@ export function AddModelProviderDialog({
           </DialogTitle>
           {!definition && (
             <DialogDescription>
-              Connect a model provider to this universe. Keys and logins are
-              encrypted by Lightspeed and never returned.
+              Connect a model provider to this universe. Keys are encrypted
+              by Lightspeed and never returned.
             </DialogDescription>
           )}
         </DialogHeader>
@@ -134,42 +128,19 @@ export function AddModelProviderDialog({
 
         {definition && done && (
           <div className="grid gap-3 text-sm">
-            {done.type === "modelKey" ? (
-              <>
-                <p>
-                  Provider saved. Sessions using{" "}
-                  <span className="font-mono">
-                    model.providerId = {done.provider.providerId}
-                  </span>{" "}
-                  pick it up on their next model call.
-                </p>
-                <ProviderModelList
-                  universeId={universeId}
-                  providerId={done.provider.providerId}
-                />
-              </>
-            ) : (
-              <>
-                <p>
-                  Connected
-                  {done.result.grant.displayName
-                    ? ` as ${done.result.grant.displayName}`
-                    : ""}
-                  .
-                </p>
-                <p className="text-muted-foreground">
-                  Bind it to environments as{" "}
-                  <span className="font-mono">
-                    {subscriptionBinding(done.result.grant)?.envName}
-                  </span>
-                  {done.result.shape === "codexTokenSet"
-                    ? "; the value is Codex auth.json content — the bootstrap line is shown in the provider's details."
-                    : "."}
-                </p>
-              </>
-            )}
+            <p>
+              Provider saved. Sessions using{" "}
+              <span className="font-mono">
+                model.providerId = {done.providerId}
+              </span>{" "}
+              pick it up on their next model call.
+            </p>
+            <ProviderModelList
+              universeId={universeId}
+              providerId={done.providerId}
+            />
             <DialogFooter>
-              {done.type === "modelKey" && onChooseDefault && <Button variant="outline" onClick={() => { close(); onChooseDefault(); }}>Choose default model</Button>}
+              {onChooseDefault && <Button variant="outline" onClick={() => { close(); onChooseDefault(); }}>Choose default model</Button>}
               <Button onClick={close}>Done</Button>
             </DialogFooter>
           </div>
@@ -184,7 +155,7 @@ export function AddModelProviderDialog({
               replace={alreadyConnected(selected)}
               onSaved={(provider) => {
                 onAdded();
-                setDone({ type: "modelKey", provider });
+                setDone(provider);
               }}
               onCancel={() => setSelected(null)}
             />
@@ -194,27 +165,11 @@ export function AddModelProviderDialog({
             universeId={universeId}
             onSaved={(provider) => {
               onAdded();
-              setDone({ type: "modelKey", provider });
+              setDone(provider);
             }}
             onCancel={() => setSelected(null)}
           />
         )}
-        {definition &&
-          !done &&
-          (selected === "anthropicSubscription" ||
-            selected === "openAiSubscription") && (
-            <SubscriptionForm
-              universeId={universeId}
-              provider={
-                selected === "anthropicSubscription" ? "anthropic" : "openAi"
-              }
-              onConnected={(result) => {
-                onAdded();
-                setDone({ type: "subscription", result });
-              }}
-              onCancel={() => setSelected(null)}
-            />
-          )}
       </DialogContent>
     </Dialog>
   );

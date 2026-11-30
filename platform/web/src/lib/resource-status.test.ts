@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import type { Environment, McpServer, SecretProvider } from "@/api";
-import { environmentStatus, mcpServerStatus, modelProviderStatus, subscriptionStatus } from "./resource-status";
+import { environmentStatus, grantStatus, mcpServerStatus, modelProviderStatus } from "./resource-status";
 
 const provider: SecretProvider = {
   providerId: "openai", credentialId: "model:openai", usableForModels: true, providerKind: "modelApiKey",
@@ -17,8 +17,8 @@ it("keeps configuration readiness distinct from failed or revoked OAuth connecti
   const oauth: SecretProvider = { ...provider, config: { type: "modelOAuth", grantId: "login" } };
   expect(modelProviderStatus(oauth)).toMatchObject({ label: "Needs sign-in", tone: "warning" });
   expect(modelProviderStatus(oauth, { status: "needsReauth" })).toMatchObject({ label: "Needs sign-in", description: "Sign in again to reconnect" });
-  expect(subscriptionStatus({ status: "failed" })).toEqual({ label: "Connection failed", tone: "danger" });
-  expect(subscriptionStatus({ status: "revoked" })).toEqual({ label: "Revoked", tone: "neutral" });
+  expect(grantStatus({ status: "failed" })).toEqual({ label: "Connection failed", tone: "danger" });
+  expect(grantStatus({ status: "revoked" })).toEqual({ label: "Revoked", tone: "neutral" });
 });
 
 it("labels environment display status and explains it with the lifecycle message", () => {

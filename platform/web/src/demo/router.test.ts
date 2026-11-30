@@ -56,7 +56,6 @@ const universeReads = [
   "models/defaults",
   "bots",
   "integrations/github",
-  "integrations/subscriptions",
 ];
 
 describe("demo router", () => {

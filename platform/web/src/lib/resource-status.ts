@@ -12,7 +12,7 @@ export function modelProviderStatus(provider: SecretProvider, grant?: Pick<Secre
   if (!provider.usableForModels) return { label: "Needs attention", tone: "warning", description: "Replace this legacy credential" };
   if (provider.config.type === "modelOAuth") {
     if (!grant || grant.status === "revoked") return { label: "Needs sign-in", tone: "warning", description: "OAuth connection is missing" };
-    if (grant.status !== "active") return subscriptionStatus(grant);
+    if (grant.status !== "active") return grantStatus(grant);
   } else if (provider.config.type !== "modelEndpoint" && !provider.hasCredential) {
     return { label: "Needs API key", tone: "warning" };
   }
@@ -20,7 +20,7 @@ export function modelProviderStatus(provider: SecretProvider, grant?: Pick<Secre
   return { label: "Active", tone: "positive" };
 }
 
-export function subscriptionStatus(grant: Pick<SecretGrant, "status">): ResourceStatusInfo {
+export function grantStatus(grant: Pick<SecretGrant, "status">): ResourceStatusInfo {
   switch (grant.status) {
     case "active": return { label: "Connected", tone: "positive" };
     case "needsReauth": return { label: "Needs sign-in", tone: "warning", description: "Sign in again to reconnect" };

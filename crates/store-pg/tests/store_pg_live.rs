@@ -3847,17 +3847,16 @@ async fn pg_live_environment_credentials_round_trip() {
         .await
         .expect("create environment");
 
-    // Subscription credentials are ordinary static_token grants carrying
-    // metadata, so exercise two stored-secret grants. They are retrievable,
-    // as every grant bound into an environment is.
+    // Two stored-secret grants carrying metadata. They are retrievable, as
+    // every grant bound into an environment is.
     for (grant_id, kind, provider) in [
         (
-            "authgrant_codex",
+            "authgrant_registry",
             CredentialProviderKind::StaticToken,
             "openai",
         ),
         (
-            "authgrant_claude",
+            "authgrant_deploy",
             CredentialProviderKind::StaticToken,
             "anthropic",
         ),
@@ -3878,49 +3877,49 @@ async fn pg_live_environment_credentials_round_trip() {
                 oauth_client: None,
                 expires_at_ms: None,
                 status: CredentialGrantStatus::Active,
-                metadata: serde_json::json!({ "subscription": "codex" }),
+                metadata: serde_json::json!({ "purpose": "ci" }),
                 created_at_ms: 4,
             })
             .await
-            .expect("create subscription grant");
+            .expect("create grant");
     }
 
     let bound = store
         .bind_credential(PutEnvironmentCredential {
             environment_id: environment_id.clone(),
-            env_name: "CODEX_AUTH_JSON".to_owned(),
+            env_name: "REGISTRY_TOKEN".to_owned(),
             source: EnvironmentCredentialSource::CredentialGrant {
-                grant_id: CredentialGrantId::new("authgrant_codex"),
+                grant_id: CredentialGrantId::new("authgrant_registry"),
             },
             created_at_ms: 5,
         })
         .await
-        .expect("bind codex credential");
+        .expect("bind registry credential");
     assert_eq!(
         bound.source,
         EnvironmentCredentialSource::CredentialGrant {
-            grant_id: CredentialGrantId::new("authgrant_codex"),
+            grant_id: CredentialGrantId::new("authgrant_registry"),
         }
     );
     store
         .bind_credential(PutEnvironmentCredential {
             environment_id: environment_id.clone(),
-            env_name: "CLAUDE_CODE_OAUTH_TOKEN".to_owned(),
+            env_name: "DEPLOY_TOKEN".to_owned(),
             source: EnvironmentCredentialSource::CredentialGrant {
-                grant_id: CredentialGrantId::new("authgrant_claude"),
+                grant_id: CredentialGrantId::new("authgrant_deploy"),
             },
             created_at_ms: 6,
         })
         .await
-        .expect("bind plain credential");
+        .expect("bind deploy credential");
 
     // Rebinding the same name replaces the source.
     let replaced = store
         .bind_credential(PutEnvironmentCredential {
             environment_id: environment_id.clone(),
-            env_name: "CODEX_AUTH_JSON".to_owned(),
+            env_name: "REGISTRY_TOKEN".to_owned(),
             source: EnvironmentCredentialSource::CredentialGrant {
-                grant_id: CredentialGrantId::new("authgrant_claude"),
+                grant_id: CredentialGrantId::new("authgrant_deploy"),
             },
             created_at_ms: 7,
         })
@@ -3929,7 +3928,7 @@ async fn pg_live_environment_credentials_round_trip() {
     assert_eq!(
         replaced.source,
         EnvironmentCredentialSource::CredentialGrant {
-            grant_id: CredentialGrantId::new("authgrant_claude"),
+            grant_id: CredentialGrantId::new("authgrant_deploy"),
         }
     );
 
@@ -3944,11 +3943,11 @@ async fn pg_live_environment_credentials_round_trip() {
             .iter()
             .map(|c| c.env_name.as_str())
             .collect::<Vec<_>>(),
-        vec!["CLAUDE_CODE_OAUTH_TOKEN", "CODEX_AUTH_JSON"]
+        vec!["DEPLOY_TOKEN", "REGISTRY_TOKEN"]
     );
 
     store
-        .unbind_credential(&environment_id, "CODEX_AUTH_JSON")
+        .unbind_credential(&environment_id, "REGISTRY_TOKEN")
         .await
         .expect("unbind");
     assert_eq!(

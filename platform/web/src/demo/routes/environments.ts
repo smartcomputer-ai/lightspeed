@@ -232,20 +232,6 @@ function externalRequestId(endpoint: string): string {
   return `external-${handle || "envd"}`;
 }
 
-/// Claude Code prefers `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN` over
-/// `CLAUDE_CODE_OAUTH_TOKEN`; binding both silently disables the
-/// subscription, so the pair is refused.
-function conflictingAnthropicEnv(newName: string, existing: string[]): string | null {
-  const keys = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
-  if (newName === "CLAUDE_CODE_OAUTH_TOKEN") {
-    return existing.find((name) => keys.includes(name)) ?? null;
-  }
-  if (keys.includes(newName)) {
-    return existing.find((name) => name === "CLAUDE_CODE_OAUTH_TOKEN") ?? null;
-  }
-  return null;
-}
-
 function parseCredentialSource(value: unknown): EnvironmentCredentialSource | null {
   if (!isRecord(value)) return null;
   if (value.type === "authGrant" && typeof value.grantId === "string" && value.grantId) {
@@ -756,13 +742,6 @@ export function environmentRoutes(store: DemoStore): Hono {
     const bound = universe.environmentCredentials.filter(
       (credential) => credential.environmentId === environment.environmentId,
     );
-    const clash = conflictingAnthropicEnv(envName, bound.map((credential) => credential.envName));
-    if (clash) {
-      return conflict(
-        c,
-        `${envName} cannot be bound alongside ${clash}: Claude Code prefers the API key and would ignore the subscription token; unbind one first`,
-      );
-    }
     const now = Date.now();
     const existing = bound.find((credential) => credential.envName === envName);
     const credential: EnvironmentCredential = {

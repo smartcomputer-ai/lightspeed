@@ -62,12 +62,6 @@ import {
 } from "@lightspeed-ai/platform-shared";
 import type { AppContext, ApiVariables } from "../context.js";
 import { parseBody, withApiErrors } from "../http.js";
-import {
-  conflictingAnthropicEnv,
-  isSubscriptionGrant,
-  parseSubscriptionCredential,
-  SubscriptionCredentialError,
-} from "../subscriptions.js";
 import { universeForRequest } from "./universes.js";
 import {
   asManifest,
@@ -306,18 +300,6 @@ const modelKeyPutSchema = z
     ({ credential, endpoint }) => Boolean(credential || endpoint),
     "a model provider requires a credential or endpoint",
   );
-
-/// Coding-agent subscription credential paste: parsed and normalised
-/// here (vendor knowledge stays in Platform), then imported into the engine as
-/// an ordinary bearer grant with metadata. Encrypted on receipt, never read
-/// back. The grant is retrievable: its only use is to be bound into the
-/// environment that runs the coding agent.
-const subscriptionImportSchema = z.object({
-  provider: z.enum(["anthropic", "openAi"]),
-  credential: z.string().min(1),
-  displayName: z.string().trim().min(1).max(200).optional(),
-});
-
 
 /// Secret values are accepted only on these write-only creation paths. The
 /// engine encrypts them before persistence and all read routes return metadata
@@ -1318,70 +1300,6 @@ export function gatewayRoutes(ctx: AppContext) {
     });
   });
 
-  /// Coding-agent subscription credentials (Claude Code / Codex): grant
-  /// metadata only, never token material.
-  app.get("/:id/integrations/subscriptions", async (c) => {
-    const access = await universeForRequest(ctx, c, c.req.param("id"));
-    if (!access) {
-      return c.json({ error: "not found" }, 404);
-    }
-    return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
-      const response = await client.call("credentials/grants/list", {});
-      return c.json(
-        (response.grants ?? []).filter((grant) => isSubscriptionGrant(grant)),
-      );
-    });
-  });
-
-  app.post("/:id/integrations/subscriptions", async (c) => {
-    const access = await universeForRequest(ctx, c, c.req.param("id"));
-    if (!access) {
-      return c.json({ error: "not found" }, 404);
-    }
-    const body = await parseBody(c, subscriptionImportSchema);
-    if (!body.ok) {
-      return body.response;
-    }
-    let parsed;
-    try {
-      parsed = parseSubscriptionCredential(body.data.provider, body.data.credential, Date.now());
-    } catch (error) {
-      if (error instanceof SubscriptionCredentialError) {
-        return c.json({ error: error.message }, 400);
-      }
-      throw error;
-    }
-    return withApiErrors(c, async () => {
-      const params: CredentialGrantImportParams = {
-        providerId: parsed.providerId,
-        exposure: "retrievable",
-        token: parsed.secret,
-        displayName: body.data.displayName,
-        subjectHint: parsed.subjectHint,
-        expiresAtMs: parsed.expiresAtMs,
-        metadata: parsed.metadata,
-      };
-      const client = universeClient(ctx.env, access.universe, access.caller);
-      const response = await client.call("credentials/grants/import", params);
-      return c.json({ grant: response.grant, shape: parsed.shape }, 201);
-    });
-  });
-
-  app.delete("/:id/integrations/subscriptions/:grantId", async (c) => {
-    const access = await universeForRequest(ctx, c, c.req.param("id"));
-    if (!access) {
-      return c.json({ error: "not found" }, 404);
-    }
-    return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
-      const response = await client.call("credentials/grants/revoke", {
-        grantId: c.req.param("grantId"),
-      });
-      return c.json(response.grant);
-    });
-  });
-
   /// GitHub integration inventory: universe-owned GitHub Apps (BYO providers)
   /// and the installation grants minted through them. No secret material.
   app.get("/:id/integrations/github", async (c) => {
@@ -2107,21 +2025,6 @@ export function gatewayRoutes(ctx: AppContext) {
     }
     return withApiErrors(c, async () => {
       const client = universeClient(ctx.env, access.universe, access.caller);
-      const existing = await client.call("environments/credentials/list", {
-        environmentId: c.req.param("environmentId"),
-      });
-      const conflict = conflictingAnthropicEnv(
-        body.data.envName,
-        (existing.credentials ?? []).map((credential) => credential.envName),
-      );
-      if (conflict) {
-        return c.json(
-          {
-            error: `${body.data.envName} cannot be bound alongside ${conflict}: Claude Code prefers the API key and would ignore the subscription token; unbind one first`,
-          },
-          409,
-        );
-      }
       const response = await client.call("environments/credentials/bind", {
         environmentId: c.req.param("environmentId"),
         envName: body.data.envName,

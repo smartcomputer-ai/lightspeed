@@ -1,7 +1,7 @@
 /// Universe secrets and what is built on them: credential grants, model provider
-/// keys, coding-agent subscriptions, GitHub Apps, model discovery, and setup
-/// installation. Secret values are accepted and dropped; only the non-secret
-/// views the real gateway returns are kept.
+/// keys, GitHub Apps, model discovery, and setup installation. Secret values
+/// are accepted and dropped; only the non-secret views the real gateway
+/// returns are kept.
 import { Hono } from "hono";
 import { demoOrganizationActions, demoUniverseActions } from "../access";
 import { modelDefaultsPutSchema } from "@lightspeed-ai/platform-shared";
@@ -15,15 +15,13 @@ import type {
   SecretProvider,
 } from "@/api";
 import { mcpServer } from "../fixtures/builders";
-import { base64ToText, type DemoStore, type UniverseState } from "../store";
+import type { DemoStore, UniverseState } from "../store";
 import { badRequest, conflict, notFound, parseRequestHeaders, readBody, universeFor } from "./common";
 
 const MODEL_PROVIDER_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const ENDPOINT_API_KINDS = new Set<string>(["openai:responses", "openai:completions"]);
 const ENVIRONMENT_SECRET_PROVIDER_ID = "environment-secret";
 const DEFAULT_GITHUB_API_BASE_URL = "https://api.github.com";
-/// `claude setup-token` mints one-year tokens.
-const CLAUDE_CODE_TOKEN_TTL_MS = 365 * 24 * 60 * 60 * 1000;
 /// Installations GitHub would report for any registered App.
 /// Installations come from the universe's own GitHub App grants (what the
 /// fixtures and the grant route record), plus one ungranted sibling per
@@ -134,98 +132,6 @@ function revokeGrant(grant: SecretGrant): SecretGrant {
     grant.updatedAtMs = Date.now();
   }
   return grant;
-}
-
-/// Subscription grants are ordinary bearer grants tagged at import time.
-function isSubscriptionGrant(grant: SecretGrant): boolean {
-  return grant.providerKind === "staticToken"
-    && (grant.metadata?.subscription === "claudeCode" || grant.metadata?.subscription === "codex");
-}
-
-function decodeJwtPayload(token: string): Record<string, unknown> | null {
-  const payload = token.split(".")[1];
-  if (!payload) return null;
-  try {
-    const value: unknown = JSON.parse(base64ToText(payload.replace(/-/g, "+").replace(/_/g, "/")));
-    return isRecord(value) ? value : null;
-  } catch {
-    return null;
-  }
-}
-
-interface ParsedSubscription {
-  providerId: string;
-  shape: "token" | "codexTokenSet";
-  metadata: Record<string, unknown>;
-  expiresAtMs?: number;
-  subjectHint?: string;
-}
-
-/// Vendor-shaped credential parsing (Claude Code `setup-token`, Codex
-/// `auth.json`), kept to what the grant's metadata needs.
-function parseSubscription(
-  provider: string,
-  credential: string,
-  nowMs: number,
-): ParsedSubscription | { error: string } {
-  const trimmed = credential.trim();
-  if (!trimmed) return { error: "credential is empty" };
-  if (provider === "anthropic") {
-    if (!trimmed.startsWith("sk-ant-oat") || /\s/.test(trimmed)) {
-      return { error: "not a Claude Code token (expected sk-ant-oat… from `claude setup-token`)" };
-    }
-    return {
-      providerId: "anthropic",
-      shape: "token",
-      metadata: { subscription: "claudeCode", credential: "token", source: "pasted" },
-      expiresAtMs: nowMs + CLAUDE_CODE_TOKEN_TTL_MS,
-    };
-  }
-  if (!trimmed.startsWith("{")) {
-    if (/\s/.test(trimmed)) {
-      return { error: "expected an auth.json document or a single access token" };
-    }
-    return {
-      providerId: "openai",
-      shape: "token",
-      metadata: { subscription: "codex", credential: "token", source: "pasted" },
-    };
-  }
-  let document: unknown;
-  try {
-    document = JSON.parse(trimmed);
-  } catch (error) {
-    return { error: `auth.json is not valid JSON: ${error instanceof Error ? error.message : String(error)}` };
-  }
-  const tokens = isRecord(document) && isRecord(document.tokens) ? document.tokens : null;
-  if (!tokens || typeof tokens.access_token !== "string") {
-    return {
-      error: "auth.json has no ChatGPT tokens (`tokens.access_token`); API-key-only files are not a subscription credential",
-    };
-  }
-  const claims = typeof tokens.id_token === "string" ? decodeJwtPayload(tokens.id_token) : null;
-  const auth = claims && isRecord(claims["https://api.openai.com/auth"])
-    ? claims["https://api.openai.com/auth"]
-    : {};
-  const email = optionalString(claims?.email);
-  const accountId = optionalString(tokens.account_id) ?? optionalString(auth.chatgpt_account_id);
-  const planType = optionalString(auth.chatgpt_plan_type);
-  const access = decodeJwtPayload(tokens.access_token);
-  const exp = access && typeof access.exp === "number" ? access.exp * 1000 : undefined;
-  return {
-    providerId: "openai",
-    shape: "codexTokenSet",
-    metadata: {
-      subscription: "codex",
-      credential: "tokenSet",
-      source: "pasted",
-      ...(email ? { email } : {}),
-      ...(accountId ? { accountId } : {}),
-      ...(planType ? { planType } : {}),
-    },
-    expiresAtMs: exp,
-    subjectHint: email,
-  };
 }
 
 function parseEndpoint(value: unknown): ModelEndpointConfig | { error: string } | null {
@@ -534,43 +440,6 @@ export function secretRoutes(store: DemoStore): Hono {
       return c.json(grant, 201);
     },
   );
-
-  app.get("/:id/integrations/subscriptions", (c) => {
-    const universe = universeFor(store, c);
-    if (!universe) return notFound(c);
-    return c.json(universe.secrets.grants.filter(isSubscriptionGrant));
-  });
-
-  app.post("/:id/integrations/subscriptions", async (c) => {
-    const universe = universeFor(store, c);
-    if (!universe) return notFound(c);
-    const body = await readBody<{ provider?: unknown; credential?: unknown; displayName?: unknown }>(c);
-    if (body.provider !== "anthropic" && body.provider !== "openAi") {
-      return badRequest(c, "provider must be anthropic or openAi");
-    }
-    if (typeof body.credential !== "string" || !body.credential) {
-      return badRequest(c, "credential is required");
-    }
-    const parsed = parseSubscription(body.provider, body.credential, Date.now());
-    if ("error" in parsed) return badRequest(c, parsed.error);
-    const grant = mintGrant(store, universe, {
-      providerId: parsed.providerId,
-      providerKind: "staticToken",
-      exposure: "retrievable",
-      displayName: optionalString(body.displayName),
-      subjectHint: parsed.subjectHint,
-      expiresAtMs: parsed.expiresAtMs,
-      metadata: parsed.metadata,
-    });
-    return c.json({ grant, shape: parsed.shape }, 201);
-  });
-
-  app.delete("/:id/integrations/subscriptions/:grantId", (c) => {
-    const universe = universeFor(store, c);
-    const grant = universe ? findGrant(universe, c.req.param("grantId")) : undefined;
-    if (!grant) return notFound(c);
-    return c.json(revokeGrant(grant));
-  });
 
   /// Model provider keys and OpenAI-compatible endpoints (`model:<provider>`
   /// rows). `replace` swaps the row in place.

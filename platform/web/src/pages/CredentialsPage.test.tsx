@@ -27,7 +27,6 @@ const reusable = [
   grant("oauth", "customOAuth", { hasRefreshToken: true }),
 ];
 const hidden = [
-  grant("claude", "staticToken", { providerId: "anthropic", metadata: { subscription: "claudeCode" } }),
   grant("mcp-login", "mcpOAuth"),
   grant("model-login", "modelOAuth"),
   grant("model-key", "modelApiKey"),

@@ -4876,7 +4876,7 @@
           ]
         },
         "metadata": {
-          "description": "Non-secret, caller-defined metadata stored on the grant and returned\nby reads (for example which product a pasted subscription token\nbelongs to). Must be a JSON object; never put secret material here."
+          "description": "Non-secret, caller-defined metadata stored on the grant and returned\nby reads (for example which system a pasted token belongs to). Must\nbe a JSON object; never put secret material here."
         },
         "providerId": {
           "type": [

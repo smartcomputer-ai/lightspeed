@@ -18,11 +18,6 @@ const legacy = {
   providerId: "anthropic", credentialId: "anthropic", usableForModels: false, providerKind: "modelApiKey",
   config: { type: "modelApiKey" }, hasCredential: true, status: "active", createdAtMs: 1, updatedAtMs: 1,
 };
-const subscription = {
-  grantId: "claude", providerId: "anthropic", providerKind: "staticToken", displayName: "Team Max", status: "active",
-  exposure: "brokered", createdBy: { kind: "local" }, hasAccessToken: true, hasRefreshToken: false, leaseCount: 0,
-  metadata: { subscription: "claudeCode" }, createdAtMs: 1, updatedAtMs: 1,
-};
 let root: Root;
 let container: HTMLDivElement;
 let client: QueryClient;
@@ -46,8 +41,7 @@ beforeEach(() => {
       }
       return defaults;
     }
-    if (path.endsWith("/secrets")) return { providers: [legacy], grants: [subscription] };
-    if (path.endsWith("/integrations/subscriptions")) return [subscription];
+    if (path.endsWith("/secrets")) return { providers: [legacy], grants: [] };
     // The endpoint header editor offers the universe's token credentials.
     if (path.endsWith("/credential-grants")) return [];
     if (path.endsWith("/integrations/model-keys")) return { ...legacy, providerId: "openai", credentialId: "model:openai", usableForModels: true };
@@ -81,17 +75,15 @@ function button(label: string) {
   return [...document.body.querySelectorAll<HTMLButtonElement>("button")].find((node) => node.textContent?.trim() === label);
 }
 
-it("lists model providers and subscriptions with the legacy-credential warning", async () => {
+it("lists model providers with the legacy-credential warning", async () => {
   await show();
   expect(container.querySelector("h1")?.textContent).toBe("Models");
   expect(container.textContent).toContain("Provider connections and default models for agents in this universe.");
   expect(container.textContent).toContain("A legacy credential below has an incorrect internal ID");
   const rows = [...container.querySelectorAll("table:has(thead) tbody tr")].map((row) => row.textContent);
-  expect(rows).toHaveLength(2);
+  expect(rows).toHaveLength(1);
   expect(rows[0]).toContain("Anthropic");
   expect(rows[0]).toContain("Needs attention");
-  expect(rows[1]).toContain("Team Max");
-  expect(rows[1]).toContain("Subscription");
   expect([...container.querySelectorAll("table thead th")].map((cell) => cell.textContent)).toEqual(["Provider", "Connection", "Status", "Details"]);
 });
 
@@ -99,23 +91,10 @@ it("reports failed inventory reads without claiming there are no providers", asy
   const implementation = mocks.api.getMockImplementation()!;
   mocks.api.mockImplementation(async (method, path, body) => {
     if (path.endsWith("/secrets")) throw new Error("Inventory unavailable");
-    if (path.endsWith("/integrations/subscriptions")) return [];
     return implementation(method, path, body);
   });
   await show();
   expect(container.textContent).toContain("Model providers unavailable");
-  expect(container.textContent).not.toContain("No model providers yet");
-});
-
-it("retains providers when the subscription inventory fails", async () => {
-  const implementation = mocks.api.getMockImplementation()!;
-  mocks.api.mockImplementation(async (method, path, body) => {
-    if (path.endsWith("/integrations/subscriptions")) throw new Error("Subscriptions unavailable");
-    return implementation(method, path, body);
-  });
-  await show();
-  expect(container.querySelector("table")?.textContent).toContain("Anthropic");
-  expect(container.textContent).toContain("Subscriptions unavailable");
   expect(container.textContent).not.toContain("No model providers yet");
 });
 
@@ -199,7 +178,7 @@ it("offers model providers only when adding", async () => {
   await act(async () => { await vi.advanceTimersByTimeAsync(5); });
   const dialog = document.body.querySelector('[role="dialog"]')!;
   expect(dialog.textContent).toContain("Add model provider");
-  for (const name of ["OpenAI (API key)", "Anthropic (API key)", "OpenAI-compatible provider", "Claude Code (subscription)", "Codex (ChatGPT subscription)"]) {
+  for (const name of ["OpenAI (API key)", "Anthropic (API key)", "OpenAI-compatible provider"]) {
     expect(dialog.textContent).toContain(name);
   }
   expect(dialog.textContent).not.toContain("GitHub");

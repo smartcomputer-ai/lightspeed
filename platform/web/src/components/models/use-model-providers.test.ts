@@ -29,16 +29,10 @@ it("lists every model provider row, including legacy and OAuth rows no add form 
       ],
       grants: [grant("vendor-login", { providerKind: "modelOAuth", status: "needsReauth" })],
     },
-    [
-      grant("claude", { displayName: "Lukas · Max", metadata: { subscription: "claudeCode" } }),
-      grant("codex", { status: "revoked", metadata: { subscription: "codex" } }),
-      grant("plain-token"),
-    ],
   );
   expect(rows.map((row) => [row.kind, row.title, row.connection, row.status.label])).toEqual([
     ["anthropicApiKey", "Anthropic", "API key", "Needs attention"],
     ["openAiCompatible", "deepseek", "API key", "Active"],
-    ["anthropicSubscription", "Lukas · Max", "Subscription", "Connected"],
     ["openAiCompatible", "ollama", "No authentication", "Active"],
     ["openAiApiKey", "Production", "API key", "Active"],
     ["openAiCompatible", "vendor", "OAuth", "Needs sign-in"],

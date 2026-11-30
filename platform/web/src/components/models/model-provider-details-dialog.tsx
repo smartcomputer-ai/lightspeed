@@ -2,11 +2,8 @@ import type { RefObject } from "react";
 import { ResourceDetail, ResourceDetailsDialog, ResourceDetailsGrid } from "@/components/resource-details-dialog";
 import { ResourceStatus } from "@/components/resource-table";
 import { resourceTimestamp } from "@/lib/resource-status";
-import { formatExpiry } from "@/lib/integrations";
-import { subscriptionAccountLabel, subscriptionBinding } from "@/lib/subscriptions";
 import { modelProviderDefinition } from "./catalog";
 import { ModelApiKeyDetails, OpenAiCompatibleDetails } from "./model-api-key";
-import { SubscriptionDetails } from "./subscription";
 import type { ConnectedModelProvider } from "./use-model-providers";
 
 /// Details/configuration for one connected model provider; content is
@@ -27,24 +24,18 @@ export function ModelProviderDetailsDialog({
   const definition = provider ? modelProviderDefinition(provider.kind) : null;
   return (
     <ResourceDetailsDialog open={provider !== null} onOpenChange={onOpenChange}
-      title={provider?.title ?? "Model provider"} description={provider?.connection === "Subscription" ? "Account access for coding agents running in environments." : "Connection settings and available models."}
+      title={provider?.title ?? "Model provider"} description="Connection settings and available models."
       icon={definition && <definition.Logo size={18} />} finalFocus={finalFocus}>
       {provider && (
         <>
           <ResourceDetailsGrid>
-            {"provider" in provider
-              ? <ResourceDetail label="Provider ID" mono>{provider.provider.providerId}</ResourceDetail>
-              : <ResourceDetail label="Account">{subscriptionAccountLabel(provider.grant) || "—"}</ResourceDetail>}
+            <ResourceDetail label="Provider ID" mono>{provider.provider.providerId}</ResourceDetail>
             <ResourceDetail label="Status"><ResourceStatus status={provider.status} /></ResourceDetail>
-            <ResourceDetail label="Credential ID" mono>{"provider" in provider ? provider.provider.credentialId : provider.grant.grantId}</ResourceDetail>
-            <ResourceDetail label="Connection">{provider.connectionDescription ? `${provider.connection} · ${provider.connectionDescription}` : provider.connection}</ResourceDetail>
-            {"provider" in provider && provider.provider.config.type === "modelOAuth" && (
+            <ResourceDetail label="Credential ID" mono>{provider.provider.credentialId}</ResourceDetail>
+            <ResourceDetail label="Connection">{provider.connection}</ResourceDetail>
+            {provider.provider.config.type === "modelOAuth" && (
               <ResourceDetail label="OAuth grant" mono>{provider.provider.config.grantId}</ResourceDetail>
             )}
-            {"grant" in provider && <>
-              <ResourceDetail label="Environment variable" mono>{subscriptionBinding(provider.grant)?.envName ?? "—"}</ResourceDetail>
-              <ResourceDetail label="Expires">{formatExpiry(provider.grant.expiresAtMs)}</ResourceDetail>
-            </>}
             <ResourceDetail label="Created">{resourceTimestamp(provider.createdAtMs)}</ResourceDetail>
             <ResourceDetail label="Updated">{resourceTimestamp(provider.updatedAtMs)}</ResourceDetail>
           </ResourceDetailsGrid>
@@ -89,15 +80,6 @@ function ModelProviderDetails({
           provider={provider.provider}
           onChanged={onChanged}
           onRemoved={removed}
-        />
-      );
-    case "anthropicSubscription":
-    case "openAiSubscription":
-      return (
-        <SubscriptionDetails
-          universeId={universeId}
-          grant={provider.grant}
-          onDisconnected={removed}
         />
       );
   }

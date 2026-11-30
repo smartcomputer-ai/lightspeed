@@ -14,8 +14,8 @@ vi.mock("./universes.js", () => ({
   })),
 }));
 
-/// Every request the routes send to the runtime, answered with one grant, one
-/// binding and no existing bindings.
+/// Every request the routes send to the runtime, answered with one grant and
+/// one binding.
 let requests: Array<{ method: string; params: Record<string, unknown> }>;
 beforeEach(() => {
   requests = [];
@@ -25,7 +25,6 @@ beforeEach(() => {
     const result = {
       grant: { grantId: "authgrant_new", status: "active" },
       credential: { environmentId: "build-box", envName: request.params?.envName },
-      credentials: [],
     };
     return Response.json(result);
   }));
@@ -57,12 +56,6 @@ it("creates an environment secret as a retrievable credential", async () => {
   const response = await post("/secrets/environment", { displayName: "Deploy key", value: "v" });
   expect(response.status).toBe(201);
   expect(sent("credentials/grants/import")).toEqual([expect.objectContaining({ exposure: "retrievable" })]);
-});
-
-it("imports a coding-agent subscription as a retrievable credential", async () => {
-  const response = await post("/integrations/subscriptions", { provider: "anthropic", credential: "sk-ant-oat01-abc" });
-  expect(response.status).toBe(201);
-  expect(sent("credentials/grants/import")).toEqual([expect.objectContaining({ providerId: "anthropic", exposure: "retrievable" })]);
 });
 
 it("grants a GitHub App installation as a retrievable credential", async () => {

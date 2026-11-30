@@ -60,7 +60,6 @@ The source picker lists the credentials in the universe that can be bound:
 | --- | --- |
 | Environment secret | The stored opaque value. |
 | Retrievable access credential | A bearer value obtained through its grant: a token created with the retrievable option, or a GitHub installation credential, which supplies a short-lived installation token. |
-| Imported coding-agent subscription | The imported token or serialized token set, according to that integration's suggested variable. |
 | Model-provider API key | The stored key of an active model API key provider. |
 
 Every credential has an exposure, chosen when it is created and fixed
@@ -75,9 +74,8 @@ afterwards:
 
 Binding requires a retrievable credential, and the runtime checks this both
 when the binding is made and each time it is resolved for a process or job.
-Environment secrets, imported coding-agent subscriptions and GitHub
-installation credentials granted on the **Credentials** page are created
-retrievable. For a pasted token, select **Retrievable by environments and
+Environment secrets and GitHub installation credentials granted on the
+**Credentials** page are created retrievable. For a pasted token, select **Retrievable by environments and
 trusted services** when you create it. A brokered credential does not appear
 in the picker, and the dialog says how many were left out. To use one in an
 environment, add a new retrievable credential with the same value; the
@@ -143,40 +141,6 @@ the process. A binding whose credential is brokered, or whose provider is not
 a model API key provider, fails at this step with a message that names the
 variable and the credential; no command runs until the binding is changed or
 removed.
-
-## Run coding agents with subscription credentials
-
-The subscription integrations supply credentials for coding agents installed
-on the environment machine:
-
-| Integration | Suggested variable |
-| --- | --- |
-| Claude Code (subscription) | `CLAUDE_CODE_OAUTH_TOKEN` |
-| Codex (ChatGPT subscription), imported token set | `CODEX_AUTH_JSON` |
-| Codex, imported Enterprise access token | `CODEX_ACCESS_TOKEN` |
-
-Open **Models → Add provider**, choose the subscription entry, and import its
-credential. Then select it as the environment's credential source. Install
-the corresponding coding agent on the machine separately.
-
-For the Codex token-set path, the provider details provide a bootstrap
-command that writes `auth.json` in the coding agent's configuration directory.
-Run that setup inside the credentialed process or job before invoking the
-coding agent. The daemon does not write the file automatically. The resulting
-file is another credential copy with the machine's own lifetime.
-
-Imported subscription credentials are static stored grants. Lightspeed does
-not turn them into refreshable session-model connections, and it does not
-synchronize changes a coding agent makes to its local auth file back into the
-stored credential. Reimport and reassign when the stored credential expires
-or becomes stale. Avoid repeatedly overwriting a local token set that the
-coding tool has already refreshed.
-
-The Platform assignment form rejects pairing `CLAUDE_CODE_OAUTH_TOKEN` with
-`ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` on the same environment, because
-those variables select a competing authentication path. This is a Platform
-assignment check; commands can also inherit variables from the daemon's
-launch environment, which should be configured consistently.
 
 ## Rotate or remove an assignment
 
@@ -282,5 +246,4 @@ checks like the one above rather than printing credentials into the transcript.
 | The credential is missing from the source picker | It is brokered. Add a retrievable credential with the same value and assign that one. |
 | A profile change did not rotate the machine's token | Profiles do not manage credentials. Change the environment binding directly. |
 | A queued job uses an old token | Its values were resolved at admission. Submit new work after updating the binding. |
-| An imported subscription stopped working | Reimport a current credential and update its binding; the static imported record is not refreshed by core. |
 | Unassigning did not remove an on-disk login | A program or bootstrap wrote a separate copy. Manage that file and any running processes explicitly. |
