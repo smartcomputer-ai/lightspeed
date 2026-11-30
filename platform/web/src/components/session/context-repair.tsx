@@ -10,7 +10,7 @@ import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
   AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { defaultChoices, replacements, type RepairChoice, type RepairTarget } from "@/lib/sessions/context-repair";
+import { defaultChoices, repairEventsKey, replacements, type RepairChoice, type RepairTarget } from "@/lib/sessions/context-repair";
 
 /// Below a failed run: its input stays in context, so every later run sends
 /// it again. Repair swaps what the model sees for it; the transcript keeps
@@ -63,6 +63,7 @@ function ContextRepairDialog({ universeId, sessionId, run, targets, onClose, onR
     ),
     onSuccess: (response) => {
       void queryClient.invalidateQueries({ queryKey: ["session", universeId, sessionId] });
+      void queryClient.invalidateQueries({ queryKey: repairEventsKey(universeId, sessionId) });
       if (!response.results.some((result) => result.status === "failed")) onRepaired();
     },
   });

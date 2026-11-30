@@ -1,7 +1,7 @@
 import { useWatchConnected } from "@/lib/universe-watch";
 import { DeleteSessionDialog } from "@/components/session/delete-session-dialog";
 import { useSessionCompaction } from "@/lib/sessions/compaction";
-import { repairOffer } from "@/lib/sessions/context-repair";
+import { useRepairOffer } from "@/lib/sessions/context-repair";
 import { useDictationAvailability } from "@/lib/use-dictation";
 import { ShareSessionDialog, useCanShareSession, useSessionOwner } from "@/components/session/sharing";
 import { SessionDot } from "@/components/activity-dot";
@@ -1625,7 +1625,9 @@ export function SessionDetail({
       })),
   ];
   const closed = session.data?.lifecycleStatus === "closed";
-  const repair = repairOffer({
+  const repair = useRepairOffer({
+    universeId,
+    sessionId,
     canControl,
     closed,
     busy: runActive || queuedItems.length > 0 || Boolean(sessionActiveRun),

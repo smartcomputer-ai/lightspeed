@@ -5,7 +5,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ContextEntryView } from "@lightspeed-ai/sdk";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { SessionRunView } from "@/api";
-import { repairTargets } from "@/lib/sessions/context-repair";
+import { repairTargets, useRepairOffer } from "@/lib/sessions/context-repair";
 import { settleQueries } from "@/test/settle-queries";
 import { ContextRepairCard } from "./context-repair";
 
@@ -100,4 +100,28 @@ it("sends written text and keeps the dialog open on a refused entry", async () =
   });
   expect(document.body.querySelector("[role=alert]")?.textContent).toContain("item_5: text is too large");
   expect(container.textContent).toContain("Repair it to keep chatting");
+});
+
+function Chat() {
+  const repair = useRepairOffer({ universeId: "u", sessionId: "s", canControl: true, closed: false, busy: false, runs: [run], entries });
+  return repair ? <ContextRepairCard universeId="u" sessionId="s" run={repair.run} targets={repair.targets} /> : null;
+}
+const event = (seq: number, kind: Record<string, unknown>) => ({ cursor: { seq }, joins: {}, observedAtMs: seq, sessionId: "s", kind });
+const failedEvent = event(7, { type: "runFailed", runId: "run_2", kind: "modelFailure", message: run.failure!.message });
+
+it("reads the latest events before offering, and stays hidden after a repair on reload", async () => {
+  mocks.api.mockResolvedValueOnce({ events: [failedEvent] });
+  await act(async () => root.render(<QueryClientProvider client={client}><Chat /></QueryClientProvider>));
+  await settleQueries(client, { minSteps: 4 });
+  expect(mocks.api).toHaveBeenCalledWith("GET", "/api/ui/universes/u/sessions/s/events?direction=backward&limit=100", undefined, expect.anything());
+  expect(container.textContent).toContain("Repair it to keep chatting");
+
+  // Reload: the entry was replaced with written text after the failure.
+  client.clear();
+  mocks.api.mockResolvedValueOnce({ events: [failedEvent, event(8, { type: "contextEntriesReplaced", baseRevision: 4, revision: 5, entries: [entries[1]] })] });
+  await act(async () => root.render(<QueryClientProvider client={client}><Chat /></QueryClientProvider>));
+  await settleQueries(client, { minSteps: 4 });
+  expect(mocks.api).toHaveBeenCalledTimes(2);
+  expect(client.getQueryData(["session-repair-events", "u", "s", "run_2"])).toMatchObject({ events: [{}, { kind: { type: "contextEntriesReplaced" } }] });
+  expect(container.textContent).toBe("");
 });

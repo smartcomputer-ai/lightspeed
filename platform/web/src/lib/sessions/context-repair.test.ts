@@ -1,7 +1,7 @@
 import type { ContextEntryView } from "@lightspeed-ai/sdk";
 import { describe, expect, it } from "vitest";
 import type { SessionRunView } from "@/api";
-import { defaultChoices, namedEntryIds, redactionPlaceholder, repairOffer, repairTargets, replacements } from "./context-repair";
+import { defaultChoices, namedEntryIds, redactionPlaceholder, repairOffer, repairTargets, replacedSinceFailure, replacements } from "./context-repair";
 
 function entry(id: string, overrides: Partial<ContextEntryView> = {}): ContextEntryView {
   return {
@@ -63,12 +63,9 @@ describe("repairTargets", () => {
     expect(defaultChoices(targets)).toEqual({ item_5: { action: "keep" }, item_6: { action: "redact" } });
   });
 
-  it("offers nothing for a finished, output-side or already repaired run", () => {
+  it("offers nothing for a finished or output-side run", () => {
     expect(repairTargets([completed("run_2")], context)).toEqual([]);
     expect(repairTargets([failed("run_2", "turn limit", "limitExceeded")], context)).toEqual([]);
-    const redacted = { ...picture, text: "[image: chart.png · media:3f9a2c1d4e7b · removed by operator]" };
-    const repaired = { ...text, text: "[message removed by operator]" };
-    expect(repairTargets([failed("run_2", "rejected")], [repaired, redacted])).toEqual([]);
   });
 });
 
@@ -91,14 +88,31 @@ describe("failed streaks", () => {
   });
 });
 
+const at = (seq: number, kind: Record<string, unknown>) => ({ cursor: { seq }, joins: {}, observedAtMs: seq, sessionId: "s", kind }) as never;
+const replacedEvent = (seq: number, ...ids: string[]) => at(seq, { type: "contextEntriesReplaced", baseRevision: seq, revision: seq + 1, entries: ids.map((id) => entry(id)) });
+
+describe("replacedSinceFailure", () => {
+  it("lists entries replaced after the run failed", () => {
+    const events = [
+      replacedEvent(3, "item_1"),
+      at(4, { type: "runFailed", runId: "run_2", kind: "modelFailure", message: "rejected" }),
+      at(5, { type: "contextEntriesApplied", baseRevision: 5, revision: 6, entries: [] }),
+      replacedEvent(6, "item_6"),
+    ];
+    expect([...replacedSinceFailure(events, "run_2")!]).toEqual(["item_6"]);
+    expect(replacedSinceFailure(events, "run_9")).toBeNull();
+  });
+});
+
 describe("repairOffer", () => {
   const input = image("item_6", "run_2");
+  const text = entry("item_5", { text: "hi", source: { type: "runInput", runId: "run_2", inputIndex: 0 } });
   const offer = (overrides: Partial<Parameters<typeof repairOffer>[0]> = {}) => repairOffer({
-    canControl: true, closed: false, busy: false, runs: [failed("run_2", "rejected")], entries: [input], ...overrides,
+    canControl: true, closed: false, busy: false, runs: [failed("run_2", "rejected")], entries: [text, input], replaced: new Set(), ...overrides,
   });
 
   it("offers the latest failed run to a caller who controls the idle session", () => {
-    expect(offer()).toMatchObject({ run: { id: "run_2" }, targets: [{ entry: { id: "item_6" } }] });
+    expect(offer()).toMatchObject({ run: { id: "run_2" }, targets: [{ entry: { id: "item_5" } }, { entry: { id: "item_6" } }] });
   });
 
   it("hides without controlSession, while busy, once closed, or when the latest run did not fail", () => {
@@ -107,6 +121,21 @@ describe("repairOffer", () => {
     expect(offer({ closed: true })).toBeNull();
     expect(offer({ runs: [completed("run_3"), failed("run_2", "rejected")] })).toBeNull();
     expect(offer({ entries: [] })).toBeNull();
+  });
+
+  it("waits for the events, and hides once the culprit was replaced after the failure", () => {
+    expect(offer({ replaced: null })).toBeNull();
+    expect(offer({ replaced: new Set(["item_6"]) })).toBeNull();
+    // Written text keeps no placeholder, so only the event shows the repair.
+    const named = { entries: [text], runs: [failed("run_2", "context entry 5 is too large")] };
+    expect(offer(named)).not.toBeNull();
+    expect(offer({ ...named, replaced: new Set(["item_5"]) })).toBeNull();
+  });
+
+  it("offers a repair only for a named entry or media", () => {
+    expect(offer({ entries: [text] })).toBeNull();
+    expect(offer({ entries: [text], runs: [failed("run_2", "context entry 5 is image/png")] })).toMatchObject({ targets: [{ named: true }] });
+    expect(offer({ entries: [text], runs: [failed("run_2", "request timed out", "requestRejected")] })).toBeNull();
   });
 });
 
