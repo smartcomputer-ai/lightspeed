@@ -19,6 +19,8 @@ pub struct ToolsetConfig {
     pub web: WebToolsetConfig,
     pub concurrency: ConcurrencyToolsetConfig,
     pub agent_message: bool,
+    /// `ask_user`, for sessions that someone can answer.
+    pub ask_user: bool,
     /// Closing a direct child follows the delegation grant itself.
     pub agent_close: bool,
     pub environment_read: bool,
@@ -32,6 +34,7 @@ impl ToolsetConfig {
             web: WebToolsetConfig::default(),
             concurrency: ConcurrencyToolsetConfig::default(),
             agent_message: false,
+            ask_user: false,
             agent_close: false,
             environment_read: false,
             environment_selection: false,
@@ -494,6 +497,14 @@ pub fn register_toolset(config: &ToolsetConfig) -> ToolResult<RegisteredToolset>
                 ToolExecutionSpec::new(ToolExecutionClass::RemoteInteractive, true),
             ))?;
         }
+    }
+    if config.ask_user {
+        add(register(
+            crate::ask_user::ASK_USER_TOOL_ID,
+            BuiltinSettings::default(),
+            ToolParallelism::ParallelSafe,
+            ToolExecutionSpec::default(),
+        ))?;
     }
     if config.agent_close {
         add(register(
@@ -1035,6 +1046,23 @@ mod tests {
                 .catalog
                 .get(&ToolName::new("agent_message"))
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn ask_user_is_registered_only_with_its_own_flag() {
+        let target = target(ProviderApiKind::OpenAiResponses);
+        let mut config = ToolsetConfig::empty();
+        assert!(
+            !optional_tool_names(&present_toolset(&target, &config).unwrap())
+                .contains(&"ask_user".to_owned())
+        );
+        config.ask_user = true;
+        let toolset = present_toolset(&target, &config).unwrap();
+        assert_eq!(optional_tool_names(&toolset), ["ask_user"]);
+        assert_eq!(
+            input_schema(&toolset, "ask_user")["required"],
+            json!(["question"])
         );
     }
 

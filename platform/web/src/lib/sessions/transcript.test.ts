@@ -209,13 +209,26 @@ const runView = (
   source: { type: "input", preview: text || null, previewTruncated: false },
 });
 
-const pendingApproval: NonNullable<SessionRunView["pendingApprovals"]>[number] = {
-  approvalId: "approval_1",
+const pendingApproval: NonNullable<SessionRunView["pendingInteractions"]>[number] = {
+  interactionId: "interaction_1",
+  runId: "run_1",
+  kind: "approval",
+  blocking: true,
   requestedAtMs: 3,
   subject: {
     kind: "mcpToolCall", serverId: "mail", serverLabel: "Mail", toolName: "send",
     argumentsRef: "sha256:args", argumentsPreview: "{}",
   },
+};
+
+const pendingQuestion: NonNullable<SessionRunView["pendingInteractions"]>[number] = {
+  interactionId: "interaction_2",
+  runId: "run_1",
+  kind: "input",
+  blocking: false,
+  requestedAtMs: 4,
+  subject: { kind: "question", message: "Which pattern?" },
+  fields: [{ id: "answer", input: { type: "choice", options: [{ value: "Glider" }], allowOther: true } }],
 };
 
 describe("transcript history windows", () => {
@@ -935,13 +948,8 @@ describe("session transcript run control", () => {
     let state = applyEvents(emptyTranscript(), [
       event(1, { type: "runAccepted", runId: "run_1" }),
       event(2, { type: "runStarted", runId: "run_1" }),
-      event(3, {
-        type: "approvalRequested",
-        runId: "run_1",
-        approvalId: "approval_1",
-        subject: pendingApproval.subject,
-      }),
-      event(4, { type: "approvalRunParked", runId: "run_1" }),
+      event(3, { type: "interactionRequested", runId: "run_1", interaction: pendingApproval }),
+      event(4, { type: "interactionRunParked", runId: "run_1" }),
     ]);
     expect(state.activeRun).toMatchObject({
       runId: "run_1",
@@ -950,26 +958,50 @@ describe("session transcript run control", () => {
     });
     expect(runInProgress(state)).toBe(true);
 
-    state = reconcileRuns(state, [{ ...runView("run_1", "parked"), pendingApprovals: [pendingApproval] }]);
+    state = reconcileRuns(state, [{ ...runView("run_1", "parked"), pendingInteractions: [pendingApproval] }]);
     expect(state.activeRun?.label).toBe("approval required");
 
     state = applyEvents(state, [
       event(5, {
-        type: "approvalDecided",
+        type: "interactionResponded",
         runId: "run_1",
-        approvalId: "approval_1",
-        decision: "approve",
+        interactionId: "interaction_1",
+        action: "accept",
       }),
     ]);
     expect(state.activeRun).not.toBeNull();
     expect(state.runRevision).toBeGreaterThan(2);
   });
 
+  it("labels a run held by a blocking form as waiting for input", () => {
+    const form = { ...pendingQuestion, blocking: true };
+    let state = applyEvents(emptyTranscript(), [
+      event(1, { type: "runStarted", runId: "run_1" }),
+      event(2, { type: "interactionRequested", runId: "run_1", interaction: form }),
+      event(3, { type: "interactionRunParked", runId: "run_1" }),
+    ]);
+    expect(state.activeRun?.label).toBe("input required");
+    state = reconcileRuns(emptyTranscript(), [{ ...runView("run_1", "parked"), pendingInteractions: [form, pendingApproval] }]);
+    expect(state.activeRun?.label).toBe("approval required");
+  });
+
+  it("leaves the run label alone for a question that does not block", () => {
+    const state = applyEvents(emptyTranscript(), [
+      event(1, { type: "runStarted", runId: "run_1" }),
+      event(2, { type: "turnStarted", runId: "run_1", turnId: "t1" }),
+      event(3, { type: "interactionRequested", runId: "run_1", interaction: pendingQuestion }),
+    ]);
+    expect(state.activeRun?.label).toBe("planning");
+    expect(state.runRevision).toBeGreaterThan(0);
+    const snapshot = reconcileRuns(emptyTranscript(), [{ ...runView("run_1", "parked"), pendingInteractions: [pendingQuestion] }]);
+    expect(snapshot.activeRun?.label).toBe("waiting for tools");
+  });
+
   it.each([
-    { name: "missing", pendingApprovals: undefined },
-    { name: "empty", pendingApprovals: [] },
-  ])("restores parked tool waits with $name approvals", ({ pendingApprovals }) => {
-    const run = { ...runView("run_1", "parked"), pendingApprovals };
+    { name: "missing", pendingInteractions: undefined },
+    { name: "empty", pendingInteractions: [] },
+  ])("restores parked tool waits with $name interactions", ({ pendingInteractions }) => {
+    const run = { ...runView("run_1", "parked"), pendingInteractions };
     const queued = applyEvents(emptyTranscript(), [event(1, { type: "runAccepted", runId: "run_1" })]);
     const running = applyEvents(emptyTranscript(), [event(1, { type: "runStarted", runId: "run_1" })]);
     for (const previous of [emptyTranscript(), queued, running]) {
@@ -999,8 +1031,8 @@ describe("session transcript run control", () => {
     expect(state.entries[0]).toMatchObject({ kind: "tool-group", status: "running" });
   });
 
-  it("uses pending approvals to distinguish approval waits from tool waits in snapshots", () => {
-    const run = { ...runView("run_1", "parked"), pendingApprovals: [pendingApproval] };
+  it("uses pending interactions to distinguish approval waits from tool waits in snapshots", () => {
+    const run = { ...runView("run_1", "parked"), pendingInteractions: [pendingApproval] };
     let state = reconcileRuns(emptyTranscript(), [run]);
     expect(state.activeRun?.label).toBe("approval required");
 

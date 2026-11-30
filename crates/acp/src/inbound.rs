@@ -33,7 +33,7 @@ impl AcpDriver {
             if let Some(id) = frame.get("id") {
                 let id: AcpRequestId =
                     serde_json::from_value(id.clone()).map_err(|_| invalid("request id"))?;
-                return self.callback(id, method, &frame["params"]);
+                return self.callback(id, method, &frame["params"], line);
             }
             return self.notification(method, &frame["params"]);
         }
@@ -74,17 +74,23 @@ impl AcpDriver {
         id: AcpRequestId,
         method: &str,
         params: &Value,
+        line: &[u8],
     ) -> Result<AcpTransition, AcpError> {
         let mut transition = AcpTransition::default();
-        if method != "session/request_permission" {
+        if method != "session/request_permission" && method != elicitation::METHOD {
             transition
                 .commands
                 .push(self.error_reply(&id, -32601, "Unknown method")?);
             return Ok(transition);
         }
-        if self.permissions.iter().any(|p| p.request_id == id) {
+        if self.permissions.iter().any(|p| p.request_id == id)
+            || self.elicitations.iter().any(|e| e.is_request(&id))
+        {
             // Reusing a live id would let one response resolve two requests.
-            return Err(invalid("duplicate outstanding permission id"));
+            return Err(invalid("duplicate outstanding callback id"));
+        }
+        if method == elicitation::METHOD {
+            return self.elicitation_callback(id, params, line);
         }
         if self.session_id.is_none() || params["sessionId"].as_str() != self.session_id() {
             transition
@@ -144,7 +150,7 @@ impl AcpDriver {
         Ok(transition)
     }
 
-    fn error_reply(
+    pub(crate) fn error_reply(
         &mut self,
         id: &AcpRequestId,
         code: i64,
@@ -189,6 +195,7 @@ impl AcpDriver {
                 Phase::SettingConfig(_) => Phase::Ready,
                 Phase::Prompting { .. } => {
                     self.expire_permissions(&mut transition)?;
+                    self.close_elicitations(&mut transition)?;
                     Phase::Ready
                 }
                 _ => {
@@ -274,6 +281,10 @@ impl AcpDriver {
             Phase::Prompting { .. } => {
                 let stop_reason = text(result, "stopReason")?.to_owned();
                 self.expire_permissions(&mut transition)?;
+                // A detached form outlives the agent's turn, but the adapter
+                // ignores a dismissal after its turn ended; a blocking form
+                // cannot still be waiting. Either way nothing answers later.
+                self.close_elicitations(&mut transition)?;
                 self.phase = Phase::Ready;
                 AcpFact::PromptEnded {
                     cancelled: stop_reason == "cancelled",

@@ -123,73 +123,84 @@ pub struct RunCancelResponse {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct RunApprovalsDecideParams {
+pub struct InteractionsRespondParams {
     pub session_id: SessionId,
-    pub run_id: RunId,
-    pub decisions: Vec<ApprovalDecisionInput>,
+    pub responses: Vec<InteractionResponseInput>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct ApprovalDecisionInput {
-    pub approval_id: String,
-    pub decision: ApprovalDecisionKind,
+pub struct InteractionResponseInput {
+    pub interaction_id: String,
+    pub action: InteractionAction,
+    /// Answers keyed by field id. Required with `accept` for each required
+    /// field; a decline carries none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub values: BTreeMap<String, crate::InteractionValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub enum ApprovalDecisionKind {
-    Approve,
-    Reject,
+pub enum InteractionAction {
+    /// Approve, or answer with `values`.
+    Accept,
+    /// Reject, or dismiss the question.
+    Decline,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct RunApprovalsDecideResponse {
-    pub results: Vec<ApprovalDecisionResult>,
-    pub run: RunSummaryView,
+pub struct InteractionsRespondResponse {
+    pub results: Vec<InteractionResponseResult>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct ApprovalDecisionResult {
-    pub approval_id: String,
-    pub status: ApprovalDecisionStatus,
+pub struct InteractionResponseResult {
+    pub interaction_id: String,
+    pub status: InteractionResponseStatus,
+    /// The run that received a non-blocking response as input: the active run
+    /// it steered, or the run it started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub failure: Option<ApprovalDecisionFailure>,
+    pub delivered_to: Option<RunId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<InteractionResponseFailure>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub enum ApprovalDecisionStatus {
-    Decided,
+pub enum InteractionResponseStatus {
+    Responded,
     Failed,
-    /// The wait for this decision expired while the session may still be holding it.
-    /// It can still apply, or lose to another decision. Read the run to learn which.
+    /// The wait for this response expired while the session may still be holding it.
+    /// It can still apply, or lose to another response. Read the session to learn which.
     Pending,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct ApprovalDecisionFailure {
-    pub kind: ApprovalDecisionFailureKind,
+pub struct InteractionResponseFailure {
+    pub kind: InteractionResponseFailureKind,
     pub message: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub enum ApprovalDecisionFailureKind {
+pub enum InteractionResponseFailureKind {
     InvalidId,
     Unknown,
-    ForeignRun,
-    AlreadyDecided,
-    Cancelled,
+    /// Another response settled it first.
+    AlreadySettled,
+    /// It ended without a response, as when its run ended.
+    Expired,
     Duplicate,
     InvalidNote,
+    /// The values do not answer the requested fields.
+    InvalidValues,
     Rejected,
-    /// The decision's outcome could not be read, and the session may be failing.
+    /// The response's outcome could not be read, and the session may be failing.
     Internal,
 }
 

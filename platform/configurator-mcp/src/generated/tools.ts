@@ -3685,24 +3685,21 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
     }
   },
   {
-    "name": "lightspeed_session_runs_approvals_decide",
-    "method": "session/runs/approvals/decide",
+    "name": "lightspeed_session_interactions_respond",
+    "method": "session/interactions/respond",
     "group": "session",
-    "summary": "Decide pending run approvals",
-    "description": "Approves or rejects MCP tool calls or external agent permission requests on the named active run. Valid decisions apply independently. A Lightspeed run resumes once every pending approval has a decision. A decision whose wait runs out reports status pending and can still apply.",
-    "paramsType": "RunApprovalsDecideParams",
-    "resultType": "RunApprovalsDecideResponse",
+    "summary": "Respond to session interactions",
+    "description": "Accepts or declines open approvals and questions, with values for a question's fields. Responses apply independently; the first valid one settles an interaction. An accepted non-blocking answer steers the active run or starts one, named by deliveredTo. A response whose wait runs out reports pending and can still apply.",
+    "paramsType": "InteractionsRespondParams",
+    "resultType": "InteractionsRespondResponse",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "properties": {
-        "decisions": {
+        "responses": {
           "items": {
-            "$ref": "#/definitions/ApprovalDecisionInput"
+            "$ref": "#/definitions/InteractionResponseInput"
           },
           "type": "array"
-        },
-        "runId": {
-          "type": "string"
         },
         "sessionId": {
           "type": "string"
@@ -3710,38 +3707,71 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
       },
       "required": [
         "sessionId",
-        "runId",
-        "decisions"
+        "responses"
       ],
       "type": "object",
       "definitions": {
-        "ApprovalDecisionInput": {
-          "properties": {
-            "approvalId": {
+        "InteractionAction": {
+          "oneOf": [
+            {
+              "const": "accept",
+              "description": "Approve, or answer with `values`.",
               "type": "string"
             },
-            "decision": {
-              "$ref": "#/definitions/ApprovalDecisionKind"
+            {
+              "const": "decline",
+              "description": "Reject, or dismiss the question.",
+              "type": "string"
+            }
+          ]
+        },
+        "InteractionResponseInput": {
+          "properties": {
+            "action": {
+              "$ref": "#/definitions/InteractionAction"
+            },
+            "interactionId": {
+              "type": "string"
             },
             "note": {
               "type": [
                 "string",
                 "null"
               ]
+            },
+            "values": {
+              "additionalProperties": {
+                "$ref": "#/definitions/InteractionValue"
+              },
+              "description": "Answers keyed by field id. Required with `accept` for each required\nfield; a decline carries none.",
+              "type": "object"
             }
           },
           "required": [
-            "approvalId",
-            "decision"
+            "interactionId",
+            "action"
           ],
           "type": "object"
         },
-        "ApprovalDecisionKind": {
-          "enum": [
-            "approve",
-            "reject"
+        "InteractionValue": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
           ],
-          "type": "string"
+          "description": "One value of a response: a string, number, boolean, or list of strings,\nas the field's input type requires."
         }
       }
     }

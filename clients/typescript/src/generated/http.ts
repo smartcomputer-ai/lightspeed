@@ -3684,12 +3684,12 @@ export const HTTP_OPERATIONS = {
       }
     }
   },
-  "session/runs/approvals/decide": {
+  "session/interactions/respond": {
     "access": {
       "action": "controlSession",
       "kind": "universe"
     },
-    "description": "Approves or rejects MCP tool calls or external agent permission requests on the named active run. Valid decisions apply independently. A Lightspeed run resumes once every pending approval has a decision. A decision whose wait runs out reports status pending and can still apply.",
+    "description": "Accepts or declines open approvals and questions, with values for a question's fields. Responses apply independently; the first valid one settles an interaction. An accepted non-blocking answer steers the active run or starts one, named by deliveredTo. A response whose wait runs out reports pending and can still apply.",
     "events": null,
     "group": "session",
     "method": "POST",
@@ -3710,47 +3710,35 @@ export const HTTP_OPERATIONS = {
         "schema": {
           "type": "string"
         }
-      },
-      {
-        "in": "path",
-        "name": "runId",
-        "required": true,
-        "schema": {
-          "type": "string"
-        }
       }
     ],
     "params": {
       "schema": {
-        "$ref": "api.schema.json#/definitions/RunApprovalsDecideParams"
+        "$ref": "api.schema.json#/definitions/InteractionsRespondParams"
       },
-      "type": "RunApprovalsDecideParams"
+      "type": "InteractionsRespondParams"
     },
-    "path": "/api/v1/universes/{universe}/sessions/{sessionId}/runs/{runId}/approvals/decide",
+    "path": "/api/v1/universes/{universe}/sessions/{sessionId}/interactions/respond",
     "pathFields": [
       {
         "field": "sessionId",
         "parameter": "sessionId"
-      },
-      {
-        "field": "runId",
-        "parameter": "runId"
       }
     ],
     "queryFields": [],
     "result": {
       "schema": {
-        "$ref": "api.schema.json#/definitions/RunApprovalsDecideResponse"
+        "$ref": "api.schema.json#/definitions/InteractionsRespondResponse"
       },
-      "type": "RunApprovalsDecideResponse"
+      "type": "InteractionsRespondResponse"
     },
     "role": "contributor",
     "scope": "universe",
     "success": "ok",
-    "summary": "Decide pending run approvals",
+    "summary": "Respond to session interactions",
     "target": "sessionId",
     "transfer": "json",
-    "operationId": "session/runs/approvals/decide",
+    "operationId": "session/interactions/respond",
     "responses": {
       "200": {
         "contentTypes": [

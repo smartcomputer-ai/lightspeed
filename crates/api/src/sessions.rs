@@ -1092,7 +1092,7 @@ pub struct SessionSummaryView {
     pub metadata: BTreeMap<String, String>,
     pub lifecycle_status: SessionLifecycleStatus,
     /// What the session is doing now: idle, working on a run, or waiting for
-    /// an approval.
+    /// a response to a blocking interaction.
     pub activity: SessionActivity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed_at_ms: Option<u64>,
@@ -1118,7 +1118,7 @@ pub enum SessionActivity {
     Idle,
     /// A run has started and not yet ended.
     Working,
-    /// The active run is parked on approvals: it needs a person.
+    /// The active run is parked on blocking interactions: it needs a response.
     Waiting,
 }
 
@@ -1606,31 +1606,38 @@ pub enum SessionEventKindView {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         requested_by: Option<Attribution>,
     },
-    ApprovalRequested {
+    /// The run raised an interaction. `interaction` is as it appears in
+    /// `pendingInteractions`.
+    InteractionRequested {
         run_id: RunId,
-        approval_id: String,
-        subject: ApprovalSubjectView,
+        interaction: InteractionView,
     },
-    ApprovalRunParked {
-        run_id: RunId,
-    },
-    /// No approval remains and no batch holds the run parked, so it is working
-    /// again even if no other event follows for a while.
-    ApprovalRunUnparked {
+    /// The run waits on its blocking interactions.
+    InteractionRunParked {
         run_id: RunId,
     },
-    ApprovalDecided {
+    /// No blocking interaction remains and no batch holds the run parked, so it
+    /// is working again even if no other event follows for a while.
+    InteractionRunUnparked {
         run_id: RunId,
-        approval_id: String,
-        decision: ApprovalDecisionKind,
+    },
+    /// `run_id` is the run that raised the interaction, which for a
+    /// non-blocking interaction may have ended.
+    InteractionResponded {
+        run_id: RunId,
+        interaction_id: String,
+        action: InteractionAction,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        values: BTreeMap<String, InteractionValue>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        decided_by: Option<Attribution>,
+        responded_by: Option<Attribution>,
     },
-    ApprovalCancelled {
+    /// The interaction ended without a response, as when its run ended.
+    InteractionExpired {
         run_id: RunId,
-        approval_id: String,
+        interaction_id: String,
     },
     RunCompleted {
         run_id: RunId,

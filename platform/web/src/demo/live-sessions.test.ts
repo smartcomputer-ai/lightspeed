@@ -77,14 +77,18 @@ it("opens with the release waiting on its Production deploy, which an approval l
   const run = activeRun(release)!;
   expect(release.view.activity).toBe("waiting");
   expect(run.status).toBe("parked");
-  expect(run.pendingApprovals).toHaveLength(1);
-  const subject = run.pendingApprovals![0]!.subject;
+  expect(run.pendingInteractions).toHaveLength(1);
+  // The session lists what its runs wait on: that is what the page shows.
+  expect(release.view.pendingInteractions).toEqual(run.pendingInteractions);
+  const subject = run.pendingInteractions![0]!.subject;
   expect(subject).toMatchObject({ kind: "mcpToolCall", serverId: "octopus", toolName: "deploy_release" });
   // The server it waits on is one that asks before every call.
   expect(universe.mcpServers.get("octopus")?.approval).toBe("always");
 
-  const approvalId = run.pendingApprovals![0]!.approvalId;
-  expect((await call("POST", `/${release.view.id}/runs/${run.id}/approvals`, { decisions: [{ approvalId, decision: "approve" }] })).status).toBe(200);
+  const interactionId = run.pendingInteractions![0]!.interactionId;
+  const response = await call("POST", `/${release.view.id}/interactions/respond`, { responses: [{ interactionId, action: "accept" }] });
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({ results: [{ interactionId, status: "responded" }] });
   await vi.advanceTimersByTimeAsync(10_000);
   expect(run.status).toBe("completed");
   expect(release.view.activity).toBe("idle");
@@ -94,8 +98,8 @@ it("holds the release when the deploy is rejected", async () => {
   const { universe, call } = boot();
   const release = universe.sessions.get("session-release-v2-14-1")!;
   const run = activeRun(release)!;
-  const approvalId = run.pendingApprovals![0]!.approvalId;
-  await call("POST", `/${release.view.id}/runs/${run.id}/approvals`, { decisions: [{ approvalId, decision: "reject" }] });
+  const interactionId = run.pendingInteractions![0]!.interactionId;
+  await call("POST", `/${release.view.id}/interactions/respond`, { responses: [{ interactionId, action: "decline" }] });
   await vi.advanceTimersByTimeAsync(10_000);
   expect(run.status).toBe("completed");
   expect(release.activeContext.entries.at(-1)?.text).toContain("Held.");
@@ -104,7 +108,7 @@ it("holds the release when the deploy is rejected", async () => {
 it("waits only on servers that ask for approval", () => {
   const { universe } = boot();
   for (const session of universe.sessions.values()) {
-    for (const approval of activeRun(session)?.pendingApprovals ?? []) {
+    for (const approval of session.view.pendingInteractions ?? []) {
       if (approval.subject.kind !== "mcpToolCall") continue;
       expect(universe.mcpServers.get(approval.subject.serverId)?.approval, session.view.id).toBe("always");
     }

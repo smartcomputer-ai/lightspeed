@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{ExternalConfigValue, ExternalEvent};
 use crate::{
-    Attribution, CommandRejection, RunSource, RunTerminalNotifyIntent, SessionPosition,
-    SubmissionId,
+    Attribution, CommandRejection, InteractionField, RunSource, RunTerminalNotifyIntent,
+    SessionPosition, SubmissionId,
 };
 
 /// The environment binding chosen when the session opened.
@@ -22,6 +22,16 @@ pub struct ExternalBinding {
     pub agent_id: String,
     pub driver: String,
     pub cwd: Option<String>,
+}
+
+/// An open interaction and the run that raised it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalPendingInteraction {
+    pub run_id: u64,
+    pub blocking: bool,
+    /// Detached forms need their fields to validate answers after a restart.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<InteractionField>,
 }
 
 /// An accepted run that has not reached a terminal event.
@@ -65,10 +75,10 @@ pub struct ExternalSessionState {
     /// Whether the last negotiated agent advertised conversation loading.
     pub can_restore: bool,
     pub supports_steering: bool,
-    /// Number of permission requests recorded; interaction ids count from it.
+    /// Number of interactions recorded; interaction ids count from it.
     pub interactions: u64,
-    /// Open permission requests and the run they belong to.
-    pub pending_interactions: BTreeMap<String, u64>,
+    /// Open interactions and the run that raised them.
+    pub pending_interactions: BTreeMap<String, ExternalPendingInteraction>,
     /// Highest committed note and highest note assigned to a prompt dispatch.
     /// Note content stays in the session log.
     pub last_agent_message: u64,
@@ -146,18 +156,32 @@ impl ExternalSessionState {
                 } else {
                     self.queued.retain(|run| run.id != *run_id);
                 }
-                self.pending_interactions.retain(|_, run| run != run_id);
+                // Blocking interactions end with their run; the rest stay open.
+                self.pending_interactions
+                    .retain(|_, pending| !pending.blocking || pending.run_id != *run_id);
             }
             ExternalEvent::InteractionRequested {
                 run_id,
                 interaction_id,
+                blocking,
+                fields,
                 ..
             } => {
                 self.interactions = self.interactions.saturating_add(1);
-                self.pending_interactions
-                    .insert(interaction_id.clone(), *run_id);
+                self.pending_interactions.insert(
+                    interaction_id.clone(),
+                    ExternalPendingInteraction {
+                        run_id: *run_id,
+                        blocking: *blocking,
+                        fields: if *blocking {
+                            Vec::new()
+                        } else {
+                            fields.clone()
+                        },
+                    },
+                );
             }
-            ExternalEvent::InteractionDecided { interaction_id, .. }
+            ExternalEvent::InteractionResponded { interaction_id, .. }
             | ExternalEvent::InteractionExpired { interaction_id, .. } => {
                 self.pending_interactions.remove(interaction_id);
             }
@@ -226,11 +250,11 @@ impl ExternalSessionState {
             .find(|run| run.id == run_id)
     }
 
-    /// Open permission requests of one run.
+    /// Open blocking interactions of one run.
     pub fn pending_interactions_of(&self, run_id: u64) -> impl Iterator<Item = &str> {
         self.pending_interactions
             .iter()
-            .filter(move |(_, run)| **run == run_id)
+            .filter(move |(_, pending)| pending.blocking && pending.run_id == run_id)
             .map(|(id, _)| id.as_str())
     }
 
@@ -434,11 +458,14 @@ mod tests {
 
     #[test]
     fn interactions_config_and_note_watermarks_follow_the_log() {
-        let request = |id: &str| ExternalEvent::InteractionRequested {
+        let request = |id: &str, blocking: bool| ExternalEvent::InteractionRequested {
             run_id: 1,
             interaction_id: id.into(),
+            kind: crate::InteractionKind::Approval,
+            blocking,
             subject: "edit".into(),
             options: vec![],
+            fields: vec![],
         };
         let note = ExternalEvent::AgentMessageAccepted {
             key: crate::ContextEntryKey::new("runtime.agent_message.a"),
@@ -461,15 +488,18 @@ mod tests {
             },
             accepted(1),
             ExternalEvent::RunStarted { run_id: 1 },
-            request("approval_1"),
-            request("approval_2"),
-            ExternalEvent::InteractionDecided {
+            request("interaction_1", true),
+            request("interaction_2", true),
+            ExternalEvent::InteractionResponded {
                 run_id: 1,
-                interaction_id: "approval_1".into(),
+                interaction_id: "interaction_1".into(),
+                action: crate::InteractionAction::Decline,
                 option_id: None,
-                decision: crate::ApprovalDecision::Rejected,
+                values: Default::default(),
                 note: None,
-                decided_by: None,
+                responded_by: None,
+                delivered_to: None,
+                correlation_token: None,
             },
             note.clone(),
             note,
@@ -487,9 +517,14 @@ mod tests {
         ]);
         assert_eq!(state.config_revision, 2);
         assert_eq!(state.interactions, 2);
+        let pending = |run_id, blocking| ExternalPendingInteraction {
+            run_id,
+            blocking,
+            fields: vec![],
+        };
         assert_eq!(
             state.pending_interactions,
-            BTreeMap::from([("approval_2".to_owned(), 1)])
+            BTreeMap::from([("interaction_2".to_owned(), pending(1, true))])
         );
         assert_eq!(state.last_agent_message, 9);
         assert_eq!(state.dispatched_agent_message, 8);
@@ -502,6 +537,12 @@ mod tests {
         assert!(state.check_agent_message_head(11).is_err());
 
         let mut done = state;
+        done.apply(&at(10), &request("interaction_3", false));
+        assert_eq!(
+            done.pending_interactions_of(1).collect::<Vec<_>>(),
+            ["interaction_2"],
+            "only blocking interactions hold the run"
+        );
         done.apply(
             &at(11),
             &ExternalEvent::RunCompleted {
@@ -510,7 +551,11 @@ mod tests {
                 stop_reason: "end_turn".into(),
             },
         );
-        assert!(done.pending_interactions.is_empty());
+        assert_eq!(
+            done.pending_interactions,
+            BTreeMap::from([("interaction_3".to_owned(), pending(1, false))]),
+            "a non-blocking interaction outlives its run"
+        );
         done.apply(&at(12), &ExternalEvent::Closed {});
         assert!(done.closed);
     }
@@ -547,18 +592,88 @@ mod tests {
     #[test]
     fn pending_interactions_are_listed_per_run() {
         let mut state = ExternalSessionState::default();
-        state.pending_interactions.insert("approval_1".into(), 1);
-        state.pending_interactions.insert("approval_2".into(), 2);
-        state.pending_interactions.insert("approval_3".into(), 1);
+        state.pending_interactions.insert(
+            "interaction_1".into(),
+            ExternalPendingInteraction {
+                run_id: 1,
+                blocking: true,
+                fields: vec![],
+            },
+        );
+        state.pending_interactions.insert(
+            "interaction_2".into(),
+            ExternalPendingInteraction {
+                run_id: 2,
+                blocking: true,
+                fields: vec![],
+            },
+        );
+        state.pending_interactions.insert(
+            "interaction_3".into(),
+            ExternalPendingInteraction {
+                run_id: 1,
+                blocking: true,
+                fields: vec![],
+            },
+        );
+        state.pending_interactions.insert(
+            "interaction_4".into(),
+            ExternalPendingInteraction {
+                run_id: 1,
+                blocking: false,
+                fields: vec![],
+            },
+        );
         assert_eq!(
             state.pending_interactions_of(1).collect::<Vec<_>>(),
-            ["approval_1", "approval_3"]
+            ["interaction_1", "interaction_3"]
         );
     }
 
     #[test]
-    fn the_fold_survives_a_serialized_rollover() {
-        let state = fold(&[opened(), accepted(1)]);
+    fn detached_form_fields_survive_log_replay_and_serialized_rollover() {
+        let field = InteractionField {
+            id: "name".into(),
+            title: Some("Project name".into()),
+            description: None,
+            required: true,
+            input: crate::InteractionFieldInput::Text {
+                max_length: Some(50),
+            },
+        };
+        let events = [
+            opened(),
+            accepted(1),
+            ExternalEvent::RunStarted { run_id: 1 },
+            ExternalEvent::InteractionRequested {
+                run_id: 1,
+                interaction_id: "interaction_1".into(),
+                kind: crate::InteractionKind::Input,
+                blocking: false,
+                subject: "What should we call the project?".into(),
+                options: vec![],
+                fields: vec![field.clone()],
+            },
+            ExternalEvent::RunCompleted {
+                run_id: 1,
+                output_ref: None,
+                stop_reason: "end_turn".into(),
+            },
+            accepted(2),
+        ];
+        let state = fold(&events);
+        let codec = crate::external::ExternalCodec;
+        let decoded = events
+            .iter()
+            .map(|event| {
+                codec
+                    .decode_event(&codec.encode_event(event).unwrap())
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(fold(&decoded), state);
+        assert!(state.active.is_none());
+        assert_eq!(state.pending_interactions["interaction_1"].fields, [field]);
         let restored: ExternalSessionState =
             serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
         assert_eq!(restored, state);

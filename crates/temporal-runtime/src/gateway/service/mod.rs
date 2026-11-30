@@ -18,6 +18,7 @@ mod event_history;
 mod external;
 mod github_api;
 mod input;
+mod interactions;
 mod mcp_api;
 pub(crate) mod mcp_discovery;
 mod model_defaults;
@@ -78,10 +79,7 @@ use tools::skills::SkillMetadata;
 pub(super) use vfs_api::vfs_workspace_view;
 use vfs_api::{commit_vfs_snapshot, read_vfs_snapshot};
 pub(crate) use workflow::ExecutionLiveness;
-use workflow::{
-    ApprovalDecisionOutcome, approval_already_terminal_kind, check_command_status,
-    session_execution_stopped_error,
-};
+use workflow::{check_command_status, session_execution_stopped_error};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -104,7 +102,7 @@ use credentials::{
     OAuthTokenClient, RegistryTokenBroker, SecretStore, StartCredentialFlow, TokenAudience,
 };
 use harness::{
-    ApprovalId, BlobRef, BoundWorkflowToolDispatch, CompactionPolicy, ContextEntry,
+    BlobRef, BoundWorkflowToolDispatch, CompactionPolicy, ContextEntry,
     ContextEntryInput, ContextEntryKey, ContextEntryKind, ContextMessageRole, CoreAgentCommand,
     CoreAgentStatus, DeclaredSessionWorkflowTools, FunctionToolSpec, ModelSelection,
     ProviderApiKind, RunConfig, RunId, RunStatus, SessionConfig, SessionId, SubmissionId,
@@ -345,53 +343,6 @@ fn decode_session_list_cursor(
         updated_at_ms,
         session_id,
     })
-}
-
-/// A decision whose outcome could not be confirmed says so. Earlier entries of the
-/// batch have already applied, so this never fails the whole call.
-fn approval_decision_result(
-    approval_id: &str,
-    outcome: Result<ApprovalDecisionOutcome, AgentApiError>,
-) -> ApprovalDecisionResult {
-    let approval_id = approval_id.to_owned();
-    match outcome {
-        Ok(ApprovalDecisionOutcome::Decided) => ApprovalDecisionResult {
-            approval_id,
-            status: ApprovalDecisionStatus::Decided,
-            failure: None,
-        },
-        Ok(ApprovalDecisionOutcome::AlreadyTerminal(kind)) => {
-            approval_decision_failure(approval_id, kind, "approval is already terminal")
-        }
-        Ok(ApprovalDecisionOutcome::Rejected(message)) => {
-            approval_decision_failure(approval_id, ApprovalDecisionFailureKind::Rejected, message)
-        }
-        Err(error) if error.kind == AgentApiErrorKind::OperationPending => ApprovalDecisionResult {
-            approval_id,
-            status: ApprovalDecisionStatus::Pending,
-            failure: None,
-        },
-        Err(error) => approval_decision_failure(
-            approval_id,
-            ApprovalDecisionFailureKind::Internal,
-            error.message,
-        ),
-    }
-}
-
-fn approval_decision_failure(
-    approval_id: String,
-    kind: ApprovalDecisionFailureKind,
-    message: impl Into<String>,
-) -> ApprovalDecisionResult {
-    ApprovalDecisionResult {
-        approval_id,
-        status: ApprovalDecisionStatus::Failed,
-        failure: Some(ApprovalDecisionFailure {
-            kind,
-            message: message.into(),
-        }),
-    }
 }
 
 enum ExistingRunSubmission {
@@ -1240,6 +1191,7 @@ impl GatewayAgentApi {
         .await?;
         self.projector()
             .project_run_with_metadata(ProjectRun {
+                state: &loaded.state,
                 entries: &window.entries,
                 run_id,
                 status: metadata.status,
@@ -3154,160 +3106,11 @@ impl AgentApiService for GatewayAgentApi {
         Ok(RunCancelResponse { run })
     }
 
-    async fn decide_run_approvals(
+    async fn respond_interactions(
         &self,
-        params: RunApprovalsDecideParams,
-    ) -> Result<RunApprovalsDecideResponse, AgentApiError> {
-        self.authorize_method(
-            METHOD_SESSION_RUNS_APPROVALS_DECIDE,
-            Some(ResourceRef::Session(params.session_id.clone())),
-        )
-        .await?;
-        const MAX_DECISIONS: usize = 64;
-        let session_id = SessionId::try_new(params.session_id).map_err(|error| {
-            AgentApiError::invalid_request(format!("invalid session id: {error}"))
-        })?;
-        let run_id = parse_api_run_id(&params.run_id)?;
-        if params.decisions.is_empty() || params.decisions.len() > MAX_DECISIONS {
-            return Err(AgentApiError::invalid_request(format!(
-                "session/runs/approvals/decide requires 1 to {MAX_DECISIONS} decisions"
-            )));
-        }
-        let record = self.load_session_record(&session_id).await?;
-        if record.engine == harness::storage::SessionEngine::External {
-            return self
-                .decide_external_approvals(&record, run_id, params.decisions)
-                .await;
-        }
-        let loaded = self.load_core_state(record).await?;
-        let Some(active) = loaded.state.runs.active.as_ref() else {
-            return Err(AgentApiError::rejected(format!(
-                "run is not active: {}",
-                params.run_id
-            )));
-        };
-        if active.run_id != run_id
-            || !matches!(active.status, RunStatus::Running | RunStatus::Parked)
-        {
-            return Err(AgentApiError::rejected(format!(
-                "run is not accepting approval decisions: {}",
-                params.run_id
-            )));
-        }
-
-        let decided_by = self.requested_by()?;
-        let started = Instant::now();
-        let mut seen = BTreeSet::new();
-        let mut results = Vec::with_capacity(params.decisions.len());
-        for input in params.decisions {
-            let approval_id = match ApprovalId::try_new(input.approval_id.clone()) {
-                Ok(id) => id,
-                Err(error) => {
-                    results.push(approval_decision_failure(
-                        input.approval_id,
-                        ApprovalDecisionFailureKind::InvalidId,
-                        error.to_string(),
-                    ));
-                    continue;
-                }
-            };
-            if !seen.insert(approval_id.clone()) {
-                results.push(approval_decision_failure(
-                    input.approval_id,
-                    ApprovalDecisionFailureKind::Duplicate,
-                    "duplicate approval id in decision batch",
-                ));
-                continue;
-            }
-            if let Err(error) = harness::validate_note(input.note.as_deref()) {
-                results.push(approval_decision_failure(
-                    input.approval_id,
-                    ApprovalDecisionFailureKind::InvalidNote,
-                    error.message(),
-                ));
-                continue;
-            }
-            let Some(record) = active.approvals.get(&approval_id) else {
-                results.push(approval_decision_failure(
-                    input.approval_id,
-                    ApprovalDecisionFailureKind::Unknown,
-                    "approval was not found for the active run",
-                ));
-                continue;
-            };
-            if record.request.run_id != run_id {
-                results.push(approval_decision_failure(
-                    input.approval_id,
-                    ApprovalDecisionFailureKind::ForeignRun,
-                    "approval belongs to a different run",
-                ));
-                continue;
-            }
-            if record.status != harness::ApprovalStatus::Pending {
-                results.push(approval_decision_failure(
-                    input.approval_id,
-                    approval_already_terminal_kind(Some(record.status)),
-                    "approval is already terminal",
-                ));
-                continue;
-            }
-            let harness_decision = match input.decision {
-                ApprovalDecisionKind::Approve => harness::ApprovalDecision::Approved,
-                ApprovalDecisionKind::Reject => harness::ApprovalDecision::Rejected,
-            };
-            let approve = harness_decision == harness::ApprovalDecision::Approved;
-            let response = match &record.request.continuation {
-                harness::ApprovalContinuation::ProviderMcp {
-                    provider_request_id,
-                } => {
-                    let (bytes, entry) = temporal_workflow::provider_mcp_approval_response(
-                        provider_request_id,
-                        approve,
-                        if approve {
-                            "MCP tool call approved"
-                        } else {
-                            "MCP tool call rejected"
-                        },
-                    );
-                    self.store
-                        .put_bytes(bytes)
-                        .await
-                        .map_err(|error| AgentApiError::internal(error.to_string()))?;
-                    Some(entry)
-                }
-                harness::ApprovalContinuation::RuntimeMcp { .. } => None,
-            };
-            let correlation_token = self
-                .submit_core_command(
-                    &session_id,
-                    CoreAgentCommand::DecideApproval(harness::ApprovalDecisionCommand {
-                        approval_id: approval_id.clone(),
-                        run_id,
-                        decision: harness_decision,
-                        note: input.note,
-                        decided_by: decided_by.clone(),
-                        response,
-                    }),
-                )
-                .await;
-            let outcome = match correlation_token {
-                Ok(correlation_token) => {
-                    self.wait_for_approval_decision(
-                        &session_id,
-                        run_id,
-                        &approval_id,
-                        harness_decision,
-                        &correlation_token,
-                        started,
-                    )
-                    .await
-                }
-                Err(error) => Err(error),
-            };
-            results.push(approval_decision_result(approval_id.as_str(), outcome));
-        }
-        let run = self.project_run_summary_by_id(&session_id, run_id).await?;
-        Ok(RunApprovalsDecideResponse { results, run })
+        params: InteractionsRespondParams,
+    ) -> Result<InteractionsRespondResponse, AgentApiError> {
+        self.respond_interactions_in(params).await
     }
 
     /// Steer the active run. The steering is admitted against the

@@ -11,7 +11,7 @@ it("names and colours only what is happening", () => {
   expect(activityTone("working")).toBe("live");
   expect(activityTone("waiting")).toBe("waiting");
   expect(activityTone("waiting", true)).toBe("closed");
-  expect(activityLabel("waiting")).toBe("Waiting for approval");
+  expect(activityLabel("waiting")).toBe("Waiting for a response");
   expect(activityLabel("idle")).toBeNull();
 });
 
@@ -22,7 +22,7 @@ const failedRun = { runId: "r1", status: "failed" as const, finishedAtMs: 1 };
 it("marks a session's dot by what is most urgent", () => {
   expect(sessionDotState(session())).toEqual({ tone: "idle", label: null, hint: null });
   expect(sessionDotState(session({ activity: "working" }))).toMatchObject({ tone: "live", label: "Working" });
-  expect(sessionDotState(session({ activity: "waiting" }))).toMatchObject({ tone: "waiting", label: "Waiting for approval" });
+  expect(sessionDotState(session({ activity: "waiting" }))).toMatchObject({ tone: "waiting", label: "Waiting for a response" });
   // A run parked on work it started is neither working nor waiting on a person.
   expect(sessionDotState(session({ activity: "working", activityPhase: "awaiting" }))).toMatchObject({ tone: "awaiting", label: "Awaiting" });
   expect(sessionDotState(session({ activity: "waiting", activityPhase: "awaiting" }))).toMatchObject({ tone: "waiting" });

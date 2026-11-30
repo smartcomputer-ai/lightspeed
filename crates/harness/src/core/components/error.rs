@@ -80,7 +80,7 @@ pub enum CommandRejectionKind {
     /// A fact this command would have to contradict is already recorded.
     Conflict,
     /// The approval this decision targets already has its outcome.
-    ApprovalAlreadyTerminal,
+    InteractionAlreadySettled,
     /// The input is fine, but what the session holds gives it nothing to do.
     Refused,
     /// The reducer refused what admission proposed. The caller did nothing

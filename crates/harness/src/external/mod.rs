@@ -11,7 +11,10 @@ use crate::{
 use serde::{Deserialize, Serialize};
 
 mod state;
-pub use state::{ExternalBinding, ExternalInstanceRecord, ExternalRunRecord, ExternalSessionState};
+pub use state::{
+    ExternalBinding, ExternalInstanceRecord, ExternalPendingInteraction, ExternalRunRecord,
+    ExternalSessionState,
+};
 
 pub mod kind {
     pub const PREFIX: &str = "lightspeed.external.";
@@ -37,7 +40,7 @@ pub mod kind {
     pub const RUN_INTERRUPTED: &str = "lightspeed.external.run.interrupted";
     pub const COMMAND_DISPATCHED: &str = "lightspeed.external.command.dispatched";
     pub const INTERACTION_REQUESTED: &str = "lightspeed.external.interaction.requested";
-    pub const INTERACTION_DECIDED: &str = "lightspeed.external.interaction.decided";
+    pub const INTERACTION_RESPONDED: &str = "lightspeed.external.interaction.responded";
     pub const INTERACTION_EXPIRED: &str = "lightspeed.external.interaction.expired";
     pub const GAP: &str = "lightspeed.external.updates.gap";
     pub const TRANSCRIPT_ITEM_COMMITTED: &str = "lightspeed.external.transcript.item_committed";
@@ -63,7 +66,7 @@ pub mod kind {
         RUN_INTERRUPTED,
         COMMAND_DISPATCHED,
         INTERACTION_REQUESTED,
-        INTERACTION_DECIDED,
+        INTERACTION_RESPONDED,
         INTERACTION_EXPIRED,
         GAP,
         TRANSCRIPT_ITEM_COMMITTED,
@@ -77,7 +80,7 @@ pub mod kind {
         RUN_FAILED,
         RUN_INTERRUPTED,
         INTERACTION_REQUESTED,
-        INTERACTION_DECIDED,
+        INTERACTION_RESPONDED,
         INTERACTION_EXPIRED,
     ];
 }
@@ -302,21 +305,41 @@ pub enum ExternalEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         agent_messages: Option<ExternalAgentMessageDispatch>,
     },
+    /// A permission (an approval) or a form (an input request) from the agent.
+    /// `subject` is the permission title or the form message.
     #[serde(rename = "lightspeed.external.interaction.requested")]
     InteractionRequested {
         run_id: u64,
         interaction_id: String,
+        kind: crate::InteractionKind,
+        /// Holds the run and expires with it. A non-blocking interaction stays
+        /// open after its run ends.
+        blocking: bool,
         subject: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         options: Vec<ExternalInteractionOption>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        fields: Vec<crate::InteractionField>,
     },
-    #[serde(rename = "lightspeed.external.interaction.decided")]
-    InteractionDecided {
+    /// `run_id` is the run that raised the interaction, which for a non-blocking
+    /// interaction may have ended.
+    #[serde(rename = "lightspeed.external.interaction.responded")]
+    InteractionResponded {
         run_id: u64,
         interaction_id: String,
+        action: crate::InteractionAction,
+        /// The permission option sent to the agent.
         option_id: Option<String>,
-        decision: crate::ApprovalDecision,
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        values: crate::InteractionValues,
         note: Option<String>,
-        decided_by: Option<Attribution>,
+        responded_by: Option<Attribution>,
+        /// The run whose input admitted this non-blocking response.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delivered_to: Option<u64>,
+        /// Identifies the admission that settled the interaction.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        correlation_token: Option<String>,
     },
     #[serde(rename = "lightspeed.external.interaction.expired")]
     InteractionExpired { run_id: u64, interaction_id: String },
@@ -342,7 +365,7 @@ impl ExternalEvent {
             | Self::RunFailed { run_id, .. }
             | Self::RunInterrupted { run_id, .. }
             | Self::InteractionRequested { run_id, .. }
-            | Self::InteractionDecided { run_id, .. }
+            | Self::InteractionResponded { run_id, .. }
             | Self::InteractionExpired { run_id, .. } => Some(*run_id),
             Self::CommandDispatched { run_id, .. } | Self::Gap { run_id, .. } => *run_id,
 

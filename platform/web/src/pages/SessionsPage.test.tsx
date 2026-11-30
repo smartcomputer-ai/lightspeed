@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError, type BotView, type SessionView, type SessionEvent } from "@/api";
+import type { InteractionView } from "@lightspeed-ai/sdk";
 import { BotChat } from "@/components/bot/chat";
 import { sessionDraftKey } from "@/lib/sessions/draft";
 import { applyEvents, emptyTranscript, reconcileRuns } from "@/lib/sessions/transcript";
@@ -18,6 +19,7 @@ const mocks = vi.hoisted(() => ({
   reconcileRuns: vi.fn(),
   scrollable: { start: true, end: true },
   scrollToEnd: vi.fn(),
+  scrollToMessage: vi.fn(),
   compactions: [] as { status: string; error: Error | null }[],
   session: undefined as SessionView | undefined,
   sessionRefetchInterval: undefined as unknown,
@@ -58,7 +60,7 @@ vi.mock("@/components/ui/message-scroller", () => {
     MessageScrollerViewport: Container,
     MessageScrollerItem: Container,
     MessageScrollerButton: () => null,
-    useMessageScroller: () => ({ scrollToEnd: mocks.scrollToEnd }),
+    useMessageScroller: () => ({ scrollToEnd: mocks.scrollToEnd, scrollToMessage: mocks.scrollToMessage }),
     useMessageScrollerScrollable: () => mocks.scrollable,
   };
 });
@@ -730,6 +732,47 @@ it.each([false, true])("keeps a backend-loaded run mounted through history prepe
   expect(container.textContent).toContain("Current request");
 });
 
+
+describe("open interactions", () => {
+  const question = (interactionId: string): InteractionView => ({
+    interactionId, runId: "run-1", kind: "input", blocking: false, requestedAtMs: 0,
+    subject: { kind: "question", message: "Boilerplate" },
+    fields: [{ id: "answer", title: `Question ${interactionId}?`, input: { type: "text" } }],
+  });
+  const approval: InteractionView = {
+    interactionId: "interaction_9", runId: "run-1", kind: "approval", blocking: true, requestedAtMs: 0,
+    subject: { kind: "mcpToolCall", serverId: "s", serverLabel: "Mail", toolName: "send", argumentsRef: "r", argumentsPreview: "{}" },
+  };
+
+  it("asks in the transcript, keeps approvals and unloaded questions at the foot, and points to the first open question", async () => {
+    mocks.scrollToMessage.mockReset();
+    transcript = applyEvents(emptyTranscript(), [
+      { cursor: { seq: 1 }, observedAtMs: 1, joins: { runId: "run-1" }, sessionId: "session",
+        kind: { type: "interactionRequested", runId: "run-1", interaction: question("interaction_1") } } as SessionEvent,
+    ]);
+    mocks.session = {
+      id: "session", lifecycleStatus: "open", activity: "idle",
+      pendingInteractions: [question("interaction_1"), approval, question("interaction_2")],
+    } as SessionView;
+    await show("session");
+    const rows = [...container.querySelectorAll("[data-question-row]")].map((row) => row.getAttribute("data-question-row"));
+    expect(rows).toEqual(["interaction_1", "interaction_2"]);
+    const tail = container.querySelector('[aria-label="Open interactions"]')!;
+    expect(tail.querySelector('[aria-label="Approval"]')).not.toBeNull();
+    expect(tail.querySelector('[data-question-row="interaction_2"]')).not.toBeNull();
+    expect(tail.querySelector('[data-question-row="interaction_1"]')).toBeNull();
+
+    const pill = [...container.querySelectorAll("button")].find((button) => button.textContent === "2 open questions")!;
+    await act(async () => pill.click());
+    expect(mocks.scrollToMessage).toHaveBeenCalledWith("run-run-1", expect.objectContaining({ align: "nearest" }));
+  });
+
+  it("shows no pill without open questions", async () => {
+    mocks.session = { id: "session", lifecycleStatus: "open", activity: "waiting", pendingInteractions: [approval] } as SessionView;
+    await show("session");
+    expect(container.textContent).not.toContain("open question");
+  });
+});
 
 describe("dead session execution", () => {
   it("says the workflow stopped instead of showing the stored activity", async () => {

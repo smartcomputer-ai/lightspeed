@@ -2,10 +2,14 @@
 /// tail reads. Shapes follow the generated `@lightspeed-ai/sdk`
 /// contract so the real transcript reducer renders them unchanged.
 import type {
+  Attribution,
   ContextEntryView,
   ContextMessageRoleView,
   ContextEntrySourceView,
   EventJoinsView,
+  InteractionAction,
+  InteractionValue,
+  InteractionView,
   ModelConfig,
   LlmUsageView,
   RunAcceptedSourceView,
@@ -550,7 +554,8 @@ function afterTurns(
 }
 
 /// Plays one turn of a run, then what it asks for: the next turn (steering)
-/// or the end of the run, a failure, or a park on an approval.
+/// or the end of the run, a failure, or a park on an approval. A question
+/// that does not block is raised as the turn lands and the run goes on.
 function playTurn(
   store: DemoStore,
   universe: UniverseState,
@@ -566,6 +571,7 @@ function playTurn(
     turn.finished?.(done);
   };
   (instant ? playNow : schedule)(session, run, turnSteps(store, session, run, turn, turnIndex), () => {
+    if (turn.question) askQuestion(store, session, run, turn.question);
     if (turn.fail) {
       finishRun(session, run, "failed", Date.now(), turn.fail);
       finished(run);
@@ -577,8 +583,28 @@ function playTurn(
   });
 }
 
+/// Opens an interaction on its run and in the session's open list.
+function openInteraction(session: SessionRecord, run: RunView, interaction: InteractionView, at: number): void {
+  run.pendingInteractions = [...(run.pendingInteractions ?? []), interaction];
+  session.view.pendingInteractions = [...(session.view.pendingInteractions ?? []), interaction];
+  pushEvent(session, { type: "interactionRequested", runId: run.id, interaction }, { runId: run.id }, at);
+}
+
+/// Takes an interaction off its run and the session's open list.
+function settleInteraction(session: SessionRecord, interaction: InteractionView): void {
+  const others = (list?: InteractionView[]) => list?.filter((item) => item.interactionId !== interaction.interactionId);
+  const run = findRun(session, interaction.runId);
+  if (run) run.pendingInteractions = others(run.pendingInteractions);
+  session.view.pendingInteractions = others(session.view.pendingInteractions);
+}
+
+/// Engine-shaped interaction ids (`interaction_3`).
+function interactionId(store: DemoStore): string {
+  return store.nextId("interaction").replace("-", "_");
+}
+
 /// Parks a run on one MCP tool call awaiting a decision; deciding it
-/// (see decideApprovals) unparks the run with the turn the decision picks.
+/// (see respondInteractions) unparks the run with the turn the decision picks.
 function parkForApproval(
   store: DemoStore,
   universe: UniverseState,
@@ -588,54 +614,127 @@ function parkForApproval(
   turnIndex: number,
   onFinished: (run: RunView) => void,
 ): void {
-  const approvalId = store.nextId("approval");
   const at = Date.now();
-  const subject = {
-    kind: "mcpToolCall" as const,
-    serverId: approval.serverId,
-    serverLabel: approval.serverLabel,
-    toolName: approval.toolName,
-    argumentsPreview: JSON.stringify(approval.arguments),
-    argumentsRef: store.putText(JSON.stringify(approval.arguments, null, 2)),
+  const interaction: InteractionView = {
+    interactionId: interactionId(store),
+    runId: run.id,
+    kind: "approval",
+    blocking: true,
+    requestedAtMs: at,
+    subject: {
+      kind: "mcpToolCall",
+      serverId: approval.serverId,
+      serverLabel: approval.serverLabel,
+      toolName: approval.toolName,
+      argumentsPreview: JSON.stringify(approval.arguments),
+      argumentsRef: store.putText(JSON.stringify(approval.arguments, null, 2)),
+    },
   };
   run.status = "parked";
-  run.pendingApprovals = [{ approvalId, requestedAtMs: at, subject }];
   session.view.activity = "waiting";
-  pushEvent(session, { type: "approvalRequested", runId: run.id, approvalId, subject }, { runId: run.id }, at);
-  pushEvent(session, { type: "approvalRunParked", runId: run.id }, { runId: run.id }, at);
+  openInteraction(session, run, interaction, at);
+  pushEvent(session, { type: "interactionRunParked", runId: run.id }, { runId: run.id }, at);
   session.parked ??= new Map();
   session.parked.set(run.id, (approved) => {
     session.parked?.delete(run.id);
     run.status = "running";
     session.view.activity = "working";
-    pushEvent(session, { type: "approvalRunUnparked", runId: run.id }, { runId: run.id });
+    pushEvent(session, { type: "interactionRunUnparked", runId: run.id }, { runId: run.id });
     playTurn(store, universe, session, run, approval.then(approved), turnIndex, onFinished);
   });
 }
 
-/// Decides a run's pending approvals; once none is left, a parked run goes on.
-export function decideApprovals(
+/// Raises a question that does not block: the run goes on and may end; the
+/// question stays open until it is answered, dismissed, or the session closes.
+function askQuestion(store: DemoStore, session: SessionRecord, run: RunView, question: NonNullable<DemoTurn["question"]>): void {
+  const interaction: InteractionView = {
+    interactionId: interactionId(store),
+    runId: run.id,
+    kind: "input",
+    blocking: false,
+    requestedAtMs: Date.now(),
+    subject: { kind: "question", message: question.message },
+    fields: question.fields,
+  };
+  openInteraction(session, run, interaction, interaction.requestedAtMs);
+  if (question.answered) {
+    session.questions ??= new Map();
+    session.questions.set(interaction.interactionId, question.answered);
+  }
+}
+
+/// How an answer reaches the session: the question quoted, then the answer.
+function answerText(interaction: InteractionView, values: Record<string, InteractionValue>): string {
+  const show = (value: InteractionValue | undefined) => Array.isArray(value) ? value.join(", ") : String(value ?? "");
+  const fields = interaction.fields ?? [];
+  const answer = fields.length === 1
+    ? show(values[fields[0]!.id])
+    : fields.filter((field) => field.id in values).map((field) => `${field.title ?? field.id}: ${show(values[field.id])}`).join("\n");
+  const question = interaction.subject.kind === "question" ? interaction.subject.message : "";
+  return `${question.split("\n").map((line) => `> ${line}`).join("\n")}\n\n${answer}`;
+}
+
+export type InteractionResponseResult =
+  | { interactionId: string; status: "responded"; deliveredTo?: string }
+  | { interactionId: string; status: "failed"; failure: { kind: string; message: string } };
+
+/// `session/interactions/respond`: each response settles one open
+/// interaction. A run parked on approvals goes on once none is left; an
+/// accepted answer to a question steers the active run or starts one.
+export function respondInteractions(
+  store: DemoStore,
+  universe: UniverseState,
   session: SessionRecord,
-  run: RunView,
-  decisions: Array<{ approvalId: string; decision: "approve" | "reject" }>,
-): Array<{ approvalId: string; status: "decided" } | { approvalId: string; status: "failed"; failure: { kind: string; message: string } }> {
-  const pending = new Map((run.pendingApprovals ?? []).map((approval) => [approval.approvalId, approval]));
-  let approved = true;
-  const results = decisions.map(({ approvalId, decision }) => {
-    if (!pending.delete(approvalId)) {
-      return { approvalId, status: "failed" as const, failure: { kind: "unknown", message: "approval was not found" } };
+  responses: Array<{ interactionId: string; action: InteractionAction; values?: Record<string, InteractionValue>; note?: string }>,
+  respondedBy?: Attribution,
+): InteractionResponseResult[] {
+  const declinedRuns = new Set<string>();
+  const touchedRuns = new Set<string>();
+  const results = responses.map(({ interactionId, action, values, note }): InteractionResponseResult => {
+    const interaction = session.view.pendingInteractions?.find((item) => item.interactionId === interactionId);
+    if (!interaction) {
+      return { interactionId, status: "failed", failure: { kind: "unknown", message: "interaction was not found" } };
     }
-    if (decision !== "approve") approved = false;
-    pushEvent(session, { type: "approvalDecided", runId: run.id, approvalId, decision });
-    return { approvalId, status: "decided" as const };
+    settleInteraction(session, interaction);
+    pushEvent(session, {
+      type: "interactionResponded", runId: interaction.runId, interactionId, action,
+      ...(values ? { values } : {}), ...(note ? { note } : {}), ...(respondedBy ? { respondedBy } : {}),
+    }, { runId: interaction.runId });
+    if (interaction.blocking) {
+      touchedRuns.add(interaction.runId);
+      if (action !== "accept") declinedRuns.add(interaction.runId);
+      return { interactionId, status: "responded" };
+    }
+    const answered = session.questions?.get(interactionId);
+    session.questions?.delete(interactionId);
+    if (action !== "accept") return { interactionId, status: "responded" };
+    const text = answerText(interaction, values ?? {});
+    // The input names the question it answers; the transcript shows the
+    // answer on the question's row instead.
+    const answerOrigin = `interaction:${interactionId}`;
+    const active = activeRun(session);
+    const steered = active ? steerRun(store, session, active.id, text, answerOrigin) : null;
+    const run = steered?.run ?? startRun(store, universe, session, {
+      text, origin: answerOrigin, ...(answered ? { turn: answered(values ?? {}) } : {}),
+    });
+    return { interactionId, status: "responded", deliveredTo: run.id };
   });
-  run.pendingApprovals = [...pending.values()];
-  if (run.pendingApprovals.length === 0 && run.status === "parked") {
+  for (const runId of touchedRuns) {
+    const run = findRun(session, runId);
+    if (!run || run.status !== "parked" || run.pendingInteractions?.some((item) => item.blocking)) continue;
     const resume = session.parked?.get(run.id);
-    if (resume) resume(approved);
+    if (resume) resume(!declinedRuns.has(runId));
     else run.status = "running";
   }
   return results;
+}
+
+/// A blocking interaction ends with its run; a question stays open.
+function expireBlockingInteractions(session: SessionRecord, run: RunView, at: number): void {
+  for (const interaction of run.pendingInteractions?.filter((item) => item.blocking) ?? []) {
+    settleInteraction(session, interaction);
+    pushEvent(session, { type: "interactionExpired", runId: run.id, interactionId: interaction.interactionId }, { runId: run.id }, at);
+  }
 }
 
 export function finishRun(
@@ -651,7 +750,7 @@ export function finishRun(
   session.hurryUntilMs = undefined;
   run.status = status;
   run.finishedAtMs = at;
-  run.pendingApprovals = [];
+  expireBlockingInteractions(session, run, at);
   session.parked?.delete(run.id);
   const joins = { runId: run.id };
   if (status === "completed") {
@@ -756,6 +855,12 @@ export function closeSession(session: SessionRecord, force: boolean, at = Date.n
   }
   session.queue = [];
   if (active) finishRun(session, active, "cancelled", at);
+  // Closing the session closes the questions still open in it.
+  for (const interaction of session.view.pendingInteractions ?? []) {
+    settleInteraction(session, interaction);
+    session.questions?.delete(interaction.interactionId);
+    pushEvent(session, { type: "interactionExpired", runId: interaction.runId, interactionId: interaction.interactionId }, { runId: interaction.runId }, at);
+  }
   session.view.lifecycleStatus = "closed";
   session.view.activity = "idle";
   session.view.closedAtMs = at;
@@ -908,7 +1013,10 @@ function turnSteps(
       if (turn.thinking && tools.length === 0) {
         entries.push(contextReasoning(store.nextId("entry"), turn.thinking));
       }
-      if (turn.text) entries.push(contextMessage(store.nextId("entry"), "assistant", turn.text));
+      if (turn.text) {
+        entries.push(contextMessage(store.nextId("entry"), "assistant", turn.text,
+          turn.external ? { type: "externalAgent", runId } : undefined));
+      }
       applyEntries(session, entries, joins(), at);
       closeGeneration(at, entries);
       turn.landed?.(at);

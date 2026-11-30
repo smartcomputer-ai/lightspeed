@@ -144,21 +144,28 @@ function renderRun(sessionId: string, run: RunView): void {
       })),
     );
   }
-  for (const approval of run.pendingApprovals ?? []) {
-    const decide = (decision: "approve" | "reject") => async () => {
-      await client.decideApprovals(sessionId, run.id, {
-        decisions: [{ approvalId: approval.approvalId, decision }],
+  for (const interaction of run.pendingInteractions ?? []) {
+    const respond = (action: "accept" | "decline") => async () => {
+      await client.respondInteractions(sessionId, {
+        responses: [{ interactionId: interaction.interactionId, action }],
       });
     };
-    const subject = approval.subject;
+    const subject = interaction.subject;
     const [title, detail] = subject.kind === "mcpToolCall"
       ? [`${subject.serverLabel} / ${subject.toolName}`, subject.argumentsPreview]
-      : [subject.title, subject.options.join(" / ")];
+      : subject.kind === "externalAgent"
+        ? [subject.title, subject.options.join(" / ")]
+        : [subject.message, (interaction.fields ?? []).map((field) => field.title ?? field.id).join(", ")];
+    // Answering a question takes values for its fields; this page only
+    // decides approvals and dismisses questions.
+    const actions = interaction.kind === "approval"
+      ? [button("Approve", respond("accept")), button("Reject", respond("decline"))]
+      : [button("Dismiss", respond("decline"))];
     parts.push(
       h("div", { class: "item" },
-        h("strong", { text: `Approval needed: ${title}` }),
+        h("strong", { text: `${interaction.kind === "approval" ? "Approval needed" : "Question"}: ${title}` }),
         h("pre", { text: detail }),
-        h("div", { class: "actions" }, button("Approve", decide("approve")), button("Reject", decide("reject"))),
+        h("div", { class: "actions" }, ...actions),
       ),
     );
   }

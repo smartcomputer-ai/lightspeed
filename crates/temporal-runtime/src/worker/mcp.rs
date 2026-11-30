@@ -33,7 +33,7 @@ pub enum RuntimeMcpExecutionOutcome {
         media: Vec<RuntimeMcpMedia>,
     },
     NeedsApproval {
-        subject: harness::ApprovalSubject,
+        subject: harness::InteractionSubject,
     },
 }
 
@@ -626,7 +626,7 @@ impl RuntimeMcpExecutor {
             match approval_decision {
                 None => {
                     return Ok(RuntimeMcpExecutionOutcome::NeedsApproval {
-                        subject: harness::ApprovalSubject::McpToolCall {
+                        subject: harness::InteractionSubject::McpToolCall {
                             server_id: target.server_id.clone(),
                             server_label: target.server_label.clone(),
                             tool_name: tool_name.to_owned(),

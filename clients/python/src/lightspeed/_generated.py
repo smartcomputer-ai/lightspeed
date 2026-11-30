@@ -35,7 +35,7 @@ OPERATIONS = (
     'session/runs/list',
     'session/runs/read',
     'session/runs/cancel',
-    'session/runs/approvals/decide',
+    'session/interactions/respond',
     'session/runs/steer',
     'session/skills/list',
     'session/profiles/apply',
@@ -193,7 +193,7 @@ OPERATION_INFO = {
     'session/runs/list': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'List session runs', 'description': "Returns a newest-first keyset page of bounded run summaries, from current state for recent runs and from the session's log for older ones.", 'streaming': False, 'notifications': []},
     'session/runs/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read one session run', 'description': "Projects one run from its events. A run past the server's detail limit keeps its opening and its most recent turns and sets earlierEventsOmitted; session/events/read has the rest.", 'streaming': False, 'notifications': []},
     'session/runs/cancel': {'scope': 'universe', 'access': {'action': 'stopSession', 'kind': 'universe'}, 'summary': 'Cancel a run', 'description': 'Requests cancellation of the named queued or active run and returns its summary; observe session events for terminal completion. In-flight model and tool activity is aborted; no grace turn runs.', 'streaming': False, 'notifications': []},
-    'session/runs/approvals/decide': {'scope': 'universe', 'access': {'action': 'controlSession', 'kind': 'universe'}, 'summary': 'Decide pending run approvals', 'description': 'Approves or rejects MCP tool calls or external agent permission requests on the named active run. Valid decisions apply independently. A Lightspeed run resumes once every pending approval has a decision. A decision whose wait runs out reports status pending and can still apply.', 'streaming': False, 'notifications': []},
+    'session/interactions/respond': {'scope': 'universe', 'access': {'action': 'controlSession', 'kind': 'universe'}, 'summary': 'Respond to session interactions', 'description': "Accepts or declines open approvals and questions, with values for a question's fields. Responses apply independently; the first valid one settles an interaction. An accepted non-blocking answer steers the active run or starts one, named by deliveredTo. A response whose wait runs out reports pending and can still apply.", 'streaming': False, 'notifications': []},
     'session/runs/steer': {'scope': 'universe', 'access': {'action': 'controlSession', 'kind': 'universe'}, 'summary': 'Steer the active run', 'description': 'A Lightspeed run receives steering at its next turn boundary. A parked run holds the instruction until it resumes. An external agent that supports steering can receive text during its active prompt. Queued, cancelling, and finished runs reject steering. Retry with the same submissionId. If the request returns operationPending, the instruction may still arrive.', 'streaming': False, 'notifications': []},
     'session/skills/list': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'List available session skills', 'description': 'Returns separate VFS and environment catalogs with source, reference, availability, readable skill paths, and warnings. Refreshes only when open with no active or queued run, without waking environments. Absent catalogs are omitted.', 'streaming': False, 'notifications': []},
     'session/profiles/apply': {'scope': 'universe', 'access': {'action': 'configureSession', 'kind': 'universe'}, 'summary': 'Apply a profile to a session', 'description': "Applies a named or inline profile's config, instructions, and environment setup to an existing session; mutating profile sections require it to be open and idle. Pass current revisions to guard concurrent changes.", 'streaming': False, 'notifications': []},
@@ -327,7 +327,7 @@ CLIENT_HELPERS = {
     'list_runs': 'session/runs/list',
     'read_run': 'session/runs/read',
     'cancel_run': 'session/runs/cancel',
-    'decide_approvals': 'session/runs/approvals/decide',
+    'respond_interactions': 'session/interactions/respond',
     'append_context': 'session/context/append',
     'compact_context': 'session/context/compact',
     'apply_profile': 'session/profiles/apply',
@@ -549,8 +549,8 @@ class GeneratedClient:
     async def call(self, method: Literal['session/runs/cancel'], params: Api.RunCancelParams,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.RunCancelResponse: ...
     @overload
-    async def call(self, method: Literal['session/runs/approvals/decide'], params: Api.RunApprovalsDecideParams,
-                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.RunApprovalsDecideResponse: ...
+    async def call(self, method: Literal['session/interactions/respond'], params: Api.InteractionsRespondParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.InteractionsRespondResponse: ...
     @overload
     async def call(self, method: Literal['session/runs/steer'], params: Api.RunSteerParams,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.RunSteerResponse: ...
@@ -1303,19 +1303,18 @@ class GeneratedClient:
         params['sessionId'] = session_id
         return cast(Api.RunCancelResponse, await self._invoke('session/runs/cancel', params, headers))
 
-    async def decide_approvals(self, session_id: str, run_id: str, *, decisions: list[Api.ApprovalDecisionInput], headers: HeadersInput | None = None) -> Api.RunApprovalsDecideResponse:
-        """Decide pending run approvals
+    async def respond_interactions(self, session_id: str, *, responses: list[Api.InteractionResponseInput], headers: HeadersInput | None = None) -> Api.InteractionsRespondResponse:
+        """Respond to session interactions
 
-        Approves or rejects MCP tool calls or external agent permission requests on the named active
-        run. Valid decisions apply independently. A Lightspeed run resumes once every pending
-        approval has a decision. A decision whose wait runs out reports status pending and can still
-        apply.
+        Accepts or declines open approvals and questions, with values for a question's fields.
+        Responses apply independently; the first valid one settles an interaction. An accepted
+        non-blocking answer steers the active run or starts one, named by deliveredTo. A response
+        whose wait runs out reports pending and can still apply.
         """
         params: dict[str, Any] = {}
-        params['decisions'] = decisions
-        params['runId'] = run_id
+        params['responses'] = responses
         params['sessionId'] = session_id
-        return cast(Api.RunApprovalsDecideResponse, await self._invoke('session/runs/approvals/decide', params, headers))
+        return cast(Api.InteractionsRespondResponse, await self._invoke('session/interactions/respond', params, headers))
 
     async def append_context(self, session_id: str, *, entries: list[Api.ContextAppendEntry], headers: HeadersInput | None = None) -> Api.ContextAppendResponse:
         """Append keyed session context

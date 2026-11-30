@@ -1392,57 +1392,52 @@ HTTP_OPERATIONS: dict[str, Any] = {'universe/watch': {'access': {'action': 'read
                          'summary': 'Cancel a run',
                          'target': 'sessionId',
                          'transfer': 'json'},
- 'session/runs/approvals/decide': {'access': {'action': 'controlSession',
-                                              'kind': 'universe'},
-                                   'description': 'Approves or rejects MCP '
-                                                  'tool calls or external '
-                                                  'agent permission requests '
-                                                  'on the named active run. '
-                                                  'Valid decisions apply '
-                                                  'independently. A Lightspeed '
-                                                  'run resumes once every '
-                                                  'pending approval has a '
-                                                  'decision. A decision whose '
-                                                  'wait runs out reports '
-                                                  'status pending and can '
-                                                  'still apply.',
-                                   'events': None,
-                                   'group': 'session',
-                                   'method': 'POST',
-                                   'operationId': 'session/runs/approvals/decide',
-                                   'parameters': [{'in': 'path',
-                                                   'name': 'universe',
-                                                   'required': True,
-                                                   'schema': {'description': 'Universe '
-                                                                             'UUID '
-                                                                             'or '
-                                                                             'active '
-                                                                             'handle.',
-                                                              'type': 'string'}},
-                                                  {'in': 'path',
-                                                   'name': 'sessionId',
-                                                   'required': True,
-                                                   'schema': {'type': 'string'}},
-                                                  {'in': 'path',
-                                                   'name': 'runId',
-                                                   'required': True,
-                                                   'schema': {'type': 'string'}}],
-                                   'params': {'schema': {'$ref': 'api.schema.json#/definitions/RunApprovalsDecideParams'},
-                                              'type': 'RunApprovalsDecideParams'},
-                                   'path': '/api/v1/universes/{universe}/sessions/{sessionId}/runs/{runId}/approvals/decide',
-                                   'pathFields': [{'field': 'sessionId',
-                                                   'parameter': 'sessionId'},
-                                                  {'field': 'runId',
-                                                   'parameter': 'runId'}],
-                                   'queryFields': [],
-                                   'result': {'schema': {'$ref': 'api.schema.json#/definitions/RunApprovalsDecideResponse'},
-                                              'type': 'RunApprovalsDecideResponse'},
-                                   'role': 'contributor',
-                                   'scope': 'universe',
-                                   'success': 'ok',
-                                   'summary': 'Decide pending run approvals',
-                                   'target': 'sessionId',
-                                   'transfer': 'json'},
+ 'session/interactions/respond': {'access': {'action': 'controlSession',
+                                             'kind': 'universe'},
+                                  'description': 'Accepts or declines open '
+                                                 'approvals and questions, '
+                                                 "with values for a question's "
+                                                 'fields. Responses apply '
+                                                 'independently; the first '
+                                                 'valid one settles an '
+                                                 'interaction. An accepted '
+                                                 'non-blocking answer steers '
+                                                 'the active run or starts '
+                                                 'one, named by deliveredTo. A '
+                                                 'response whose wait runs out '
+                                                 'reports pending and can '
+                                                 'still apply.',
+                                  'events': None,
+                                  'group': 'session',
+                                  'method': 'POST',
+                                  'operationId': 'session/interactions/respond',
+                                  'parameters': [{'in': 'path',
+                                                  'name': 'universe',
+                                                  'required': True,
+                                                  'schema': {'description': 'Universe '
+                                                                            'UUID '
+                                                                            'or '
+                                                                            'active '
+                                                                            'handle.',
+                                                             'type': 'string'}},
+                                                 {'in': 'path',
+                                                  'name': 'sessionId',
+                                                  'required': True,
+                                                  'schema': {'type': 'string'}}],
+                                  'params': {'schema': {'$ref': 'api.schema.json#/definitions/InteractionsRespondParams'},
+                                             'type': 'InteractionsRespondParams'},
+                                  'path': '/api/v1/universes/{universe}/sessions/{sessionId}/interactions/respond',
+                                  'pathFields': [{'field': 'sessionId',
+                                                  'parameter': 'sessionId'}],
+                                  'queryFields': [],
+                                  'result': {'schema': {'$ref': 'api.schema.json#/definitions/InteractionsRespondResponse'},
+                                             'type': 'InteractionsRespondResponse'},
+                                  'role': 'contributor',
+                                  'scope': 'universe',
+                                  'success': 'ok',
+                                  'summary': 'Respond to session interactions',
+                                  'target': 'sessionId',
+                                  'transfer': 'json'},
  'session/runs/steer': {'access': {'action': 'controlSession',
                                    'kind': 'universe'},
                         'description': 'A Lightspeed run receives steering at '

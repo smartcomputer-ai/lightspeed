@@ -1,13 +1,13 @@
 //! Core command admission for external session requests.
 
 use crate::{
-    ApprovalContinuation, ApprovalEvent, ApprovalStatus, CommandError, CommandRejection,
+    InteractionContinuation, InteractionEvent, CommandError, CommandRejection,
     CommandRejectionKind, ContextEntrySource, ContextEvent, CoreAgentCommand, CoreAgentEvent,
     CoreAgentEventProposal, CoreAgentJoins, CoreAgentLifecycleEvent, CoreAgentState,
     CoreAgentStatus, DomainError, PromiseEvent, PromiseResolution, RunEvent, RunRequestSource,
     RunSource, RunStatus, ToolConfigEvent, WorkflowToolConfigEvent,
     core::components::{
-        approval::pending_approval_cancellations,
+        interaction::open_interaction_expirations,
         config::{validate_config_update_for_state, validate_run_config_for_state},
         context::{
             compaction_abandoned_proposal, entries_applied_proposal, missing_steering_entries_after,
@@ -514,7 +514,7 @@ pub fn admit_command(
                     proposals.push(compaction_abandoned_proposal(state));
                 }
                 if let Some(active_run) = state.runs.active.as_ref() {
-                    proposals.extend(pending_approval_cancellations(active_run));
+                    proposals.extend(open_interaction_expirations(active_run));
                     proposals.push(CoreAgentEventProposal::new(
                         CoreAgentJoins {
                             run_id: Some(active_run.run_id),
@@ -629,7 +629,7 @@ pub fn admit_command(
                             requested_by,
                         }),
                     )];
-                    proposals.extend(pending_approval_cancellations(active_run));
+                    proposals.extend(open_interaction_expirations(active_run));
                     return Ok(proposals);
                 }
                 return Ok(Vec::new());
@@ -653,136 +653,8 @@ pub fn admit_command(
             }
             Ok(Vec::new())
         }
-        CoreAgentCommand::DecideApproval(command) => {
-            require_open(state)?;
-            crate::core::components::approval::validate_note(command.note.as_deref())
-                .map_err(command_rejection_from_domain)?;
-            let active_run = state
-                .runs
-                .active
-                .as_ref()
-                .filter(|run| run.run_id == command.run_id)
-                .ok_or_else(|| {
-                    CommandError::Rejected(CommandRejection::new(
-                        CommandRejectionKind::UnknownReference,
-                        format!("run {} is not active", command.run_id),
-                    ))
-                })?;
-            let record = active_run
-                .approvals
-                .get(&command.approval_id)
-                .ok_or_else(|| {
-                    CommandError::Rejected(CommandRejection::new(
-                        CommandRejectionKind::UnknownReference,
-                        format!("unknown approval {}", command.approval_id),
-                    ))
-                })?;
-            if record.request.run_id != command.run_id {
-                return reject(
-                    CommandRejectionKind::UnknownReference,
-                    format!(
-                        "approval {} does not belong to run {}",
-                        command.approval_id, command.run_id
-                    ),
-                );
-            }
-            if record.status != ApprovalStatus::Pending {
-                return reject(
-                    CommandRejectionKind::ApprovalAlreadyTerminal,
-                    format!("approval {} is already terminal", command.approval_id),
-                );
-            }
-            if !matches!(active_run.status, RunStatus::Running | RunStatus::Parked) {
-                return reject(
-                    CommandRejectionKind::ActiveWork,
-                    "approval decision does not target the accepting active run",
-                );
-            }
-            let provider_expectation = match &record.request.continuation {
-                ApprovalContinuation::ProviderMcp {
-                    provider_request_id,
-                } => Some((
-                    provider_request_id.as_str(),
-                    command.decision == crate::ApprovalDecision::Approved,
-                )),
-                ApprovalContinuation::RuntimeMcp { .. } => None,
-            };
-            if let Some((expected_provider_id, expected_approve)) = provider_expectation {
-                match command.response.as_ref().map(|response| &response.kind) {
-                    Some(crate::ContextEntryKind::McpApprovalResponse {
-                        approval_request_id,
-                        approve,
-                    }) if approval_request_id == expected_provider_id
-                        && *approve == expected_approve => {}
-                    _ => {
-                        return reject(
-                            CommandRejectionKind::Invalid,
-                            "approval response context does not match the pending continuation",
-                        );
-                    }
-                }
-            } else if command.response.is_some() {
-                return reject(
-                    CommandRejectionKind::Invalid,
-                    "runtime MCP approval decisions must not add provider response context",
-                );
-            }
-            let entries = if let Some(response) = command.response {
-                crate::core::components::context::context_entries_from_inputs(
-                    state,
-                    vec![(
-                        None,
-                        ContextEntrySource::ApprovalDecision {
-                            run_id: command.run_id,
-                            approval_id: command.approval_id.clone(),
-                        },
-                        response,
-                    )],
-                )?
-            } else {
-                Vec::new()
-            };
-            // The decision being admitted is the last one the run waits on.
-            let unparks = active_run.status == RunStatus::Parked
-                && active_run.parked_tool_batch.is_none()
-                && active_run.pending_approvals().count() == 1;
-            let mut proposals = vec![CoreAgentEventProposal::new(
-                CoreAgentJoins {
-                    run_id: Some(command.run_id),
-                    ..CoreAgentJoins::default()
-                },
-                CoreAgentEvent::Approval(ApprovalEvent::Decided {
-                    approval_id: command.approval_id,
-                    run_id: command.run_id,
-                    decision: command.decision,
-                    note: command.note,
-                    decided_by: command.decided_by,
-                }),
-            )];
-            if unparks {
-                proposals.push(CoreAgentEventProposal::new(
-                    CoreAgentJoins {
-                        run_id: Some(command.run_id),
-                        ..CoreAgentJoins::default()
-                    },
-                    CoreAgentEvent::Approval(ApprovalEvent::RunUnparked {
-                        run_id: command.run_id,
-                    }),
-                ));
-            }
-            if !entries.is_empty() {
-                proposals.push(CoreAgentEventProposal::new(
-                    CoreAgentJoins {
-                        run_id: Some(command.run_id),
-                        ..CoreAgentJoins::default()
-                    },
-                    CoreAgentEvent::Context(ContextEvent::entries_applied(
-                        state.context.revision,
-                        entries,
-                    )),
-                ));
-            }
-            Ok(proposals)
+        CoreAgentCommand::RespondInteraction(command) => {
+            admit_interaction_response(state, command, observed_at_ms)
         }
         CoreAgentCommand::ResolvePromise {
             promise_id,
@@ -1051,7 +923,7 @@ fn fail_run_proposals(
         proposals.push(entries_applied_proposal(state, run_id, closing));
         base_revision += 1;
     }
-    proposals.extend(pending_approval_cancellations(active_run));
+    proposals.extend(open_interaction_expirations(active_run));
     if active_run.status != RunStatus::Cancelling {
         let steering = missing_steering_entries_after(state, last_entry_id)?;
         if !steering.is_empty() {
@@ -1228,6 +1100,251 @@ fn materialize_compaction_default(config: &mut crate::SessionConfig) {
             target_tokens: None,
         });
     }
+}
+
+/// A response settles one open interaction. A blocking one resumes the call it
+/// holds. A non-blocking one hands its delivery input to the session: it steers
+/// the active run, or starts a run when none accepts steering. A decline reaches
+/// only the run that raised the interaction, while that run is active.
+fn admit_interaction_response(
+    state: &CoreAgentState,
+    command: crate::InteractionResponseCommand,
+    observed_at_ms: u64,
+) -> Result<Vec<CoreAgentEventProposal>, CommandError> {
+    use crate::{InteractionAction, InteractionResponseCommand};
+    require_open(state)?;
+    crate::core::components::interaction::validate_note(command.note.as_deref())
+        .map_err(command_rejection_from_domain)?;
+    let Some(record) = crate::open_interaction(state, &command.interaction_id) else {
+        if command
+            .delivery
+            .as_ref()
+            .is_some_and(|delivery| interaction_delivery_landed(state, delivery))
+        {
+            // A retried response whose input already reached the session.
+            return Ok(Vec::new());
+        }
+        return if interaction_was_raised(state, &command.interaction_id) {
+            reject(
+                CommandRejectionKind::InteractionAlreadySettled,
+                format!("interaction {} is already settled", command.interaction_id),
+            )
+        } else {
+            reject(
+                CommandRejectionKind::UnknownReference,
+                format!("unknown interaction {}", command.interaction_id),
+            )
+        };
+    };
+    crate::validate_interaction_values(&record.request.fields, command.action, &command.values)
+        .map_err(|message| CommandError::Rejected(CommandRejection::new(
+            CommandRejectionKind::Invalid,
+            message,
+        )))?;
+    let origin_run = record.request.run_id;
+    let InteractionResponseCommand {
+        interaction_id,
+        action,
+        values,
+        note,
+        responded_by,
+        response,
+        delivery,
+    } = command;
+    let responded = CoreAgentEvent::Interaction(InteractionEvent::Responded {
+        interaction_id: interaction_id.clone(),
+        run_id: origin_run,
+        action,
+        values,
+        note,
+        responded_by: responded_by.clone(),
+    });
+
+    if !record.request.is_blocking() {
+        if response.is_some() {
+            return reject(
+                CommandRejectionKind::Invalid,
+                "a non-blocking interaction takes no provider response context",
+            );
+        }
+        let steerable = state
+            .runs
+            .active
+            .as_ref()
+            .filter(|run| matches!(run.status, RunStatus::Running | RunStatus::Parked));
+        // Joined to the run that raised it, so that run's events show it settled.
+        let mut proposals = vec![CoreAgentEventProposal::new(
+            CoreAgentJoins {
+                run_id: Some(origin_run),
+                ..CoreAgentJoins::default()
+            },
+            responded,
+        )];
+        let Some(delivery) = delivery else {
+            if action == InteractionAction::Accept {
+                return reject(
+                    CommandRejectionKind::Invalid,
+                    "an accepted non-blocking response needs its delivery input",
+                );
+            }
+            return Ok(proposals);
+        };
+        let follow_up = match (action, steerable) {
+            (_, Some(run)) if action == InteractionAction::Accept || run.run_id == origin_run => {
+                Some(CoreAgentCommand::RequestRunSteering {
+                    run_id: run.run_id,
+                    submission_id: delivery.submission_id,
+                    input: delivery.input,
+                    requested_by: responded_by,
+                })
+            }
+            (InteractionAction::Accept, _) => {
+                Some(CoreAgentCommand::RequestRun(crate::RunRequestCommand {
+                    submission_id: Some(delivery.submission_id),
+                    source: RunRequestSource::Input {
+                        input: delivery.input,
+                    },
+                    run_config: delivery.run_config,
+                    input_limit_tokens: None,
+                    notify_on_terminal: Vec::new(),
+                    requested_by: responded_by,
+                }))
+            }
+            (InteractionAction::Decline, _) => None,
+        };
+        if let Some(follow_up) = follow_up {
+            proposals.extend(admit_command(state, follow_up, observed_at_ms)?);
+        }
+        return Ok(proposals);
+    }
+
+    if delivery.is_some() {
+        return reject(
+            CommandRejectionKind::Invalid,
+            "a blocking interaction takes no delivery input",
+        );
+    }
+    let active_run = state
+        .runs
+        .active
+        .as_ref()
+        .filter(|run| run.run_id == origin_run)
+        .ok_or_else(|| {
+            CommandError::Rejected(CommandRejection::new(
+                CommandRejectionKind::UnknownReference,
+                format!("run {origin_run} is not active"),
+            ))
+        })?;
+    if !matches!(active_run.status, RunStatus::Running | RunStatus::Parked) {
+        return reject(
+            CommandRejectionKind::ActiveWork,
+            "the run that raised this interaction no longer accepts responses",
+        );
+    }
+    let provider_expectation = match &record.request.continuation {
+        InteractionContinuation::ProviderMcp {
+            provider_request_id,
+        } => Some((
+            provider_request_id.as_str(),
+            action == InteractionAction::Accept,
+        )),
+        InteractionContinuation::RuntimeMcp { .. } | InteractionContinuation::Input => None,
+    };
+    if let Some((expected_provider_id, expected_approve)) = provider_expectation {
+        match response.as_ref().map(|response| &response.kind) {
+            Some(crate::ContextEntryKind::McpApprovalResponse {
+                approval_request_id,
+                approve,
+            }) if approval_request_id == expected_provider_id
+                && *approve == expected_approve => {}
+            _ => {
+                return reject(
+                    CommandRejectionKind::Invalid,
+                    "approval response context does not match the pending continuation",
+                );
+            }
+        }
+    } else if response.is_some() {
+        return reject(
+            CommandRejectionKind::Invalid,
+            "runtime MCP approval responses must not add provider response context",
+        );
+    }
+    let entries = if let Some(response) = response {
+        crate::core::components::context::context_entries_from_inputs(
+            state,
+            vec![(
+                None,
+                ContextEntrySource::InteractionResponse {
+                    run_id: origin_run,
+                    interaction_id,
+                },
+                response,
+            )],
+        )?
+    } else {
+        Vec::new()
+    };
+    let joins = CoreAgentJoins {
+        run_id: Some(origin_run),
+        ..CoreAgentJoins::default()
+    };
+    // The response being admitted is the last one the run waits on.
+    let unparks = active_run.status == RunStatus::Parked
+        && active_run.parked_tool_batch.is_none()
+        && active_run.open_interactions().count() == 1;
+    let mut proposals = vec![CoreAgentEventProposal::new(joins.clone(), responded)];
+    if unparks {
+        proposals.push(CoreAgentEventProposal::new(
+            joins.clone(),
+            CoreAgentEvent::Interaction(InteractionEvent::RunUnparked { run_id: origin_run }),
+        ));
+    }
+    if !entries.is_empty() {
+        proposals.push(CoreAgentEventProposal::new(
+            joins,
+            CoreAgentEvent::Context(ContextEvent::entries_applied(
+                state.context.revision,
+                entries,
+            )),
+        ));
+    }
+    Ok(proposals)
+}
+
+/// Whether this session raised the interaction, settled or not.
+fn interaction_was_raised(state: &CoreAgentState, interaction_id: &crate::InteractionId) -> bool {
+    interaction_id
+        .as_str()
+        .strip_prefix("interaction_")
+        .and_then(|number| number.parse::<u64>().ok())
+        .is_some_and(|number| number <= state.id_cursors.last_interaction_id)
+}
+
+/// Whether the input of a response already reached the session, as steering of
+/// the active run or as a run.
+fn interaction_delivery_landed(
+    state: &CoreAgentState,
+    delivery: &crate::InteractionDelivery,
+) -> bool {
+    if state
+        .runs
+        .active
+        .as_ref()
+        .is_some_and(|run| run.steering_for_submission(&delivery.submission_id).is_some())
+    {
+        return true;
+    }
+    crate::core::components::run::match_existing_run_submission(
+        state,
+        &delivery.submission_id,
+        &RunRequestSource::Input {
+            input: delivery.input.clone(),
+        },
+        &delivery.run_config,
+        &[],
+    )
+    .is_some()
 }
 
 #[cfg(test)]

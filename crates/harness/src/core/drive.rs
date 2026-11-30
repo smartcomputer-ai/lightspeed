@@ -19,7 +19,7 @@ pub const MCP_FIND_TOOLS_TOOL_ID: &str = "mcp.find_tools";
 pub const MCP_CALL_TOOL_ID: &str = "mcp.call";
 
 use crate::{
-    ApprovalEvent, ApprovalId, ApprovalRequested, AwaitMode, AwaitOutcome, AwaitSpec, BlobRef,
+    InteractionEvent, InteractionId, InteractionRequest, AwaitMode, AwaitOutcome, AwaitSpec, BlobRef,
     CodecError, CommandError, ContextCompactionRequest, ContextCompactionResult, ContextEntryInput,
     ContextEntryKind, ContextEntrySource, ContextEvent, ContextMessageRole, CoreAgentCodec,
     CoreAgentEntry, CoreAgentEvent, CoreAgentEventProposal, CoreAgentJoins, CoreAgentState,
@@ -267,13 +267,13 @@ impl CoreAgentDrive {
                 .into());
             }
         }
-        let mut next = self.state.id_cursors.last_approval_id;
+        let mut next = self.state.id_cursors.last_interaction_id;
         let mut proposals = Vec::with_capacity(approvals.len() + 1);
         for RuntimeMcpApprovalRequest { call_id, subject } in approvals {
             next = next.checked_add(1).ok_or_else(|| {
                 DomainError::InvariantViolation("approval id cursor exhausted".into())
             })?;
-            let approval_id = crate::ApprovalId::new(format!("approval_{next}"));
+            let interaction_id = crate::InteractionId::new(format!("interaction_{next}"));
             proposals.push(CoreAgentEventProposal::new(
                 CoreAgentJoins {
                     run_id: Some(batch.run_id),
@@ -282,12 +282,14 @@ impl CoreAgentDrive {
                     tool_call_id: Some(call_id.clone()),
                     ..CoreAgentJoins::default()
                 },
-                CoreAgentEvent::Approval(crate::ApprovalEvent::Requested {
-                    approval: crate::ApprovalRequested {
-                        approval_id,
+                CoreAgentEvent::Interaction(crate::InteractionEvent::Requested {
+                    interaction: crate::InteractionRequest {
+                        interaction_id,
                         run_id: batch.run_id,
+                        kind: crate::InteractionKind::Approval,
+                        fields: Vec::new(),
                         subject,
-                        continuation: crate::ApprovalContinuation::RuntimeMcp { batch_id, call_id },
+                        continuation: crate::InteractionContinuation::RuntimeMcp { batch_id, call_id },
                     },
                 }),
             ));
@@ -299,7 +301,7 @@ impl CoreAgentDrive {
                 tool_batch_id: Some(batch.batch_id),
                 ..CoreAgentJoins::default()
             },
-            CoreAgentEvent::Approval(crate::ApprovalEvent::RunParked {
+            CoreAgentEvent::Interaction(crate::InteractionEvent::RunParked {
                 run_id: batch.run_id,
             }),
         ));
@@ -603,17 +605,19 @@ pub fn generation_result_proposals(
             facts: result.facts,
         }),
     ));
-    let mut next_approval_id = state.id_cursors.last_approval_id;
+    let mut next_approval_id = state.id_cursors.last_interaction_id;
     for observed in &approval_requests {
         next_approval_id = next_approval_id.checked_add(1).ok_or_else(|| {
             DomainError::InvariantViolation("approval id cursor exhausted".to_owned())
         })?;
         proposals.push(CoreAgentEventProposal::new(
             joins.clone(),
-            CoreAgentEvent::Approval(ApprovalEvent::Requested {
-                approval: ApprovalRequested {
-                    approval_id: ApprovalId::new(format!("approval_{next_approval_id}")),
+            CoreAgentEvent::Interaction(InteractionEvent::Requested {
+                interaction: InteractionRequest {
+                    interaction_id: InteractionId::new(format!("interaction_{next_approval_id}")),
                     run_id: result.run_id,
+                    kind: crate::InteractionKind::Approval,
+                    fields: Vec::new(),
                     subject: observed.subject.clone(),
                     continuation: observed.continuation.clone(),
                 },
@@ -1766,6 +1770,68 @@ fn rejected_tool_result(call_id: ToolCallId, error_ref: BlobRef) -> ToolInvocati
     }
 }
 
+/// A question a call raises becomes a non-blocking interaction of its run, in the
+/// same append as the call. When the session already holds as many open
+/// interactions as it may, the call fails instead, so the model learns why.
+fn raise_interaction_from_result(
+    state: &CoreAgentState,
+    result_item: &mut ToolInvocationResult,
+    run_id: crate::RunId,
+    joins: &CoreAgentJoins,
+    raised: &mut u64,
+) -> Result<Vec<CoreAgentEventProposal>, DomainError> {
+    let mut questions = Vec::new();
+    for effect in &result_item.effects {
+        if let Some(question) =
+            crate::core::components::interaction::interaction_request_from_effect(effect)?
+        {
+            questions.push(question);
+        }
+    }
+    let Some((message, fields)) = questions.pop() else {
+        return Ok(Vec::new());
+    };
+    if !questions.is_empty() {
+        return Err(DomainError::InvariantViolation(format!(
+            "tool call {} raised more than one interaction",
+            result_item.call_id
+        )));
+    }
+    if result_item.status != ToolCallStatus::Succeeded {
+        return Err(DomainError::InvariantViolation(format!(
+            "failed tool call {} raised an interaction",
+            result_item.call_id
+        )));
+    }
+    let open = u64::try_from(state.interactions.len()).unwrap_or(u64::MAX);
+    if open.saturating_add(*raised) >= crate::MAX_OPEN_INTERACTIONS as u64 {
+        *result_item = rejected_tool_result(
+            result_item.call_id.clone(),
+            crate::interaction_limit_ref(),
+        );
+        return Ok(Vec::new());
+    }
+    *raised += 1;
+    let number = state
+        .id_cursors
+        .last_interaction_id
+        .checked_add(*raised)
+        .ok_or_else(|| DomainError::InvariantViolation("interaction id cursor exhausted".into()))?;
+    Ok(vec![CoreAgentEventProposal::new(
+        joins.clone(),
+        CoreAgentEvent::Interaction(InteractionEvent::Requested {
+            interaction: crate::InteractionRequest {
+                interaction_id: InteractionId::new(format!("interaction_{number}")),
+                run_id,
+                kind: crate::InteractionKind::Input,
+                subject: crate::InteractionSubject::Question { message },
+                fields,
+                continuation: crate::InteractionContinuation::Input,
+            },
+        }),
+    )])
+}
+
 fn tool_call_completed_proposals(
     state: &CoreAgentState,
     session_id: Option<&SessionId>,
@@ -1797,8 +1863,9 @@ fn tool_call_completed_proposals_inner(
     let mut joined_calls = Vec::new();
     let mut joined_promise_proposals = Vec::new();
     let mut joined_tool_proposals = Vec::new();
+    let mut raised_interactions = 0_u64;
     let mut saw_environment_selection_effect = false;
-    for result_item in result.results {
+    for mut result_item in result.results {
         let call_id = result_item.call_id.clone();
         let joins = CoreAgentJoins {
             run_id: Some(result.run_id),
@@ -1807,6 +1874,13 @@ fn tool_call_completed_proposals_inner(
             tool_call_id: Some(call_id.clone()),
             ..CoreAgentJoins::default()
         };
+        let interaction_proposals = raise_interaction_from_result(
+            state,
+            &mut result_item,
+            result.run_id,
+            &joins,
+            &mut raised_interactions,
+        )?;
         // Promise creations ride tool effects: each becomes an explicit
         // log event in the same append as the call completion, so promise
         // state is rebuilt from the log like everything else.
@@ -2106,9 +2180,11 @@ fn tool_call_completed_proposals_inner(
             proposals.extend(promise_proposals);
             proposals.extend(tool_proposals);
             proposals.extend(environment_proposals);
+            proposals.extend(interaction_proposals);
         } else if !promise_proposals.is_empty()
             || !tool_proposals.is_empty()
             || !environment_proposals.is_empty()
+            || !interaction_proposals.is_empty()
         {
             return Err(DomainError::InvariantViolation(
                 "joined workflow tool result mixed joined and unrelated effects".to_owned(),
@@ -11654,7 +11730,7 @@ mod tests {
     fn runtime_mcp_approval(call_id: &crate::ToolCallId) -> crate::RuntimeMcpApprovalRequest {
         crate::RuntimeMcpApprovalRequest {
             call_id: call_id.clone(),
-            subject: crate::ApprovalSubject::McpToolCall {
+            subject: crate::InteractionSubject::McpToolCall {
                 server_id: "echo".to_owned(),
                 server_label: "echo".to_owned(),
                 tool_name: "hello".to_owned(),
@@ -11665,19 +11741,20 @@ mod tests {
 
     fn decide_runtime_mcp_approval(
         drive: &mut CoreAgentDrive,
-        run_id: RunId,
+        _run_id: RunId,
         number: u64,
-        decision: crate::ApprovalDecision,
+        decision: crate::InteractionAction,
         observed_at_ms: u64,
     ) {
         let action = drive
             .admit_command(
-                CoreAgentCommand::DecideApproval(crate::ApprovalDecisionCommand {
-                    approval_id: crate::ApprovalId::new(format!("approval_{number}")),
-                    run_id,
-                    decision,
+                CoreAgentCommand::RespondInteraction(crate::InteractionResponseCommand {
+                    interaction_id: crate::InteractionId::new(format!("interaction_{number}")),
+                    action: decision,
                     note: None,
-                    decided_by: None,
+                    responded_by: None,
+                    values: Default::default(),
+                    delivery: None,
                     response: None,
                 }),
                 observed_at_ms,
@@ -11765,7 +11842,7 @@ mod tests {
 
         let run = drive.state().runs.active.as_ref().expect("active run");
         assert_eq!(run.status, RunStatus::Parked);
-        assert_eq!(run.pending_approvals().count(), 2);
+        assert_eq!(run.open_interactions().count(), 2);
         let batch = run
             .tool_batches
             .get(&request.batch_id)
@@ -11781,7 +11858,7 @@ mod tests {
 
         // Decisions land one at a time; the run unparks only once the set is
         // complete.
-        decide_runtime_mcp_approval(&mut drive, run_id, 1, crate::ApprovalDecision::Approved, 92);
+        decide_runtime_mcp_approval(&mut drive, run_id, 1, crate::InteractionAction::Accept, 92);
         assert_eq!(
             drive
                 .state()
@@ -11796,7 +11873,7 @@ mod tests {
             drive.next_action(93, 64).expect("next action"),
             CoreAgentAction::Idle
         ));
-        decide_runtime_mcp_approval(&mut drive, run_id, 2, crate::ApprovalDecision::Rejected, 94);
+        decide_runtime_mcp_approval(&mut drive, run_id, 2, crate::InteractionAction::Decline, 94);
 
         // The re-dispatch is the same batch, carries only the pending calls,
         // and pins each decision onto its call's routing facts.
@@ -13723,15 +13800,16 @@ mod tests {
         });
     }
 
-    fn decide_all_approvals(logged: &mut LoggedDrive, run_id: RunId, count: u64) {
+    fn decide_all_approvals(logged: &mut LoggedDrive, _run_id: RunId, count: u64) {
         for number in 1..=count {
-            logged.admit(CoreAgentCommand::DecideApproval(
-                crate::ApprovalDecisionCommand {
-                    approval_id: crate::ApprovalId::new(format!("approval_{number}")),
-                    run_id,
-                    decision: crate::ApprovalDecision::Approved,
+            logged.admit(CoreAgentCommand::RespondInteraction(
+                crate::InteractionResponseCommand {
+                    interaction_id: crate::InteractionId::new(format!("interaction_{number}")),
+                    action: crate::InteractionAction::Accept,
                     note: None,
-                    decided_by: None,
+                    responded_by: None,
+                    values: Default::default(),
+                    delivery: None,
                     response: None,
                 },
             ));
@@ -13768,6 +13846,230 @@ mod tests {
             .resume_tool_call(batch_id, result, 80)
             .expect("call result");
         logged.commit(action);
+    }
+
+    fn question_effect() -> ToolEffect {
+        crate::interaction_request_effect(
+            "Which pattern?",
+            &[crate::InteractionField {
+                id: "pattern".to_owned(),
+                title: None,
+                description: None,
+                required: true,
+                input: crate::InteractionFieldInput::Choice {
+                    options: vec![crate::InteractionChoice {
+                        value: "glider".to_owned(),
+                        label: None,
+                    }],
+                    multiple: false,
+                    allow_other: true,
+                },
+            }],
+        )
+    }
+
+    /// A run whose one call asked a question, stopped after its final turn.
+    fn question_asked_and_run_completed() -> LoggedDrive {
+        let (mut logged, batch) = logged_batch(config(), &["call_q"]);
+        logged_call_result(
+            &mut logged,
+            batch.batch_id,
+            per_call_result(
+                &batch.calls[0].call_id,
+                ToolCallStatus::Succeeded,
+                vec![question_effect()],
+            ),
+        );
+        let request = logged.until_generate();
+        logged.resume(final_turn(&request));
+        assert!(matches!(logged.pump(), CoreAgentAction::Idle));
+        logged
+    }
+
+    fn answer(action: crate::InteractionAction, submission: &str) -> CoreAgentCommand {
+        CoreAgentCommand::RespondInteraction(crate::InteractionResponseCommand {
+            interaction_id: crate::InteractionId::new("interaction_1"),
+            action,
+            values: if action == crate::InteractionAction::Accept {
+                BTreeMap::from([(
+                    "pattern".to_owned(),
+                    crate::InteractionValue::Text("acorn".to_owned()),
+                )])
+            } else {
+                Default::default()
+            },
+            note: None,
+            responded_by: None,
+            response: None,
+            delivery: Some(crate::InteractionDelivery {
+                submission_id: crate::SubmissionId::new(submission),
+                input: user_input(BlobRef::from_bytes(b"> Which pattern?\n\nacorn")),
+                run_config: run_config(),
+            }),
+        })
+    }
+
+    #[test]
+    fn a_question_outlives_its_run_and_its_answer_starts_one_run() {
+        let mut logged = question_asked_and_run_completed();
+        assert_eq!(logged.last_run().status, RunStatus::Completed);
+        let open = logged
+            .drive
+            .state()
+            .interactions
+            .get(&crate::InteractionId::new("interaction_1"))
+            .expect("the question stays open");
+        assert_eq!(open.request.kind, crate::InteractionKind::Input);
+        assert!(!open.request.is_blocking());
+
+        let entries = logged.admit(answer(crate::InteractionAction::Accept, "answer-1"));
+        assert_eq!(
+            event_kinds(&entries),
+            [
+                crate::core::codec::event_kind::INTERACTION_RESPONDED,
+                crate::core::codec::event_kind::RUN_ACCEPTED,
+            ]
+        );
+        assert!(logged.drive.state().interactions.is_empty());
+        assert_eq!(
+            logged.drive.state().runs.queued.len()
+                + usize::from(logged.drive.state().runs.active.is_some()),
+            1,
+            "one run carries the answer"
+        );
+
+        // A retried answer whose run already exists changes nothing.
+        let retried = logged
+            .drive
+            .admit_command(answer(crate::InteractionAction::Accept, "answer-1"), 90)
+            .expect("a retry is accepted");
+        assert!(!matches!(retried, CoreAgentAction::AppendEvents { .. }));
+        logged.assert_replays(|_| {});
+    }
+
+    #[test]
+    fn an_answer_steers_the_run_that_is_active() {
+        let mut logged = question_asked_and_run_completed();
+        logged.request_run(b"next");
+        let _ = logged.until_generate();
+        let active = logged.drive.state().runs.active.as_ref().expect("active").run_id;
+
+        let entries = logged.admit(answer(crate::InteractionAction::Accept, "answer-1"));
+        assert_eq!(
+            event_kinds(&entries),
+            [
+                crate::core::codec::event_kind::INTERACTION_RESPONDED,
+                crate::core::codec::event_kind::RUN_STEERING_ACCEPTED,
+            ]
+        );
+        assert_eq!(
+            logged.drive.state().runs.active.as_ref().expect("active").run_id,
+            active
+        );
+        logged.assert_replays(|_| {});
+    }
+
+    #[test]
+    fn a_decline_after_the_run_ended_only_closes_the_question() {
+        let mut logged = question_asked_and_run_completed();
+        let entries = logged.admit(answer(crate::InteractionAction::Decline, "decline-1"));
+        assert_eq!(
+            event_kinds(&entries),
+            [crate::core::codec::event_kind::INTERACTION_RESPONDED]
+        );
+        assert!(logged.drive.state().runs.active.is_none());
+        assert!(logged.drive.state().interactions.is_empty());
+
+        let error = logged
+            .drive
+            .admit_command(answer(crate::InteractionAction::Accept, "answer-2"), 90)
+            .expect_err("already settled");
+        let CoreAgentDriveError::Command(CommandError::Rejected(rejection)) = error else {
+            panic!("expected a rejection, got {error:?}");
+        };
+        assert_eq!(
+            rejection.kind,
+            crate::CommandRejectionKind::InteractionAlreadySettled
+        );
+    }
+
+    #[test]
+    fn an_accepted_answer_must_match_the_fields_and_carry_its_input() {
+        let mut logged = question_asked_and_run_completed();
+        let CoreAgentCommand::RespondInteraction(mut command) =
+            answer(crate::InteractionAction::Accept, "answer-1")
+        else {
+            unreachable!()
+        };
+        let mut without_values = command.clone();
+        without_values.values.clear();
+        let mut without_delivery = command.clone();
+        without_delivery.delivery = None;
+        for invalid in [without_values, without_delivery] {
+            let error = logged
+                .drive
+                .admit_command(CoreAgentCommand::RespondInteraction(invalid), 90)
+                .expect_err("refused");
+            let CoreAgentDriveError::Command(CommandError::Rejected(rejection)) = error else {
+                panic!("expected a rejection, got {error:?}");
+            };
+            assert_eq!(rejection.kind, crate::CommandRejectionKind::Invalid);
+        }
+        command.note = Some("thanks".to_owned());
+        logged.admit(CoreAgentCommand::RespondInteraction(command));
+        assert!(logged.drive.state().interactions.is_empty());
+    }
+
+    #[test]
+    fn a_question_over_the_open_limit_fails_its_call() {
+        let (mut logged, batch) = logged_batch(config(), &["call_q"]);
+        for number in 1..=crate::MAX_OPEN_INTERACTIONS as u64 {
+            let id = crate::InteractionId::new(format!("interaction_{number}"));
+            logged.drive.state.interactions.insert(
+                id.clone(),
+                crate::InteractionRecord {
+                    request: crate::InteractionRequest {
+                        interaction_id: id,
+                        run_id: RunId::new(99),
+                        kind: crate::InteractionKind::Input,
+                        subject: crate::InteractionSubject::Question {
+                            message: "earlier".to_owned(),
+                        },
+                        fields: Vec::new(),
+                        continuation: crate::InteractionContinuation::Input,
+                    },
+                    requested_at_ms: 1,
+                    status: crate::InteractionStatus::Open,
+                    values: Default::default(),
+                    note: None,
+                    responded_by: None,
+                },
+            );
+            logged.drive.state.id_cursors.last_interaction_id = number;
+        }
+        let entries = {
+            let action = logged
+                .drive
+                .resume_tool_call(
+                    batch.batch_id,
+                    per_call_result(
+                        &batch.calls[0].call_id,
+                        ToolCallStatus::Succeeded,
+                        vec![question_effect()],
+                    ),
+                    80,
+                )
+                .expect("call result");
+            logged.commit(action)
+        };
+        let completed = completed_results(&entries);
+        let result = completed.get("call_q").expect("the call completed");
+        assert_eq!(result.status, ToolCallStatus::Failed);
+        assert_eq!(result.error_ref, Some(crate::interaction_limit_ref()));
+        assert_eq!(
+            logged.drive.state().interactions.len(),
+            crate::MAX_OPEN_INTERACTIONS
+        );
     }
 
     fn succeeded_result(call_id: &crate::ToolCallId) -> ToolInvocationResult {
@@ -14128,13 +14430,13 @@ mod tests {
             Vec::new(),
         );
         result.facts.approval_requests = vec![crate::ObservedApprovalRequest {
-            subject: crate::ApprovalSubject::McpToolCall {
+            subject: crate::InteractionSubject::McpToolCall {
                 server_id: "crm".to_owned(),
                 server_label: "crm".to_owned(),
                 tool_name: "send".to_owned(),
                 arguments_ref: BlobRef::from_bytes(b"{}"),
             },
-            continuation: crate::ApprovalContinuation::ProviderMcp {
+            continuation: crate::InteractionContinuation::ProviderMcp {
                 provider_request_id: "mcpr_1".to_owned(),
             },
         }];
@@ -14358,25 +14660,26 @@ mod tests {
 
     fn hosted_approval_request() -> crate::ObservedApprovalRequest {
         crate::ObservedApprovalRequest {
-            subject: crate::ApprovalSubject::McpToolCall {
+            subject: crate::InteractionSubject::McpToolCall {
                 server_id: "crm".to_owned(),
                 server_label: "crm".to_owned(),
                 tool_name: "send".to_owned(),
                 arguments_ref: BlobRef::from_bytes(b"{}"),
             },
-            continuation: crate::ApprovalContinuation::ProviderMcp {
+            continuation: crate::InteractionContinuation::ProviderMcp {
                 provider_request_id: "mcpr_1".to_owned(),
             },
         }
     }
 
-    fn hosted_approval_decision(run_id: RunId) -> CoreAgentCommand {
-        CoreAgentCommand::DecideApproval(crate::ApprovalDecisionCommand {
-            approval_id: crate::ApprovalId::new("approval_1"),
-            run_id,
-            decision: crate::ApprovalDecision::Approved,
+    fn hosted_approval_decision(_run_id: RunId) -> CoreAgentCommand {
+        CoreAgentCommand::RespondInteraction(crate::InteractionResponseCommand {
+            interaction_id: crate::InteractionId::new("interaction_1"),
+            action: crate::InteractionAction::Accept,
             note: None,
-            decided_by: None,
+            responded_by: None,
+            values: Default::default(),
+            delivery: None,
             response: Some(ContextEntryInput {
                 kind: ContextEntryKind::McpApprovalResponse {
                     approval_request_id: "mcpr_1".to_owned(),
@@ -14457,19 +14760,20 @@ mod tests {
         assert_eq!(
             event_kinds(&entries),
             [
-                crate::event_kind::APPROVAL_REQUESTED,
-                crate::event_kind::APPROVAL_REQUESTED,
-                crate::event_kind::APPROVAL_RUN_PARKED,
+                crate::event_kind::INTERACTION_REQUESTED,
+                crate::event_kind::INTERACTION_REQUESTED,
+                crate::event_kind::INTERACTION_RUN_PARKED,
             ]
         );
         for number in [1, 2] {
-            logged.admit(CoreAgentCommand::DecideApproval(
-                crate::ApprovalDecisionCommand {
-                    approval_id: crate::ApprovalId::new(format!("approval_{number}")),
-                    run_id: batch.run_id,
-                    decision: crate::ApprovalDecision::Approved,
+            logged.admit(CoreAgentCommand::RespondInteraction(
+                crate::InteractionResponseCommand {
+                    interaction_id: crate::InteractionId::new(format!("interaction_{number}")),
+                    action: crate::InteractionAction::Accept,
                     note: None,
-                    decided_by: None,
+                    responded_by: None,
+                    values: Default::default(),
+                    delivery: None,
                     response: None,
                 },
             ));
@@ -14908,16 +15212,17 @@ mod tests {
     /// `decision` answered `call_m` in the first batch; the next turn calls the same
     /// id again, and its dispatch must carry no decision.
     fn reused_native_call_id_after(
-        decision: crate::ApprovalDecision,
+        decision: crate::InteractionAction,
     ) -> (LoggedDrive, ToolInvocationBatchRequest) {
         let (mut logged, first) = runtime_approval_parked();
-        logged.admit(CoreAgentCommand::DecideApproval(
-            crate::ApprovalDecisionCommand {
-                approval_id: crate::ApprovalId::new("approval_1"),
-                run_id: first.run_id,
-                decision,
+        logged.admit(CoreAgentCommand::RespondInteraction(
+            crate::InteractionResponseCommand {
+                interaction_id: crate::InteractionId::new("interaction_1"),
+                action: decision,
                 note: None,
-                decided_by: None,
+                responded_by: None,
+                values: Default::default(),
+                delivery: None,
                 response: None,
             },
         ));
@@ -14926,7 +15231,7 @@ mod tests {
         assert_eq!(redispatch.batch_id, first.batch_id);
         assert_eq!(
             injected_decision(&redispatch.calls[0]),
-            Some(decision == crate::ApprovalDecision::Approved)
+            Some(decision == crate::InteractionAction::Accept)
         );
         let done = logged
             .drive
@@ -14955,8 +15260,8 @@ mod tests {
     #[test]
     fn a_later_batch_reusing_a_native_call_id_asks_for_its_own_decision() {
         for decision in [
-            crate::ApprovalDecision::Approved,
-            crate::ApprovalDecision::Rejected,
+            crate::InteractionAction::Accept,
+            crate::InteractionAction::Decline,
         ] {
             let (mut logged, second) = reused_native_call_id_after(decision);
             assert_eq!(injected_decision(&second.calls[0]), None);
@@ -14972,19 +15277,20 @@ mod tests {
             logged.commit(parked);
             let run = logged.drive.state().runs.active.as_ref().expect("active");
             assert_eq!(run.status, RunStatus::Parked);
-            assert_eq!(run.pending_approvals().count(), 1);
+            assert_eq!(run.open_interactions().count(), 1);
             logged.assert_replays(|_| {});
         }
     }
 
-    fn approve_only_approval(logged: &mut LoggedDrive, run_id: RunId) {
-        logged.admit(CoreAgentCommand::DecideApproval(
-            crate::ApprovalDecisionCommand {
-                approval_id: crate::ApprovalId::new("approval_1"),
-                run_id,
-                decision: crate::ApprovalDecision::Approved,
+    fn approve_only_approval(logged: &mut LoggedDrive, _run_id: RunId) {
+        logged.admit(CoreAgentCommand::RespondInteraction(
+            crate::InteractionResponseCommand {
+                interaction_id: crate::InteractionId::new("interaction_1"),
+                action: crate::InteractionAction::Accept,
                 note: None,
-                decided_by: None,
+                responded_by: None,
+                values: Default::default(),
+                delivery: None,
                 response: None,
             },
         ));
@@ -15141,7 +15447,7 @@ mod tests {
         );
         let run = logged.drive.state().runs.active.as_ref().expect("active");
         assert_eq!(run.status, RunStatus::Parked);
-        assert!(run.pending_approvals().next().is_none());
+        assert!(run.open_interactions().next().is_none());
         logged.assert_replays(|_| {});
     }
 
@@ -15187,13 +15493,14 @@ mod tests {
         logged.commit(parked);
         let run = logged.drive.state().runs.active.as_ref().expect("active");
         assert_eq!(run.status, RunStatus::Parked);
-        logged.admit(CoreAgentCommand::DecideApproval(
-            crate::ApprovalDecisionCommand {
-                approval_id: crate::ApprovalId::new("approval_2"),
-                run_id: first.run_id,
-                decision: crate::ApprovalDecision::Approved,
+        logged.admit(CoreAgentCommand::RespondInteraction(
+            crate::InteractionResponseCommand {
+                interaction_id: crate::InteractionId::new("interaction_2"),
+                action: crate::InteractionAction::Accept,
                 note: None,
-                decided_by: None,
+                responded_by: None,
+                values: Default::default(),
+                delivery: None,
                 response: None,
             },
         ));
@@ -15254,29 +15561,30 @@ mod tests {
     }
 
     #[test]
-    fn a_decision_that_lost_the_race_says_the_approval_is_already_terminal() {
-        let (mut logged, batch) = runtime_approval_parked();
+    fn a_response_that_lost_the_race_says_the_interaction_is_already_settled() {
+        let (mut logged, _batch) = runtime_approval_parked();
         let decide = |decision| {
-            CoreAgentCommand::DecideApproval(crate::ApprovalDecisionCommand {
-                approval_id: crate::ApprovalId::new("approval_1"),
-                run_id: batch.run_id,
-                decision,
+            CoreAgentCommand::RespondInteraction(crate::InteractionResponseCommand {
+                interaction_id: crate::InteractionId::new("interaction_1"),
+                action: decision,
                 note: None,
-                decided_by: None,
+                responded_by: None,
+                values: Default::default(),
+                delivery: None,
                 response: None,
             })
         };
-        logged.admit(decide(crate::ApprovalDecision::Rejected));
+        logged.admit(decide(crate::InteractionAction::Decline));
         let error = logged
             .drive
-            .admit_command(decide(crate::ApprovalDecision::Approved), 90)
+            .admit_command(decide(crate::InteractionAction::Accept), 90)
             .expect_err("first decision wins");
         let CoreAgentDriveError::Command(CommandError::Rejected(rejection)) = error else {
             panic!("expected a rejection, got {error:?}");
         };
         assert_eq!(
             rejection.kind,
-            CommandRejectionKind::ApprovalAlreadyTerminal
+            CommandRejectionKind::InteractionAlreadySettled
         );
         logged.assert_replays(|_| {});
     }
@@ -15364,23 +15672,27 @@ mod tests {
     #[test]
     fn the_last_decision_records_that_the_run_left_its_approval_park() {
         let (mut logged, batch) = runtime_approval_parked();
-        let entries = logged.admit(CoreAgentCommand::DecideApproval(
-            crate::ApprovalDecisionCommand {
-                approval_id: crate::ApprovalId::new("approval_1"),
-                run_id: batch.run_id,
-                decision: crate::ApprovalDecision::Approved,
+        let entries = logged.admit(CoreAgentCommand::RespondInteraction(
+            crate::InteractionResponseCommand {
+                interaction_id: crate::InteractionId::new("interaction_1"),
+                action: crate::InteractionAction::Accept,
                 note: None,
-                decided_by: None,
+                responded_by: None,
+                values: Default::default(),
+                delivery: None,
                 response: None,
             },
         ));
         assert_eq!(
             event_kinds(&entries),
             [
-                crate::event_kind::APPROVAL_DECIDED,
-                crate::event_kind::APPROVAL_RUN_UNPARKED
+                crate::event_kind::INTERACTION_RESPONDED,
+                crate::event_kind::INTERACTION_RUN_UNPARKED
             ]
         );
+        for entry in &entries {
+            assert_eq!(entry.joins.run_id, Some(batch.run_id), "{:?}", entry.event);
+        }
         let run = logged.drive.state().runs.active.as_ref().expect("active");
         assert_eq!(run.status, RunStatus::Running);
         // The approved call re-dispatches with no further event, which is why
@@ -15413,7 +15725,7 @@ mod tests {
         assert!(
             !event_kinds(&entries)
                 .iter()
-                .any(|kind| kind == crate::event_kind::APPROVAL_RUN_UNPARKED),
+                .any(|kind| kind == crate::event_kind::INTERACTION_RUN_UNPARKED),
             "the batch still holds the run: {entries:?}"
         );
         let run = logged.drive.state().runs.active.as_ref().expect("active");
@@ -15448,7 +15760,7 @@ mod tests {
         assert_eq!(
             event_kinds(&entries),
             [
-                crate::event_kind::APPROVAL_CANCELLED,
+                crate::event_kind::INTERACTION_EXPIRED,
                 crate::event_kind::RUN_FORCE_CANCELLED,
                 crate::event_kind::LIFECYCLE_CLOSED,
             ]
@@ -15987,7 +16299,23 @@ mod tests {
         let run = logged.drive.state().runs.active.as_ref().expect("active");
         assert_eq!(run.status, RunStatus::Parked);
 
-        logged.admit(hosted_approval_decision(request.run_id));
+        let entries = logged.admit(hosted_approval_decision(request.run_id));
+        assert_eq!(
+            event_kinds(&entries),
+            [
+                crate::event_kind::INTERACTION_RESPONDED,
+                crate::event_kind::INTERACTION_RUN_UNPARKED,
+                crate::event_kind::CONTEXT_ENTRIES_APPLIED,
+            ]
+        );
+        for entry in &entries {
+            assert_eq!(
+                entry.joins.run_id,
+                Some(request.run_id),
+                "{:?}",
+                entry.event
+            );
+        }
         assert!(matches!(logged.pump(), CoreAgentAction::Idle));
         assert_stopped_at_turn_limit(&logged);
         assert_eq!(turns_started(&logged.log), 1);
@@ -16032,13 +16360,14 @@ mod tests {
         let run = logged.drive.state().runs.active.as_ref().expect("active");
         assert_eq!(run.status, RunStatus::Parked);
 
-        logged.admit(CoreAgentCommand::DecideApproval(
-            crate::ApprovalDecisionCommand {
-                approval_id: crate::ApprovalId::new("approval_1"),
-                run_id: batch.run_id,
-                decision: crate::ApprovalDecision::Approved,
+        logged.admit(CoreAgentCommand::RespondInteraction(
+            crate::InteractionResponseCommand {
+                interaction_id: crate::InteractionId::new("interaction_1"),
+                action: crate::InteractionAction::Accept,
                 note: None,
-                decided_by: None,
+                responded_by: None,
+                values: Default::default(),
+                delivery: None,
                 response: None,
             },
         ));
@@ -16597,7 +16926,7 @@ mod tests {
             event_kinds(&entries),
             [
                 crate::event_kind::CONTEXT_ENTRIES_APPLIED,
-                crate::event_kind::APPROVAL_CANCELLED,
+                crate::event_kind::INTERACTION_EXPIRED,
                 crate::event_kind::RUN_FAILED
             ]
         );
@@ -16613,7 +16942,7 @@ mod tests {
             event_kinds(&entries),
             [
                 crate::event_kind::CONTEXT_ENTRIES_APPLIED,
-                crate::event_kind::APPROVAL_CANCELLED,
+                crate::event_kind::INTERACTION_EXPIRED,
                 crate::event_kind::CONTEXT_ENTRIES_APPLIED,
                 crate::event_kind::RUN_FAILED
             ]

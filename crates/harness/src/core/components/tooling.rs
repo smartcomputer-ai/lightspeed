@@ -1300,8 +1300,8 @@ pub fn remote_mcp_call_runtime(
         .active
         .as_ref()
         .and_then(|run| {
-            run.approvals.values().find_map(|record| {
-                let crate::ApprovalContinuation::RuntimeMcp {
+            run.interactions.values().find_map(|record| {
+                let crate::InteractionContinuation::RuntimeMcp {
                     batch_id: approval_batch_id,
                     call_id: approval_call_id,
                 } = &record.request.continuation
@@ -1310,9 +1310,9 @@ pub fn remote_mcp_call_runtime(
                 };
                 (*approval_batch_id == batch_id && approval_call_id == call_id).then_some(
                     match record.status {
-                        crate::ApprovalStatus::Approved => Some(true),
-                        crate::ApprovalStatus::Rejected => Some(false),
-                        crate::ApprovalStatus::Pending | crate::ApprovalStatus::Cancelled => None,
+                        crate::InteractionStatus::Accepted => Some(true),
+                        crate::InteractionStatus::Declined => Some(false),
+                        crate::InteractionStatus::Open | crate::InteractionStatus::Expired => None,
                     },
                 )
             })

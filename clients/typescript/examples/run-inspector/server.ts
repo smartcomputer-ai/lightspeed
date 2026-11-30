@@ -31,7 +31,7 @@ function signedIn(authorization: string | null | undefined): boolean {
 
 const allowedOperations = [
   "session/list", "session/read", "session/events/read", "session/runs/list", "session/runs/read",
-  "session/runs/cancel", "session/runs/approvals/decide", "blobs/read",
+  "session/runs/cancel", "session/interactions/respond", "blobs/read",
 ] as const;
 
 async function forward(request: Request): Promise<Response> {

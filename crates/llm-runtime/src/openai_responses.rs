@@ -5,7 +5,7 @@ mod streaming;
 
 use async_trait::async_trait;
 use harness::{
-    ApprovalContinuation, ApprovalSubject, BlobRef, CompactionPolicy, ContextCompactionRequest,
+    InteractionContinuation, InteractionSubject, BlobRef, CompactionPolicy, ContextCompactionRequest,
     ContextCompactionResult, ContextCompactionStatus, ContextCompactionTask, ContextEntry,
     ContextEntryInput, ContextEntryKind, ContextMessageRole, LlmFinish, LlmGenerationFacts,
     LlmGenerationRequest, LlmGenerationResult, LlmGenerationStatus, LlmRequest, LlmUsage,
@@ -1362,13 +1362,13 @@ async fn mcp_approval_request_context(
     Ok((
         entry,
         ObservedApprovalRequest {
-            subject: ApprovalSubject::McpToolCall {
+            subject: InteractionSubject::McpToolCall {
                 server_id: remote.server_id.clone(),
                 server_label,
                 tool_name,
                 arguments_ref,
             },
-            continuation: ApprovalContinuation::ProviderMcp {
+            continuation: InteractionContinuation::ProviderMcp {
                 provider_request_id,
             },
         },
@@ -2569,9 +2569,9 @@ mod tests {
                 approval_request_id: "mcpr_1".to_owned(),
                 approve: true,
             },
-            source: ContextEntrySource::ApprovalDecision {
+            source: ContextEntrySource::InteractionResponse {
                 run_id: RunId::new(1),
-                approval_id: harness::ApprovalId::try_new("approval_1").expect("approval id"),
+                interaction_id: harness::InteractionId::try_new("interaction_1").expect("interaction id"),
             },
             content: harness::ContentRef {
                 content_ref: response_ref,
@@ -3753,13 +3753,13 @@ mod tests {
         assert_eq!(result.facts.approval_requests.len(), 1);
         assert_eq!(
             result.facts.approval_requests[0].continuation,
-            ApprovalContinuation::ProviderMcp {
+            InteractionContinuation::ProviderMcp {
                 provider_request_id: "mcpr_1".to_owned()
             }
         );
         assert!(matches!(
             &result.facts.approval_requests[0].subject,
-            ApprovalSubject::McpToolCall {
+            InteractionSubject::McpToolCall {
                 server_id,
                 server_label,
                 tool_name,

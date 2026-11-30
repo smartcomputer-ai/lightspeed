@@ -215,7 +215,7 @@ pub fn command_rejection_to_api_error(rejection: &CommandRejection) -> api::Agen
     use harness::CommandRejectionKind as Kind;
     let kind = match rejection.kind {
         Kind::Invalid | Kind::ProviderCompatibility => api::AgentApiErrorKind::InvalidRequest,
-        Kind::RevisionConflict | Kind::Conflict | Kind::ApprovalAlreadyTerminal => {
+        Kind::RevisionConflict | Kind::Conflict | Kind::InteractionAlreadySettled => {
             api::AgentApiErrorKind::Conflict
         }
         Kind::Internal => api::AgentApiErrorKind::Internal,
@@ -793,7 +793,7 @@ pub enum ToolInvokeCallActivityResult {
     EnvironmentNotReady { environment_id: String },
     /// The runtime MCP call must receive a single-use run-owned decision
     /// before the worker performs any MCP wire I/O.
-    NeedsApproval { subject: harness::ApprovalSubject },
+    NeedsApproval { subject: harness::InteractionSubject },
 }
 
 /// Wait for the session's active environment to become reachable.

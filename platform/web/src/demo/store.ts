@@ -31,6 +31,8 @@ import type {
   BotView,
   ContextEntryView,
   DeploymentEnvironmentProviderView,
+  InteractionFieldView,
+  InteractionValue,
   RunFailureKindView,
   RunView,
   SessionEventView,
@@ -82,6 +84,17 @@ export interface DemoTurn {
     arguments: Record<string, unknown>;
     then: (approved: boolean) => DemoTurn;
   };
+  /// The reply is the agent's own message as an external agent commits it
+  /// (a Codex question states itself in its message before its form).
+  external?: true;
+  /// Asks a question that does not block once the turn lands: the run goes
+  /// on, and the question stays open after it ends. An accepted answer
+  /// steers the active run or starts a run, whose turn `answered` scripts.
+  question?: {
+    message: string;
+    fields: InteractionFieldView[];
+    answered?: (values: Record<string, InteractionValue>) => DemoTurn;
+  };
   /// Fails the run after this turn instead of completing it.
   fail?: { kind: RunFailureKindView; message: string };
   /// Runs once the run has finished, whichever way.
@@ -127,6 +140,8 @@ export interface SessionRecord {
   responder?: DemoResponder;
   /// Runs parked on an approval, each with what deciding it resumes.
   parked?: Map<string, (approved: boolean) => void>;
+  /// Open questions with a scripted reply to their answer, by interaction id.
+  questions?: Map<string, (values: Record<string, InteractionValue>) => DemoTurn>;
   /// The active run's next timed step: when it lands and how to move it
   /// sooner (see hurryRun).
   pendingStep?: { timer: ReturnType<typeof setTimeout>; dueAtMs: number; rearm: (delayMs: number) => void };

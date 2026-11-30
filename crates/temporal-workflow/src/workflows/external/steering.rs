@@ -8,6 +8,43 @@ pub(super) struct Pending {
     pub input: Vec<ContextEntryInput>,
     pub requested_by: Option<Attribution>,
     pub tokens: Vec<String>,
+    /// An interaction answer settles only when the agent acknowledges its input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) settlement: Option<ExternalEvent>,
+}
+
+impl Pending {
+    fn interaction_id(&self) -> Option<&str> {
+        match self.settlement.as_ref() {
+            Some(ExternalEvent::InteractionResponded { interaction_id, .. }) => {
+                Some(interaction_id)
+            }
+            _ => None,
+        }
+    }
+
+    fn can_coalesce_with(&self, retry: &Self) -> bool {
+        self.settlement.is_none() && retry.settlement.is_none() && self.input == retry.input
+    }
+
+    fn committed_events(self, steering_seq: u64) -> Vec<ExternalEvent> {
+        let run_id = self.run_id.as_u64();
+        let mut events = vec![
+            ExternalEvent::SteeringAccepted {
+                run_id,
+                input: self.input.clone(),
+                submission_id: self.submission_id,
+                requested_by: self.requested_by,
+            },
+            ExternalEvent::InputCommitted {
+                run_id,
+                steering_seq: Some(steering_seq),
+                input: self.input,
+            },
+        ];
+        events.extend(self.settlement);
+        events
+    }
 }
 
 /// JSON-RPC replies can arrive in either order. Keep the original run
@@ -24,6 +61,35 @@ pub(super) fn remaining_ms(s: &Snapshot, now_ms: u64) -> Option<u64> {
         .map(|end| end.deadline_ms.saturating_sub(now_ms))
 }
 
+pub(super) fn can_steer(s: &Snapshot, run_id: RunId) -> bool {
+    steering_rejection(s, run_id).is_none()
+}
+
+pub(super) fn interaction_in_flight(s: &Snapshot, interaction_id: &str) -> bool {
+    s.steers
+        .values()
+        .any(|pending| pending.interaction_id() == Some(interaction_id))
+}
+
+fn steering_rejection(s: &Snapshot, run_id: RunId) -> Option<api::AgentApiError> {
+    if s.ending.is_some()
+        || s.active_run() != Some(run_id.as_u64())
+        || !s.progress.prompted
+        || s.progress.cancel_at.is_some()
+    {
+        return Some(api::AgentApiError::rejected(
+            "this run is not accepting steering",
+        ));
+    }
+    if !s.driver.supports_steering() {
+        return Some(api::AgentApiError::new(
+            api::AgentApiErrorKind::SessionCapabilityUnavailable,
+            "the external agent does not support active-run steering",
+        ));
+    }
+    None
+}
+
 pub(super) async fn admit(
     ctx: &Context,
     args: &ExternalSessionArgs,
@@ -33,7 +99,7 @@ pub(super) async fn admit(
     if let Some(original) = s.steers.values_mut().find(|steer| {
         steer.run_id == pending.run_id && steer.submission_id == pending.submission_id
     }) {
-        if original.input == pending.input {
+        if original.can_coalesce_with(&pending) {
             original.tokens.extend(pending.tokens);
         } else {
             reject(s, pending, duplicate_error());
@@ -48,27 +114,8 @@ pub(super) async fn admit(
         );
         return Ok(());
     }
-    if s.ending.is_some()
-        || s.active_run() != Some(pending.run_id.as_u64())
-        || !s.progress.prompted
-        || s.progress.cancel_at.is_some()
-    {
-        reject(
-            s,
-            pending,
-            api::AgentApiError::rejected("this run is not accepting steering"),
-        );
-        return Ok(());
-    }
-    if !s.driver.supports_steering() {
-        reject(
-            s,
-            pending,
-            api::AgentApiError::new(
-                api::AgentApiErrorKind::SessionCapabilityUnavailable,
-                "the external agent does not support active-run steering",
-            ),
-        );
+    if let Some(error) = steering_rejection(s, pending.run_id) {
+        reject(s, pending, error);
         return Ok(());
     }
     // Validate the encoded command against the environment's byte limit before
@@ -92,7 +139,18 @@ pub(super) async fn admit(
         .await
     {
         Ok(crate::ExternalSteeringPreparation::Ready) => {}
-        Ok(crate::ExternalSteeringPreparation::AlreadyDelivered) => return Ok(()),
+        Ok(crate::ExternalSteeringPreparation::AlreadyDelivered) => {
+            if pending.settlement.is_some() {
+                // An interaction response and its steering commit together. A
+                // steering receipt alone cannot acknowledge this response.
+                reject(
+                    s,
+                    pending,
+                    api::AgentApiError::conflict("steering submission ID is already in use"),
+                );
+            }
+            return Ok(());
+        }
         Ok(crate::ExternalSteeringPreparation::Rejected(error)) => {
             reject(s, pending, error);
             return Ok(());
@@ -161,26 +219,7 @@ pub(super) async fn resolve(
         // The append is fenced on the current head, so the steering event takes
         // the next sequence, which is its steering id.
         let steering_seq = s.log.head.as_ref().map_or(1, |head| head.seq.as_u64() + 1);
-        let run_id = pending.run_id.as_u64();
-        append(
-            ctx,
-            args,
-            s,
-            vec![
-                ExternalEvent::SteeringAccepted {
-                    run_id,
-                    input: pending.input.clone(),
-                    submission_id: pending.submission_id,
-                    requested_by: pending.requested_by,
-                },
-                ExternalEvent::InputCommitted {
-                    run_id,
-                    steering_seq: Some(steering_seq),
-                    input: pending.input,
-                },
-            ],
-        )
-        .await?;
+        append(ctx, args, s, pending.committed_events(steering_seq)).await?;
     }
     if s.steers.is_empty()
         && let Some(end) = s.ending.take()
@@ -216,20 +255,93 @@ pub(super) fn terminal_or(s: &mut Snapshot, fallback: Terminal) -> Terminal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use harness::external::ExternalPendingInteraction;
+
+    fn pending() -> Pending {
+        Pending {
+            run_id: RunId::new(2),
+            submission_id: SubmissionId::new("message"),
+            input: vec![],
+            requested_by: None,
+            tokens: vec!["caller".into(), "retry".into()],
+            settlement: None,
+        }
+    }
+
+    fn answer() -> Pending {
+        Pending {
+            settlement: Some(ExternalEvent::InteractionResponded {
+                run_id: 1,
+                interaction_id: "interaction_1".into(),
+                action: harness::InteractionAction::Accept,
+                option_id: None,
+                values: Default::default(),
+                note: None,
+                responded_by: None,
+                delivered_to: Some(2),
+                correlation_token: Some("caller".into()),
+            }),
+            ..pending()
+        }
+    }
+
+    #[test]
+    fn an_acknowledged_answer_commits_steering_input_before_settling_its_origin() {
+        let answer = answer();
+        let settlement = answer.settlement.clone().unwrap();
+        let events = answer.committed_events(12);
+        assert!(matches!(
+            events.as_slice(),
+            [ExternalEvent::SteeringAccepted { run_id: 2, .. },
+             ExternalEvent::InputCommitted { run_id: 2, steering_seq: Some(12), .. },
+             actual] if actual == &settlement
+        ));
+        assert_eq!(pending().committed_events(12).len(), 2);
+    }
+
+    #[test]
+    fn an_answer_cannot_coalesce_with_another_pending_steer() {
+        let message = pending();
+        let answer = answer();
+        assert_eq!(message.submission_id, answer.submission_id);
+        assert_eq!(message.input, answer.input);
+        assert!(message.can_coalesce_with(&message));
+        assert!(!message.can_coalesce_with(&answer));
+        assert!(!answer.can_coalesce_with(&message));
+        assert!(!answer.can_coalesce_with(&answer));
+    }
+
+    #[test]
+    fn losing_an_unacknowledged_answer_leaves_its_interaction_open() {
+        let id = "interaction_1";
+        let mut snapshot = Snapshot {
+            steers: BTreeMap::from([(7, answer())]),
+            ..Default::default()
+        };
+        snapshot.log.pending_interactions.insert(
+            id.to_owned(),
+            ExternalPendingInteraction {
+                run_id: 1,
+                blocking: false,
+                fields: Vec::new(),
+            },
+        );
+        snapshot = serde_json::from_slice(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        assert!(interaction_in_flight(&snapshot, id));
+        interrupt(&mut snapshot);
+        assert!(!interaction_in_flight(&snapshot, id));
+        assert!(snapshot.log.pending_interactions.contains_key(id));
+        assert_eq!(snapshot.failures.len(), 2);
+        assert_eq!(
+            snapshot.failures[0].correlation_token.as_deref(),
+            Some("caller")
+        );
+    }
 
     #[test]
     fn losing_an_unacknowledged_steer_preserves_the_known_prompt_outcome() {
         let mut snapshot = Snapshot {
-            steers: BTreeMap::from([(
-                7,
-                Pending {
-                    run_id: RunId::new(2),
-                    submission_id: SubmissionId::new("message"),
-                    input: vec![],
-                    requested_by: None,
-                    tokens: vec!["caller".into(), "retry".into()],
-                },
-            )]),
+            steers: BTreeMap::from([(7, pending())]),
             ending: Some(Ending {
                 outcome: Terminal::Completed("end_turn".into()),
                 deadline_ms: 500,

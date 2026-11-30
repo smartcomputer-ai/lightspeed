@@ -172,7 +172,7 @@ fn should_follow_after(command: &ChatCommand) -> bool {
         ChatCommand::SubmitUserMessage { .. }
             | ChatCommand::SteerRun { .. }
             | ChatCommand::InterruptRun { .. }
-            | ChatCommand::DecideApproval { .. }
+            | ChatCommand::RespondInteraction { .. }
             | ChatCommand::ResumeSession
     )
 }
@@ -489,16 +489,29 @@ impl ChatTuiApp {
                 }
             }
             SlashCommand::Approve { approval_id } => {
-                self.send_chat_command(ChatCommand::DecideApproval {
-                    approval_id,
-                    decision: api::ApprovalDecisionKind::Approve,
+                self.send_chat_command(ChatCommand::RespondInteraction {
+                    interaction_id: approval_id,
+                    answer: None,
+                    action: api::InteractionAction::Accept,
+                    note: None,
+                });
+            }
+            SlashCommand::Answer {
+                interaction_id,
+                answer,
+            } => {
+                self.send_chat_command(ChatCommand::RespondInteraction {
+                    interaction_id,
+                    action: api::InteractionAction::Accept,
+                    answer: Some(answer),
                     note: None,
                 });
             }
             SlashCommand::Reject { approval_id, note } => {
-                self.send_chat_command(ChatCommand::DecideApproval {
-                    approval_id,
-                    decision: api::ApprovalDecisionKind::Reject,
+                self.send_chat_command(ChatCommand::RespondInteraction {
+                    interaction_id: approval_id,
+                    answer: None,
+                    action: api::InteractionAction::Decline,
                     note,
                 });
             }
@@ -624,8 +637,8 @@ fn status_allows_run_control(status: &str) -> bool {
             | "running tools"
             | "tools complete"
             | "tool result received"
-            | "waiting for approval"
-            | "approval resolved"
+            | "waiting for a response"
+            | "interaction settled"
             | "steering accepted"
             | "cancelling"
             | "paused"

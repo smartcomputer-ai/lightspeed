@@ -2714,13 +2714,14 @@ mod tests {
         assert!(replay[0].extra.is_empty());
         assert!(replay[0].refusal.is_none());
         let view = api_projection::CoreAgentProjector::new(&blobs)
-            .project_event_kind(&harness::CoreAgentEvent::Context(
-                harness::ContextEvent::EntriesApplied {
+            .project_event_kind_at(
+                &harness::CoreAgentEvent::Context(harness::ContextEvent::EntriesApplied {
                     retain_catalog_history: false,
                     base_revision: 0,
                     entries: vec![entry],
-                },
-            ))
+                }),
+                0,
+            )
             .await
             .unwrap();
         let view = serde_json::to_value(view).unwrap();

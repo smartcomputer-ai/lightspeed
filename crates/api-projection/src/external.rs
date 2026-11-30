@@ -30,10 +30,33 @@ fn id(number: u64) -> String {
     api_run_id(RunId::new(number))
 }
 
-fn subject(title: &str, options: &[ExternalInteractionOption]) -> ApprovalSubjectView {
-    ApprovalSubjectView::ExternalAgent {
-        title: title.into(),
-        options: options.iter().map(|o| o.name.clone()).collect(),
+/// An agent interaction as the API lists it: a permission is an approval
+/// with its option names, and a form is a question with fields.
+#[allow(clippy::too_many_arguments)]
+fn interaction_view(
+    run_id: u64,
+    interaction_id: String,
+    kind: harness::InteractionKind,
+    blocking: bool,
+    subject: String,
+    options: &[ExternalInteractionOption],
+    fields: &[harness::InteractionField],
+    requested_at_ms: u64,
+) -> InteractionView {
+    InteractionView {
+        interaction_id,
+        run_id: id(run_id),
+        kind: interaction_kind_to_api(kind),
+        blocking,
+        requested_at_ms,
+        subject: match kind {
+            harness::InteractionKind::Approval => InteractionSubjectView::ExternalAgent {
+                title: subject,
+                options: options.iter().map(|o| o.name.clone()).collect(),
+            },
+            harness::InteractionKind::Input => InteractionSubjectView::Question { message: subject },
+        },
+        fields: fields.iter().map(interaction_field_to_api).collect(),
     }
 }
 
@@ -457,36 +480,46 @@ pub(super) async fn project_entry(
         ExternalEvent::InteractionRequested {
             run_id,
             interaction_id,
-            subject: title,
+            kind,
+            blocking,
+            subject,
             options,
-        } => SessionEventKindView::ApprovalRequested {
+            fields,
+        } => SessionEventKindView::InteractionRequested {
             run_id: id(run_id),
-            approval_id: interaction_id,
-            subject: subject(&title, &options),
+            interaction: interaction_view(
+                run_id,
+                interaction_id,
+                kind,
+                blocking,
+                subject,
+                &options,
+                &fields,
+                entry.observed_at_ms,
+            ),
         },
         ExternalEvent::InteractionExpired {
             run_id,
             interaction_id,
-        } => SessionEventKindView::ApprovalCancelled {
+        } => SessionEventKindView::InteractionExpired {
             run_id: id(run_id),
-            approval_id: interaction_id,
+            interaction_id,
         },
-        ExternalEvent::InteractionDecided {
+        ExternalEvent::InteractionResponded {
             run_id,
             interaction_id,
-            decision,
+            action,
+            values,
             note,
-            decided_by,
+            responded_by,
             ..
-        } => SessionEventKindView::ApprovalDecided {
+        } => SessionEventKindView::InteractionResponded {
             run_id: id(run_id),
-            approval_id: interaction_id,
-            decision: match decision {
-                harness::ApprovalDecision::Approved => ApprovalDecisionKind::Approve,
-                harness::ApprovalDecision::Rejected => ApprovalDecisionKind::Reject,
-            },
+            interaction_id,
+            action: interaction_action_to_api(action),
+            values: interaction_values_to_api(&values),
             note,
-            decided_by: attribution(decided_by.as_ref()),
+            responded_by: attribution(responded_by.as_ref()),
         },
         ExternalEvent::InstanceStarted { instance_id } => {
             diagnostic(instance_id, ExternalAgentDiagnosticView::InstanceStarted)
@@ -563,7 +596,8 @@ pub struct ExternalRun {
     started_ms: Option<u64>,
     finished_ms: Option<u64>,
     pub status: ApiRunStatus,
-    pending: BTreeMap<String, PendingApprovalView>,
+    /// Open interactions this run raised, with whether each one blocks it.
+    pending: BTreeMap<String, (bool, InteractionView)>,
     failure: Option<api::RunFailureView>,
     output: Option<BlobRef>,
 }
@@ -631,24 +665,39 @@ pub fn external_runs(
             }
             ExternalEvent::InteractionRequested {
                 interaction_id,
-                subject: title,
+                kind,
+                blocking,
+                subject,
                 options,
+                fields,
                 ..
             } => {
                 run.pending.insert(
                     interaction_id.clone(),
-                    PendingApprovalView {
-                        approval_id: interaction_id,
-                        requested_at_ms: at,
-                        subject: subject(&title, &options),
-                    },
+                    (
+                        blocking,
+                        interaction_view(
+                            run_id,
+                            interaction_id,
+                            kind,
+                            blocking,
+                            subject,
+                            &options,
+                            &fields,
+                            at,
+                        ),
+                    ),
                 );
-                run.status = ApiRunStatus::Parked;
+                if blocking && run.status == ApiRunStatus::Running {
+                    run.status = ApiRunStatus::Parked;
+                }
             }
-            ExternalEvent::InteractionDecided { interaction_id, .. }
+            ExternalEvent::InteractionResponded { interaction_id, .. }
             | ExternalEvent::InteractionExpired { interaction_id, .. } => {
                 run.pending.remove(&interaction_id);
-                if run.pending.is_empty() && run.status == ApiRunStatus::Parked {
+                if run.status == ApiRunStatus::Parked
+                    && !run.pending.values().any(|(blocking, _)| *blocking)
+                {
                     run.status = ApiRunStatus::Running;
                 }
             }
@@ -661,13 +710,30 @@ pub fn external_runs(
         {
             run.end = Some(entry.position.seq);
             run.finished_ms = Some(at);
-            run.pending.clear();
+            // A non-blocking interaction stays open after its run ends.
+            run.pending.retain(|_, (blocking, _)| !*blocking);
         }
     }
     Ok(runs)
 }
 
 impl ExternalRun {
+    /// Open interactions this run raised, oldest first.
+    pub fn pending_interactions(&self) -> impl Iterator<Item = InteractionView> + '_ {
+        let mut views = self
+            .pending
+            .values()
+            .map(|(_, view)| view.clone())
+            .collect::<Vec<_>>();
+        views.sort_by_key(|view| {
+            view.interaction_id
+                .strip_prefix("interaction_")
+                .and_then(|number| number.parse::<u64>().ok())
+                .unwrap_or(u64::MAX)
+        });
+        views.into_iter()
+    }
+
     pub async fn summary(&self, blobs: &dyn BlobStore) -> Result<RunSummaryView, AgentApiError> {
         Ok(RunSummaryView {
             id: id(self.run_id),
@@ -679,7 +745,7 @@ impl ExternalRun {
                 .project_run_summary_source(Some(&self.source))
                 .await?,
             usage: None,
-            pending_approvals: self.pending.values().cloned().collect(),
+            pending_interactions: self.pending_interactions().collect(),
             failure: self.failure.clone(),
         })
     }
@@ -730,7 +796,7 @@ impl ExternalRun {
             entries,
             tool_batches: Vec::new(),
             usage: None,
-            pending_approvals: self.pending.values().cloned().collect(),
+            pending_interactions: self.pending_interactions().collect(),
             failure: self.failure.clone(),
             earlier_events_omitted,
         })
@@ -1015,6 +1081,67 @@ mod tests {
         let runs = external_runs(&[stored(1, &accepted), stored(3, &failed)]).unwrap();
         let failure = runs[&1].failure.as_ref().expect("failure");
         assert_eq!(failure.kind, RunFailureKindView::ConversationLost);
+    }
+
+    #[test]
+    fn only_a_blocking_interaction_parks_its_run_and_a_question_outlives_it() {
+        let request = |id: &str, kind, blocking| ExternalEvent::InteractionRequested {
+            run_id: 1,
+            interaction_id: id.into(),
+            kind,
+            blocking,
+            subject: "Which pattern?".into(),
+            options: vec![],
+            fields: vec![harness::InteractionField {
+                id: "pattern".into(),
+                title: None,
+                description: None,
+                required: false,
+                input: harness::InteractionFieldInput::Text { max_length: None },
+            }],
+        };
+        let events = [
+            ExternalEvent::RunAccepted {
+                run_id: 1,
+                submission_id: None,
+                source: RunSource::Input { input: vec![] },
+                requested_by: None,
+                notify_on_terminal: vec![],
+            },
+            ExternalEvent::RunStarted { run_id: 1 },
+            request("interaction_1", harness::InteractionKind::Input, false),
+        ];
+        let entries = events
+            .iter()
+            .enumerate()
+            .map(|(index, event)| stored(index as u64 + 1, event))
+            .collect::<Vec<_>>();
+        let runs = external_runs(&entries).unwrap();
+        assert_eq!(runs[&1].status, ApiRunStatus::Running, "a question holds nothing");
+
+        let permission = request("interaction_2", harness::InteractionKind::Approval, true);
+        let completed = ExternalEvent::RunCompleted {
+            run_id: 1,
+            output_ref: None,
+            stop_reason: "end_turn".into(),
+        };
+        let mut all = entries.clone();
+        all.push(stored(4, &permission));
+        let runs = external_runs(&all).unwrap();
+        assert_eq!(runs[&1].status, ApiRunStatus::Parked);
+        all.push(stored(5, &completed));
+        let runs = external_runs(&all).unwrap();
+        let open = runs[&1].pending_interactions().collect::<Vec<_>>();
+        assert_eq!(open.len(), 1, "the permission expired with its run");
+        assert_eq!(open[0].interaction_id, "interaction_1");
+        assert!(!open[0].blocking);
+        assert_eq!(
+            open[0].subject,
+            InteractionSubjectView::Question {
+                message: "Which pattern?".into()
+            }
+        );
+        assert_eq!(open[0].fields[0].id, "pattern");
     }
 
     #[tokio::test(flavor = "current_thread")]

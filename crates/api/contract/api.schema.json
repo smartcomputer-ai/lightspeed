@@ -496,172 +496,6 @@
       ],
       "type": "object"
     },
-    "ApprovalDecisionFailure": {
-      "properties": {
-        "kind": {
-          "$ref": "#/definitions/ApprovalDecisionFailureKind"
-        },
-        "message": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "kind",
-        "message"
-      ],
-      "type": "object"
-    },
-    "ApprovalDecisionFailureKind": {
-      "oneOf": [
-        {
-          "enum": [
-            "invalidId",
-            "unknown",
-            "foreignRun",
-            "alreadyDecided",
-            "cancelled",
-            "duplicate",
-            "invalidNote",
-            "rejected"
-          ],
-          "type": "string"
-        },
-        {
-          "const": "internal",
-          "description": "The decision's outcome could not be read, and the session may be failing.",
-          "type": "string"
-        }
-      ]
-    },
-    "ApprovalDecisionInput": {
-      "properties": {
-        "approvalId": {
-          "type": "string"
-        },
-        "decision": {
-          "$ref": "#/definitions/ApprovalDecisionKind"
-        },
-        "note": {
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "approvalId",
-        "decision"
-      ],
-      "type": "object"
-    },
-    "ApprovalDecisionKind": {
-      "enum": [
-        "approve",
-        "reject"
-      ],
-      "type": "string"
-    },
-    "ApprovalDecisionResult": {
-      "properties": {
-        "approvalId": {
-          "type": "string"
-        },
-        "failure": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/ApprovalDecisionFailure"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "status": {
-          "$ref": "#/definitions/ApprovalDecisionStatus"
-        }
-      },
-      "required": [
-        "approvalId",
-        "status"
-      ],
-      "type": "object"
-    },
-    "ApprovalDecisionStatus": {
-      "oneOf": [
-        {
-          "enum": [
-            "decided",
-            "failed"
-          ],
-          "type": "string"
-        },
-        {
-          "const": "pending",
-          "description": "The wait for this decision expired while the session may still be holding it.\nIt can still apply, or lose to another decision. Read the run to learn which.",
-          "type": "string"
-        }
-      ]
-    },
-    "ApprovalSubjectView": {
-      "oneOf": [
-        {
-          "description": "A permission requested by the environment's external harness.",
-          "properties": {
-            "kind": {
-              "const": "externalAgent",
-              "type": "string"
-            },
-            "options": {
-              "items": {
-                "type": "string"
-              },
-              "type": "array"
-            },
-            "title": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind",
-            "title",
-            "options"
-          ],
-          "type": "object"
-        },
-        {
-          "properties": {
-            "argumentsPreview": {
-              "type": "string"
-            },
-            "argumentsRef": {
-              "type": "string"
-            },
-            "kind": {
-              "const": "mcpToolCall",
-              "type": "string"
-            },
-            "serverId": {
-              "type": "string"
-            },
-            "serverLabel": {
-              "type": "string"
-            },
-            "toolName": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind",
-            "serverId",
-            "serverLabel",
-            "toolName",
-            "argumentsRef",
-            "argumentsPreview"
-          ],
-          "type": "object"
-        }
-      ]
-    },
     "AttachmentSourceView": {
       "description": "Descriptive source, independent of the attachment's immutable content identity.",
       "properties": {
@@ -4027,21 +3861,21 @@
         },
         {
           "properties": {
-            "approvalId": {
+            "interactionId": {
               "type": "string"
             },
             "runId": {
               "type": "string"
             },
             "type": {
-              "const": "approvalDecision",
+              "const": "interactionResponse",
               "type": "string"
             }
           },
           "required": [
             "type",
             "runId",
-            "approvalId"
+            "interactionId"
           ],
           "type": "object"
         },
@@ -9041,6 +8875,468 @@
         }
       ]
     },
+    "InteractionAction": {
+      "oneOf": [
+        {
+          "const": "accept",
+          "description": "Approve, or answer with `values`.",
+          "type": "string"
+        },
+        {
+          "const": "decline",
+          "description": "Reject, or dismiss the question.",
+          "type": "string"
+        }
+      ]
+    },
+    "InteractionChoiceView": {
+      "properties": {
+        "label": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "value"
+      ],
+      "type": "object"
+    },
+    "InteractionFieldInputView": {
+      "description": "The value a field takes: text is a string, a number a JSON number, a\nboolean a JSON boolean, and a choice the chosen option's value, or a list\nof values when `multiple` is set.",
+      "oneOf": [
+        {
+          "properties": {
+            "maxLength": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "integer": {
+              "type": "boolean"
+            },
+            "maximum": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "minimum": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "number",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "const": "boolean",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "allowOther": {
+              "description": "A value outside the options is accepted as the responder's own answer.",
+              "type": "boolean"
+            },
+            "multiple": {
+              "type": "boolean"
+            },
+            "options": {
+              "items": {
+                "$ref": "#/definitions/InteractionChoiceView"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "choice",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "options"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "InteractionFieldView": {
+      "description": "One value an accepted response supplies.",
+      "properties": {
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "input": {
+          "$ref": "#/definitions/InteractionFieldInputView"
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "input"
+      ],
+      "type": "object"
+    },
+    "InteractionKind": {
+      "oneOf": [
+        {
+          "const": "approval",
+          "description": "A decision that grants authority to act.",
+          "type": "string"
+        },
+        {
+          "const": "input",
+          "description": "Information the run asked for.",
+          "type": "string"
+        }
+      ]
+    },
+    "InteractionResponseFailure": {
+      "properties": {
+        "kind": {
+          "$ref": "#/definitions/InteractionResponseFailureKind"
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "message"
+      ],
+      "type": "object"
+    },
+    "InteractionResponseFailureKind": {
+      "oneOf": [
+        {
+          "enum": [
+            "invalidId",
+            "unknown",
+            "duplicate",
+            "invalidNote",
+            "rejected"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "alreadySettled",
+          "description": "Another response settled it first.",
+          "type": "string"
+        },
+        {
+          "const": "expired",
+          "description": "It ended without a response, as when its run ended.",
+          "type": "string"
+        },
+        {
+          "const": "invalidValues",
+          "description": "The values do not answer the requested fields.",
+          "type": "string"
+        },
+        {
+          "const": "internal",
+          "description": "The response's outcome could not be read, and the session may be failing.",
+          "type": "string"
+        }
+      ]
+    },
+    "InteractionResponseInput": {
+      "properties": {
+        "action": {
+          "$ref": "#/definitions/InteractionAction"
+        },
+        "interactionId": {
+          "type": "string"
+        },
+        "note": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "values": {
+          "additionalProperties": {
+            "$ref": "#/definitions/InteractionValue"
+          },
+          "description": "Answers keyed by field id. Required with `accept` for each required\nfield; a decline carries none.",
+          "type": "object"
+        }
+      },
+      "required": [
+        "interactionId",
+        "action"
+      ],
+      "type": "object"
+    },
+    "InteractionResponseResult": {
+      "properties": {
+        "deliveredTo": {
+          "description": "The run that received a non-blocking response as input: the active run\nit steered, or the run it started.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "failure": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/InteractionResponseFailure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "interactionId": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/definitions/InteractionResponseStatus"
+        }
+      },
+      "required": [
+        "interactionId",
+        "status"
+      ],
+      "type": "object"
+    },
+    "InteractionResponseStatus": {
+      "oneOf": [
+        {
+          "enum": [
+            "responded",
+            "failed"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "pending",
+          "description": "The wait for this response expired while the session may still be holding it.\nIt can still apply, or lose to another response. Read the session to learn which.",
+          "type": "string"
+        }
+      ]
+    },
+    "InteractionSubjectView": {
+      "oneOf": [
+        {
+          "description": "A permission requested by the environment's external harness.",
+          "properties": {
+            "kind": {
+              "const": "externalAgent",
+              "type": "string"
+            },
+            "options": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "title": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "title",
+            "options"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "argumentsPreview": {
+              "type": "string"
+            },
+            "argumentsRef": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "mcpToolCall",
+              "type": "string"
+            },
+            "serverId": {
+              "type": "string"
+            },
+            "serverLabel": {
+              "type": "string"
+            },
+            "toolName": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "serverId",
+            "serverLabel",
+            "toolName",
+            "argumentsRef",
+            "argumentsPreview"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A question from the agent. Its fields say what an answer supplies.",
+          "properties": {
+            "kind": {
+              "const": "question",
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "message"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "InteractionValue": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "number"
+        },
+        {
+          "type": "string"
+        },
+        {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      ],
+      "description": "One value of a response: a string, number, boolean, or list of strings,\nas the field's input type requires."
+    },
+    "InteractionView": {
+      "description": "A request a run raised for a response from outside the run. An approval\nasks for a decision that grants authority; an input request asks for\ninformation. A blocking interaction holds its run and expires with it. A\nnon-blocking one stays open after its run ends; an accepted response then\nreaches the session as input. Anyone allowed to control the session can\nrespond, whether a person, a program or another agent.",
+      "properties": {
+        "blocking": {
+          "type": "boolean"
+        },
+        "fields": {
+          "description": "What an accepted response supplies, keyed by field id in `values`.\nEmpty for a plain decision.",
+          "items": {
+            "$ref": "#/definitions/InteractionFieldView"
+          },
+          "type": "array"
+        },
+        "interactionId": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/definitions/InteractionKind"
+        },
+        "requestedAtMs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "runId": {
+          "description": "The run that raised it.",
+          "type": "string"
+        },
+        "subject": {
+          "$ref": "#/definitions/InteractionSubjectView"
+        }
+      },
+      "required": [
+        "interactionId",
+        "runId",
+        "kind",
+        "blocking",
+        "requestedAtMs",
+        "subject"
+      ],
+      "type": "object"
+    },
+    "InteractionsRespondParams": {
+      "properties": {
+        "responses": {
+          "items": {
+            "$ref": "#/definitions/InteractionResponseInput"
+          },
+          "type": "array"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId",
+        "responses"
+      ],
+      "type": "object"
+    },
+    "InteractionsRespondResponse": {
+      "properties": {
+        "results": {
+          "items": {
+            "$ref": "#/definitions/InteractionResponseResult"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "results"
+      ],
+      "type": "object"
+    },
     "LimitsConfig": {
       "additionalProperties": false,
       "description": "Limits applied to every run of the session unless the run sets its own.",
@@ -10388,27 +10684,6 @@
       ],
       "type": "object"
     },
-    "PendingApprovalView": {
-      "properties": {
-        "approvalId": {
-          "type": "string"
-        },
-        "requestedAtMs": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "subject": {
-          "$ref": "#/definitions/ApprovalSubjectView"
-        }
-      },
-      "required": [
-        "approvalId",
-        "requestedAtMs",
-        "subject"
-      ],
-      "type": "object"
-    },
     "PollCursorSpec": {
       "description": "Dedupe discipline of a poll: an id set for unordered feeds, a watermark\nfor ordered ones.",
       "oneOf": [
@@ -11076,46 +11351,6 @@
         }
       ]
     },
-    "RunApprovalsDecideParams": {
-      "properties": {
-        "decisions": {
-          "items": {
-            "$ref": "#/definitions/ApprovalDecisionInput"
-          },
-          "type": "array"
-        },
-        "runId": {
-          "type": "string"
-        },
-        "sessionId": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "sessionId",
-        "runId",
-        "decisions"
-      ],
-      "type": "object"
-    },
-    "RunApprovalsDecideResponse": {
-      "properties": {
-        "results": {
-          "items": {
-            "$ref": "#/definitions/ApprovalDecisionResult"
-          },
-          "type": "array"
-        },
-        "run": {
-          "$ref": "#/definitions/RunSummaryView"
-        }
-      },
-      "required": [
-        "results",
-        "run"
-      ],
-      "type": "object"
-    },
     "RunCancelParams": {
       "properties": {
         "runId": {
@@ -11535,9 +11770,10 @@
         "id": {
           "type": "string"
         },
-        "pendingApprovals": {
+        "pendingInteractions": {
+          "description": "Open interactions this run raised. A blocking one holds the run; a\nnon-blocking one may stay open after the run ends.",
           "items": {
-            "$ref": "#/definitions/PendingApprovalView"
+            "$ref": "#/definitions/InteractionView"
           },
           "type": "array"
         },
@@ -11641,9 +11877,10 @@
             "null"
           ]
         },
-        "pendingApprovals": {
+        "pendingInteractions": {
+          "description": "Open interactions this run raised. A blocking one holds the run; a\nnon-blocking one may stay open after the run ends.",
           "items": {
-            "$ref": "#/definitions/PendingApprovalView"
+            "$ref": "#/definitions/InteractionView"
           },
           "type": "array"
         },
@@ -11763,7 +12000,7 @@
         },
         {
           "const": "waiting",
-          "description": "The active run is parked on approvals: it needs a person.",
+          "description": "The active run is parked on blocking interactions: it needs a response.",
           "type": "string"
         }
       ]
@@ -12900,36 +13137,34 @@
           "type": "object"
         },
         {
+          "description": "The run raised an interaction. `interaction` is as it appears in\n`pendingInteractions`.",
           "properties": {
-            "approvalId": {
-              "type": "string"
+            "interaction": {
+              "$ref": "#/definitions/InteractionView"
             },
             "runId": {
               "type": "string"
             },
-            "subject": {
-              "$ref": "#/definitions/ApprovalSubjectView"
-            },
             "type": {
-              "const": "approvalRequested",
+              "const": "interactionRequested",
               "type": "string"
             }
           },
           "required": [
             "type",
             "runId",
-            "approvalId",
-            "subject"
+            "interaction"
           ],
           "type": "object"
         },
         {
+          "description": "The run waits on its blocking interactions.",
           "properties": {
             "runId": {
               "type": "string"
             },
             "type": {
-              "const": "approvalRunParked",
+              "const": "interactionRunParked",
               "type": "string"
             }
           },
@@ -12940,13 +13175,13 @@
           "type": "object"
         },
         {
-          "description": "No approval remains and no batch holds the run parked, so it is working\nagain even if no other event follows for a while.",
+          "description": "No blocking interaction remains and no batch holds the run parked, so it\nis working again even if no other event follows for a while.",
           "properties": {
             "runId": {
               "type": "string"
             },
             "type": {
-              "const": "approvalRunUnparked",
+              "const": "interactionRunUnparked",
               "type": "string"
             }
           },
@@ -12957,11 +13192,21 @@
           "type": "object"
         },
         {
+          "description": "`run_id` is the run that raised the interaction, which for a\nnon-blocking interaction may have ended.",
           "properties": {
-            "approvalId": {
+            "action": {
+              "$ref": "#/definitions/InteractionAction"
+            },
+            "interactionId": {
               "type": "string"
             },
-            "decidedBy": {
+            "note": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "respondedBy": {
               "anyOf": [
                 {
                   "$ref": "#/definitions/Attribution"
@@ -12971,48 +13216,46 @@
                 }
               ]
             },
-            "decision": {
-              "$ref": "#/definitions/ApprovalDecisionKind"
-            },
-            "note": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
             "runId": {
               "type": "string"
             },
             "type": {
-              "const": "approvalDecided",
+              "const": "interactionResponded",
               "type": "string"
+            },
+            "values": {
+              "additionalProperties": {
+                "$ref": "#/definitions/InteractionValue"
+              },
+              "type": "object"
             }
           },
           "required": [
             "type",
             "runId",
-            "approvalId",
-            "decision"
+            "interactionId",
+            "action"
           ],
           "type": "object"
         },
         {
+          "description": "The interaction ended without a response, as when its run ended.",
           "properties": {
-            "approvalId": {
+            "interactionId": {
               "type": "string"
             },
             "runId": {
               "type": "string"
             },
             "type": {
-              "const": "approvalCancelled",
+              "const": "interactionExpired",
               "type": "string"
             }
           },
           "required": [
             "type",
             "runId",
-            "approvalId"
+            "interactionId"
           ],
           "type": "object"
         },
@@ -15322,7 +15565,7 @@
               "$ref": "#/definitions/SessionActivity"
             }
           ],
-          "description": "What the session is doing now: idle, working on a run, or waiting for\nan approval."
+          "description": "What the session is doing now: idle, working on a run, or waiting for\na response to a blocking interaction."
         },
         "activityPhase": {
           "description": "Open vocabulary: awaiting while a run is parked on promises. Approval waiting remains in activity.",
@@ -15547,7 +15790,7 @@
               "$ref": "#/definitions/SessionActivity"
             }
           ],
-          "description": "What the session is doing now: idle, working on a run, or waiting for\nan approval. Lists carry the same value."
+          "description": "What the session is doing now: idle, working on a run, or waiting for\na response to a blocking interaction. Lists carry the same value."
         },
         "closedAtMs": {
           "format": "uint64",
@@ -15660,6 +15903,13 @@
             }
           ],
           "description": "Sub-agent lineage; absent for root sessions."
+        },
+        "pendingInteractions": {
+          "description": "Every open interaction of the session, oldest first: the blocking ones\nholding the active run and the non-blocking ones still awaiting an\nanswer. Answer them with `session/interactions/respond`.",
+          "items": {
+            "$ref": "#/definitions/InteractionView"
+          },
+          "type": "array"
         },
         "retention": {
           "$ref": "#/definitions/SessionRetentionView"

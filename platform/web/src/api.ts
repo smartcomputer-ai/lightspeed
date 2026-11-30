@@ -9,6 +9,8 @@ import type {
   SessionExecutionFailureView,
   ContextEntryView,
   ContextCompactionView,
+  InteractionView,
+  InteractionsRespondResponse,
   RunSummaryView,
   RunStatus,
   EnvironmentCredentialSourceView,
@@ -469,7 +471,8 @@ export interface SessionView {
   externalCwd?: WireSessionView["externalCwd"];
   supportsSteering?: boolean;
   access: ResourceAccessSummary;
-  /// What the session is doing now: idle, working, or waiting for approval.
+  /// What the session is doing now: idle, working, or waiting on a blocking
+  /// interaction.
   activity: SessionActivity;
   id: string;
   displayName?: string | null;
@@ -492,6 +495,9 @@ export interface SessionView {
   /// state; the event tail is the live, incremental transcript view.
   runs?: SessionRunView[];
   activeRun?: SessionRunView | null;
+  /// Every open interaction of the session, oldest first, including
+  /// non-blocking questions whose run has ended.
+  pendingInteractions?: InteractionView[];
 }
 
 export type SessionRunView = RunSummaryView;
@@ -546,14 +552,9 @@ export interface SessionRunCancelled {
   run: { id: string; status: SessionRunStatus; startedAtMs?: number | null };
 }
 
-export interface SessionRunApprovalsDecided {
-  results: Array<{
-    approvalId: string;
-    status: "decided" | "failed" | "pending";
-    failure?: { kind: string; message: string };
-  }>;
-  run: SessionRunView;
-}
+/// POST …/interactions/respond — one result per response, in order. A
+/// non-blocking answer names the run it reached in `deliveredTo`.
+export type SessionInteractionsResponded = InteractionsRespondResponse;
 
 /// Engine workspace view, straight from `vfs/workspaces/list`.
 export interface WorkspaceRow {

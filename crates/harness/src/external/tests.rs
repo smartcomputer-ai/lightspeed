@@ -32,7 +32,10 @@ fn permission(id: &str) -> ExternalEvent {
     ExternalEvent::InteractionRequested {
         run_id: 1,
         interaction_id: id.into(),
+        kind: crate::InteractionKind::Approval,
+        blocking: true,
         subject: "tool".into(),
+        fields: vec![],
         options: vec![ExternalInteractionOption {
             option_id: "once".into(),
             name: "Allow once".into(),
@@ -265,13 +268,16 @@ async fn catalog_replays_pending_interactions_queued_cancellation_and_interrupte
         ExternalEvent::RunStarted { run_id: 1 },
         permission("first"),
         permission("second"),
-        ExternalEvent::InteractionDecided {
+        ExternalEvent::InteractionResponded {
             run_id: 1,
             interaction_id: "first".into(),
+            action: crate::InteractionAction::Accept,
             option_id: Some("once".into()),
-            decision: crate::ApprovalDecision::Approved,
+            values: Default::default(),
             note: None,
-            decided_by: None,
+            responded_by: None,
+            delivered_to: None,
+            correlation_token: None,
         },
         accept(2),
         ExternalEvent::RunCancelled { run_id: 2 },

@@ -4,6 +4,8 @@
 
 #[path = "support/follow.rs"]
 mod follow;
+#[path = "external_sessions_live/interactions.rs"]
+mod interactions;
 #[path = "external_sessions_live/process_loss.rs"]
 mod process_loss;
 #[path = "external_sessions_live/reconnect.rs"]
@@ -373,7 +375,7 @@ async fn open_session(
     ensure!(
         view.engine == api::SessionEngine::External
             && view.external_agent_id.as_deref() == Some(agent.agent_id.as_str())
-            && view.external_cwd.is_none()
+            && view.external_cwd.as_deref().map(std::path::Path::new) == Some(ctx.work.as_path())
             && view.active_environment_id.as_deref() == Some(ctx.environment.as_str()),
         "session/read did not identify the external agent and environment: {view:?}"
     );
@@ -577,8 +579,8 @@ async fn decide_or_cancel(
                     })
                     .await?
                     .run;
-                if let Some(approval) = read.pending_approvals.first() {
-                    break anyhow::Ok(approval.approval_id.clone());
+                if let Some(approval) = read.pending_interactions.first() {
+                    break anyhow::Ok(approval.interaction_id.clone());
                 }
                 ensure!(
                     !matches!(
@@ -603,19 +605,19 @@ async fn decide_or_cancel(
             api::RunStatus::Cancelled
         } else {
             let answer = api
-                .decide_run_approvals(api::RunApprovalsDecideParams {
+                .respond_interactions(api::InteractionsRespondParams {
                     session_id: id.to_string(),
-                    run_id: run.id.clone(),
-                    decisions: vec![api::ApprovalDecisionInput {
-                        approval_id: approval,
-                        decision: api::ApprovalDecisionKind::Approve,
+                    responses: vec![api::InteractionResponseInput {
+                        interaction_id: approval,
+                        values: Default::default(),
+                        action: api::InteractionAction::Accept,
                         note: None,
                     }],
                 })
                 .await?;
             ensure!(
                 answer.results.len() == 1
-                    && answer.results[0].status == api::ApprovalDecisionStatus::Decided,
+                    && answer.results[0].status == api::InteractionResponseStatus::Responded,
                 "permission result {:?}",
                 answer.results
             );
@@ -629,7 +631,7 @@ async fn decide_or_cancel(
             terminal.failure
         );
         ensure!(
-            terminal.pending_approvals.is_empty(),
+            terminal.pending_interactions.is_empty(),
             "approval remained pending"
         );
         let events = history(api, id).await?;

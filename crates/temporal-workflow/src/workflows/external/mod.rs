@@ -93,6 +93,32 @@ struct PendingPermission {
     allow_once: Option<String>,
     reject_once: Option<String>,
 }
+/// The agent's request for a blocking interaction. Detached forms use the
+/// session log and ordinary run inputs to receive their answers.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+enum PendingInteraction {
+    Permission(PendingPermission),
+    Form {
+        request_id: AcpRequestId,
+        fields: Vec<harness::InteractionField>,
+        /// Choice fields whose own answer goes to a separate note field of the
+        /// agent's form, keyed by the choice field.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        notes: BTreeMap<String, FormNote>,
+    },
+}
+
+/// A choice the agent pairs with a free-form note field. Lightspeed shows it as
+/// one choice that accepts an own answer; the answer goes back in the agent's
+/// shape.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct FormNote {
+    field: String,
+    /// The option that stands for "a different answer", when the agent offers one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    other_option: Option<String>,
+}
+
 impl From<AcpPermission> for PendingPermission {
     fn from(permission: AcpPermission) -> Self {
         Self {
@@ -119,7 +145,7 @@ pub(crate) struct Snapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     semantic: Option<SemanticRun>,
     progress: RunProgress,
-    permissions: BTreeMap<String, PendingPermission>,
+    interactions: BTreeMap<String, PendingInteraction>,
     steers: BTreeMap<u64, steering::Pending>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ending: Option<steering::Ending>,
@@ -317,7 +343,7 @@ impl ExternalSessionWorkflow {
                 })
                 .collect(),
             pending_tool_batch_unparks: 0,
-            active_waits: s.permissions.len(),
+            active_waits: s.interactions.len(),
             pending_emissions: 0,
             active_run: s.log.active.as_ref().map(|r| AgentActiveRunSummary {
                 run_id: r.id,

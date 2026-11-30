@@ -453,7 +453,7 @@ impl ToolInvocationBatchResult {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeMcpApprovalRequest {
     pub call_id: ToolCallId,
-    pub subject: crate::ApprovalSubject,
+    pub subject: crate::InteractionSubject,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

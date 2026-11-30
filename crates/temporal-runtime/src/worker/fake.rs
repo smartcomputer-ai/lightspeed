@@ -201,13 +201,13 @@ impl FakeLlm {
 
     fn refused_result(request: &LlmGenerationRequest) -> LlmGenerationResult {
         let approval = harness::ObservedApprovalRequest {
-            subject: harness::ApprovalSubject::McpToolCall {
+            subject: harness::InteractionSubject::McpToolCall {
                 server_id: "fake".to_owned(),
                 server_label: "fake".to_owned(),
                 tool_name: "fake".to_owned(),
                 arguments_ref: harness::BlobRef::from_bytes(b"{}"),
             },
-            continuation: harness::ApprovalContinuation::ProviderMcp {
+            continuation: harness::InteractionContinuation::ProviderMcp {
                 provider_request_id: "mcpr_fake".to_owned(),
             },
         };

@@ -8,11 +8,11 @@ mod support;
 use std::{collections::BTreeSet, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 
 use api::{
-    AgentApiService, ApprovalDecisionInput, ApprovalDecisionKind, ApprovalDecisionStatus,
+    AgentApiService, InteractionResponseInput, InteractionAction, InteractionResponseStatus,
     FeaturesConfig, InputItem, McpServerAttachment, McpServerDeleteParams, McpServerInput,
     McpServerListParams, McpServerPutParams, McpServerReadParams, McpServerStatus,
     McpServerToolsDiscoverParams, McpServerToolsDiscoverResponse, RemoteMcpApprovalPolicy,
-    RemoteMcpExecution, RemoteMcpExposure, RunApprovalsDecideParams, RunStartParams,
+    RemoteMcpExecution, RemoteMcpExposure, InteractionsRespondParams, RunStartParams,
     RunStartSource, SessionConfig, SessionConfigPutParams, SessionEventsReadParams,
     SessionReadParams, SessionStartParams, TimersFeature,
 };
@@ -26,7 +26,7 @@ use axum::{
     routing::post,
 };
 use harness::{
-    ApprovalContinuation, ApprovalSubject, ContextEntryInput, ContextEntryKind, ContextMessageRole,
+    InteractionContinuation, InteractionSubject, ContextEntryInput, ContextEntryKind, ContextMessageRole,
     CoreAgentIoError, CoreAgentLlm, CoreAgentTools, LlmFinish, LlmGenerationFacts,
     LlmGenerationRequest, LlmGenerationResult, LlmGenerationStatus, ObservedApprovalRequest,
     ObservedToolCall, SessionId, ToolCallId, ToolKind, ToolName, storage::BlobStore,
@@ -572,7 +572,7 @@ async fn run_matrix_client(
         .await?;
     let pending = wait_for_pending_approval(&api, &session_id, &started.run.id).await?;
     match &pending.subject {
-        api::ApprovalSubjectView::McpToolCall {
+        api::InteractionSubjectView::McpToolCall {
             server_id,
             tool_name,
             ..
@@ -582,12 +582,12 @@ async fn run_matrix_client(
         }
         subject => anyhow::bail!("expected an MCP tool approval, got {subject:?}"),
     }
-    api.decide_run_approvals(RunApprovalsDecideParams {
+    api.respond_interactions(InteractionsRespondParams {
         session_id: session_id.as_str().to_owned(),
-        run_id: started.run.id.clone(),
-        decisions: vec![ApprovalDecisionInput {
-            approval_id: pending.approval_id,
-            decision: ApprovalDecisionKind::Approve,
+        responses: vec![InteractionResponseInput {
+            interaction_id: pending.interaction_id,
+            action: InteractionAction::Accept,
+            values: Default::default(),
             note: Some("MCP matrix approval".to_owned()),
         }],
     })
@@ -699,7 +699,7 @@ async fn wait_for_pending_approval(
     api: &GatewayAgentApi,
     session_id: &SessionId,
     run_id: &str,
-) -> anyhow::Result<api::PendingApprovalView> {
+) -> anyhow::Result<api::InteractionView> {
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let session = api
@@ -710,7 +710,7 @@ async fn wait_for_pending_approval(
                 .await?
                 .session;
             if let Some(run) = session.runs.iter().find(|run| run.id == run_id) {
-                if let Some(approval) = run.pending_approvals.first() {
+                if let Some(approval) = run.pending_interactions.first() {
                     return Ok(approval.clone());
                 }
                 if matches!(
@@ -2090,7 +2090,7 @@ impl CoreAgentLlm for ApprovalScriptedLlm {
                     return None;
                 };
                 match &entry.source {
-                    harness::ContextEntrySource::ApprovalDecision { run_id, .. }
+                    harness::ContextEntrySource::InteractionResponse { run_id, .. }
                         if *run_id == request.run_id =>
                     {
                         Some(approve)
@@ -2189,13 +2189,13 @@ impl CoreAgentLlm for ApprovalScriptedLlm {
                 usage: None,
                 tool_calls: Vec::new(),
                 approval_requests: vec![ObservedApprovalRequest {
-                    subject: ApprovalSubject::McpToolCall {
+                    subject: InteractionSubject::McpToolCall {
                         server_id: "approval-test".to_owned(),
                         server_label: "approval-test".to_owned(),
                         tool_name: "send".to_owned(),
                         arguments_ref,
                     },
-                    continuation: ApprovalContinuation::ProviderMcp {
+                    continuation: InteractionContinuation::ProviderMcp {
                         provider_request_id,
                     },
                 }],
@@ -2235,7 +2235,7 @@ async fn run_approval_live_client(
     })
     .await?;
 
-    for (index, decision) in [ApprovalDecisionKind::Approve, ApprovalDecisionKind::Reject]
+    for (index, decision) in [InteractionAction::Accept, InteractionAction::Decline]
         .into_iter()
         .enumerate()
     {
@@ -2256,29 +2256,29 @@ async fn run_approval_live_client(
             .await?;
         let pending =
             wait_for_temporal_pending_approval(&api, &session_id, &started.run.id).await?;
-        assert_eq!(pending.approval_id, format!("approval_{}", index + 1));
+        assert_eq!(pending.interaction_id, format!("interaction_{}", index + 1));
         let decided = api
-            .decide_run_approvals(RunApprovalsDecideParams {
+            .respond_interactions(InteractionsRespondParams {
                 session_id: session_id.as_str().to_owned(),
-                run_id: started.run.id.clone(),
-                decisions: vec![ApprovalDecisionInput {
-                    approval_id: pending.approval_id,
-                    decision,
-                    note: (decision == ApprovalDecisionKind::Reject)
+                responses: vec![InteractionResponseInput {
+                    interaction_id: pending.interaction_id,
+                    action: decision,
+                    values: Default::default(),
+                    note: (decision == InteractionAction::Decline)
                         .then(|| "operator declined this call".to_owned()),
                 }],
             })
             .await?;
         assert_eq!(decided.results.len(), 1);
-        assert_eq!(decided.results[0].status, ApprovalDecisionStatus::Decided);
+        assert_eq!(decided.results[0].status, InteractionResponseStatus::Responded);
 
         let terminal = wait_for_terminal_run(&api, &session_id, &started.run.id).await?;
         let output = final_assistant_text(&terminal).expect("approval continuation output");
         assert!(output.contains(match decision {
-            ApprovalDecisionKind::Approve => "approve=true",
-            ApprovalDecisionKind::Reject => "approve=false",
+            InteractionAction::Accept => "approve=true",
+            InteractionAction::Decline => "approve=false",
         }));
-        assert!(terminal.pending_approvals.is_empty());
+        assert!(terminal.pending_interactions.is_empty());
     }
 
     let events = api
@@ -2297,7 +2297,7 @@ async fn run_approval_live_client(
         .filter(|event| {
             matches!(
                 event.kind,
-                api::SessionEventKindView::ApprovalDecided { .. }
+                api::SessionEventKindView::InteractionResponded { .. }
             )
         })
         .count();
@@ -2309,7 +2309,7 @@ async fn wait_for_temporal_pending_approval(
     api: &GatewayAgentApi,
     session_id: &SessionId,
     run_id: &str,
-) -> anyhow::Result<api::PendingApprovalView> {
+) -> anyhow::Result<api::InteractionView> {
     let mut pending = wait_for_temporal_pending_approvals(api, session_id, run_id).await?;
     Ok(pending.remove(0))
 }
@@ -2318,7 +2318,7 @@ async fn wait_for_temporal_pending_approvals(
     api: &GatewayAgentApi,
     session_id: &SessionId,
     run_id: &str,
-) -> anyhow::Result<Vec<api::PendingApprovalView>> {
+) -> anyhow::Result<Vec<api::InteractionView>> {
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let session = api
@@ -2330,9 +2330,9 @@ async fn wait_for_temporal_pending_approvals(
                 .session;
             if let Some(run) = session.runs.iter().find(|run| run.id == run_id)
                 && run.status == api::RunStatus::Parked
-                && !run.pending_approvals.is_empty()
+                && !run.pending_interactions.is_empty()
             {
-                return Ok(run.pending_approvals.clone());
+                return Ok(run.pending_interactions.clone());
             }
             if let Some(run) = session.runs.iter().find(|run| run.id == run_id)
                 && matches!(
@@ -2439,7 +2439,7 @@ async fn run_runtime_mcp_live_client(
         .await?;
     let pending = wait_for_temporal_pending_approval(&api, &session_id, &started.run.id).await?;
     match &pending.subject {
-        api::ApprovalSubjectView::McpToolCall {
+        api::InteractionSubjectView::McpToolCall {
             server_id: actual_server,
             tool_name,
             ..
@@ -2449,12 +2449,12 @@ async fn run_runtime_mcp_live_client(
         }
         subject => anyhow::bail!("expected an MCP tool approval, got {subject:?}"),
     }
-    api.decide_run_approvals(RunApprovalsDecideParams {
+    api.respond_interactions(InteractionsRespondParams {
         session_id: session_id.as_str().to_owned(),
-        run_id: started.run.id.clone(),
-        decisions: vec![ApprovalDecisionInput {
-            approval_id: pending.approval_id,
-            decision: ApprovalDecisionKind::Approve,
+        responses: vec![InteractionResponseInput {
+            interaction_id: pending.interaction_id,
+            action: InteractionAction::Accept,
+            values: Default::default(),
             note: None,
         }],
     })
@@ -3130,7 +3130,7 @@ async fn run_mixed_batch_live_client(
     assert_eq!(pending.len(), 2, "{pending:?}");
     for approval in &pending {
         match &approval.subject {
-            api::ApprovalSubjectView::McpToolCall {
+            api::InteractionSubjectView::McpToolCall {
                 server_id: actual_server,
                 tool_name,
                 ..
@@ -3141,14 +3141,14 @@ async fn run_mixed_batch_live_client(
             subject => anyhow::bail!("expected an MCP tool approval, got {subject:?}"),
         }
     }
-    api.decide_run_approvals(RunApprovalsDecideParams {
+    api.respond_interactions(InteractionsRespondParams {
         session_id: session_id.as_str().to_owned(),
-        run_id: started.run.id.clone(),
-        decisions: pending
+        responses: pending
             .into_iter()
-            .map(|approval| ApprovalDecisionInput {
-                approval_id: approval.approval_id,
-                decision: ApprovalDecisionKind::Approve,
+            .map(|approval| InteractionResponseInput {
+                interaction_id: approval.interaction_id,
+                action: InteractionAction::Accept,
+                values: Default::default(),
                 note: None,
             })
             .collect(),
@@ -3187,7 +3187,7 @@ async fn run_mixed_batch_live_client(
         !output.contains("unknown tool") && !output.contains("requires batch-unit execution"),
         "a call fell through to the wrong runtime: {output}"
     );
-    assert!(terminal.pending_approvals.is_empty());
+    assert!(terminal.pending_interactions.is_empty());
 
     api.delete_mcp_server(McpServerDeleteParams { server_id })
         .await?;

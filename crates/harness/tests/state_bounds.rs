@@ -491,13 +491,13 @@ fn provider_approvals_across_many_turns_leave_only_what_is_waited_on() {
         let provider_request_id = format!("mcpr_{turn}");
         let mut facts = facts(LlmFinish::Stop);
         facts.approval_requests = vec![ObservedApprovalRequest {
-            subject: ApprovalSubject::McpToolCall {
+            subject: InteractionSubject::McpToolCall {
                 server_id: "mail".to_owned(),
                 server_label: "mail".to_owned(),
                 tool_name: "send".to_owned(),
                 arguments_ref: blob(format!("args-{turn}")),
             },
-            continuation: ApprovalContinuation::ProviderMcp {
+            continuation: InteractionContinuation::ProviderMcp {
                 provider_request_id: provider_request_id.clone(),
             },
         }];
@@ -506,21 +506,21 @@ fn provider_approvals_across_many_turns_leave_only_what_is_waited_on() {
 
         let run = session.active_run();
         assert_eq!(run.status, RunStatus::Parked);
-        assert_eq!(run.approvals.len(), 1, "older decisions are gone");
-        let approval_id = run
-            .pending_approvals()
+        assert_eq!(run.interactions.len(), 1, "older decisions are gone");
+        let interaction_id = run
+            .open_interactions()
             .next()
             .unwrap()
             .request
-            .approval_id
+            .interaction_id
             .clone();
-        let run_id = run.run_id;
-        session.admit(CoreAgentCommand::DecideApproval(ApprovalDecisionCommand {
-            approval_id,
-            run_id,
-            decision: ApprovalDecision::Approved,
+        session.admit(CoreAgentCommand::RespondInteraction(InteractionResponseCommand {
+            interaction_id,
+            action: InteractionAction::Accept,
             note: None,
-            decided_by: None,
+            responded_by: None,
+            values: Default::default(),
+            delivery: None,
             response: Some(ContextEntryInput {
                 kind: ContextEntryKind::McpApprovalResponse {
                     approval_request_id: provider_request_id,
@@ -558,7 +558,7 @@ fn provider_approvals_across_many_turns_leave_only_what_is_waited_on() {
 }
 
 #[test]
-fn a_decision_after_its_record_is_pruned_finds_nothing_to_decide() {
+fn a_response_after_its_record_is_pruned_is_already_settled() {
     let mut session = Session::open();
     session.admit(request_run(1));
     let CoreAgentAction::GenerateLlm { request } = session.pump() else {
@@ -566,33 +566,34 @@ fn a_decision_after_its_record_is_pruned_finds_nothing_to_decide() {
     };
     let mut approval_facts = facts(LlmFinish::Stop);
     approval_facts.approval_requests = vec![ObservedApprovalRequest {
-        subject: ApprovalSubject::McpToolCall {
+        subject: InteractionSubject::McpToolCall {
             server_id: "mail".to_owned(),
             server_label: "mail".to_owned(),
             tool_name: "send".to_owned(),
             arguments_ref: blob("args"),
         },
-        continuation: ApprovalContinuation::ProviderMcp {
+        continuation: InteractionContinuation::ProviderMcp {
             provider_request_id: "mcpr_1".to_owned(),
         },
     }];
     session.generate(generation(&request, approval_facts));
     assert!(matches!(session.pump(), CoreAgentAction::Idle));
-    let approval_id = session
+    let interaction_id = session
         .active_run()
-        .pending_approvals()
+        .open_interactions()
         .next()
         .unwrap()
         .request
-        .approval_id
+        .interaction_id
         .clone();
-    let decide = |approval_id: ApprovalId| {
-        CoreAgentCommand::DecideApproval(ApprovalDecisionCommand {
-            approval_id,
-            run_id: RunId::new(1),
-            decision: ApprovalDecision::Approved,
+    let decide = |interaction_id: InteractionId| {
+        CoreAgentCommand::RespondInteraction(InteractionResponseCommand {
+            interaction_id,
+            action: InteractionAction::Accept,
             note: None,
-            decided_by: None,
+            responded_by: None,
+            values: Default::default(),
+            delivery: None,
             response: Some(ContextEntryInput {
                 kind: ContextEntryKind::McpApprovalResponse {
                     approval_request_id: "mcpr_1".to_owned(),
@@ -610,7 +611,7 @@ fn a_decision_after_its_record_is_pruned_finds_nothing_to_decide() {
             }),
         })
     };
-    session.admit(decide(approval_id.clone()));
+    session.admit(decide(interaction_id.clone()));
     let CoreAgentAction::GenerateLlm { request } = session.pump() else {
         panic!("expected the next turn");
     };
@@ -619,12 +620,12 @@ fn a_decision_after_its_record_is_pruned_finds_nothing_to_decide() {
     let now = session.tick();
     let refused = session
         .drive
-        .admit_command(decide(approval_id), now)
+        .admit_command(decide(interaction_id), now)
         .expect_err("the record is gone");
     let CoreAgentDriveError::Command(CommandError::Rejected(rejection)) = refused else {
         panic!("expected a rejection, got {refused:?}");
     };
-    assert_eq!(rejection.kind, CommandRejectionKind::UnknownReference);
+    assert_eq!(rejection.kind, CommandRejectionKind::InteractionAlreadySettled);
 }
 
 #[test]

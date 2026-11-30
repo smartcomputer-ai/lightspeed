@@ -518,177 +518,6 @@
         ],
         "type": "object"
       },
-      "ApprovalDecisionFailure": {
-        "additionalProperties": false,
-        "properties": {
-          "kind": {
-            "$ref": "#/components/schemas/ApprovalDecisionFailureKind"
-          },
-          "message": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "kind",
-          "message"
-        ],
-        "type": "object"
-      },
-      "ApprovalDecisionFailureKind": {
-        "oneOf": [
-          {
-            "enum": [
-              "invalidId",
-              "unknown",
-              "foreignRun",
-              "alreadyDecided",
-              "cancelled",
-              "duplicate",
-              "invalidNote",
-              "rejected"
-            ],
-            "type": "string"
-          },
-          {
-            "const": "internal",
-            "description": "The decision's outcome could not be read, and the session may be failing.",
-            "type": "string"
-          }
-        ]
-      },
-      "ApprovalDecisionInput": {
-        "additionalProperties": false,
-        "properties": {
-          "approvalId": {
-            "type": "string"
-          },
-          "decision": {
-            "$ref": "#/components/schemas/ApprovalDecisionKind"
-          },
-          "note": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "approvalId",
-          "decision"
-        ],
-        "type": "object"
-      },
-      "ApprovalDecisionKind": {
-        "enum": [
-          "approve",
-          "reject"
-        ],
-        "type": "string"
-      },
-      "ApprovalDecisionResult": {
-        "additionalProperties": false,
-        "properties": {
-          "approvalId": {
-            "type": "string"
-          },
-          "failure": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/ApprovalDecisionFailure"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "status": {
-            "$ref": "#/components/schemas/ApprovalDecisionStatus"
-          }
-        },
-        "required": [
-          "approvalId",
-          "status"
-        ],
-        "type": "object"
-      },
-      "ApprovalDecisionStatus": {
-        "oneOf": [
-          {
-            "enum": [
-              "decided",
-              "failed"
-            ],
-            "type": "string"
-          },
-          {
-            "const": "pending",
-            "description": "The wait for this decision expired while the session may still be holding it.\nIt can still apply, or lose to another decision. Read the run to learn which.",
-            "type": "string"
-          }
-        ]
-      },
-      "ApprovalSubjectView": {
-        "oneOf": [
-          {
-            "additionalProperties": false,
-            "description": "A permission requested by the environment's external harness.",
-            "properties": {
-              "kind": {
-                "const": "externalAgent",
-                "type": "string"
-              },
-              "options": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "title": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind",
-              "title",
-              "options"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "argumentsPreview": {
-                "type": "string"
-              },
-              "argumentsRef": {
-                "type": "string"
-              },
-              "kind": {
-                "const": "mcpToolCall",
-                "type": "string"
-              },
-              "serverId": {
-                "type": "string"
-              },
-              "serverLabel": {
-                "type": "string"
-              },
-              "toolName": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind",
-              "serverId",
-              "serverLabel",
-              "toolName",
-              "argumentsRef",
-              "argumentsPreview"
-            ],
-            "type": "object"
-          }
-        ]
-      },
       "AttachmentSourceView": {
         "additionalProperties": false,
         "description": "Descriptive source, independent of the attachment's immutable content identity.",
@@ -4117,21 +3946,21 @@
           {
             "additionalProperties": false,
             "properties": {
-              "approvalId": {
+              "interactionId": {
                 "type": "string"
               },
               "runId": {
                 "type": "string"
               },
               "type": {
-                "const": "approvalDecision",
+                "const": "interactionResponse",
                 "type": "string"
               }
             },
             "required": [
               "type",
               "runId",
-              "approvalId"
+              "interactionId"
             ],
             "type": "object"
           },
@@ -9247,6 +9076,483 @@
           }
         ]
       },
+      "InteractionAction": {
+        "oneOf": [
+          {
+            "const": "accept",
+            "description": "Approve, or answer with `values`.",
+            "type": "string"
+          },
+          {
+            "const": "decline",
+            "description": "Reject, or dismiss the question.",
+            "type": "string"
+          }
+        ]
+      },
+      "InteractionChoiceView": {
+        "additionalProperties": false,
+        "properties": {
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "value"
+        ],
+        "type": "object"
+      },
+      "InteractionFieldInputView": {
+        "description": "The value a field takes: text is a string, a number a JSON number, a\nboolean a JSON boolean, and a choice the chosen option's value, or a list\nof values when `multiple` is set.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "maxLength": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "type": {
+                "const": "text",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "integer": {
+                "type": "boolean"
+              },
+              "maximum": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "minimum": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "type": {
+                "const": "number",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "type": {
+                "const": "boolean",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "allowOther": {
+                "description": "A value outside the options is accepted as the responder's own answer.",
+                "type": "boolean"
+              },
+              "multiple": {
+                "type": "boolean"
+              },
+              "options": {
+                "items": {
+                  "$ref": "#/components/schemas/InteractionChoiceView"
+                },
+                "type": "array"
+              },
+              "type": {
+                "const": "choice",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "options"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "InteractionFieldView": {
+        "additionalProperties": false,
+        "description": "One value an accepted response supplies.",
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "input": {
+            "$ref": "#/components/schemas/InteractionFieldInputView"
+          },
+          "required": {
+            "type": "boolean"
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "input"
+        ],
+        "type": "object"
+      },
+      "InteractionKind": {
+        "oneOf": [
+          {
+            "const": "approval",
+            "description": "A decision that grants authority to act.",
+            "type": "string"
+          },
+          {
+            "const": "input",
+            "description": "Information the run asked for.",
+            "type": "string"
+          }
+        ]
+      },
+      "InteractionResponseFailure": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/InteractionResponseFailureKind"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "message"
+        ],
+        "type": "object"
+      },
+      "InteractionResponseFailureKind": {
+        "oneOf": [
+          {
+            "enum": [
+              "invalidId",
+              "unknown",
+              "duplicate",
+              "invalidNote",
+              "rejected"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "alreadySettled",
+            "description": "Another response settled it first.",
+            "type": "string"
+          },
+          {
+            "const": "expired",
+            "description": "It ended without a response, as when its run ended.",
+            "type": "string"
+          },
+          {
+            "const": "invalidValues",
+            "description": "The values do not answer the requested fields.",
+            "type": "string"
+          },
+          {
+            "const": "internal",
+            "description": "The response's outcome could not be read, and the session may be failing.",
+            "type": "string"
+          }
+        ]
+      },
+      "InteractionResponseInput": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/InteractionAction"
+          },
+          "interactionId": {
+            "type": "string"
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "values": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/InteractionValue"
+            },
+            "description": "Answers keyed by field id. Required with `accept` for each required\nfield; a decline carries none.",
+            "type": "object"
+          }
+        },
+        "required": [
+          "interactionId",
+          "action"
+        ],
+        "type": "object"
+      },
+      "InteractionResponseResult": {
+        "additionalProperties": false,
+        "properties": {
+          "deliveredTo": {
+            "description": "The run that received a non-blocking response as input: the active run\nit steered, or the run it started.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "failure": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/InteractionResponseFailure"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "interactionId": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/InteractionResponseStatus"
+          }
+        },
+        "required": [
+          "interactionId",
+          "status"
+        ],
+        "type": "object"
+      },
+      "InteractionResponseStatus": {
+        "oneOf": [
+          {
+            "enum": [
+              "responded",
+              "failed"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "pending",
+            "description": "The wait for this response expired while the session may still be holding it.\nIt can still apply, or lose to another response. Read the session to learn which.",
+            "type": "string"
+          }
+        ]
+      },
+      "InteractionSubjectView": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "A permission requested by the environment's external harness.",
+            "properties": {
+              "kind": {
+                "const": "externalAgent",
+                "type": "string"
+              },
+              "options": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "title",
+              "options"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "argumentsPreview": {
+                "type": "string"
+              },
+              "argumentsRef": {
+                "type": "string"
+              },
+              "kind": {
+                "const": "mcpToolCall",
+                "type": "string"
+              },
+              "serverId": {
+                "type": "string"
+              },
+              "serverLabel": {
+                "type": "string"
+              },
+              "toolName": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "serverId",
+              "serverLabel",
+              "toolName",
+              "argumentsRef",
+              "argumentsPreview"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A question from the agent. Its fields say what an answer supplies.",
+            "properties": {
+              "kind": {
+                "const": "question",
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "message"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "InteractionValue": {
+        "anyOf": [
+          {
+            "type": "boolean"
+          },
+          {
+            "type": "number"
+          },
+          {
+            "type": "string"
+          },
+          {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        ],
+        "description": "One value of a response: a string, number, boolean, or list of strings,\nas the field's input type requires."
+      },
+      "InteractionView": {
+        "additionalProperties": false,
+        "description": "A request a run raised for a response from outside the run. An approval\nasks for a decision that grants authority; an input request asks for\ninformation. A blocking interaction holds its run and expires with it. A\nnon-blocking one stays open after its run ends; an accepted response then\nreaches the session as input. Anyone allowed to control the session can\nrespond, whether a person, a program or another agent.",
+        "properties": {
+          "blocking": {
+            "type": "boolean"
+          },
+          "fields": {
+            "description": "What an accepted response supplies, keyed by field id in `values`.\nEmpty for a plain decision.",
+            "items": {
+              "$ref": "#/components/schemas/InteractionFieldView"
+            },
+            "type": "array"
+          },
+          "interactionId": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/InteractionKind"
+          },
+          "requestedAtMs": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "runId": {
+            "description": "The run that raised it.",
+            "type": "string"
+          },
+          "subject": {
+            "$ref": "#/components/schemas/InteractionSubjectView"
+          }
+        },
+        "required": [
+          "interactionId",
+          "runId",
+          "kind",
+          "blocking",
+          "requestedAtMs",
+          "subject"
+        ],
+        "type": "object"
+      },
+      "InteractionsRespondParams": {
+        "additionalProperties": false,
+        "properties": {
+          "responses": {
+            "items": {
+              "$ref": "#/components/schemas/InteractionResponseInput"
+            },
+            "type": "array"
+          },
+          "sessionId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sessionId",
+          "responses"
+        ],
+        "type": "object"
+      },
+      "InteractionsRespondResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "results": {
+            "items": {
+              "$ref": "#/components/schemas/InteractionResponseResult"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "results"
+        ],
+        "type": "object"
+      },
       "LimitsConfig": {
         "additionalProperties": false,
         "description": "Limits applied to every run of the session unless the run sets its own.",
@@ -10471,28 +10777,6 @@
         ],
         "type": "object"
       },
-      "PendingApprovalView": {
-        "additionalProperties": false,
-        "properties": {
-          "approvalId": {
-            "type": "string"
-          },
-          "requestedAtMs": {
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "subject": {
-            "$ref": "#/components/schemas/ApprovalSubjectView"
-          }
-        },
-        "required": [
-          "approvalId",
-          "requestedAtMs",
-          "subject"
-        ],
-        "type": "object"
-      },
       "PollCursorSpec": {
         "description": "Dedupe discipline of a poll: an id set for unordered feeds, a watermark\nfor ordered ones.",
         "oneOf": [
@@ -11170,48 +11454,6 @@
           }
         ]
       },
-      "RunApprovalsDecideParams": {
-        "additionalProperties": false,
-        "properties": {
-          "decisions": {
-            "items": {
-              "$ref": "#/components/schemas/ApprovalDecisionInput"
-            },
-            "type": "array"
-          },
-          "runId": {
-            "type": "string"
-          },
-          "sessionId": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "sessionId",
-          "runId",
-          "decisions"
-        ],
-        "type": "object"
-      },
-      "RunApprovalsDecideResponse": {
-        "additionalProperties": false,
-        "properties": {
-          "results": {
-            "items": {
-              "$ref": "#/components/schemas/ApprovalDecisionResult"
-            },
-            "type": "array"
-          },
-          "run": {
-            "$ref": "#/components/schemas/RunSummaryView"
-          }
-        },
-        "required": [
-          "results",
-          "run"
-        ],
-        "type": "object"
-      },
       "RunCancelParams": {
         "additionalProperties": false,
         "properties": {
@@ -11647,9 +11889,10 @@
           "id": {
             "type": "string"
           },
-          "pendingApprovals": {
+          "pendingInteractions": {
+            "description": "Open interactions this run raised. A blocking one holds the run; a\nnon-blocking one may stay open after the run ends.",
             "items": {
-              "$ref": "#/components/schemas/PendingApprovalView"
+              "$ref": "#/components/schemas/InteractionView"
             },
             "type": "array"
           },
@@ -11754,9 +11997,10 @@
               "null"
             ]
           },
-          "pendingApprovals": {
+          "pendingInteractions": {
+            "description": "Open interactions this run raised. A blocking one holds the run; a\nnon-blocking one may stay open after the run ends.",
             "items": {
-              "$ref": "#/components/schemas/PendingApprovalView"
+              "$ref": "#/components/schemas/InteractionView"
             },
             "type": "array"
           },
@@ -11874,7 +12118,7 @@
           },
           {
             "const": "waiting",
-            "description": "The active run is parked on approvals: it needs a person.",
+            "description": "The active run is parked on blocking interactions: it needs a response.",
             "type": "string"
           }
         ]
@@ -13050,37 +13294,35 @@
           },
           {
             "additionalProperties": false,
+            "description": "The run raised an interaction. `interaction` is as it appears in\n`pendingInteractions`.",
             "properties": {
-              "approvalId": {
-                "type": "string"
+              "interaction": {
+                "$ref": "#/components/schemas/InteractionView"
               },
               "runId": {
                 "type": "string"
               },
-              "subject": {
-                "$ref": "#/components/schemas/ApprovalSubjectView"
-              },
               "type": {
-                "const": "approvalRequested",
+                "const": "interactionRequested",
                 "type": "string"
               }
             },
             "required": [
               "type",
               "runId",
-              "approvalId",
-              "subject"
+              "interaction"
             ],
             "type": "object"
           },
           {
             "additionalProperties": false,
+            "description": "The run waits on its blocking interactions.",
             "properties": {
               "runId": {
                 "type": "string"
               },
               "type": {
-                "const": "approvalRunParked",
+                "const": "interactionRunParked",
                 "type": "string"
               }
             },
@@ -13092,13 +13334,13 @@
           },
           {
             "additionalProperties": false,
-            "description": "No approval remains and no batch holds the run parked, so it is working\nagain even if no other event follows for a while.",
+            "description": "No blocking interaction remains and no batch holds the run parked, so it\nis working again even if no other event follows for a while.",
             "properties": {
               "runId": {
                 "type": "string"
               },
               "type": {
-                "const": "approvalRunUnparked",
+                "const": "interactionRunUnparked",
                 "type": "string"
               }
             },
@@ -13110,11 +13352,21 @@
           },
           {
             "additionalProperties": false,
+            "description": "`run_id` is the run that raised the interaction, which for a\nnon-blocking interaction may have ended.",
             "properties": {
-              "approvalId": {
+              "action": {
+                "$ref": "#/components/schemas/InteractionAction"
+              },
+              "interactionId": {
                 "type": "string"
               },
-              "decidedBy": {
+              "note": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "respondedBy": {
                 "anyOf": [
                   {
                     "$ref": "#/components/schemas/Attribution"
@@ -13124,49 +13376,47 @@
                   }
                 ]
               },
-              "decision": {
-                "$ref": "#/components/schemas/ApprovalDecisionKind"
-              },
-              "note": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
               "runId": {
                 "type": "string"
               },
               "type": {
-                "const": "approvalDecided",
+                "const": "interactionResponded",
                 "type": "string"
+              },
+              "values": {
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/InteractionValue"
+                },
+                "type": "object"
               }
             },
             "required": [
               "type",
               "runId",
-              "approvalId",
-              "decision"
+              "interactionId",
+              "action"
             ],
             "type": "object"
           },
           {
             "additionalProperties": false,
+            "description": "The interaction ended without a response, as when its run ended.",
             "properties": {
-              "approvalId": {
+              "interactionId": {
                 "type": "string"
               },
               "runId": {
                 "type": "string"
               },
               "type": {
-                "const": "approvalCancelled",
+                "const": "interactionExpired",
                 "type": "string"
               }
             },
             "required": [
               "type",
               "runId",
-              "approvalId"
+              "interactionId"
             ],
             "type": "object"
           },
@@ -15525,7 +15775,7 @@
           },
           "activity": {
             "$ref": "#/components/schemas/SessionActivity",
-            "description": "What the session is doing now: idle, working on a run, or waiting for\nan approval."
+            "description": "What the session is doing now: idle, working on a run, or waiting for\na response to a blocking interaction."
           },
           "activityPhase": {
             "description": "Open vocabulary: awaiting while a run is parked on promises. Approval waiting remains in activity.",
@@ -15731,7 +15981,7 @@
           },
           "activity": {
             "$ref": "#/components/schemas/SessionActivity",
-            "description": "What the session is doing now: idle, working on a run, or waiting for\nan approval. Lists carry the same value."
+            "description": "What the session is doing now: idle, working on a run, or waiting for\na response to a blocking interaction. Lists carry the same value."
           },
           "closedAtMs": {
             "format": "uint64",
@@ -15836,6 +16086,13 @@
               }
             ],
             "description": "Sub-agent lineage; absent for root sessions."
+          },
+          "pendingInteractions": {
+            "description": "Every open interaction of the session, oldest first: the blocking ones\nholding the active run and the non-blocking ones still awaiting an\nanswer. Answer them with `session/interactions/respond`.",
+            "items": {
+              "$ref": "#/components/schemas/InteractionView"
+            },
+            "type": "array"
           },
           "retention": {
             "$ref": "#/components/schemas/SessionRetentionView"
@@ -42008,6 +42265,211 @@
         "x-lightspeed-transfer": "sse"
       }
     },
+    "/api/v1/universes/{universe}/sessions/{sessionId}/interactions/respond": {
+      "post": {
+        "description": "Accepts or declines open approvals and questions, with values for a question's fields. Responses apply independently; the first valid one settles an interaction. An accepted non-blocking answer steers the active run or starts one, named by deliveredTo. A response whose wait runs out reports pending and can still apply.",
+        "operationId": "session/interactions/respond",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "universe",
+            "required": true,
+            "schema": {
+              "description": "Universe UUID or active handle.",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "sessionId",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "responses": {
+                    "items": {
+                      "$ref": "#/components/schemas/InteractionResponseInput"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "responses"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InteractionsRespondResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "405": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "410": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "504": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          }
+        },
+        "security": [
+          {
+            "runtimeToken": []
+          }
+        ],
+        "summary": "Respond to session interactions",
+        "x-lightspeed-access": {
+          "action": "controlSession",
+          "kind": "universe"
+        },
+        "x-lightspeed-scope": "universe",
+        "x-lightspeed-success": {
+          "kind": "fixed",
+          "status": 200
+        },
+        "x-lightspeed-transfer": "json"
+      }
+    },
     "/api/v1/universes/{universe}/sessions/{sessionId}/metadata": {
       "put": {
         "description": "Replaces the complete descriptive key/value map (bounded like session/start); an omitted or empty map clears it. Record-only: the event log and updatedAtMs are untouched.",
@@ -43662,219 +44124,6 @@
         "summary": "Read one session run",
         "x-lightspeed-access": {
           "action": "read",
-          "kind": "universe"
-        },
-        "x-lightspeed-scope": "universe",
-        "x-lightspeed-success": {
-          "kind": "fixed",
-          "status": 200
-        },
-        "x-lightspeed-transfer": "json"
-      }
-    },
-    "/api/v1/universes/{universe}/sessions/{sessionId}/runs/{runId}/approvals/decide": {
-      "post": {
-        "description": "Approves or rejects MCP tool calls or external agent permission requests on the named active run. Valid decisions apply independently. A Lightspeed run resumes once every pending approval has a decision. A decision whose wait runs out reports status pending and can still apply.",
-        "operationId": "session/runs/approvals/decide",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "universe",
-            "required": true,
-            "schema": {
-              "description": "Universe UUID or active handle.",
-              "type": "string"
-            }
-          },
-          {
-            "in": "path",
-            "name": "sessionId",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "in": "path",
-            "name": "runId",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "additionalProperties": false,
-                "properties": {
-                  "decisions": {
-                    "items": {
-                      "$ref": "#/components/schemas/ApprovalDecisionInput"
-                    },
-                    "type": "array"
-                  }
-                },
-                "required": [
-                  "decisions"
-                ],
-                "type": "object"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RunApprovalsDecideResponse"
-                }
-              }
-            },
-            "description": "Success"
-          },
-          "400": {
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HttpProblem"
-                }
-              }
-            },
-            "description": "Request or service failure"
-          },
-          "401": {
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HttpProblem"
-                }
-              }
-            },
-            "description": "Request or service failure"
-          },
-          "403": {
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HttpProblem"
-                }
-              }
-            },
-            "description": "Request or service failure"
-          },
-          "404": {
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HttpProblem"
-                }
-              }
-            },
-            "description": "Request or service failure"
-          },
-          "405": {
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HttpProblem"
-                }
-              }
-            },
-            "description": "Request or service failure"
-          },
-          "409": {
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HttpProblem"
-                }
-              }
-            },
-            "description": "Request or service failure"
-          },
-          "410": {
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HttpProblem"
-                }
-              }
-            },
-            "description": "Request or service failure"
-          },
-          "413": {
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HttpProblem"
-                }
-              }
-            },
-            "description": "Request or service failure"
-          },
-          "415": {
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HttpProblem"
-                }
-              }
-            },
-            "description": "Request or service failure"
-          },
-          "422": {
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HttpProblem"
-                }
-              }
-            },
-            "description": "Request or service failure"
-          },
-          "500": {
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HttpProblem"
-                }
-              }
-            },
-            "description": "Request or service failure"
-          },
-          "503": {
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HttpProblem"
-                }
-              }
-            },
-            "description": "Request or service failure"
-          },
-          "504": {
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HttpProblem"
-                }
-              }
-            },
-            "description": "Request or service failure"
-          }
-        },
-        "security": [
-          {
-            "runtimeToken": []
-          }
-        ],
-        "summary": "Decide pending run approvals",
-        "x-lightspeed-access": {
-          "action": "controlSession",
           "kind": "universe"
         },
         "x-lightspeed-scope": "universe",

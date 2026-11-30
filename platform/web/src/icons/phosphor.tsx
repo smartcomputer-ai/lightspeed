@@ -32,6 +32,7 @@ import {
   CaretRightIcon,
   CaretUpDownIcon,
   CaretUpIcon,
+  ChatCircleDotsIcon,
   ChatCircleIcon,
   ChatIcon,
   ChatTextIcon,
@@ -329,6 +330,7 @@ export const phosphor = {
     CancelledIcon: duotone(MinusCircleIcon),
     WaitingIcon: duotone(ClockIcon),
     ApprovalIcon: duotone(SealQuestionIcon),
+    QuestionIcon: duotone(ChatCircleDotsIcon),
     LockedIcon: duotone(LockIcon),
 
     // Files and media.

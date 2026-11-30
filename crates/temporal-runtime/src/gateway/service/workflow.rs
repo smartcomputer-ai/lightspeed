@@ -483,81 +483,6 @@ impl GatewayAgentApi {
     /// Waits for this decision's outcome. `started` is shared by a whole decision
     /// batch, so one held behind a compaction costs the batch one timeout and the
     /// rest report pending straight after they are signalled.
-    pub(super) async fn wait_for_approval_decision(
-        &self,
-        session_id: &SessionId,
-        run_id: RunId,
-        approval_id: &harness::ApprovalId,
-        decision: harness::ApprovalDecision,
-        correlation_token: &str,
-        started: Instant,
-    ) -> Result<ApprovalDecisionOutcome, AgentApiError> {
-        let mut changes = self.store.changes().subscribe(
-            self.universe_id(),
-            store_pg::changes::ChangeKind::Session,
-            session_id.as_str(),
-        );
-        loop {
-            if started.elapsed() > self.operation_timeout {
-                return Err(AgentApiError::operation_pending(format!(
-                    "approval decision has not been admitted yet and can still apply: {approval_id}"
-                )));
-            }
-            let mut lost_race = false;
-            if let Some(status) = self.query_status_optional(session_id).await? {
-                if let Some(failure) = admission_failure(&status, correlation_token) {
-                    let already_terminal = failure.rejection.as_ref().is_some_and(|rejection| {
-                        rejection.kind == harness::CommandRejectionKind::ApprovalAlreadyTerminal
-                    });
-                    if !already_terminal {
-                        return Ok(ApprovalDecisionOutcome::Rejected(
-                            failure.api_error().message,
-                        ));
-                    }
-                    lost_race = true;
-                }
-                if let Some(error) = status.fatal_error {
-                    return Err(AgentApiError::internal(format!(
-                        "agent workflow reported error: {error}"
-                    )));
-                }
-            }
-            let loaded = self.load_session_state(session_id).await?;
-            let runs = &loaded.state.runs;
-            let record = match runs.active.as_ref().filter(|run| run.run_id == run_id) {
-                Some(active) => active.approvals.get(approval_id),
-                None if runs.finished.iter().any(|run| run.run_id == run_id)
-                    || runs.is_pruned(run_id) =>
-                {
-                    None
-                }
-                None => return Err(AgentApiError::not_found(format!("run not found: {run_id}"))),
-            };
-            let terminal_status = record.map(|record| record.status);
-            if lost_race {
-                return Ok(ApprovalDecisionOutcome::AlreadyTerminal(
-                    approval_already_terminal_kind(terminal_status),
-                ));
-            }
-            // The caller saw this approval pending, so a record that is gone was decided
-            // and pruned as the run moved on, or the run ended after accepting it. A
-            // rejection of this very command, had there been one, was checked first.
-            match terminal_status {
-                None => return Ok(ApprovalDecisionOutcome::Decided),
-                Some(status) if decision_produced_status(decision, status) => {
-                    return Ok(ApprovalDecisionOutcome::Decided);
-                }
-                Some(status) if status.is_terminal() => {
-                    return Ok(ApprovalDecisionOutcome::AlreadyTerminal(
-                        approval_already_terminal_kind(Some(status)),
-                    ));
-                }
-                Some(_) => {}
-            }
-            store_pg::changes::wait_for_change(&mut changes, self.poll_interval).await;
-        }
-    }
-
     pub(super) async fn wait_for_closed_session(
         &self,
         session_id: &SessionId,
@@ -1053,41 +978,6 @@ fn materialized_steering(
         .then_some(steering_id)
 }
 
-/// Where an approval decision ended up for the caller that sent it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum ApprovalDecisionOutcome {
-    Decided,
-    /// Another decision or a cancellation got there first.
-    AlreadyTerminal(ApprovalDecisionFailureKind),
-    Rejected(String),
-}
-
-fn decision_produced_status(
-    decision: harness::ApprovalDecision,
-    status: harness::ApprovalStatus,
-) -> bool {
-    matches!(
-        (decision, status),
-        (
-            harness::ApprovalDecision::Approved,
-            harness::ApprovalStatus::Approved
-        ) | (
-            harness::ApprovalDecision::Rejected,
-            harness::ApprovalStatus::Rejected
-        )
-    )
-}
-
-/// `None` is a record already pruned, which only a decision leaves behind.
-pub(super) fn approval_already_terminal_kind(
-    status: Option<harness::ApprovalStatus>,
-) -> ApprovalDecisionFailureKind {
-    match status {
-        Some(harness::ApprovalStatus::Cancelled) => ApprovalDecisionFailureKind::Cancelled,
-        _ => ApprovalDecisionFailureKind::AlreadyDecided,
-    }
-}
-
 /// What the Temporal server knows about a session's workflow execution, by
 /// workflow id: the latest run, across rollovers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1420,43 +1310,6 @@ mod tests {
             assert_eq!(error.kind, AgentApiErrorKind::OperationPending);
             assert_eq!(error.submission_id.as_deref(), Some("submission"));
         }
-    }
-
-    #[test]
-    fn a_decision_is_told_apart_from_the_one_that_beat_it() {
-        use harness::{ApprovalDecision as Decision, ApprovalStatus as Status};
-        assert!(decision_produced_status(
-            Decision::Approved,
-            Status::Approved
-        ));
-        assert!(decision_produced_status(
-            Decision::Rejected,
-            Status::Rejected
-        ));
-        assert!(!decision_produced_status(
-            Decision::Rejected,
-            Status::Approved
-        ));
-        assert!(!decision_produced_status(
-            Decision::Approved,
-            Status::Cancelled
-        ));
-        assert!(!decision_produced_status(
-            Decision::Approved,
-            Status::Pending
-        ));
-        assert_eq!(
-            approval_already_terminal_kind(Some(Status::Cancelled)),
-            ApprovalDecisionFailureKind::Cancelled
-        );
-        assert_eq!(
-            approval_already_terminal_kind(Some(Status::Approved)),
-            ApprovalDecisionFailureKind::AlreadyDecided
-        );
-        assert_eq!(
-            approval_already_terminal_kind(None),
-            ApprovalDecisionFailureKind::AlreadyDecided
-        );
     }
 
     #[test]

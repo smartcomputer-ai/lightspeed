@@ -20,7 +20,7 @@ export const HELPERS = [
   ["session/runs/list", "listRuns", "sessionId"],
   ["session/runs/read", "readRun", "sessionId", "runId"],
   ["session/runs/cancel", "cancelRun", "sessionId", "runId"],
-  ["session/runs/approvals/decide", "decideApprovals", "sessionId", "runId"],
+  ["session/interactions/respond", "respondInteractions", "sessionId"],
 
   ["session/context/append", "appendContext", "sessionId"],
   ["session/context/compact", "compactContext", "sessionId"],

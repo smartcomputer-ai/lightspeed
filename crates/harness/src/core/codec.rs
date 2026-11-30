@@ -1,5 +1,5 @@
 use crate::{
-    ApprovalEvent, CodecError, ContextEvent, CoreAgentEntry, CoreAgentEvent, CoreAgentJoins,
+    InteractionEvent, CodecError, ContextEvent, CoreAgentEntry, CoreAgentEvent, CoreAgentJoins,
     CoreAgentLifecycleEvent, PromiseEvent, RunEvent, RunId, StoredEvent, SubmissionId, ToolBatchId,
     ToolCallId, ToolConfigEvent, ToolEvent, TurnEvent, TurnId, UncommittedCoreAgentEvent,
     WorkflowToolConfigEvent,
@@ -37,11 +37,11 @@ pub mod event_kind {
         RUN_QUEUED_CANCELLED,
     ];
 
-    pub const APPROVAL_REQUESTED: &str = "lightspeed.core.approval.requested";
-    pub const APPROVAL_RUN_PARKED: &str = "lightspeed.core.approval.run_parked";
-    pub const APPROVAL_RUN_UNPARKED: &str = "lightspeed.core.approval.run_unparked";
-    pub const APPROVAL_DECIDED: &str = "lightspeed.core.approval.decided";
-    pub const APPROVAL_CANCELLED: &str = "lightspeed.core.approval.cancelled";
+    pub const INTERACTION_REQUESTED: &str = "lightspeed.core.interaction.requested";
+    pub const INTERACTION_RUN_PARKED: &str = "lightspeed.core.interaction.run_parked";
+    pub const INTERACTION_RUN_UNPARKED: &str = "lightspeed.core.interaction.run_unparked";
+    pub const INTERACTION_RESPONDED: &str = "lightspeed.core.interaction.responded";
+    pub const INTERACTION_EXPIRED: &str = "lightspeed.core.interaction.expired";
 
     pub const TURN_STARTED: &str = "lightspeed.core.turn.started";
     pub const TURN_PLANNED: &str = "lightspeed.core.turn.planned";
@@ -225,12 +225,12 @@ fn core_agent_event_envelope_kind(event: &CoreAgentEvent) -> &'static str {
             RunEvent::ForceCancelled { .. } => event_kind::RUN_FORCE_CANCELLED,
             RunEvent::QueuedCancelled { .. } => event_kind::RUN_QUEUED_CANCELLED,
         },
-        CoreAgentEvent::Approval(event) => match event {
-            ApprovalEvent::Requested { .. } => event_kind::APPROVAL_REQUESTED,
-            ApprovalEvent::RunParked { .. } => event_kind::APPROVAL_RUN_PARKED,
-            ApprovalEvent::RunUnparked { .. } => event_kind::APPROVAL_RUN_UNPARKED,
-            ApprovalEvent::Decided { .. } => event_kind::APPROVAL_DECIDED,
-            ApprovalEvent::Cancelled { .. } => event_kind::APPROVAL_CANCELLED,
+        CoreAgentEvent::Interaction(event) => match event {
+            InteractionEvent::Requested { .. } => event_kind::INTERACTION_REQUESTED,
+            InteractionEvent::RunParked { .. } => event_kind::INTERACTION_RUN_PARKED,
+            InteractionEvent::RunUnparked { .. } => event_kind::INTERACTION_RUN_UNPARKED,
+            InteractionEvent::Responded { .. } => event_kind::INTERACTION_RESPONDED,
+            InteractionEvent::Expired { .. } => event_kind::INTERACTION_EXPIRED,
         },
         CoreAgentEvent::Turn(event) => match event {
             TurnEvent::Started { .. } => event_kind::TURN_STARTED,
@@ -409,11 +409,11 @@ mod tests {
             event_kind::RUN_CANCELLED,
             event_kind::RUN_FORCE_CANCELLED,
             event_kind::RUN_QUEUED_CANCELLED,
-            event_kind::APPROVAL_REQUESTED,
-            event_kind::APPROVAL_RUN_PARKED,
-            event_kind::APPROVAL_RUN_UNPARKED,
-            event_kind::APPROVAL_DECIDED,
-            event_kind::APPROVAL_CANCELLED,
+            event_kind::INTERACTION_REQUESTED,
+            event_kind::INTERACTION_RUN_PARKED,
+            event_kind::INTERACTION_RUN_UNPARKED,
+            event_kind::INTERACTION_RESPONDED,
+            event_kind::INTERACTION_EXPIRED,
             event_kind::TURN_STARTED,
             event_kind::TURN_PLANNED,
             event_kind::TURN_GENERATION_REQUESTED,

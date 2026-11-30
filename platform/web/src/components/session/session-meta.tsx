@@ -139,8 +139,8 @@ export function sessionMetaItems({ session, subAgents, controller, lineage, line
     items.push({ key: "closed", label: "Closed", icon: SessionCloseIcon, text: "Closed", tooltip: closedTip(session), priority: 10 });
   } else if (session.activity === "waiting") {
     items.push({
-      key: SESSION_META.activity, label: "Waiting for approval", value: "Waiting for approval", tone: "warning", priority: 10, places: PAGE,
-      tooltip: "Waiting for approval: a run is paused until someone decides on a tool call",
+      key: SESSION_META.activity, label: "Waiting for a response", value: "Waiting for a response", tone: "warning", priority: 10, places: PAGE,
+      tooltip: "Waiting for a response: a run is paused until someone answers an approval or a question",
     });
   } else if (session.activity === "working") {
     items.push({

@@ -219,8 +219,8 @@ fn observed_call(id: &str) -> ObservedToolCall {
     }
 }
 
-fn approval_subject() -> ApprovalSubject {
-    ApprovalSubject::McpToolCall {
+fn approval_subject() -> InteractionSubject {
+    InteractionSubject::McpToolCall {
         server_id: "server".to_owned(),
         server_label: "Server".to_owned(),
         tool_name: "search".to_owned(),
@@ -228,17 +228,17 @@ fn approval_subject() -> ApprovalSubject {
     }
 }
 
-fn provider_continuation() -> ApprovalContinuation {
-    ApprovalContinuation::ProviderMcp {
+fn provider_continuation() -> InteractionContinuation {
+    InteractionContinuation::ProviderMcp {
         provider_request_id: "mcpr_1".to_owned(),
     }
 }
 
-fn approvals() -> BTreeMap<ApprovalId, ApprovalRecord> {
+fn approvals() -> BTreeMap<InteractionId, InteractionRecord> {
     [
         (provider_continuation(), Attribution::Local),
         (
-            ApprovalContinuation::RuntimeMcp {
+            InteractionContinuation::RuntimeMcp {
                 batch_id: ToolBatchId::new(7),
                 call_id: ToolCallId::new("call_pending"),
             },
@@ -262,21 +262,24 @@ fn approvals() -> BTreeMap<ApprovalId, ApprovalRecord> {
     ]
     .into_iter()
     .enumerate()
-    .map(|(index, (continuation, decided_by))| {
-        let approval_id = ApprovalId::new(format!("approval_{}", index + 1));
-        let record = ApprovalRecord {
-            request: ApprovalRequested {
-                approval_id: approval_id.clone(),
+    .map(|(index, (continuation, responded_by))| {
+        let interaction_id = InteractionId::new(format!("interaction_{}", index + 1));
+        let record = InteractionRecord {
+            request: InteractionRequest {
+                interaction_id: interaction_id.clone(),
                 run_id: RunId::new(9),
+                kind: InteractionKind::Approval,
                 subject: approval_subject(),
+                fields: Vec::new(),
                 continuation,
             },
             requested_at_ms: 1_000,
-            status: ApprovalStatus::Approved,
+            status: InteractionStatus::Accepted,
             note: Some("looks fine".to_owned()),
-            decided_by: Some(decided_by),
+            values: InteractionValues::new(),
+            responded_by: Some(responded_by),
         };
-        (approval_id, record)
+        (interaction_id, record)
     })
     .collect()
 }
@@ -430,7 +433,7 @@ fn active_run() -> ActiveRun {
         entry_guard_attempted: true,
         active_turn_id: Some(TurnId::new(16)),
         active_tool_batch_id: Some(batch_id),
-        approvals: approvals(),
+        interactions: approvals(),
         parked_tool_batch: Some(ParkedToolBatch {
             batch_id,
             suspension: ToolBatchSuspension::AwaitTool {
@@ -562,9 +565,9 @@ fn context_entries() -> Vec<ContextEntry> {
                 approval_request_id: "mcpr_1".to_owned(),
                 approve: true,
             },
-            ContextEntrySource::ApprovalDecision {
+            ContextEntrySource::InteractionResponse {
                 run_id,
-                approval_id: ApprovalId::new("approval_1"),
+                interaction_id: InteractionId::new("interaction_1"),
             },
         ),
     ];
@@ -950,7 +953,7 @@ fn populated_state() -> CoreAgentState {
             last_tool_batch_id: 7,
             last_context_entry_id: 8,
             last_promise_id: 2,
-            last_approval_id: 4,
+            last_interaction_id: 5,
         },
         lifecycle: LifecycleState {
             status: Status::Open,
@@ -971,7 +974,59 @@ fn populated_state() -> CoreAgentState {
         promises: promises_state(),
         workflow_tools: workflow_tool_state(),
         code_tools: code_tool_state(),
+        interactions: open_questions(),
     }
+}
+
+fn open_questions() -> BTreeMap<InteractionId, InteractionRecord> {
+    let interaction_id = InteractionId::new("interaction_5");
+    let field = |id: &str, input| InteractionField {
+        id: id.to_owned(),
+        title: Some(format!("{id} title")),
+        description: Some(format!("{id} description")),
+        required: true,
+        input,
+    };
+    let record = InteractionRecord {
+        request: InteractionRequest {
+            interaction_id: interaction_id.clone(),
+            run_id: RunId::new(9),
+            kind: InteractionKind::Input,
+            subject: InteractionSubject::Question {
+                message: "Which pattern?".to_owned(),
+            },
+            fields: vec![
+                field(
+                    "pattern",
+                    InteractionFieldInput::Choice {
+                        options: vec![InteractionChoice {
+                            value: "glider".to_owned(),
+                            label: Some("Glider".to_owned()),
+                        }],
+                        multiple: true,
+                        allow_other: true,
+                    },
+                ),
+                field("note", InteractionFieldInput::Text { max_length: Some(200) }),
+                field(
+                    "steps",
+                    InteractionFieldInput::Number {
+                        integer: true,
+                        minimum: Some(1.into()),
+                        maximum: Some(100.into()),
+                    },
+                ),
+                field("wrap", InteractionFieldInput::Boolean),
+            ],
+            continuation: InteractionContinuation::Input,
+        },
+        requested_at_ms: 1_200,
+        status: InteractionStatus::Open,
+        values: InteractionValues::new(),
+        note: None,
+        responded_by: None,
+    };
+    BTreeMap::from([(interaction_id, record)])
 }
 
 /// Every place two JSON values differ, so a failure names the fields and not two walls of

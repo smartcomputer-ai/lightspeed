@@ -2103,8 +2103,8 @@ pub fn apply_lifecycle_projection(record: &mut SessionRecord, entry: &StoredSess
         // is parked on approvals, working again once it leaves that park, idle
         // once it ends. A park that also held a batch ends when the batch unparks.
         event_kind::RUN_STARTED => record.activity = SessionActivity::Working,
-        event_kind::APPROVAL_RUN_PARKED => record.activity = SessionActivity::Waiting,
-        event_kind::APPROVAL_RUN_UNPARKED
+        event_kind::INTERACTION_RUN_PARKED => record.activity = SessionActivity::Waiting,
+        event_kind::INTERACTION_RUN_UNPARKED
         | event_kind::TURN_STARTED
         | event_kind::TURN_GENERATION_REQUESTED
         | event_kind::TOOL_CALL_STARTED
@@ -2304,7 +2304,7 @@ mod tests {
     /// A real event of the kind a projection branches on. Stores decode what they
     /// append, so a fixture cannot stand in with an empty payload.
     fn event_of_kind(kind: &str) -> CoreAgentEvent {
-        use crate::{ApprovalEvent, CoreAgentLifecycleEvent, RunEvent, RunId};
+        use crate::{InteractionEvent, CoreAgentLifecycleEvent, RunEvent, RunId};
         let run_id = RunId::new(1);
         match kind {
             event_kind::LIFECYCLE_OPENED => {
@@ -2342,33 +2342,36 @@ mod tests {
             }
             event_kind::RUN_STARTED => CoreAgentEvent::Run(RunEvent::Started { run_id }),
             event_kind::RUN_CANCELLED => CoreAgentEvent::Run(RunEvent::Cancelled { run_id }),
-            event_kind::APPROVAL_REQUESTED => CoreAgentEvent::Approval(ApprovalEvent::Requested {
-                approval: crate::ApprovalRequested {
-                    approval_id: crate::ApprovalId::new("approval_1"),
+            event_kind::INTERACTION_REQUESTED => CoreAgentEvent::Interaction(InteractionEvent::Requested {
+                interaction: crate::InteractionRequest {
+                    interaction_id: crate::InteractionId::new("interaction_1"),
                     run_id,
-                    subject: crate::ApprovalSubject::McpToolCall {
+                    kind: crate::InteractionKind::Approval,
+                    fields: Vec::new(),
+                    subject: crate::InteractionSubject::McpToolCall {
                         server_id: "server".to_owned(),
                         server_label: "server".to_owned(),
                         tool_name: "tool".to_owned(),
                         arguments_ref: crate::BlobRef::from_bytes(b"{}"),
                     },
-                    continuation: crate::ApprovalContinuation::ProviderMcp {
+                    continuation: crate::InteractionContinuation::ProviderMcp {
                         provider_request_id: "request".to_owned(),
                     },
                 },
             }),
-            event_kind::APPROVAL_RUN_PARKED => {
-                CoreAgentEvent::Approval(ApprovalEvent::RunParked { run_id })
+            event_kind::INTERACTION_RUN_PARKED => {
+                CoreAgentEvent::Interaction(InteractionEvent::RunParked { run_id })
             }
-            event_kind::APPROVAL_RUN_UNPARKED => {
-                CoreAgentEvent::Approval(ApprovalEvent::RunUnparked { run_id })
+            event_kind::INTERACTION_RUN_UNPARKED => {
+                CoreAgentEvent::Interaction(InteractionEvent::RunUnparked { run_id })
             }
-            event_kind::APPROVAL_DECIDED => CoreAgentEvent::Approval(ApprovalEvent::Decided {
-                approval_id: crate::ApprovalId::new("approval_1"),
+            event_kind::INTERACTION_RESPONDED => CoreAgentEvent::Interaction(InteractionEvent::Responded {
+                interaction_id: crate::InteractionId::new("interaction_1"),
                 run_id,
-                decision: crate::ApprovalDecision::Approved,
+                action: crate::InteractionAction::Accept,
+                values: Default::default(),
                 note: None,
-                decided_by: None,
+                responded_by: None,
             }),
             other => panic!("no fixture for event kind {other}"),
         }
@@ -3777,14 +3780,14 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn encoded_events_drive_activity_and_run_boundaries() {
         use crate::{
-            ApprovalEvent, RunEvent, RunFailure, RunFailureKind, RunId, ToolEvent, TurnEvent,
+            InteractionEvent, RunEvent, RunFailure, RunFailureKind, RunId, ToolEvent, TurnEvent,
         };
 
         let run_id = RunId::new(1);
         let turn_id = crate::TurnId::new(1);
         let batch_id = crate::ToolBatchId::new(1);
         let started = || CoreAgentEvent::Run(RunEvent::Started { run_id });
-        let parked = || CoreAgentEvent::Approval(ApprovalEvent::RunParked { run_id });
+        let parked = || CoreAgentEvent::Interaction(InteractionEvent::RunParked { run_id });
 
         let store = InMemorySessionStore::new();
         let session = SessionId::new("session");
@@ -3820,7 +3823,7 @@ mod tests {
 
         assert_eq!(append(started()).await.1, SessionActivity::Working);
         for resuming in [
-            CoreAgentEvent::Approval(ApprovalEvent::RunUnparked { run_id }),
+            CoreAgentEvent::Interaction(InteractionEvent::RunUnparked { run_id }),
             CoreAgentEvent::Turn(TurnEvent::Started { turn_id, run_id }),
             CoreAgentEvent::Turn(TurnEvent::GenerationRequested { turn_id, run_id }),
             CoreAgentEvent::Tool(ToolEvent::CallStarted {
@@ -3972,14 +3975,14 @@ mod tests {
             &store,
             &session,
             &[
-                event_kind::APPROVAL_REQUESTED,
-                event_kind::APPROVAL_REQUESTED,
-                event_kind::APPROVAL_RUN_PARKED,
+                event_kind::INTERACTION_REQUESTED,
+                event_kind::INTERACTION_REQUESTED,
+                event_kind::INTERACTION_RUN_PARKED,
             ],
         )
         .await;
         assert_eq!(activity(record), SessionActivity::Waiting);
-        let record = step(&store, &session, &[event_kind::APPROVAL_DECIDED]).await;
+        let record = step(&store, &session, &[event_kind::INTERACTION_RESPONDED]).await;
         assert_eq!(
             activity(record),
             SessionActivity::Waiting,
@@ -3989,8 +3992,8 @@ mod tests {
             &store,
             &session,
             &[
-                event_kind::APPROVAL_DECIDED,
-                event_kind::APPROVAL_RUN_UNPARKED,
+                event_kind::INTERACTION_RESPONDED,
+                event_kind::INTERACTION_RUN_UNPARKED,
             ],
         )
         .await;

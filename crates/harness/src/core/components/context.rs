@@ -408,9 +408,9 @@ pub enum ContextEntrySource {
         run_id: RunId,
         turn_id: TurnId,
     },
-    ApprovalDecision {
+    InteractionResponse {
         run_id: RunId,
-        approval_id: crate::ApprovalId,
+        interaction_id: crate::InteractionId,
     },
     Tool {
         run_id: RunId,
@@ -2029,7 +2029,7 @@ fn record_entry_materialization(
         }
         ContextEntrySource::ContextEdit
         | ContextEntrySource::AssistantOutput { .. }
-        | ContextEntrySource::ApprovalDecision { .. }
+        | ContextEntrySource::InteractionResponse { .. }
         | ContextEntrySource::Tool { .. }
         | ContextEntrySource::Reasoning { .. }
         | ContextEntrySource::Runtime { .. } => Ok(()),

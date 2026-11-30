@@ -201,7 +201,8 @@ operation without adding organization ownership.
 | Sessions | `startSession`, `readSession`, `listSessions`, `renameSession`, `shareSession`, `restartSession`, `closeSession`, `deleteSession` |
 | session/metadata | `putSessionMetadata` |
 | session/config | `getSessionConfigOptions`, `putSessionConfig` |
-| session/runs | `listRuns`, `readRun`, `cancelRun`, `decideApprovals`, `startRun`, `steerRun` |
+| session/interactions | `respondInteractions` |
+| session/runs | `listRuns`, `readRun`, `cancelRun`, `startRun`, `steerRun` |
 | session/context | `appendContext`, `compactContext`, `removeContext`, `replaceContext` |
 | session/profiles | `applyProfile` |
 | session/skills | `listSessionSkills` |

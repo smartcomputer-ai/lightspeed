@@ -23,7 +23,7 @@ export const CLIENT_HELPERS = {
   listRuns: "session/runs/list",
   readRun: "session/runs/read",
   cancelRun: "session/runs/cancel",
-  decideApprovals: "session/runs/approvals/decide",
+  respondInteractions: "session/interactions/respond",
   appendContext: "session/context/append",
   compactContext: "session/context/compact",
   applyProfile: "session/profiles/apply",
@@ -311,12 +311,12 @@ export abstract class LightspeedHelpers {
   }
 
   /**
-   * Decide pending run approvals
+   * Respond to session interactions
    *
-   * Approves or rejects MCP tool calls or external agent permission requests on the named active run. Valid decisions apply independently. A Lightspeed run resumes once every pending approval has a decision. A decision whose wait runs out reports status pending and can still apply.
+   * Accepts or declines open approvals and questions, with values for a question's fields. Responses apply independently; the first valid one settles an interaction. An accepted non-blocking answer steers the active run or starts one, named by deliveredTo. A response whose wait runs out reports pending and can still apply.
    */
-  decideApprovals(sessionId: Api.RunApprovalsDecideParams["sessionId"], runId: Api.RunApprovalsDecideParams["runId"], options: Omit<Api.RunApprovalsDecideParams, "sessionId" | "runId"> & CallOptions): Promise<Api.RunApprovalsDecideResponse> {
-    return this.invoke("session/runs/approvals/decide", { sessionId, runId }, options);
+  respondInteractions(sessionId: Api.InteractionsRespondParams["sessionId"], options: Omit<Api.InteractionsRespondParams, "sessionId"> & CallOptions): Promise<Api.InteractionsRespondResponse> {
+    return this.invoke("session/interactions/respond", { sessionId }, options);
   }
 
   /**

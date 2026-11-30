@@ -3,7 +3,7 @@
 //! These modules define the built-in agent's closed command/event/state
 //! vocabulary plus the domain-local logic that owns those facts.
 
-pub mod approval;
+pub mod interaction;
 pub mod attribution;
 pub mod code_tool;
 pub mod command;
@@ -23,7 +23,7 @@ pub mod tooling;
 pub mod turn;
 pub mod workflow_tool;
 
-pub use approval::*;
+pub use interaction::*;
 pub use attribution::Attribution;
 pub use code_tool::*;
 pub use command::*;

@@ -1083,7 +1083,7 @@ fn workflow_with_parked_tool_batch(spec: harness::AwaitSpec) -> AgentSessionWork
         entry_guard_attempted: false,
         active_turn_id: None,
         active_tool_batch_id: Some(batch_id),
-        approvals: Default::default(),
+        interactions: Default::default(),
         parked_tool_batch: Some(harness::ParkedToolBatch {
             batch_id,
             suspension: harness::ToolBatchSuspension::AwaitTool { call_id, spec },

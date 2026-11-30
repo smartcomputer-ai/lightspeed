@@ -56,7 +56,11 @@ export function withFollowDrafts(state: TranscriptState, drafts: readonly Sessio
       continue;
     }
     const text = { ...common, ...(item.turnId ? { turnId: item.turnId } : {}), text: item.text };
-    entries.push(item.kind === "assistant" ? { ...text, kind: "message", role: "assistant" } : { ...text, kind: "reasoning" });
+    // The follow protocol sends a turn ID for native drafts. External
+    // assistant drafts have the same provenance as their committed messages.
+    entries.push(item.kind === "assistant"
+      ? { ...text, kind: "message", role: "assistant", ...(item.turnId == null ? { external: true } : {}) }
+      : { ...text, kind: "reasoning" });
   }
   return { ...state, entries };
 }

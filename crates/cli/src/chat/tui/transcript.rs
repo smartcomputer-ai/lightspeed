@@ -104,21 +104,21 @@ impl TranscriptState {
             ChatEvent::ApprovalsPending {
                 run_id, approvals, ..
             } => {
+                let blocking = approvals.iter().any(|approval| approval.blocking);
                 for approval in approvals {
                     self.push_committed_cell(Box::new(NoticeCell::new(
-                        format!("approval:{}", approval.approval_id),
-                        format!(
-                            "approval required: {}\n/approve {}  or  /reject {} [note]",
-                            crate::chat::protocol::approval_subject_text(&approval.subject),
-                            approval.approval_id,
-                            approval.approval_id
-                        ),
+                        format!("approval:{}", approval.interaction_id),
+                        crate::chat::protocol::interaction_prompt(&approval),
                     )));
                 }
-                self.activity = Some(RunCell::new(
-                    format!("active-run:{run_id}"),
-                    "waiting for approval",
-                ));
+                // An open question holds nothing; only a blocking interaction
+                // leaves the run waiting.
+                if blocking {
+                    self.activity = Some(RunCell::new(
+                        format!("active-run:{run_id}"),
+                        "waiting for a response",
+                    ));
+                }
             }
             ChatEvent::ToolChainsChanged { chains, .. } => {
                 if chains.is_empty() {
@@ -173,7 +173,7 @@ impl TranscriptState {
                     "active" | "running" if self.activity.is_some() => return,
                     "active" | "running" => Some("thinking"),
                     "queued" => Some("queued"),
-                    "waiting for approval" => Some("waiting for approval"),
+                    "waiting for a response" => Some("waiting for a response"),
                     "paused" => Some("paused"),
                     "cancelling" => Some("stopping"),
                     "idle" | "closed" | "cancelled" | "error" | "not loaded" => None,

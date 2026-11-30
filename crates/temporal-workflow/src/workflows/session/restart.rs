@@ -203,7 +203,7 @@ fn invocation_is_awaited(
 mod tests {
     use super::*;
     use harness::{
-        ApprovalSubject, BlobRef, CoreAgentCodec, FunctionToolSpec, LlmFinish, LlmGenerationFacts,
+        BlobRef, CoreAgentCodec, InteractionSubject, FunctionToolSpec, LlmFinish, LlmGenerationFacts,
         LlmGenerationResult, LlmGenerationStatus, ModelSelection, ObservedToolCall,
         ProviderApiKind, RemoteMcpApprovalPolicy, RemoteMcpExecution, RemoteMcpExposure,
         RemoteMcpToolSpec, RunConfig, RunRequestCommand, RunRequestSource, RunTerminalNotifyIntent,
@@ -654,7 +654,7 @@ mod tests {
         let action = session.drive.resume_generation(result, now).unwrap();
         session.commit(action);
         let batch = session.until_batch();
-        let subject = ApprovalSubject::McpToolCall {
+        let subject = InteractionSubject::McpToolCall {
             server_id: "mail".to_owned(),
             server_label: "mail".to_owned(),
             tool_name: "send".to_owned(),

@@ -33,7 +33,7 @@ use api::{
     METHOD_MCP_SERVERS_READ, METHOD_MODELS_LIST, METHOD_PROFILES_DELETE, METHOD_PROFILES_LIST,
     METHOD_PROFILES_PUT, METHOD_PROFILES_READ, METHOD_SESSION_CONFIG_PUT,
     METHOD_SESSION_EVENTS_READ, METHOD_SESSION_LIST, METHOD_SESSION_PROFILES_APPLY,
-    METHOD_SESSION_READ, METHOD_SESSION_RUNS_APPROVALS_DECIDE, METHOD_SESSION_RUNS_CANCEL,
+    METHOD_SESSION_READ, METHOD_SESSION_INTERACTIONS_RESPOND, METHOD_SESSION_RUNS_CANCEL,
     METHOD_SESSION_RUNS_READ, METHOD_SESSION_RUNS_START, METHOD_SESSION_RUNS_STEER,
     METHOD_SESSION_SKILLS_LIST, METHOD_SESSION_START, METHOD_VFS_SNAPSHOTS_COMMIT,
     METHOD_VFS_SNAPSHOTS_READ, METHOD_VFS_WORKSPACES_CREATE, METHOD_VFS_WORKSPACES_DELETE,
@@ -43,7 +43,7 @@ use api::{
     ModelListParams, ModelListResponse, ProfileApplyParams, ProfileApplyResponse,
     ProfileDeleteParams, ProfileDeleteResponse, ProfileListParams, ProfileListResponse,
     ProfilePutParams, ProfilePutResponse, ProfileReadParams, ProfileReadResponse,
-    RunApprovalsDecideParams, RunApprovalsDecideResponse, RunCancelParams, RunCancelResponse,
+    InteractionsRespondParams, InteractionsRespondResponse, RunCancelParams, RunCancelResponse,
     RunReadParams, RunReadResponse, RunStartParams, RunStartResponse, RunSteerParams,
     RunSteerResponse, SessionConfigPutParams, SessionConfigPutResponse, SessionEventsReadParams,
     SessionEventsReadResponse, SessionListParams, SessionListResponse, SessionReadParams,
@@ -250,11 +250,11 @@ impl HttpAgentApi {
         self.request(METHOD_SESSION_RUNS_CANCEL, params).await
     }
 
-    pub(crate) async fn decide_run_approvals(
+    pub(crate) async fn respond_interactions(
         &self,
-        params: RunApprovalsDecideParams,
-    ) -> Result<RunApprovalsDecideResponse, AgentApiError> {
-        self.request(METHOD_SESSION_RUNS_APPROVALS_DECIDE, params)
+        params: InteractionsRespondParams,
+    ) -> Result<InteractionsRespondResponse, AgentApiError> {
+        self.request(METHOD_SESSION_INTERACTIONS_RESPOND, params)
             .await
     }
 

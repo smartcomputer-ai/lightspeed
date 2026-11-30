@@ -1,6 +1,5 @@
 import { useContext, useId, useLayoutEffect, useRef, useState } from "react";
-import { ApprovalIcon, ApproveIcon, BotEventIcon, CancelIcon, InboxIcon, LoadingIcon, RejectIcon, ShowLessIcon, ShowMoreIcon, WarningIcon } from "@/icons";
-import type { PendingApprovalView } from "@lightspeed-ai/sdk";
+import { BotEventIcon, CancelIcon, InboxIcon, LoadingIcon, ShowLessIcon, ShowMoreIcon, WarningIcon } from "@/icons";
 import { Bubble, BubbleContent } from "@/components/ui/bubble";
 import { Button } from "@/components/ui/button";
 import { Marker, MarkerContent, MarkerIcon } from "@/components/ui/marker";
@@ -12,6 +11,7 @@ import { ReasoningTrace, ToolGroupTrace } from "@/components/session/tool-trace"
 import { TranscriptLinksContext } from "@/components/session/transcript-links";
 import { type TranscriptEntry, type TranscriptMedia } from "@/lib/sessions/transcript";
 import { MediaStrip } from "@/components/session/media";
+import { QuestionRow } from "@/components/session/interaction-cards";
 import { cn } from "@/lib/utils";
 import { TranscriptEntrance } from "./transcript-motion";
 import { ReplyCopyMenu } from "./reply-copy-menu";
@@ -55,6 +55,8 @@ export function TranscriptEntryView({
       return <ToolGroupTrace group={entry} loadFullText={loadFullText} />;
     case "run-summary":
       return <RunOutcomeLine summary={entry} showStatistics={showRunStatistics} />;
+    case "question":
+      return <QuestionRow entry={entry} />;
     case "marker":
       return entry.tone === "error" ? (
         <Marker className="text-destructive" role="alert">
@@ -400,86 +402,6 @@ export function QueuedRunsBar({
         ))}
         </ul>
       </div>
-    </div>
-  );
-}
-
-export function ApprovalCards({
-  approvals,
-  deciding,
-  error,
-  onDecide,
-}: {
-  approvals: PendingApprovalView[];
-  deciding: { approvalId: string; decision: "approve" | "reject" } | null;
-  error: { approvalId: string; message: string } | null;
-  onDecide?: (approvalId: string, decision: "approve" | "reject") => void;
-}) {
-  if (approvals.length === 0) return null;
-  return (
-    <div className="flex flex-col gap-3" aria-label="Pending approvals">
-      {approvals.map((approval) => {
-        const subject = approval.subject;
-        const busy = deciding?.approvalId === approval.approvalId;
-        return (
-          <section
-            key={approval.approvalId}
-            className="rounded-lg border border-amber-500/35 bg-amber-500/5 p-4"
-          >
-            <div className="flex items-start gap-3">
-              <ApprovalIcon className="mt-0.5 size-4 shrink-0 text-amber-600" />
-              <div className="min-w-0 flex-1">
-                {subject.kind === "mcpToolCall" ? <>
-                  <p className="text-sm font-medium">Approve MCP tool call?</p>
-                  <p className="mt-1 text-xs text-muted-foreground">
-                    <span className="font-medium text-foreground">{subject.toolName}</span>
-                    {` on ${subject.serverLabel}`}
-                  </p>
-                  <pre className="mt-3 max-h-48 overflow-auto whitespace-pre-wrap break-all rounded-md bg-muted/70 p-3 font-mono text-xs">
-                    {subject.argumentsPreview}
-                  </pre>
-                </> : <>
-                  <p className="text-sm font-medium">{subject.title}</p>
-                  <p className="mt-1 text-xs text-muted-foreground">{subject.options.join(" / ")}</p>
-                </>}
-                {onDecide ? <div className="mt-3 flex items-center gap-2">
-                  <Button
-                    size="sm"
-                    disabled={deciding !== null}
-                    onClick={() => onDecide(approval.approvalId, "approve")}
-                  >
-                    {busy && deciding?.decision === "approve" ? (
-                      <LoadingIcon className="animate-spin" />
-                    ) : (
-                      <ApproveIcon />
-                    )}
-                    Approve
-                  </Button>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    disabled={deciding !== null}
-                    onClick={() => onDecide(approval.approvalId, "reject")}
-                  >
-                    {busy && deciding?.decision === "reject" ? (
-                      <LoadingIcon className="animate-spin" />
-                    ) : (
-                      <RejectIcon />
-                    )}
-                    Reject
-                  </Button>
-                  <span className="ml-auto font-mono text-[10px] text-muted-foreground">
-                    {approval.approvalId}
-                  </span>
-                </div> : <p className="mt-3 text-xs text-muted-foreground">Waiting for the session controller to decide.</p>}
-                {error?.approvalId === approval.approvalId && (
-                  <p className="mt-2 text-xs text-destructive">{error.message}</p>
-                )}
-              </div>
-            </div>
-          </section>
-        );
-      })}
     </div>
   );
 }

@@ -7,10 +7,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use api::{
-    ActiveToolsView, AgentApiError, ApprovalDecisionKind, ApprovalSubjectView,
+    ActiveToolsView, AgentApiError, InteractionSubjectView, InteractionView,
     BoundWorkflowToolDispatchInput, ContextEntryInputView, ContextEntryKindView,
     ContextEntrySourceView, ContextEntryView, ContextMessageRoleView, ContextView, EventCursor,
-    EventJoinsView, InputItem, LlmUsageView, MediaKind, ModelConfig, PendingApprovalView,
+    EventJoinsView, InputItem, LlmUsageView, MediaKind, ModelConfig, 
     ProviderContextDisplayView, ProviderNativeToolExecutionView, RunAcceptedSourceView,
     RunFailureKindView, RunStatus as ApiRunStatus, RunSummarySourceView, RunSummaryView, RunView,
     RunViewSource, SessionEventKindView, SessionEventView, SessionIntegrationInput,
@@ -44,6 +44,8 @@ use serde_json::Value;
 
 mod content;
 pub mod external;
+mod interactions;
+pub use interactions::*;
 pub use content::{content_ref_to_api, project_content_text};
 
 /// Project a single log position with the codec chosen at session creation.
@@ -82,6 +84,8 @@ pub struct ProjectSession<'a> {
 }
 
 pub struct ProjectRun<'a> {
+    /// Current session state, including interactions outside the run's event page.
+    pub state: &'a CoreAgentState,
     pub entries: &'a [CoreAgentEntry],
     pub run_id: RunId,
     pub status: ApiRunStatus,
@@ -157,6 +161,7 @@ impl<'a> CoreAgentProjector<'a> {
             updated_at_ms: params.record.updated_at_ms,
             runs,
             active_run,
+            pending_interactions: self.open_interactions(params.state, None).await?,
             active_context: {
                 let mut context = self
                     .project_context_state(
@@ -324,25 +329,7 @@ impl<'a> CoreAgentProjector<'a> {
                 Some(&run.source),
             ),
         };
-        let pending_approvals = if let Some(active) = state
-            .runs
-            .active
-            .as_ref()
-            .filter(|active| active.run_id == id)
-        {
-            try_join_all(active.pending_approvals().map(|record| async move {
-                Ok(PendingApprovalView {
-                    approval_id: record.request.approval_id.as_str().to_owned(),
-                    requested_at_ms: record.requested_at_ms,
-                    subject: self
-                        .approval_subject_to_api(&record.request.subject)
-                        .await?,
-                })
-            }))
-            .await?
-        } else {
-            Vec::new()
-        };
+        let pending_interactions = self.open_interactions(state, Some(id)).await?;
         Ok(RunSummaryView {
             id: api_run_id(id),
             status,
@@ -351,7 +338,7 @@ impl<'a> CoreAgentProjector<'a> {
             finished_at_ms,
             source: self.project_run_summary_source(source).await?,
             usage: usage.map(llm_usage_to_api),
-            pending_approvals,
+            pending_interactions,
             failure: match failure {
                 Some(failure) => Some(
                     self.run_failure_view(failure, Some(RUN_SUMMARY_PREVIEW_BYTES))
@@ -448,8 +435,8 @@ impl<'a> CoreAgentProjector<'a> {
                 )
                 .await?,
             usage: params.usage.map(llm_usage_to_api),
-            pending_approvals: self
-                .pending_approvals_for_run(&projection, params.run_id)
+            pending_interactions: self
+                .open_interactions(params.state, Some(params.run_id))
                 .await?,
             failure: match params.failure {
                 Some(failure) => Some(self.run_failure_view(failure, None).await),
@@ -459,66 +446,74 @@ impl<'a> CoreAgentProjector<'a> {
         })
     }
 
-    async fn pending_approvals_for_run(
+    /// Open interactions of the session, or of one run, oldest first: blocking
+    /// ones on the active run and non-blocking ones the session holds.
+    pub async fn open_interactions(
         &self,
-        projection: &CoreAgentProjection<'_>,
-        run_id: RunId,
-    ) -> Result<Vec<PendingApprovalView>, AgentApiError> {
-        let mut pending = BTreeMap::new();
-        for entry in projection.entries() {
-            let CoreAgentEvent::Approval(event) = &entry.event else {
-                continue;
-            };
-            match event {
-                harness::ApprovalEvent::Requested { approval } if approval.run_id == run_id => {
-                    pending.insert(
-                        approval.approval_id.clone(),
-                        (entry.observed_at_ms, approval.subject.clone()),
-                    );
-                }
-                harness::ApprovalEvent::Decided {
-                    approval_id,
-                    run_id: event_run_id,
-                    ..
-                }
-                | harness::ApprovalEvent::Cancelled {
-                    approval_id,
-                    run_id: event_run_id,
-                } if *event_run_id == run_id => {
-                    pending.remove(approval_id);
-                }
-                _ => {}
-            }
+        state: &harness::CoreAgentState,
+        run_id: Option<RunId>,
+    ) -> Result<Vec<InteractionView>, AgentApiError> {
+        if state.lifecycle.status != CoreAgentStatus::Open {
+            return Ok(Vec::new());
         }
-        let mut views = Vec::with_capacity(pending.len());
-        for (approval_id, (requested_at_ms, subject)) in pending {
-            views.push(PendingApprovalView {
-                approval_id: approval_id.as_str().to_owned(),
-                requested_at_ms,
-                subject: self.approval_subject_to_api(&subject).await?,
-            });
+        let mut records = state
+            .runs
+            .active
+            .iter()
+            .flat_map(|run| run.open_interactions())
+            .chain(state.interactions.values())
+            .filter(|record| run_id.is_none_or(|run_id| record.request.run_id == run_id))
+            .collect::<Vec<_>>();
+        records.sort_by_key(|record| interaction_number(&record.request.interaction_id));
+        let mut views = Vec::with_capacity(records.len());
+        for record in records {
+            views.push(
+                self.interaction_view(&record.request, record.requested_at_ms)
+                    .await?,
+            );
         }
         Ok(views)
     }
 
-    async fn approval_subject_to_api(
+    async fn interaction_view(
         &self,
-        subject: &harness::ApprovalSubject,
-    ) -> Result<ApprovalSubjectView, AgentApiError> {
+        request: &harness::InteractionRequest,
+        requested_at_ms: u64,
+    ) -> Result<InteractionView, AgentApiError> {
+        Ok(InteractionView {
+            interaction_id: request.interaction_id.as_str().to_owned(),
+            run_id: api_run_id(request.run_id),
+            kind: interaction_kind_to_api(request.kind),
+            blocking: request.is_blocking(),
+            requested_at_ms,
+            subject: self.interaction_subject_to_api(&request.subject).await?,
+            fields: request.fields.iter().map(interaction_field_to_api).collect(),
+        })
+    }
+
+    async fn interaction_subject_to_api(
+        &self,
+        subject: &harness::InteractionSubject,
+    ) -> Result<InteractionSubjectView, AgentApiError> {
         match subject {
-            harness::ApprovalSubject::McpToolCall {
+            harness::InteractionSubject::McpToolCall {
                 server_id,
                 server_label,
                 tool_name,
                 arguments_ref,
             } => {
                 let arguments = self.read_blob_text(arguments_ref).await?;
-                Ok(ApprovalSubjectView::McpToolCall {
+                Ok(InteractionSubjectView::McpToolCall {
                     server_id: server_id.clone(),
                     server_label: server_label.clone(),
                     tool_name: tool_name.clone(),
                     arguments_ref: arguments_ref.as_str().to_owned(),
                     arguments_preview: truncate_utf8(&arguments, 4_096),
+                })
+            }
+            harness::InteractionSubject::Question { message } => {
+                Ok(InteractionSubjectView::Question {
+                    message: message.clone(),
                 })
             }
         }
@@ -787,13 +782,25 @@ impl<'a> CoreAgentProjector<'a> {
             session_id: session_id.as_str().to_owned(),
             observed_at_ms: entry.observed_at_ms,
             joins,
-            kind: self.project_event_kind(&entry.event).await?,
+            kind: self
+                .project_event_kind_at(&entry.event, entry.observed_at_ms)
+                .await?,
         })
     }
 
-    pub async fn project_event_kind(
+    #[cfg(test)]
+    async fn project_event_kind(
         &self,
         kind: &CoreAgentEvent,
+    ) -> Result<SessionEventKindView, AgentApiError> {
+        self.project_event_kind_at(kind, 0).await
+    }
+
+    /// `observed_at_ms` is when the event was appended.
+    pub async fn project_event_kind_at(
+        &self,
+        kind: &CoreAgentEvent,
+        observed_at_ms: u64,
     ) -> Result<SessionEventKindView, AgentApiError> {
         match kind {
             CoreAgentEvent::CodeTool(event) => {
@@ -995,46 +1002,44 @@ impl<'a> CoreAgentProjector<'a> {
                     requested_by: attribution(requested_by.as_ref()),
                 }),
             },
-            CoreAgentEvent::Approval(event) => match event {
-                harness::ApprovalEvent::Requested { approval } => {
-                    Ok(SessionEventKindView::ApprovalRequested {
-                        run_id: api_run_id(approval.run_id),
-                        approval_id: approval.approval_id.as_str().to_owned(),
-                        subject: self.approval_subject_to_api(&approval.subject).await?,
+            CoreAgentEvent::Interaction(event) => match event {
+                harness::InteractionEvent::Requested { interaction } => {
+                    Ok(SessionEventKindView::InteractionRequested {
+                        run_id: api_run_id(interaction.run_id),
+                        interaction: self.interaction_view(interaction, observed_at_ms).await?,
                     })
                 }
-                harness::ApprovalEvent::RunParked { run_id } => {
-                    Ok(SessionEventKindView::ApprovalRunParked {
+                harness::InteractionEvent::RunParked { run_id } => {
+                    Ok(SessionEventKindView::InteractionRunParked {
                         run_id: api_run_id(*run_id),
                     })
                 }
-                harness::ApprovalEvent::RunUnparked { run_id } => {
-                    Ok(SessionEventKindView::ApprovalRunUnparked {
+                harness::InteractionEvent::RunUnparked { run_id } => {
+                    Ok(SessionEventKindView::InteractionRunUnparked {
                         run_id: api_run_id(*run_id),
                     })
                 }
-                harness::ApprovalEvent::Decided {
-                    approval_id,
+                harness::InteractionEvent::Responded {
+                    interaction_id,
                     run_id,
-                    decision,
+                    action,
+                    values,
                     note,
-                    decided_by,
-                } => Ok(SessionEventKindView::ApprovalDecided {
+                    responded_by,
+                } => Ok(SessionEventKindView::InteractionResponded {
                     run_id: api_run_id(*run_id),
-                    approval_id: approval_id.as_str().to_owned(),
-                    decision: match decision {
-                        harness::ApprovalDecision::Approved => ApprovalDecisionKind::Approve,
-                        harness::ApprovalDecision::Rejected => ApprovalDecisionKind::Reject,
-                    },
+                    interaction_id: interaction_id.as_str().to_owned(),
+                    action: interaction_action_to_api(*action),
+                    values: interaction_values_to_api(values),
                     note: note.clone(),
-                    decided_by: attribution(decided_by.as_ref()),
+                    responded_by: attribution(responded_by.as_ref()),
                 }),
-                harness::ApprovalEvent::Cancelled {
-                    approval_id,
+                harness::InteractionEvent::Expired {
+                    interaction_id,
                     run_id,
-                } => Ok(SessionEventKindView::ApprovalCancelled {
+                } => Ok(SessionEventKindView::InteractionExpired {
                     run_id: api_run_id(*run_id),
-                    approval_id: approval_id.as_str().to_owned(),
+                    interaction_id: interaction_id.as_str().to_owned(),
                 }),
             },
             CoreAgentEvent::Promise(event) => match event {
@@ -1941,7 +1946,7 @@ pub fn context_entry_run_id(entry: &ContextEntry) -> Option<RunId> {
         ContextEntrySource::RunInput { run_id, .. }
         | ContextEntrySource::Steering { run_id, .. }
         | ContextEntrySource::AssistantOutput { run_id, .. }
-        | ContextEntrySource::ApprovalDecision { run_id, .. }
+        | ContextEntrySource::InteractionResponse { run_id, .. }
         | ContextEntrySource::Tool { run_id, .. }
         | ContextEntrySource::Reasoning { run_id, .. } => Some(*run_id),
         ContextEntrySource::ContextEdit | ContextEntrySource::Runtime { .. } => None,
@@ -2004,12 +2009,12 @@ pub fn context_entry_source_to_api(source: &ContextEntrySource) -> ContextEntryS
                 turn_id: api_turn_id(*turn_id),
             }
         }
-        ContextEntrySource::ApprovalDecision {
+        ContextEntrySource::InteractionResponse {
             run_id,
-            approval_id,
-        } => ContextEntrySourceView::ApprovalDecision {
+            interaction_id,
+        } => ContextEntrySourceView::InteractionResponse {
             run_id: api_run_id(*run_id),
-            approval_id: approval_id.as_str().to_owned(),
+            interaction_id: interaction_id.as_str().to_owned(),
         },
         ContextEntrySource::Tool {
             run_id,
@@ -2258,7 +2263,7 @@ pub fn session_lifecycle_status(state: &CoreAgentState) -> api::SessionLifecycle
 pub fn session_activity(state: &CoreAgentState) -> api::SessionActivity {
     match (&state.lifecycle.status, state.runs.active.as_ref()) {
         (CoreAgentStatus::Open, Some(run))
-            if run.status == RunStatus::Parked && run.pending_approvals().next().is_some() =>
+            if run.status == RunStatus::Parked && run.open_interactions().next().is_some() =>
         {
             api::SessionActivity::Waiting
         }
@@ -4312,6 +4317,7 @@ mod tests {
         let source = RunSource::Input { input: Vec::new() };
         let view = CoreAgentProjector::new(&blobs)
             .project_run_with_metadata(ProjectRun {
+                state: &CoreAgentState::new(),
                 entries: &entries,
                 run_id,
                 status: ApiRunStatus::Running,
@@ -4360,6 +4366,7 @@ mod tests {
         let projector = CoreAgentProjector::new(&blobs);
         let view = projector
             .project_run_with_metadata(ProjectRun {
+                state: &CoreAgentState::new(),
                 entries: &[],
                 run_id: RunId::new(1),
                 status: ApiRunStatus::Failed,
@@ -5926,7 +5933,7 @@ mod tests {
             joins: CoreAgentJoins::default(),
             event,
         };
-        let approval_id = harness::ApprovalId::new("approval_1");
+        let interaction_id = harness::InteractionId::new("interaction_1");
         let entries = [
             event(
                 1,
@@ -5947,17 +5954,19 @@ mod tests {
             ),
             event(
                 2,
-                CoreAgentEvent::Approval(harness::ApprovalEvent::Requested {
-                    approval: harness::ApprovalRequested {
-                        approval_id: approval_id.clone(),
+                CoreAgentEvent::Interaction(harness::InteractionEvent::Requested {
+                    interaction: harness::InteractionRequest {
+                        interaction_id: interaction_id.clone(),
                         run_id,
-                        subject: harness::ApprovalSubject::McpToolCall {
+                        kind: harness::InteractionKind::Approval,
+                        fields: Vec::new(),
+                        subject: harness::InteractionSubject::McpToolCall {
                             server_id: "echo".into(),
                             server_label: "echo".into(),
                             tool_name: "hello".into(),
                             arguments_ref: arguments_ref.clone(),
                         },
-                        continuation: harness::ApprovalContinuation::RuntimeMcp {
+                        continuation: harness::InteractionContinuation::RuntimeMcp {
                             batch_id,
                             call_id,
                         },
@@ -5966,8 +5975,8 @@ mod tests {
             ),
             event(
                 3,
-                CoreAgentEvent::Approval(harness::ApprovalEvent::Cancelled {
-                    approval_id,
+                CoreAgentEvent::Interaction(harness::InteractionEvent::Expired {
+                    interaction_id,
                     run_id,
                 }),
             ),
@@ -5979,6 +5988,7 @@ mod tests {
         let source = RunSource::Input { input: Vec::new() };
         let view = CoreAgentProjector::new(&blobs)
             .project_run_with_metadata(ProjectRun {
+                state: &CoreAgentState::new(),
                 entries: &entries,
                 run_id,
                 status: ApiRunStatus::Cancelled,
@@ -5992,7 +6002,7 @@ mod tests {
             })
             .await
             .expect("project run");
-        assert!(view.pending_approvals.is_empty());
+        assert!(view.pending_interactions.is_empty());
         assert_eq!(view.tool_batches[0].status, ToolItemStatus::Cancelled);
         assert_eq!(
             view.tool_batches[0].calls[0].status,
@@ -6000,8 +6010,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn activity_waits_only_while_the_run_is_parked_on_an_approval() {
+    fn state_with_mcp_approval() -> (CoreAgentState, harness::InteractionId) {
         let mut state = CoreAgentState::new();
         state.lifecycle.status = CoreAgentStatus::Open;
         let run_id = RunId::new(1);
@@ -6026,40 +6035,122 @@ mod tests {
             entry_guard_attempted: false,
             active_turn_id: None,
             active_tool_batch_id: None,
-            approvals: BTreeMap::new(),
+            interactions: BTreeMap::new(),
             parked_tool_batch: None,
             tool_batches: BTreeMap::new(),
             completed_tool_batches: BTreeMap::new(),
             notify_on_terminal: Vec::new(),
         };
-        let approval_id = harness::ApprovalId::new("approval_1");
-        run.approvals.insert(
-            approval_id.clone(),
-            harness::ApprovalRecord {
-                request: harness::ApprovalRequested {
-                    approval_id: approval_id.clone(),
+        let interaction_id = harness::InteractionId::new("interaction_1");
+        run.interactions.insert(
+            interaction_id.clone(),
+            harness::InteractionRecord {
+                request: harness::InteractionRequest {
+                    interaction_id: interaction_id.clone(),
                     run_id,
-                    subject: harness::ApprovalSubject::McpToolCall {
+                    kind: harness::InteractionKind::Approval,
+                    fields: Vec::new(),
+                    subject: harness::InteractionSubject::McpToolCall {
                         server_id: "echo".into(),
                         server_label: "echo".into(),
                         tool_name: "hello".into(),
                         arguments_ref: BlobRef::from_bytes(b"{}"),
                     },
-                    continuation: harness::ApprovalContinuation::ProviderMcp {
+                    continuation: harness::InteractionContinuation::ProviderMcp {
                         provider_request_id: "mcpr_1".into(),
                     },
                 },
                 requested_at_ms: 1,
-                status: harness::ApprovalStatus::Pending,
+                status: harness::InteractionStatus::Open,
+                values: Default::default(),
                 note: None,
-                decided_by: None,
+                responded_by: None,
             },
         );
         state.runs.active = Some(run);
+        (state, interaction_id)
+    }
+
+    #[test]
+    fn activity_waits_only_while_the_run_is_parked_on_an_interaction() {
+        let (mut state, _) = state_with_mcp_approval();
         // Requested but deferred behind work the same turn still has to do.
         assert_eq!(session_activity(&state), api::SessionActivity::Working);
         state.runs.active.as_mut().unwrap().status = RunStatus::Parked;
         assert_eq!(session_activity(&state), api::SessionActivity::Waiting);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_detail_shows_only_current_mcp_approvals_when_the_event_page_is_incomplete() {
+        let (mut state, interaction_id) = state_with_mcp_approval();
+        let run_id = RunId::new(1);
+        let event = |seq, event| CoreAgentEntry {
+            position: SessionPosition {
+                seq: EventSeq::new(seq),
+            },
+            observed_at_ms: seq,
+            joins: CoreAgentJoins::default(),
+            event,
+        };
+        let request = state.runs.active.as_ref().unwrap().interactions[&interaction_id]
+            .request
+            .clone();
+        let events = [event(
+            1,
+            CoreAgentEvent::Interaction(harness::InteractionEvent::Requested {
+                interaction: request,
+            }),
+        )];
+        state.reduced_to = Some(events[0].position.clone());
+        let blobs = InMemoryBlobStore::new();
+        blobs.insert_text("{}").await;
+        let projector = CoreAgentProjector::new(&blobs);
+        let source = RunSource::Input { input: Vec::new() };
+        let read_run = |state, entries| {
+            projector.project_run_with_metadata(ProjectRun {
+                state,
+                entries,
+                run_id,
+                status: ApiRunStatus::Running,
+                output: None,
+                source: &source,
+                started_at_ms: Some(1),
+                finished_at_ms: None,
+                usage: None,
+                failure: None,
+                earlier_events_omitted: true,
+            })
+        };
+
+        let open = read_run(&state, &[])
+            .await
+            .expect("read run with open approval");
+        let [approval] = open.pending_interactions.as_slice() else {
+            panic!("an open approval must be visible even when its event is omitted");
+        };
+        assert_eq!(approval.interaction_id, interaction_id.as_str());
+        assert!(approval.blocking);
+
+        let mut settled = state.clone();
+        harness::apply_event(
+            &mut settled,
+            &event(
+                2,
+                CoreAgentEvent::Interaction(harness::InteractionEvent::Responded {
+                    interaction_id,
+                    run_id,
+                    action: harness::InteractionAction::Accept,
+                    values: Default::default(),
+                    note: None,
+                    responded_by: None,
+                }),
+            ),
+        )
+        .expect("apply response outside run page");
+        let settled = read_run(&settled, &events)
+            .await
+            .expect("read run after approval");
+        assert!(settled.pending_interactions.is_empty());
     }
 
     #[test]

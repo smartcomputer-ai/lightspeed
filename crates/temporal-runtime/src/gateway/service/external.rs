@@ -457,7 +457,7 @@ impl GatewayAgentApi {
         }
     }
 
-    async fn external_run_entries(
+    pub(super) async fn external_run_entries(
         &self,
         id: &SessionId,
         before: u64,
@@ -545,6 +545,7 @@ impl GatewayAgentApi {
         } else {
             None
         };
+        let pending_interactions = self.external_open_interactions(&record).await?;
         let view = SessionView {
             engine: api::SessionEngine::External,
             external_agent_id: record.summary.external_agent_id,
@@ -569,6 +570,7 @@ impl GatewayAgentApi {
             updated_at_ms: record.updated_at_ms,
             runs: page.runs,
             active_run,
+            pending_interactions,
             active_context: Default::default(),
             active_tools: Default::default(),
             active_environment_id: record.summary.active_environment_id,
@@ -1141,180 +1143,6 @@ impl GatewayAgentApi {
         );
     }
 
-    pub(super) async fn decide_external_approvals(
-        &self,
-        record: &SessionRecord,
-        run_id: RunId,
-        inputs: Vec<ApprovalDecisionInput>,
-    ) -> Result<RunApprovalsDecideResponse, AgentApiError> {
-        let id = &record.session_id;
-        let decided_by = self.requested_by()?;
-        let mut seen = BTreeSet::new();
-        let deadline = Instant::now() + self.operation_timeout;
-        let mut changes = self.store.changes().subscribe(
-            self.universe_id(),
-            store_pg::changes::ChangeKind::Session,
-            id.as_str(),
-        );
-        let mut results = Vec::new();
-        let mut run = self
-            .external_run(record, run_id)
-            .await?
-            .summary(self.store.as_ref())
-            .await?;
-        for input in inputs {
-            let approval_id = match ApprovalId::try_new(input.approval_id.clone()) {
-                Ok(id) => id,
-                Err(e) => {
-                    results.push(approval_decision_failure(
-                        input.approval_id,
-                        ApprovalDecisionFailureKind::InvalidId,
-                        e.to_string(),
-                    ));
-                    continue;
-                }
-            };
-            if !seen.insert(approval_id.clone()) {
-                results.push(approval_decision_failure(
-                    input.approval_id,
-                    ApprovalDecisionFailureKind::Duplicate,
-                    "duplicate decision",
-                ));
-                continue;
-            }
-            if let Err(error) = harness::validate_note(input.note.as_deref()) {
-                results.push(approval_decision_failure(
-                    input.approval_id,
-                    ApprovalDecisionFailureKind::InvalidNote,
-                    error.message(),
-                ));
-                continue;
-            }
-            if !run
-                .pending_approvals
-                .iter()
-                .any(|p| p.approval_id == input.approval_id)
-            {
-                let entries = self
-                    .external_run_entries(id, run_id.as_u64() + 1, 1)
-                    .await?;
-                let kind = match permission_outcome(&entries, &input.approval_id)? {
-                    Some(PermissionResolution::Decided(_)) => {
-                        ApprovalDecisionFailureKind::AlreadyDecided
-                    }
-                    Some(PermissionResolution::Expired) => ApprovalDecisionFailureKind::Cancelled,
-                    None => ApprovalDecisionFailureKind::Unknown,
-                };
-                results.push(approval_decision_failure(
-                    input.approval_id,
-                    kind,
-                    "permission is not pending on this run",
-                ));
-                continue;
-            }
-            let decision = match input.decision {
-                ApprovalDecisionKind::Approve => harness::ApprovalDecision::Approved,
-                ApprovalDecisionKind::Reject => harness::ApprovalDecision::Rejected,
-            };
-            let token = self
-                .submit_core_command(
-                    id,
-                    CoreAgentCommand::DecideApproval(harness::ApprovalDecisionCommand {
-                        approval_id: approval_id.clone(),
-                        run_id,
-                        decision,
-                        note: input.note,
-                        decided_by: decided_by.clone(),
-                        response: None,
-                    }),
-                )
-                .await?;
-            let outcome = loop {
-                if let Some(status) = self.query_status_optional(id).await?
-                    && let Err(e) = workflow::check_command_status(&status, &token)
-                {
-                    break if matches!(
-                        e.kind,
-                        AgentApiErrorKind::Rejected
-                            | AgentApiErrorKind::InvalidRequest
-                            | AgentApiErrorKind::SessionCapabilityUnavailable
-                    ) {
-                        Ok(ApprovalDecisionOutcome::Rejected(e.message))
-                    } else {
-                        Err(e)
-                    };
-                }
-                let entries = self
-                    .external_run_entries(id, run_id.as_u64() + 1, 1)
-                    .await?;
-                if let Some(terminal) = permission_outcome(&entries, &input.approval_id)? {
-                    break Ok(match terminal {
-                        PermissionResolution::Decided(applied) if applied == decision => {
-                            ApprovalDecisionOutcome::Decided
-                        }
-                        PermissionResolution::Decided(_) => {
-                            ApprovalDecisionOutcome::AlreadyTerminal(
-                                ApprovalDecisionFailureKind::AlreadyDecided,
-                            )
-                        }
-                        PermissionResolution::Expired => ApprovalDecisionOutcome::AlreadyTerminal(
-                            ApprovalDecisionFailureKind::Cancelled,
-                        ),
-                    });
-                }
-                if Instant::now() >= deadline {
-                    break Err(AgentApiError::operation_pending(
-                        "external permission decision is pending",
-                    ));
-                }
-                store_pg::changes::wait_for_change(&mut changes, self.poll_interval).await;
-            };
-            results.push(approval_decision_result(approval_id.as_str(), outcome));
-            run = self
-                .external_run(record, run_id)
-                .await?
-                .summary(self.store.as_ref())
-                .await?;
-        }
-        Ok(RunApprovalsDecideResponse { results, run })
-    }
-}
-
-enum PermissionResolution {
-    Decided(harness::ApprovalDecision),
-    Expired,
-}
-fn permission_outcome(
-    entries: &[harness::storage::StoredSessionEntry],
-    approval_id: &str,
-) -> Result<Option<PermissionResolution>, AgentApiError> {
-    for entry in entries.iter().rev().filter(|e| {
-        matches!(
-            e.event.kind.as_str(),
-            harness::external::kind::INTERACTION_DECIDED
-                | harness::external::kind::INTERACTION_EXPIRED
-        )
-    }) {
-        match ExternalCodec
-            .decode_event(&entry.event)
-            .map_err(|e| AgentApiError::internal(e.to_string()))?
-        {
-            ExternalEvent::InteractionDecided {
-                interaction_id,
-                decision,
-                ..
-            } if interaction_id == approval_id => {
-                return Ok(Some(PermissionResolution::Decided(decision)));
-            }
-            ExternalEvent::InteractionExpired { interaction_id, .. }
-                if interaction_id == approval_id =>
-            {
-                return Ok(Some(PermissionResolution::Expired));
-            }
-            _ => {}
-        }
-    }
-    Ok(None)
 }
 
 #[cfg(test)]

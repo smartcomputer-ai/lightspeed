@@ -170,10 +170,10 @@ pub trait AgentApiService: Send + Sync {
     async fn cancel_run(&self, params: RunCancelParams)
     -> Result<RunCancelResponse, AgentApiError>;
 
-    async fn decide_run_approvals(
+    async fn respond_interactions(
         &self,
-        params: RunApprovalsDecideParams,
-    ) -> Result<RunApprovalsDecideResponse, AgentApiError>;
+        params: InteractionsRespondParams,
+    ) -> Result<InteractionsRespondResponse, AgentApiError>;
 
     async fn steer_run(&self, params: RunSteerParams) -> Result<RunSteerResponse, AgentApiError>;
 

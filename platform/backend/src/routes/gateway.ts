@@ -393,12 +393,19 @@ export function environmentSecretGrantParams(
 /// One text message = one run. `submissionId` is client-minted so a
 /// retried POST (network flake) returns the original run instead of
 /// starting a duplicate.
-const sessionApprovalDecideSchema = z.object({
-  decisions: z
+const interactionValueSchema = z.union([
+  z.string(), z.number(), z.boolean(), z.array(z.string()),
+]);
+
+/// Responses to a session's open interactions (approvals and questions).
+/// The engine validates `values` against each interaction's fields.
+const sessionInteractionsRespondSchema = z.object({
+  responses: z
     .array(
       z.object({
-        approvalId: z.string().regex(/^approval_[1-9][0-9]*$/),
-        decision: z.enum(["approve", "reject"]),
+        interactionId: z.string().regex(/^interaction_[1-9][0-9]*$/),
+        action: z.enum(["accept", "decline"]),
+        values: z.record(z.string(), interactionValueSchema).optional(),
         note: z.string().trim().min(1).max(2_000).optional(),
       }),
     )
@@ -1011,21 +1018,20 @@ export function gatewayRoutes(ctx: AppContext) {
     });
   });
 
-  app.post("/:id/sessions/:sessionId/runs/:runId/approvals", async (c) => {
+  app.post("/:id/sessions/:sessionId/interactions/respond", async (c) => {
     const access = await universeForRequest(ctx, c, c.req.param("id"));
     if (!access) {
       return c.json({ error: "not found" }, 404);
     }
-    const body = await parseBody(c, sessionApprovalDecideSchema);
+    const body = await parseBody(c, sessionInteractionsRespondSchema);
     if (!body.ok) {
       return body.response;
     }
     return withApiErrors(c, async () => {
       const client = universeClient(ctx.env, access.universe, access.caller);
-      const response = await client.call("session/runs/approvals/decide", {
+      const response = await client.call("session/interactions/respond", {
         sessionId: c.req.param("sessionId"),
-        runId: c.req.param("runId"),
-        decisions: body.data.decisions,
+        responses: body.data.responses,
       });
       return c.json(response);
     });

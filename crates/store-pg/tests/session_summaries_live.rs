@@ -760,7 +760,7 @@ async fn bot_status_and_counts_follow_persistent_idle_summaries_and_reject_old_o
         &id,
         vec![event(
             4,
-            CoreAgentEvent::Approval(ApprovalEvent::RunParked {
+            CoreAgentEvent::Interaction(InteractionEvent::RunParked {
                 run_id: RunId::new(1),
             }),
         )],

@@ -70,51 +70,6 @@ class AgentNotificationWatchReset(TypedDict):
     params: dict[str, Any]
 
 
-ApprovalDecisionFailureKind: TypeAlias = (
-    Literal[
-        'invalidId',
-        'unknown',
-        'foreignRun',
-        'alreadyDecided',
-        'cancelled',
-        'duplicate',
-        'invalidNote',
-        'rejected',
-    ]
-    | Literal['internal']
-)
-
-
-ApprovalDecisionKind: TypeAlias = Literal['approve', 'reject']
-
-
-ApprovalDecisionStatus: TypeAlias = Literal['decided', 'failed'] | Literal['pending']
-
-
-class ApprovalSubjectViewExternalAgent(TypedDict):
-    """
-    A permission requested by the environment's external harness.
-    """
-
-    kind: Literal['externalAgent']
-    options: list[str]
-    title: str
-
-
-class ApprovalSubjectViewMcpToolCall(TypedDict):
-    argumentsPreview: str
-    argumentsRef: str
-    kind: Literal['mcpToolCall']
-    serverId: str
-    serverLabel: str
-    toolName: str
-
-
-ApprovalSubjectView: TypeAlias = (
-    ApprovalSubjectViewExternalAgent | ApprovalSubjectViewMcpToolCall
-)
-
-
 class AttachmentSourceView(TypedDict):
     """
     Descriptive source, independent of the attachment's immutable content identity.
@@ -759,10 +714,10 @@ class ContextEntrySourceViewAssistantOutput(TypedDict):
     type: Literal['assistantOutput']
 
 
-class ContextEntrySourceViewApprovalDecision(TypedDict):
-    approvalId: str
+class ContextEntrySourceViewInteractionResponse(TypedDict):
+    interactionId: str
     runId: str
-    type: Literal['approvalDecision']
+    type: Literal['interactionResponse']
 
 
 class ContextEntrySourceViewTool(TypedDict):
@@ -798,7 +753,7 @@ ContextEntrySourceView: TypeAlias = (
     | ContextEntrySourceViewRunInput
     | ContextEntrySourceViewSteering
     | ContextEntrySourceViewAssistantOutput
-    | ContextEntrySourceViewApprovalDecision
+    | ContextEntrySourceViewInteractionResponse
     | ContextEntrySourceViewTool
     | ContextEntrySourceViewReasoning
     | ContextEntrySourceViewRuntime
@@ -2082,6 +2037,174 @@ class InputItemCatalog(TypedDict):
     type: Literal['catalog']
 
 
+InteractionAction: TypeAlias = Literal['accept', 'decline']
+
+
+class InteractionChoiceView(TypedDict):
+    label: NotRequired[str | None]
+    value: str
+
+
+class InteractionFieldInputViewText(TypedDict):
+    """
+    The value a field takes: text is a string, a number a JSON number, a
+    boolean a JSON boolean, and a choice the chosen option's value, or a list
+    of values when `multiple` is set.
+    """
+
+    maxLength: NotRequired[int | None]
+    type: Literal['text']
+
+
+class InteractionFieldInputViewNumber(TypedDict):
+    """
+    The value a field takes: text is a string, a number a JSON number, a
+    boolean a JSON boolean, and a choice the chosen option's value, or a list
+    of values when `multiple` is set.
+    """
+
+    integer: NotRequired[bool]
+    maximum: NotRequired[float | None]
+    minimum: NotRequired[float | None]
+    type: Literal['number']
+
+
+class InteractionFieldInputViewBoolean(TypedDict):
+    """
+    The value a field takes: text is a string, a number a JSON number, a
+    boolean a JSON boolean, and a choice the chosen option's value, or a list
+    of values when `multiple` is set.
+    """
+
+    type: Literal['boolean']
+
+
+class InteractionFieldInputViewChoice(TypedDict):
+    """
+    The value a field takes: text is a string, a number a JSON number, a
+    boolean a JSON boolean, and a choice the chosen option's value, or a list
+    of values when `multiple` is set.
+    """
+
+    allowOther: NotRequired[bool]
+    """
+    A value outside the options is accepted as the responder's own answer.
+    """
+    multiple: NotRequired[bool]
+    options: list[InteractionChoiceView]
+    type: Literal['choice']
+
+
+InteractionFieldInputView: TypeAlias = (
+    InteractionFieldInputViewText
+    | InteractionFieldInputViewNumber
+    | InteractionFieldInputViewBoolean
+    | InteractionFieldInputViewChoice
+)
+"""
+The value a field takes: text is a string, a number a JSON number, a
+boolean a JSON boolean, and a choice the chosen option's value, or a list
+of values when `multiple` is set.
+"""
+
+
+class InteractionFieldView(TypedDict):
+    """
+    One value an accepted response supplies.
+    """
+
+    description: NotRequired[str | None]
+    id: str
+    input: InteractionFieldInputView
+    required: NotRequired[bool]
+    title: NotRequired[str | None]
+
+
+InteractionKind: TypeAlias = Literal['approval', 'input']
+
+
+InteractionResponseFailureKind: TypeAlias = (
+    Literal['invalidId', 'unknown', 'duplicate', 'invalidNote', 'rejected']
+    | Literal['alreadySettled']
+    | Literal['expired']
+    | Literal['invalidValues']
+    | Literal['internal']
+)
+
+
+InteractionResponseStatus: TypeAlias = (
+    Literal['responded', 'failed'] | Literal['pending']
+)
+
+
+class InteractionSubjectViewExternalAgent(TypedDict):
+    """
+    A permission requested by the environment's external harness.
+    """
+
+    kind: Literal['externalAgent']
+    options: list[str]
+    title: str
+
+
+class InteractionSubjectViewMcpToolCall(TypedDict):
+    argumentsPreview: str
+    argumentsRef: str
+    kind: Literal['mcpToolCall']
+    serverId: str
+    serverLabel: str
+    toolName: str
+
+
+class InteractionSubjectViewQuestion(TypedDict):
+    """
+    A question from the agent. Its fields say what an answer supplies.
+    """
+
+    kind: Literal['question']
+    message: str
+
+
+InteractionSubjectView: TypeAlias = (
+    InteractionSubjectViewExternalAgent
+    | InteractionSubjectViewMcpToolCall
+    | InteractionSubjectViewQuestion
+)
+
+
+InteractionValue: TypeAlias = bool | float | str | list[str]
+"""
+One value of a response: a string, number, boolean, or list of strings,
+as the field's input type requires.
+"""
+
+
+class InteractionView(TypedDict):
+    """
+    A request a run raised for a response from outside the run. An approval
+    asks for a decision that grants authority; an input request asks for
+    information. A blocking interaction holds its run and expires with it. A
+    non-blocking one stays open after its run ends; an accepted response then
+    reaches the session as input. Anyone allowed to control the session can
+    respond, whether a person, a program or another agent.
+    """
+
+    blocking: bool
+    fields: NotRequired[list[InteractionFieldView]]
+    """
+    What an accepted response supplies, keyed by field id in `values`.
+    Empty for a plain decision.
+    """
+    interactionId: str
+    kind: InteractionKind
+    requestedAtMs: int
+    runId: str
+    """
+    The run that raised it.
+    """
+    subject: InteractionSubjectView
+
+
 class LimitsConfig(TypedDict):
     """
     Limits applied to every run of the session unless the run sets its own.
@@ -2473,12 +2596,6 @@ class ModelView(TypedDict):
     """
 
 
-class PendingApprovalView(TypedDict):
-    approvalId: str
-    requestedAtMs: int
-    subject: ApprovalSubjectView
-
-
 class PollCursorSpecIdSet(TypedDict):
     """
     Dot path to each item's id.
@@ -2773,7 +2890,11 @@ class RunSummaryView(TypedDict):
     """
     finishedAtMs: NotRequired[int | None]
     id: str
-    pendingApprovals: NotRequired[list[PendingApprovalView]]
+    pendingInteractions: NotRequired[list[InteractionView]]
+    """
+    Open interactions this run raised. A blocking one holds the run; a
+    non-blocking one may stay open after the run ends.
+    """
     source: RunSummarySourceView
     startedAtMs: NotRequired[int | None]
     status: RunStatus
@@ -3101,41 +3222,59 @@ class SessionEventKindViewRunCancellationRequested(TypedDict):
     type: Literal['runCancellationRequested']
 
 
-class SessionEventKindViewApprovalRequested(TypedDict):
-    approvalId: str
-    runId: str
-    subject: ApprovalSubjectView
-    type: Literal['approvalRequested']
-
-
-class SessionEventKindViewApprovalRunParked(TypedDict):
-    runId: str
-    type: Literal['approvalRunParked']
-
-
-class SessionEventKindViewApprovalRunUnparked(TypedDict):
+class SessionEventKindViewInteractionRequested(TypedDict):
     """
-    No approval remains and no batch holds the run parked, so it is working
-    again even if no other event follows for a while.
+    The run raised an interaction. `interaction` is as it appears in
+    `pendingInteractions`.
+    """
+
+    interaction: InteractionView
+    runId: str
+    type: Literal['interactionRequested']
+
+
+class SessionEventKindViewInteractionRunParked(TypedDict):
+    """
+    The run waits on its blocking interactions.
     """
 
     runId: str
-    type: Literal['approvalRunUnparked']
+    type: Literal['interactionRunParked']
 
 
-class SessionEventKindViewApprovalDecided(TypedDict):
-    approvalId: str
-    decidedBy: NotRequired[Attribution | None]
-    decision: ApprovalDecisionKind
+class SessionEventKindViewInteractionRunUnparked(TypedDict):
+    """
+    No blocking interaction remains and no batch holds the run parked, so it
+    is working again even if no other event follows for a while.
+    """
+
+    runId: str
+    type: Literal['interactionRunUnparked']
+
+
+class SessionEventKindViewInteractionResponded(TypedDict):
+    """
+    `run_id` is the run that raised the interaction, which for a
+    non-blocking interaction may have ended.
+    """
+
+    action: InteractionAction
+    interactionId: str
     note: NotRequired[str | None]
+    respondedBy: NotRequired[Attribution | None]
     runId: str
-    type: Literal['approvalDecided']
+    type: Literal['interactionResponded']
+    values: NotRequired[dict[str, InteractionValue]]
 
 
-class SessionEventKindViewApprovalCancelled(TypedDict):
-    approvalId: str
+class SessionEventKindViewInteractionExpired(TypedDict):
+    """
+    The interaction ended without a response, as when its run ended.
+    """
+
+    interactionId: str
     runId: str
-    type: Literal['approvalCancelled']
+    type: Literal['interactionExpired']
 
 
 class SessionEventKindViewRunCompleted(TypedDict):
@@ -4365,23 +4504,6 @@ class AgentProfileSummary(TypedDict):
     updatedAtMs: int
 
 
-class ApprovalDecisionFailure(TypedDict):
-    kind: ApprovalDecisionFailureKind
-    message: str
-
-
-class ApprovalDecisionInput(TypedDict):
-    approvalId: str
-    decision: ApprovalDecisionKind
-    note: NotRequired[str | None]
-
-
-class ApprovalDecisionResult(TypedDict):
-    approvalId: str
-    failure: NotRequired[ApprovalDecisionFailure | None]
-    status: ApprovalDecisionStatus
-
-
 class AvailableEnvironmentProviderListResponse(TypedDict):
     providers: list[AvailableEnvironmentProviderView]
 
@@ -5566,6 +5688,42 @@ InputItem: TypeAlias = (
 )
 
 
+class InteractionResponseFailure(TypedDict):
+    kind: InteractionResponseFailureKind
+    message: str
+
+
+class InteractionResponseInput(TypedDict):
+    action: InteractionAction
+    interactionId: str
+    note: NotRequired[str | None]
+    values: NotRequired[dict[str, InteractionValue]]
+    """
+    Answers keyed by field id. Required with `accept` for each required
+    field; a decline carries none.
+    """
+
+
+class InteractionResponseResult(TypedDict):
+    deliveredTo: NotRequired[str | None]
+    """
+    The run that received a non-blocking response as input: the active run
+    it steered, or the run it started.
+    """
+    failure: NotRequired[InteractionResponseFailure | None]
+    interactionId: str
+    status: InteractionResponseStatus
+
+
+class InteractionsRespondParams(TypedDict):
+    responses: list[InteractionResponseInput]
+    sessionId: str
+
+
+class InteractionsRespondResponse(TypedDict):
+    results: list[InteractionResponseResult]
+
+
 class McpAdvertisedToolView(TypedDict):
     annotations: NotRequired[McpToolAnnotationsView | None]
     description: NotRequired[str | None]
@@ -5793,17 +5951,6 @@ class ResourceAccessSummary(TypedDict):
     Absent for work whose creator was not recorded.
     """
     visibility: Visibility
-
-
-class RunApprovalsDecideParams(TypedDict):
-    decisions: list[ApprovalDecisionInput]
-    runId: str
-    sessionId: str
-
-
-class RunApprovalsDecideResponse(TypedDict):
-    results: list[ApprovalDecisionResult]
-    run: RunSummaryView
 
 
 class RunCancelResponse(TypedDict):
@@ -7168,11 +7315,11 @@ SessionEventKindView: TypeAlias = (
     | SessionEventKindViewRunStarted
     | SessionEventKindViewRunSteeringAccepted
     | SessionEventKindViewRunCancellationRequested
-    | SessionEventKindViewApprovalRequested
-    | SessionEventKindViewApprovalRunParked
-    | SessionEventKindViewApprovalRunUnparked
-    | SessionEventKindViewApprovalDecided
-    | SessionEventKindViewApprovalCancelled
+    | SessionEventKindViewInteractionRequested
+    | SessionEventKindViewInteractionRunParked
+    | SessionEventKindViewInteractionRunUnparked
+    | SessionEventKindViewInteractionResponded
+    | SessionEventKindViewInteractionExpired
     | SessionEventKindViewRunCompleted
     | SessionEventKindViewRunFailed
     | SessionEventKindViewRunCancelled
@@ -7317,7 +7464,7 @@ class SessionSummaryView(TypedDict):
     activity: SessionActivity
     """
     What the session is doing now: idle, working on a run, or waiting for
-    an approval.
+    a response to a blocking interaction.
     """
     activityPhase: NotRequired[str | None]
     """
@@ -7645,7 +7792,11 @@ class RunView(TypedDict):
     Complete visible text derived from `output`; absent for non-text output
     or runs without a terminal output. Native metadata stays in the blob.
     """
-    pendingApprovals: NotRequired[list[PendingApprovalView]]
+    pendingInteractions: NotRequired[list[InteractionView]]
+    """
+    Open interactions this run raised. A blocking one holds the run; a
+    non-blocking one may stay open after the run ends.
+    """
     source: RunViewSource
     startedAtMs: NotRequired[int | None]
     """
@@ -7785,7 +7936,7 @@ class SessionView(TypedDict):
     activity: SessionActivity
     """
     What the session is doing now: idle, working on a run, or waiting for
-    an approval. Lists carry the same value.
+    a response to a blocking interaction. Lists carry the same value.
     """
     closedAtMs: NotRequired[int | None]
     config: NotRequired[SessionConfigDocument | None]
@@ -7836,6 +7987,12 @@ class SessionView(TypedDict):
     origin: NotRequired[SessionOriginView | None]
     """
     Sub-agent lineage; absent for root sessions.
+    """
+    pendingInteractions: NotRequired[list[InteractionView]]
+    """
+    Every open interaction of the session, oldest first: the blocking ones
+    holding the active run and the non-blocking ones still awaiting an
+    answer. Answer them with `session/interactions/respond`.
     """
     retention: SessionRetentionView
     runs: NotRequired[list[RunSummaryView]]

@@ -176,6 +176,7 @@ mod tests {
             // The retained terminal output still resolves after its context is gone.
             let source = harness::RunSource::Input { input: Vec::new() };
             let run = projector.project_run_with_metadata(crate::ProjectRun {
+                state: &harness::CoreAgentState::new(),
                 entries: &[], run_id: harness::RunId::new(1), status: api::RunStatus::Completed,
                 output: Some(&content), source: &source, started_at_ms: None,
                 finished_at_ms: Some(1), usage: None, failure: None, earlier_events_omitted: false,
@@ -200,6 +201,7 @@ mod tests {
         for output in [None, Some(&content)] {
             let run = projector
                 .project_run_with_metadata(crate::ProjectRun {
+                    state: &harness::CoreAgentState::new(),
                     entries: &[],
                     run_id: harness::RunId::new(1),
                     status: api::RunStatus::Completed,

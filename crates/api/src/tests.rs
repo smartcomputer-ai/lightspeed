@@ -923,7 +923,7 @@ fn run_view_can_expose_tool_batches() {
             }],
         }],
         usage: None,
-        pending_approvals: Vec::new(),
+        pending_interactions: Vec::new(),
         failure: None,
         earlier_events_omitted: false,
     };
@@ -1119,6 +1119,7 @@ fn test_session(id: SessionId, lifecycle_status: SessionLifecycleStatus) -> Sess
         closed_at_ms: None,
         retention,
         active_run: None,
+        pending_interactions: Vec::new(),
         lifecycle_controlled: false,
         config_revision: 0,
         config: None,

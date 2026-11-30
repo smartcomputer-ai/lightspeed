@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ApprovalEvent, ContextEvent, CoreAgentLifecycleEvent, EnvironmentEvent, PromiseEvent, RunEvent,
+    InteractionEvent, ContextEvent, CoreAgentLifecycleEvent, EnvironmentEvent, PromiseEvent, RunEvent,
     ToolConfigEvent, ToolEvent, TurnEvent, WorkflowToolConfigEvent, WorkflowToolEvent,
 };
 
@@ -19,7 +19,7 @@ use crate::{
 pub enum CoreAgentEvent {
     Lifecycle(CoreAgentLifecycleEvent),
     Run(RunEvent),
-    Approval(ApprovalEvent),
+    Interaction(InteractionEvent),
     Turn(TurnEvent),
     Context(ContextEvent),
     Environment(EnvironmentEvent),

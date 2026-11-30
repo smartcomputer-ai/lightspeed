@@ -100,9 +100,12 @@ pub(crate) enum ChatCommand {
     InterruptRun {
         reason: Option<String>,
     },
-    DecideApproval {
-        approval_id: String,
-        decision: api::ApprovalDecisionKind,
+    /// Approve, reject, answer or dismiss an open interaction. `answer` fills
+    /// a question's single field.
+    RespondInteraction {
+        interaction_id: String,
+        action: api::InteractionAction,
+        answer: Option<String>,
         note: Option<String>,
     },
     PauseSession,
@@ -145,7 +148,7 @@ pub(crate) enum ChatEvent {
     ApprovalsPending {
         session_id: String,
         run_id: String,
-        approvals: Vec<api::PendingApprovalView>,
+        approvals: Vec<api::InteractionView>,
     },
     ToolChainsChanged {
         session_id: String,
@@ -171,20 +174,55 @@ pub(crate) struct ChatConnectionInfo {
     pub settings: ChatSettingsView,
 }
 
-pub(crate) fn approval_subject_text(subject: &api::ApprovalSubjectView) -> String {
+pub(crate) fn approval_subject_text(subject: &api::InteractionSubjectView) -> String {
     match subject {
-        api::ApprovalSubjectView::McpToolCall {
+        api::InteractionSubjectView::McpToolCall {
             server_label,
             tool_name,
             arguments_preview,
             ..
         } => format!("{tool_name} on {server_label}\n{arguments_preview}"),
-        api::ApprovalSubjectView::ExternalAgent { title, options } => {
+        api::InteractionSubjectView::ExternalAgent { title, options } => {
             if options.is_empty() {
                 title.clone()
             } else {
                 format!("{title}\n{}", options.join(" / "))
             }
+        }
+        api::InteractionSubjectView::Question { message } => message.clone(),
+    }
+}
+
+/// How to answer an open interaction from the chat: a question lists its
+/// options and takes `/answer`; anything else takes `/approve` or `/reject`.
+pub(crate) fn interaction_prompt(interaction: &api::InteractionView) -> String {
+    let id = &interaction.interaction_id;
+    let subject = approval_subject_text(&interaction.subject);
+    match interaction.kind {
+        api::InteractionKind::Approval => {
+            format!("approval required: {subject}\n/approve {id}  or  /reject {id} [note]")
+        }
+        api::InteractionKind::Input => {
+            let options = interaction
+                .fields
+                .iter()
+                .filter_map(|field| match &field.input {
+                    api::InteractionFieldInputView::Choice { options, .. } => Some(
+                        options
+                            .iter()
+                            .map(|option| option.label.clone().unwrap_or(option.value.clone()))
+                            .collect::<Vec<_>>()
+                            .join(" / "),
+                    ),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let mut text = format!("question: {subject}");
+            for line in options {
+                text.push_str(&format!("\noptions: {line}"));
+            }
+            text.push_str(&format!("\n/answer {id} <answer>  or  /reject {id}"));
+            text
         }
     }
 }

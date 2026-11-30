@@ -30,7 +30,7 @@ export const OPERATIONS = [
   "session/runs/list",
   "session/runs/read",
   "session/runs/cancel",
-  "session/runs/approvals/decide",
+  "session/interactions/respond",
   "session/runs/steer",
   "session/skills/list",
   "session/profiles/apply",
@@ -349,13 +349,13 @@ export const OPERATION_INFO = {
     summary: "Cancel a run",
     description: "Requests cancellation of the named queued or active run and returns its summary; observe session events for terminal completion. In-flight model and tool activity is aborted; no grace turn runs.",
   },
-  "session/runs/approvals/decide": {
+  "session/interactions/respond": {
     scope: "universe",
     streaming: false,
     notifications: [],
     access: {"action":"controlSession","kind":"universe"},
-    summary: "Decide pending run approvals",
-    description: "Approves or rejects MCP tool calls or external agent permission requests on the named active run. Valid decisions apply independently. A Lightspeed run resumes once every pending approval has a decision. A decision whose wait runs out reports status pending and can still apply.",
+    summary: "Respond to session interactions",
+    description: "Accepts or declines open approvals and questions, with values for a question's fields. Responses apply independently; the first valid one settles an interaction. An accepted non-blocking answer steers the active run or starts one, named by deliveredTo. A response whose wait runs out reports pending and can still apply.",
   },
   "session/runs/steer": {
     scope: "universe",
@@ -1523,13 +1523,13 @@ export interface OperationMap {
     result: Api.RunCancelResponse;
   };
   /**
-   * Decide pending run approvals
+   * Respond to session interactions
    *
-   * Approves or rejects MCP tool calls or external agent permission requests on the named active run. Valid decisions apply independently. A Lightspeed run resumes once every pending approval has a decision. A decision whose wait runs out reports status pending and can still apply.
+   * Accepts or declines open approvals and questions, with values for a question's fields. Responses apply independently; the first valid one settles an interaction. An accepted non-blocking answer steers the active run or starts one, named by deliveredTo. A response whose wait runs out reports pending and can still apply.
    */
-  "session/runs/approvals/decide": {
-    params: Api.RunApprovalsDecideParams;
-    result: Api.RunApprovalsDecideResponse;
+  "session/interactions/respond": {
+    params: Api.InteractionsRespondParams;
+    result: Api.InteractionsRespondResponse;
   };
   /**
    * Steer the active run

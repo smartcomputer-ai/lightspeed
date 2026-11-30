@@ -252,6 +252,31 @@ impl SessionTools {
         }
     }
 
+    /// Posts a question without waiting. The harness raises it as a
+    /// non-blocking interaction from the result's effect.
+    async fn invoke_ask_user(
+        &self,
+        request: &harness::ToolInvocationCallRequest,
+    ) -> Result<ToolInvocationResult, CoreAgentIoError> {
+        let call = &request.call;
+        let args: tools::ask_user::AskUserArgs = match self.read_tool_args(call).await? {
+            Ok(args) => args,
+            Err(failed) => return Ok(failed),
+        };
+        if let Err(error) = args.validate() {
+            return failed_result(self.blobs.as_ref(), call.call_id.clone(), error.to_string())
+                .await;
+        }
+        let output = tools::ask_user::AskUserOutput {
+            status: tools::ask_user::AskUserStatus::Posted,
+        };
+        let mut result = self
+            .succeeded_tool_result(call, &output, tools::ask_user::ASK_USER_RECEIPT)
+            .await?;
+        result.effects.push(args.effect());
+        Ok(result)
+    }
+
     async fn invoke_agent_close(
         &self,
         request: &harness::ToolInvocationCallRequest,
@@ -1955,6 +1980,16 @@ impl SessionTools {
         {
             return self
                 .invoke_agent_message(&request)
+                .await
+                .map(ToolCallExecution::Completed);
+        }
+        if call
+            .tool_id
+            .as_ref()
+            .is_some_and(|id| id.as_str() == tools::ask_user::ASK_USER_TOOL_ID)
+        {
+            return self
+                .invoke_ask_user(&request)
                 .await
                 .map(ToolCallExecution::Completed);
         }

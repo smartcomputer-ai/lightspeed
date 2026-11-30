@@ -61,6 +61,7 @@ export const RunSectionView = memo(function RunSectionView({
       ) : section.summary ? (
         <RunOutcomeLine summary={section.summary} showStatistics={showRunStatistics} />
       ) : null}
+      {section.questions?.map((question) => <TranscriptEntryView key={question.key} entry={question} />)}
       {section.reply && <TranscriptEntryView entry={section.reply} loadFullText={loadFullText} copyable />}
     </div>
   );
@@ -166,7 +167,7 @@ export function WorkList({
     }
     flush();
     rows.push(
-      <div key={entry.key} className={cn("min-w-0", entry.kind === "message" && "px-2 py-1")}>
+      <div key={entry.key} className={cn("min-w-0", entry.kind === "message" && "px-2 py-1", entry.kind === "question" && "py-0.5")}>
         <TranscriptEntryView entry={entry} loadFullText={loadFullText} />
       </div>,
     );

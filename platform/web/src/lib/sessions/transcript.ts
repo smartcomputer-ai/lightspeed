@@ -1,4 +1,4 @@
-import type { LlmUsageView, ToolItemStatus } from "@lightspeed-ai/sdk";
+import type { Attribution, InteractionValue, InteractionView, LlmUsageView, ToolItemStatus } from "@lightspeed-ai/sdk";
 import type { SessionEvent, SessionItem, SessionRunView, ToolCallDisplay, ToolAttachmentView } from "@/api";
 
 /// Folded chat model for a session. The event log is the source of truth;
@@ -63,7 +63,33 @@ export type TranscriptEntry =
   | { kind: "reasoning"; key: string; text: string; runId?: string; turnId?: string; providerKind?: string }
   | TranscriptToolGroup
   | TranscriptRunSummary
+  | TranscriptQuestion
   | { kind: "marker"; key: string; text: string; tone: "muted" | "error"; pending?: boolean };
+
+/// A request for input a run raised, at the point it was raised: the
+/// question as its arguments, the response as its result. Approvals keep
+/// their card at the foot of the transcript and never become entries.
+export interface TranscriptQuestion {
+  kind: "question";
+  /// `interaction-<interactionId>`.
+  key: string;
+  runId: string;
+  interaction: InteractionView;
+  /// The native `ask_user` call that raised it; the row stands in for it.
+  toolCallId?: string;
+  status: TranscriptQuestionStatus;
+  values?: Record<string, InteractionValue>;
+  note?: string;
+  respondedBy?: Attribution;
+  /// When the response or the expiry was observed.
+  settledAtMs?: number;
+}
+
+export type TranscriptQuestionStatus = "open" | "answered" | "dismissed" | "expired";
+
+export function questionKey(interactionId: string): string {
+  return `interaction-${interactionId}`;
+}
 
 export interface TranscriptRunSummary {
   kind: "run-summary";
@@ -360,19 +386,46 @@ export function applyEvents(
         }
         next.runRevision += 1;
         break;
-      case "approvalRequested":
+      case "interactionRequested":
+        // Only a blocking interaction holds its run; a question that does
+        // not block leaves the run's label alone.
+        if (kind.interaction.blocking && next.activeRun?.runId === String(kind.runId)
+          && next.activeRun.label !== APPROVAL_REQUIRED) {
+          setRunLabel(next, interactionWaitLabel([kind.interaction]));
+        }
+        if (kind.interaction.kind === "input") {
+          const key = questionKey(kind.interaction.interactionId);
+          if (!next.entries.some((entry) => entry.key === key)) {
+            next.entries.push({
+              kind: "question", key, runId: String(kind.runId), interaction: kind.interaction, status: "open",
+              ...(event.joins.toolCallId ? { toolCallId: event.joins.toolCallId } : {}),
+            });
+          }
+        }
         next.runRevision += 1;
         break;
-      case "approvalRunParked":
-        setRunLabel(next, "approval required");
+      case "interactionRunParked":
+        if (next.activeRun?.label !== APPROVAL_REQUIRED && next.activeRun?.label !== INPUT_REQUIRED) {
+          setRunLabel(next, APPROVAL_REQUIRED);
+        }
         next.runRevision += 1;
         break;
-      case "approvalRunUnparked":
+      case "interactionRunUnparked":
         setRunLabel(next, "working");
         next.runRevision += 1;
         break;
-      case "approvalDecided":
-      case "approvalCancelled":
+      case "interactionResponded":
+        settleQuestion(next, kind.interactionId, {
+          status: kind.action === "accept" ? "answered" : "dismissed",
+          ...(kind.values ? { values: kind.values } : {}),
+          ...(kind.note ? { note: kind.note } : {}),
+          ...(kind.respondedBy ? { respondedBy: kind.respondedBy } : {}),
+          settledAtMs: event.observedAtMs,
+        });
+        next.runRevision += 1;
+        break;
+      case "interactionExpired":
+        settleQuestion(next, kind.interactionId, { status: "expired", settledAtMs: event.observedAtMs });
         next.runRevision += 1;
         break;
       case "turnStarted":
@@ -571,6 +624,30 @@ function setCompactionMarker(state: TranscriptState, key: string, text: string, 
   else state.entries[index] = marker;
 }
 
+const APPROVAL_REQUIRED = "approval required";
+const INPUT_REQUIRED = "input required";
+
+/// The label of a run held by blocking interactions: an approval outranks
+/// a request for input.
+function interactionWaitLabel(interactions: readonly InteractionView[]): string {
+  return interactions.some((interaction) => interaction.kind === "approval") ? APPROVAL_REQUIRED : INPUT_REQUIRED;
+}
+
+/// Settles a question row, which may predate the loaded window.
+function settleQuestion(
+  state: TranscriptState,
+  interactionId: string,
+  settled: Pick<TranscriptQuestion, "status" | "values" | "note" | "respondedBy" | "settledAtMs">,
+) {
+  const key = questionKey(interactionId);
+  for (let index = state.entries.length - 1; index >= 0; index -= 1) {
+    const entry = state.entries[index]!;
+    if (entry.key !== key) continue;
+    if (entry.kind === "question") state.entries[index] = { ...entry, ...settled };
+    return;
+  }
+}
+
 function setRunLabel(state: TranscriptState, label: string) {
   if (state.activeRun && !state.activeRun.cancelling) {
     state.activeRun = { ...state.activeRun, label };
@@ -653,8 +730,10 @@ export function reconcileRuns(
     }
     if (run.startedAtMs != null) next.unstartedRuns.delete(runId);
     const phase = next.runPhases.get(runId);
-    // Parking covers tool promises and timers as well as human approvals.
-    const parkedLabel = run.pendingApprovals?.length ? "approval required" : "waiting for tools";
+    // Parking covers tool promises and timers as well as blocking
+    // interactions; a non-blocking question never holds its run.
+    const holding = (run.pendingInteractions ?? []).filter((interaction) => interaction.blocking);
+    const parkedLabel = holding.length ? interactionWaitLabel(holding) : "waiting for tools";
     switch (run.status) {
       case "completed":
       case "failed":

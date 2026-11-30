@@ -132,7 +132,7 @@ pub(super) fn workflow_state_needs_core_drive_for_state(state: &AgentSessionWork
             || state.core_state.runs.active.as_ref().is_some_and(|run| {
                 awaits::parked_tool_batch(&state.core_state).is_none()
                     && !(run.status == harness::RunStatus::Parked
-                        && run.pending_approvals().next().is_some())
+                        && run.open_interactions().next().is_some())
             }))
 }
 

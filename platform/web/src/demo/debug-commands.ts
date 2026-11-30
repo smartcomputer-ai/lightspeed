@@ -6,7 +6,7 @@ import type { BotRecord, DemoTurn, ResponderContext, SessionRecord, UniverseStat
 
 /// Debug commands for the demo backend. A chat message (or steering) that
 /// starts with `debug:` runs a command instead of the scripted reply, to
-/// reach states the scripts do not: an approval, a stopped workflow, an
+/// reach states the scripts do not: an approval, an open question, a stopped workflow, an
 /// environment failing, a bot paused. `debug: help` and unknown commands
 /// answer with the list. The demo entry installs the handler in debug mode
 /// only (VITE_ENABLE_DEBUG_MODE), so other builds leave this module out.
@@ -65,6 +65,27 @@ function approvalTurn({ universe, session }: DebugContext): DemoTurn {
       then: (approved) => approved
         ? { tools: [mcpCall(`${serverId}.create_issue`, args, { number: 512, url: "https://example.test/issues/512" })], text: "Approved. I created the issue (#512)." }
         : reply("Rejected, so I left it alone."),
+    },
+  };
+}
+
+/// A question that does not block, as Codex asks one: its message states
+/// the question and its options, then the form follows. The run ends, and
+/// the question stays open until someone answers or dismisses it.
+function questionTurn(): DemoTurn {
+  const title = "Which Game of Life pattern should I test next?";
+  const options = ["Glider", "Blinker", "Gosper glider gun"];
+  return {
+    thinking: "Two patterns would both make a good test; which one matters is the person's call.",
+    text: [title, "", ...options.map((option) => `- ${option}`)].join("\n"),
+    external: true,
+    question: {
+      // As the runtime presents an async Codex question: its title is the message.
+      message: title,
+      fields: [{ id: "answer", title, input: {
+        type: "choice", allowOther: true, options: options.map((value) => ({ value })),
+      } }],
+      answered: (values) => reply(`Testing the ${String(values.answer ?? "chosen")} pattern next.`),
     },
   };
 }
@@ -309,6 +330,12 @@ const COMMANDS: Command[] = [
     help: "asks to approve an MCP tool call; the session waits for approval",
     matches: is("approval"),
     turn: (_, context) => approvalTurn(context),
+  },
+  {
+    usage: "question",
+    help: "asks a question that stays open after the run ends; answering it starts a run",
+    matches: is("question"),
+    turn: () => questionTurn(),
   },
   {
     usage: "stop <failed|timed out|terminated|missing>",

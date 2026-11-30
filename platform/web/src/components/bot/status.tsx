@@ -30,7 +30,7 @@ export function botStatus(
   if (stateError) return { label: "Needs attention", tone: "attention" };
   // What its sessions are doing wins over the controller's own state: a run
   // someone started by chatting is work too.
-  if (activity === "waiting") return { label: "Waiting for approval", tone: "waiting" };
+  if (activity === "waiting") return { label: "Waiting for a response", tone: "waiting" };
   if (!controller) return { label: activity === "working" ? "Working" : "Starting", tone: activity === "working" ? "live" : "idle" };
   switch (controller.controllerStatus) {
     case "initializing":

@@ -382,23 +382,25 @@ impl SessionPreparationService {
             session_config.features.environments.is_some(),
             jobs,
         );
+        let record = self
+            .store
+            .load_session(session_id)
+            .await
+            .map_err(map_session_store_error)?;
         // A native child can report to its parent without its own delegation grant.
-        // All delegated sessions use the reserved prefix; ordinary roots need no lookup.
-        if !config.agent_message
-            && session_id
-                .as_str()
-                .starts_with(temporal_workflow::SUBAGENT_SESSION_ID_PREFIX)
-        {
-            config.agent_message = self
-                .store
-                .load_session(session_id)
-                .await
-                .map_err(map_session_store_error)?
-                .is_some_and(|record| {
-                    record.engine == harness::storage::SessionEngine::Core
-                        && record.origin.is_some()
-                });
+        if !config.agent_message {
+            config.agent_message = record.as_ref().is_some_and(|record| {
+                record.engine == harness::storage::SessionEngine::Core && record.origin.is_some()
+            });
         }
+        // Questions need someone to answer them. A child reports to its parent
+        // with agent_message, and a lifecycle controller such as a bot does not
+        // answer questions.
+        config.ask_user = record.as_ref().is_some_and(|record| {
+            record.engine == harness::storage::SessionEngine::Core
+                && record.origin.is_none()
+                && !record.lifecycle_controlled
+        });
         enable_concurrency_for_workflow_tools(&mut config, materialized.iter().copied());
         let mut toolset = register_toolset(&config)
             .map_err(|e| AgentApiError::internal(format!("build session tools: {e}")))?;

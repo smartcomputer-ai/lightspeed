@@ -32,7 +32,7 @@ pub struct SessionView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_failure: Option<SessionExecutionFailureView>,
     /// What the session is doing now: idle, working on a run, or waiting for
-    /// an approval. Lists carry the same value.
+    /// a response to a blocking interaction. Lists carry the same value.
     pub activity: SessionActivity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed_at_ms: Option<u64>,
@@ -57,6 +57,11 @@ pub struct SessionView {
     /// surfaces (steering, status) must read it from here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_run: Option<RunSummaryView>,
+    /// Every open interaction of the session, oldest first: the blocking ones
+    /// holding the active run and the non-blocking ones still awaiting an
+    /// answer. Answer them with `session/interactions/respond`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_interactions: Vec<InteractionView>,
     pub active_context: ContextView,
     #[serde(default)]
     pub active_tools: ActiveToolsView,
@@ -90,8 +95,10 @@ pub struct RunSummaryView {
     /// session's log has none; `session/runs/read` still totals it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<LlmUsageView>,
+    /// Open interactions this run raised. A blocking one holds the run; a
+    /// non-blocking one may stay open after the run ends.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pending_approvals: Vec<PendingApprovalView>,
+    pub pending_interactions: Vec<InteractionView>,
     /// Why a failed run failed. The message is cut to a preview here, and
     /// `session/runs/read` has all of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -244,8 +251,10 @@ pub struct RunView {
     /// (`cachedInputTokens / inputTokens`) is the prompt-cache hit rate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<LlmUsageView>,
+    /// Open interactions this run raised. A blocking one holds the run; a
+    /// non-blocking one may stay open after the run ends.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pending_approvals: Vec<PendingApprovalView>,
+    pub pending_interactions: Vec<InteractionView>,
     /// Why a failed run failed, with its whole message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<RunFailureView>,
@@ -256,12 +265,35 @@ pub struct RunView {
     pub earlier_events_omitted: bool,
 }
 
+/// A request a run raised for a response from outside the run. An approval
+/// asks for a decision that grants authority; an input request asks for
+/// information. A blocking interaction holds its run and expires with it. A
+/// non-blocking one stays open after its run ends; an accepted response then
+/// reaches the session as input. Anyone allowed to control the session can
+/// respond, whether a person, a program or another agent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct PendingApprovalView {
-    pub approval_id: String,
+pub struct InteractionView {
+    pub interaction_id: String,
+    /// The run that raised it.
+    pub run_id: RunId,
+    pub kind: InteractionKind,
+    pub blocking: bool,
     pub requested_at_ms: u64,
-    pub subject: ApprovalSubjectView,
+    pub subject: InteractionSubjectView,
+    /// What an accepted response supplies, keyed by field id in `values`.
+    /// Empty for a plain decision.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<InteractionFieldView>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum InteractionKind {
+    /// A decision that grants authority to act.
+    Approval,
+    /// Information the run asked for.
+    Input,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -270,7 +302,7 @@ pub struct PendingApprovalView {
     rename_all = "camelCase",
     rename_all_fields = "camelCase"
 )]
-pub enum ApprovalSubjectView {
+pub enum InteractionSubjectView {
     /// A permission requested by the environment's external harness.
     ExternalAgent { title: String, options: Vec<String> },
 
@@ -281,6 +313,75 @@ pub enum ApprovalSubjectView {
         arguments_ref: String,
         arguments_preview: String,
     },
+
+    /// A question from the agent. Its fields say what an answer supplies.
+    Question { message: String },
+}
+
+/// One value an accepted response supplies.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct InteractionFieldView {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub required: bool,
+    pub input: InteractionFieldInputView,
+}
+
+/// The value a field takes: text is a string, a number a JSON number, a
+/// boolean a JSON boolean, and a choice the chosen option's value, or a list
+/// of values when `multiple` is set.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum InteractionFieldInputView {
+    Text {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_length: Option<u32>,
+    },
+    Number {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        integer: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        minimum: Option<serde_json::Number>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        maximum: Option<serde_json::Number>,
+    },
+    Boolean,
+    Choice {
+        options: Vec<InteractionChoiceView>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        multiple: bool,
+        /// A value outside the options is accepted as the responder's own answer.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        allow_other: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct InteractionChoiceView {
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// One value of a response: a string, number, boolean, or list of strings,
+/// as the field's input type requires.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum InteractionValue {
+    Boolean(bool),
+    Number(serde_json::Number),
+    Text(String),
+    List(Vec<String>),
 }
 
 /// Provider-reported token usage for generations and compactions, or their sum. Every
@@ -722,9 +823,9 @@ pub enum ContextEntrySourceView {
         run_id: RunId,
         turn_id: String,
     },
-    ApprovalDecision {
+    InteractionResponse {
         run_id: RunId,
-        approval_id: String,
+        interaction_id: String,
     },
     Tool {
         run_id: RunId,

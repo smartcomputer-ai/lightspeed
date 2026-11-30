@@ -127,7 +127,7 @@ enum RuntimeMcpCallOutcome {
     /// The call must receive a single-use run-owned decision before the
     /// worker performs any MCP wire I/O.
     NeedsApproval {
-        subject: harness::ApprovalSubject,
+        subject: harness::InteractionSubject,
     },
 }
 
@@ -1260,11 +1260,14 @@ mod tests {
         let ToolInvokeCallActivityResult::NeedsApproval { subject } = outcome else {
             panic!("expected an approval outcome, got {outcome:?}");
         };
-        let harness::ApprovalSubject::McpToolCall {
+        let harness::InteractionSubject::McpToolCall {
             server_id,
             tool_name,
             ..
-        } = subject;
+        } = subject
+        else {
+            panic!("expected an MCP tool call subject");
+        };
         assert_eq!(server_id, "echo");
         assert_eq!(tool_name, ECHO_REMOTE);
         assert!(received_call_ids(&tools).is_empty());

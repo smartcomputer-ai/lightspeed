@@ -343,34 +343,6 @@ export type ProfileInstructions =
       blobRef: string;
       type: "textRef";
     };
-export type ApprovalDecisionFailureKind =
-  | (
-      | "invalidId"
-      | "unknown"
-      | "foreignRun"
-      | "alreadyDecided"
-      | "cancelled"
-      | "duplicate"
-      | "invalidNote"
-      | "rejected"
-    )
-  | "internal";
-export type ApprovalDecisionKind = "approve" | "reject";
-export type ApprovalDecisionStatus = ("decided" | "failed") | "pending";
-export type ApprovalSubjectView =
-  | {
-      kind: "externalAgent";
-      options: string[];
-      title: string;
-    }
-  | {
-      argumentsPreview: string;
-      argumentsRef: string;
-      kind: "mcpToolCall";
-      serverId: string;
-      serverLabel: string;
-      toolName: string;
-    };
 export type BotControllerStatus =
   | "initializing"
   | "degraded"
@@ -744,9 +716,9 @@ export type ContextEntrySourceView =
       type: "assistantOutput";
     }
   | {
-      approvalId: string;
+      interactionId: string;
       runId: string;
-      type: "approvalDecision";
+      type: "interactionResponse";
     }
   | {
       batchId?: string | null;
@@ -962,6 +934,66 @@ export type ExternalSessionConfigKind = "external";
  * are separate: several purposes may use the same provider API.
  */
 export type ModelDefaultSlot = "agentRun" | "speechToText";
+export type InteractionAction = "accept" | "decline";
+/**
+ * The value a field takes: text is a string, a number a JSON number, a
+ * boolean a JSON boolean, and a choice the chosen option's value, or a list
+ * of values when `multiple` is set.
+ */
+export type InteractionFieldInputView =
+  | {
+      maxLength?: number | null;
+      type: "text";
+    }
+  | {
+      integer?: boolean;
+      maximum?: number | null;
+      minimum?: number | null;
+      type: "number";
+    }
+  | {
+      type: "boolean";
+    }
+  | {
+      /**
+       * A value outside the options is accepted as the responder's own answer.
+       */
+      allowOther?: boolean;
+      multiple?: boolean;
+      options: InteractionChoiceView[];
+      type: "choice";
+    };
+export type InteractionKind = "approval" | "input";
+export type InteractionResponseFailureKind =
+  | ("invalidId" | "unknown" | "duplicate" | "invalidNote" | "rejected")
+  | "alreadySettled"
+  | "expired"
+  | "invalidValues"
+  | "internal";
+/**
+ * One value of a response: a string, number, boolean, or list of strings,
+ * as the field's input type requires.
+ */
+export type InteractionValue = boolean | number | string | string[];
+export type InteractionResponseStatus = ("responded" | "failed") | "pending";
+export type InteractionSubjectView =
+  | {
+      kind: "externalAgent";
+      options: string[];
+      title: string;
+    }
+  | {
+      argumentsPreview: string;
+      argumentsRef: string;
+      kind: "mcpToolCall";
+      serverId: string;
+      serverLabel: string;
+      toolName: string;
+    }
+  | {
+      kind: "question";
+      message: string;
+    };
 export type McpServerAuthPolicy =
   | {
       type: "none";
@@ -1420,31 +1452,33 @@ export type SessionEventKindView =
       type: "runCancellationRequested";
     }
   | {
-      approvalId: string;
+      interaction: InteractionView;
       runId: string;
-      subject: ApprovalSubjectView;
-      type: "approvalRequested";
+      type: "interactionRequested";
     }
   | {
       runId: string;
-      type: "approvalRunParked";
+      type: "interactionRunParked";
     }
   | {
       runId: string;
-      type: "approvalRunUnparked";
+      type: "interactionRunUnparked";
     }
   | {
-      approvalId: string;
-      decidedBy?: Attribution | null;
-      decision: ApprovalDecisionKind;
+      action: InteractionAction;
+      interactionId: string;
       note?: string | null;
+      respondedBy?: Attribution | null;
       runId: string;
-      type: "approvalDecided";
+      type: "interactionResponded";
+      values?: {
+        [k: string]: InteractionValue;
+      };
     }
   | {
-      approvalId: string;
+      interactionId: string;
       runId: string;
-      type: "approvalCancelled";
+      type: "interactionExpired";
     }
   | {
       output?: ContentRefView | null;
@@ -1719,7 +1753,7 @@ export interface SessionSummaryView {
   activeEnvironmentId?: string | null;
   /**
    * What the session is doing now: idle, working on a run, or waiting for
-   * an approval.
+   * a response to a blocking interaction.
    */
   activity: SessionActivity;
   /**
@@ -2548,20 +2582,6 @@ export interface AgentProfileSummary {
   profileId: ProfileId;
   revision: number;
   updatedAtMs: number;
-}
-export interface ApprovalDecisionFailure {
-  kind: ApprovalDecisionFailureKind;
-  message: string;
-}
-export interface ApprovalDecisionInput {
-  approvalId: string;
-  decision: ApprovalDecisionKind;
-  note?: string | null;
-}
-export interface ApprovalDecisionResult {
-  approvalId: string;
-  failure?: ApprovalDecisionFailure | null;
-  status: ApprovalDecisionStatus;
 }
 /**
  * Descriptive source, independent of the attachment's immutable content identity.
@@ -4886,6 +4906,77 @@ export interface InlineAgentProfile {
    */
   retention?: ProfileSessionRetention | null;
 }
+export interface InteractionChoiceView {
+  label?: string | null;
+  value: string;
+}
+/**
+ * One value an accepted response supplies.
+ */
+export interface InteractionFieldView {
+  description?: string | null;
+  id: string;
+  input: InteractionFieldInputView;
+  required?: boolean;
+  title?: string | null;
+}
+export interface InteractionResponseFailure {
+  kind: InteractionResponseFailureKind;
+  message: string;
+}
+export interface InteractionResponseInput {
+  action: InteractionAction;
+  interactionId: string;
+  note?: string | null;
+  /**
+   * Answers keyed by field id. Required with `accept` for each required
+   * field; a decline carries none.
+   */
+  values?: {
+    [k: string]: InteractionValue;
+  };
+}
+export interface InteractionResponseResult {
+  /**
+   * The run that received a non-blocking response as input: the active run
+   * it steered, or the run it started.
+   */
+  deliveredTo?: string | null;
+  failure?: InteractionResponseFailure | null;
+  interactionId: string;
+  status: InteractionResponseStatus;
+}
+/**
+ * A request a run raised for a response from outside the run. An approval
+ * asks for a decision that grants authority; an input request asks for
+ * information. A blocking interaction holds its run and expires with it. A
+ * non-blocking one stays open after its run ends; an accepted response then
+ * reaches the session as input. Anyone allowed to control the session can
+ * respond, whether a person, a program or another agent.
+ */
+export interface InteractionView {
+  blocking: boolean;
+  /**
+   * What an accepted response supplies, keyed by field id in `values`.
+   * Empty for a plain decision.
+   */
+  fields?: InteractionFieldView[];
+  interactionId: string;
+  kind: InteractionKind;
+  requestedAtMs: number;
+  /**
+   * The run that raised it.
+   */
+  runId: string;
+  subject: InteractionSubjectView;
+}
+export interface InteractionsRespondParams {
+  responses: InteractionResponseInput[];
+  sessionId: string;
+}
+export interface InteractionsRespondResponse {
+  results: InteractionResponseResult[];
+}
 export interface McpAdvertisedToolView {
   annotations?: McpToolAnnotationsView | null;
   description?: string | null;
@@ -5125,11 +5216,6 @@ export interface ModelProviderDiscoveryView {
   fetchedAtMs?: number | null;
   providerId: string;
 }
-export interface PendingApprovalView {
-  approvalId: string;
-  requestedAtMs: number;
-  subject: ApprovalSubjectView;
-}
 export interface ProfileApplyParams {
   expectedConfigRevision?: number | null;
   expectedToolsRevision?: number | null;
@@ -5165,7 +5251,7 @@ export interface SessionView {
   activeTools?: ActiveToolsView;
   /**
    * What the session is doing now: idle, working on a run, or waiting for
-   * an approval. Lists carry the same value.
+   * a response to a blocking interaction. Lists carry the same value.
    */
   activity: SessionActivity;
   closedAtMs?: number | null;
@@ -5220,6 +5306,12 @@ export interface SessionView {
    * Sub-agent lineage; absent for root sessions.
    */
   origin?: SessionOriginView | null;
+  /**
+   * Every open interaction of the session, oldest first: the blocking ones
+   * holding the active run and the non-blocking ones still awaiting an
+   * answer. Answer them with `session/interactions/respond`.
+   */
+  pendingInteractions?: InteractionView[];
   retention: SessionRetentionView;
   runs?: RunSummaryView[];
   /**
@@ -5243,7 +5335,11 @@ export interface RunSummaryView {
   failure?: RunFailureView | null;
   finishedAtMs?: number | null;
   id: string;
-  pendingApprovals?: PendingApprovalView[];
+  /**
+   * Open interactions this run raised. A blocking one holds the run; a
+   * non-blocking one may stay open after the run ends.
+   */
+  pendingInteractions?: InteractionView[];
   source: RunSummarySourceView;
   startedAtMs?: number | null;
   status: RunStatus;
@@ -5338,15 +5434,6 @@ export interface ProfileReadParams {
 export interface ProfileReadResponse {
   profile: AgentProfile;
 }
-export interface RunApprovalsDecideParams {
-  decisions: ApprovalDecisionInput[];
-  runId: string;
-  sessionId: string;
-}
-export interface RunApprovalsDecideResponse {
-  results: ApprovalDecisionResult[];
-  run: RunSummaryView;
-}
 export interface RunCancelParams {
   runId: string;
   sessionId: string;
@@ -5414,7 +5501,11 @@ export interface RunView {
    * or runs without a terminal output. Native metadata stays in the blob.
    */
   outputText?: string | null;
-  pendingApprovals?: PendingApprovalView[];
+  /**
+   * Open interactions this run raised. A blocking one holds the run; a
+   * non-blocking one may stay open after the run ends.
+   */
+  pendingInteractions?: InteractionView[];
   source: RunViewSource;
   /**
    * When the run left the queue and began executing, derived from the

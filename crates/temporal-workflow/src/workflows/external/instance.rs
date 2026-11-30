@@ -243,6 +243,7 @@ pub(super) async fn begin(
     s.cursor = 0;
     s.restoring = false;
     s.driver = AcpDriver::default();
+    s.interactions.clear();
     transport_to(
         ctx,
         args,
@@ -676,15 +677,12 @@ async fn act(
             let run = s
                 .active_run()
                 .ok_or_else(|| generation_error("unexpected permission without an active run"))?;
-            let number = s
-                .log
-                .interactions
-                .checked_add(1)
-                .ok_or_else(|| anyhow::anyhow!("external approval IDs exhausted"))?;
-            let id = format!("approval_{number}");
+            let id = next_interaction_id(s)?;
             let event = ExternalEvent::InteractionRequested {
                 run_id: run,
                 interaction_id: id.clone(),
+                kind: harness::InteractionKind::Approval,
+                blocking: true,
                 subject: permission
                     .title
                     .clone()
@@ -698,11 +696,76 @@ async fn act(
                         kind: o.kind.clone(),
                     })
                     .collect(),
+                fields: Vec::new(),
             };
-            s.permissions.insert(id, permission.into());
+            s.interactions
+                .insert(id, PendingInteraction::Permission(permission.into()));
             append(ctx, args, s, vec![event]).await?;
         }
-        AcpFact::PermissionExpired { .. } => expire(ctx, args, s, vec![fact]).await?,
+        AcpFact::ElicitationRequested(form) => {
+            let run = s
+                .active_run()
+                .ok_or_else(|| generation_error("unexpected form without an active run"))?;
+            let (fields, notes) = form_fields(form.fields);
+            // Codex's async form says only how it is delivered; its questions
+            // are the field titles.
+            let titles = fields
+                .iter()
+                .filter_map(|field| field.title.clone())
+                .collect::<Vec<_>>();
+            let message = match titles.as_slice() {
+                [title] if form.detached && titles.len() == fields.len() => title.clone(),
+                [_, _, ..] if form.detached && titles.len() == fields.len() => {
+                    "Please answer these questions.".to_owned()
+                }
+                _ if form.message.trim().is_empty() => "The agent asks for input.".to_owned(),
+                _ => form.message,
+            };
+            let open_questions = s
+                .log
+                .pending_interactions
+                .values()
+                .filter(|pending| !pending.blocking)
+                .count();
+            let acceptable = harness::validate_interaction_message(&message)
+                .and_then(|()| harness::validate_interaction_fields(&fields))
+                .is_ok()
+                && (!form.detached || open_questions < harness::MAX_OPEN_INTERACTIONS);
+            if !acceptable {
+                // A form Lightspeed cannot present is dismissed; the agent
+                // still has its question in the transcript.
+                let command = s
+                    .driver
+                    .respond_elicitation(&form.request_id, acp::AcpElicitationResponse::Cancel)
+                    .map_err(generation_error)?;
+                send(ctx, args, s, command, None, None).await?;
+                return Ok(());
+            }
+            let id = next_interaction_id(s)?;
+            let event = ExternalEvent::InteractionRequested {
+                run_id: run,
+                interaction_id: id.clone(),
+                kind: harness::InteractionKind::Input,
+                blocking: !form.detached,
+                subject: message,
+                options: Vec::new(),
+                fields: fields.clone(),
+            };
+            if !form.detached {
+                s.interactions.insert(
+                    id,
+                    PendingInteraction::Form {
+                        request_id: form.request_id,
+                        fields,
+                        notes,
+                    },
+                );
+            }
+            append(ctx, args, s, vec![event]).await?;
+        }
+        AcpFact::PermissionExpired { .. } | AcpFact::ElicitationClosed { .. } => {
+            expire(ctx, args, s, vec![fact]).await?
+        }
         AcpFact::PromptEnded {
             stop_reason,
             cancelled,
@@ -757,24 +820,189 @@ pub(super) async fn expire(
     let events = expire_events(s, facts);
     append(ctx, args, s, events).await
 }
+/// A blocking interaction expires when the agent releases its request.
 fn expire_events(s: &mut Snapshot, facts: Vec<AcpFact>) -> Vec<ExternalEvent> {
     let mut events = Vec::new();
     for fact in facts {
-        if let AcpFact::PermissionExpired { request_id } = fact
-            && let Some(id) = s
-                .permissions
-                .iter()
-                .find_map(|(id, p)| (p.request_id == request_id).then(|| id.clone()))
-            && let Some(run_id) = s.active_run()
+        let held = |pending: &PendingInteraction| match (&fact, pending) {
+            (AcpFact::PermissionExpired { request_id }, PendingInteraction::Permission(p)) => {
+                p.request_id == *request_id
+            }
+            (
+                AcpFact::ElicitationClosed { request_id },
+                PendingInteraction::Form {
+                    request_id: held, ..
+                },
+            ) => held == request_id,
+            _ => false,
+        };
+        let Some(id) = s
+            .interactions
+            .iter()
+            .find_map(|(id, pending)| held(pending).then(|| id.clone()))
+        else {
+            continue;
+        };
+        s.interactions.remove(&id);
+        if let Some(open) = s
+            .log
+            .pending_interactions
+            .get(&id)
+            .filter(|open| open.blocking)
         {
-            s.permissions.remove(&id);
             events.push(ExternalEvent::InteractionExpired {
-                run_id,
+                run_id: open.run_id,
                 interaction_id: id,
             });
         }
     }
     events
+}
+
+fn next_interaction_id(s: &Snapshot) -> anyhow::Result<String> {
+    let number = s
+        .log
+        .interactions
+        .checked_add(1)
+        .ok_or_else(|| anyhow::anyhow!("external interaction IDs exhausted"))?;
+    Ok(format!("interaction_{number}"))
+}
+
+/// The option Codex adds to a choice whose own answer goes to its note field.
+const OTHER_OPTION: &str = "None of the above";
+
+/// A form's fields as interaction fields. Agent forms offer only their own
+/// options, except that a choice with an own-answer box (Codex's note,
+/// Claude's "Other") becomes one choice that accepts an own answer; the box
+/// and Codex's "None of the above" option fold into it.
+fn form_fields(
+    fields: Vec<acp::AcpFormField>,
+) -> (Vec<harness::InteractionField>, BTreeMap<String, FormNote>) {
+    let choice = |id: &str| {
+        fields
+            .iter()
+            .any(|field| field.id == id && matches!(field.kind, acp::AcpFieldKind::Choice { .. }))
+    };
+    let mut notes = BTreeMap::new();
+    for field in &fields {
+        if let Some(question) = &field.note_for
+            && matches!(field.kind, acp::AcpFieldKind::Text { .. })
+            && choice(question)
+            && !notes.contains_key(question)
+        {
+            notes.insert(
+                question.clone(),
+                FormNote {
+                    field: field.id.clone(),
+                    other_option: None,
+                },
+            );
+        }
+    }
+    let folded = notes
+        .values()
+        .map(|note| note.field.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    let fields = fields
+        .into_iter()
+        .filter(|field| !folded.contains(&field.id))
+        .map(|field| {
+            let mut note = notes.get_mut(&field.id);
+            harness::InteractionField {
+                input: match field.kind {
+                    acp::AcpFieldKind::Text { max_length, .. } => {
+                        harness::InteractionFieldInput::Text { max_length }
+                    }
+                    acp::AcpFieldKind::Number {
+                        integer,
+                        minimum,
+                        maximum,
+                    } => harness::InteractionFieldInput::Number {
+                        integer,
+                        minimum,
+                        maximum,
+                    },
+                    acp::AcpFieldKind::Boolean => harness::InteractionFieldInput::Boolean,
+                    acp::AcpFieldKind::Choice { options, multiple } => {
+                        let allow_other = note.is_some();
+                        let mut kept = Vec::with_capacity(options.len());
+                        for option in options {
+                            match note {
+                                Some(ref mut note) if option.value == OTHER_OPTION => {
+                                    note.other_option = Some(option.value);
+                                }
+                                _ => kept.push(harness::InteractionChoice {
+                                    value: option.value,
+                                    label: option.label,
+                                }),
+                            }
+                        }
+                        harness::InteractionFieldInput::Choice {
+                            options: kept,
+                            multiple,
+                            allow_other,
+                        }
+                    }
+                },
+                id: field.id,
+                title: field.title,
+                description: field.description,
+                required: field.required,
+            }
+        })
+        .collect();
+    (fields, notes)
+}
+
+/// Response values in the agent's form shape: an own answer to a folded choice
+/// goes to its note field, with the choice set to the agent's "different
+/// answer" option when it has one.
+pub(super) fn form_content(
+    fields: &[harness::InteractionField],
+    notes: &BTreeMap<String, FormNote>,
+    values: &harness::InteractionValues,
+) -> anyhow::Result<BTreeMap<String, serde_json::Value>> {
+    let mut content = BTreeMap::new();
+    for (key, value) in values {
+        let offered = |text: &str| {
+            fields.iter().any(|field| {
+                field.id == *key
+                    && matches!(&field.input, harness::InteractionFieldInput::Choice { options, .. }
+                        if options.iter().any(|option| option.value == text))
+            })
+        };
+        let Some(note) = notes.get(key) else {
+            content.insert(key.clone(), serde_json::to_value(value)?);
+            continue;
+        };
+        match value {
+            harness::InteractionValue::Text(text) if !offered(text) => {
+                if let Some(other) = &note.other_option {
+                    content.insert(key.clone(), serde_json::Value::String(other.clone()));
+                }
+                content.insert(note.field.clone(), serde_json::Value::String(text.clone()));
+            }
+            // Several choices: the offered ones stay picks, own answers go to the box.
+            harness::InteractionValue::List(choices) => {
+                let (picked, own): (Vec<&String>, Vec<&String>) =
+                    choices.iter().partition(|choice| offered(choice));
+                if !picked.is_empty() {
+                    content.insert(key.clone(), serde_json::to_value(picked)?);
+                }
+                if !own.is_empty() {
+                    let own = own.iter().map(|text| text.as_str()).collect::<Vec<_>>();
+                    content.insert(
+                        note.field.clone(),
+                        serde_json::Value::String(own.join(", ")),
+                    );
+                }
+            }
+            _ => {
+                content.insert(key.clone(), serde_json::to_value(value)?);
+            }
+        }
+    }
+    Ok(content)
 }
 
 pub(super) async fn cancel_and_stop(
@@ -840,6 +1068,7 @@ pub(super) async fn stop(
 fn forget_process(s: &mut Snapshot) {
     s.config.retire(&s.driver);
     s.driver = AcpDriver::default();
+    s.interactions.clear();
     s.cursor = 0;
     s.restoring = false;
 }
@@ -1075,7 +1304,10 @@ mod tests {
             panic!("missing callback")
         };
         let mut s = Snapshot {
-            permissions: BTreeMap::from([("approval_2".into(), permission.into())]),
+            interactions: BTreeMap::from([(
+                "interaction_2".into(),
+                PendingInteraction::Permission(permission.into()),
+            )]),
             driver,
             progress: RunProgress {
                 prompted: true,
@@ -1093,6 +1325,14 @@ mod tests {
         });
         s.log.conversation = Some("s".into());
         s.log.can_restore = true;
+        s.log.pending_interactions.insert(
+            "interaction_2".into(),
+            harness::external::ExternalPendingInteraction {
+                run_id: 7,
+                blocking: true,
+                fields: Vec::new(),
+            },
+        );
         s.log.active = Some(ExternalRunRecord {
             id: 7,
             submission_id: None,
@@ -1113,7 +1353,7 @@ mod tests {
             [
                 ExternalEvent::InteractionExpired {
                     run_id: 7,
-                    interaction_id: "approval_2".into()
+                    interaction_id: "interaction_2".into()
                 },
                 ExternalEvent::InstanceLost {
                     instance_id: "generation-1".into(),
@@ -1126,7 +1366,7 @@ mod tests {
             outcome.clone().event(run).0,
             ExternalEvent::RunInterrupted { run_id: 7, .. }
         ));
-        assert!(s.permissions.is_empty());
+        assert!(s.interactions.is_empty());
         assert!(s.driver.prompt().is_err());
         // Appending the fence and the terminal moves the fold; the run is not requeued.
         for (seq, event) in events.iter().chain([&outcome.event(run).0]).enumerate() {
@@ -1214,10 +1454,10 @@ mod tests {
             events,
             [ExternalEvent::InteractionExpired {
                 run_id: 7,
-                interaction_id: "approval_2".into(),
+                interaction_id: "interaction_2".into(),
             }]
         );
-        assert!(s.permissions.is_empty());
+        assert!(s.interactions.is_empty());
         assert_eq!(transition.commands.len(), 2);
         assert_eq!(transition.commands[0].frame["method"], "session/cancel");
         assert_eq!(transition.commands[1].frame["id"], "callback");
@@ -1226,5 +1466,259 @@ mod tests {
             "cancelled"
         );
         assert!(s.driver.cancel().unwrap().commands.is_empty());
+    }
+
+    /// The outstanding run's agent asks with a form, async or holding the turn.
+    fn with_form(detached: bool) -> (Snapshot, acp::AcpElicitation) {
+        let mut s = outstanding();
+        let mut meta = json!({});
+        if detached {
+            meta = json!({"codex": {"delivery": "async"}});
+        }
+        let transition = receive(
+            &mut s.driver,
+            json!({
+                "jsonrpc": "2.0",
+                "id": "form",
+                "method": "elicitation/create",
+                "params": {
+                    "sessionId": "s",
+                    "mode": "form",
+                    "message": "Which pattern?",
+                    "requestedSchema": {
+                        "type": "object",
+                        "properties": {
+                            "pattern": {"type": "string", "oneOf": [
+                                {"const": "glider", "title": "Glider"},
+                                {"const": "blinker", "title": "Blinker"}
+                            ]}
+                        }
+                    },
+                    "_meta": meta
+                }
+            }),
+        );
+        let Some(AcpFact::ElicitationRequested(form)) = transition.facts.into_iter().next() else {
+            panic!("missing form")
+        };
+        assert_eq!(form.detached, detached);
+        let (fields, notes) = form_fields(form.fields.clone());
+        if !detached {
+            s.interactions.insert(
+                "interaction_3".into(),
+                PendingInteraction::Form {
+                    request_id: form.request_id.clone(),
+                    fields: fields.clone(),
+                    notes,
+                },
+            );
+        }
+        s.log.pending_interactions.insert(
+            "interaction_3".into(),
+            harness::external::ExternalPendingInteraction {
+                run_id: 7,
+                blocking: !detached,
+                fields: if detached { fields } else { Vec::new() },
+            },
+        );
+        (s, form)
+    }
+
+    #[test]
+    fn form_fields_keep_their_choices_and_offer_nothing_else() {
+        let (_, form) = with_form(true);
+        let (fields, notes) = form_fields(form.fields);
+        assert!(notes.is_empty());
+        assert_eq!(fields.len(), 1);
+        let harness::InteractionFieldInput::Choice {
+            options,
+            multiple,
+            allow_other,
+        } = &fields[0].input
+        else {
+            panic!("expected a choice, got {:?}", fields[0].input)
+        };
+        assert_eq!(
+            options.iter().map(|o| o.value.as_str()).collect::<Vec<_>>(),
+            ["glider", "blinker"]
+        );
+        assert!(!multiple && !allow_other);
+        harness::validate_interaction_fields(&fields).expect("presentable");
+    }
+
+    #[test]
+    fn a_closed_async_form_stays_open_and_a_closed_blocking_form_expires() {
+        let (mut async_form, form) = with_form(true);
+        let closed = vec![AcpFact::ElicitationClosed {
+            request_id: form.request_id.clone(),
+        }];
+        assert!(expire_events(&mut async_form, closed.clone()).is_empty());
+        assert!(
+            async_form
+                .log
+                .pending_interactions
+                .contains_key("interaction_3")
+        );
+
+        let (mut blocking, _) = with_form(false);
+        assert_eq!(
+            expire_events(&mut blocking, closed),
+            [ExternalEvent::InteractionExpired {
+                run_id: 7,
+                interaction_id: "interaction_3".into(),
+            }]
+        );
+        assert!(!blocking.interactions.contains_key("interaction_3"));
+    }
+
+    #[test]
+    fn a_new_process_releases_requests_but_keeps_open_forms() {
+        let (mut s, _) = with_form(true);
+        forget_process(&mut s);
+        assert!(s.interactions.is_empty());
+        assert_eq!(
+            s.log.pending_interactions["interaction_3"].fields[0].id,
+            "pattern"
+        );
+    }
+
+    #[test]
+    fn a_choice_with_a_note_field_becomes_one_choice_with_an_own_answer() {
+        let choice = |value: &str| acp::AcpChoice {
+            value: value.into(),
+            label: Some(value.into()),
+        };
+        let field = |id: &str, kind, note_for: Option<&str>| acp::AcpFormField {
+            id: id.into(),
+            title: Some(id.into()),
+            description: None,
+            required: false,
+            kind,
+            note_for: note_for.map(str::to_owned),
+        };
+        let text = acp::AcpFieldKind::Text {
+            min_length: None,
+            max_length: None,
+        };
+        let (fields, notes) = form_fields(vec![
+            field(
+                "question_0",
+                acp::AcpFieldKind::Choice {
+                    options: vec![choice("Kiwi"), choice("Mango"), choice(OTHER_OPTION)],
+                    multiple: false,
+                },
+                None,
+            ),
+            field("question_0_note", text.clone(), Some("question_0")),
+            field("question_1", text, None),
+        ]);
+        assert_eq!(
+            fields.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(),
+            ["question_0", "question_1"]
+        );
+        let harness::InteractionFieldInput::Choice {
+            options,
+            allow_other,
+            ..
+        } = &fields[0].input
+        else {
+            panic!("expected a choice")
+        };
+        assert!(*allow_other);
+        assert_eq!(
+            options.iter().map(|o| o.value.as_str()).collect::<Vec<_>>(),
+            ["Kiwi", "Mango"]
+        );
+
+        let text = |value: &str| harness::InteractionValue::Text(value.into());
+        let chosen = form_content(
+            &fields,
+            &notes,
+            &harness::InteractionValues::from([("question_0".into(), text("Kiwi"))]),
+        )
+        .unwrap();
+        assert_eq!(
+            chosen,
+            BTreeMap::from([("question_0".into(), json!("Kiwi"))])
+        );
+        let own = form_content(
+            &fields,
+            &notes,
+            &harness::InteractionValues::from([
+                ("question_0".into(), text("Durian")),
+                ("question_1".into(), text("no")),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            own,
+            BTreeMap::from([
+                ("question_0".into(), json!(OTHER_OPTION)),
+                ("question_0_note".into(), json!("Durian")),
+                ("question_1".into(), json!("no")),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_multiple_choice_sends_its_own_answers_through_the_other_box() {
+        let field = |id: &str, kind, note_for: Option<&str>| acp::AcpFormField {
+            id: id.into(),
+            title: Some(id.into()),
+            description: None,
+            required: false,
+            kind,
+            note_for: note_for.map(str::to_owned),
+        };
+        let (fields, notes) = form_fields(vec![
+            field(
+                "question_0",
+                acp::AcpFieldKind::Choice {
+                    options: vec![acp::AcpChoice {
+                        value: "Glider".into(),
+                        label: None,
+                    }],
+                    multiple: true,
+                },
+                None,
+            ),
+            field(
+                "question_0_custom",
+                acp::AcpFieldKind::Text {
+                    min_length: None,
+                    max_length: None,
+                },
+                Some("question_0"),
+            ),
+        ]);
+        assert_eq!(fields.len(), 1);
+        assert!(matches!(
+            fields[0].input,
+            harness::InteractionFieldInput::Choice {
+                multiple: true,
+                allow_other: true,
+                ..
+            }
+        ));
+        let content = form_content(
+            &fields,
+            &notes,
+            &harness::InteractionValues::from([(
+                "question_0".into(),
+                harness::InteractionValue::List(vec![
+                    "Glider".into(),
+                    "Acorn".into(),
+                    "Toad".into(),
+                ]),
+            )]),
+        )
+        .unwrap();
+        assert_eq!(
+            content,
+            BTreeMap::from([
+                ("question_0".into(), json!(["Glider"])),
+                ("question_0_custom".into(), json!("Acorn, Toad")),
+            ])
+        );
     }
 }

@@ -17,17 +17,17 @@ import {
   type MessageAttachment,
 } from "@lightspeed-ai/platform-shared";
 import type { Environment, ModelConfig, ProfileSessionRetention, ProfileSource, SessionView } from "@/api";
-import type { ProfileInstructions } from "@lightspeed-ai/sdk";
+import type { InteractionValue, ProfileInstructions } from "@lightspeed-ai/sdk";
 import {
   refreshDemoCompactionView,
   PROFILE_INSTRUCTIONS_KEY,
   cancelRun,
   closeSession,
-  decideApprovals,
   findRun,
   modelOf,
   newSession,
   pushEvent,
+  respondInteractions,
   setInstructions,
   startRun,
   steerRun,
@@ -583,23 +583,26 @@ export function sessionRoutes(store: DemoStore): Hono {
     });
   });
 
-  app.post("/:id/sessions/:sessionId/runs/:runId/approvals", async (c) => {
+  app.post("/:id/sessions/:sessionId/interactions/respond", async (c) => {
     const found = lookup(c);
     if (!found) return notFound(c, "not found in engine");
-    const runId = c.req.param("runId");
-    const run = findRun(found.session, runId);
-    if (!run) return notFound(c, "not found in engine");
     const body = await readBody<{
-      decisions?: Array<{ approvalId?: unknown; decision?: unknown; note?: unknown }>;
+      responses?: Array<{ interactionId?: unknown; action?: unknown; values?: unknown; note?: unknown }>;
     }>(c);
-    if (!Array.isArray(body.decisions) || body.decisions.length === 0) {
-      return badRequest(c, "decisions are required");
+    if (!Array.isArray(body.responses) || body.responses.length === 0) {
+      return badRequest(c, "responses are required");
     }
-    const results = decideApprovals(found.session, run, body.decisions.map((decision) => ({
-      approvalId: typeof decision.approvalId === "string" ? decision.approvalId : "",
-      decision: decision.decision === "approve" ? "approve" as const : "reject" as const,
-    })));
-    return c.json({ results, run });
+    if (body.responses.some((response) => response.action !== "accept" && response.action !== "decline")) {
+      return badRequest(c, "action must be accept or decline");
+    }
+    const results = respondInteractions(store, found.universe, found.session, body.responses.map((response) => ({
+      interactionId: typeof response.interactionId === "string" ? response.interactionId : "",
+      action: response.action === "accept" ? "accept" as const : "decline" as const,
+      ...(response.values && typeof response.values === "object" && !Array.isArray(response.values)
+        ? { values: response.values as Record<string, InteractionValue> } : {}),
+      ...(typeof response.note === "string" && response.note.trim() ? { note: response.note.trim() } : {}),
+    })), { kind: "actor", id: store.currentUser.id });
+    return c.json({ results });
   });
 
   return app;

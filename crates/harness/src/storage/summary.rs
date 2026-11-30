@@ -35,6 +35,10 @@ pub struct SessionSummary {
     pub active_external_run_id: Option<u64>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     external_pending_interactions: BTreeSet<String>,
+    /// Open non-blocking interactions of an external session and the run that
+    /// raised each. They outlive their run, so readers find them here.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub external_open_questions: BTreeMap<String, u64>,
     pub execution_failure: Option<ExecutionFailure>,
     pub execution_failure_at_ms: Option<u64>,
     pub last_message_preview: Option<String>,
@@ -159,15 +163,15 @@ pub fn affects_projection(kind: &str) -> bool {
                 | external_kind::RUN_FAILED
                 | external_kind::RUN_INTERRUPTED
                 | external_kind::INTERACTION_REQUESTED
-                | external_kind::INTERACTION_DECIDED
+                | external_kind::INTERACTION_RESPONDED
                 | external_kind::INTERACTION_EXPIRED
         )
         || matches!(
             kind,
             event_kind::LIFECYCLE_CLOSED
                 | event_kind::RUN_STARTED
-                | event_kind::APPROVAL_RUN_PARKED
-                | event_kind::APPROVAL_RUN_UNPARKED
+                | event_kind::INTERACTION_RUN_PARKED
+                | event_kind::INTERACTION_RUN_UNPARKED
                 | event_kind::TURN_STARTED
                 | event_kind::TURN_GENERATION_REQUESTED
                 | event_kind::TOOL_CALL_STARTED
@@ -332,6 +336,24 @@ pub fn project_summary(
 
 fn project_external(record: &mut SessionRecord, event: ExternalEvent, at_ms: u64) {
     let summary = &mut record.summary;
+    match &event {
+        ExternalEvent::InteractionRequested {
+            run_id,
+            interaction_id,
+            blocking: false,
+            ..
+        } => {
+            summary
+                .external_open_questions
+                .insert(interaction_id.clone(), *run_id);
+        }
+        ExternalEvent::InteractionResponded { interaction_id, .. }
+        | ExternalEvent::InteractionExpired { interaction_id, .. } => {
+            summary.external_open_questions.remove(interaction_id);
+        }
+        ExternalEvent::Closed {} => summary.external_open_questions.clear(),
+        _ => {}
+    }
     match event {
         ExternalEvent::Opened {
             agent_id,
@@ -371,15 +393,17 @@ fn project_external(record: &mut SessionRecord, event: ExternalEvent, at_ms: u64
             summary.execution_failure_at_ms = None;
             record.activity = SessionActivity::Working;
         }
+        // Only a blocking interaction holds the run and makes the session wait.
         ExternalEvent::InteractionRequested {
             run_id,
             interaction_id,
+            blocking: true,
             ..
         } if summary.active_external_run_id == Some(run_id) => {
             summary.external_pending_interactions.insert(interaction_id);
             record.activity = SessionActivity::Waiting;
         }
-        ExternalEvent::InteractionDecided {
+        ExternalEvent::InteractionResponded {
             run_id,
             interaction_id,
             ..
@@ -508,7 +532,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn projection_replays_activity_terminal_state_and_preserves_unrelated_failures() {
         use crate::storage::{CreateSession, InMemorySessionStore, SessionStore};
-        use crate::{ApprovalEvent, EnvironmentId, SessionId};
+        use crate::{InteractionEvent, EnvironmentId, SessionId};
         let initial = InMemorySessionStore::new()
             .create_session(CreateSession {
                 session_id: SessionId::new("summary-replay"),
@@ -526,8 +550,8 @@ mod tests {
             CoreAgentEvent::Environment(EnvironmentEvent::ActiveEnvironmentSet {
                 environment_id: EnvironmentId::new("machine"),
             }),
-            CoreAgentEvent::Approval(ApprovalEvent::RunParked { run_id }),
-            CoreAgentEvent::Approval(ApprovalEvent::RunUnparked { run_id }),
+            CoreAgentEvent::Interaction(InteractionEvent::RunParked { run_id }),
+            CoreAgentEvent::Interaction(InteractionEvent::RunUnparked { run_id }),
             CoreAgentEvent::Run(RunEvent::QueuedCancelled {
                 run_id: RunId::new(2),
                 requested_by: None,

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    ApprovalDecisionCommand, BlobRef, ContextEntryInput, ContextEntryKey,
+    InteractionResponseCommand, BlobRef, ContextEntryInput, ContextEntryKey,
     DeclaredSessionWorkflowTools, EnvironmentId, PromiseId, PromiseResolution, RunId,
     RunRequestCommand, SessionConfig, SubmissionId, ToolId, ToolPatch, ToolSpec,
     UnparkToolBatchCommand, WorkflowToolDeclaration, WorkflowToolInvocationId,
@@ -103,7 +103,7 @@ pub enum CoreAgentCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         requested_by: Option<crate::Attribution>,
     },
-    DecideApproval(ApprovalDecisionCommand),
+    RespondInteraction(InteractionResponseCommand),
     /// Force the matching active run to `cancelled` regardless of open turn
     /// or tool-batch state. Watchdog/recovery surface: admission is an
     /// idempotent no-op when the run is no longer active.

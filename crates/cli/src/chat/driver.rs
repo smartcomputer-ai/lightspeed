@@ -489,11 +489,15 @@ impl ChatSessionDriver {
             ChatCommand::NewSession => self.new_session().await,
             ChatCommand::SteerRun { text } => self.steer_active_run(text).await,
             ChatCommand::InterruptRun { .. } => self.cancel_active_run().await,
-            ChatCommand::DecideApproval {
-                approval_id,
-                decision,
+            ChatCommand::RespondInteraction {
+                interaction_id,
+                action,
+                answer,
                 note,
-            } => self.decide_approval(approval_id, decision, note).await,
+            } => {
+                self.respond_interaction(interaction_id, action, answer, note)
+                    .await
+            }
             ChatCommand::PauseSession | ChatCommand::ResumeSession => {
                 Ok(vec![ChatEvent::Error(ChatErrorView {
                     message: "pause/resume is not implemented for Lightspeed API sessions".into(),
@@ -702,10 +706,11 @@ impl ChatSessionDriver {
         Ok(events)
     }
 
-    async fn decide_approval(
+    async fn respond_interaction(
         &mut self,
-        approval_id: String,
-        decision: api::ApprovalDecisionKind,
+        interaction_id: String,
+        action: api::InteractionAction,
+        answer: Option<String>,
         note: Option<String>,
     ) -> Result<Vec<ChatEvent>> {
         let session = self
@@ -717,23 +722,23 @@ impl ChatSessionDriver {
             .await
             .map_err(api_error)?
             .session;
-        let run = session
-            .runs
+        let interaction = session
+            .pending_interactions
             .iter()
-            .find(|run| {
-                run.pending_approvals
-                    .iter()
-                    .any(|approval| approval.approval_id == approval_id)
-            })
-            .ok_or_else(|| anyhow!("pending approval not found: {approval_id}"))?;
+            .find(|interaction| interaction.interaction_id == interaction_id)
+            .ok_or_else(|| anyhow!("open interaction not found: {interaction_id}"))?;
+        let values = match answer {
+            Some(answer) => answer_values(interaction, &answer)?,
+            None => Default::default(),
+        };
         let response = self
             .api
-            .decide_run_approvals(api::RunApprovalsDecideParams {
+            .respond_interactions(api::InteractionsRespondParams {
                 session_id: self.session_id.clone(),
-                run_id: run.id.clone(),
-                decisions: vec![api::ApprovalDecisionInput {
-                    approval_id: approval_id.clone(),
-                    decision,
+                responses: vec![api::InteractionResponseInput {
+                    interaction_id: interaction_id.clone(),
+                    action,
+                    values,
                     note,
                 }],
             })
@@ -742,10 +747,10 @@ impl ChatSessionDriver {
         let result = response
             .results
             .first()
-            .ok_or_else(|| anyhow!("approval decision returned no result"))?;
-        if result.status == api::ApprovalDecisionStatus::Failed {
+            .ok_or_else(|| anyhow!("the response returned no result"))?;
+        if result.status == api::InteractionResponseStatus::Failed {
             return Err(anyhow!(
-                "approval decision failed: {}",
+                "the response failed: {}",
                 result
                     .failure
                     .as_ref()
@@ -755,7 +760,7 @@ impl ChatSessionDriver {
         }
         let mut events = vec![self.notice_event(
             "approval",
-            approval_decision_notice(decision, result.status, &approval_id),
+            approval_decision_notice(action, result.status, &interaction_id),
         )];
         events.extend(self.drain_event_log().await?);
         Ok(events)
@@ -905,15 +910,18 @@ impl ChatSessionDriver {
                 run_seq_from_id(&active_run.id),
             ));
         }
-        for run in session
-            .runs
-            .iter()
-            .filter(|run| !run.pending_approvals.is_empty())
-        {
+        let mut by_run = BTreeMap::<String, Vec<api::InteractionView>>::new();
+        for interaction in &session.pending_interactions {
+            by_run
+                .entry(interaction.run_id.clone())
+                .or_default()
+                .push(interaction.clone());
+        }
+        for (run_id, approvals) in by_run {
             events.push(ChatEvent::ApprovalsPending {
                 session_id: self.session_id.clone(),
-                run_id: run.id.clone(),
-                approvals: run.pending_approvals.clone(),
+                run_id,
+                approvals,
             });
         }
         events.push(ChatEvent::StatusChanged(ChatStatus {
@@ -1261,14 +1269,14 @@ impl ChatSessionDriver {
             SessionEventKindView::RunCancellationRequested { .. } => {
                 events.push(self.status_event("cancelling"));
             }
-            SessionEventKindView::ApprovalRequested { .. }
-            | SessionEventKindView::ApprovalRunParked { .. } => {
-                events.push(self.status_event("waiting for approval"));
+            SessionEventKindView::InteractionRequested { .. }
+            | SessionEventKindView::InteractionRunParked { .. } => {
+                events.push(self.status_event("waiting for a response"));
             }
-            SessionEventKindView::ApprovalDecided { .. }
-            | SessionEventKindView::ApprovalRunUnparked { .. }
-            | SessionEventKindView::ApprovalCancelled { .. } => {
-                events.push(self.status_event("approval resolved"));
+            SessionEventKindView::InteractionResponded { .. }
+            | SessionEventKindView::InteractionRunUnparked { .. }
+            | SessionEventKindView::InteractionExpired { .. } => {
+                events.push(self.status_event("interaction settled"));
             }
             SessionEventKindView::SessionOpened { .. }
             | SessionEventKindView::SessionConfigChanged { .. }
@@ -2099,28 +2107,90 @@ fn event_needs_snapshot(kind: &SessionEventKindView) -> bool {
             | SessionEventKindView::RunCompleted { .. }
             | SessionEventKindView::RunFailed { .. }
             | SessionEventKindView::RunCancelled { .. }
-            | SessionEventKindView::ApprovalRequested { .. }
-            | SessionEventKindView::ApprovalDecided { .. }
-            | SessionEventKindView::ApprovalCancelled { .. }
+            | SessionEventKindView::InteractionRequested { .. }
+            | SessionEventKindView::InteractionResponded { .. }
+            | SessionEventKindView::InteractionExpired { .. }
             | SessionEventKindView::ToolBatchCompleted { .. }
     )
 }
 
-fn approval_decision_label(decision: api::ApprovalDecisionKind) -> &'static str {
+fn approval_decision_label(decision: api::InteractionAction) -> &'static str {
     match decision {
-        api::ApprovalDecisionKind::Approve => "approved",
-        api::ApprovalDecisionKind::Reject => "rejected",
+        api::InteractionAction::Accept => "approved",
+        api::InteractionAction::Decline => "rejected",
     }
 }
 
+/// One line of chat input as the values of a question with a single field: a
+/// choice matches an option's value or label, several choices are separated by
+/// commas, and a question that accepts its own answer takes any text.
+fn answer_values(
+    interaction: &api::InteractionView,
+    answer: &str,
+) -> Result<std::collections::BTreeMap<String, api::InteractionValue>> {
+    let [field] = interaction.fields.as_slice() else {
+        return Err(anyhow!(
+            "this question has {} fields; answer it in the web app",
+            interaction.fields.len()
+        ));
+    };
+    let choose = |options: &[api::InteractionChoiceView], allow_other: bool, text: &str| {
+        options
+            .iter()
+            .find(|option| {
+                option.value.eq_ignore_ascii_case(text)
+                    || option
+                        .label
+                        .as_deref()
+                        .is_some_and(|label| label.eq_ignore_ascii_case(text))
+            })
+            .map(|option| option.value.clone())
+            .or_else(|| allow_other.then(|| text.to_owned()))
+            .ok_or_else(|| anyhow!("`{text}` is not one of the options"))
+    };
+    let value = match &field.input {
+        api::InteractionFieldInputView::Text { .. } => api::InteractionValue::Text(answer.to_owned()),
+        api::InteractionFieldInputView::Boolean => {
+            match answer.to_ascii_lowercase().as_str() {
+                "yes" | "y" | "true" => api::InteractionValue::Boolean(true),
+                "no" | "n" | "false" => api::InteractionValue::Boolean(false),
+                _ => return Err(anyhow!("answer yes or no")),
+            }
+        }
+        api::InteractionFieldInputView::Number { .. } => api::InteractionValue::Number(
+            answer
+                .parse::<serde_json::Number>()
+                .map_err(|_| anyhow!("answer with a number"))?,
+        ),
+        api::InteractionFieldInputView::Choice {
+            options,
+            multiple: false,
+            allow_other,
+        } => api::InteractionValue::Text(choose(options, *allow_other, answer)?),
+        api::InteractionFieldInputView::Choice {
+            options,
+            multiple: true,
+            allow_other,
+        } => api::InteractionValue::List(
+            answer
+                .split(',')
+                .map(str::trim)
+                .filter(|choice| !choice.is_empty())
+                .map(|choice| choose(options, *allow_other, choice))
+                .collect::<Result<_>>()?,
+        ),
+    };
+    Ok(std::collections::BTreeMap::from([(field.id.clone(), value)]))
+}
+
 fn approval_decision_notice(
-    decision: api::ApprovalDecisionKind,
-    status: api::ApprovalDecisionStatus,
+    decision: api::InteractionAction,
+    status: api::InteractionResponseStatus,
     approval_id: &str,
 ) -> String {
     let label = approval_decision_label(decision);
     match status {
-        api::ApprovalDecisionStatus::Pending => {
+        api::InteractionResponseStatus::Pending => {
             format!("{label} {approval_id}, but the session is busy and has not applied it yet")
         }
         _ => format!("{label} {approval_id}"),
@@ -2500,11 +2570,11 @@ fn print_event(event: &ChatEvent, show_stats: bool) -> Result<()> {
             for approval in approvals {
                 println!(
                     "approval {} pending for run {}: {}\n  /approve {}\n  /reject {} [note]",
-                    approval.approval_id,
+                    approval.interaction_id,
                     run_id,
                     super::protocol::approval_subject_text(&approval.subject),
-                    approval.approval_id,
-                    approval.approval_id
+                    approval.interaction_id,
+                    approval.interaction_id
                 );
             }
         }
@@ -3098,7 +3168,7 @@ mod tests {
         assert_eq!(turn.run.unwrap().stats.tool_calls, Some(1));
         assert_eq!(
             super::super::protocol::approval_subject_text(
-                &api::ApprovalSubjectView::ExternalAgent {
+                &api::InteractionSubjectView::ExternalAgent {
                     title: "Read the repository?".into(),
                     options: vec!["Allow once".into(), "Reject once".into()]
                 }
@@ -3110,13 +3180,13 @@ mod tests {
     #[test]
     fn a_held_approval_decision_does_not_read_as_applied() {
         let notice = |status| {
-            approval_decision_notice(api::ApprovalDecisionKind::Approve, status, "approval_1")
+            approval_decision_notice(api::InteractionAction::Accept, status, "approval_1")
         };
         assert_eq!(
-            notice(api::ApprovalDecisionStatus::Decided),
+            notice(api::InteractionResponseStatus::Responded),
             "approved approval_1"
         );
-        assert!(notice(api::ApprovalDecisionStatus::Pending).contains("has not applied it yet"));
+        assert!(notice(api::InteractionResponseStatus::Pending).contains("has not applied it yet"));
     }
 
     #[test]
@@ -3236,7 +3306,7 @@ mod tests {
                 }],
             }],
             usage: None,
-            pending_approvals: Vec::new(),
+            pending_interactions: Vec::new(),
             failure: None,
             earlier_events_omitted: false,
         };
@@ -3314,7 +3384,7 @@ mod tests {
             }],
             tool_batches: Vec::new(),
             usage: None,
-            pending_approvals: Vec::new(),
+            pending_interactions: Vec::new(),
             failure: None,
             earlier_events_omitted: false,
         };

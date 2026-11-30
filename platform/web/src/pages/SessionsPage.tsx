@@ -16,7 +16,7 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
-import { AddIcon, BotIcon, ConfigureIcon, DeleteIcon, FilterIcon, LoadingIcon, RemoveIcon, SelectModeIcon, SessionCloseIcon, SessionIcon } from "@/icons";
+import { AddIcon, BotIcon, ConfigureIcon, DeleteIcon, FilterIcon, LoadingIcon, QuestionIcon, RemoveIcon, SelectModeIcon, SessionCloseIcon, SessionIcon } from "@/icons";
 import {
   api,
   botLabel,
@@ -27,7 +27,7 @@ import {
   type ProfileSummary,
   type SessionListPage,
   type SessionRunAccepted,
-  type SessionRunApprovalsDecided,
+  type SessionInteractionsResponded,
   SessionRunCancelled,
   SessionRunSteered,
   SessionRunView,
@@ -98,13 +98,22 @@ import { findFileReference, filesByHandle } from "@/lib/file-references";
 import { appHref, blobHref } from "@/lib/blob-view";
 import { Switch } from "@/components/ui/switch";
 import {
-  ApprovalCards,
   QueuedRunsBar,
   SystemChips,
   TranscriptEntryView,
   type QueuedRunItem,
 } from "@/components/session/transcript-view";
 import { RunSectionView } from "@/components/session/run-section";
+import {
+  InteractionCards,
+  InteractionResponseContext,
+  type InteractionResponder,
+  type InteractionResponding,
+  type InteractionValues,
+  type LocalInteractionResponse,
+} from "@/components/session/interaction-cards";
+import { questionKey } from "@/lib/sessions/transcript";
+import type { TranscriptSection } from "@/lib/sessions/run-sections";
 import { TranscriptMotionProvider } from "@/components/session/transcript-motion";
 import { TranscriptLinksContext, type TranscriptLinks } from "@/components/session/tool-trace";
 import { projectSubmissions, submissionReducer, type LocalSubmission } from "@/lib/sessions/submissions";
@@ -121,7 +130,7 @@ import {
   type TranscriptMedia,
 } from "@/lib/sessions/transcript";
 import type { SentAttachment } from "@/lib/composer-attachments";
-import type { RunView } from "@lightspeed-ai/sdk";
+import type { InteractionAction, InteractionView, RunView } from "@lightspeed-ai/sdk";
 import { postUntilAccepted } from "@/lib/sessions/held-request";
 import { queuedMessage, queuedRecoverySubmissionId, readQueuedRecovery, steeringWasNotSubmitted, storeQueuedRecovery, type QueuedMessageRecovery } from "@/lib/sessions/queued-message";
 import { useSessionConfigEditorOptions } from "@/lib/sessions/editor-options";
@@ -1552,14 +1561,14 @@ export function SessionDetail({
   const canClose = mayClose(session.data?.access);
   const canDelete = mayDelete(session.data?.access);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [decidingApproval, setDecidingApproval] = useState<{
-    approvalId: string;
-    decision: "approve" | "reject";
-  } | null>(null);
-  const [approvalError, setApprovalError] = useState<{
-    approvalId: string;
+  const [responding, setResponding] = useState<InteractionResponding | null>(null);
+  const [interactionError, setInteractionError] = useState<{
+    interactionId: string;
     message: string;
   } | null>(null);
+  // Responses sent from here, shown on their question rows until the
+  // response events arrive.
+  const [respondedLocally, setRespondedLocally] = useState<ReadonlyMap<string, LocalInteractionResponse>>(() => new Map());
 
   const { showRunStatistics, collapseCompletedRuns, showSessionResources } = useUserPreferences();
   const resources = useSessionResources(
@@ -1586,8 +1595,9 @@ export function SessionDetail({
   const reconcileRuns = tail.reconcileRuns;
   const sessionRuns = session.data?.runs;
   const sessionActiveRun = session.data?.activeRun;
-  const approvalRun = sessionActiveRun?.pendingApprovals?.length
-    ? sessionActiveRun : sessionRuns?.find((run) => (run.pendingApprovals?.length ?? 0) > 0);
+  // Every open interaction of the session, including questions that stay
+  // open after the run that asked them has ended.
+  const pendingInteractions = session.data?.pendingInteractions ?? [];
   useEffect(() => {
     if (tail.phase === "live") {
       reconcileRuns([...(sessionRuns ?? []), ...(sessionActiveRun ? [sessionActiveRun] : [])]);
@@ -2017,47 +2027,86 @@ export function SessionDetail({
     queueActions.current.delete(id);
   };
 
-  const decideApproval = async (
-    approvalId: string,
-    decision: "approve" | "reject",
+  const respondToInteraction = async (
+    interactionId: string,
+    action: InteractionAction,
+    values?: InteractionValues,
   ) => {
-    if (!canControl || !approvalRun) return;
-    setApprovalError(null);
-    setDecidingApproval({ approvalId, decision });
+    if (!canControl) return;
+    setInteractionError(null);
+    setResponding({ interactionId, action });
     try {
-      const response = await api<SessionRunApprovalsDecided>(
+      const response = await api<SessionInteractionsResponded>(
         "POST",
-        `/api/ui/universes/${universeId}/sessions/${sessionId}/runs/${approvalRun.id}/approvals`,
-        { decisions: [{ approvalId, decision }] },
+        `/api/ui/universes/${universeId}/sessions/${sessionId}/interactions/respond`,
+        { responses: [{ interactionId, action, ...(values ? { values } : {}) }] },
       );
       const result = response.results[0];
       if (!result || result.status === "failed") {
-        throw new Error(result?.failure?.message ?? "The approval decision was not accepted");
+        throw new Error(result?.failure?.message ?? "The response was not accepted");
       }
       if (result.status === "pending") {
-        setApprovalError({ approvalId, message: "The session is busy, so this decision has not applied yet. It can still apply." });
+        setInteractionError({ interactionId, message: "The session is busy, so this response has not applied yet. It can still apply." });
+      } else {
+        setRespondedLocally((current) => new Map(current).set(interactionId, {
+          action, ...(values ? { values } : {}), atMs: Date.now(),
+        }));
+        // Settled: drop the card now rather than after the refetch.
+        const settled = (list?: InteractionView[]) => list?.filter((item) => item.interactionId !== interactionId);
+        queryClient.setQueryData<SessionView>(
+          ["session", universeId, sessionId],
+          (current) => current
+            ? {
+                ...current,
+                pendingInteractions: settled(current.pendingInteractions),
+                runs: current.runs?.map((run) => ({ ...run, pendingInteractions: settled(run.pendingInteractions) })),
+                activeRun: current.activeRun
+                  ? { ...current.activeRun, pendingInteractions: settled(current.activeRun.pendingInteractions) }
+                  : current.activeRun,
+              }
+            : current,
+        );
       }
-      queryClient.setQueryData<SessionView>(
-        ["session", universeId, sessionId],
-        (current) => current
-          ? {
-              ...current,
-              runs: current.runs?.map((run) =>
-                run.id === response.run.id ? response.run : run,
-              ),
-            }
-          : current,
-      );
-      await session.refetch();
     } catch (error) {
-      setApprovalError({
-        approvalId,
+      setInteractionError({
+        interactionId,
         message: error instanceof Error ? error.message : String(error),
       });
     } finally {
-      setDecidingApproval(null);
+      setResponding(null);
+      // A settled, expired or answered-elsewhere interaction leaves the list.
+      void session.refetch();
     }
   };
+
+  const respondRef = useRef(respondToInteraction);
+  respondRef.current = respondToInteraction;
+  const onRespond = useCallback(
+    (interactionId: string, action: InteractionAction, values?: InteractionValues) =>
+      void respondRef.current(interactionId, action, values),
+    [],
+  );
+  const responder = useMemo<InteractionResponder>(() => ({
+    ...(canControl ? { onRespond } : {}),
+    responding,
+    error: interactionError,
+    responded: respondedLocally,
+  }), [canControl, onRespond, responding, interactionError, respondedLocally]);
+  // Questions are rows in the transcript where they were asked. The foot
+  // keeps approvals, and questions asked before the loaded history.
+  const questionsInTranscript = useMemo(
+    () => new Set(entries.flatMap((entry) => entry.kind === "question" ? [entry.key] : [])),
+    [entries],
+  );
+  const tailInteractions = pendingInteractions.filter((interaction) =>
+    interaction.kind === "approval" || !questionsInTranscript.has(questionKey(interaction.interactionId)));
+  const openQuestions = pendingInteractions.filter((interaction) =>
+    interaction.kind === "input" && !respondedLocally.has(interaction.interactionId));
+  const firstOpenQuestion = openQuestions[0];
+  const openQuestionTarget = firstOpenQuestion ? {
+    interactionId: firstOpenQuestion.interactionId,
+    messageId: sectionHolding(displaySections, questionKey(firstOpenQuestion.interactionId)) ?? "interactions",
+  } : null;
 
   const closeSession = useMutation({
     meta: { blocking: true },
@@ -2271,6 +2320,7 @@ export function SessionDetail({
         </div>
       )}
       <TranscriptLinksContext.Provider value={transcriptLinks}>
+      <InteractionResponseContext.Provider value={responder}>
       <MessageScrollerProvider key={`${universeId}/${sessionId}`} autoScroll defaultScrollPosition="end">
         <TranscriptMotionProvider sections={displaySections} ready={tail.phase === "live"} historyRevision={tail.historyRevision}>
         <MessageScroller className="min-h-0 flex-1">
@@ -2323,15 +2373,9 @@ export function SessionDetail({
                   }} />
                 </MessageScrollerItem>
               )}
-              {approvalRun && (
-                <MessageScrollerItem messageId={`approvals-${approvalRun.id}`}>
-                  <ApprovalCards
-                    approvals={approvalRun.pendingApprovals ?? []}
-                    deciding={decidingApproval}
-                    error={approvalError}
-                    onDecide={canControl ? (approvalId, decision) =>
-                      void decideApproval(approvalId, decision) : undefined}
-                  />
+              {tailInteractions.length > 0 && (
+                <MessageScrollerItem messageId="interactions">
+                  <InteractionCards interactions={tailInteractions} />
                 </MessageScrollerItem>
               )}
               {tail.error && entries.length > 0 && (
@@ -2341,6 +2385,7 @@ export function SessionDetail({
           </MessageScrollerViewport>
           <MessageScrollerButton />
         </MessageScroller>
+        <OpenQuestionsPill count={openQuestions.length} target={openQuestionTarget} />
         <SessionScrollFollower
           followRequest={followRequest}
           ready={tail.phase === "live"}
@@ -2351,6 +2396,7 @@ export function SessionDetail({
         />
         </TranscriptMotionProvider>
       </MessageScrollerProvider>
+      </InteractionResponseContext.Provider>
       </TranscriptLinksContext.Provider>
       {!closed && (
         <QueuedRunsBar
@@ -2489,6 +2535,39 @@ function queuedRunText(
   }
   const sent = pending.find((message) => message.runId === runId);
   return sent?.text || attachmentSummary(sent?.media) || "(queued message)";
+}
+
+/// The section a transcript entry is drawn in, for scrolling to it.
+function sectionHolding(sections: TranscriptSection[], key: string): string | undefined {
+  return sections.find((section) => section.kind === "run"
+    ? section.work.some((entry) => entry.key === key) || section.questions?.some((entry) => entry.key === key)
+    : section.kind === "entry" && section.entry.key === key)?.key;
+}
+
+/// Above the composer while questions wait for an answer: takes the reader
+/// to the first one, wherever it was asked.
+function OpenQuestionsPill({ count, target }: {
+  count: number;
+  target: { interactionId: string; messageId: string } | null;
+}) {
+  const { scrollToMessage } = useMessageScroller();
+  if (count === 0 || !target) return null;
+  const show = () => {
+    // Leaves bottom-following first, so the transcript stays where it lands.
+    scrollToMessage(target.messageId, { align: "nearest", behavior: "instant" });
+    requestAnimationFrame(() => {
+      document.querySelector(`[data-question-row="${CSS.escape(target.interactionId)}"]`)
+        ?.scrollIntoView?.({ block: "center", behavior: "smooth" });
+    });
+  };
+  return (
+    <div className="flex shrink-0 justify-center px-4 pt-1.5">
+      <Button variant="outline" size="xs" className="rounded-full" onClick={show}>
+        <QuestionIcon />
+        {count === 1 ? "1 open question" : `${count} open questions`}
+      </Button>
+    </div>
+  );
 }
 
 function SessionScrollFollower({

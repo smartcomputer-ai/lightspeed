@@ -12,14 +12,14 @@ mod support;
 use std::{sync::Arc, time::Duration};
 
 use api::{
-    AgentApiError, AgentApiErrorKind, AgentApiService, ApprovalDecisionInput, ApprovalDecisionKind,
-    RunApprovalsDecideParams, SessionConfig, SessionEventsReadParams, SessionExecutionFailureView,
+    AgentApiError, AgentApiErrorKind, AgentApiService, InteractionResponseInput, InteractionAction,
+    InteractionsRespondParams, SessionConfig, SessionEventsReadParams, SessionExecutionFailureView,
     SessionLifecycleStatus, SessionReadParams, SessionRestartParams, SessionStartParams,
 };
 use api_projection::model_to_api;
 use async_trait::async_trait;
 use harness::{
-    ApprovalContinuation, ApprovalSubject, ContextEntryInput, ContextEntryKind, ContextMessageRole,
+    InteractionContinuation, InteractionSubject, ContextEntryInput, ContextEntryKind, ContextMessageRole,
     CoreAgentIoError, CoreAgentLlm, CoreAgentTools, LlmFinish, LlmGenerationFacts,
     LlmGenerationRequest, LlmGenerationResult, LlmGenerationStatus, ObservedApprovalRequest,
     SessionId, storage::BlobStore,
@@ -351,7 +351,7 @@ impl CoreAgentLlm for ApprovalScriptedLlm {
             matches!(entry.kind, ContextEntryKind::McpApprovalResponse { .. })
                 && matches!(
                     &entry.source,
-                    harness::ContextEntrySource::ApprovalDecision { run_id, .. }
+                    harness::ContextEntrySource::InteractionResponse { run_id, .. }
                         if *run_id == request.run_id
                 )
         });
@@ -436,13 +436,13 @@ impl CoreAgentLlm for ApprovalScriptedLlm {
             facts: facts(
                 LlmFinish::Stop,
                 vec![ObservedApprovalRequest {
-                    subject: ApprovalSubject::McpToolCall {
+                    subject: InteractionSubject::McpToolCall {
                         server_id: "approval-test".to_owned(),
                         server_label: "approval-test".to_owned(),
                         tool_name: "send".to_owned(),
                         arguments_ref,
                     },
-                    continuation: ApprovalContinuation::ProviderMcp {
+                    continuation: InteractionContinuation::ProviderMcp {
                         provider_request_id,
                     },
                 }],
@@ -456,7 +456,7 @@ async fn wait_for_parked_approval(
     session_id: &SessionId,
     run_id: &str,
 ) -> anyhow::Result<String> {
-    let mut approval_id = None;
+    let mut interaction_id = None;
     wait_until("the run to park", Duration::from_secs(20), async || {
         let session = api
             .read_session(SessionReadParams {
@@ -465,16 +465,16 @@ async fn wait_for_parked_approval(
             })
             .await?
             .session;
-        approval_id = session
+        interaction_id = session
             .runs
             .iter()
             .find(|run| run.id == run_id && run.status == api::RunStatus::Parked)
-            .and_then(|run| run.pending_approvals.first())
-            .map(|approval| approval.approval_id.clone());
-        Ok(approval_id.is_some())
+            .and_then(|run| run.pending_interactions.first())
+            .map(|approval| approval.interaction_id.clone());
+        Ok(interaction_id.is_some())
     })
     .await?;
-    Ok(approval_id.expect("found above"))
+    Ok(interaction_id.expect("found above"))
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -497,7 +497,7 @@ async fn temporal_live_a_parked_run_stays_parked_across_a_restart() -> anyhow::R
     run_with_live_worker(activities, |client, task_queue, session_id| async move {
         let api = started_session(&client, task_queue, &session_id).await?;
         let run = start_text_run(&api, &session_id, "ask first").await?;
-        let approval_id = wait_for_parked_approval(&api, &session_id, &run.id).await?;
+        let interaction_id = wait_for_parked_approval(&api, &session_id, &run.id).await?;
 
         terminate(&client, &session_id).await?;
         assert!(restart(&api, &session_id).await?);
@@ -505,14 +505,14 @@ async fn temporal_live_a_parked_run_stays_parked_across_a_restart() -> anyhow::R
         // Same approval, still waiting, and deciding it finishes the same run.
         assert_eq!(
             wait_for_parked_approval(&api, &session_id, &run.id).await?,
-            approval_id
+            interaction_id
         );
-        api.decide_run_approvals(RunApprovalsDecideParams {
+        api.respond_interactions(InteractionsRespondParams {
             session_id: session_id.as_str().to_owned(),
-            run_id: run.id.clone(),
-            decisions: vec![ApprovalDecisionInput {
-                approval_id,
-                decision: ApprovalDecisionKind::Approve,
+            responses: vec![InteractionResponseInput {
+                interaction_id,
+                action: InteractionAction::Accept,
+                values: Default::default(),
                 note: None,
             }],
         })

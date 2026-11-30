@@ -5,12 +5,14 @@
 //!
 //! Supported subset:
 //! - Client requests: `initialize` (advertising boolean configuration
-//!   options), `authenticate`, `session/new`, `session/load`,
-//!   `session/set_config_option`, `session/prompt` with text blocks, the
-//!   `session/cancel` notification, and the `_session/steering` extension for
-//!   active-turn input.
-//! - Agent callbacks: `session/request_permission`. Every other callback gets
-//!   a JSON-RPC "method not found" error.
+//!   options and form elicitation), `authenticate`, `session/new`,
+//!   `session/load`, `session/set_config_option`, `session/prompt` with text
+//!   blocks, the `session/cancel` notification, and the `_session/steering`
+//!   extension for active-turn input.
+//! - Agent callbacks: `session/request_permission` and form-mode
+//!   `elicitation/create` within a bounded flat-form subset (forms outside it
+//!   get an "invalid params" error). Every other callback gets a JSON-RPC
+//!   "method not found" error.
 //! - Notifications: `session/update` with `agent_message_chunk`,
 //!   `agent_thought_chunk`, `user_message_chunk`, `tool_call`,
 //!   `tool_call_update` and `config_option_update`. Other updates are accepted
@@ -33,6 +35,7 @@ use std::fmt::{Display, Formatter};
 use thiserror::Error;
 
 mod config_options;
+mod elicitation;
 mod inbound;
 mod prompt;
 mod steering;
@@ -40,6 +43,12 @@ mod tool_display;
 mod transcript;
 pub use config_options::{
     ConfigControl, ConfigOption, MAX_CONFIG_BYTES, SelectChoice, SelectEntry,
+};
+use elicitation::PendingElicitation;
+pub use elicitation::{
+    AcpChoice, AcpElicitation, AcpElicitationResponse, AcpFieldKind, AcpFormField,
+    MAX_ELICITATION_BYTES, MAX_ELICITATION_CHOICES, MAX_ELICITATION_FIELD_ID_BYTES,
+    MAX_ELICITATION_FIELDS, MAX_ELICITATION_TEXT_BYTES, MAX_PENDING_ELICITATIONS,
 };
 pub use prompt::{NoteFit, PromptBudget, input_block_bytes};
 use tool_display::tool_display;
@@ -161,6 +170,12 @@ pub enum AcpFact {
     PermissionExpired {
         request_id: AcpRequestId,
     },
+    ElicitationRequested(AcpElicitation),
+    /// The driver answered or dropped an open form itself (prompt end,
+    /// cancellation or interruption); the agent no longer holds it.
+    ElicitationClosed {
+        request_id: AcpRequestId,
+    },
     PromptEnded {
         stop_reason: String,
         /// The agent ended the turn because the client cancelled it.
@@ -193,6 +208,10 @@ pub enum AcpError {
     ConfigOption,
     #[error("unknown permission request or option")]
     Permission,
+    #[error("unknown elicitation request")]
+    Elicitation,
+    #[error("invalid answer for elicitation field {0:?}")]
+    ElicitationField(String),
     #[error("invalid ACP frame: {0}")]
     Frame(String),
     #[error("ACP command sequence exhausted")]
@@ -222,7 +241,7 @@ enum Phase {
 }
 
 /// Serializable state contains negotiation, correlation, and pending
-/// permission facts. Conversation content never enters driver state.
+/// permission and form facts. Conversation content never enters driver state.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcpDriver {
     phase: Phase,
@@ -231,6 +250,8 @@ pub struct AcpDriver {
     auth_methods: Vec<String>,
     session_id: Option<String>,
     permissions: Vec<PendingPermission>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    elicitations: Vec<PendingElicitation>,
     supports_steering: bool,
     pending_steers: BTreeSet<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -242,7 +263,8 @@ impl AcpDriver {
         self.session_id.as_deref()
     }
 
-    /// Advertises boolean configuration options; select options need no capability.
+    /// Advertises boolean configuration options (select options need no
+    /// capability) and form elicitation. URL elicitation is never advertised.
     pub fn initialize(&mut self) -> Result<AcpCommand, AcpError> {
         if self.phase != Phase::New {
             return Err(AcpError::Phase("initialize"));
@@ -251,7 +273,10 @@ impl AcpDriver {
             AcpMethod::Initialize.as_str(),
             json!({
                 "protocolVersion": 1,
-                "clientCapabilities": {"session":{"configOptions":{"boolean":{}}}},
+                "clientCapabilities": {
+                    "session": {"configOptions":{"boolean":{}}},
+                    "elicitation": {"form":{}}
+                },
                 "clientInfo": {"name":"lightspeed","version":"1"}
             }),
         )?;
@@ -413,6 +438,7 @@ impl AcpDriver {
                 cancelling: true,
             };
             self.expire_permissions(&mut transition)?;
+            self.close_elicitations(&mut transition)?;
         }
         Ok(transition)
     }
@@ -433,6 +459,13 @@ impl AcpDriver {
                 request_id: p.request_id,
             })
             .collect();
+        facts.extend(
+            self.elicitations
+                .drain(..)
+                .map(|e| AcpFact::ElicitationClosed {
+                    request_id: e.into_request_id(),
+                }),
+        );
         facts.push(AcpFact::Interrupted { prompt_active });
         AcpTransition {
             facts,

@@ -413,18 +413,18 @@ Requests cancellation of the named queued or active run and returns its summary;
 - Group: `session`
 - Role: `contributor`
 
-### `session/runs/approvals/decide`
+### `session/interactions/respond`
 
-**Decide pending run approvals**
+**Respond to session interactions**
 
-Approves or rejects MCP tool calls or external agent permission requests on the named active run. Valid decisions apply independently. A Lightspeed run resumes once every pending approval has a decision. A decision whose wait runs out reports status pending and can still apply.
+Accepts or declines open approvals and questions, with values for a question's fields. Responses apply independently; the first valid one settles an interaction. An accepted non-blocking answer steers the active run or starts one, named by deliveredTo. A response whose wait runs out reports pending and can still apply.
 
-- HTTP: `POST /api/v1/universes/{universe}/sessions/{sessionId}/runs/{runId}/approvals/decide`
+- HTTP: `POST /api/v1/universes/{universe}/sessions/{sessionId}/interactions/respond`
 - Success: `200`
 - Transfer: `json`
 - Query: none
-- Path input fields: `sessionId` → `sessionId`, `runId` → `runId`
-- Request body: JSON object: `decisions`
+- Path input fields: `sessionId` → `sessionId`
+- Request body: JSON object: `responses`
 - Access: `{"action":"controlSession","kind":"universe"}`
 - Group: `session`
 - Role: `contributor`

@@ -106,7 +106,7 @@ export function BotsPage({ view = "chat" }: { view?: BotTab }) {
 /// What a bot's status dot means, for its tooltip.
 const TONE_LABEL: Record<BotTone, string> = {
   live: "Working",
-  waiting: "Waiting for approval",
+  waiting: "Waiting for a response",
   idle: "Idle",
   paused: "Paused",
   attention: "Needs attention: its last event failed",
@@ -124,7 +124,7 @@ export function rosterLine(bot: BotListItem): { text: string; tone: BotTone } {
   if (bot.status === "attention") return { text: "Needs attention", tone: "attention" };
   if (bot.status === "budget") return { text: "Budget exhausted", tone: "attention" };
   const last = bot.lastEvent;
-  if (bot.activity === "waiting") return { text: "Waiting for approval", tone: "waiting" };
+  if (bot.activity === "waiting") return { text: "Waiting for a response", tone: "waiting" };
   if (bot.pendingCount > 0) {
     const on = last && last.outcome == null ? ` on #${last.seq}` : "";
     return { text: `Working${on} · ${last?.kind ?? "event"}`, tone: "live" };

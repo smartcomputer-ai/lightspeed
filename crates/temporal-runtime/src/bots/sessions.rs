@@ -991,6 +991,7 @@ mod tests {
             },
             runs,
             active_run,
+            pending_interactions: Vec::new(),
             active_context: Default::default(),
             active_tools: Default::default(),
             active_environment_id: None,
@@ -1012,7 +1013,7 @@ mod tests {
                 preview_truncated: false,
             },
             usage: None,
-            pending_approvals: Vec::new(),
+            pending_interactions: Vec::new(),
             failure: None,
         }
     }

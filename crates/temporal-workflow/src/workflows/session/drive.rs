@@ -379,16 +379,16 @@ async fn auto_reject_pending_approvals(
     drive: &mut CoreAgentDrive,
 ) -> anyhow::Result<bool> {
     const NOTE: &str = "approval required, but no approval surface reaches this session";
-    let Some(run_id) = drive.state().runs.active.as_ref().map(|run| run.run_id) else {
+    if drive.state().runs.active.is_none() {
         return Ok(false);
-    };
+    }
     let pending = drive
         .state()
         .runs
         .active
         .as_ref()
         .expect("active run was resolved above")
-        .pending_approvals()
+        .open_interactions()
         .map(|record| record.request.clone())
         .collect::<Vec<_>>();
     if pending.is_empty() {
@@ -396,7 +396,7 @@ async fn auto_reject_pending_approvals(
     }
     for approval in pending {
         let response = match &approval.continuation {
-            harness::ApprovalContinuation::ProviderMcp {
+            harness::InteractionContinuation::ProviderMcp {
                 provider_request_id,
             } => {
                 let (bytes, entry) = crate::provider_mcp_approval_response(
@@ -407,18 +407,20 @@ async fn auto_reject_pending_approvals(
                 put_detached_followup_blob(ctx, bytes).await?;
                 Some(entry)
             }
-            harness::ApprovalContinuation::RuntimeMcp { .. } => None,
+            harness::InteractionContinuation::RuntimeMcp { .. }
+            | harness::InteractionContinuation::Input => None,
         };
         match admit_and_append_command(
             ctx,
             drive,
-            CoreAgentCommand::DecideApproval(harness::ApprovalDecisionCommand {
-                approval_id: approval.approval_id,
-                run_id,
-                decision: harness::ApprovalDecision::Rejected,
+            CoreAgentCommand::RespondInteraction(harness::InteractionResponseCommand {
+                interaction_id: approval.interaction_id,
+                action: harness::InteractionAction::Decline,
+                values: Default::default(),
                 note: Some(NOTE.to_owned()),
-                decided_by: None,
+                responded_by: None,
                 response,
+                delivery: None,
             }),
             None,
         )
