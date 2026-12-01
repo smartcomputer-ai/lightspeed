@@ -108,6 +108,11 @@ const input = (id: string) => document.querySelector<HTMLInputElement | HTMLText
 const buttons = () => [...dialog()!.querySelectorAll<HTMLButtonElement>("button")];
 const template = (name: string) => buttons().find((node) => node.getAttribute("aria-pressed") !== null && node.textContent?.includes(name))!;
 const step = (label: string) => [...dialog()!.querySelectorAll<HTMLButtonElement>('[aria-label="Bot creation progress"] button')].find((node) => node.textContent?.endsWith(label))!;
+const STEP_LABELS = ["Job", "Triggers", "Session profile", "Other bots", "Guardrails"];
+const nextButton = () => buttons().find((node) => node.textContent?.startsWith("Next"));
+const flagged = (label: string) => step(label).querySelector("[data-invalid]") !== null;
+const problemList = () => [...dialog()!.querySelectorAll('[aria-labelledby="new-bot-problems"] li')].map((node) => node.textContent);
+const problemLink = (label: string) => [...dialog()!.querySelectorAll<HTMLButtonElement>('[aria-labelledby="new-bot-problems"] li button')].find((node) => node.textContent === label);
 const createButton = () => buttons().find((node) => node.textContent?.trim() === "Create bot");
 const location = () => container.querySelector('[data-testid="location"]')?.textContent;
 async function click(node: HTMLElement | undefined) {
@@ -193,7 +198,7 @@ it("holds creation while the id is missing, taken by a bot, or taken by a profil
   await show();
   await click(step("Guardrails"));
   expect(createButton()!.disabled).toBe(true);
-  expect(dialog()!.textContent).toContain("1 item needs attention");
+  expect(problemList()).toEqual(["Job · Give the bot a name."]);
 
   await click(step("Job"));
   await type("new-bot-name", "Taken");
@@ -202,6 +207,9 @@ it("holds creation while the id is missing, taken by a bot, or taken by a profil
   await type("new-bot-name", "Claimed");
   await click(step("Guardrails"));
   expect(createButton()!.disabled).toBe(true);
+  expect(problemList()).toEqual([
+    "Session profile · A profile named claimed already exists. Use it as a shared profile, or rename the bot.",
+  ]);
 
   // A profile with the bot's id is fine once the bot applies a shared profile instead.
   await click(step("Session profile"));
@@ -265,4 +273,80 @@ it("adds and removes a trigger drafted from the picker", async () => {
   expect(dialog()!.querySelectorAll('[aria-label="Remove trigger"]')).toHaveLength(2);
   await click(dialog()!.querySelectorAll<HTMLElement>('[aria-label="Remove trigger"]')[0]);
   expect(dialog()!.querySelectorAll('[aria-label="Remove trigger"]')).toHaveLength(1);
+});
+
+it("holds Next on a step with a problem and points at the field", async () => {
+  await show();
+  // A fresh wizard points at nothing yet.
+  expect(dialog()!.textContent).not.toContain("Give the bot a name.");
+  expect(STEP_LABELS.some(flagged)).toBe(false);
+
+  await click(nextButton());
+  expect(dialog()!.textContent).toContain("What is this bot's job?");
+  expect(dialog()!.textContent).toContain("Give the bot a name.");
+  expect(input("new-bot-name").getAttribute("aria-invalid")).toBe("true");
+  expect(document.activeElement).toBe(input("new-bot-name"));
+  expect(flagged("Job")).toBe(true);
+  expect(step("Job").textContent).toContain("Needs attention");
+
+  await type("new-bot-name", "Helper");
+  expect(flagged("Job")).toBe(false);
+  await click(nextButton());
+  expect(dialog()!.textContent).toContain("When should Helper wake up?");
+});
+
+it("marks a step left with a problem, but not the steps skipped over until the last one", async () => {
+  await show();
+  await click(step("Session profile"));
+  await click(buttons().find((node) => node.textContent?.startsWith("A shared profile")));
+  await click(step("Other bots"));
+  expect(flagged("Job")).toBe(true);
+  expect(flagged("Session profile")).toBe(true);
+  expect(flagged("Triggers")).toBe(false);
+
+  await click(step("Guardrails"));
+  expect(problemList()).toEqual([
+    "Job · Give the bot a name.",
+    "Session profile · Pick the shared profile this bot applies.",
+  ]);
+  expect(createButton()!.disabled).toBe(true);
+
+  await click(problemLink("Session profile"));
+  expect(dialog()!.textContent).toContain("Pick the shared profile this bot applies.");
+  const picker = dialog()!.querySelector<HTMLSelectElement>("#new-bot-shared-profile")!;
+  expect(document.activeElement).toBe(picker);
+  await act(async () => { picker.value = "shared-support"; picker.dispatchEvent(new Event("change", { bubbles: true })); });
+  expect(flagged("Session profile")).toBe(false);
+
+  await click(step("Guardrails"));
+  await click(problemLink("Job"));
+  expect(document.activeElement).toBe(input("new-bot-name"));
+  await type("new-bot-name", "Helper");
+  await click(step("Guardrails"));
+  expect(problemList()).toEqual([]);
+  expect(createButton()!.disabled).toBe(false);
+});
+
+it("shows a problem with the inbox on the Other bots step", async () => {
+  await show();
+  await type("new-bot-name", "Relay");
+  await click(step("Other bots"));
+  const inbox = dialog()!.querySelector<HTMLSelectElement>("#new-bot-inbox")!;
+  await act(async () => { inbox.value = "selected"; inbox.dispatchEvent(new Event("change", { bubbles: true })); });
+  expect(dialog()!.textContent).not.toContain("Choose at least one bot");
+  await click(nextButton());
+  expect(dialog()!.textContent).toContain("Should Relay talk to other bots?");
+  expect(dialog()!.textContent).toContain("Choose at least one bot, or allow any bot.");
+  expect(flagged("Other bots")).toBe(true);
+  expect(flagged("Triggers")).toBe(false);
+});
+
+it("shows a daily run limit below one at the field", async () => {
+  await show();
+  await type("new-bot-name", "Helper");
+  await click(step("Guardrails"));
+  await type("new-bot-runs", "0");
+  expect(input("new-bot-runs").getAttribute("aria-invalid")).toBe("true");
+  expect(problemList()).toEqual(["Guardrails · The daily run limit is at least 1."]);
+  expect(flagged("Guardrails")).toBe(true);
 });

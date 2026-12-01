@@ -1,5 +1,5 @@
 import { defaultEnvironmentAttachment } from "@/lib/sessions/resource-features";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useDialogWarp } from "@/lib/dialog-warp";
 import { DeleteIcon } from "@/icons";
@@ -37,7 +37,7 @@ import { modelFromConfig } from "@/lib/model-defaults";
 import { MetadataMapEditor } from "@/components/session/metadata-editor";
 import { SessionConfigEditor } from "@/components/session/session-config-editor";
 import { Button } from "@/components/ui/button";
-import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
+import { Field, FieldDescription, FieldError, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -58,6 +58,18 @@ const STEPS: Array<{ id: Step; label: string }> = [
   { id: "bots", label: "Other bots" },
   { id: "guardrails", label: "Guardrails" },
 ];
+
+/** Something that holds creation, on the step and at the field it belongs to. */
+interface Problem {
+  step: Step;
+  /** The element to bring into view and focus. */
+  field: string;
+  text: string;
+  /** The trigger draft to open when revealing the problem. */
+  trigger?: string;
+  /** A missing value: shown at its field only once the step has been checked. */
+  untilChecked?: boolean;
+}
 
 interface WakeupDraft {
   key: string;
@@ -289,23 +301,61 @@ function Wizard({
   }));
   const setupProblem =
     setupMode === "own"
-      ? configError
-        ? `Session profile: ${configError}`
-        : setupResourceFeatureError({ config })
-      : sharedProfileId
-        ? null
-        : "Pick the shared profile this bot applies.";
-  const problems = [
-    ...(botId.trim() ? [] : ["Give the bot a name."]),
-    ...(idInvalid ? ["The id uses lowercase letters, numbers, and dashes."] : []),
-    ...(idTaken ? [`A bot named ${botId.trim()} already exists.`] : []),
-    ...(profileTaken
-      ? [`A profile named ${botId.trim()} already exists — pick another id, or use it as a shared profile.`]
+      ? configError ?? setupResourceFeatureError({ config })
+      : null;
+  const problems: Problem[] = [
+    ...(botId.trim()
+      ? []
+      : [{ step: "job" as const, field: "new-bot-name", text: "Give the bot a name.", untilChecked: true }]),
+    ...(idInvalid
+      ? [{ step: "job" as const, field: "new-bot-id", text: "Use lowercase letters, numbers, and dashes in the id." }]
       : []),
-    ...wakeupProblems.filter((entry) => entry.problem).map((entry) => `Trigger: ${entry.problem}`),
-    ...(setupProblem ? [setupProblem] : []),
-    ...(runsPerDay.trim() && !(Number(runsPerDay) >= 1) ? ["The daily run limit is at least 1."] : []),
+    ...(idTaken ? [{ step: "job" as const, field: "new-bot-id", text: `A bot named ${botId.trim()} already exists.` }] : []),
+    ...wakeups.flatMap((draft): Problem[] => {
+      const problem = wakeupProblems.find((entry) => entry.key === draft.key)?.problem;
+      if (!problem) return [];
+      // The inbox is set up under "Other bots", so its problem shows there.
+      return draft.kind === "bot"
+        ? [{ step: "bots", field: "new-bot-inbox", text: problem, untilChecked: true }]
+        : [{
+            step: "wakeups",
+            field: `wakeup-${draft.key}-name`,
+            trigger: draft.key,
+            text: `${draft.name.trim() ? `Trigger ${draft.name.trim()}` : "A trigger"}: ${problem}`,
+          }];
+    }),
+    ...(profileTaken
+      ? [{
+          step: "profile" as const,
+          field: "new-bot-profile-taken",
+          text: `A profile named ${botId.trim()} already exists. Use it as a shared profile, or rename the bot.`,
+        }]
+      : []),
+    ...(setupProblem ? [{ step: "profile" as const, field: "new-bot-profile-error", text: setupProblem }] : []),
+    ...(setupMode === "shared" && !sharedProfileId
+      ? [{
+          step: "profile" as const,
+          field: "new-bot-shared-profile",
+          text: "Pick the shared profile this bot applies.",
+          untilChecked: true,
+        }]
+      : []),
+    ...(runsPerDay.trim() && !(Number(runsPerDay) >= 1)
+      ? [{ step: "guardrails" as const, field: "new-bot-runs", text: "The daily run limit is at least 1." }]
+      : []),
   ];
+  // Steps the person has left or tried to leave. A missing value is only
+  // pointed out once its step is checked, so a fresh wizard is not all red.
+  const [checked, setChecked] = useState<ReadonlySet<Step>>(() => new Set());
+  const shown = (problem: Problem) => !problem.untilChecked || checked.has(problem.step);
+  const fieldProblem = (field: string) => problems.find((problem) => problem.field === field && shown(problem))?.text;
+  const [focusRequest, setFocusRequest] = useState<{ field: string } | null>(null);
+  useEffect(() => {
+    if (!focusRequest) return;
+    const target = document.getElementById(focusRequest.field);
+    target?.scrollIntoView?.({ block: "center" });
+    target?.focus({ preventScroll: true });
+  }, [focusRequest]);
 
   const dialogWarp = useDialogWarp(open);
   const create = useMutation({
@@ -366,8 +416,26 @@ function Wizard({
   });
 
   const stepIndex = STEPS.findIndex((entry) => entry.id === step);
-  const next = () => setStep(STEPS[Math.min(stepIndex + 1, STEPS.length - 1)]!.id);
-  const back = () => setStep(STEPS[Math.max(stepIndex - 1, 0)]!.id);
+  const lastStep = STEPS[STEPS.length - 1]!.id;
+  // Leaving a step checks it; reaching the last step checks them all, since
+  // it lists every remaining problem anyway.
+  const goTo = (target: Step) => {
+    setChecked((current) => new Set([...current, step, ...(target === lastStep ? STEPS.map((entry) => entry.id) : [])]));
+    setStep(target);
+  };
+  /** Opens a problem's step (and trigger draft) and brings its field into view. */
+  const reveal = ({ step: target, field, trigger }: Pick<Problem, "step" | "field" | "trigger">) => {
+    setChecked((current) => new Set([...current, target]));
+    setStep(target);
+    if (trigger) setOpenWakeup(trigger);
+    setFocusRequest({ field });
+  };
+  const next = () => {
+    const blocking = problems.find((problem) => problem.step === step);
+    if (blocking) reveal(blocking);
+    else goTo(STEPS[Math.min(stepIndex + 1, STEPS.length - 1)]!.id);
+  };
+  const back = () => goTo(STEPS[Math.max(stepIndex - 1, 0)]!.id);
   const label = displayName.trim() || botId.trim() || "your bot";
 
   const addWakeup = (kind: TriggerKind, pick?: { pollSource: "http" | "exec" }) => {
@@ -416,8 +484,9 @@ function Wizard({
         <ProgressSteps
           steps={STEPS}
           current={step}
-          onSelect={setStep}
+          onSelect={goTo}
           canSelect={() => true}
+          invalid={(entry) => checked.has(entry.id) && problems.some((problem) => problem.step === entry.id)}
           label="Bot creation progress"
         />
         <main className="min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain">
@@ -452,7 +521,9 @@ function Wizard({
                       }}
                       placeholder="Triage"
                       autoFocus
+                      aria-invalid={fieldProblem("new-bot-name") ? true : undefined}
                     />
+                    <FieldError>{fieldProblem("new-bot-name")}</FieldError>
                   </Field>
                   <Field>
                     <FieldLabel htmlFor="new-bot-id">Id</FieldLabel>
@@ -467,11 +538,13 @@ function Wizard({
                       className="font-mono"
                       aria-invalid={idInvalid || idTaken || undefined}
                     />
-                    <FieldDescription>
-                      {idTaken
-                        ? "Taken by another bot."
-                        : "What other bots, briefs, and URLs use — it cannot change later."}
-                    </FieldDescription>
+                    {idTaken ? (
+                      <FieldError>Taken by another bot.</FieldError>
+                    ) : idInvalid ? (
+                      <FieldError>Use lowercase letters, numbers, and dashes.</FieldError>
+                    ) : (
+                      <FieldDescription>What other bots, briefs, and URLs use — it cannot change later.</FieldDescription>
+                    )}
                   </Field>
                 </div>
                 <Field>
@@ -616,6 +689,9 @@ function Wizard({
                         onChange={(ids) => setInbox("selected", ids)}
                       />
                     )}
+                    {fieldProblem("new-bot-inbox") && (
+                      <p role="alert" className="text-xs text-destructive">{fieldProblem("new-bot-inbox")}</p>
+                    )}
                   </div>
                 </div>
               </section>
@@ -647,11 +723,29 @@ function Wizard({
                     onClick={() => setSetupMode("shared")}
                   />
                 </div>
+                {profileTaken && (
+                  <p id="new-bot-profile-taken" role="alert" className="text-sm text-destructive">
+                    A profile named <span className="font-mono">{botId.trim()}</span> already exists. Use it as a
+                    shared profile, or{" "}
+                    <button
+                      type="button"
+                      className="font-medium underline underline-offset-4"
+                      onClick={() => reveal({ step: "job", field: "new-bot-id" })}
+                    >
+                      rename the bot on Job
+                    </button>
+                    .
+                  </p>
+                )}
                 {setupMode === "shared" ? (
                   <Field>
-                    <FieldLabel>Profile</FieldLabel>
+                    <FieldLabel htmlFor="new-bot-shared-profile">Profile</FieldLabel>
                     <Select value={sharedProfileId} onValueChange={(value) => value && setSharedProfileId(value)}>
-                      <SelectTrigger className="w-full sm:w-80">
+                      <SelectTrigger
+                        id="new-bot-shared-profile"
+                        className="w-full sm:w-80"
+                        aria-invalid={!profiles.isLoading && fieldProblem("new-bot-shared-profile") ? true : undefined}
+                      >
                         <SelectValue placeholder="Select a profile" />
                       </SelectTrigger>
                       <SelectContent>
@@ -662,6 +756,11 @@ function Wizard({
                         ))}
                       </SelectContent>
                     </Select>
+                    {profiles.isLoading ? (
+                      <FieldDescription>Loading profiles…</FieldDescription>
+                    ) : (
+                      <FieldError>{fieldProblem("new-bot-shared-profile")}</FieldError>
+                    )}
                     {profiles.data?.length === 0 && (
                       <FieldDescription>No profiles yet — give the bot its own setup instead.</FieldDescription>
                     )}
@@ -693,6 +792,11 @@ function Wizard({
                       onValidityChange={setConfigError}
                       onChange={(next) => setConfig(next as Record<string, unknown> | undefined)}
                     />
+                    {setupProblem && (
+                      <p id="new-bot-profile-error" role="alert" className="text-sm text-destructive">
+                        {setupProblem}
+                      </p>
+                    )}
                   </>
                 )}
               </section>
@@ -715,10 +819,15 @@ function Wizard({
                     value={runsPerDay}
                     onChange={(event) => setRunsPerDay(event.target.value)}
                     placeholder="No limit"
+                    aria-invalid={fieldProblem("new-bot-runs") ? true : undefined}
                   />
-                  <FieldDescription>
-                    Runs and sub-agents count; events beyond it wait for the next UTC day.
-                  </FieldDescription>
+                  {fieldProblem("new-bot-runs") ? (
+                    <FieldError>{fieldProblem("new-bot-runs")}</FieldError>
+                  ) : (
+                    <FieldDescription>
+                      Runs and sub-agents count; events beyond it wait for the next UTC day.
+                    </FieldDescription>
+                  )}
                 </Field>
                 <div className="grid gap-2">
                   <div className="flex min-w-0 max-w-full items-center justify-between gap-3 rounded-md border p-3">
@@ -731,6 +840,33 @@ function Wizard({
                     <Switch id="new-bot-self-config" checked={selfConfig} onCheckedChange={setSelfConfig} />
                   </div>
                 </div>
+                {problems.length > 0 && (
+                  <div
+                    role="region"
+                    aria-labelledby="new-bot-problems"
+                    className="grid min-w-0 gap-2 rounded-md border border-amber-500/60 p-3"
+                  >
+                    <p id="new-bot-problems" className="text-sm font-medium text-amber-700 dark:text-amber-400">
+                      {problems.length === 1 ? "1 item needs" : `${problems.length} items need`} attention before
+                      creating {label}
+                    </p>
+                    <ul className="grid gap-1.5 text-sm">
+                      {problems.map((problem) => (
+                        <li key={`${problem.field}:${problem.text}`} className="min-w-0 wrap-anywhere">
+                          <button
+                            type="button"
+                            className="font-medium underline underline-offset-4"
+                            onClick={() => reveal(problem)}
+                          >
+                            {STEPS.find((entry) => entry.id === problem.step)!.label}
+                          </button>
+                          <span className="text-muted-foreground"> · </span>
+                          {problem.text}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
               </section>
             )}
           </div>
@@ -740,13 +876,7 @@ function Wizard({
             Back
           </Button>
           <div className="min-w-0 flex-1 truncate text-center text-xs">
-            {create.error ? (
-              <span className="text-destructive">{create.error.message}</span>
-          ) : problems.length > 0 && stepIndex === STEPS.length - 1 ? (
-            <span className="text-amber-700 dark:text-amber-400">
-              {problems.length} {problems.length === 1 ? "item needs" : "items need"} attention
-            </span>
-          ) : null}
+            {create.error ? <span className="text-destructive">{create.error.message}</span> : null}
           </div>
           {stepIndex < STEPS.length - 1 ? (
             <Button className="shrink-0" onClick={next}>
