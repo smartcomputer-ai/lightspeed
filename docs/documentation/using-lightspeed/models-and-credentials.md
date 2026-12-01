@@ -98,10 +98,29 @@ running your browser. In a deployment with separate gateway and session
 workers, both discovery and generation need access to the endpoint from their
 respective processes.
 
-When editing an authenticated compatible provider, reenter the existing API
-key or provide a replacement, even if you are changing only its URL or
-headers. The form cannot read a saved secret back into its input and requires
-that reentry before saving.
+When editing an authenticated compatible provider, leave **API key** empty
+to keep the current key, or paste a replacement. The field says "Leave empty
+to keep the current key".
+
+## Set a key a provider is waiting for
+
+A model provider can exist without its API key, for example when a
+[configuration document](../deployment/configuration-as-code.md#leave-a-value-to-the-ui)
+declares it and leaves the key to be set in the web app. On **Models**, such
+a provider is marked **No API key yet**, and a callout at the top reads
+"N model providers need an API key". For Operators and Owners, the **Models**
+item in the sidebar shows the count.
+
+Choose **Set key** in the callout or on the provider, paste the key, and save.
+The provider keeps its display name and endpoint. Until a key is set, model
+pickers do not offer its models, model discovery reports its credential as
+`missing`, and runs that use it fail with
+`model provider ID has no API key yet; set it under Models`. A deployment
+fallback key is not used for such a provider.
+
+From the CLI, `lightspeed model provider list` shows such a provider as
+`active (no API key)`. `lightspeed model provider put ID` with an API key
+source sets the key and declares the provider's other settings too.
 
 ## Select the route explicitly
 
@@ -227,6 +246,7 @@ Verify the input types used by your actual tasks.
 | Creating a session reports `modelDefaultUnset` | Choose the universe's Agent runs default, or select a model explicitly in the session or profile. |
 | Runtime startup rejects `LIGHTSPEED_CHAT_PROVIDER` or `LIGHTSPEED_CHAT_MODEL` | Remove the retired variables and configure universe defaults through Models or the CLI. |
 | The provider connects but the model is missing | Refresh discovery or enter the exact route manually. Confirm that the credential can access that model. |
+| A run fails with `model provider ID has no API key yet` | The provider was created without its key. Choose **Set key** on **Models**. See [Set a key a provider is waiting for](#set-a-key-a-provider-is-waiting-for). |
 | Authentication fails despite a deployment key | Check for an existing universe provider record. Disabled or unusable records block fallback. |
 | A compatible service is unreachable | Test reachability from the gateway and session-worker network, and check the base URL and API path. |
 | A request rejects tools or generation parameters | Reduce the setup to the supported capabilities and leave optional parameters unset. Discovery alone does not establish feature compatibility. Some current Anthropic models refuse a forced tool choice. |

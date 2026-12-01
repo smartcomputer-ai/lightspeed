@@ -209,14 +209,61 @@ the value, resolving relative paths from the document. For example, a
 credential uses `tokenFrom` and a registration key uses `secretFrom`.
 When a key is shared with a daemon, supply the same value on both sides.
 
-A credential may leave out `tokenFrom` to keep a token that someone entered
-in the UI or with the CLI. The credential must already exist, and its
-declared settings must match the stored ones, because the runtime takes the
-token on every write. Otherwise the plan reports a conflict.
-
 Check that the pipeline can read each mounted secret. A missing source stops
 planning before writes. Changing a supplied secret appears as `(secret)`
 in the diff. The report never prints the value.
+
+### Leave a value to the UI
+
+A token credential may leave out `tokenFrom`, and a `modelApiKey` provider
+may leave out `credentialFrom`. The document then sets up everything except
+the value, and someone sets the value later. One apply can prepare a new
+universe whose secrets are not in your pipeline:
+
+```yaml
+credentials:
+  - grantId: tracker-token
+    displayName: Issue tracker
+
+providers:
+  - providerId: model:openai
+    displayName: OpenAI
+    config: { type: modelApiKey }
+
+mcpServers:
+  - serverId: tracker
+    serverUrl: https://tracker.example.com/mcp
+    defaultServerLabel: tracker
+    headers:
+      x-api-key: { type: credential, grantId: tracker-token }
+```
+
+The plan names what still needs a value:
+
+```text
+  create      credentials/tracker-token: no value; set it in the UI or with `lightspeed credential replace tracker-token`
+  create      providers/model:openai: no API key; set it under Models
+```
+
+The credential is created active, without a value. The provider is created
+without its API key. Both can be referenced like any other, but every use
+fails until the value is set:
+
+- An Operator or Owner sets the credential's value with **Set value** on
+  **Credentials**, or with `lightspeed credential replace tracker-token
+  --token-stdin`.
+- An Operator or Owner sets the provider's key with **Set key** on
+  **Models**.
+
+A credential's `exposure` is fixed when it is created, so declare
+`exposure: retrievable` in the first apply if an environment or bot needs
+the value. A provider that needs no key at all is a `modelEndpoint`
+provider, not a `modelApiKey` provider without a key.
+
+Choose one owner for each value. With `tokenFrom` or `credentialFrom`, apply
+replaces a value set in the UI whenever it differs. Without them, apply
+never writes or removes the value. A document cannot clear a provider's key;
+use `lightspeed model provider put ID --clear-credential` for that.
 
 ## Check and apply
 
@@ -243,7 +290,9 @@ creation was interrupted, reuse the provisioning UUID in the report with
 in the UI to those resources. Unlisted resources stay in place. When you
 supply an environment's `credentials` list, it replaces that environment's
 bindings. Omit the list to leave those bindings unmanaged. A credential
-without `tokenFrom` keeps its stored token, and apply never writes it.
+without `tokenFrom` and a provider without `credentialFrom` keep their
+stored values: apply updates their other settings and never writes or
+removes the value. See [Leave a value to the UI](#leave-a-value-to-the-ui).
 
 Some values are fixed after creation, including an environment's source, a
 registration key's identity mode, and a credential's exposure. Use a new ID
@@ -266,6 +315,8 @@ lightspeed --organization research-team config export --kind organization -o con
 
 Review the export before applying it to another deployment. It records
 secret sources as placeholders, which you must bind in the target. A
+credential or provider that has no value yet is exported without a secret
+source, so applying the export leaves it waiting for its value. A
 Platform export can include declared access and service-user grants when
 the caller can read them. Manually granted roles for people, issued keys,
 and credentials created through sign-in stay out of the export. Use
