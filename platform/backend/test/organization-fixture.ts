@@ -5,7 +5,7 @@ import type { AuthContext } from "../src/auth-context.js";
 import type { ApiVariables, AppContext } from "../src/context.js";
 import { universeRoutes } from "../src/routes/universes.js";
 import { runtimeHttpRoutes } from "../src/runtime-http.js";
-import { platformRoutes } from "../src/routes/platform.js";
+import { organizationUiRoutes, platformRoutes } from "../src/routes/platform.js";
 import { identityEnv, identityFixture } from "./identity-fixture.js";
 import { userSubject } from "./subject-fixture.js";
 
@@ -22,6 +22,7 @@ export async function organizationFixture() {
   let subject = userSubject("owner");
   const app = new Hono<{ Variables: ApiVariables }>();
   app.use("*", async (c, next) => { c.set("auth", subject); await next(); });
+  app.route("/api/ui", organizationUiRoutes(context));
   app.route("/api/ui/universes", universeRoutes(context));
   app.route("/api/v1/platform", platformRoutes(context));
   app.route("/api/v1", runtimeHttpRoutes(context));

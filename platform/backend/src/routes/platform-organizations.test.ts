@@ -117,3 +117,30 @@ it("tells a Creator whether the organization has room for another universe", asy
   await fixture.asUser("viewer");
   expect(await read()).toMatchObject({ canCreateUniverse: false });
 });
+
+it("offers an organization's member managers the active people who are not yet members", async () => {
+  await personalOrganization();
+  await fixture.db.insert(schema.user).values([
+    { id: "banned", name: "Banned", email: "banned@example.test", emailVerified: true, banned: true },
+    { id: "declared", name: "Declared", email: "declared@example.test", emailVerified: true },
+    { id: "ada", name: "Ada", email: "ada@example.test", emailVerified: true },
+  ]);
+  await fixture.db.update(schema.organization).set({ membershipPolicy: { members: [{ email: "declared@example.test", role: "member" }] } }).where(eq(schema.organization.id, "organization-a"));
+  const candidates = async (organizationId: string) => fixture.request(`/api/ui/organizations/${organizationId}/member-candidates`);
+  await fixture.asUser("organization-admin");
+  const response = await candidates("organization-a");
+  expect(response.status).toBe(200);
+  const { users } = await response.json() as { users: unknown[] };
+  expect(users).toEqual(expect.arrayContaining([{ id: "ada", name: "Ada", email: "ada@example.test" }, { id: "other", name: "other", email: "other@example.test" }]));
+  for (const excluded of ["banned", "declared", "owner", "creator", "viewer", "organization-admin"]) expect(users).not.toContainEqual(expect.objectContaining({ id: excluded }));
+  expect(users.every(user => Object.keys(user as object).sort().join() === "email,id,name")).toBe(true);
+  const names = users.map(user => (user as { name: string }).name);
+  expect(names).toEqual([...names].sort((a, b) => a.localeCompare(b)));
+  await fixture.asUser("viewer");
+  expect((await candidates("organization-a")).status).toBe(403);
+  await fixture.asUser("viewer", true);
+  expect((await candidates("organization-b")).status).toBe(200);
+  // Every user is Admin of their own personal organization; it must not list the deployment.
+  await fixture.asUser("other");
+  expect((await candidates("personal-other")).status).toBe(409);
+});
