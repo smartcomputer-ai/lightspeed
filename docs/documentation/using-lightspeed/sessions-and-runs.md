@@ -204,6 +204,17 @@ conversation, start a new session.
 | `agentInterrupted` | An external agent's prompt was interrupted. Check the transcript before retrying, since the agent may already have acted. |
 | `conversationLost` | An external agent can no longer load its conversation. See [Keep the agent's conversation](#keep-the-agents-conversation). |
 
+A failed run's input stays in the model's context, so input the model cannot accept,
+such as an image sent to a text-only model, fails every later run the same way. When the
+latest run has failed, nothing is running or queued, and the error names an entry or the
+failed runs sent an attachment, a Contributor or above sees **Repair** below it in the
+session chat. It lists the entries the error names and the
+input of every failed run since the last completed one. For each one, choose **Redact** to replace it with the standard
+placeholder, **Replace with text** to write what the model sees instead, or **Keep**.
+The transcript still shows the original; only the active context changes. Send your
+next message once the repair is done; the card then goes away. The CLI does the same with
+[context repair](cli.md#repair-rejected-context).
+
 **Max turns** under the model setup's run controls limits the turns a run may start. It
 is unset by default, so a run can take as long as it needs. A set limit counts every
 turn, including recovery turns and turns delivering steering.
@@ -503,6 +514,7 @@ the [bot conversation](bots-and-triggers.md) or connected chat for normal work.
 | A finished child or closed conversation is missing | Under **Filter sessions → Include**, select **Closed sessions** and **Sub-agent sessions**, or follow the child link from the parent transcript. |
 | The agent lost a detail from much earlier | Inspect the retained history and restate the needed fact or point it to the source file. The current model context can be smaller than the transcript. |
 | A banner says the workflow has stopped | [Restart the session](#if-a-sessions-workflow-stops) if you want to continue it. |
+| Every run fails with the same provider error after you sent an attachment | The failed input is still in context. Use **Repair** below the failed run, see [When a run fails](#when-a-run-fails). |
 | A run fails with a message about too many context entries | Enable compaction or request one. The session is at its [entry limit](#manage-long-conversations). |
 | Your first message after a long idle takes a while to start | The session may be compacting before the run. An external agent may be loading its conversation in a fresh process. |
 | An external session refuses new runs with `conversationLost` | [Start a fresh conversation](#keep-the-agents-conversation) and carry over any context the agent needs. |

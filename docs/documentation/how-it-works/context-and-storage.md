@@ -35,8 +35,8 @@ history reconstructs both the earlier state and the later removal.
 tool result by entry ID. Replacement retains its ID, kind, and position, and
 a tool result remains paired with its call. The operation is refused during
 an active run and reports an outcome for each entry. Redaction through the
-CLI uses this same operation with a placeholder; original events and blobs
-remain retained. See [Repair rejected context](../using-lightspeed/cli.md#repair-rejected-context).
+CLI and the web session chat's **Repair** use this same operation with a
+placeholder; original events and blobs remain retained. See [Repair rejected context](../using-lightspeed/cli.md#repair-rejected-context).
 
 Provider adapters can also transform media for a particular request without
 changing active entries. Image normalization sends a bounded copy; request
