@@ -609,7 +609,7 @@ export interface PlatformSettingsListParams {}
  */
 export interface PlatformSettingsListResult {
   settings: {
-    key: "personalOrganizations" | "personalUniverseQuota" | "sharedUniverseQuota";
+    key: "personalOrganizations" | "personalUniverseQuota" | "sharedUniverseQuota" | "registrationKeysAdminOnly";
     /**
      * The value in effect.
      */
@@ -634,7 +634,7 @@ export interface PlatformSettingsListResult {
  * via the `definition` "PlatformSettingsPutParams".
  */
 export interface PlatformSettingsPutParams {
-  key: "personalOrganizations" | "personalUniverseQuota" | "sharedUniverseQuota";
+  key: "personalOrganizations" | "personalUniverseQuota" | "sharedUniverseQuota" | "registrationKeysAdminOnly";
   /**
    * The new value; null returns the setting to its default.
    */
@@ -646,7 +646,7 @@ export interface PlatformSettingsPutParams {
  */
 export interface PlatformSettingsPutResult {
   setting: {
-    key: "personalOrganizations" | "personalUniverseQuota" | "sharedUniverseQuota";
+    key: "personalOrganizations" | "personalUniverseQuota" | "sharedUniverseQuota" | "registrationKeysAdminOnly";
     /**
      * The value in effect.
      */
@@ -688,6 +688,10 @@ export interface PlatformOrganizationsListResult {
      * The highest organization role the caller holds, for display.
      */
     role: ("member" | "creator" | "admin") | null;
+    /**
+     * Whether the caller holds a role here itself, rather than only through platform administration. Absent means it does.
+     */
+    direct?: boolean;
     /**
      * What the caller may do in the organization: the union of every role it holds there.
      */
@@ -797,6 +801,10 @@ export interface PlatformOrganizationsCreateResult {
      */
     role: ("member" | "creator" | "admin") | null;
     /**
+     * Whether the caller holds a role here itself, rather than only through platform administration. Absent means it does.
+     */
+    direct?: boolean;
+    /**
      * What the caller may do in the organization: the union of every role it holds there.
      */
     actions: ("createUniverse" | "administerUniverses" | "manageMembers" | "manageServiceUsers" | "managePolicy")[];
@@ -875,6 +883,10 @@ export interface PlatformOrganizationsReadResult {
      * The highest organization role the caller holds, for display.
      */
     role: ("member" | "creator" | "admin") | null;
+    /**
+     * Whether the caller holds a role here itself, rather than only through platform administration. Absent means it does.
+     */
+    direct?: boolean;
     /**
      * What the caller may do in the organization: the union of every role it holds there.
      */
@@ -986,6 +998,10 @@ export interface PlatformOrganizationsUpdateResult {
      * The highest organization role the caller holds, for display.
      */
     role: ("member" | "creator" | "admin") | null;
+    /**
+     * Whether the caller holds a role here itself, rather than only through platform administration. Absent means it does.
+     */
+    direct?: boolean;
     /**
      * What the caller may do in the organization: the union of every role it holds there.
      */

@@ -489,7 +489,7 @@ async fn receive_with(
         reject_unknown_fields(schema, schema, &Value::Object(map.clone()))?;
         map
     } else {
-        if !body.is_empty() {
+        if !body.is_empty() && !is_empty_json_object(&body) {
             return Err(AgentApiError::invalid_request(
                 "this operation does not accept a request body",
             )
@@ -518,6 +518,11 @@ async fn receive_with(
         params: Value::Object(params),
         headers,
     })
+}
+
+/// Tolerated on verbs without a JSON body because earlier SDK releases sent `{}` on every DELETE.
+fn is_empty_json_object(body: &[u8]) -> bool {
+    serde_json::from_slice::<Map<String, Value>>(body).is_ok_and(|map| map.is_empty())
 }
 
 fn is_media_type(headers: &HeaderMap, expected: &str) -> bool {
@@ -1170,6 +1175,44 @@ mod tests {
                 request.send().await.unwrap().status(),
                 StatusCode::UNSUPPORTED_MEDIA_TYPE
             );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn bodiless_verbs_tolerate_only_an_empty_json_object() {
+        let server = serve(
+            api::METHOD_SESSION_DELETE,
+            api::http_input_schema::<api::SessionDeleteParams>(),
+            false,
+        )
+        .await;
+        let url = format!(
+            "{}/api/v1/universes/{UNIVERSE}/sessions/example?cascade=true",
+            server.origin
+        );
+        let client = reqwest::Client::new();
+        for body in ["", "{}", " { }\n"] {
+            let response = client
+                .delete(&url)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{body:?}");
+            let params: api::SessionDeleteParams = response.json().await.unwrap();
+            assert_eq!(params.session_id, "example");
+            assert!(params.cascade);
+        }
+        for body in [r#"{"cascade":false}"#, "[]", "null", "{} {}", "not json"] {
+            let response = client
+                .delete(&url)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body:?}");
         }
     }
 

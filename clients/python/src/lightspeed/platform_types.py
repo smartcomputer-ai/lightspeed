@@ -499,7 +499,10 @@ class PlatformSettingsListParams(TypedDict):
 
 class Setting(TypedDict):
     key: Literal[
-        'personalOrganizations', 'personalUniverseQuota', 'sharedUniverseQuota'
+        'personalOrganizations',
+        'personalUniverseQuota',
+        'sharedUniverseQuota',
+        'registrationKeysAdminOnly',
     ]
     value: bool | int
     """
@@ -526,7 +529,10 @@ class PlatformSettingsListResult(TypedDict):
 
 class PlatformSettingsPutParams(TypedDict):
     key: Literal[
-        'personalOrganizations', 'personalUniverseQuota', 'sharedUniverseQuota'
+        'personalOrganizations',
+        'personalUniverseQuota',
+        'sharedUniverseQuota',
+        'registrationKeysAdminOnly',
     ]
     value: bool | int | None
     """
@@ -581,6 +587,10 @@ class Organization1(TypedDict):
     role: Literal['member', 'creator', 'admin'] | None
     """
     The highest organization role the caller holds, for display.
+    """
+    direct: NotRequired[bool]
+    """
+    Whether the caller holds a role here itself, rather than only through platform administration. Absent means it does.
     """
     actions: list[
         Literal[
@@ -679,6 +689,10 @@ class Organization2(TypedDict):
     """
     The highest organization role the caller holds, for display.
     """
+    direct: NotRequired[bool]
+    """
+    Whether the caller holds a role here itself, rather than only through platform administration. Absent means it does.
+    """
     actions: list[
         Literal[
             'createUniverse',
@@ -750,6 +764,10 @@ class Organization3(TypedDict):
     role: Literal['member', 'creator', 'admin'] | None
     """
     The highest organization role the caller holds, for display.
+    """
+    direct: NotRequired[bool]
+    """
+    Whether the caller holds a role here itself, rather than only through platform administration. Absent means it does.
     """
     actions: list[
         Literal[
@@ -849,6 +867,10 @@ class Organization4(TypedDict):
     role: Literal['member', 'creator', 'admin'] | None
     """
     The highest organization role the caller holds, for display.
+    """
+    direct: NotRequired[bool]
+    """
+    Whether the caller holds a role here itself, rather than only through platform administration. Absent means it does.
     """
     actions: list[
         Literal[

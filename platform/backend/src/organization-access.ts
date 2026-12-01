@@ -54,6 +54,8 @@ export interface OrganizationAccess {
    * through deployment administration. Only a member can be granted
    * universe roles or receive the organization's base universe role. */
   member: boolean;
+  /** The role the principal holds here itself, if any. */
+  held?: OrganizationRole;
 }
 
 /** A principal's organization authority: the union of the role it holds
@@ -62,7 +64,7 @@ function organizationAccess(auth: AuthContext, { enrollment, ...organization }: 
   const roles: OrganizationRole[] = held ? [held] : [];
   if (deploymentAllows(auth, "administerOrganizations")) roles.push("admin");
   const role = highestRole(ORGANIZATION_ROLES, roles);
-  return role ? { organization, enrollment: enrollment ?? undefined, role, actions: organizationActions(roles), member: held !== undefined } : null;
+  return role ? { organization, enrollment: enrollment ?? undefined, role, actions: organizationActions(roles), member: held !== undefined, held } : null;
 }
 
 export async function organizationForPrincipal(ctx: AppContext, auth: AuthContext, organizationId: string, { includeEnrollment = false } = {}): Promise<OrganizationAccess | null> {

@@ -1,5 +1,6 @@
 import { expect, it, vi } from "vitest";
 import type { InputItem, RunView } from "@lightspeed-ai/sdk";
+import { BlobTooLarge } from "@/lib/blob-preview";
 import { queuedMessage } from "./queued-message";
 
 const run = (items: InputItem[]): RunView => ({ id: "queued", status: "queued", source: { type: "input", items } });
@@ -34,4 +35,10 @@ it("propagates a failed blob read before cancellation", async () => {
   await expect(queuedMessage(run([{ type: "textRef", blobRef: "missing" }]), async () => {
     throw new Error("Blob unavailable");
   })).rejects.toThrow("Blob unavailable");
+});
+
+it("refuses to convert a queued message too long to load", async () => {
+  await expect(queuedMessage(run([{ type: "textRef", blobRef: "huge" }]), async () => {
+    throw new BlobTooLarge(64 * 1024 ** 2);
+  })).rejects.toThrow("too long to convert to steering");
 });

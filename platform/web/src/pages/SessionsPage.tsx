@@ -15,10 +15,11 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { Navigate, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { AddIcon, BotIcon, ConfigureIcon, DeleteIcon, FilterIcon, LoadingIcon, QuestionIcon, RemoveIcon, SelectModeIcon, SessionCloseIcon, SessionIcon } from "@/icons";
 import {
   api,
+  ApiError,
   botLabel,
   type BotListResponse,
   type InlineProfile,
@@ -96,6 +97,7 @@ import { MetaToolbar } from "@/components/meta-toolbar";
 import { hasResources } from "@/lib/sessions/session-resources";
 import { findFileReference, filesByHandle } from "@/lib/file-references";
 import { appHref, blobHref } from "@/lib/blob-view";
+import { readBlob, readBlobText } from "@/lib/blob-preview";
 import { Switch } from "@/components/ui/switch";
 import {
   QueuedRunsBar,
@@ -142,7 +144,7 @@ import {
 } from "@/lib/sessions/resource-features";
 import { ProviderReadinessBanner } from "@/components/provider-readiness-banner";
 import { modelFromConfig, modelLabel, resolveCreationModel, useModelDefaults, useModelDiscovery } from "@/lib/model-defaults";
-import { useActionPermissions, useSessionClosePermission, useSessionDeletePermission } from "@/lib/permissions";
+import { useActionPermissions, useSessionClosePermission, useSessionDeletePermission, useSessionModelPermission } from "@/lib/permissions";
 import { useActiveUniverse, useFeature } from "@/lib/universes";
 import { cn } from "@/lib/utils";
 import {
@@ -152,6 +154,7 @@ import {
   searchParamsWithMetadataFilter,
 } from "@/lib/sessions/list-preferences";
 import { SETTINGS, settings, useSetting } from "@/lib/settings";
+import { forgetOpened, rememberOpened, reopensLastOpened } from "@/lib/last-opened";
 import { DetailHeader } from "@/components/detail-header";
 import { useDocumentTitle } from "@/lib/document-title";
 import {
@@ -193,8 +196,13 @@ export function SessionsPage() {
   const { universe, handle, isLoading } = useActiveUniverse();
   const { sessionId } = useParams<{ sessionId: string }>();
   const location = useLocation();
+  const navigate = useNavigate();
   const canCreate = useActionPermissions(universe?.id).can("createSession");
   const [, setCreateOpen] = useCreateParam("session");
+  const universeId = universe?.role ? universe.id : undefined;
+  useEffect(() => {
+    if (universeId && sessionId) rememberOpened(SETTINGS.lastSession(universeId), sessionId);
+  }, [universeId, sessionId]);
 
   if (isLoading) {
     return <LoadingNote />;
@@ -206,6 +214,13 @@ export function SessionsPage() {
       </div>
     );
   }
+  // The session open last reopens, even when closed or filtered out of the
+  // list; the list's filters stay in the address.
+  const lastSession = sessionId ? null : settings.get(SETTINGS.lastSession(universe.id));
+  if (lastSession && reopensLastOpened()) {
+    return <Navigate replace to={`/u/${handle}/sessions/${lastSession}${location.search}`} />;
+  }
+  const backTo = `/u/${handle}/sessions${location.search}`;
 
   return (
     <div className="flex min-h-0 min-w-0 max-w-full flex-1">
@@ -220,8 +235,12 @@ export function SessionsPage() {
             universeId={universe.id}
             handle={handle!}
             sessionId={sessionId}
-            backTo={`/u/${handle}/sessions${location.search}`}
+            backTo={backTo}
             sessionHref={(target) => `/u/${handle}/sessions/${target}${location.search}`}
+            onGone={() => {
+              forgetOpened(SETTINGS.lastSession(universe.id), sessionId);
+              navigate(backTo, { replace: true });
+            }}
           />
         ) : (
           <DetailPrompt
@@ -1483,6 +1502,7 @@ export function SessionDetail({
   embedded = false,
   embeddedHeader,
   sessionHref,
+  onGone,
 }: {
   universeId: string;
   handle: string;
@@ -1503,6 +1523,12 @@ export function SessionDetail({
   embeddedHeader?: { title: ReactNode; actions?: ReactNode };
   /** Where lineage links go; defaults to the Sessions page. */
   sessionHref?: (sessionId: string) => string;
+  /**
+   * The session no longer exists: deleted here, or not found when read.
+   * Without it, deleting goes back to `backTo` and a missing session shows
+   * its read error.
+   */
+  onGone?: () => void;
 }) {
   const dictation = useDictationAvailability(universeId);
   const queryClient = useQueryClient();
@@ -1516,6 +1542,10 @@ export function SessionDetail({
       ),
     refetchInterval: (query) => sessionMayBeRunning(query.state.data) ? SESSION_LIVENESS_REFRESH_MS : false,
   });
+  const notFound = session.error instanceof ApiError && session.error.status === 404;
+  useEffect(() => {
+    if (notFound) onGone?.();
+  }, [notFound, onGone]);
   const tail = useSessionTail(universeId, sessionId);
   const title = session.data?.displayName ?? sessionId.slice(0, 24);
   // Embedded, the surrounding page names what is open.
@@ -1550,6 +1580,7 @@ export function SessionDetail({
   const permissions = useActionPermissions(universeId);
   const mayClose = useSessionClosePermission(universeId);
   const mayDelete = useSessionDeletePermission(universeId);
+  const mayChooseModel = useSessionModelPermission(universeId);
   const canControl = permissions.can("controlSession");
   const coreSession = session.data?.engine !== "external";
   const coreConfigAvailable = Boolean(session.data) && coreSession;
@@ -1557,6 +1588,8 @@ export function SessionDetail({
   const canViewSettings = Boolean(session.data) && permissions.can("read");
   const canConfigure = canViewSettings && permissions.can("configureSession");
   const canConfigureCore = coreSession && canConfigure;
+  // A creator may switch its own session's model without configuring it.
+  const canChooseModel = coreSession && mayChooseModel(session.data?.access);
   const canStop = permissions.can("stopSession");
   const canClose = mayClose(session.data?.access);
   const canDelete = mayDelete(session.data?.access);
@@ -1576,13 +1609,11 @@ export function SessionDetail({
   );
   const entries = tail.transcript.entries;
   const loadFullText = useCallback(
-    async (blobRef: string) => {
-      const result = await api<{ bytesBase64: string }>(
-        "GET", `/api/ui/universes/${universeId}/blobs/${encodeURIComponent(blobRef)}?resourceKind=session&resourceId=${encodeURIComponent(sessionId)}`,
-      );
-      return new TextDecoder().decode(Uint8Array.from(atob(result.bytesBase64), (char) => char.charCodeAt(0)));
+    (blobRef: string) => {
+      const page = blobHref(handle, blobRef, { session: sessionId });
+      return readBlobText(universeId, blobRef, page && appHref(page));
     },
-    [universeId, sessionId],
+    [universeId, handle, sessionId],
   );
   const activeRun = tail.transcript.activeRun;
   const queuedRuns = tail.transcript.queuedRuns;
@@ -1713,14 +1744,8 @@ export function SessionDetail({
   }) : [];
   const showStrip = SHOW_META_STRIP && meta.length > 0 && (resourcesShown || hasLineage(lineage));
   const loadMedia = useCallback(
-    async (blobRef: string, mime: string) => {
-      const result = await api<{ bytesBase64: string }>(
-        "GET", `/api/ui/universes/${universeId}/blobs/${encodeURIComponent(blobRef)}?resourceKind=session&resourceId=${encodeURIComponent(sessionId)}`,
-      );
-      const bytes = Uint8Array.from(atob(result.bytesBase64), (char) => char.charCodeAt(0));
-      return new Blob([bytes], { type: mime });
-    },
-    [universeId, sessionId],
+    (blobRef: string, mime: string) => readBlob(universeId, blobRef, mime),
+    [universeId],
   );
   const transcriptMedia = useMemo(() => mediaByHandle(entries), [entries]);
   const transcriptFiles = useMemo(() => filesByHandle(entries), [entries]);
@@ -1789,7 +1814,7 @@ export function SessionDetail({
             text,
             submissionId,
             ...(message.attachments.length ? { attachments: message.attachments.map(wireAttachment) } : {}),
-            ...(canConfigureCore && message.options ? { options: message.options } : {}),
+            ...(canChooseModel && message.options ? { options: message.options } : {}),
           },
         ),
         () => currentScope.current === submissionScope,
@@ -1850,7 +1875,7 @@ export function SessionDetail({
   /// The composer's model choice becomes the session default. Config
   /// replacement needs an idle session and the revision last read.
   const saveModelDefault = async (config: Record<string, unknown>) => {
-    if (!canConfigureCore) return;
+    if (!canChooseModel) return;
     const current = session.data;
     if (!current) return;
     const updated = await api<SessionView>(
@@ -2155,7 +2180,8 @@ export function SessionDetail({
           }
         : current,
     );
-    navigate(backTo);
+    if (onGone) onGone();
+    else navigate(backTo);
     await queryClient.invalidateQueries({ queryKey: ["sessions", universeId] });
   };
 
@@ -2466,7 +2492,7 @@ export function SessionDetail({
           universeId, sessionId, idle: externalAgentSettingsIdle(session.data, runActive),
           onOpenSettings: () => setSettingsOpen(true),
         } : undefined}
-        model={canConfigureCore && session.data?.config ? {
+        model={canChooseModel && session.data?.config ? {
           config: session.data.config,
           models: modelDiscovery.data?.models,
           canSaveDefault: !closed,

@@ -2,6 +2,7 @@ import {
   createContext,
   useContext,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
@@ -9,7 +10,7 @@ import {
   type DragEvent,
 } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { DeleteIcon, DownloadIcon, EditFilesIcon, EditIcon, LoadingIcon, MoreIcon, NewFileIcon, NewFolderIcon, UploadFolderIcon, UploadIcon } from "@/icons";
+import { DeleteIcon, DownloadIcon, EditFilesIcon, EditIcon, FolderClosedIcon, FolderIcon, LoadingIcon, MoreIcon, NewFileIcon, NewFolderIcon, SelectModeIcon, UploadFolderIcon, UploadIcon } from "@/icons";
 import {
   DEFAULT_WORKSPACE_UPLOAD_LIMITS,
   formatUploadBytes,
@@ -17,9 +18,12 @@ import {
   workspaceUploadConflicts,
   renameWorkspaceEntry,
   moveWorkspaceEntry,
+  moveWorkspaceEntries,
+  topLevelWorkspacePaths,
+  workspaceParentPath,
   workspaceRenameSchema,
 } from "@lightspeed-ai/platform-shared";
-import { api, ApiError, type WorkspaceTree, type WorkspaceRow } from "@/api";
+import { api, ApiError, type VfsDirEntry, type VfsTreeEntry, type WorkspaceTree, type WorkspaceRow } from "@/api";
 import { useActionPermissions } from "@/lib/permissions";
 import {
   directoryEntries,
@@ -33,6 +37,13 @@ import {
   type UploadEntry,
 } from "@/lib/workspace-transfers";
 import { Button, useInButtonGroup } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
+import {
+  LIST_CHECKBOX_INSET_CLASS,
+  ListPaneToolbar,
+  ListSelectionButtons,
+  type ListSelectionAction,
+} from "@/components/list-pane";
 import { WithTooltip } from "@/components/ui/tooltip";
 import { Input } from "@/components/ui/input";
 import {
@@ -66,7 +77,38 @@ type DeleteReview = {
   revision: number;
   error?: string;
 };
+/// Several selected entries, deleted together after one confirmation.
+type BulkDeletion = { paths: string[]; revision: number; error?: string };
+/// Several selected entries on their way to the folder picked for them
+/// (null until one is), from the workspace as it was when the move began.
+type BulkMove = {
+  paths: string[];
+  snapshot: WorkspaceTree;
+  parent: string | null;
+  error?: string;
+};
+/// What a drag moves: one entry, or the whole selection (`batch`), from
+/// the workspace as it was when the drag began.
+type DraggedEntries = { paths: string[]; batch: boolean; snapshot: WorkspaceTree };
 const workspaceEntryDragType = "application/x-lightspeed-workspace-entry";
+
+/// The files list's selection mode: which entries are ticked, and what can
+/// be done with them.
+export interface WorkspaceSelection {
+  selecting: boolean;
+  selected: ReadonlySet<string>;
+  /** How many ticked entries are still in the workspace. */
+  count: number;
+  /** Every top-level entry ticked. */
+  allSelected: boolean;
+  start: () => void;
+  /** Leaves selection mode, clearing the selection. */
+  exit: () => void;
+  toggle: (path: string) => void;
+  /** Ticks every top-level entry (and so everything), or clears the selection. */
+  selectAll: (all: boolean) => void;
+  actions: readonly ListSelectionAction[];
+}
 
 const Transfers = createContext<{
   canDrag: boolean;
@@ -81,6 +123,7 @@ const Transfers = createContext<{
   newFile: (parent: string) => void;
   rename: (path: string, directory: boolean) => void;
   dragTarget: string | null;
+  selection: WorkspaceSelection;
   canUpload: boolean;
   busy: boolean;
   downloading: boolean;
@@ -123,15 +166,16 @@ export function WorkspaceTransfers({
   const replacementInput = useRef<HTMLInputElement>(null);
   const target = useRef("");
   const dragDepth = useRef(0);
-  const draggedEntry = useRef<{
-    path: string;
-    snapshot: WorkspaceTree;
-  } | null>(null);
+  const draggedEntry = useRef<DraggedEntries | null>(null);
   const [movingEntry, setMovingEntry] = useState(false);
   const uploadLock = useRef(false);
   const [dragTarget, setDragTarget] = useState<string | null>(null);
   const [review, setReview] = useState<UploadReview | null>(null);
   const [deletion, setDeletion] = useState<DeleteReview | null>(null);
+  const [selecting, setSelecting] = useState(false);
+  const [ticked, setTicked] = useState<ReadonlySet<string>>(() => new Set());
+  const [bulkDeletion, setBulkDeletion] = useState<BulkDeletion | null>(null);
+  const [bulkMove, setBulkMove] = useState<BulkMove | null>(null);
   const [workspaceDeletion, setWorkspaceDeletion] = useState<{
     name: string;
     error?: string;
@@ -323,8 +367,20 @@ export function WorkspaceTransfers({
     (event.target as Element).closest<HTMLElement>("[data-workspace-folder]")
       ?.dataset.workspaceFolder ?? "";
   const canDrag =
-    canUpload && !busy && !review && !deletion && !folder &&
-    !renaming && !workspaceDeletion && !workspaceRenaming && !error;
+    canUpload && !busy && !review && !deletion && !folder && !bulkDeletion &&
+    !bulkMove && !renaming && !workspaceDeletion && !workspaceRenaming && !error;
+  // The ticked entries still in the workspace, and what a batch acts on:
+  // those not inside another ticked folder.
+  const rootEntries = tree.data?.manifest.root.entries;
+  const present = useMemo(
+    () => (rootEntries ? [...ticked].filter((path) => entryAt(rootEntries, path)) : []),
+    [rootEntries, ticked],
+  );
+  const targets = useMemo(() => topLevelWorkspacePaths(present), [present]);
+  const exitSelecting = () => {
+    setSelecting(false);
+    setTicked(new Set());
+  };
   const internalDrag = (event: DragEvent) =>
     event.dataTransfer.types.includes(workspaceEntryDragType);
   const resetDrag = () => {
@@ -345,10 +401,10 @@ export function WorkspaceTransfers({
         )
       )
         return null;
+      // Not into a moving folder, and not where everything already is.
       if (
-        parent === source.path ||
-        parent.startsWith(`${source.path}/`) ||
-        parent === source.path.split("/").slice(0, -1).join("/")
+        source.paths.some((path) => parent === path || parent.startsWith(`${path}/`)) ||
+        source.paths.every((path) => workspaceParentPath(path) === parent)
       )
         return null;
     }
@@ -362,7 +418,9 @@ export function WorkspaceTransfers({
     event.stopPropagation();
     event.dataTransfer.setData(workspaceEntryDragType, path);
     event.dataTransfer.effectAllowed = "move";
-    draggedEntry.current = { path, snapshot: tree.data };
+    // A selected row takes the whole selection with it.
+    const batch = selecting && ticked.has(path) && targets.length > 0;
+    draggedEntry.current = { paths: batch ? targets : [path], batch, snapshot: tree.data };
     setMovingEntry(true);
   };
   const move = async (
@@ -387,7 +445,7 @@ export function WorkspaceTransfers({
         `${baseUrl}/move`,
         { path, destination, expectedRevision: snapshot.workspace.revision },
       );
-      applyRelocation(snapshot, result.workspace, manifest, path, destination);
+      applyRelocation(snapshot, result.workspace, manifest, [{ from: path, to: destination }]);
     } catch (error) {
       setError(`Move failed: ${(error as Error).message}`);
     } finally {
@@ -404,7 +462,11 @@ export function WorkspaceTransfers({
     resetDrag();
     if (path === null || uploadLock.current) return;
     if (internalDrag(event)) {
-      if (source) void move(source, path);
+      if (source?.batch)
+        void moveSelection(source.paths, path, source.snapshot).then((failure) => {
+          if (failure) setError(`Move failed: ${failure}`);
+        });
+      else if (source) void move({ path: source.paths[0]!, snapshot: source.snapshot }, path);
       return;
     }
     // Capture browser drag entries before the event's data store is cleared.
@@ -431,6 +493,112 @@ export function WorkspaceTransfers({
       uploadLock.current = false;
       setBusy(false);
     }
+  };
+  // Several entries: one request, one new revision, or none.
+  const confirmBulkDelete = async () => {
+    if (!bulkDeletion || uploadLock.current) return;
+    uploadLock.current = true;
+    setBusy(true);
+    setProgress("Deleting…");
+    try {
+      await api("POST", `${baseUrl}/entries/delete`, {
+        paths: bulkDeletion.paths,
+        expectedRevision: bulkDeletion.revision,
+      });
+      for (const path of bulkDeletion.paths) onRemoved?.(path);
+      setBulkDeletion(null);
+      exitSelecting();
+    } catch (error) {
+      setBulkDeletion({ ...bulkDeletion, error: (error as Error).message });
+    } finally {
+      await invalidate();
+      uploadLock.current = false;
+      setBusy(false);
+    }
+  };
+  /// Moves entries, names kept, into `parent` as one commit; says why it
+  /// could not, or null once moved (and selection mode is left).
+  const moveSelection = async (
+    paths: string[],
+    parent: string,
+    snapshot: WorkspaceTree,
+  ): Promise<string | null> => {
+    if (!canUpload || uploadLock.current) return null;
+    uploadLock.current = true;
+    setBusy(true);
+    setProgress("Moving…");
+    let attempted = false;
+    try {
+      const manifest = moveWorkspaceEntries(snapshot.manifest, paths, parent);
+      attempted = true;
+      const result = await api<Pick<WorkspaceTree, "workspace">>(
+        "POST",
+        `${baseUrl}/entries/move`,
+        { paths, parent, expectedRevision: snapshot.workspace.revision },
+      );
+      const moves = topLevelWorkspacePaths(paths)
+        .filter((path) => workspaceParentPath(path) !== parent)
+        .map((from) => ({ from, to: [parent, from.split("/").at(-1)!].filter(Boolean).join("/") }));
+      applyRelocation(snapshot, result.workspace, manifest, moves);
+      exitSelecting();
+      return null;
+    } catch (error) {
+      return (error as Error).message;
+    } finally {
+      if (attempted) await invalidate();
+      uploadLock.current = false;
+      setBusy(false);
+    }
+  };
+  const confirmBulkMove = async () => {
+    if (!bulkMove || bulkMove.parent === null) return;
+    const failure = await moveSelection(bulkMove.paths, bulkMove.parent, bulkMove.snapshot);
+    setBulkMove(failure ? { ...bulkMove, error: failure } : null);
+  };
+  const selectionActions: ListSelectionAction[] = [
+    {
+      key: "move",
+      label: "Move",
+      icon: <FolderIcon />,
+      count: targets.length,
+      disabled: busy,
+      onSelect: () => {
+        if (canUpload && !busy && tree.data && targets.length)
+          setBulkMove({ paths: targets, snapshot: tree.data, parent: null });
+      },
+    },
+    {
+      key: "delete",
+      label: "Delete",
+      icon: <DeleteIcon />,
+      count: targets.length,
+      destructive: true,
+      disabled: busy,
+      onSelect: () => {
+        if (canUpload && !busy && tree.data && targets.length)
+          setBulkDeletion({ paths: targets, revision: tree.data.workspace.revision });
+      },
+    },
+  ];
+  const rootPaths = rootEntries ? Object.keys(rootEntries) : [];
+  const selection: WorkspaceSelection = {
+    selecting: selecting && canUpload,
+    selected: ticked,
+    count: present.length,
+    allSelected: rootPaths.length > 0 && rootPaths.every((path) => ticked.has(path)),
+    start: () => {
+      if (canUpload) setSelecting(true);
+    },
+    exit: exitSelecting,
+    toggle: (path) =>
+      setTicked((current) => {
+        const next = new Set(current);
+        if (next.has(path)) next.delete(path);
+        else next.add(path);
+        return next;
+      }),
+    selectAll: (all) => setTicked(new Set(all ? rootPaths : [])),
+    actions: selectionActions,
   };
   const confirmDeleteWorkspace = async () => {
     if (!workspaceDeletion || !canConfigureWorkspace || uploadLock.current)
@@ -565,22 +733,21 @@ export function WorkspaceTransfers({
     snapshot: WorkspaceTree,
     workspace: WorkspaceTree["workspace"],
     manifest: WorkspaceTree["manifest"],
-    path: string,
-    destination: string,
+    moves: Array<{ from: string; to: string }>,
   ) => {
     // Keep the open editor's content available while its URL changes.
     for (const [key, data] of queryClient.getQueriesData({
       queryKey: ["workspace-file", universeId, workspaceId],
     })) {
       const oldPath = key[3];
-      if (
-        typeof oldPath === "string" &&
-        (oldPath === path || oldPath.startsWith(`${path}/`))
-      ) {
+      const move = typeof oldPath === "string"
+        ? moves.find(({ from }) => oldPath === from || oldPath.startsWith(`${from}/`))
+        : undefined;
+      if (move) {
         queryClient.setQueryData(
           [
             ...key.slice(0, 3),
-            destination + oldPath.slice(path.length),
+            move.to + (oldPath as string).slice(move.from.length),
             ...key.slice(4),
           ],
           data,
@@ -592,7 +759,8 @@ export function WorkspaceTransfers({
       workspace,
       manifest,
     });
-    onRenamed?.(path, destination, { before: snapshot.workspace.revision, after: workspace.revision });
+    for (const { from, to } of moves)
+      onRenamed?.(from, to, { before: snapshot.workspace.revision, after: workspace.revision });
   };
   const confirmRename = async () => {
     if (!renaming || !canUpload || uploadLock.current) return;
@@ -614,7 +782,7 @@ export function WorkspaceTransfers({
         },
       );
       const destination = [...path.split("/").slice(0, -1), name].join("/");
-      applyRelocation(snapshot, result.workspace, manifest, path, destination);
+      applyRelocation(snapshot, result.workspace, manifest, [{ from: path, to: destination }]);
       setRenaming(null);
     } catch (error) {
       setRenaming({ ...renaming, error: (error as Error).message });
@@ -660,6 +828,7 @@ export function WorkspaceTransfers({
         choose,
         download,
         dragTarget,
+        selection,
         newFolder: (parent) => {
           if (canUpload && !busy) setFolder({ parent, name: "" });
         },
@@ -1187,8 +1356,235 @@ export function WorkspaceTransfers({
             </DialogFooter>
           </DialogContent>
         </Dialog>
+        <Dialog
+          open={!!bulkDeletion}
+          onOpenChange={(open) => {
+            if (!open && !busy) setBulkDeletion(null);
+          }}
+        >
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>Delete {itemCount(bulkDeletion?.paths.length ?? 0)}?</DialogTitle>
+              <DialogDescription>
+                The selected files and folders, with everything inside the
+                folders, will be removed from this workspace.
+              </DialogDescription>
+            </DialogHeader>
+            {bulkDeletion?.error && (
+              <p role="alert" className="text-sm text-destructive">
+                {bulkDeletion.error}
+              </p>
+            )}
+            <DialogFooter>
+              <Button
+                variant="outline"
+                disabled={busy}
+                onClick={() => setBulkDeletion(null)}
+              >
+                {bulkDeletion?.error ? "Close" : "Cancel"}
+              </Button>
+              {!bulkDeletion?.error && (
+                <Button
+                  variant="destructive"
+                  disabled={busy}
+                  onClick={() => void confirmBulkDelete()}
+                >
+                  {busy ? "Deleting…" : `Delete ${itemCount(bulkDeletion?.paths.length ?? 0)}`}
+                </Button>
+              )}
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+        <Dialog
+          open={!!bulkMove}
+          onOpenChange={(open) => {
+            if (!open && !busy) setBulkMove(null);
+          }}
+        >
+          <DialogContent>
+            <form
+              className="grid gap-4"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void confirmBulkMove();
+              }}
+            >
+              <DialogHeader>
+                <DialogTitle>Move {itemCount(bulkMove?.paths.length ?? 0)}</DialogTitle>
+                <DialogDescription>
+                  Choose the folder to move them into. They keep their names.
+                </DialogDescription>
+              </DialogHeader>
+              {bulkMove && (
+                <FolderPicker
+                  entries={bulkMove.snapshot.manifest.root.entries}
+                  moving={bulkMove.paths}
+                  value={bulkMove.parent}
+                  disabled={busy}
+                  onChange={(parent) => setBulkMove({ ...bulkMove, parent, error: undefined })}
+                />
+              )}
+              {bulkMove?.error && (
+                <p role="alert" className="text-sm text-destructive">
+                  {bulkMove.error}
+                </p>
+              )}
+              <DialogFooter>
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={busy}
+                  onClick={() => setBulkMove(null)}
+                >
+                  Cancel
+                </Button>
+                <Button
+                  type="submit"
+                  disabled={
+                    busy ||
+                    bulkMove?.parent == null ||
+                    bulkMove.paths.every((path) => workspaceParentPath(path) === bulkMove.parent)
+                  }
+                >
+                  {busy ? "Moving…" : "Move"}
+                </Button>
+              </DialogFooter>
+            </form>
+          </DialogContent>
+        </Dialog>
       </div>
     </Transfers.Provider>
+  );
+}
+
+const itemCount = (count: number) => `${count} ${count === 1 ? "item" : "items"}`;
+
+/// The entry at a path of a tree, if there is one.
+function entryAt(entries: Record<string, VfsTreeEntry>, path: string): VfsTreeEntry | undefined {
+  let holder: Record<string, VfsTreeEntry> | undefined = entries;
+  let entry: VfsTreeEntry | undefined;
+  for (const part of path.split("/")) {
+    entry = holder && Object.hasOwn(holder, part) ? holder[part] : undefined;
+    if (!entry) return undefined;
+    holder = entry.kind === "directory" ? entry.entries : undefined;
+  }
+  return entry;
+}
+
+/// Every folder of a tree, each after its parent, by name: the places a
+/// move can go, the workspace root ("") first.
+function workspaceFolders(
+  entries: Record<string, VfsTreeEntry>,
+  parent = "",
+  depth = 1,
+): Array<{ path: string; name: string; depth: number }> {
+  return Object.keys(entries)
+    .filter((name) => entries[name]!.kind === "directory")
+    .sort((a, b) => a.localeCompare(b))
+    .flatMap((name) => {
+      const path = parent ? `${parent}/${name}` : name;
+      const entry = entries[name] as VfsDirEntry;
+      return [{ path, name, depth }, ...workspaceFolders(entry.entries, path, depth + 1)];
+    });
+}
+
+/// Picks the folder a move goes to: the workspace's folders as an indented
+/// list of choices. A moving folder, and every folder inside one, cannot be
+/// picked.
+function FolderPicker({
+  entries,
+  moving,
+  value,
+  disabled,
+  onChange,
+}: {
+  entries: Record<string, VfsTreeEntry>;
+  moving: readonly string[];
+  value: string | null;
+  disabled: boolean;
+  onChange: (parent: string) => void;
+}) {
+  const folders = useMemo(
+    () => [{ path: "", name: "Workspace root", depth: 0 }, ...workspaceFolders(entries)],
+    [entries],
+  );
+  return (
+    <div
+      role="radiogroup"
+      aria-label="Destination folder"
+      className="max-h-72 overflow-y-auto rounded-md border py-1"
+    >
+      {folders.map((folder) => {
+        const blocked = moving.some(
+          (path) => folder.path === path || folder.path.startsWith(`${path}/`),
+        );
+        const checked = value === folder.path;
+        return (
+          <label
+            key={folder.path}
+            title={`/${folder.path}`}
+            className={cn(
+              "flex min-w-0 items-center gap-2 py-1 pr-3 text-sm",
+              blocked || disabled ? "opacity-50" : "cursor-action hover:bg-muted/50",
+              checked && "bg-muted",
+            )}
+            style={{ paddingLeft: `${0.75 + folder.depth}rem` }}
+          >
+            <input
+              type="radio"
+              name="workspace-move-destination"
+              className="accent-primary"
+              aria-label={folder.path ? `/${folder.path}` : "Workspace root /"}
+              checked={checked}
+              disabled={blocked || disabled}
+              onChange={() => onChange(folder.path)}
+            />
+            <FolderClosedIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+            <span className="truncate">{folder.name}</span>
+          </label>
+        );
+      })}
+    </div>
+  );
+}
+
+/// The files list's selection mode, inside a workspace's transfers; null
+/// outside one.
+export function useWorkspaceSelection(): WorkspaceSelection | null {
+  return useContext(Transfers)?.selection ?? null;
+}
+
+/// While selecting: how many entries are ticked, what can be done with
+/// them, and the way out (Cancel, or Escape).
+export function WorkspaceSelectionBar() {
+  const selection = useWorkspaceSelection();
+  if (!selection?.selecting) return null;
+  return (
+    <div
+      onKeyDown={(event) => {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          selection.exit();
+        }
+      }}
+    >
+      <ListPaneToolbar className="bg-muted/40">
+        <Checkbox
+          // In the rows' checkbox column.
+          className={LIST_CHECKBOX_INSET_CLASS}
+          checked={selection.allSelected}
+          onCheckedChange={(checked) => selection.selectAll(checked === true)}
+          aria-label="Select all files and folders"
+        />
+        <span className="text-muted-foreground" role="status">
+          {selection.count} selected
+        </span>
+        <ListSelectionButtons actions={selection.actions} />
+        <Button variant="ghost" size="sm" onClick={selection.exit}>
+          Cancel
+        </Button>
+      </ListPaneToolbar>
+    </div>
   );
 }
 
@@ -1351,6 +1747,15 @@ function WorkspaceActionsItems({
             Upload folder
           </DropdownMenuItem>
         )}
+        {kind === "workspace" && !transfers.selection.selecting && (
+          <DropdownMenuItem
+            disabled={transfers.busy || disabled}
+            onClick={transfers.selection.start}
+          >
+            <SelectModeIcon />
+            Select files and folders
+          </DropdownMenuItem>
+        )}
       </>
     )}
     <DropdownMenuItem
@@ -1426,19 +1831,22 @@ export function WorkspaceContextMenu({
   target,
   onOpenChange,
   returnFocus,
+  disabled = false,
   className,
   children,
 }: {
   target: { path: string; kind: "workspace" | "folder" | "file" };
   onOpenChange?: (open: boolean) => void;
   returnFocus?: RefObject<HTMLElement | null>;
+  /** Off (e.g. while selecting, when a selected row's right-click offers the selection's actions). */
+  disabled?: boolean;
   className?: string;
   children: ReactNode;
 }) {
   const transfers = useContext(Transfers);
   if (!transfers) return <>{children}</>;
   return (
-    <ContextMenu onOpenChange={(open) => onOpenChange?.(open)}>
+    <ContextMenu disabled={disabled} onOpenChange={(open) => onOpenChange?.(open)}>
       <ContextMenuTrigger className={className}>{children}</ContextMenuTrigger>
       <ContextMenuContent className="w-56" finalFocus={returnFocus}>
         <WorkspaceActionsItems path={target.path} kind={target.kind} disabled={false} />

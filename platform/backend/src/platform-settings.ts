@@ -15,6 +15,7 @@ function environmentValue(env: ServerEnv, key: PlatformSettingKey): SettingValue
     case "personalOrganizations": return env.personalOrganizations;
     case "personalUniverseQuota": return env.personalOrganizationUniverseQuota;
     case "sharedUniverseQuota": return env.sharedOrganizationUniverseQuota;
+    case "registrationKeysAdminOnly": return env.registrationKeysAdminOnly;
   }
 }
 
@@ -55,4 +56,15 @@ export async function putPlatformSetting(db: AppContext["db"], env: ServerEnv, a
 /** An organization's universe limit: its own, or the deployment default for its kind. */
 export function effectiveUniverseQuota(organization: Pick<typeof schema.organization.$inferSelect, "universeQuota" | "personalUserId">, settings: PlatformSettings) {
   return organization.universeQuota ?? (organization.personalUserId ? settings.personalUniverseQuota : settings.sharedUniverseQuota);
+}
+
+/** Whether only Organization Admins may mint registration key secrets. The
+ * universe gate reads this for every caller, so it reads this one row only. */
+export async function registrationKeysAdminOnly(db: Db, env: ServerEnv): Promise<boolean> {
+  const definition = PLATFORM_SETTINGS.registrationKeysAdminOnly;
+  const fromEnvironment = env.registrationKeysAdminOnly;
+  if (fromEnvironment !== undefined) return fromEnvironment;
+  const [stored] = await db.select().from(schema.platformSettings).where(eq(schema.platformSettings.key, "registrationKeysAdminOnly")).limit(1);
+  const parsed = stored ? definition.schema.safeParse(stored.value) : undefined;
+  return parsed?.success ? parsed.data : definition.defaultValue;
 }

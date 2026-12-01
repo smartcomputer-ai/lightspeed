@@ -2,16 +2,17 @@ import { Hono, type Context } from "hono";
 import { and, count, eq, inArray, or, sql } from "drizzle-orm";
 import { schema } from "@lightspeed-ai/platform-db";
 import { LightspeedApiError } from "@lightspeed-ai/sdk";
-import { UNIVERSE_ROLES, ORGANIZATION_ROLES, organizationRoleSchema, highestRole, universeActions, organizationUniverseAdoptSchema, organizationUniverseCreateSchema, effectiveFeatures, mergeFeatureOverrides, universeHandleFromName, universeHandleSchema, universeUpdateSchema, type OrganizationAction, type OrganizationRole, type PrincipalRef, type UniverseAction, type UniverseRole } from "@lightspeed-ai/platform-shared";
+import { UNIVERSE_ROLES, ORGANIZATION_ROLES, organizationRoleSchema, highestRole, universeActions, organizationActions, organizationUniverseAdoptSchema, organizationUniverseCreateSchema, effectiveFeatures, mergeFeatureOverrides, universeHandleFromName, universeHandleSchema, universeUpdateSchema, type OrganizationAction, type OrganizationRole, type PrincipalRef, type UniverseAction, type UniverseRole } from "@lightspeed-ai/platform-shared";
 import { z } from "zod";
 import type { AppContext, ApiVariables } from "../context.js";
 import { deploymentAllows, enforceRestrictions, getAuth, type AuthContext } from "../auth-context.js";
 import { organizationForPrincipal, listOrganizationsForPrincipal, declaredPrincipalRole, declaredUniverseRole, resourceScopeAllowed, type OrganizationAccess } from "../organization-access.js";
 import { auditAsSubject } from "../identity-audit.js";
-import { effectiveUniverseQuota, platformSettings } from "../platform-settings.js";
+import { effectiveUniverseQuota, platformSettings, registrationKeysAdminOnly } from "../platform-settings.js";
 import { deploymentClient, GateRefusal, type UniverseCaller } from "../runtime-client.js";
 import { requireAvailableCachedHandle } from "../universe-handles.js";
 import { parseBody, withApiErrors } from "../http.js";
+import { PEOPLE_LOOKUP_LIMIT, universePeople } from "../universe-people.js";
 
 type ApiContext = Context<{ Variables: ApiVariables }>;
 type UniverseRow = typeof schema.universes.$inferSelect;
@@ -26,14 +27,20 @@ export interface UniverseAccess {
   organization: typeof schema.organization.$inferSelect;
   auth: AuthContext;
   caller: UniverseCaller;
+  /** Whether the principal reaches this universe through access of its own
+   * (a grant, the declared access policy, the organization's base role, or
+   * Organization Admin held directly), not only through platform
+   * administration. Navigation lists only these; authority is unaffected. */
+  direct: boolean;
 }
 
 export function universeView(access: UniverseAccess) {
   const { universe, role, organizationRole } = access;
   const configuration = universe.runtimeConfiguration;
   return { id: universe.id, organizationId: universe.organizationId, lightspeedUniverseId: universe.lightspeedUniverseId,
-    name: universe.name, handle: access.handle, role, organizationRole, status: universe.status,
+    name: universe.name, handle: access.handle, role, organizationRole, direct: access.direct, status: universe.status,
     actions: [...access.actions], organizationActions: [...access.organizationActions],
+    canMintRegistrationKeys: access.actions.has("configureResource") && access.caller.mintsRegistrationKeys,
     protected: configuration.protected === true, expiresAtMs: typeof configuration.expiresAtMs === "number" ? configuration.expiresAtMs : null,
     createdBy: universe.createdBy, deletion: configuration.deletion, features: effectiveFeatures(universe.features),
     icon: universe.icon, iconColor: universe.iconColor, createdAt: universe.createdAt, updatedAt: universe.updatedAt,
@@ -60,15 +67,18 @@ export async function universeForPrincipal(ctx: AppContext, auth: AuthContext, r
     || !resourceScopeAllowed(auth, universe.organizationId, universe.lightspeedUniverseId)) return null;
   const organization = await organizationForPrincipal(ctx, auth, universe.organizationId);
   if (!organization) return null;
-  const [grant] = await ctx.db.select().from(schema.universeGrants).where(and(eq(schema.universeGrants.universeId, universe.id), auth.principal.kind === "user" ? eq(schema.universeGrants.userId, auth.principal.id) : eq(schema.universeGrants.serviceUserId, auth.principal.id))).limit(1);
-  return universeAccess(auth, universe, organization, grant?.role);
+  const [[grant], adminOnly] = await Promise.all([
+    ctx.db.select().from(schema.universeGrants).where(and(eq(schema.universeGrants.universeId, universe.id), auth.principal.kind === "user" ? eq(schema.universeGrants.userId, auth.principal.id) : eq(schema.universeGrants.serviceUserId, auth.principal.id))).limit(1),
+    registrationKeysAdminOnly(ctx.db, ctx.env),
+  ]);
+  return universeAccess(auth, universe, organization, grant?.role, adminOnly);
 }
 
 /** A principal's universe authority is the union of every role it holds
  * there: its explicit grant, the universe's declared access policy, the
  * organization's base role for a member person, and Owner through
  * organization administration. */
-function universeAccess(auth: AuthContext, universe: UniverseRow, organization: OrganizationAccess, granted: UniverseRole | undefined): UniverseAccess | null {
+function universeAccess(auth: AuthContext, universe: UniverseRow, organization: OrganizationAccess, granted: UniverseRole | undefined, registrationKeysAdminOnly: boolean): UniverseAccess | null {
   const roles: UniverseRole[] = granted ? [granted] : [];
   if (auth.principal.kind === "user") {
     const declared = declaredUniverseRole(universe.accessPolicy, auth.principal.user);
@@ -76,11 +86,12 @@ function universeAccess(auth: AuthContext, universe: UniverseRow, organization: 
     const base = organization.organization.baseUniverseRole;
     if (organization.member && base) roles.push(base);
   }
+  const direct = roles.length > 0 || (organization.held !== undefined && organizationActions([organization.held]).has("administerUniverses"));
   if (organization.actions.has("administerUniverses")) roles.push("owner");
   const role = highestRole(UNIVERSE_ROLES, roles);
   if (!role) return null;
   const actions = universeActions(roles);
-  return { universe, handle: typeof universe.runtimeConfiguration.deletionHandle === "string" ? universe.runtimeConfiguration.deletionHandle : universe.handle, role, actions, organizationRole: organization.role, organizationActions: organization.actions, organization: organization.organization, auth, caller: { actorId: auth.actorId, actions } };
+  return { universe, handle: typeof universe.runtimeConfiguration.deletionHandle === "string" ? universe.runtimeConfiguration.deletionHandle : universe.handle, role, actions, organizationRole: organization.role, organizationActions: organization.actions, organization: organization.organization, auth, caller: { actorId: auth.actorId, actions, mintsRegistrationKeys: !registrationKeysAdminOnly || organization.actions.has("administerUniverses") }, direct };
 }
 export async function universeForRequest(ctx: AppContext, c: ApiContext, reference: string, allowDeleting = false) { return universeForPrincipal(ctx, getAuth(c), reference, allowDeleting); }
 
@@ -96,9 +107,10 @@ export async function listUniverseAccesses(ctx: AppContext, auth: AuthContext, a
   const rows = await ctx.db.select().from(schema.universes).where(and(inArray(schema.universes.organizationId, [...organizationMap.keys()]), ...(allowedIds ? [inArray(schema.universes.lightspeedUniverseId, allowedIds)] : [])));
   const grants = await ctx.db.select().from(schema.universeGrants).where(auth.principal.kind === "user" ? eq(schema.universeGrants.userId, auth.principal.id) : eq(schema.universeGrants.serviceUserId, auth.principal.id));
   const grantRoles = new Map(grants.map(grant => [grant.universeId, grant.role]));
+  const adminOnly = await registrationKeysAdminOnly(ctx.db, ctx.env);
   return rows.flatMap(universe => {
     if (!allowInactive && universe.status !== "active" && universe.status !== "archived") return [];
-    const access = universeAccess(auth, universe, organizationMap.get(universe.organizationId)!, grantRoles.get(universe.id));
+    const access = universeAccess(auth, universe, organizationMap.get(universe.organizationId)!, grantRoles.get(universe.id), adminOnly);
     return access ? [access] : [];
   });
 }
@@ -362,6 +374,14 @@ export function universeRoutes(ctx: AppContext) {
   }));
   app.get("/:id", c => withApiErrors(c, async () => { const access = await universeForRequest(ctx, c, c.req.param("id"), true); if (!access) throw new GateRefusal(404, "universe not found"); return c.json(universeView(access)); }));
   app.delete("/:id", c => withApiErrors(c, async () => { const access = await universeForRequest(ctx, c, c.req.param("id"), true); if (!access) throw new GateRefusal(404, "universe not found"); return c.json({ ok: true, purge: await deleteManagedUniverse(ctx, access) }); }));
+  // Names the transcript's authors by ID; see universePeople for who is named.
+  app.get("/:id/people", c => withApiErrors(c, async () => {
+    const access = await universeForRequest(ctx, c, c.req.param("id")); if (!access) throw new GateRefusal(404, "universe not found");
+    if (!access.actions.has("read")) throw new GateRefusal(403, "universe permission required: read");
+    const ids = [...new Set((c.req.query("ids") ?? "").split(",").map(id => id.trim()).filter(Boolean))];
+    if (ids.length > PEOPLE_LOOKUP_LIMIT) throw new GateRefusal(400, `name at most ${PEOPLE_LOOKUP_LIMIT} people at a time`);
+    return c.json({ people: await universePeople(ctx, access, ids.filter(id => id.length <= 256)) });
+  }));
   app.put("/:id/handle", c => withApiErrors(c, async () => { const access = await universeForRequest(ctx, c, c.req.param("id")); if (!access) throw new GateRefusal(404, "universe not found"); const body = await c.req.json() as { handle?: unknown }; const handle = universeHandleSchema.parse(body.handle); return c.json((await renameManagedUniverse(ctx, access, handle)).view); }));
   app.patch("/:id", c => withApiErrors(c, async () => {
     const access = await universeForRequest(ctx, c, c.req.param("id")); if (!access) throw new GateRefusal(404, "universe not found");

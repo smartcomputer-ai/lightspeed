@@ -1,11 +1,12 @@
 import { OrganizationSwitcher } from "@/components/admin/organization-switcher";
+import { ORGANIZATION_NAV } from "@/components/admin/organization-nav";
 import { organizationAdminPath, useAdminAccess } from "@/lib/admin-access";
-import type { DeploymentAction, OrganizationAction } from "@lightspeed-ai/platform-shared";
+import type { DeploymentAction } from "@lightspeed-ai/platform-shared";
 import { useActionPermissions } from "@/lib/permissions";
 import { LightspeedMark } from "@/components/brand/lightspeed-logo";
 import { useEffect, type ComponentType, type CSSProperties } from "react";
 import { Link, matchPath, NavLink, Outlet, useLocation, useMatch } from "react-router-dom";
-import { ApiKeyIcon, AppearanceIcon, AuditLogIcon, BackIcon, ResetIcon, ReducedMotionOnIcon, EnvironmentProviderIcon, MemberIcon, SignInIcon, SettingsIcon, UniversesIcon, UserAdminIcon, UserIcon } from "@/icons";
+import { ApiKeyIcon, AppearanceIcon, AuditLogIcon, BackIcon, ResetIcon, ReducedMotionOnIcon, EnvironmentProviderIcon, SignInIcon, SettingsIcon, UniversesIcon, UserAdminIcon, UserIcon } from "@/icons";
 import {
   Sidebar,
   SidebarContent,
@@ -61,14 +62,6 @@ const PLATFORM_NAV: Array<{ to: string; icon: ComponentType; label: string; acti
   { to: "/admin/platform/environment-providers", icon: EnvironmentProviderIcon, label: "Environment providers", action: "configureDeployment" },
   { to: "/admin/platform/unclaimed-universes", icon: UniversesIcon, label: "Unclaimed Universes", action: "manageUnclaimedUniverses" },
   { to: "/admin/platform/settings", icon: SettingsIcon, label: "Settings", action: "configureDeployment" },
-];
-/// Universes has no action of its own: it opens for the organization's
-/// administrators and for Owners of any of its universes.
-const ORGANIZATION_NAV: Array<{ path: string; icon: ComponentType; label: string; action?: OrganizationAction }> = [
-  { path: "universes", icon: UniversesIcon, label: "Universes" },
-  { path: "members", icon: MemberIcon, label: "Members", action: "manageMembers" },
-  { path: "api-keys", icon: ApiKeyIcon, label: "API keys", action: "manageMembers" },
-  { path: "settings", icon: SettingsIcon, label: "Settings", action: "managePolicy" },
 ];
 
 /// The part of the page title the route alone determines, most specific

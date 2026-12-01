@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import type { VfsTreeEntry } from "@/api";
-import { ListLayout, ListRow, type ListRowTree } from "@/components/list-pane";
+import { ListLayout, ListRow, type ListRowSelection, type ListRowTree } from "@/components/list-pane";
 import type { MetaItem } from "@/components/meta-toolbar";
 import { ExecuteToolIcon } from "@/icons";
 import { formatBytes } from "@/lib/composer-attachments";
@@ -8,11 +8,15 @@ import {
   WorkspaceContextMenu,
   useWorkspaceDropTarget,
   useWorkspaceEntryDrag,
+  useWorkspaceSelection,
 } from "@/components/workspace-transfers";
+import { openWorkspaceFolders, rememberWorkspaceFolders } from "@/lib/last-opened";
 import { cn } from "@/lib/utils";
 
 type TreeProps = {
   entries: Record<string, VfsTreeEntry>;
+  /// Keys the folders left open, which the tree reopens on return.
+  universeId: string;
   handle: string;
   workspaceId: string;
   activePath: string | undefined;
@@ -26,17 +30,29 @@ type TreeProps = {
 /// Right-click (or a long press) opens an item's actions at the pointer, and
 /// on empty space the workspace's; Shift+F10 or the context-menu key opens
 /// the focused item's at it.
+///
+/// While selecting, each row has a checkbox (Space or a click ticks it, a
+/// folder too), folders open and close by their caret (or the arrows),
+/// Escape leaves selection mode, and a ticked row's right-click offers what
+/// can be done with the selection.
 export function WorkspaceFileTree(props: TreeProps) {
   const tree = useRef<HTMLUListElement>(null);
+  const selection = useWorkspaceSelection();
+  const selecting = selection?.selecting ?? false;
   const [focusedPath, setFocusedPath] = useState<string | null>(
     props.activePath ?? null,
   );
-  // Folders start closed, so a large workspace renders only its top level;
-  // the folders holding the file being viewed open so it stays visible, also
-  // when it changes later.
+  // Folders start as they were left (closed the first time, so a large
+  // workspace renders only its top level); the folders holding the file
+  // being viewed open so it stays visible, also when it changes later.
   const [open, setOpen] = useState<Set<string>>(() =>
-    ancestors(props.activePath),
+    new Set([...openWorkspaceFolders(props.universeId, props.workspaceId), ...ancestors(props.activePath)]),
   );
+  // Remember the folders open now, leaving out any that no longer exist.
+  useEffect(() => {
+    const folders = folderPaths(props.entries);
+    rememberWorkspaceFolders(props.universeId, props.workspaceId, [...open].filter((path) => folders.has(path)));
+  }, [open, props.entries, props.universeId, props.workspaceId]);
   useEffect(() => {
     const holding = ancestors(props.activePath);
     if (holding.size === 0) return;
@@ -85,8 +101,10 @@ export function WorkspaceFileTree(props: TreeProps) {
   const key = (event: KeyboardEvent<HTMLUListElement>) => {
     const target = event.target as HTMLElement;
     // Menu popups use a portal but still bubble through the React tree.
+    // A row's own caret handling (the arrows on a focused row) has acted.
     if (
       !event.currentTarget.contains(target) ||
+      event.defaultPrevented ||
       event.altKey ||
       event.ctrlKey ||
       event.metaKey
@@ -101,6 +119,11 @@ export function WorkspaceFileTree(props: TreeProps) {
     let next: HTMLElement | undefined;
     const toggle = () =>
       current.querySelector<HTMLElement>("[data-tree-entry]")?.click();
+    // A folder opens and closes itself, not by its row (which, while
+    // selecting, ticks it).
+    const flipCurrent = () => {
+      if (current.dataset.treePath) flip(current.dataset.treePath);
+    };
     switch (event.key) {
       case "ArrowDown":
         next = items[Math.min(items.length - 1, index + 1)];
@@ -115,7 +138,7 @@ export function WorkspaceFileTree(props: TreeProps) {
         next = items.at(-1);
         break;
       case "ArrowRight":
-        if (current.getAttribute("aria-expanded") === "false") toggle();
+        if (current.getAttribute("aria-expanded") === "false") flipCurrent();
         else if (
           current.getAttribute("aria-expanded") === "true" &&
           items[index + 1]?.dataset.treeParent === current.dataset.treePath
@@ -123,7 +146,7 @@ export function WorkspaceFileTree(props: TreeProps) {
           next = items[index + 1];
         break;
       case "ArrowLeft":
-        if (current.getAttribute("aria-expanded") === "true") toggle();
+        if (current.getAttribute("aria-expanded") === "true") flipCurrent();
         else
           next = items.find(
             (item) => item.dataset.treePath === current.dataset.treeParent,
@@ -131,7 +154,13 @@ export function WorkspaceFileTree(props: TreeProps) {
         break;
       case "Enter":
       case " ":
+        // A control inside the row (its checkbox or caret) acts by itself.
+        if (target !== current && !target.hasAttribute("data-tree-entry")) return;
         toggle();
+        break;
+      case "Escape":
+        if (!selecting) return;
+        selection?.exit();
         break;
       case "F10":
       case "ContextMenu": {
@@ -160,8 +189,8 @@ export function WorkspaceFileTree(props: TreeProps) {
 
   const rows = withNextOpen(visibleEntries(props.entries, open));
   return (
-    <ListLayout mode="files" compressed>
-      <WorkspaceContextMenu target={menuFor} onOpenChange={setMenuOpen} returnFocus={menuItem}>
+    <ListLayout mode="files" compressed expand={selecting ? "dedicated" : "none"}>
+      <WorkspaceContextMenu target={menuFor} onOpenChange={setMenuOpen} returnFocus={menuItem} disabled={selecting}>
       <ul
         ref={tree}
         role="tree"
@@ -192,6 +221,12 @@ export function WorkspaceFileTree(props: TreeProps) {
             onFlip={() => flip(row.path)}
             onFocusPath={setFocusedPath}
             menuOpen={menuOpen && menuFor.path === row.path}
+            selection={selecting && selection ? {
+              checked: selection.selected.has(row.path),
+              onToggle: () => selection.toggle(row.path),
+              label: `Select ${row.path}`,
+              actions: selection.actions,
+            } : undefined}
           />
         ))}
       </ul>
@@ -211,6 +246,8 @@ type VisibleEntry = {
   tree: ListRowTree;
   position: number;
   siblings: number;
+  /** A sibling is a folder: while selecting, the row keeps room for a caret. */
+  caretRoom: boolean;
 };
 
 /// The rows that show: each entry, folders first and then by name, and the
@@ -227,6 +264,7 @@ function visibleEntries(
     const bDir = entries[b]!.kind === "directory";
     return aDir !== bDir ? (aDir ? -1 : 1) : a.localeCompare(b);
   });
+  const folders = names.some((name) => entries[name]!.kind === "directory");
   return names.flatMap((name, index) => {
     const entry = entries[name]!;
     const path = parent ? `${parent}/${name}` : name;
@@ -242,6 +280,7 @@ function visibleEntries(
       tree: { depth, last, lines, children: Object.keys(shown).length > 0 },
       position: index + 1,
       siblings: names.length,
+      caretRoom: folders,
     };
     return [
       row,
@@ -307,6 +346,16 @@ function folderTotals(entry: VfsTreeEntry): { files: number; bytes: number } {
 }
 
 /// The folders holding a path, outermost first.
+function folderPaths(entries: Record<string, VfsTreeEntry>, parent = "", into = new Set<string>()): Set<string> {
+  for (const [name, entry] of Object.entries(entries)) {
+    if (entry.kind !== "directory") continue;
+    const path = parent ? `${parent}/${name}` : name;
+    into.add(path);
+    folderPaths(entry.entries, path, into);
+  }
+  return into;
+}
+
 function ancestors(path: string | undefined): Set<string> {
   const segments = path?.split("/").slice(0, -1) ?? [];
   return new Set(segments.map((_, index) => segments.slice(0, index + 1).join("/")));
@@ -321,6 +370,7 @@ function EntryRow({
   tree,
   position,
   siblings,
+  caretRoom,
   handle,
   workspaceId,
   active,
@@ -329,6 +379,7 @@ function EntryRow({
   onFlip,
   onFocusPath,
   menuOpen,
+  selection,
 }: VisibleEntry & {
   handle: string;
   workspaceId: string;
@@ -339,6 +390,8 @@ function EntryRow({
   onFocusPath: (path: string) => void;
   /** Its context menu is open: the row stays lit. */
   menuOpen: boolean;
+  /** While selecting: its checkbox; a folder then opens by its caret. */
+  selection: ListRowSelection | undefined;
 }) {
   const drag = useWorkspaceEntryDrag();
   const dropTarget = useWorkspaceDropTarget() === path && directory;
@@ -355,7 +408,10 @@ function EntryRow({
           ? undefined
           : `/u/${handle}/workspaces/${workspaceId}/files/${path.split("/").map(encodeURIComponent).join("/")}`
       }
-      toggle={directory ? { open, onToggle: onFlip } : undefined}
+      toggle={directory && !selection ? { open, onToggle: onFlip } : undefined}
+      selection={selection}
+      expander={directory && selection ? { open, onToggle: onFlip } : undefined}
+      caretRoom={caretRoom}
       // The item is the tree item: focused by the keyboard, labelled, with
       // its level, position and set (the list is flat), and the folder a
       // drop on it lands in: a folder itself, a file its folder (the rows are

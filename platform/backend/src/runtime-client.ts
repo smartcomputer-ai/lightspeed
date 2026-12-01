@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import {
   LightspeedClient,
   LightspeedApiError,
@@ -9,11 +10,13 @@ import {
   type OperationParams,
   type OperationResult,
   type SessionFollowParams,
+  type SessionView,
   type UniverseWatchParams,
   type WatchKind,
 } from "@lightspeed-ai/sdk";
 import {
   FEATURES,
+  canChooseSessionModel,
   canCloseSession,
   canDeleteSession,
   effectiveFeatures,
@@ -40,12 +43,22 @@ export class GateRefusal extends Error {
 export interface UniverseCaller {
   actorId: string;
   actions: ReadonlySet<UniverseAction>;
+  /// Whether the deployment lets this caller mint registration key secrets.
+  /// A deployment can reserve it to Organization Admins; the method's
+  /// universe action applies as well.
+  mintsRegistrationKeys: boolean;
 }
 
 /// Methods only a session's creator or a universe Owner may call.
 const CREATOR_OPERATIONS: ReadonlySet<string> = new Set(["session/share"]);
 /// Methods that may name a session that does not exist yet.
 const CREATION_OPERATIONS: ReadonlySet<string> = new Set(["session/start"]);
+/// Registration key methods that return a new secret.
+const REGISTRATION_KEY_MINTING: ReadonlySet<string> = new Set([
+  "environments/registration-keys/create",
+  "environments/registration-keys/rotate",
+  "environments/registration-keys/put",
+]);
 
 /// Deployment methods, with the Platform's runtime token and no universe or
 /// actor. Callers must authorize the deployment operation first.
@@ -131,7 +144,7 @@ export class UniverseClient extends LightspeedClient {
 
   needsPolicyBody(operation: string): boolean {
     return (operation === "session/start" && !(this.can("setSessionRetention") && this.can("configureSession") && this.can("useResource")))
-      || (operation === "session/runs/start" && !this.can("configureSession"));
+      || ((operation === "session/runs/start" || operation === "session/config/put") && !this.can("configureSession"));
   }
 
   override async openDownload(operation: "blobs/read" | "vfs/workspaces/files/read", params: OperationParams<typeof operation>, options: DownloadOptions = {}): Promise<Response> {
@@ -151,15 +164,28 @@ export class UniverseClient extends LightspeedClient {
     const feature = featureOfMethod(method);
     const off = feature && featureOff(this.features, feature);
     if (off) throw off;
-    if (!this.can(required)) throw new GateRefusal(403, `universe permission required: ${required}`);
+    // Without configureSession, a configuration change or run override is
+    // admitted only as a creator's model choice, checked once the session is read.
+    const modelChoice = !this.can("configureSession") && (method === "session/config/put"
+      || (method === "session/runs/start" && (params as unknown as OperationParams<"session/runs/start">).config != null));
+    if (modelChoice && method === "session/config/put") {
+      if (!this.can("chooseSessionModel")) throw new GateRefusal(403, `universe permission required: ${required}`);
+    } else if (!this.can(required)) {
+      throw new GateRefusal(403, `universe permission required: ${required}`);
+    } else if (modelChoice && !this.can("chooseSessionModel")) {
+      throw new GateRefusal(403, "universe permission required for run configuration overrides: configureSession");
+    }
+    if (REGISTRATION_KEY_MINTING.has(method) && !this.caller.mintsRegistrationKeys) {
+      throw new GateRefusal(403, "only an Organization Admin may create or rotate registration keys on this deployment");
+    }
+    if (modelChoice && method === "session/config/put" && !record(params.config)) {
+      throw new GateRefusal(403, MODEL_CHOICE_ONLY);
+    }
     if (method === "session/start" && (params as OperationParams<"session/start">).engine?.type === "external" && !this.can("useResource")) {
       throw new GateRefusal(403, "universe permission required for an environment agent: useResource");
     }
-    if (!this.can("configureSession")) {
-      if (method === "session/start") requirePreparedSession(params as unknown as OperationParams<"session/start">);
-      if (method === "session/runs/start" && (params as unknown as OperationParams<"session/runs/start">).config != null) {
-        throw new GateRefusal(403, "universe permission required for run configuration overrides: configureSession");
-      }
+    if (!this.can("configureSession") && method === "session/start") {
+      requirePreparedSession(params as unknown as OperationParams<"session/start">);
     }
     // Draft transcriptions belong only to their creator, including for Owners.
     if (method === "transcriptions/read" || method === "transcriptions/cancel") {
@@ -182,8 +208,9 @@ export class UniverseClient extends LightspeedClient {
       // Explicit null also overrides profile-derived deletion schedules.
       params = { ...params, deleteAfterCloseMs: null };
     }
-    if (!privileged && SESSION_TARGET_OPERATIONS.has(method)) {
-      await this.requireSession(method, (params as { sessionId?: string }).sessionId, options);
+    if ((!privileged && SESSION_TARGET_OPERATIONS.has(method)) || modelChoice) {
+      const session = await this.requireSession(method, (params as { sessionId?: string }).sessionId, options);
+      if (modelChoice) params = this.requireModelChoice(method, params, session);
     }
     if (!privileged && method === "session/list") {
       params = { ...params, visibleTo: this.caller.actorId };
@@ -191,18 +218,21 @@ export class UniverseClient extends LightspeedClient {
     return { params };
   }
 
-  private async requireSession(method: string, sessionId: string | undefined, options: CallOptions): Promise<void> {
+  /// The visible session `method` targets, or undefined for a creation
+  /// naming a session that does not exist yet.
+  private async requireSession(method: string, sessionId: string | undefined, options: CallOptions): Promise<SessionView | undefined> {
     if (!sessionId) {
-      if (CREATION_OPERATIONS.has(method)) return;
+      if (CREATION_OPERATIONS.has(method)) return undefined;
       throw new GateRefusal(404, "session not found");
     }
-    let access;
+    let session;
     try {
-      access = (await super.call("session/read", { sessionId, runLimit: 1 }, options)).session.access;
+      session = (await super.call("session/read", { sessionId, runLimit: 1 }, options)).session;
     } catch (error) {
-      if (error instanceof LightspeedApiError && error.kind === "notFound" && CREATION_OPERATIONS.has(method)) return;
+      if (error instanceof LightspeedApiError && error.kind === "notFound" && CREATION_OPERATIONS.has(method)) return undefined;
       throw error;
     }
+    const access = session.access;
     const creator = access.createdBy?.kind === "actor" && access.createdBy.id === this.caller.actorId;
     const visible = CREATOR_OPERATIONS.has(method) ? creator : creator || access.visibility === "universe";
     if (!visible) throw new GateRefusal(404, "session not found");
@@ -212,7 +242,76 @@ export class UniverseClient extends LightspeedClient {
     if (method === "session/close" && !canCloseSession(this.caller.actions, creator, access.visibility === "universe")) {
       throw new GateRefusal(403, "closing a shared session requires closeSharedSessions");
     }
+    return session;
   }
+
+  /// A creator's model choice changes only the model on the session's route
+  /// and the reasoning effort: as the session default through a
+  /// configuration replacement pinned to the revision read here, or for one
+  /// run as an override.
+  private requireModelChoice(method: string, params: Record<string, unknown>, session: SessionView | undefined): Record<string, unknown> {
+    if (!session) throw new GateRefusal(404, "session not found");
+    // An environment agent has no core model configuration to choose from.
+    if (session.engine === "external") throw new GateRefusal(403, MODEL_CHOICE_ONLY);
+    const creator = session.access.createdBy?.kind === "actor" && session.access.createdBy.id === this.caller.actorId;
+    if (!canChooseSessionModel(this.caller.actions, creator)) {
+      throw new GateRefusal(403, "only the session's creator may change its model without configureSession");
+    }
+    const current = record(session.config) ?? {};
+    if (method === "session/runs/start") {
+      if (!isModelChoice(params.config, current, false)) throw new GateRefusal(403, MODEL_CHOICE_ONLY);
+      return params;
+    }
+    const expected = params.expectedConfigRevision;
+    if (expected != null && expected !== session.configRevision) {
+      throw new GateRefusal(409, "session configuration changed; reload it and try again");
+    }
+    if (!isModelChoice(params.config, current, true)) throw new GateRefusal(403, MODEL_CHOICE_ONLY);
+    return { ...params, expectedConfigRevision: session.configRevision };
+  }
+}
+
+const MODEL_CHOICE_ONLY = "without configureSession, only the session's model and reasoning effort may change";
+
+/** Whether `next` changes nothing but the model name on the session's
+ * route and the reasoning effort. A replacement `document` must otherwise
+ * equal the current configuration; a run override may carry nothing else. */
+function isModelChoice(next: unknown, current: Record<string, unknown>, document: boolean): boolean {
+  const config = record(next);
+  if (!config || !sameModelRoute(config.model, current.model)) return false;
+  const generation = record(config.generation);
+  if (config.generation != null && !generation) return false;
+  const effort = generation?.reasoningEffort;
+  if (effort != null && typeof effort !== "string") return false;
+  if (!document) {
+    return Object.keys(config).every((key) => key === "model" || key === "generation")
+      && Object.keys(generation ?? {}).every((key) => key === "reasoningEffort");
+  }
+  return isDeepStrictEqual(withoutModelChoice(config), withoutModelChoice(current));
+}
+
+/** A model may be left out (keeping the current one) or name another model
+ * on the session's provider and API kind. */
+function sameModelRoute(next: unknown, current: unknown): boolean {
+  if (next == null) return true;
+  const model = record(next);
+  const route = record(current);
+  return !!model && !!route
+    && Object.keys(model).every((key) => key === "providerId" || key === "apiKind" || key === "model")
+    && typeof model.model === "string" && model.model.length > 0
+    && model.providerId === route.providerId && model.apiKind === route.apiKind;
+}
+
+/** A configuration without the fields a creator may choose; a generation
+ * section left empty counts as absent. */
+function withoutModelChoice(config: Record<string, unknown>): Record<string, unknown> {
+  const { model: _model, generation, ...rest } = config;
+  const { reasoningEffort: _effort, ...kept } = record(generation) ?? {};
+  return Object.keys(kept).length ? { ...rest, generation: kept } : rest;
+}
+
+function record(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
 
 /** Without configureSession, a session starts from a saved profile or the

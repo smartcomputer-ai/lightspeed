@@ -1,4 +1,4 @@
-import type { Attribution, InteractionValue, InteractionView, LlmUsageView, ToolItemStatus } from "@lightspeed-ai/sdk";
+import type { Attribution, InteractionValue, InteractionView, LlmUsageView, ToolItemStatus, TranscriptMessageAuthor, TranscriptMessageMetadata } from "@lightspeed-ai/sdk";
 import type { SessionEvent, SessionItem, SessionRunView, ToolCallDisplay, ToolAttachmentView } from "@/api";
 
 /// Folded chat model for a session. The event log is the source of truth;
@@ -49,6 +49,11 @@ export type TranscriptEntry =
       steeringId?: string;
       /// Locally submitted in this view; preserve identity and skip entrance motion.
       local?: boolean;
+      /// When the input was accepted (or the entry first seen), from the
+      /// loaded events; see `annotateMessages`.
+      sentAtMs?: number;
+      /// Who sent a user message, when the loaded events say.
+      author?: TranscriptMessageAuthor;
     }
   | {
       kind: "system";
@@ -299,6 +304,39 @@ export function formatDuration(durationMs: number): string {
 /// this to offer stop/steer/queue instead of a plain send.
 export function runInProgress(state: TranscriptState): boolean {
   return state.activeRun !== null || state.queuedRuns.length > 0;
+}
+
+/// Events that can change a message's time or author: input acceptance
+/// (time and requester) and the context events that carry message entries.
+export const MESSAGE_METADATA_EVENTS: ReadonlySet<SessionEvent["kind"]["type"]> = new Set([
+  "runAccepted", "runSteeringAccepted", "contextEntriesApplied", "contextEntriesReplaced", "contextKeyPrefixReplaced",
+]);
+
+/// Stamps message entries with the time and author `transcriptMetadata`
+/// derived for their context entry ID. Only entries whose metadata changed
+/// are replaced; the state is returned unchanged when none did.
+export function annotateMessages(
+  state: TranscriptState,
+  metadata: ReadonlyMap<string, TranscriptMessageMetadata>,
+): TranscriptState {
+  let entries: TranscriptEntry[] | null = null;
+  state.entries.forEach((entry, index) => {
+    if (entry.kind !== "message") return;
+    const meta = metadata.get(entry.key);
+    if (!meta) return;
+    const author = meta.author ?? undefined;
+    if (entry.sentAtMs === meta.sentAtMs && sameAuthor(entry.author, author)) return;
+    entries ??= state.entries.slice();
+    const { author: _previous, ...rest } = entry;
+    entries[index] = { ...rest, sentAtMs: meta.sentAtMs, ...(author ? { author } : {}) };
+  });
+  return entries ? { ...state, entries } : state;
+}
+
+function sameAuthor(a: TranscriptMessageAuthor | undefined, b: TranscriptMessageAuthor | undefined): boolean {
+  if (!a || !b) return a === b;
+  if (a.kind === "event" || b.kind === "event") return a.kind === b.kind;
+  return a.id === b.id && a.source === b.source;
 }
 
 /// Returns a new state object (fresh `entries` array identity for React);

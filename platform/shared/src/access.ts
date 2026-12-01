@@ -42,6 +42,10 @@ export const PLATFORM_UNIVERSE_ACTIONS = [
   "accessPrivateSessions",
   /// Close a shared session, including one somebody else started.
   "closeSharedSessions",
+  /// Change the model and reasoning effort of sessions they started, on the
+  /// model route the session already uses; the rest of its setup stays
+  /// `configureSession`.
+  "chooseSessionModel",
   /// Manage the universe's grants, settings and lifecycle.
   "administer",
 ] as const;
@@ -56,7 +60,8 @@ export type UniverseRole = z.infer<typeof universeRoleSchema>;
 
 const VIEWER: readonly UniverseAction[] = ["read"];
 const CONTRIBUTOR: readonly UniverseAction[] = [
-  ...VIEWER, "createSession", "controlSession", "stopSession", "closeSession", "shareSession", "invokeBot", "useResource",
+  ...VIEWER, "createSession", "controlSession", "stopSession", "closeSession", "shareSession", "chooseSessionModel", "invokeBot",
+  "useResource",
 ];
 const OPERATOR: readonly UniverseAction[] = [
   ...CONTRIBUTOR, "configureSession", "deleteSession", "closeSharedSessions", "createProfile", "manageProfile",
@@ -177,6 +182,13 @@ export function highestRole<Role extends string>(order: readonly Role[], roles: 
 export function canCloseSession(actions: ReadonlySet<UniverseAction>, creator: boolean, shared: boolean): boolean {
   if (!actions.has("closeSession")) return false;
   return shared ? actions.has("closeSharedSessions") : creator || actions.has("accessPrivateSessions");
+}
+
+/// A session's model and reasoning effort are its creator's to choose,
+/// shared or not, like sharing it; anyone who may configure the session may
+/// change them too.
+export function canChooseSessionModel(actions: ReadonlySet<UniverseAction>, creator: boolean): boolean {
+  return actions.has("configureSession") || (creator && actions.has("chooseSessionModel"));
 }
 
 /// Deleting an unshared session requires access to private work.

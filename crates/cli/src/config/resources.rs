@@ -114,6 +114,12 @@ pub(crate) trait Resource: Send + Sync {
     fn secret_required(&self) -> bool {
         self.secret_field().is_some()
     }
+    /// Whether every write must carry the secret. An entry that names no
+    /// source then keeps what is stored: it can match an existing resource,
+    /// but neither create nor change it.
+    fn write_needs_secret(&self) -> bool {
+        false
+    }
     /// Settings that cannot change once the resource exists.
     fn fixed_fields(&self) -> &'static [&'static str] {
         &[]
@@ -254,7 +260,10 @@ fn list(value: &Value, field: &str) -> Vec<Value> {
 // --- credentials -------------------------------------------------------------
 
 /// Token credentials (`credentials/grants/put`). The runtime compares the supplied
-/// token itself, so a dry run says whether it would be replaced.
+/// token itself, so a dry run says whether it would be replaced. An entry may
+/// leave the token out to keep the stored one, for example one set in the UI;
+/// the runtime takes the token on every write, so such an entry can only
+/// match an existing credential.
 pub(crate) struct Credentials;
 
 impl Credentials {
@@ -278,6 +287,12 @@ impl Resource for Credentials {
     }
     fn secret_field(&self) -> Option<&'static str> {
         Some("token")
+    }
+    fn secret_required(&self) -> bool {
+        false
+    }
+    fn write_needs_secret(&self) -> bool {
+        true
     }
     /// Exposure says where the plain token may go and is decided when the
     /// credential is created; the runtime refuses to change it, so `apply`

@@ -2,7 +2,7 @@ import { runtimeHttpRoutes, problem } from "./runtime-http.js";
 import type { MiddlewareHandler } from "hono";
 import { authenticateRequest, CredentialRateLimit } from "./authentication.js";
 import { enrollmentRoutes } from "./routes/enrollment.js";
-import { platformRoutes } from "./routes/platform.js";
+import { organizationUiRoutes, platformRoutes } from "./routes/platform.js";
 import { credentialRoutes } from "./credential-routes.js";
 import { sessionRoutes } from "./session-routes.js";
 import { HTTPException } from "hono/http-exception";
@@ -96,6 +96,7 @@ export function buildApp(ctx: AppContext) {
     return c.json(page);
   });
 
+  api.route("/", organizationUiRoutes(ctx));
   api.route("/universes", universeRoutes(ctx));
   api.route("/universes", gatewayRoutes(ctx));
   api.route("/universes", botRoutes(ctx));
@@ -104,7 +105,7 @@ export function buildApp(ctx: AppContext) {
 
   app.route("/api/ui", api);
 
-  registerWebApp(app);
+  registerWebApp(app, ctx.env.contentSecurityPolicy);
 
   return app;
 }

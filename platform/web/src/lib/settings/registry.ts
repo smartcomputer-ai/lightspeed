@@ -94,6 +94,34 @@ const environmentAgentInventory = z.object({
   mcpServers: z.array(z.object({ name: z.string(), displayName: z.string() })).default([]),
 });
 
+/// The id of the item open last in one of a universe's lists, which the list
+/// reopens when it opens bare on a wide screen. Null: nothing remembered.
+const lastOpened = (key: string) => ({
+  key,
+  format: "text" as const,
+  defaultValue: null as string | null,
+  parse: (stored: unknown) => (typeof stored === "string" && stored ? stored : undefined),
+  isEmpty: (id: string | null) => !id,
+});
+
+/// A workspace and the file open last in it.
+export interface WorkspaceFile {
+  workspaceId: string;
+  path: string;
+}
+
+/// How many workspaces keep the file open last in them, per universe.
+export const RECENT_WORKSPACE_FILES = 20;
+
+/// A workspace and the folders left open in its file tree.
+export interface WorkspaceFolders {
+  workspaceId: string;
+  paths: readonly string[];
+}
+
+/// How many open folders a workspace keeps; the rest reopen closed.
+export const OPEN_WORKSPACE_FOLDERS = 200;
+
 /// Drafts and the choices kept beside them, for sessions since deleted too:
 /// dropped after a month without use.
 export const DRAFT_PREFIX = "lightspeed:sessions:draft:";
@@ -173,6 +201,51 @@ export const SETTINGS = {
     parse: (stored) => (typeof stored === "string" && stored ? stored : undefined),
     isEmpty: (handle) => !handle,
   }),
+  /// The session opened last in a universe.
+  lastSession: defineSettingFamily("lastSession", (universeId: string) =>
+    lastOpened(`lightspeed:sessions:last:${universeId}`)),
+  /// The bot opened last in a universe.
+  lastBot: defineSettingFamily("lastBot", (universeId: string) =>
+    lastOpened(`lightspeed:bots:last:${universeId}`)),
+  /// The workspace opened last in a universe.
+  lastWorkspace: defineSettingFamily("lastWorkspace", (universeId: string) =>
+    lastOpened(`lightspeed:workspaces:last:${universeId}`)),
+  /// The file open last in each of a universe's workspaces, the workspace
+  /// used most recently first; only the latest few workspaces are kept.
+  lastWorkspaceFiles: defineSettingFamily("lastWorkspaceFiles", (universeId: string) => ({
+    key: `lightspeed:workspaces:last-files:${universeId}`,
+    defaultValue: EMPTY_LIST as readonly WorkspaceFile[],
+    parse: (stored: unknown): readonly WorkspaceFile[] | undefined => {
+      if (!Array.isArray(stored)) return undefined;
+      return stored.flatMap((value): WorkspaceFile[] => {
+        const item = record(value);
+        return item && typeof item.workspaceId === "string" && typeof item.path === "string" && item.path
+          ? [{ workspaceId: item.workspaceId, path: item.path }]
+          : [];
+      }).slice(0, RECENT_WORKSPACE_FILES);
+    },
+    isEmpty: (files: readonly WorkspaceFile[]) => files.length === 0,
+  })),
+  /// The folders left open in the file tree of each of a universe's
+  /// workspaces, the workspace used most recently first; only the latest
+  /// few workspaces are kept.
+  workspaceOpenFolders: defineSettingFamily("workspaceOpenFolders", (universeId: string) => ({
+    key: `lightspeed:workspaces:open-folders:${universeId}`,
+    defaultValue: EMPTY_LIST as readonly WorkspaceFolders[],
+    parse: (stored: unknown): readonly WorkspaceFolders[] | undefined => {
+      if (!Array.isArray(stored)) return undefined;
+      return stored.flatMap((value): WorkspaceFolders[] => {
+        const item = record(value);
+        return item && typeof item.workspaceId === "string" && Array.isArray(item.paths)
+          ? [{
+            workspaceId: item.workspaceId,
+            paths: item.paths.filter((path): path is string => typeof path === "string" && path !== "").slice(0, OPEN_WORKSPACE_FOLDERS),
+          }]
+          : [];
+      }).slice(0, RECENT_WORKSPACE_FILES);
+    },
+    isEmpty: (folders: readonly WorkspaceFolders[]) => folders.length === 0,
+  })),
   /// The welcome dialog was turned off ("Don't show anymore").
   welcomeDismissed: defineSetting<boolean>("welcomeDismissed", {
     key: "lightspeed:welcome-dismissed",

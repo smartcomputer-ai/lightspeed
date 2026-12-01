@@ -24,7 +24,8 @@ permissions and the session's lifecycle.
 | --- | --- | --- |
 | Read | Creator and Owners | Everyone with access |
 | Start runs, steer, cancel, or approve tool calls | Creator with Contributor access or higher, and Owners | Contributor or higher |
-| Change session setup or override run options | Creator with Operator access, and Owners | Operator or higher |
+| Change the model or reasoning effort, for the session or one message | Creator with Contributor access or higher, and Owners | Creator with Contributor access or higher, and Operator or higher |
+| Change other session setup or override other run options | Creator with Operator access, and Owners | Operator or higher |
 | Close or force-close | Creator with Contributor access or higher, and Owners | Operator or higher |
 | Share | Creator with Contributor access or higher, and Owners | Already shared |
 | Soft-delete after closing | Owners | Operator or higher |

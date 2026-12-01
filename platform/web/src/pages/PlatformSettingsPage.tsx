@@ -32,8 +32,15 @@ export function PlatformSettingsPage() {
       {settings.error && <ReadError error={settings.error} loading={!settings.data} prefix="Settings unavailable" />}
       {settings.data && (
         <div className="grid gap-6">
-          <PersonalOrganizationsCard setting={byKey.get("personalOrganizations")!} />
+          <SwitchCard setting={byKey.get("personalOrganizations")!} title="Personal organizations"
+            description="Each person can create universes of their own, in an organization only they belong to."
+            label="Give each person a personal organization"
+            hint="Created when they first sign in. Turning this off stops new ones; existing ones stay." />
           <UniverseLimitsCard settings={byKey} />
+          <SwitchCard setting={byKey.get("registrationKeysAdminOnly")!} title="Environment registration keys"
+            description="Registration keys let machines join a universe as environments. Operators manage them unless this is on."
+            label="Only admins create and rotate registration keys"
+            hint="Organization Admins and Platform Admins can still create and rotate keys. Operators can still list, edit and revoke them." />
         </div>
       )}
     </>
@@ -48,6 +55,7 @@ function useSettingPut() {
     onSuccess: () => Promise.all([
       client.invalidateQueries({ queryKey: ["platform-settings"] }),
       client.invalidateQueries({ queryKey: ["organizations"] }),
+      client.invalidateQueries({ queryKey: ["universes"] }),
     ]),
   });
 }
@@ -78,27 +86,35 @@ function SettingSource({ setting, format, reset, resetting }: {
   );
 }
 
-function PersonalOrganizationsCard({ setting }: { setting: Setting }) {
+/// A setting that is on or off, saved when it changes.
+function SwitchCard({ setting, title, description, label, hint }: {
+  setting: Setting;
+  title: string;
+  description: string;
+  label: string;
+  hint: string;
+}) {
   const put = useSettingPut();
   const locked = setting.source === "environment";
   const checked = put.isPending && typeof put.variables?.value === "boolean" ? put.variables.value : setting.value === true;
+  const id = `setting-${setting.key}`;
   return (
     <Card>
       <CardHeader>
-        <CardTitle>Personal organizations</CardTitle>
-        <CardDescription>Each person can create universes of their own, in an organization only they belong to.</CardDescription>
+        <CardTitle>{title}</CardTitle>
+        <CardDescription>{description}</CardDescription>
       </CardHeader>
       <CardContent className="grid gap-3">
         <div className="flex items-start justify-between gap-4">
           <div className="grid gap-0.5">
-            <label htmlFor="setting-personalOrganizations" className="text-sm font-medium">Give each person a personal organization</label>
-            <p className="text-sm text-muted-foreground">Created when they first sign in. Turning this off stops new ones; existing ones stay.</p>
+            <label htmlFor={id} className="text-sm font-medium">{label}</label>
+            <p className="text-sm text-muted-foreground">{hint}</p>
           </div>
-          <Switch id="setting-personalOrganizations" checked={checked} disabled={locked || put.isPending}
-            onCheckedChange={(value) => put.mutate({ key: "personalOrganizations", value })} />
+          <Switch id={id} checked={checked} disabled={locked || put.isPending}
+            onCheckedChange={(value) => put.mutate({ key: setting.key, value })} />
         </div>
         <SettingSource setting={setting} format={(value) => (value ? "on" : "off")} resetting={put.isPending}
-          reset={() => put.mutate({ key: "personalOrganizations", value: null })} />
+          reset={() => put.mutate({ key: setting.key, value: null })} />
         <SaveError error={put.error} />
       </CardContent>
     </Card>

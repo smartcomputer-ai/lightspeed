@@ -1,9 +1,9 @@
-import { Fragment, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useState, type ReactNode } from "react";
 import { useWatchConnected } from "@/lib/universe-watch";
 import type { BotReadResponse } from "@lightspeed-ai/sdk";
 import { useQueries, useQuery } from "@tanstack/react-query";
 import { AddIcon, BotAvatarIcon } from "@/icons";
-import { useNavigate, useParams } from "react-router-dom";
+import { Navigate, useNavigate, useParams } from "react-router-dom";
 import {
   api,
   botLabel,
@@ -22,6 +22,8 @@ import { Button } from "@/components/ui/button";
 import { DetailPrompt, LoadingNote, UniverseNotFound } from "@/components/page";
 import { useCreateParam } from "@/lib/create-param";
 import { useActiveUniverse } from "@/lib/universes";
+import { forgetOpened, rememberOpened, reopensLastOpened } from "@/lib/last-opened";
+import { SETTINGS, settings } from "@/lib/settings";
 import { cn } from "@/lib/utils";
 import { useActionPermissions, usePermissionIdentity } from "@/lib/permissions";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -47,6 +49,10 @@ export function BotsPage({ view = "chat" }: { view?: BotTab }) {
   const { botId, sessionId } = useParams<{ botId?: string; sessionId?: string }>();
   const permissions = useActionPermissions(universe?.id);
   const [createOpen, setCreateOpen] = useCreateParam("bot");
+  const universeId = universe?.id;
+  useEffect(() => {
+    if (universeId && botId) rememberOpened(SETTINGS.lastBot(universeId), botId);
+  }, [universeId, botId]);
 
   if (isLoading) return <LoadingNote />;
   if (!universe) {
@@ -81,12 +87,14 @@ export function BotsPage({ view = "chat" }: { view?: BotTab }) {
             sessionId={sessionId}
           />
         ) : (
-          <DetailPrompt
-            icon={<BotAvatarIcon size={40} className="text-muted-foreground/60" />}
-            create={create ? { label: "New bot", onClick: () => setCreateOpen(true) } : undefined}
-          >
-            Pick a bot{create ? ", or create one" : ""}.
-          </DetailPrompt>
+          <ReopenLastBot universeId={universe.id} handle={handle!}>
+            <DetailPrompt
+              icon={<BotAvatarIcon size={40} className="text-muted-foreground/60" />}
+              create={create ? { label: "New bot", onClick: () => setCreateOpen(true) } : undefined}
+            >
+              Pick a bot{create ? ", or create one" : ""}.
+            </DetailPrompt>
+          </ReopenLastBot>
         )}
       </section>
       {create && createOpen && (
@@ -99,6 +107,29 @@ export function BotsPage({ view = "chat" }: { view?: BotTab }) {
       )}
     </div>
   );
+}
+
+const rosterQuery = (universeId: string) => ({
+  queryKey: ["bots", universeId],
+  queryFn: () => api<BotListResponse>("GET", `/api/ui/universes/${universeId}/bots`),
+});
+
+/// On a wide screen, the bot open last reopens on its main conversation
+/// while the roster still lists it; a bot the roster no longer lists is
+/// forgotten. Otherwise `children` (the prompt to pick one) shows.
+function ReopenLastBot({ universeId, handle, children }: { universeId: string; handle: string; children: ReactNode }) {
+  const setting = SETTINGS.lastBot(universeId);
+  const lastBot = reopensLastOpened() ? settings.get(setting) : null;
+  const roster = useQuery({ ...rosterQuery(universeId), enabled: Boolean(lastBot) });
+  const listed = Boolean(lastBot && (roster.data?.bots ?? []).some((bot) => bot.botId === lastBot));
+  const gone = Boolean(lastBot && roster.data && !listed);
+  useEffect(() => {
+    if (gone && lastBot) forgetOpened(setting, lastBot);
+  }, [gone, lastBot, setting]);
+  if (listed) return <Navigate replace to={`/u/${handle}/bots/${lastBot}`} />;
+  // Nothing until the roster says whether the bot is still there.
+  if (lastBot && !roster.data && !roster.error) return null;
+  return children;
 }
 
 /// One line of "what it is doing", from the event log alone: the newest
@@ -171,8 +202,7 @@ function BotsPane({
 }) {
   const watchConnected = useWatchConnected(universeId);
   const bots = useQuery({
-    queryKey: ["bots", universeId],
-    queryFn: () => api<BotListResponse>("GET", `/api/ui/universes/${universeId}/bots`),
+    ...rosterQuery(universeId),
     refetchInterval: watchConnected ? 60_000 : ROSTER_REFRESH_MS,
     refetchIntervalInBackground: false,
   });

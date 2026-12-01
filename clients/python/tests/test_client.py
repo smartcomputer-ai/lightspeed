@@ -55,6 +55,14 @@ async def test_shared_wire_cases(item):
         assert not http.is_closed
 
 
+def test_only_verbs_with_a_json_body_send_one():
+    endpoint = "http://localhost/api/v1"
+    method, url, body = implementation._prepare_request("session/delete", {"sessionId": "s", "cascade": True}, endpoint, "u")
+    assert (method, url, body) == ("DELETE", "http://localhost/api/v1/universes/u/sessions/s?cascade=true", None)
+    assert implementation._prepare_request("profiles/delete", {"profileId": "p"}, endpoint, "u")[2] is None
+    assert implementation._prepare_request("session/restart", {"sessionId": "s"}, endpoint, "u")[2] == {}
+
+
 def decode_request(request):
     """Expose logical values for the run-wait tests; wire fixtures assert URLs independently."""
     for name, binding in HTTP_OPERATIONS.items():

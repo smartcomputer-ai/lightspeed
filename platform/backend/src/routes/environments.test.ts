@@ -12,7 +12,7 @@ vi.mock("./universes.js", () => ({
   universeForRequest: vi.fn(async () => ({
     universe: { lightspeedUniverseId: "universe" },
     role: "operator",
-    actions: universeActions(["operator" as UniverseRole]), caller: { actorId: "user", actions: universeActions(["operator" as UniverseRole]) },
+    actions: universeActions(["operator" as UniverseRole]), caller: { actorId: "user", actions: universeActions(["operator" as UniverseRole]), mintsRegistrationKeys: true },
   })),
 }));
 

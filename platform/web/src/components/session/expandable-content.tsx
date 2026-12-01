@@ -1,6 +1,8 @@
 import { useState, type ReactNode } from "react";
 import { LoadingIcon } from "@/icons";
 import { Button } from "@/components/ui/button";
+import { BlobTooLarge } from "@/lib/blob-preview";
+import { formatBytes } from "@/lib/composer-attachments";
 
 export type FullTextLoader = (blobRef: string) => Promise<string>;
 
@@ -19,7 +21,7 @@ export function ExpandableContent({
 }) {
   const [fullText, setFullText] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<unknown>(null);
   const expandable = truncated && Boolean(blobRef && loadFullText);
 
   const expand = () => {
@@ -29,7 +31,7 @@ export function ExpandableContent({
     void loadFullText(blobRef)
       .then(setFullText)
       .catch((reason: unknown) => {
-        setError(reason instanceof Error ? reason.message : String(reason));
+        setError(reason ?? new Error("unknown error"));
       })
       .finally(() => setLoading(false));
   };
@@ -48,7 +50,14 @@ export function ExpandableContent({
           )}
         </div>
       )}
-      {error && <p className="mt-1 text-xs text-destructive">Could not expand: {error}</p>}
+      {error instanceof BlobTooLarge ? (
+        <p className="mt-1 text-xs text-muted-foreground">
+          The full entry is {formatBytes(error.size)}, too large to show here.
+          {error.href && <>{" "}<a className="underline underline-offset-2 hover:text-foreground" href={error.href} target="_blank" rel="noreferrer">Open it</a> to view or download it.</>}
+        </p>
+      ) : error != null && (
+        <p className="mt-1 text-xs text-destructive">Could not expand: {error instanceof Error ? error.message : String(error)}</p>
+      )}
     </div>
   );
 }

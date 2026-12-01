@@ -5,6 +5,10 @@ import { unzipSync } from "fflate";
 import {
   type WorkspaceUploadLimits,
   workspaceUploadSchema,
+  moveWorkspaceEntries,
+  removeWorkspaceEntries,
+  topLevelWorkspacePaths,
+  WorkspaceTransferError,
 } from "@lightspeed-ai/platform-shared";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { ApiVariables, AppContext } from "../context.js";
@@ -666,6 +670,132 @@ it("guards moves with permissions and revisions, including concurrent updates", 
   expect(calls).not.toContain("vfs/snapshots/commit");
   race = true;
   expect((await move("reports/notes.txt", "notes.txt")).status).toBe(409);
+  expect(revision).toBe(1);
+  expect(manifest).toEqual(original);
+});
+
+const batchFile = { kind: "file" as const, blob_ref: "blob", size_bytes: 2, executable: false };
+function batchManifest(): VfsManifest {
+  return {
+    ...emptyManifest(),
+    root: {
+      entries: {
+        archive: { kind: "directory", entries: { "taken.txt": batchFile } },
+        docs: {
+          kind: "directory",
+          entries: { "a.txt": batchFile, nested: { kind: "directory", entries: { "b.txt": batchFile } } },
+        },
+        "taken.txt": batchFile,
+        "top.txt": batchFile,
+      },
+    },
+    totals: { files: 5, bytes: 10 },
+  };
+}
+
+it("acts once on paths inside another selected folder", () => {
+  expect(topLevelWorkspacePaths(["docs/a.txt", "docs", "docs-old/x", "docs/nested/b.txt", "top.txt", "top.txt"]))
+    .toEqual(["docs", "docs-old/x", "top.txt"]);
+  const removed = removeWorkspaceEntries(batchManifest(), ["docs/nested/b.txt", "docs", "top.txt"]);
+  expect(Object.keys(removed.root.entries)).toEqual(["archive", "taken.txt"]);
+  expect(removed.totals).toEqual({ files: 2, bytes: 4 });
+  const moved = moveWorkspaceEntries(batchManifest(), ["docs/nested", "docs/nested/b.txt", "top.txt"], "archive");
+  const archive = moved.root.entries.archive;
+  if (archive?.kind !== "directory") throw new Error("Expected directory");
+  expect(Object.keys(archive.entries).sort()).toEqual(["nested", "taken.txt", "top.txt"]);
+  expect(moved.totals).toEqual({ files: 5, bytes: 10 });
+});
+
+it("leaves entries already in the target folder where they are", () => {
+  const source = batchManifest();
+  expect(moveWorkspaceEntries(source, ["taken.txt", "top.txt"], "")).toEqual(source);
+  const moved = moveWorkspaceEntries(source, ["taken.txt", "docs/a.txt"], "");
+  expect(Object.keys(moved.root.entries).sort()).toEqual(["a.txt", "archive", "docs", "taken.txt", "top.txt"]);
+});
+
+it("refuses a whole batch move that would nest a folder in itself or collide", () => {
+  const source = batchManifest();
+  const refusal = (paths: string[], parent: string) => {
+    try {
+      moveWorkspaceEntries(source, paths, parent);
+    } catch (error) {
+      if (error instanceof WorkspaceTransferError) return error.status;
+      throw error;
+    }
+    throw new Error("Expected a refusal");
+  };
+  expect(refusal(["top.txt", "docs"], "docs")).toBe(409);
+  expect(refusal(["top.txt", "docs"], "docs/nested")).toBe(409);
+  expect(refusal(["top.txt", "taken.txt"], "archive")).toBe(409);
+  expect(refusal(["top.txt"], "docs/nested/b.txt")).toBe(409);
+  expect(refusal(["taken.txt", "archive/taken.txt"], "docs")).toBe(409);
+  expect(refusal(["missing", "top.txt"], "archive")).toBe(404);
+  expect(refusal(["top.txt"], "missing")).toBe(404);
+  expect(refusal(["top.txt", "top.txt"], "archive")).toBe(400);
+  expect(source).toEqual(batchManifest());
+});
+
+async function batch(action: "delete" | "move", body: object) {
+  return app().request(`/u/workspaces/docs/entries/${action}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ expectedRevision: revision, ...body }),
+  });
+}
+
+it("deletes and moves a selection with a single commit each", async () => {
+  await upload({}, [
+    ...entries,
+    { kind: "directory", path: "archive" },
+    { kind: "file", path: "one.txt", contentBase64: "AA==" },
+    { kind: "file", path: "two.txt", contentBase64: "AA==" },
+  ]);
+  calls = [];
+  expect((await batch("move", { paths: ["one.txt", "reports"], parent: "archive" })).status).toBe(200);
+  expect(calls).toEqual([
+    "vfs/workspaces/read", "vfs/snapshots/read",
+    "vfs/snapshots/commit", "vfs/workspaces/update",
+  ]);
+  expect(revision).toBe(2);
+  const archive = manifest.root.entries.archive!;
+  if (archive.kind !== "directory") throw new Error("Expected directory");
+  expect(Object.keys(archive.entries).sort()).toEqual(["one.txt", "reports"]);
+  calls = [];
+  expect((await batch("delete", { paths: ["archive/reports/notes.txt", "archive", "two.txt"] })).status).toBe(200);
+  expect(calls.filter((call) => call === "vfs/snapshots/commit")).toHaveLength(1);
+  expect(revision).toBe(3);
+  expect(manifest.root.entries).toEqual({});
+  expect(manifest.totals).toEqual({ files: 0, bytes: 0 });
+});
+
+it("guards batch deletes and moves with permissions, validation and revisions", async () => {
+  await upload({}, [...entries, { kind: "directory", path: "archive" }]);
+  const original = structuredClone(manifest);
+  calls = [];
+  identity.role = "viewer";
+  expect((await batch("delete", { paths: ["reports"] })).status).toBe(403);
+  expect((await batch("move", { paths: ["reports"], parent: "archive" })).status).toBe(403);
+  expect(calls).toEqual([]);
+  identity.role = "contributor";
+  for (const body of [
+    { paths: [] },
+    { paths: ["reports", "reports"] },
+    { paths: ["../escape"] },
+    { paths: [""] },
+    { paths: Array.from({ length: 10_001 }, (_, index) => `f${index}`) },
+  ]) {
+    expect((await batch("delete", body)).status, JSON.stringify(body).slice(0, 60)).toBe(400);
+    expect((await batch("move", { ...body, parent: "archive" })).status).toBe(400);
+  }
+  expect((await batch("move", { paths: ["reports"], parent: "/abs" })).status).toBe(400);
+  expect((await batch("move", { paths: ["reports"] })).status).toBe(400);
+  expect(calls).toEqual([]);
+  expect((await batch("delete", { paths: ["reports"], expectedRevision: 0 })).status).toBe(409);
+  expect((await batch("move", { paths: ["reports"], parent: "archive", expectedRevision: 0 })).status).toBe(409);
+  expect((await batch("move", { paths: ["archive", "reports"], parent: "reports/empty" })).status).toBe(409);
+  expect((await batch("delete", { paths: ["reports", "missing"] })).status).toBe(404);
+  race = true;
+  expect((await batch("delete", { paths: ["reports"] })).status).toBe(409);
   expect(revision).toBe(1);
   expect(manifest).toEqual(original);
 });

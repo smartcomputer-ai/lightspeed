@@ -2,7 +2,7 @@ import { organizationAllows, useDeploymentPermissions } from "@/lib/permissions"
 import { organizationLabel } from "@/lib/admin-access";
 import { useOrganizations } from "@/lib/platform-api";
 import { useEffect, useRef, useState, type RefObject } from "react";
-import { useNavigate } from "react-router-dom";
+import { matchPath, useLocation, useNavigate } from "react-router-dom";
 import { AddIcon, SelectedIcon, SwitcherIcon } from "@/icons";
 import { UniverseIcon } from "@/components/universe-icon";
 import { NewUniverseDialog } from "@/components/new-universe-dialog";
@@ -29,6 +29,7 @@ import {
 } from "@/components/ui/sidebar";
 import { cn } from "@/lib/utils";
 import { memberships, universeHome, useUniverses } from "@/lib/universes";
+import { navItemVisible, UNIVERSE_NAV } from "@/components/universe-nav";
 
 /// The sky behind the universe icon fades out over this radius, in CSS px.
 /// It reaches past the header into the navigation, which the shell keeps
@@ -113,6 +114,22 @@ export function HeaderStarscape({
   );
 }
 
+/// Where switching to `target` goes from `pathname`: the same section of
+/// the target universe, without the item open here, when the caller may
+/// see it there; else the target's home. Sessions, Bots and Workspaces
+/// then reopen what was open last in the target.
+export function switchedUniversePath(
+  target: Pick<Universe, "handle" | "actions" | "features">,
+  pathname: string,
+): string {
+  const rest = matchPath("/u/:handle/*", pathname)?.params["*"] ?? "";
+  const item = UNIVERSE_NAV.flatMap((group) => group.items)
+    .find((candidate) => rest === candidate.path || rest.startsWith(`${candidate.path}/`));
+  return item && navItemVisible(item, (action) => target.actions?.includes(action) ?? false, target.features)
+    ? `/u/${target.handle}/${item.path}`
+    : universeHome(target);
+}
+
 /// The switcher offers search only past this many universes.
 const SEARCH_THRESHOLD = 10;
 
@@ -125,6 +142,7 @@ export function UniverseSwitcher({
   const distinguishPersonal = useDeploymentPermissions().can("administerOrganizations");
   const universes = useUniverses();
   const navigate = useNavigate();
+  const { pathname } = useLocation();
   const [createOpen, setCreateOpen] = useState(false);
   const mine = memberships(universes.data);
   const [search, setSearch] = useState("");
@@ -210,7 +228,7 @@ export function UniverseSwitcher({
                     .map((universe) => (
                       <DropdownMenuItem
                         key={universe.id}
-                        onClick={() => navigate(universeHome(universe))}
+                        onClick={() => navigate(switchedUniversePath(universe, pathname))}
                       >
                         <UniverseIcon
                           icon={universe.icon}

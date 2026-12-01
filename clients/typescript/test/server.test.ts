@@ -17,3 +17,13 @@ it("encodes repeated and JSON query fields with URL-owned targets", () => {
   expect(() => prepareHttpRequest("profiles/read", { profileId: "p" }, { endpoint: "https://runtime/api/v1" })).toThrow("universe");
   expect(() => prepareHttpRequest("profiles/read", { profileId: ".." }, { endpoint: "https://runtime/api/v1", universe: "u" })).toThrow("profileId");
 });
+
+it("sends a JSON body only on verbs that carry one", () => {
+  const options = { endpoint: "https://runtime/api/v1", universe: "u" };
+  const deleted = prepareHttpRequest("session/delete", { sessionId: "s", cascade: true }, options);
+  expect(deleted.method).toBe("DELETE");
+  expect(deleted.url.search).toBe("?cascade=true");
+  expect(deleted).not.toHaveProperty("body");
+  expect(prepareHttpRequest("profiles/delete", { profileId: "p" }, options)).not.toHaveProperty("body");
+  expect(prepareHttpRequest("session/restart", { sessionId: "s" }, options).body).toEqual({});
+});

@@ -83,6 +83,18 @@ export function inputOrigin(text: string): string | undefined {
   return text.startsWith("── event #") ? EVENT_ORIGIN : undefined;
 }
 
+/// Who the API boundary records as asking: the signed-in member a `user:`
+/// origin names. Other input (bot events, answers) carries no requester here.
+function requesterOf(origin: string | undefined): Attribution | null {
+  return origin?.startsWith("user:") ? { kind: "actor", id: origin.slice(5) } : null;
+}
+
+/// Fixture history: the member who sent it, the demo user unless named;
+/// a delivered bot event has no requester.
+function historyRequester(store: DemoStore, origin: string | undefined, by: string | undefined): Attribution | null {
+  return origin === EVENT_ORIGIN ? null : { kind: "actor", id: by ?? store.currentUser.id };
+}
+
 export function contextMessage(
   id: string,
   role: ContextMessageRoleView,
@@ -469,6 +481,7 @@ export function startRun(
       runId: run.id,
       submissionId: input.submissionId ?? null,
       source: inputSource(store, input.text, input.origin),
+      requestedBy: requesterOf(input.origin),
     },
     joins,
   );
@@ -826,6 +839,7 @@ export function steerRun(
       type: "runSteeringAccepted",
       runId,
       steeringId,
+      requestedBy: requesterOf(origin),
       input: [
         ...media.map((attachment) => {
           const entry = contextMedia("", attachment, undefined, origin);
@@ -1087,6 +1101,8 @@ export interface Exchange {
   at: number;
   user: string;
   turn: DemoTurn;
+  /// The member who sent it; the demo user by default.
+  by?: string;
 }
 
 /// Appends a completed run to a session's history without timers, spacing
@@ -1114,7 +1130,10 @@ export function appendExchange(
   const joins = { runId: run.id };
   let at = exchange.at;
   const origin = inputOrigin(exchange.user);
-  pushEvent(session, { type: "runAccepted", runId: run.id, source: inputSource(store, exchange.user, origin) }, joins, at);
+  pushEvent(session, {
+    type: "runAccepted", runId: run.id, source: inputSource(store, exchange.user, origin),
+    requestedBy: historyRequester(store, origin, exchange.by),
+  }, joins, at);
   pushEvent(session, { type: "runStarted", runId: run.id }, joins, at);
   session.turns += 1;
   applyEntries(
@@ -1154,6 +1173,8 @@ export interface ScriptedRun {
   at: number;
   user: string;
   steps: ScriptedStep[];
+  /// The member who sent it; the demo user by default.
+  by?: string;
   /// Steering admitted after the 1-based step; it lands before the next one.
   steer?: { afterStep: number; text: string };
   /// The run fails after its last step with this message.
@@ -1266,7 +1287,10 @@ export function appendScriptedRun(store: DemoStore, session: SessionRecord, scri
   const runJoins: EventJoinsView = { runId: run.id };
   let clock = script.at;
   const origin = inputOrigin(script.user);
-  pushEvent(session, { type: "runAccepted", runId: run.id, source: inputSource(store, script.user, origin) }, runJoins, clock);
+  pushEvent(session, {
+    type: "runAccepted", runId: run.id, source: inputSource(store, script.user, origin),
+    requestedBy: historyRequester(store, origin, script.by),
+  }, runJoins, clock);
   pushEvent(session, { type: "runStarted", runId: run.id }, runJoins, clock);
   session.turns += 1;
   applyEntries(
@@ -1407,6 +1431,7 @@ export function appendScriptedRun(store: DemoStore, session: SessionRecord, scri
           type: "runSteeringAccepted",
           runId: run.id,
           steeringId,
+          requestedBy: historyRequester(store, steerOrigin, script.by),
           input: [{ origin: steerOrigin, content: { blobRef: store.putText(text), mime: "text/plain", providerKind: null }, kind: { type: "message", role: "user" }, preview: text }],
         },
         runJoins,

@@ -10,7 +10,7 @@ import { CheckedIcon, ScrollDownIcon, ScrollUpIcon, SelectTriggerIcon } from "@/
 /// dropdown to repeat its labels: the closed trigger then shows the same
 /// label as the open list. An explicit `items` prop or a `SelectValue`
 /// render function still wins.
-function Select<Value>({ items, children, ...props }: SelectPrimitive.Root.Props<Value>) {
+function Select<Value>({ items, children, onValueChange, ...props }: SelectPrimitive.Root.Props<Value>) {
   const derived = React.useMemo(
     () => (items === undefined ? collectSelectItems(children) : undefined),
     [items, children],
@@ -18,11 +18,32 @@ function Select<Value>({ items, children, ...props }: SelectPrimitive.Root.Props
   return (
     <SelectPrimitive.Root
       {...props}
+      onValueChange={onValueChange && ignoreSelectedItemRemoval(onValueChange)}
       items={items ?? (derived as SelectPrimitive.Root.Props<Value>["items"])}
     >
       {children}
     </SelectPrimitive.Root>
   )
+}
+
+/// When the item for the current value unmounts (a temporary "(unavailable)"
+/// item, say, removed once the user picks another one), Base UI resets the
+/// value by calling `onValueChange(null)` with reason "none", often right after
+/// the user's own change. No call site wants that reset: it overwrites the
+/// user's choice or stores `null` where a string is expected. Drop and cancel
+/// it so uncontrolled selects keep their value too. Base UI's other "none"
+/// changes (typeahead, autofill) carry a real value and pass through, as does
+/// a user picking an item whose value is `null`.
+function ignoreSelectedItemRemoval<Value, Details extends { reason: string; cancel: () => void }>(
+  onValueChange: (value: Value, eventDetails: Details) => void,
+): (value: Value, eventDetails: Details) => void {
+  return (value, eventDetails) => {
+    if (value === null && eventDetails.reason === "none") {
+      eventDetails.cancel()
+      return
+    }
+    onValueChange(value, eventDetails)
+  }
 }
 
 /// Walks already-rendered JSX (fragments, arrays, `SelectContent`,

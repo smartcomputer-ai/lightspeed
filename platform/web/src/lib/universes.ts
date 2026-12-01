@@ -5,7 +5,8 @@ import { api, type Universe } from "@/api";
 import { SETTINGS, settings } from "@/lib/settings";
 
 /// The server returns effective access, including inherited organization and
-/// platform administration. Working navigation filters this list to active universes.
+/// platform administration. Working navigation filters this list with
+/// `memberships`; a universe outside it still opens by its address.
 export function useUniverses() {
   return useQuery({
     queryKey: ["universes"],
@@ -14,8 +15,11 @@ export function useUniverses() {
   });
 }
 
+/// The active universes the caller belongs to itself. Universes reached only
+/// through platform administration stay out of the switcher and the landing
+/// page; they open from the admin area or by their address.
 export function memberships(universes: Universe[] | undefined): Universe[] {
-  return (universes ?? []).filter((u) => u.role != null && u.status === "active");
+  return (universes ?? []).filter((u) => u.role != null && u.status === "active" && u.direct !== false);
 }
 
 /// Resolves the working or administrative universe route against the same

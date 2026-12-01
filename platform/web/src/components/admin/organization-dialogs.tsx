@@ -1,9 +1,8 @@
 import { useState, type ReactNode } from "react";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import type { OrganizationRole } from "@lightspeed-ai/platform-shared";
 import { platformApi } from "@/lib/platform-api";
-import { useDeploymentPermissions } from "@/lib/permissions";
-import { useDeploymentUsers } from "@/lib/deployment-users";
+import { useMemberCandidates, type MemberCandidate } from "@/lib/deployment-users";
 import { Combobox, ComboboxContent, ComboboxEmpty, ComboboxInput, ComboboxItem, ComboboxList } from "@/components/ui/combobox";
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -152,27 +151,26 @@ export function CreateOrganizationDialog({
   );
 }
 
-/// Adds an existing user. Those who manage the deployment's users pick from
-/// them; others enter the user ID the person copies from their Settings.
+/// Adds an existing user, picked from the people who are not members yet.
+/// If that list cannot load, the person's user ID still works.
 export function AddPersonDialog({
   organizationId,
-  memberIds,
   close,
   saved,
 }: {
   organizationId: string;
-  memberIds: string[];
   close: () => void;
   saved: () => Promise<void>;
 }) {
-  const picksUsers = useDeploymentPermissions().can("manageUsers");
+  const client = useQueryClient();
+  const candidates = useMemberCandidates(organizationId);
   const [userId, setUserId] = useState("");
   const [role, setRole] = useState<OrganizationRole>("member");
   const save = useMutation({
     mutationFn: () =>
       platformApi("platform/organizations/members/put", { organizationId, userId: userId.trim(), role }),
     onSuccess: async () => {
-      await saved();
+      await Promise.all([saved(), client.invalidateQueries({ queryKey: ["organization-member-candidates", organizationId] })]);
       close();
     },
   });
@@ -189,14 +187,16 @@ export function AddPersonDialog({
           if (userId.trim()) save.mutate();
         }}
       >
-        {picksUsers ? (
-          <UserPicker memberIds={memberIds} value={userId} onChange={setUserId} />
-        ) : (
+        {candidates.error ? (
           <Field>
             <FieldLabel htmlFor="organization-member-id">User ID</FieldLabel>
             <Input id="organization-member-id" value={userId} onChange={(event) => setUserId(event.target.value)} required autoFocus />
-            <FieldDescription>They find it under Settings → Profile.</FieldDescription>
+            <FieldDescription>
+              The list of people could not be loaded ({candidates.error.message}). Enter their user ID instead: they find it under Settings → Profile.
+            </FieldDescription>
           </Field>
+        ) : (
+          <UserPicker candidates={candidates.data} loading={candidates.isPending} value={userId} onChange={setUserId} />
         )}
         <RoleSelect value={role} onChange={setRole} />
         {save.error && (
@@ -210,11 +210,8 @@ export function AddPersonDialog({
   );
 }
 
-/// Searches the deployment's users who are not yet members, by name or email.
-function UserPicker({ memberIds, value, onChange }: { memberIds: string[]; value: string; onChange: (userId: string) => void }) {
-  const users = useDeploymentUsers();
-  const members = new Set(memberIds);
-  const candidates = (users.data ?? []).filter((user) => !members.has(user.id) && !user.banned);
+/// Searches the people who are not yet members, by name or email.
+function UserPicker({ candidates = [], loading, value, onChange }: { candidates?: MemberCandidate[]; loading: boolean; value: string; onChange: (userId: string) => void }) {
   const byId = new Map(candidates.map((user) => [user.id, user]));
   const label = (id: string) => { const user = byId.get(id); return user ? `${user.name} (${user.email})` : id; };
   return (
@@ -224,9 +221,9 @@ function UserPicker({ memberIds, value, onChange }: { memberIds: string[]; value
         itemToStringLabel={label}
         filter={(id, query) => label(id).toLowerCase().includes(query.toLowerCase())}
         onValueChange={(id) => onChange(id ?? "")}>
-        <ComboboxInput id="organization-member-user" placeholder={users.isLoading ? "Loading users…" : "Search by name or email"} autoFocus />
+        <ComboboxInput id="organization-member-user" placeholder={loading ? "Loading people…" : "Search by name or email"} autoFocus />
         <ComboboxContent>
-          <ComboboxEmpty>No matching users who are not already members.</ComboboxEmpty>
+          <ComboboxEmpty>No matching people who are not already members.</ComboboxEmpty>
           <ComboboxList>{(id: string) => {
             const user = byId.get(id)!;
             return (
@@ -240,7 +237,6 @@ function UserPicker({ memberIds, value, onChange }: { memberIds: string[]; value
           }}</ComboboxList>
         </ComboboxContent>
       </Combobox>
-      {users.error && <p role="alert" className="text-sm text-destructive">Users could not be loaded: {users.error.message}</p>}
     </Field>
   );
 }

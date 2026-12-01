@@ -1,3 +1,4 @@
+import { BlobTooLarge } from "@/lib/blob-preview";
 import type { RunView } from "@lightspeed-ai/sdk";
 import { sessionSteerSchema } from "@lightspeed-ai/platform-shared";
 import { ApiError } from "@/api";
@@ -45,6 +46,15 @@ export function storeQueuedRecovery(scope: string, id: string, recovery?: Queued
   });
 }
 
+async function loadQueuedText(loadText: (blobRef: string) => Promise<string>, blobRef: string): Promise<string> {
+  try {
+    return await loadText(blobRef);
+  } catch (error) {
+    if (error instanceof BlobTooLarge) throw new Error("This queued message is too long to convert to steering.");
+    throw error;
+  }
+}
+
 /** Recover complete input before cancelling; queue labels are bounded previews. */
 export async function queuedMessage(
   run: RunView,
@@ -55,7 +65,7 @@ export async function queuedMessage(
   for (const item of run.source.items) {
     switch (item.type) {
       case "text": texts.push(item.text); break;
-      case "textRef": texts.push(await loadText(item.blobRef)); break;
+      case "textRef": texts.push(await loadQueuedText(loadText, item.blobRef)); break;
       case "media": attachments.push({
         blobRef: item.blobRef, mime: item.mime, kind: item.kind,
         name: item.name ?? (item.kind === "image" ? "Image" : "Document"),

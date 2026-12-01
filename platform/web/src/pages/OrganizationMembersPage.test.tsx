@@ -16,17 +16,12 @@ const mocks = vi.hoisted(() => ({
   loading: false,
   empty: false,
   personal: false,
+  candidatesError: false,
 }));
 vi.mock("@/lib/deployment-users", () => ({
-  useDeploymentUsers: () => ({
-    isLoading: false,
-    error: null,
-    data: [
-      { id: "user", name: "Current", email: "current@example.com" },
-      { id: "dana", name: "Dana", email: "dana@example.com" },
-      { id: "erin", name: "Erin", email: "erin@example.com", banned: true },
-    ],
-  }),
+  useMemberCandidates: () => mocks.candidatesError
+    ? { isPending: false, error: new Error("forbidden"), data: undefined }
+    : { isPending: false, error: null, data: [{ id: "dana", name: "Dana", email: "dana@example.com" }, { id: "eli", name: "Eli", email: "eli@example.com" }] },
 }));
 vi.mock("@/lib/platform-api", () => ({
   platformApi: mocks.api,
@@ -81,6 +76,7 @@ beforeEach(() => {
   mocks.loading = false;
   mocks.empty = false;
   mocks.personal = false;
+  mocks.candidatesError = false;
   mocks.api
     .mockReset()
     .mockImplementation(async (operation) =>
@@ -189,10 +185,13 @@ it("changes a person's role only when its Save is pressed, and removes only memb
   expect(dialog().textContent).toContain("Change the policy to remove them");
 });
 
-it("adds a person only after the add dialog is submitted, and keeps a failed add's values", async () => {
+it("adds a person by user ID when the list of people cannot load, and keeps a failed add's values", async () => {
   mocks.role = "admin";
+  mocks.candidatesError = true;
   await show("/admin/organizations/team/members");
   await click("Add person");
+  expect(dialog().querySelector("#organization-member-user")).toBeNull();
+  expect(dialog().textContent).toContain("The list of people could not be loaded (forbidden)");
   await type("#organization-member-id", "new-user");
   expect(mocks.api.mock.calls.some(([operation]) => operation === "platform/organizations/members/put")).toBe(false);
   mocks.api.mockImplementation(async (operation: string) => {
@@ -263,13 +262,14 @@ it("lets a Platform Admin manage members without a direct membership", async () 
   expect(button("Add person")).toBeDefined();
 });
 
-it("lets a Platform Admin pick the person from the deployment's users who are not members yet", async () => {
+it.each([false, true])("lets an organization admin pick the person from the people who are not members yet (Platform Admin: %s)", async (platformAdmin) => {
+  mocks.role = platformAdmin ? "member" : "admin";
   mocks.api.mockImplementation(async (operation: string) => {
     if (operation.endsWith("members/list")) return { members: [{ id: "m1", userId: "user", name: "Current", email: "current@example.com", role: "member", added: true, declared: false, createdAt: "2026-11-01T00:00:00.000Z" }] };
     if (operation.endsWith("service-users/list")) return { serviceUsers: [] };
     return {};
   });
-  await show("/admin/organizations/team/members", true);
+  await show("/admin/organizations/team/members", platformAdmin);
   await waitForUi(() => expect(rows("People")).toHaveLength(1));
   await click("Add person");
   expect(dialog().querySelector("#organization-member-id")).toBeNull();

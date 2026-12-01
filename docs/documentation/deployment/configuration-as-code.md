@@ -209,6 +209,11 @@ the value, resolving relative paths from the document. For example, a
 credential uses `tokenFrom` and a registration key uses `secretFrom`.
 When a key is shared with a daemon, supply the same value on both sides.
 
+A credential may leave out `tokenFrom` to keep a token that someone entered
+in the UI or with the CLI. The credential must already exist, and its
+declared settings must match the stored ones, because the runtime takes the
+token on every write. Otherwise the plan reports a conflict.
+
 Check that the pipeline can read each mounted secret. A missing source stops
 planning before writes. Changing a supplied secret appears as `(secret)`
 in the diff. The report never prints the value.
@@ -237,7 +242,8 @@ creation was interrupted, reuse the provisioning UUID in the report with
 `apply` reconciles the resources it names, including changes someone made
 in the UI to those resources. Unlisted resources stay in place. When you
 supply an environment's `credentials` list, it replaces that environment's
-bindings. Omit the list to leave those bindings unmanaged.
+bindings. Omit the list to leave those bindings unmanaged. A credential
+without `tokenFrom` keeps its stored token, and apply never writes it.
 
 Some values are fixed after creation, including an environment's source, a
 registration key's identity mode, and a credential's exposure. Use a new ID

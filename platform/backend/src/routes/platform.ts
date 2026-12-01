@@ -16,7 +16,7 @@ import { activeGrantIds, universeView, adoptManagedUniverse, createManagedUniver
 
 type ApiContext = Context<{ Variables: ApiVariables }>;
 /** Usage and policy are administration details: only a caller who may manage the organization's policy sees them. */
-function organizationView(organization: typeof schema.organization.$inferSelect, access: Pick<OrganizationAccess, "role" | "actions">, universeCount: number, settings: PlatformSettings) { return { id: organization.id, name: organization.name, handle: organization.slug, personal: organization.personalUserId !== null, role: access.role, actions: [...access.actions], universeQuota: effectiveUniverseQuota(organization, settings), universeQuotaSource: organization.universeQuota === null ? "deployment" as const : "organization" as const, canCreateUniverse: access.actions.has("createUniverse") && universeCount < effectiveUniverseQuota(organization, settings), baseUniverseRole: organization.baseUniverseRole, defaultProtected: organization.defaultProtected, requireProtected: organization.requireProtected, createdAt: organization.createdAt, ...(access.actions.has("managePolicy") ? { universeCount, membershipPolicy: organization.membershipPolicy } : {}) }; }
+function organizationView(organization: typeof schema.organization.$inferSelect, access: Pick<OrganizationAccess, "role" | "actions" | "member">, universeCount: number, settings: PlatformSettings) { return { id: organization.id, name: organization.name, handle: organization.slug, personal: organization.personalUserId !== null, role: access.role, direct: access.member, actions: [...access.actions], universeQuota: effectiveUniverseQuota(organization, settings), universeQuotaSource: organization.universeQuota === null ? "deployment" as const : "organization" as const, canCreateUniverse: access.actions.has("createUniverse") && universeCount < effectiveUniverseQuota(organization, settings), baseUniverseRole: organization.baseUniverseRole, defaultProtected: organization.defaultProtected, requireProtected: organization.requireProtected, createdAt: organization.createdAt, ...(access.actions.has("managePolicy") ? { universeCount, membershipPolicy: organization.membershipPolicy } : {}) }; }
 /** The same allocation the universe quota is enforced against: every row, including provisioning and deleting universes. */
 async function universeCounts(db: AppContext["db"], organizationIds: string[]) {
   if (!organizationIds.length) return new Map<string, number>();
@@ -28,6 +28,28 @@ async function universeCounts(db: AppContext["db"], organizationIds: string[]) {
 function countsUniverses(access: Pick<OrganizationAccess, "actions">) { return access.actions.has("managePolicy") || access.actions.has("createUniverse"); }
 async function universeCount(db: AppContext["db"], organizationId: string) { return (await universeCounts(db, [organizationId])).get(organizationId) ?? 0; }
 function serviceUserView(serviceUser: typeof schema.serviceUsers.$inferSelect) { return { id: serviceUser.id, organizationId: serviceUser.organizationId, name: serviceUser.name, enabled: serviceUser.enabled, role: serviceUser.role, createdAt: serviceUser.createdAt }; }
+
+/** The people an organization's member managers may add: every active user
+ * who is not yet a member, manually or by declaration. A personal
+ * organization is refused, since its owner manages its members and would
+ * otherwise be able to list every user. Only names and emails leave. */
+export async function organizationMemberCandidates(ctx: AppContext, auth: AuthContext, organizationId: string) {
+  const access = await requireOrganizationAction(ctx, auth, organizationId, "manageMembers");
+  await refusePersonalOrganization(ctx.db, organizationId, "members");
+  const rows = await ctx.db.select({ user: schema.user, membership: schema.member.id }).from(schema.user)
+    .leftJoin(schema.member, and(eq(schema.member.userId, schema.user.id), eq(schema.member.organizationId, organizationId)));
+  return rows
+    .filter(({ user, membership }) => !user.banned && membership === null && declaredPrincipalRole(access.organization.membershipPolicy, user, ORGANIZATION_ROLES) === undefined)
+    .map(({ user }) => ({ id: user.id, name: user.name, email: user.email }))
+    .sort((a, b) => a.name.localeCompare(b.name) || a.email.localeCompare(b.email));
+}
+
+/** Browser-only organization reads that are not part of the Platform API. */
+export function organizationUiRoutes(ctx: AppContext) {
+  const app = new Hono<{ Variables: ApiVariables }>();
+  app.get("/organizations/:organizationId/member-candidates", async c => c.json({ users: await organizationMemberCandidates(ctx, getAuth(c), c.req.param("organizationId")) }));
+  return app;
+}
 
 export function platformRoutes(ctx: AppContext) {
   const app = new Hono<{ Variables: ApiVariables }>();

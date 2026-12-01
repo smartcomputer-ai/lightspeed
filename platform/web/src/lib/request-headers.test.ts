@@ -48,6 +48,12 @@ describe.each(OWNERS)("request headers of %s", (_label, owner) => {
     ]).error).toContain("more than once");
   });
 
+  it("treats a null value as missing instead of failing", () => {
+    const cleared = { ...row(1, "X-Token", "credential", ""), value: null as unknown as string };
+    expect(requestHeadersInput(owner, [cleared]).error).toContain("Choose a credential");
+    expect(requestHeadersInput(owner, [{ ...cleared, name: "" }])).toEqual({ headers: {} });
+  });
+
   it("takes a header that carries a secret only as a credential", () => {
     for (const name of ["api-key", "X-Api-Key"]) {
       expect(requestHeaderNeedsCredential(owner, name)).toBe(true);

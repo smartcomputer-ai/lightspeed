@@ -1,6 +1,7 @@
 import { createContext, useContext, useMemo, type ReactNode } from "react";
 import type { ResourceAccessSummary } from "@lightspeed-ai/sdk";
 import {
+  canChooseSessionModel,
   canCloseSession,
   canDeleteSession,
   deploymentActions,
@@ -66,6 +67,16 @@ export function useSessionClosePermission(universeId: string | undefined) {
   return (access: ResourceAccessSummary | undefined) => !!access && canCloseSession(
     actions, access.createdBy?.kind === "actor" && access.createdBy.id === userId,
     access.visibility === "universe",
+  );
+}
+
+/** Whether the user may change a session's model and reasoning effort:
+ * a creator's own sessions, or any session they may configure. */
+export function useSessionModelPermission(universeId: string | undefined) {
+  const { actions } = useUniverseAccess(universeId);
+  const userId = usePermissionIdentity();
+  return (access: ResourceAccessSummary | undefined) => !!access && canChooseSessionModel(
+    actions, access.createdBy?.kind === "actor" && access.createdBy.id === userId,
   );
 }
 

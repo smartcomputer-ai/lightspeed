@@ -101,7 +101,7 @@ function Members({ organization }: { organization: Organization }) {
           {people.isPending && <LoadingNote />}
           {people.error && <ReadError error={people.error} loading={!people.data} prefix="People unavailable" />}
           {people.data?.members.length === 0 && (
-            <EmptyState icon={UserIcon} title="No people yet">Add existing users by their user ID.</EmptyState>
+            <EmptyState icon={UserIcon} title="No people yet">Add people who already have an account on this deployment.</EmptyState>
           )}
           {!!people.data?.members.length && (
             <ResourceTable label="People" columns={["Person", "Member since", "Role"]}>
@@ -139,7 +139,7 @@ function Members({ organization }: { organization: Organization }) {
           )}
         </section>
       )}
-      {adding === "person" && <AddPersonDialog organizationId={organizationId} memberIds={people.data?.members.map((member) => member.userId) ?? []} close={() => setAdding(null)} saved={refresh} />}
+      {adding === "person" && <AddPersonDialog organizationId={organizationId} close={() => setAdding(null)} saved={refresh} />}
       {adding === "serviceUser" && <NewServiceUserDialog organizationId={organizationId} close={() => setAdding(null)} saved={refresh} />}
       <PersonDetailsDialog organizationId={organizationId} personal={organization.personal} member={person} finalFocus={triggerRef}
         onOpenChange={(open) => { if (!open) setPersonId(null); }} />

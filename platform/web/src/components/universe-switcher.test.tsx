@@ -5,7 +5,7 @@ import { MemoryRouter, useLocation } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import type { Universe } from "@/api";
-import { UniverseSwitcher } from "./universe-switcher";
+import { switchedUniversePath, UniverseSwitcher } from "./universe-switcher";
 import { SidebarProvider } from "./ui/sidebar";
 import { waitForUi } from "@/test/wait-for-ui";
 
@@ -91,11 +91,11 @@ afterEach(async () => {
 function Location() {
   return <output>{useLocation().pathname}</output>;
 }
-async function show() {
+async function show(path = "/") {
   await act(async () =>
     root.render(
       <QueryClientProvider client={client}>
-        <MemoryRouter>
+        <MemoryRouter initialEntries={[path]}>
           <SidebarProvider>
             <UniverseSwitcher
               active={fixtures.universes[0] as Universe}
@@ -174,4 +174,28 @@ it("searches universe and organization names once there are more than ten", asyn
   const menu = document.querySelector('[role="menu"]')!;
   expect(menu.textContent).toContain("Production");
   expect(menu.textContent).not.toContain("Exploration");
+});
+it("stays on the same section, without the open item, when switching universe", async () => {
+  const production = fixtures.universes[1] as Partial<Universe>;
+  production.actions = ["read"];
+  onTestFinished(() => { delete production.actions; });
+  await show("/u/explore/workspaces/notes/files/docs/a.md");
+  const item = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')]
+    .find((candidate) => candidate.textContent === "Production")!;
+  await act(async () => item.click());
+  expect(container.querySelector("output")!.textContent).toBe("/u/production/workspaces");
+});
+it.each([
+  ["/u/explore/sessions/abc", ["read"], {}, "/u/target/sessions"],
+  ["/u/explore/bots/bot/chat/session", ["read"], { bots: true }, "/u/target/bots"],
+  ["/u/explore/settings/members", ["read", "administer"], {}, "/u/target/settings/members"],
+  // Not offered to the caller in the target: its home instead.
+  ["/u/explore/settings/members", ["read"], {}, "/u/target/sessions"],
+  ["/u/explore/credentials", ["read"], {}, "/u/target/sessions"],
+  ["/u/explore/bots/bot", ["read"], { bots: false }, "/u/target/sessions"],
+  // No section of its own.
+  ["/u/explore/blobs/sha256:abc", ["read"], {}, "/u/target/sessions"],
+  ["/settings/account", ["read"], { bots: true }, "/u/target/bots"],
+])("switching from %s with %j and %j goes to %s", (from, actions, features, to) => {
+  expect(switchedUniversePath({ handle: "target", actions: actions as Universe["actions"], features: features as Universe["features"] }, from)).toBe(to);
 });

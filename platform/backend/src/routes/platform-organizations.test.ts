@@ -20,6 +20,18 @@ it("counts each organization's universes against its quota in one inventory read
   expect(organizations.get("personal-other")).toMatchObject({ personal: true, universeCount: 0 });
 });
 
+it("tells a Platform Admin which organizations it belongs to itself", async () => {
+  await personalOrganization();
+  await fixture.db.insert(schema.universes).values({ organizationId: "organization-b", name: "Elsewhere", handle: "elsewhere", lightspeedUniverseId: "33333333-3333-4333-8333-333333333333", createdBy: "other", runtimeConfiguration: { protected: false } });
+  await fixture.asUser("viewer", true);
+  const direct = Object.fromEntries((await list()).organizations.map(organization => [organization.id, (organization as { direct?: boolean }).direct]));
+  expect(direct).toEqual({ "organization-a": true, "organization-b": false, "personal-other": false });
+  const universes = (await (await fixture.request("/api/ui/universes")).json()) as Array<{ handle: string; direct: boolean; role: string }>;
+  expect(Object.fromEntries(universes.map(universe => [universe.handle, universe.direct]))).toEqual({ work: true, elsewhere: false });
+  // Platform administration still holds both as Owner.
+  expect(universes.every(universe => universe.role === "owner")).toBe(true);
+});
+
 it("keeps universe usage out of a plain member's view", async () => {
   await fixture.asUser("viewer");
   const [organization] = (await list()).organizations;
@@ -104,4 +116,31 @@ it("tells a Creator whether the organization has room for another universe", asy
   expect((await list()).organizations.find(organization => organization.id === "organization-a")).toMatchObject({ canCreateUniverse: false });
   await fixture.asUser("viewer");
   expect(await read()).toMatchObject({ canCreateUniverse: false });
+});
+
+it("offers an organization's member managers the active people who are not yet members", async () => {
+  await personalOrganization();
+  await fixture.db.insert(schema.user).values([
+    { id: "banned", name: "Banned", email: "banned@example.test", emailVerified: true, banned: true },
+    { id: "declared", name: "Declared", email: "declared@example.test", emailVerified: true },
+    { id: "ada", name: "Ada", email: "ada@example.test", emailVerified: true },
+  ]);
+  await fixture.db.update(schema.organization).set({ membershipPolicy: { members: [{ email: "declared@example.test", role: "member" }] } }).where(eq(schema.organization.id, "organization-a"));
+  const candidates = async (organizationId: string) => fixture.request(`/api/ui/organizations/${organizationId}/member-candidates`);
+  await fixture.asUser("organization-admin");
+  const response = await candidates("organization-a");
+  expect(response.status).toBe(200);
+  const { users } = await response.json() as { users: unknown[] };
+  expect(users).toEqual(expect.arrayContaining([{ id: "ada", name: "Ada", email: "ada@example.test" }, { id: "other", name: "other", email: "other@example.test" }]));
+  for (const excluded of ["banned", "declared", "owner", "creator", "viewer", "organization-admin"]) expect(users).not.toContainEqual(expect.objectContaining({ id: excluded }));
+  expect(users.every(user => Object.keys(user as object).sort().join() === "email,id,name")).toBe(true);
+  const names = users.map(user => (user as { name: string }).name);
+  expect(names).toEqual([...names].sort((a, b) => a.localeCompare(b)));
+  await fixture.asUser("viewer");
+  expect((await candidates("organization-a")).status).toBe(403);
+  await fixture.asUser("viewer", true);
+  expect((await candidates("organization-b")).status).toBe(200);
+  // Every user is Admin of their own personal organization; it must not list the deployment.
+  await fixture.asUser("other");
+  expect((await candidates("personal-other")).status).toBe(409);
 });

@@ -4,7 +4,10 @@ import { schema } from "@lightspeed-ai/platform-db";
 import { organizationFixture } from "../../test/organization-fixture.js";
 import { identityEnv } from "../../test/identity-fixture.js";
 import { ensurePersonalOrganization } from "../personal-organizations.js";
-import { platformSettings } from "../platform-settings.js";
+import { listPlatformSettings, platformSettings, putPlatformSetting, registrationKeysAdminOnly } from "../platform-settings.js";
+import { GateRefusal } from "../runtime-client.js";
+import { universeForPrincipal } from "./universes.js";
+import { serviceUserSubject } from "../../test/subject-fixture.js";
 
 let fixture: Awaited<ReturnType<typeof organizationFixture>>;
 beforeEach(async () => { fixture = await organizationFixture(); }, 30000);
@@ -62,4 +65,47 @@ it("creates personal organizations only while the setting allows it", async () =
   await ensurePersonalOrganization(db, env, "dana");
   const [created] = await db.select().from(schema.organization).where(eq(schema.organization.personalUserId, "dana"));
   expect(created?.universeQuota).toBeNull();
+});
+
+it("reserves minting registration keys to Organization Admins while the setting is on", async () => {
+  const canMint = async (user: string, platformAdmin = false) => {
+    await fixture.asUser(user, platformAdmin);
+    return ((await (await fixture.request("/api/ui/universes/work")).json()) as { canMintRegistrationKeys: boolean }).canMintRegistrationKeys;
+  };
+  // Off by default: anyone who configures resources mints keys.
+  expect(await canMint("owner")).toBe(true);
+  expect(await canMint("viewer")).toBe(false);
+  await fixture.asUser("organization-admin", true);
+  expect((await settings()).get("registrationKeysAdminOnly")).toMatchObject({ value: false, source: "default", environmentVariable: "LIGHTSPEED_PLATFORM_REGISTRATION_KEYS_ADMIN_ONLY" });
+  expect((await fixture.request("/settings/registrationKeysAdminOnly", "PUT", { value: true })).status).toBe(200);
+  // A universe Owner who is not an Organization Admin no longer may.
+  expect(await canMint("owner")).toBe(false);
+  expect(await canMint("organization-admin")).toBe(true);
+  // A Platform Admin holds Organization Admin everywhere.
+  expect(await canMint("other", true)).toBe(true);
+  await fixture.asUser("owner");
+  const listed = (await (await fixture.request("/api/ui/universes")).json()) as { handle: string; canMintRegistrationKeys: boolean }[];
+  expect(listed.find(universe => universe.handle === "work")?.canMintRegistrationKeys).toBe(false);
+});
+
+it("lets an automation's service user mint registration keys while it is Organization Admin", async () => {
+  await fixture.db.insert(schema.platformSettings).values({ key: "registrationKeysAdminOnly", value: true });
+  const mints = async (role: "admin" | "member") => {
+    const [serviceUser] = await fixture.db.insert(schema.serviceUsers).values({ organizationId: "organization-a", name: `GitOps ${role}`, role }).returning();
+    await fixture.db.insert(schema.universeGrants).values({ universeId: fixture.universe.id, serviceUserId: serviceUser!.id, role: "owner" });
+    return (await universeForPrincipal(fixture.context, serviceUserSubject(serviceUser!), fixture.universe.id))?.caller.mintsRegistrationKeys;
+  };
+  expect(await mints("admin")).toBe(true);
+  // Owner of the universe alone is not enough.
+  expect(await mints("member")).toBe(false);
+});
+
+it("lets the environment decide whether only Organization Admins mint registration keys", async () => {
+  const { db } = fixture;
+  await db.insert(schema.platformSettings).values({ key: "registrationKeysAdminOnly", value: false });
+  const fromEnvironment = { ...identityEnv, registrationKeysAdminOnly: true };
+  expect(await registrationKeysAdminOnly(db, fromEnvironment)).toBe(true);
+  expect(await registrationKeysAdminOnly(db, { ...identityEnv, registrationKeysAdminOnly: undefined })).toBe(false);
+  expect((await listPlatformSettings(db, fromEnvironment)).find(setting => setting.key === "registrationKeysAdminOnly")).toMatchObject({ value: true, source: "environment" });
+  await expect(putPlatformSetting(db, fromEnvironment, "admin", "registrationKeysAdminOnly", false)).rejects.toBeInstanceOf(GateRefusal);
 });

@@ -47,7 +47,7 @@ export function useSessionTail(universeId: string, sessionId: string): SessionTa
   useEffect(() => {
     const abort = new AbortController();
     const signal = abort.signal;
-    const window = new TranscriptWindow();
+    const window = new TranscriptWindow(sessionId);
     let cursor = 0;
     let before: number | null = null;
     let live = false;

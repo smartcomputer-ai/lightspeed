@@ -1,12 +1,10 @@
 import { useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
-import {
-  organizationAdminPath,
-  organizationLabel,
-  useAdminAccess,
-} from "@/lib/admin-access";
+import type { OrganizationAction } from "@lightspeed-ai/platform-shared";
+import { organizationLabel, useAdminAccess } from "@/lib/admin-access";
 import { CreateOrganizationDialog } from "@/components/admin/organization-dialogs";
+import { switchedOrganizationPath } from "@/components/admin/organization-nav";
 import {
   DropdownMenu,
   DropdownMenuTrigger,
@@ -25,6 +23,7 @@ import { AddIcon, BackIcon, SwitcherIcon, UserIcon } from "@/icons";
 export function OrganizationSwitcher() {
   const access = useAdminAccess();
   const navigate = useNavigate();
+  const { pathname } = useLocation();
   const client = useQueryClient();
   const [createOpen, setCreateOpen] = useState(false);
   return (
@@ -67,11 +66,7 @@ export function OrganizationSwitcher() {
               {access.manageable.map((organization) => (
                 <DropdownMenuItem
                   key={organization.id}
-                  onClick={() =>
-                    navigate(
-                      `${organizationAdminPath(organization.id)}/universes`,
-                    )
-                  }
+                  onClick={() => navigate(switchedOrganizationPath(organization, pathname))}
                 >
                   {organizationLabel(organization, access.deployment("administerOrganizations"))}
                 </DropdownMenuItem>
@@ -95,7 +90,10 @@ export function OrganizationSwitcher() {
           saved={async (id) => {
             await client.invalidateQueries({ queryKey: ["organizations"] });
             setCreateOpen(false);
-            navigate(`${organizationAdminPath(id)}/universes`);
+            // What the caller may do there comes with the refreshed list.
+            const created = client.getQueryData<{ organizations: { id: string; actions?: OrganizationAction[] }[] }>(["organizations"])
+              ?.organizations.find((organization) => organization.id === id);
+            navigate(switchedOrganizationPath(created ?? { id }, pathname));
           }}
         />
       )}
