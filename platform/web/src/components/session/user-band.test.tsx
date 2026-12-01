@@ -159,7 +159,7 @@ it("leaves a delivered message as it was", async () => {
 it("offers to edit and resend a withdrawn run input to a caller who may send", async () => {
   const onResend = vi.fn();
   await showWithdrawn(withdrawnInput, { onResend });
-  expect(container.querySelector("[data-undelivered]")!.textContent).toBe("Not delivered·Edit and resend");
+  expect(container.querySelector("[data-undelivered]")!.textContent).toBe("Not deliveredEdit and resend");
   expect(resendButton()!.disabled).toBe(false);
   await act(async () => resendButton()!.click());
   expect(onResend).toHaveBeenCalledExactlyOnceWith("run_1");

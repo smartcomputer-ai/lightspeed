@@ -350,28 +350,24 @@ export function UserBand({
           </BubbleContent>
         </Bubble>
         {undelivered && (
-          <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 px-2 text-xs text-muted-foreground" data-undelivered>
+          <div className="flex min-w-0 flex-wrap items-center gap-x-1 gap-y-0.5 px-2 text-xs text-muted-foreground" data-undelivered>
             <span title="The request that carried this message was rejected, so no model received it. It is not part of the conversation.">
               Not delivered
             </span>
             {resend && resendRunId && (
-              <>
-                <span aria-hidden="true">·</span>
-                {/* A disabled button takes no pointer events; the wrapper shows why. */}
-                <span title={resend.blockedReason ?? "Put this message back in the composer to change it and send it again"}>
-                  <Button
-                    variant="ghost"
-                    size="xs"
-                    className="-mx-1"
-                    disabled={Boolean(resend.blockedReason) || Boolean(resend.loadingRunId)}
-                    aria-description={resend.blockedReason}
-                    onClick={() => resend.onResend(resendRunId)}
-                  >
-                    {resend.loadingRunId === resendRunId && <LoadingIcon className="animate-spin" aria-hidden="true" />}
-                    Edit and resend
-                  </Button>
-                </span>
-              </>
+              // A disabled button takes no pointer events; the wrapper shows why.
+              <span title={resend.blockedReason ?? "Put this message back in the composer to change it and send it again"}>
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  disabled={Boolean(resend.blockedReason) || Boolean(resend.loadingRunId)}
+                  aria-description={resend.blockedReason}
+                  onClick={() => resend.onResend(resendRunId)}
+                >
+                  {resend.loadingRunId === resendRunId && <LoadingIcon className="animate-spin" aria-hidden="true" />}
+                  Edit and resend
+                </Button>
+              </span>
             )}
           </div>
         )}
