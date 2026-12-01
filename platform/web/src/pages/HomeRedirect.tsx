@@ -1,5 +1,5 @@
 import { useOrganizations } from "@/lib/platform-api";
-import { organizationAllows } from "@/lib/permissions";
+import { globalUniverseCreation } from "@/lib/permissions";
 import { useState } from "react";
 import { Navigate } from "react-router-dom";
 import { AddIcon } from "@/icons";
@@ -13,8 +13,7 @@ import { lastUniverse, memberships, universeHome, useUniverses } from "@/lib/uni
 export function HomeRedirect() {
   const universes = useUniverses();
   const organizations = useOrganizations();
-  const creates = organizations.data?.organizations.some(organization => organizationAllows(organization, "createUniverse"));
-  const canCreate = organizations.data?.organizations.some(organization => organization.canCreateUniverse);
+  const { creates, canCreate } = globalUniverseCreation(organizations.data?.organizations);
   const [createOpen, setCreateOpen] = useState(false);
 
   if (universes.isLoading) {

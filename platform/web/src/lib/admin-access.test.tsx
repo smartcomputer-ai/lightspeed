@@ -23,7 +23,9 @@ beforeEach(() => {
     if (path === "/api/v1/platform/organizations") return { canCreate: true, organizations: [
       { id: "team", name: "Team", personal: false, role: "admin", direct: true, actions: admin },
       { id: "elsewhere", name: "Elsewhere", personal: false, role: "admin", direct: false, actions: admin },
+      { id: "mine", name: "Admin", personal: true, role: "admin", direct: true, actions: admin },
       { id: "someone", name: "Someone", personal: true, role: "admin", direct: false, actions: admin },
+      { id: "unconfirmed", name: "Unconfirmed", personal: true, role: "admin", actions: admin },
     ] };
     if (path === "/api/ui/universes") return [];
     throw new Error(`Unexpected request: ${path}`);
@@ -51,12 +53,17 @@ async function show(path: string) {
 
 it("lists only a Platform Admin's own organizations in the switcher", async () => {
   await show("/admin");
-  await waitForUi(() => expect(container.textContent).toBe("none: team"));
+  await waitForUi(() => expect(container.textContent).toBe("none: team,mine"));
 });
 
-it("keeps an inherited organization selected and listed while it is on screen", async () => {
+it("keeps an inherited team organization selected and listed while it is on screen", async () => {
   await show("/admin/organizations/elsewhere/universes");
-  await waitForUi(() => expect(container.textContent).toBe("elsewhere: team,elsewhere"));
+  await waitForUi(() => expect(container.textContent).toBe("elsewhere: team,elsewhere,mine"));
+});
+
+it("opens another user's personal organization without adding it to the switcher", async () => {
+  await show("/admin/organizations/someone/universes");
+  await waitForUi(() => expect(container.textContent).toBe("someone: team,mine"));
 });
 
 it("leaves universes reached only through platform administration out of navigation", () => {

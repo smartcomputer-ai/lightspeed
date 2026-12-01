@@ -8,6 +8,7 @@ import {
   universeRoleSchema,
   type DeploymentAction,
   type OrganizationAction,
+  type PlatformOperationResult,
   type UniverseAction,
   type UniverseRole,
 } from "@lightspeed-ai/platform-shared";
@@ -37,6 +38,20 @@ export function useDeploymentPermissions() {
 /** Whether an organization or universe view the server returned grants `action`. */
 export function organizationAllows(view: { actions?: readonly OrganizationAction[] } | undefined | null, action: OrganizationAction): boolean {
   return view?.actions?.includes(action) ?? false;
+}
+
+/** The owner is the only direct member of a personal organization. */
+export function isTeamOrOwnOrganization(organization: { personal: boolean; direct?: boolean }): boolean {
+  return !organization.personal || organization.direct === true;
+}
+
+/** Availability of New universe when launched outside an organization's admin page. */
+export function globalUniverseCreation(organizations: PlatformOperationResult<"platform/organizations/list">["organizations"] | undefined) {
+  const destinations = organizations?.filter(isTeamOrOwnOrganization) ?? [];
+  return {
+    creates: destinations.some(organization => organizationAllows(organization, "createUniverse")),
+    canCreate: destinations.some(organization => organization.canCreateUniverse),
+  };
 }
 
 /** The signed-in user's highest role in the universe on screen, for display. */

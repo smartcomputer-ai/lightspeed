@@ -71,11 +71,13 @@ it("lists team organizations by name with universe usage, and no inline actions"
   expect(container.textContent).not.toContain("Ada's organization");
 });
 
-it("keeps personal organizations behind their own filter", async () => {
+it("opens a personal organization from the Personal filter", async () => {
   await show();
   await act(async () => button("Personal").click());
   expect(rows()).toHaveLength(1);
   expect(rows()[0]!.textContent).toContain("Ada's organization");
+  await act(async () => (rows()[0]!.querySelector("td") as HTMLElement).click());
+  expect(container.querySelector('[data-testid="location"]')?.textContent).toBe("/admin/organizations/personal-ada/universes");
 });
 
 it("opens an organization's universes from anywhere on its row", async () => {

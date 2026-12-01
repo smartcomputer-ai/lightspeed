@@ -6,6 +6,8 @@ import { MemoryRouter, useLocation } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { PermissionIdentityProvider } from "@/lib/permissions";
+import { selectOption } from "@/test/select-option";
+import { waitForUi } from "@/test/wait-for-ui";
 import { NewUniverseDialog } from "./new-universe-dialog";
 import { AdoptDialog } from "@/pages/UnclaimedUniversesPage";
 import { HandleCard } from "@/pages/UniverseGeneralSettingsPage";
@@ -158,6 +160,45 @@ it("fixes the creation destination in organization administration", async () => 
   await render(<NewUniverseDialog organizationId="destination" open onOpenChange={() => {}} />);
   await vi.waitFor(() => expect(container.textContent).toContain("In Destination."));
   expect(container.querySelector("#universe-organization")).toBeNull();
+});
+
+it("offers a platform admin eligible teams and only their own personal org in the global picker", async () => {
+  const access = { role: "admin", actions: [...organizationActions(["admin"])], canCreateUniverse: true };
+  api.mockResolvedValue({ organizations: [
+    { ...access, id: "other", name: "Dana", personal: true, direct: false },
+    { ...access, id: "mine", name: "Alex", personal: true, direct: true },
+    { ...access, id: "team", name: "Research", personal: false, direct: false },
+  ] });
+  await render(<PermissionIdentityProvider userId="alex" platformAdmin>
+    <NewUniverseDialog open defaultOrganizationId="other" onOpenChange={() => {}} />
+  </PermissionIdentityProvider>);
+  const trigger = () => container.querySelector<HTMLButtonElement>("#universe-organization")!;
+  await waitForUi(() => expect(trigger()?.querySelector('[data-slot="select-value"]')?.textContent).toBe("Personal · Alex"));
+  await act(async () => trigger().click());
+  expect([...document.querySelectorAll('[role="option"]')].map(option => option.textContent)).toEqual(["Personal · Alex", "Research"]);
+});
+
+it("creates in another user's personal org from its admin page with that member as owner", async () => {
+  const original = api.getMockImplementation()!;
+  api.mockImplementation(async (...args) => {
+    if (args[1] === "/api/v1/platform/organizations") return { organizations: [
+      { id: "account", name: "Dana", personal: true, direct: false, role: "admin", actions: [...organizationActions(["admin"])], canCreateUniverse: true },
+    ] };
+    if (args[1] === "/api/v1/platform/organizations/account/members") return { members: [{ userId: "dana", name: "Dana" }] };
+    return original(...args);
+  });
+  await render(<PermissionIdentityProvider userId="admin" platformAdmin>
+    <NewUniverseDialog open organizationId="account" onOpenChange={() => {}} />
+  </PermissionIdentityProvider>);
+  await waitForUi(() => expect(container.textContent).toContain("In Personal · Dana."));
+  expect(container.querySelector("#universe-organization")).toBeNull();
+  await input("new-universe-name", "Research");
+  expect(container.querySelector<HTMLButtonElement>('button[type="submit"]')!.disabled).toBe(true);
+  await selectOption(container.querySelector<HTMLElement>("#universe-owner")!, "Dana");
+  await submit();
+  expect(api).toHaveBeenCalledWith("POST", "/api/v1/platform/organizations/account/universes", {
+    name: "Research", handle: "research", universeId: expect.any(String), initialOwner: { kind: "user", id: "dana" },
+  });
 });
 
 it("refreshes the current working organization's creation default on each opening", async () => {
