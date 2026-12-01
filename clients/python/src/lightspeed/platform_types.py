@@ -582,6 +582,10 @@ class Organization1(TypedDict):
     """
     The highest organization role the caller holds, for display.
     """
+    direct: NotRequired[bool]
+    """
+    Whether the caller holds a role here itself, rather than only through platform administration. Absent means it does.
+    """
     actions: list[
         Literal[
             'createUniverse',
@@ -679,6 +683,10 @@ class Organization2(TypedDict):
     """
     The highest organization role the caller holds, for display.
     """
+    direct: NotRequired[bool]
+    """
+    Whether the caller holds a role here itself, rather than only through platform administration. Absent means it does.
+    """
     actions: list[
         Literal[
             'createUniverse',
@@ -750,6 +758,10 @@ class Organization3(TypedDict):
     role: Literal['member', 'creator', 'admin'] | None
     """
     The highest organization role the caller holds, for display.
+    """
+    direct: NotRequired[bool]
+    """
+    Whether the caller holds a role here itself, rather than only through platform administration. Absent means it does.
     """
     actions: list[
         Literal[
@@ -849,6 +861,10 @@ class Organization4(TypedDict):
     role: Literal['member', 'creator', 'admin'] | None
     """
     The highest organization role the caller holds, for display.
+    """
+    direct: NotRequired[bool]
+    """
+    Whether the caller holds a role here itself, rather than only through platform administration. Absent means it does.
     """
     actions: list[
         Literal[

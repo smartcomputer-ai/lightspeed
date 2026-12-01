@@ -30,7 +30,7 @@ export function AdminIndexRedirect() {
   const [search] = useSearchParams();
   if (access.isLoading) return <LoadingNote />;
   const organization =
-    access.manageable.find((item) => item.id === search.get("organization")) ??
+    access.administrable.find((item) => item.id === search.get("organization")) ??
     access.manageable[0];
   if (organization)
     return (

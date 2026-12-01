@@ -1855,6 +1855,10 @@
                 ],
                 "description": "The highest organization role the caller holds, for display."
               },
+              "direct": {
+                "description": "Whether the caller holds a role here itself, rather than only through platform administration. Absent means it does.",
+                "type": "boolean"
+              },
               "actions": {
                 "type": "array",
                 "items": {
@@ -2201,6 +2205,10 @@
               ],
               "description": "The highest organization role the caller holds, for display."
             },
+            "direct": {
+              "description": "Whether the caller holds a role here itself, rather than only through platform administration. Absent means it does.",
+              "type": "boolean"
+            },
             "actions": {
               "type": "array",
               "items": {
@@ -2459,6 +2467,10 @@
                 }
               ],
               "description": "The highest organization role the caller holds, for display."
+            },
+            "direct": {
+              "description": "Whether the caller holds a role here itself, rather than only through platform administration. Absent means it does.",
+              "type": "boolean"
             },
             "actions": {
               "type": "array",
@@ -2853,6 +2865,10 @@
                 }
               ],
               "description": "The highest organization role the caller holds, for display."
+            },
+            "direct": {
+              "description": "Whether the caller holds a role here itself, rather than only through platform administration. Absent means it does.",
+              "type": "boolean"
             },
             "actions": {
               "type": "array",

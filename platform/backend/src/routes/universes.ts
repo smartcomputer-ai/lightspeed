@@ -2,7 +2,7 @@ import { Hono, type Context } from "hono";
 import { and, count, eq, inArray, or, sql } from "drizzle-orm";
 import { schema } from "@lightspeed-ai/platform-db";
 import { LightspeedApiError } from "@lightspeed-ai/sdk";
-import { UNIVERSE_ROLES, ORGANIZATION_ROLES, organizationRoleSchema, highestRole, universeActions, organizationUniverseAdoptSchema, organizationUniverseCreateSchema, effectiveFeatures, mergeFeatureOverrides, universeHandleFromName, universeHandleSchema, universeUpdateSchema, type OrganizationAction, type OrganizationRole, type PrincipalRef, type UniverseAction, type UniverseRole } from "@lightspeed-ai/platform-shared";
+import { UNIVERSE_ROLES, ORGANIZATION_ROLES, organizationRoleSchema, highestRole, universeActions, organizationActions, organizationUniverseAdoptSchema, organizationUniverseCreateSchema, effectiveFeatures, mergeFeatureOverrides, universeHandleFromName, universeHandleSchema, universeUpdateSchema, type OrganizationAction, type OrganizationRole, type PrincipalRef, type UniverseAction, type UniverseRole } from "@lightspeed-ai/platform-shared";
 import { z } from "zod";
 import type { AppContext, ApiVariables } from "../context.js";
 import { deploymentAllows, enforceRestrictions, getAuth, type AuthContext } from "../auth-context.js";
@@ -26,13 +26,18 @@ export interface UniverseAccess {
   organization: typeof schema.organization.$inferSelect;
   auth: AuthContext;
   caller: UniverseCaller;
+  /** Whether the principal reaches this universe through access of its own
+   * (a grant, the declared access policy, the organization's base role, or
+   * Organization Admin held directly), not only through platform
+   * administration. Navigation lists only these; authority is unaffected. */
+  direct: boolean;
 }
 
 export function universeView(access: UniverseAccess) {
   const { universe, role, organizationRole } = access;
   const configuration = universe.runtimeConfiguration;
   return { id: universe.id, organizationId: universe.organizationId, lightspeedUniverseId: universe.lightspeedUniverseId,
-    name: universe.name, handle: access.handle, role, organizationRole, status: universe.status,
+    name: universe.name, handle: access.handle, role, organizationRole, direct: access.direct, status: universe.status,
     actions: [...access.actions], organizationActions: [...access.organizationActions],
     protected: configuration.protected === true, expiresAtMs: typeof configuration.expiresAtMs === "number" ? configuration.expiresAtMs : null,
     createdBy: universe.createdBy, deletion: configuration.deletion, features: effectiveFeatures(universe.features),
@@ -76,11 +81,12 @@ function universeAccess(auth: AuthContext, universe: UniverseRow, organization: 
     const base = organization.organization.baseUniverseRole;
     if (organization.member && base) roles.push(base);
   }
+  const direct = roles.length > 0 || (organization.held !== undefined && organizationActions([organization.held]).has("administerUniverses"));
   if (organization.actions.has("administerUniverses")) roles.push("owner");
   const role = highestRole(UNIVERSE_ROLES, roles);
   if (!role) return null;
   const actions = universeActions(roles);
-  return { universe, handle: typeof universe.runtimeConfiguration.deletionHandle === "string" ? universe.runtimeConfiguration.deletionHandle : universe.handle, role, actions, organizationRole: organization.role, organizationActions: organization.actions, organization: organization.organization, auth, caller: { actorId: auth.actorId, actions } };
+  return { universe, handle: typeof universe.runtimeConfiguration.deletionHandle === "string" ? universe.runtimeConfiguration.deletionHandle : universe.handle, role, actions, organizationRole: organization.role, organizationActions: organization.actions, organization: organization.organization, auth, caller: { actorId: auth.actorId, actions }, direct };
 }
 export async function universeForRequest(ctx: AppContext, c: ApiContext, reference: string, allowDeleting = false) { return universeForPrincipal(ctx, getAuth(c), reference, allowDeleting); }
 

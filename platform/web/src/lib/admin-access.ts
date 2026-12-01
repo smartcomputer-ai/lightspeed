@@ -32,16 +32,24 @@ export function useAdminAccess() {
   // universes are in the switcher and its keys in Settings. Platform Admins
   // still reach every organization.
   const administersOrganizations = deployment.can("administerOrganizations");
-  const manageable = (organizations.data?.organizations ?? []).filter(
+  const administrable = (organizations.data?.organizations ?? []).filter(
     (organization) =>
       (!organization.personal || administersOrganizations) &&
       (ADMINISTRATIVE_ACTIONS.some((action) => organizationAllows(organization, action)) ||
         administersUniverseIn(organization.id)),
   );
-  const selected = manageable.find((organization) => organization.id === organizationId);
+  const selected = administrable.find((organization) => organization.id === organizationId);
+  // The switcher lists the organizations the caller belongs to itself, and
+  // the one on screen. Platform Admins find the rest under All Organizations.
+  const manageable = administrable.filter(
+    (organization) => organization.direct !== false || organization.id === selected?.id,
+  );
   const deploymentArea = PLATFORM_AREA_ACTIONS.some((action) => deployment.can(action));
   return {
     selected,
+    /** The organizations the caller may administer, own or inherited. */
+    administrable,
+    /** The organizations to list in the switcher. */
     manageable,
     canCreate: organizations.data?.canCreate ?? false,
     /** Whether the caller holds `action` in the organization on screen. */
@@ -49,7 +57,7 @@ export function useAdminAccess() {
     /** The organization's universe list: for its administrators and for Owners of any of its universes. */
     universes: !!selected && (organizationAllows(selected, "administerUniverses") || administersUniverseIn(selected.id)),
     deployment: deployment.can,
-    any: deploymentArea || manageable.length > 0 || organizations.data?.canCreate === true,
+    any: deploymentArea || administrable.length > 0 || organizations.data?.canCreate === true,
     isLoading: organizations.isLoading || universes.isLoading,
     error: organizations.error ?? universes.error,
   };

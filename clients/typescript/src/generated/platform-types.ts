@@ -689,6 +689,10 @@ export interface PlatformOrganizationsListResult {
      */
     role: ("member" | "creator" | "admin") | null;
     /**
+     * Whether the caller holds a role here itself, rather than only through platform administration. Absent means it does.
+     */
+    direct?: boolean;
+    /**
      * What the caller may do in the organization: the union of every role it holds there.
      */
     actions: ("createUniverse" | "administerUniverses" | "manageMembers" | "manageServiceUsers" | "managePolicy")[];
@@ -797,6 +801,10 @@ export interface PlatformOrganizationsCreateResult {
      */
     role: ("member" | "creator" | "admin") | null;
     /**
+     * Whether the caller holds a role here itself, rather than only through platform administration. Absent means it does.
+     */
+    direct?: boolean;
+    /**
      * What the caller may do in the organization: the union of every role it holds there.
      */
     actions: ("createUniverse" | "administerUniverses" | "manageMembers" | "manageServiceUsers" | "managePolicy")[];
@@ -875,6 +883,10 @@ export interface PlatformOrganizationsReadResult {
      * The highest organization role the caller holds, for display.
      */
     role: ("member" | "creator" | "admin") | null;
+    /**
+     * Whether the caller holds a role here itself, rather than only through platform administration. Absent means it does.
+     */
+    direct?: boolean;
     /**
      * What the caller may do in the organization: the union of every role it holds there.
      */
@@ -986,6 +998,10 @@ export interface PlatformOrganizationsUpdateResult {
      * The highest organization role the caller holds, for display.
      */
     role: ("member" | "creator" | "admin") | null;
+    /**
+     * Whether the caller holds a role here itself, rather than only through platform administration. Absent means it does.
+     */
+    direct?: boolean;
     /**
      * What the caller may do in the organization: the union of every role it holds there.
      */

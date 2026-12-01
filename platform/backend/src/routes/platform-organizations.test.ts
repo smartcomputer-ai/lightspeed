@@ -20,6 +20,18 @@ it("counts each organization's universes against its quota in one inventory read
   expect(organizations.get("personal-other")).toMatchObject({ personal: true, universeCount: 0 });
 });
 
+it("tells a Platform Admin which organizations it belongs to itself", async () => {
+  await personalOrganization();
+  await fixture.db.insert(schema.universes).values({ organizationId: "organization-b", name: "Elsewhere", handle: "elsewhere", lightspeedUniverseId: "33333333-3333-4333-8333-333333333333", createdBy: "other", runtimeConfiguration: { protected: false } });
+  await fixture.asUser("viewer", true);
+  const direct = Object.fromEntries((await list()).organizations.map(organization => [organization.id, (organization as { direct?: boolean }).direct]));
+  expect(direct).toEqual({ "organization-a": true, "organization-b": false, "personal-other": false });
+  const universes = (await (await fixture.request("/api/ui/universes")).json()) as Array<{ handle: string; direct: boolean; role: string }>;
+  expect(Object.fromEntries(universes.map(universe => [universe.handle, universe.direct]))).toEqual({ work: true, elsewhere: false });
+  // Platform administration still holds both as Owner.
+  expect(universes.every(universe => universe.role === "owner")).toBe(true);
+});
+
 it("keeps universe usage out of a plain member's view", async () => {
   await fixture.asUser("viewer");
   const [organization] = (await list()).organizations;
