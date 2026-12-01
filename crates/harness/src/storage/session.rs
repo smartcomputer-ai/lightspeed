@@ -3858,6 +3858,7 @@ mod tests {
                 failure: RunFailure {
                     kind: RunFailureKind::ModelFailure,
                     message_ref: None,
+                    entry_ids: Vec::new(),
                 },
             }),
             CoreAgentEvent::Run(RunEvent::Cancelled { run_id }),

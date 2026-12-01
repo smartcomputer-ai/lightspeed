@@ -196,13 +196,38 @@ conversation, start a new session.
 | --- | --- |
 | `contextFailure` | The context would not fit and could not be compacted, or the session is at its [entry limit](#manage-long-conversations). |
 | `modelFailure` | The provider failed, or its response could not be read, after the retries a transient failure gets. |
-| `requestRejected` | The provider refused the request, for example a parameter this model does not accept. |
+| `requestRejected` | The provider or Lightspeed refused the request, for example a parameter this model does not accept or an image sent to a text-only model. |
 | `outputTruncated` | The answer was cut off by the provider's output limit. |
 | `contentFiltered` | The provider refused the response. |
 | `limitExceeded` | The run needed another turn past **Max turns**. |
 | `internal` | Check the error message. For an external agent, it can report that the agent refused a prompt or a saved setting. |
 | `agentInterrupted` | An external agent's prompt was interrupted. Check the transcript before retrying, since the agent may already have acted. |
 | `conversationLost` | An external agent can no longer load its conversation. See [Keep the agent's conversation](#keep-the-agents-conversation). |
+
+When a request is rejected before the model has answered your message, the message is
+not added to the conversation. It stays in the transcript marked **Not delivered**, and
+the next run starts without it. In an open session where you can send messages, choose **Edit
+and resend** below it to put its text and attachments back in the composer, change what
+was refused, and send it again. The action is unavailable while the composer holds a
+draft, and a steering message is marked without it. A message the model has already
+answered stays in the context, and every other failure kind, such as a provider outage
+or a filtered response, leaves the run's input in place.
+
+On a model Lightspeed knows accepts text only, images and documents from earlier
+messages and from tools reach the model as a short note, so the session keeps working.
+Switching to a model that reads them sends them again. An attachment in the message you
+send is refused with an error saying the model accepts text only, and the message is not
+added.
+
+Content still in the context can keep failing every run, for example a tool result the
+provider refuses, or an earlier image after you switch to a model that Lightspeed does
+not know is text-only. When the latest run has failed and nothing is running or queued,
+a Contributor or above can see **Repair** below it in the session chat. It lists
+the entries the error names first. For each one, choose **Redact** to replace it with
+the standard placeholder, **Replace with text** to write what the model sees instead,
+or **Keep**. The transcript still shows the original; only the active context changes.
+Send your next message once the repair is done; the card then goes away. The CLI does
+the same with [context repair](cli.md#repair-rejected-context).
 
 **Max turns** under the model setup's run controls limits the turns a run may start. It
 is unset by default, so a run can take as long as it needs. A set limit counts every
@@ -503,6 +528,7 @@ the [bot conversation](bots-and-triggers.md) or connected chat for normal work.
 | A finished child or closed conversation is missing | Under **Filter sessions → Include**, select **Closed sessions** and **Sub-agent sessions**, or follow the child link from the parent transcript. |
 | The agent lost a detail from much earlier | Inspect the retained history and restate the needed fact or point it to the source file. The current model context can be smaller than the transcript. |
 | A banner says the workflow has stopped | [Restart the session](#if-a-sessions-workflow-stops) if you want to continue it. |
+| Every run fails with the same provider error after you sent an attachment | The failed input is still in context. Use **Repair** below the failed run, see [When a run fails](#when-a-run-fails). |
 | A run fails with a message about too many context entries | Enable compaction or request one. The session is at its [entry limit](#manage-long-conversations). |
 | Your first message after a long idle takes a while to start | The session may be compacting before the run. An external agent may be loading its conversation in a fresh process. |
 | An external session refuses new runs with `conversationLost` | [Start a fresh conversation](#keep-the-agents-conversation) and carry over any context the agent needs. |

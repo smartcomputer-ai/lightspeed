@@ -1475,7 +1475,7 @@ describe("run statistics", () => {
     ]);
     const [summary] = state.entries;
     expect(summary).toMatchObject({ kind: "run-summary", failureKind: "requestRejected", error: message });
-    expect(runFailureText(summary as TranscriptRunSummary)).toBe(`The provider rejected the request: ${message}`);
+    expect(runFailureText(summary as TranscriptRunSummary)).toBe(`The request was rejected: ${message}`);
     expect(runFailureText({ failureKind: "modelFailure", error: "boom" })).toBe("Run failed: boom");
     expect(runFailureText({ failureKind: "outputTruncated", error: "at 100" })).toBe("The response was cut off: at 100");
     expect(runFailureText({ failureKind: "contentFiltered", error: "no" })).toBe("The provider refused the response: no");
@@ -1552,5 +1552,104 @@ describe("run attribution and timing", () => {
       ],
     })]);
     expect(state.entries).toMatchObject([{ kind: "tool-group", runId: "run_4", status: "succeeded" }]);
+  });
+});
+
+describe("input a rejected request withdrew", () => {
+  const png = `sha256:${"c".repeat(64)}`;
+  const runInput = (inputIndex: number) => ({ type: "runInput" as const, runId: "run_1", inputIndex });
+  const steering = { type: "steering" as const, runId: "run_1", steeringId: "steering_1", inputIndex: 0 };
+  // A text-only model refuses the first request: the input it carried is
+  // withdrawn before the run fails.
+  const rejectedInput = [
+    event(1, { type: "runAccepted", runId: "run_1" }),
+    event(2, { type: "runStarted", runId: "run_1" }),
+    event(3, { type: "contextEntriesApplied", entries: [
+      item("item_1", { type: "message", role: "user" }, { preview: "[image: chart.png]", source: runInput(0),
+        content: { blobRef: png, mime: "image/png", providerKind: null, mediaHandle: mediaHandleFor(png) } }),
+      item("item_2", { type: "message", role: "user" }, { text: "What does this chart show?", source: runInput(1) }),
+    ] }),
+    event(4, { type: "turnGenerationCompleted", runId: "run_1", status: "rejected" }),
+    event(5, { type: "turnCompleted" }),
+    { ...event(6, { type: "contextEntriesRemoved", entryIds: ["item_1", "item_2"], reason: "inputRejected" }),
+      joins: { runId: "run_1", turnId: "turn-test" } },
+    event(7, { type: "runFailed", runId: "run_1", kind: "requestRejected",
+      message: "deepseek-v4-flash accepts text only, so the attached image/png was not sent" }),
+  ];
+  const messages = (entries: TranscriptEntry[]) => entries.filter((entry) => entry.kind === "message");
+
+  it("marks the run's input as not delivered and keeps its text and media", () => {
+    const state = applyEvents(emptyTranscript(), rejectedInput);
+    expect(messages(state.entries)).toEqual([{
+      kind: "message", key: "item_1", role: "user", runId: "run_1", text: "What does this chart show?", undelivered: true,
+      media: [{ handle: mediaHandleFor(png), blobRef: png, mime: "image/png", kind: "image", name: "chart.png" }],
+    }]);
+    expect(state.entries.at(-1)).toMatchObject({ kind: "run-summary", status: "failed", failureKind: "requestRejected" });
+    const [section] = sectionsByRun(state.entries, state.activeRun) as RunSection[];
+    expect(section).toMatchObject({ input: { undelivered: true }, summary: { status: "failed" } });
+  });
+
+  it("replaces only the withdrawn entry when the removal arrives live", () => {
+    const applied = applyEvents(emptyTranscript(), [
+      event(1, { type: "contextEntriesApplied", entries: [
+        item("earlier", { type: "message", role: "user" }, { text: "Earlier", source: { type: "runInput", runId: "run_0", inputIndex: 0 } }),
+      ] }),
+      ...rejectedInput.slice(0, 5).map((source) => ({ ...source, cursor: { seq: source.cursor.seq + 1 } })),
+    ]);
+    const live = applyEvents(applied, rejectedInput.slice(5).map((source) => ({ ...source, cursor: { seq: source.cursor.seq + 1 } })));
+    expect(messages(live.entries)).toMatchObject([{ key: "earlier" }, { key: "item_1", undelivered: true }]);
+    expect(live.entries[0]).toBe(applied.entries[0]);
+    expect(live.entries[0]).not.toHaveProperty("undelivered");
+    expect(applied.entries[1]).not.toHaveProperty("undelivered");
+  });
+
+  it("marks withdrawn steering and leaves the answered run input delivered", () => {
+    const state = applyEvents(emptyTranscript(), [
+      event(1, { type: "runStarted", runId: "run_1" }),
+      event(2, { type: "contextEntriesApplied", entries: [
+        item("item_1", { type: "message", role: "user" }, { text: "Summarise the report", source: runInput(0) }),
+      ] }),
+      event(3, { type: "turnGenerationCompleted", runId: "run_1", status: "succeeded" }),
+      event(4, { type: "contextEntriesApplied", entries: [
+        item("item_2", { type: "message", role: "assistant" }, { text: "Reading it now.", source: { type: "assistantOutput", runId: "run_1", turnId: "turn_1" } }),
+      ] }),
+      event(5, { type: "contextEntriesApplied", entries: [
+        item("item_3", { type: "message", role: "user" }, { text: "Use this screenshot too", source: steering }),
+        item("item_4", { type: "message", role: "user" }, { preview: "[image: screen.png]", source: { ...steering, inputIndex: 1 },
+          content: { blobRef: png, mime: "image/png", providerKind: null, mediaHandle: mediaHandleFor(png) } }),
+      ] }),
+      event(6, { type: "contextEntriesRemoved", entryIds: ["item_3", "item_4"], reason: "inputRejected" }),
+      event(7, { type: "runFailed", runId: "run_1", kind: "requestRejected", message: "text only" }),
+    ]);
+    expect(messages(state.entries)).toMatchObject([
+      { key: "item_1", role: "user" },
+      { key: "item_2", role: "assistant" },
+      { key: "item_3", role: "user", steering: true, steeringId: "steering_1", undelivered: true, media: [{ name: "screen.png" }] },
+    ]);
+    expect(state.entries[0]).not.toHaveProperty("undelivered");
+    expect(state.entries[1]).not.toHaveProperty("undelivered");
+  });
+
+  it("keeps compacted entries as conversation", () => {
+    const state = applyEvents(emptyTranscript(), [
+      ...rejectedInput.slice(0, 5),
+      event(6, { type: "contextEntriesRemoved", entryIds: ["item_1", "item_2"], reason: "providerCompacted" }),
+    ]);
+    expect(messages(state.entries)).toHaveLength(1);
+    expect(messages(state.entries)[0]).not.toHaveProperty("undelivered");
+  });
+
+  it.each([2, 3, 5, 6])("gives the same transcript when history loads in pages split after event %i", (split) => {
+    const whole = applyEvents(emptyTranscript(), rejectedInput);
+    const window = new TranscriptWindow("session-test");
+    window.append(rejectedInput.slice(split));
+    // A removal whose entries are on an older page has nothing to mark yet.
+    expect(messages(window.state.entries).map((entry) => entry.undelivered)).toEqual(split === 2 ? [true] : []);
+    window.prepend(rejectedInput.slice(0, split));
+    expect(plain(window.state.entries)).toEqual(whole.entries);
+    expect(messages(window.state.entries)[0]).toMatchObject({ undelivered: true, sentAtMs: 1 });
+    // Replayed events change nothing.
+    window.append(rejectedInput);
+    expect(plain(window.state.entries)).toEqual(whole.entries);
   });
 });

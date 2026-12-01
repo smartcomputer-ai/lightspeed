@@ -1,9 +1,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ActiveRun, BlobRef, CoreAgentEvent, CoreAgentEventProposal, CoreAgentJoins, CoreAgentState,
-    CoreAgentStatus, DomainError, ObservedApprovalRequest, ObservedToolCall, PlanningError, RunId,
-    RunStatus, TokenEstimate, TurnId,
+    ActiveRun, BlobRef, ContextEntryId, CoreAgentEvent, CoreAgentEventProposal, CoreAgentJoins,
+    CoreAgentState, CoreAgentStatus, DomainError, ObservedApprovalRequest, ObservedToolCall,
+    PlanningError, RunId, RunStatus, TokenEstimate, TurnId,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,11 +225,39 @@ pub enum TurnOutcome {
     Failed {
         failure_ref: Option<BlobRef>,
     },
-    /// The provider rejected the request; `failure_ref` holds its message.
+    /// The request was rejected. `failure_ref` holds the rejection's message: the
+    /// provider's own text, or the runtime's when it refused to send what the run
+    /// brought. `entry_ids` are the context entries the runtime attributed the
+    /// rejection to, as its generation result named them; empty when it named none.
     Rejected {
         failure_ref: Option<BlobRef>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        entry_ids: Vec<ContextEntryId>,
     },
     Cancelled,
+}
+
+impl TurnOutcome {
+    /// Whether a turn ending this way delivered the user input its request carried:
+    /// the provider accepted the request and the model's answer to it is now in the
+    /// context.
+    ///
+    /// A final output, queued tool calls and approval requests are such answers.
+    /// Nothing else is. A rejected request was refused outright. A context-limit
+    /// turn keeps none of the model's output, whether the provider refused the
+    /// request for its size or cut the answer off, so the retry after compaction is
+    /// still the first delivery. A failed or cancelled turn ends its run, so nothing
+    /// asks after it; an outage, a filtered answer and a truncated one are not
+    /// counted as delivery either way.
+    pub fn delivers_carried_input(&self) -> bool {
+        match self {
+            Self::FinalOutput { .. } | Self::ToolCallsQueued | Self::ApprovalsRequested => true,
+            Self::ContextLimit { .. }
+            | Self::Failed { .. }
+            | Self::Rejected { .. }
+            | Self::Cancelled => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -253,8 +281,9 @@ pub struct LlmGenerationFacts {
 pub enum LlmGenerationStatus {
     Succeeded,
     Failed,
-    /// The provider rejected the request instead of serving it. The runtime
-    /// supplies this classification; the harness only records it.
+    /// The request was rejected instead of served, by the provider or by the
+    /// runtime before any provider call. The runtime supplies this
+    /// classification; the harness only records it.
     Rejected,
     Cancelled,
 }
@@ -493,6 +522,9 @@ pub(crate) fn apply_event(state: &mut CoreAgentState, event: &Event) -> Result<(
                 TurnOutcome::Cancelled => TurnStatus::Cancelled,
             };
             active_run.active_turn_id = None;
+            if outcome.delivers_carried_input() {
+                crate::core::components::run::mark_carried_input_delivered(active_run);
+            }
             crate::core::components::run::prune_settled_run_records(active_run);
             Ok(())
         }
@@ -571,4 +603,30 @@ fn active_turn_mut(
     active_run.turns.get_mut(&turn_id).ok_or_else(|| {
         DomainError::InvariantViolation(format!("active turn {} is missing", turn_id))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_answer_kept_in_context_delivers_the_input_it_was_given() {
+        for (outcome, delivers) in [
+            (TurnOutcome::FinalOutput { output: None }, true),
+            (TurnOutcome::ToolCallsQueued, true),
+            (TurnOutcome::ApprovalsRequested, true),
+            (TurnOutcome::ContextLimit { failure_ref: None }, false),
+            (TurnOutcome::Failed { failure_ref: None }, false),
+            (
+                TurnOutcome::Rejected {
+                    failure_ref: None,
+                    entry_ids: Vec::new(),
+                },
+                false,
+            ),
+            (TurnOutcome::Cancelled, false),
+        ] {
+            assert_eq!(outcome.delivers_carried_input(), delivers, "{outcome:?}");
+        }
+    }
 }

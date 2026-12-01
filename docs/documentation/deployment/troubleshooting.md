@@ -112,7 +112,9 @@ A `promise_repair_repeated` log line can be the first sign of this.
 
 A failed run reports a `kind` and an error message. `modelFailure` covers
 provider failures after up to 21 minutes of retries. For `requestRejected`, use
-the provider's message to correct the request before retrying. For an `internal`
+the message, from the provider or from Lightspeed, to correct the request before
+retrying. Input the model had not yet answered is withdrawn from the context, so the
+next run does not send it again. For an `internal`
 refusal by the session loop, look for `session_step_refused` in the error log.
 `operationPending` means the submission is still waiting, usually for
 compaction. You can retry with the same submission ID.
@@ -152,7 +154,9 @@ failing because the session holds too many context entries has reached the
 
 If a specific entry keeps making the provider reject requests, stop active
 work and use [CLI context repair](../using-lightspeed/cli.md#repair-rejected-context)
-to inspect and replace a user message or tool result. This preserves the
+to inspect and replace a user message or tool result. A rejected run's failure lists
+the entries the rejection is about in `entryIds` when the provider or Lightspeed could
+tell. This preserves the
 event history; do not rewrite the stored log to repair active context. A provider
 refusing a request after a model switch fails the run with its message, and switching
 back is enough.

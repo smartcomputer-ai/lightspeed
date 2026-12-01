@@ -121,6 +121,10 @@ export interface SessionRecord {
   view: SessionView;
   events: SessionEventView[];
   activeContext: { revision: number; entries: ContextEntryView[] };
+  /// Lists the active context's entries on `session/read`, as the runtime
+  /// does, which the chat's context repair reads. Seeded for the sessions
+  /// that show a repair; the others keep the lighter view.
+  showsContext?: boolean;
   /// Session-level custom instructions; null when only defaults apply.
   instructions: string | null;
   /// submissionId → run, so client retries dedupe like the engine.

@@ -279,6 +279,9 @@ pub(crate) struct ChatSessionDriver {
     generation_stats: BTreeMap<String, GenerationStats>,
     /// Runs whose failure this client already reported as it happened.
     observed_failures: BTreeSet<String>,
+    /// The entries the session withdrew from each run's input because the
+    /// request that first carried them was rejected.
+    withdrawn_input: BTreeMap<String, BTreeSet<String>>,
     pending_run: Option<PendingRunHandle>,
     notice_seq: u64,
 }
@@ -369,6 +372,7 @@ impl ChatSessionDriver {
             transcript_errors: BTreeMap::new(),
             generation_stats: BTreeMap::new(),
             observed_failures: BTreeSet::new(),
+            withdrawn_input: BTreeMap::new(),
             pending_run: None,
             notice_seq: 0,
         };
@@ -1177,6 +1181,7 @@ impl ChatSessionDriver {
                 run_id,
                 kind,
                 message,
+                entry_ids,
             } => {
                 self.observed_failures.insert(run_id.clone());
                 events.push(ChatEvent::RunChanged(self.run_view_from_status(
@@ -1184,10 +1189,39 @@ impl ChatSessionDriver {
                     api::RunStatus::Failed,
                     event.observed_at_ms,
                 )));
+                let withdrawn = self.withdrawn_input.remove(run_id);
+                let mut message = run_failure_message(*kind, message);
+                // Entries the session already withdrew need no repair, so only
+                // those still in the context are named.
+                let to_repair = entry_ids
+                    .iter()
+                    .filter(|id| withdrawn.as_ref().is_none_or(|gone| !gone.contains(*id)));
+                if let Some(line) = entries_to_repair_line(to_repair) {
+                    message.push('\n');
+                    message.push_str(&line);
+                }
                 events.push(ChatEvent::Error(ChatErrorView {
-                    message: run_failure_message(*kind, message),
+                    message,
                     action: None,
                 }));
+                // The turn still shows what was typed, so say that the session
+                // did not keep it and the next message starts without it.
+                if withdrawn.is_some() {
+                    events
+                        .push(self.notice_event("input-withdrawn", INPUT_WITHDRAWN_NOTICE.into()));
+                }
+            }
+            SessionEventKindView::ContextEntriesRemoved {
+                reason: api::ContextRemovalReason::InputRejected,
+                entry_ids,
+                ..
+            } => {
+                if let Some(run_id) = &event.joins.run_id {
+                    self.withdrawn_input
+                        .entry(run_id.clone())
+                        .or_default()
+                        .extend(entry_ids.iter().cloned());
+                }
             }
             SessionEventKindView::RunCancelled { run_id, .. } => {
                 events.push(ChatEvent::RunChanged(self.run_view_from_status(
@@ -1482,6 +1516,7 @@ impl ChatSessionDriver {
         self.transcript_errors.clear();
         self.generation_stats.clear();
         self.observed_failures.clear();
+        self.withdrawn_input.clear();
         self.active_tool_chains.clear();
         self.observed_tool_chains.clear();
         self.agent_entries.clear();
@@ -1527,6 +1562,7 @@ impl ChatSessionDriver {
         self.transcript_errors.clear();
         self.generation_stats.clear();
         self.observed_failures.clear();
+        self.withdrawn_input.clear();
         self.active_tool_chains.clear();
         self.observed_tool_chains.clear();
         self.agent_entries.clear();
@@ -2631,13 +2667,24 @@ fn run_seq_from_id(id: &str) -> u64 {
         .unwrap_or_default()
 }
 
-/// The error line for a failed run. A provider rejection names the provider
-/// as the source; its message is the provider's own text, shown unchanged. A
-/// truncated or refused response says which of the two it was.
+/// Shown after the failure of a run whose rejected input left the context.
+const INPUT_WITHDRAWN_NOTICE: &str = "Your message was not added to the conversation.";
+
+/// The line under a rejected run's failure that names the context entries the
+/// rejection is about, in the form `session context list`, `replace` and
+/// `redact` take: `Entries: item_12, item_15`. None when there are none to name.
+fn entries_to_repair_line<'a>(entry_ids: impl Iterator<Item = &'a String>) -> Option<String> {
+    let entry_ids: Vec<&str> = entry_ids.map(String::as_str).collect();
+    (!entry_ids.is_empty()).then(|| format!("Entries: {}", entry_ids.join(", ")))
+}
+
+/// The error line for a failed run. A rejection names the provider as the
+/// source and shows the rejection's message unchanged. A truncated or refused
+/// response says which of the two it was.
 fn run_failure_message(kind: api::RunFailureKindView, message: &str) -> String {
     match kind {
         api::RunFailureKindView::RequestRejected => {
-            format!("The provider rejected the request: {message}")
+            format!("The request was rejected: {message}")
         }
         api::RunFailureKindView::OutputTruncated => {
             format!("The response was cut off: {message}")
@@ -2663,7 +2710,7 @@ mod tests {
                 api::RunFailureKindView::RequestRejected,
                 "prompt is too long"
             ),
-            "The provider rejected the request: prompt is too long"
+            "The request was rejected: prompt is too long"
         );
         assert_eq!(
             run_failure_message(api::RunFailureKindView::OutputTruncated, "at 100"),
@@ -2722,6 +2769,7 @@ mod tests {
             transcript_errors: BTreeMap::new(),
             generation_stats: BTreeMap::new(),
             observed_failures: BTreeSet::new(),
+            withdrawn_input: BTreeMap::new(),
             pending_run: None,
             notice_seq: 0,
         };
@@ -3852,6 +3900,114 @@ mod tests {
             arguments: Some(r#"{"path":"src/lib.rs"}"#.into()),
             display: None,
         }
+    }
+
+    /// The failure line of a rejected run names the entries a repair would
+    /// start from, and leaves out those the session already withdrew.
+    #[test]
+    fn a_rejected_runs_failure_names_the_entries_still_in_context() {
+        let failed = |run_id: &str, entry_ids: &[&str]| {
+            tool_event(SessionEventKindView::RunFailed {
+                run_id: run_id.into(),
+                kind: api::RunFailureKindView::RequestRejected,
+                message: "messages.3.content.1: image exceeds 5 MB".into(),
+                entry_ids: entry_ids.iter().map(|id| (*id).to_owned()).collect(),
+            })
+        };
+        let error = |events: &[ChatEvent]| -> String {
+            events
+                .iter()
+                .find_map(|event| match event {
+                    ChatEvent::Error(error) => Some(error.message.clone()),
+                    _ => None,
+                })
+                .expect("the failure line")
+        };
+        const REJECTED: &str = "The request was rejected: messages.3.content.1: image \
+                                exceeds 5 MB";
+        let mut driver = driver_fixture("http://unused", "openai", "openai:responses", "gpt-sol");
+
+        let events =
+            driver.chat_events_from_session_event(&failed("run_1", &["item_12", "item_15"]));
+        assert_eq!(
+            error(&events),
+            format!("{REJECTED}\nEntries: item_12, item_15")
+        );
+
+        let events = driver.chat_events_from_session_event(&failed("run_2", &[]));
+        assert_eq!(error(&events), REJECTED);
+
+        // One attributed entry was the run's own input, withdrawn before the
+        // failure; the other is earlier history a repair can still reach.
+        let mut withdrawn = tool_event(SessionEventKindView::ContextEntriesRemoved {
+            base_revision: 2,
+            revision: 3,
+            entry_ids: vec!["item_15".into()],
+            reason: api::ContextRemovalReason::InputRejected,
+        });
+        withdrawn.joins.run_id = Some("run_3".into());
+        driver.chat_events_from_session_event(&withdrawn);
+        let events =
+            driver.chat_events_from_session_event(&failed("run_3", &["item_12", "item_15"]));
+        assert_eq!(error(&events), format!("{REJECTED}\nEntries: item_12"));
+
+        // Everything it is about is already gone: nothing is left to repair.
+        withdrawn.joins.run_id = Some("run_4".into());
+        driver.chat_events_from_session_event(&withdrawn);
+        let events = driver.chat_events_from_session_event(&failed("run_4", &["item_15"]));
+        assert_eq!(error(&events), REJECTED);
+    }
+
+    #[test]
+    fn a_failure_after_rejected_input_was_withdrawn_says_the_message_was_not_kept() {
+        let failed = |run_id: &str| {
+            tool_event(SessionEventKindView::RunFailed {
+                run_id: run_id.into(),
+                kind: api::RunFailureKindView::RequestRejected,
+                message: "images are not supported".into(),
+                entry_ids: Vec::new(),
+            })
+        };
+        let notices = |events: &[ChatEvent]| -> Vec<String> {
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    ChatEvent::TranscriptDelta(ChatDelta::AppendMessage { message, .. }) => {
+                        Some(message.content.clone())
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut driver = driver_fixture("http://unused", "openai", "openai:responses", "gpt-sol");
+
+        let mut withdrawn = tool_event(SessionEventKindView::ContextEntriesRemoved {
+            base_revision: 2,
+            revision: 3,
+            entry_ids: vec!["item_4".into()],
+            reason: api::ContextRemovalReason::InputRejected,
+        });
+        withdrawn.joins.run_id = Some("run_1".into());
+        assert!(driver.chat_events_from_session_event(&withdrawn).is_empty());
+        let events = driver.chat_events_from_session_event(&failed("run_1"));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            ChatEvent::Error(error)
+                if error.message == "The request was rejected: images are not supported"
+        )));
+        assert_eq!(notices(&events), [INPUT_WITHDRAWN_NOTICE]);
+
+        // A rejection that withdrew nothing, and a removal for any other reason.
+        let mut compacted = tool_event(SessionEventKindView::ContextEntriesRemoved {
+            base_revision: 3,
+            revision: 4,
+            entry_ids: vec!["item_1".into()],
+            reason: api::ContextRemovalReason::ProviderCompacted,
+        });
+        compacted.joins.run_id = Some("run_2".into());
+        driver.chat_events_from_session_event(&compacted);
+        let events = driver.chat_events_from_session_event(&failed("run_2"));
+        assert!(notices(&events).is_empty());
     }
 
     fn tool_event(kind: SessionEventKindView) -> SessionEventView {

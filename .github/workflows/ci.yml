@@ -127,6 +127,8 @@ jobs:
         env:
           LIGHTSPEED_PLATFORM_MIGRATION_TEST_URL: postgres://lightspeed:lightspeed@127.0.0.1:55432/lightspeed
         run: npm run check:ci
+      - name: Run the Python and TypeScript README quickstarts
+        run: node scripts/ci/check-sdk-quickstarts.mjs
 
   docs:
     needs: changes

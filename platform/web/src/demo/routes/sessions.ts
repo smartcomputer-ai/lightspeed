@@ -17,7 +17,7 @@ import {
   type MessageAttachment,
 } from "@lightspeed-ai/platform-shared";
 import type { Environment, ModelConfig, ProfileSessionRetention, ProfileSource, SessionView } from "@/api";
-import type { InteractionValue, ProfileInstructions } from "@lightspeed-ai/sdk";
+import type { ContextEntryView, InteractionValue, ProfileInstructions } from "@lightspeed-ai/sdk";
 import {
   refreshDemoCompactionView,
   PROFILE_INSTRUCTIONS_KEY,
@@ -193,7 +193,11 @@ export function sessionRoutes(store: DemoStore): Hono {
   app.get("/:id/sessions/:sessionId", (c) => {
     const found = lookup(c);
     found?.session.onOpen?.();
-    return found ? c.json(found.session.view) : notFound(c, "not found in engine");
+    if (!found) return notFound(c, "not found in engine");
+    const { view, activeContext, showsContext } = found.session;
+    return c.json(showsContext
+      ? { ...view, activeContext: { ...view.activeContext, revision: activeContext.revision, entries: activeContext.entries } }
+      : view);
   });
 
   /// Put replaces the whole map; an empty map clears it.
@@ -242,6 +246,38 @@ export function sessionRoutes(store: DemoStore): Hono {
   app.post("/:id/sessions/:sessionId/context/compact", (c) => {
     if (!lookup(c)) return notFound(c, "not found in engine");
     return c.json({ error: "Manual compaction requires a connected engine and is unavailable in the demo." }, 501);
+  });
+
+  /// Swaps what the model sees for an active user message or tool result,
+  /// keeping its id and source; the transcript keeps the original.
+  app.post("/:id/sessions/:sessionId/context/replace", async (c) => {
+    const found = lookup(c);
+    if (!found) return notFound(c, "not found in engine");
+    const { session } = found;
+    if (session.view.activity !== "idle") return conflict(c, "engine conflict: context replacement requires an idle session");
+    const body = await readBody<{ entries?: Array<{ entryId: string; text: string }> }>(c);
+    const replaced: ContextEntryView[] = [];
+    const results = (body.entries ?? []).map(({ entryId, text }) => {
+      const index = session.activeContext.entries.findIndex((entry) => entry.id === entryId);
+      const entry = session.activeContext.entries[index];
+      if (!entry) return { entryId, status: "absent" as const };
+      const kind = entry.kind;
+      if (kind.type !== "toolResult" && !(kind.type === "message" && kind.role === "user")) {
+        return { entryId, status: "failed" as const, failure: { kind: "admissionRejected" as const, message: "only user messages and tool results can be replaced" } };
+      }
+      const next: ContextEntryView = {
+        ...entry, text, preview: text.slice(0, 200), textTruncated: false,
+        content: { blobRef: store.putText(text), mime: "text/plain", providerKind: null },
+      };
+      session.activeContext.entries[index] = next;
+      replaced.push(next);
+      return { entryId, status: "replaced" as const };
+    });
+    if (replaced.length > 0) {
+      const baseRevision = session.activeContext.revision++;
+      pushEvent(session, { type: "contextEntriesReplaced", baseRevision, revision: session.activeContext.revision, entries: replaced }, {}, Date.now());
+    }
+    return c.json({ contextRevision: session.activeContext.revision, results });
   });
 
   /// Closing keeps history; `force` cancels active and queued work first.

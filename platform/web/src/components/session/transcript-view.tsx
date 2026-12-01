@@ -1,4 +1,4 @@
-import { useContext, useId, useLayoutEffect, useRef, useState } from "react";
+import { createContext, useContext, useId, useLayoutEffect, useRef, useState } from "react";
 import { BotEventIcon, CancelIcon, InboxIcon, LoadingIcon, ShowLessIcon, ShowMoreIcon, WarningIcon } from "@/icons";
 import { Bubble, BubbleContent } from "@/components/ui/bubble";
 import { Button } from "@/components/ui/button";
@@ -26,6 +26,20 @@ import { revealSlot, useTextReveal } from "./text-reveal";
 /// them; assistant output is plain rendered text, with compact tool and
 /// lifecycle markers.
 
+/// What the page offers for a message no model received: the input its run
+/// recorded goes back into the composer, to be fixed and sent again. Absent
+/// for a caller who may not send and in a closed session; rows deep in
+/// memoized run sections read it here.
+export interface UndeliveredResend {
+  onResend: (runId: string) => void;
+  /// The run whose input is being read back for the composer.
+  loadingRunId?: string | null;
+  /// Why the composer cannot take the message right now.
+  blockedReason?: string;
+}
+
+export const UndeliveredResendContext = createContext<UndeliveredResend | null>(null);
+
 export function TranscriptEntryView({
   entry,
   loadFullText,
@@ -50,6 +64,8 @@ export function TranscriptEntryView({
             media={entry.media}
             author={entry.author}
             sentAtMs={entry.sentAtMs}
+            undelivered={entry.undelivered === true}
+            resendRunId={resendableRunId(entry)}
           />
         </TranscriptEntrance>
       ) : (
@@ -80,6 +96,13 @@ export function TranscriptEntryView({
         </Marker>
       );
   }
+}
+
+/// The run whose recorded input can go back into the composer: a withdrawn
+/// message somebody typed to start a run. The run record does not hold
+/// steering input, and a delivered bot event is not the reader's to resend.
+function resendableRunId(entry: Extract<TranscriptEntry, { kind: "message" }>): string | undefined {
+  return entry.undelivered && !entry.steering && entry.origin !== "event" ? entry.runId : undefined;
 }
 
 /// Assistant text. While it streams it is written out at a steady pace with
@@ -202,6 +225,8 @@ export function UserBand({
   media,
   author,
   sentAtMs,
+  undelivered = false,
+  resendRunId,
 }: {
   text: string;
   /// Application-supplied origin of the input; `event` marks a delivered bot
@@ -216,8 +241,14 @@ export function UserBand({
   author?: TranscriptMessageAuthor;
   /// When the message was accepted, shown in full on hover.
   sentAtMs?: number;
+  /// The provider rejected the request that carried the message, so it is
+  /// shown as what was typed, set apart from the conversation.
+  undelivered?: boolean;
+  /// The run whose recorded input "Edit and resend" puts back in the composer.
+  resendRunId?: string;
 }) {
   const contentId = useId();
+  const resend = useContext(UndeliveredResendContext);
   const viewerId = usePermissionIdentity();
   const contentRef = useRef<HTMLDivElement>(null);
   const [overflowing, setOverflowing] = useState(false);
@@ -244,9 +275,9 @@ export function UserBand({
 
   return (
     <Message>
-      <MessageContent>
+      <MessageContent className={undelivered ? "gap-1" : undefined}>
         <Bubble variant="muted" className="w-full max-w-full" title={sentAtMs !== undefined ? resourceTimestamp(sentAtMs) : undefined}>
-          <BubbleContent className="w-full">
+          <BubbleContent className={cn("w-full", undelivered && "border-dashed border-border bg-transparent! text-muted-foreground")}>
             {otherAuthor && <AuthorLine author={otherAuthor} sentAtMs={sentAtMs} />}
             {senderSessionId && (
               <div className="mb-1.5 text-xs text-muted-foreground [overflow-wrap:anywhere]">
@@ -318,6 +349,28 @@ export function UserBand({
             )}
           </BubbleContent>
         </Bubble>
+        {undelivered && (
+          <div className="flex min-w-0 flex-wrap items-center gap-x-1 gap-y-0.5 px-2 text-xs text-muted-foreground" data-undelivered>
+            <span title="The request that carried this message was rejected, so no model received it. It is not part of the conversation.">
+              Not delivered
+            </span>
+            {resend && resendRunId && (
+              // A disabled button takes no pointer events; the wrapper shows why.
+              <span title={resend.blockedReason ?? "Put this message back in the composer to change it and send it again"}>
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  disabled={Boolean(resend.blockedReason) || Boolean(resend.loadingRunId)}
+                  aria-description={resend.blockedReason}
+                  onClick={() => resend.onResend(resendRunId)}
+                >
+                  {resend.loadingRunId === resendRunId && <LoadingIcon className="animate-spin" aria-hidden="true" />}
+                  Edit and resend
+                </Button>
+              </span>
+            )}
+          </div>
+        )}
       </MessageContent>
     </Message>
   );

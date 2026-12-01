@@ -466,6 +466,7 @@ pub(super) async fn project_entry(
             run_id: id(run_id),
             kind: failure_kind(failure),
             message: reason,
+            entry_ids: Vec::new(),
         },
         ExternalEvent::ConversationLost { reason } => {
             SessionEventKindView::ExternalConversationLost { reason }
@@ -474,6 +475,7 @@ pub(super) async fn project_entry(
             run_id: id(run_id),
             kind: RunFailureKindView::AgentInterrupted,
             message: reason,
+            entry_ids: Vec::new(),
         },
         ExternalEvent::RunCancelled { run_id } => SessionEventKindView::RunCancelled {
             run_id: id(run_id),
@@ -655,6 +657,7 @@ pub fn external_runs(
                     kind: failure_kind(failure),
                     message: reason,
                     message_truncated: false,
+                    entry_ids: Vec::new(),
                 });
             }
             ExternalEvent::RunInterrupted { reason, .. } => {
@@ -663,6 +666,7 @@ pub fn external_runs(
                     kind: RunFailureKindView::AgentInterrupted,
                     message: reason,
                     message_truncated: false,
+                    entry_ids: Vec::new(),
                 });
             }
             ExternalEvent::InteractionRequested {

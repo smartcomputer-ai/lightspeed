@@ -89,7 +89,22 @@ pub struct SteeringBatch {
     pub submission_id: SubmissionId,
     pub input: Vec<ContextEntryInput>,
     pub entry_ids: Vec<ContextEntryId>,
+    /// The first turn whose planned request carried this batch. A planned request
+    /// says nothing about what the provider did with it; `delivered` does.
     pub consumed_by_turn_id: Option<TurnId>,
+    /// A provider accepted a request that carried this batch, as
+    /// [`TurnOutcome::delivers_carried_input`] defines it. A batch first carried by
+    /// a request the provider rejected was never delivered and leaves the context
+    /// before its run ends.
+    #[serde(default = "delivered_before_it_was_recorded")]
+    pub delivered: bool,
+}
+
+/// State written before delivery was recorded cannot say whether a model answered
+/// its input. It reads as delivered, so a run in flight across that change keeps its
+/// input, as the build that wrote the state would have.
+fn delivered_before_it_was_recorded() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,7 +116,15 @@ pub struct ActiveRun {
     pub submission_id: Option<SubmissionId>,
     pub source: RunSource,
     pub input_entry_ids: Vec<ContextEntryId>,
+    /// The first turn whose planned request carried the run's input. A planned
+    /// request says nothing about what the provider did with it; `input_delivered`
+    /// does.
     pub input_consumed_by_turn_id: Option<TurnId>,
+    /// A provider accepted a request that carried the run's input, as
+    /// [`TurnOutcome::delivers_carried_input`] defines it. Kept here and not read
+    /// off `turns`, which loses settled records.
+    #[serde(default = "delivered_before_it_was_recorded")]
+    pub input_delivered: bool,
     pub run_config: RunConfig,
     /// As on [`AcceptedRunEvent`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -298,6 +321,12 @@ pub struct PromiseContextEntries {
 pub struct RunFailure {
     pub kind: RunFailureKind,
     pub message_ref: Option<BlobRef>,
+    /// The context entries a rejected request's failure is about, as the rejected
+    /// turn recorded them. Empty when the runtime attributed none, and for every
+    /// kind but `RequestRejected`. They name entries by id only: an entry may have
+    /// left the active context since, as rejected input does before its run fails.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entry_ids: Vec<ContextEntryId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -396,8 +425,9 @@ pub enum RunFailureKind {
     ContextFailure,
     /// The provider or the path to it failed the generation.
     ModelFailure,
-    /// The provider rejected the request as invalid or too large. The
-    /// failure message is the provider's own text.
+    /// The request was rejected as invalid or too large. The failure message is
+    /// the rejection word for word: the provider's own text, or the runtime's
+    /// when it refused to send what the run brought.
     RequestRejected,
     /// The provider cut the generation off at its output cap.
     OutputTruncated,
@@ -478,8 +508,9 @@ pub fn content_filtered_failure_ref() -> BlobRef {
 /// retried submission is only recognized against these.
 pub const MAX_RETAINED_TERMINAL_RUNS: usize = 256;
 
-/// Steering batches an active run keeps. A batch that has not reached a turn stays
-/// whatever its age.
+/// Steering batches an active run keeps. A batch no model has answered yet stays
+/// whatever its age: it may still be carried for the first time, or withdrawn if
+/// the request carrying it is rejected.
 pub const MAX_RETAINED_STEERING_BATCHES: usize = 64;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -527,6 +558,13 @@ pub fn plan_next(state: &CoreAgentState) -> Result<Vec<CoreAgentEventProposal>, 
             if active_run.status == RunStatus::Cancelling
                 && !has_unstarted_tool_call_turn(active_run)
             {
+                // A cancel can land between a rejection and this pass. The input the
+                // provider refused is withdrawn first all the same.
+                if crate::core::components::context::has_rejected_input_to_withdraw(
+                    state, active_run,
+                ) {
+                    return Ok(Vec::new());
+                }
                 let joins = CoreAgentJoins {
                     run_id: Some(active_run.run_id),
                     ..CoreAgentJoins::default()
@@ -543,9 +581,13 @@ pub fn plan_next(state: &CoreAgentState) -> Result<Vec<CoreAgentEventProposal>, 
             {
                 return Ok(vec![proposal]);
             }
-            // Accepted steering gets written down first, as for any failing run.
+            // Accepted steering gets written down first, as for any failing run, and
+            // rejected input is withdrawn first: that run fails as rejected.
             if entry_guard(state, active_run) == EntryGuard::FailRun
                 && !has_unmaterialized_steering(active_run)
+                && !crate::core::components::context::has_rejected_input_to_withdraw(
+                    state, active_run,
+                )
             {
                 return Ok(vec![CoreAgentEventProposal::new(
                     CoreAgentJoins {
@@ -557,6 +599,7 @@ pub fn plan_next(state: &CoreAgentState) -> Result<Vec<CoreAgentEventProposal>, 
                         failure: RunFailure {
                             kind: RunFailureKind::ContextFailure,
                             message_ref: Some(entry_guard_failure_ref()),
+                            entry_ids: Vec::new(),
                         },
                     }),
                 )]);
@@ -608,6 +651,7 @@ fn turn_limit_failure(state: &CoreAgentState, active_run: &ActiveRun) -> Option<
                 failure: RunFailure {
                     kind: RunFailureKind::LimitExceeded,
                     message_ref: Some(turn_limit_failure_ref()),
+                    entry_ids: Vec::new(),
                 },
             })
         },
@@ -624,6 +668,22 @@ pub(crate) fn has_unconsumed_steering(active_run: &ActiveRun) -> bool {
         .steering
         .iter()
         .any(|steering| steering.consumed_by_turn_id.is_none())
+}
+
+/// A turn of this run just ended with an outcome that
+/// [delivers](TurnOutcome::delivers_carried_input) what its request carried. Every
+/// request renders the whole active context, so that is the run's input and each
+/// steering batch some turn has consumed: consumption is recorded when a request is
+/// planned, and steering is only written to the context between turns.
+pub(crate) fn mark_carried_input_delivered(active_run: &mut ActiveRun) {
+    if active_run.input_consumed_by_turn_id.is_some() {
+        active_run.input_delivered = true;
+    }
+    for steering in &mut active_run.steering {
+        if steering.consumed_by_turn_id.is_some() {
+            steering.delivered = true;
+        }
+    }
 }
 
 /// Steering accepted but not yet in context. Unlike [`has_unconsumed_steering`],
@@ -660,6 +720,7 @@ fn terminal_run_proposal(
                     message_ref: failure_ref
                         .clone()
                         .or_else(|| Some(context_limit_failure_ref())),
+                    entry_ids: Vec::new(),
                 },
             }))
         }
@@ -696,20 +757,26 @@ fn terminal_run_proposal(
                 failure: RunFailure {
                     kind,
                     message_ref: Some(failure_ref.clone().unwrap_or(fallback)),
+                    entry_ids: Vec::new(),
                 },
             }))
         }
-        (TurnStatus::Failed, Some(TurnOutcome::Rejected { failure_ref })) => {
-            Some(CoreAgentEvent::Run(Event::Failed {
-                run_id: active_run.run_id,
-                failure: RunFailure {
-                    kind: RunFailureKind::RequestRejected,
-                    message_ref: failure_ref
-                        .clone()
-                        .or_else(|| Some(crate::llm_runtime_boundary_failure_ref())),
-                },
-            }))
-        }
+        (
+            TurnStatus::Failed,
+            Some(TurnOutcome::Rejected {
+                failure_ref,
+                entry_ids,
+            }),
+        ) => Some(CoreAgentEvent::Run(Event::Failed {
+            run_id: active_run.run_id,
+            failure: RunFailure {
+                kind: RunFailureKind::RequestRejected,
+                message_ref: failure_ref
+                    .clone()
+                    .or_else(|| Some(crate::llm_runtime_boundary_failure_ref())),
+                entry_ids: entry_ids.clone(),
+            },
+        })),
         // Only an active run gets here: a run being cancelled ends as cancelled
         // before this planner looks. So nobody asked for this, and run status alone
         // keeps saying whether someone cancelled.
@@ -719,6 +786,7 @@ fn terminal_run_proposal(
                 failure: RunFailure {
                     kind: RunFailureKind::ModelFailure,
                     message_ref: Some(provider_cancelled_failure_ref()),
+                    entry_ids: Vec::new(),
                 },
             }))
         }
@@ -773,8 +841,13 @@ fn terminal_run_proposal(
     // the next run sees it as history. The context planner runs next and no turn
     // starts in between. Only a cancelled run drops it, which never comes through
     // here: the caller asked for this to stop.
+    //
+    // Input the provider rejected goes the other way for the same reason: the next
+    // run must not inherit a request no provider will take. The context planner
+    // withdraws it first, and this failure is proposed on the pass after.
     if matches!(&kind, Some(CoreAgentEvent::Run(Event::Failed { .. })))
-        && has_unmaterialized_steering(active_run)
+        && (has_unmaterialized_steering(active_run)
+            || crate::core::components::context::has_rejected_input_to_withdraw(state, active_run))
     {
         return Ok(None);
     }
@@ -912,6 +985,7 @@ pub(crate) fn apply_event(
                 notify_on_terminal: queued.notify_on_terminal,
                 input_entry_ids: Vec::new(),
                 input_consumed_by_turn_id: None,
+                input_delivered: false,
                 run_config: queued.run_config,
                 input_limit_tokens: queued.input_limit_tokens,
                 config_revision: queued.config_revision,
@@ -964,6 +1038,7 @@ pub(crate) fn apply_event(
                 input: input.clone(),
                 entry_ids: Vec::new(),
                 consumed_by_turn_id: None,
+                delivered: false,
             });
             state.id_cursors.last_steering_id = steering_id.as_u64();
             Ok(())
@@ -1109,7 +1184,7 @@ pub(crate) fn prune_settled_run_records(run: &mut ActiveRun) {
     run.steering.retain(|steering| {
         let oldest = droppable > 0;
         droppable = droppable.saturating_sub(1);
-        !oldest || steering.consumed_by_turn_id.is_none()
+        !oldest || steering.consumed_by_turn_id.is_none() || !steering.delivered
     });
 }
 

@@ -35,12 +35,26 @@ history reconstructs both the earlier state and the later removal.
 tool result by entry ID. Replacement retains its ID, kind, and position, and
 a tool result remains paired with its call. The operation is refused during
 an active run and reports an outcome for each entry. Redaction through the
-CLI uses this same operation with a placeholder; original events and blobs
-remain retained. See [Repair rejected context](../using-lightspeed/cli.md#repair-rejected-context).
+CLI and the web session chat's **Repair** use this same operation with a
+placeholder; original events and blobs remain retained. See [Repair rejected context](../using-lightspeed/cli.md#repair-rejected-context).
+
+A rejected request withdraws the user input it was the first to carry: the run's input
+and any steering first sent with it. Whether the provider rejected the request or
+Lightspeed refused it before calling the provider, those entries leave the active
+context with a `contextEntriesRemoved` event whose reason is `inputRejected`, joined to
+the run and the rejected turn, and the run then fails as `requestRejected`. The event
+log and the run record keep the input. Input a model already answered stays, and
+steering no request has carried yet is written for the next run. Other failures leave
+the context unchanged. The failure's `entryIds` name the entries the rejection is about
+when the provider's error or Lightspeed's own refusal identifies them; those entries
+may already have been withdrawn.
 
 Provider adapters can also transform media for a particular request without
 changing active entries. Image normalization sends a bounded copy; request
-media budgeting replaces older items with handle-bearing omission notes.
+media budgeting replaces older items with handle-bearing omission notes. On a
+route known to accept text only, images and PDFs that the current run did not
+bring are replaced with the same kind of note, and media the current run brought
+is refused before any provider call.
 Stored references, previews, and downloads still identify the originals.
 [Tool media](../using-lightspeed/tools-and-mcp.md#see-images-and-documents-from-tools)
 describes those limits.

@@ -381,6 +381,7 @@ impl MatrixScriptedLlm {
             turn_id: request.turn_id,
             status: LlmGenerationStatus::Succeeded,
             failure_ref: None,
+            rejected_entry_ids: Vec::new(),
             context_entries: vec![ContextEntryInput {
                 kind: ContextEntryKind::ToolCall {
                     call_id: call_id.clone(),
@@ -432,6 +433,7 @@ impl MatrixScriptedLlm {
             turn_id: request.turn_id,
             status: LlmGenerationStatus::Succeeded,
             failure_ref: None,
+            rejected_entry_ids: Vec::new(),
             context_entries: vec![ContextEntryInput {
                 kind: ContextEntryKind::Message {
                     role: ContextMessageRole::Assistant,
@@ -1995,6 +1997,7 @@ impl RuntimeMcpScriptedLlm {
             turn_id: request.turn_id,
             status: LlmGenerationStatus::Succeeded,
             failure_ref: None,
+            rejected_entry_ids: Vec::new(),
             context_entries: vec![ContextEntryInput {
                 kind: ContextEntryKind::ToolCall {
                     call_id: call_id.clone(),
@@ -2045,6 +2048,7 @@ impl RuntimeMcpScriptedLlm {
             turn_id: request.turn_id,
             status: LlmGenerationStatus::Succeeded,
             failure_ref: None,
+            rejected_entry_ids: Vec::new(),
             context_entries: vec![ContextEntryInput {
                 kind: ContextEntryKind::Message {
                     role: ContextMessageRole::Assistant,
@@ -2113,6 +2117,7 @@ impl CoreAgentLlm for ApprovalScriptedLlm {
                 turn_id: request.turn_id,
                 status: LlmGenerationStatus::Succeeded,
                 failure_ref: None,
+                rejected_entry_ids: Vec::new(),
                 context_entries: vec![ContextEntryInput {
                     kind: ContextEntryKind::Message {
                         role: ContextMessageRole::Assistant,
@@ -2169,6 +2174,7 @@ impl CoreAgentLlm for ApprovalScriptedLlm {
             turn_id: request.turn_id,
             status: LlmGenerationStatus::Succeeded,
             failure_ref: None,
+            rejected_entry_ids: Vec::new(),
             context_entries: vec![ContextEntryInput {
                 kind: ContextEntryKind::ProviderOpaque,
                 content: harness::ContentRef {
@@ -2987,6 +2993,7 @@ impl MixedBatchScriptedLlm {
             turn_id: request.turn_id,
             status: LlmGenerationStatus::Succeeded,
             failure_ref: None,
+            rejected_entry_ids: Vec::new(),
             context_entries,
             facts: LlmGenerationFacts {
                 duration_ms: None,
@@ -3015,6 +3022,7 @@ impl MixedBatchScriptedLlm {
             turn_id: request.turn_id,
             status: LlmGenerationStatus::Succeeded,
             failure_ref: None,
+            rejected_entry_ids: Vec::new(),
             context_entries: vec![ContextEntryInput {
                 kind: ContextEntryKind::Message {
                     role: ContextMessageRole::Assistant,

@@ -704,12 +704,15 @@ async fn failed_generation_result_from_error(
     request: LlmGenerationRequest,
     error: CoreAgentIoError,
 ) -> Result<LlmGenerationResult, harness::storage::BlobStoreError> {
-    // Mirrors the hosted activity: a rejection keeps the provider's message
-    // word for word.
+    // Mirrors the hosted activity: a rejection keeps its message word for word
+    // and the entries it is about.
     let context_limit = matches!(error, CoreAgentIoError::ContextLimit { .. });
-    let (status, text) = match error {
-        CoreAgentIoError::Rejected { message } | CoreAgentIoError::ContextLimit { message } => {
-            (LlmGenerationStatus::Rejected, message)
+    let (status, text, rejected_entry_ids) = match error {
+        CoreAgentIoError::Rejected { message, entry_ids } => {
+            (LlmGenerationStatus::Rejected, message, entry_ids)
+        }
+        CoreAgentIoError::ContextLimit { message } => {
+            (LlmGenerationStatus::Rejected, message, Vec::new())
         }
         error => (
             LlmGenerationStatus::Failed,
@@ -717,6 +720,7 @@ async fn failed_generation_result_from_error(
                 "core agent LLM generation failed\nrun_id={}\nturn_id={}\nerror={error}\n",
                 request.run_id, request.turn_id
             ),
+            Vec::new(),
         ),
     };
     let failure_ref = write_error_blob(blobs, text).await?;
@@ -725,6 +729,7 @@ async fn failed_generation_result_from_error(
         turn_id: request.turn_id,
         status,
         failure_ref: Some(failure_ref),
+        rejected_entry_ids,
         context_entries: Vec::new(),
         facts: LlmGenerationFacts {
             duration_ms: None,
@@ -871,6 +876,9 @@ mod tests {
     struct FailCompactionLlm;
 
     const REJECTION: &str = "messages.3.content.1.image.source.base64: image exceeds 2000 pixels";
+    /// The entry the runtime attributes the rejection to. Any id will do: the
+    /// harness stores what it is handed.
+    const REJECTED_ENTRY: u64 = 41;
 
     struct RejectingLlm;
 
@@ -882,6 +890,7 @@ mod tests {
         ) -> Result<LlmGenerationResult, CoreAgentIoError> {
             Err(CoreAgentIoError::Rejected {
                 message: REJECTION.to_owned(),
+                entry_ids: vec![harness::ContextEntryId::new(REJECTED_ENTRY)],
             })
         }
     }
@@ -1060,6 +1069,7 @@ mod tests {
                     turn_id: request.turn_id,
                     status: LlmGenerationStatus::Succeeded,
                     failure_ref: None,
+                    rejected_entry_ids: Vec::new(),
                     context_entries: Vec::new(),
                     facts: LlmGenerationFacts {
                         duration_ms: None,
@@ -1116,6 +1126,7 @@ mod tests {
                     turn_id: request.turn_id,
                     status: LlmGenerationStatus::Succeeded,
                     failure_ref: None,
+                    rejected_entry_ids: Vec::new(),
                     context_entries: Vec::new(),
                     facts: LlmGenerationFacts {
                         duration_ms: None,
@@ -1159,6 +1170,7 @@ mod tests {
             turn_id: request.turn_id,
             status: LlmGenerationStatus::Succeeded,
             failure_ref: None,
+            rejected_entry_ids: Vec::new(),
             context_entries: vec![ContextEntryInput {
                 kind: ContextEntryKind::Message {
                     role: ContextMessageRole::Assistant,
@@ -2437,6 +2449,19 @@ mod tests {
             .await
             .expect("read message");
         assert_eq!(message, REJECTION.as_bytes());
+        assert_eq!(
+            failure.entry_ids,
+            [harness::ContextEntryId::new(REJECTED_ENTRY)]
+        );
+        // The provider never took the input, so the next run does not send it again.
+        assert!(
+            driven
+                .state
+                .context
+                .entries
+                .iter()
+                .all(|entry| !matches!(entry.source, harness::ContextEntrySource::RunInput { .. }))
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

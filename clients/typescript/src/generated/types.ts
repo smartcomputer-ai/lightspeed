@@ -752,7 +752,7 @@ export type ToolCallDisplayGroup =
 /**
  * Why entries left the active context.
  */
-export type ContextRemovalReason = "providerCompacted";
+export type ContextRemovalReason = "providerCompacted" | "inputRejected";
 export type ContextRemoveStatus = "removed" | "absent" | "failed";
 export type ContextReplaceStatus = ("replaced" | "failed") | "unchanged" | "absent";
 /**
@@ -1486,6 +1486,14 @@ export type SessionEventKindView =
       type: "runCompleted";
     }
   | {
+      /**
+       * Context entries the rejection is about, when the provider or
+       * Lightspeed could tell. They may no longer be in the active context:
+       * input the rejected request carried for the first time is withdrawn.
+       * Omitted when none could be attributed, and for every kind but
+       * `requestRejected`.
+       */
+      entryIds?: string[];
       kind: RunFailureKindView;
       message: string;
       runId: string;
@@ -5424,9 +5432,18 @@ export interface RunSummaryView {
 }
 /**
  * Why a run failed. `kind` is the harness's classification; `message` is free text
- * for display, and the provider's own message for `requestRejected`.
+ * for display, and for `requestRejected` the rejection word for word: the
+ * provider's own message, or Lightspeed's when it refused to send what the run
+ * brought.
  */
 export interface RunFailureView {
+  /**
+   * Context entries the rejection is about, when the provider or Lightspeed
+   * could tell. They may no longer be in the active context: input the
+   * rejected request carried for the first time is withdrawn. Omitted when
+   * none could be attributed, and for every kind but `requestRejected`.
+   */
+  entryIds?: string[];
   kind: RunFailureKindView;
   message: string;
   messageTruncated?: boolean;

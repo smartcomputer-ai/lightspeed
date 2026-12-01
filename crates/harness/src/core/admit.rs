@@ -940,6 +940,7 @@ fn fail_run_proposals(
             failure: crate::RunFailure {
                 kind: crate::RunFailureKind::Internal,
                 message_ref: Some(message_ref),
+                entry_ids: Vec::new(),
             },
         }),
     ));

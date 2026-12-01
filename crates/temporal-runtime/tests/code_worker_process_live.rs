@@ -86,6 +86,7 @@ impl CoreAgentLlm for CodeCallLlm {
             turn_id: request.turn_id,
             status: LlmGenerationStatus::Succeeded,
             failure_ref: None,
+            rejected_entry_ids: Vec::new(),
             context_entries: vec![ContextEntryInput {
                 kind: if completed {
                     ContextEntryKind::Message {

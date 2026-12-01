@@ -31,6 +31,17 @@ pub enum LlmAdapterError {
     #[error("invalid provider request: {message}")]
     InvalidProviderRequest { message: String },
 
+    /// Input the current run brought that the request's route cannot carry,
+    /// decided here before any provider call. Resending fails the same way,
+    /// so it ends the run like a provider's own rejection. `message` is what
+    /// the user reads as the run failure, word for word; `entry_ids` are the
+    /// context entries it is about.
+    #[error("{message}")]
+    InputRejected {
+        entry_ids: Vec<ContextEntryId>,
+        message: String,
+    },
+
     /// A response the provider sent that could not be read, such as a tool
     /// name or call id outside the harness grammar. The generation was already
     /// served, so an adapter ends it as a failed result with its usage intact.
@@ -67,11 +78,15 @@ pub enum LlmAdapterError {
 
     /// A provider client call failed. The typed client error is retained so
     /// the runtime can preserve its retry disposition instead of flattening
-    /// classification into a string.
+    /// classification into a string. When the provider rejected the request
+    /// and its message cites a request position, `rejected_entry_ids` are the
+    /// context entries the adapter lowered at that position; empty for every
+    /// other failure and for a rejection that cites none.
     #[error("provider call failed: {source}")]
     Provider {
         #[source]
         source: Box<llm_clients::LlmApiError>,
+        rejected_entry_ids: Vec<ContextEntryId>,
     },
 }
 
@@ -88,6 +103,7 @@ impl From<llm_clients::LlmApiError> for LlmAdapterError {
     fn from(error: llm_clients::LlmApiError) -> Self {
         Self::Provider {
             source: Box::new(error),
+            rejected_entry_ids: Vec::new(),
         }
     }
 }

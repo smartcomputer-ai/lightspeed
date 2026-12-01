@@ -711,7 +711,7 @@ async fn openai_completions_runtime_live_invalid_model_is_terminal_provider_erro
         .expect_err("invalid model must fail");
 
     match error {
-        LlmAdapterError::Provider { source } => assert!(!source.retryable()),
+        LlmAdapterError::Provider { source, .. } => assert!(!source.retryable()),
         other => panic!("expected provider error, got {other:?}"),
     }
 }

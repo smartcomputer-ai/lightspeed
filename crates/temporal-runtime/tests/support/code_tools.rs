@@ -132,6 +132,7 @@ impl CoreAgentLlm for OuterCallLlm {
             turn_id: request.turn_id,
             status: LlmGenerationStatus::Succeeded,
             failure_ref: None,
+            rejected_entry_ids: Vec::new(),
             context_entries: vec![ContextEntryInput {
                 kind,
                 content: harness::ContentRef::text(reference),

@@ -148,12 +148,16 @@ pub(super) async fn failed_generation_result_from_error(
     request: LlmGenerationRequest,
     error: CoreAgentIoError,
 ) -> Result<LlmGenerationResult, BlobStoreError> {
-    // A rejection keeps the provider's message word for word: it is what the
-    // run failure shows, and the operator's starting point for a repair.
+    // A rejection keeps its message word for word, and the entries it is about:
+    // they are what the run failure shows, and the operator's starting point
+    // for a repair. A context-limit refusal is about the whole request.
     let context_limit = matches!(error, CoreAgentIoError::ContextLimit { .. });
-    let (status, text) = match error {
-        CoreAgentIoError::Rejected { message } | CoreAgentIoError::ContextLimit { message } => {
-            (LlmGenerationStatus::Rejected, message)
+    let (status, text, rejected_entry_ids) = match error {
+        CoreAgentIoError::Rejected { message, entry_ids } => {
+            (LlmGenerationStatus::Rejected, message, entry_ids)
+        }
+        CoreAgentIoError::ContextLimit { message } => {
+            (LlmGenerationStatus::Rejected, message, Vec::new())
         }
         error => (
             LlmGenerationStatus::Failed,
@@ -161,6 +165,7 @@ pub(super) async fn failed_generation_result_from_error(
                 "core agent LLM generation failed\nrun_id={}\nturn_id={}\nerror={error}\n",
                 request.run_id, request.turn_id
             ),
+            Vec::new(),
         ),
     };
     let failure_ref = write_error_blob(blobs, text).await?;
@@ -169,6 +174,7 @@ pub(super) async fn failed_generation_result_from_error(
         turn_id: request.turn_id,
         status,
         failure_ref: Some(failure_ref),
+        rejected_entry_ids,
         context_entries: Vec::new(),
         facts: LlmGenerationFacts {
             duration_ms: None,
@@ -387,5 +393,96 @@ mod tests {
             message: "connection refused".to_owned(),
         });
         assert!(!failure.is_non_retryable());
+    }
+
+    fn generation_request() -> LlmGenerationRequest {
+        let model = harness::ModelSelection {
+            api_kind: harness::ProviderApiKind::AnthropicMessages,
+            provider_id: "anthropic".to_owned(),
+            model: "model".to_owned(),
+        };
+        LlmGenerationRequest {
+            session_id: SessionId::new("session"),
+            run_id: harness::RunId::new(3),
+            turn_id: harness::TurnId::new(8),
+            request: harness::LlmRequest {
+                code_mode: None,
+                request_fingerprint: "sha256:test".to_owned(),
+                context: harness::ContextSnapshot {
+                    api_kind: model.api_kind.clone(),
+                    context_revision: 0,
+                    entries: Vec::new(),
+                    token_estimate: None,
+                },
+                model,
+                tools: Vec::new(),
+                tool_choice: None,
+                output_limit: None,
+                reasoning_effort: None,
+                parallel_tool_use: None,
+                processing_tier: None,
+                compaction: None,
+                params: None,
+            },
+        }
+    }
+
+    /// The activity result is all the workflow gets of a rejection: the message
+    /// word for word and the entries the adapter attributed it to.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_rejection_becomes_a_rejected_result_with_its_message_and_entries() {
+        let blobs = harness::storage::InMemoryBlobStore::new();
+        let message = "messages.3.content.1.image.source.base64: image exceeds 5 MB maximum";
+        let entry_ids = vec![
+            harness::ContextEntryId::new(11),
+            harness::ContextEntryId::new(12),
+        ];
+        let result = failed_generation_result_from_error(
+            &blobs,
+            generation_request(),
+            CoreAgentIoError::Rejected {
+                message: message.to_owned(),
+                entry_ids: entry_ids.clone(),
+            },
+        )
+        .await
+        .expect("the failure is stored");
+
+        assert_eq!(result.status, LlmGenerationStatus::Rejected);
+        assert_eq!(result.facts.finish, LlmFinish::Failed);
+        assert_eq!(result.rejected_entry_ids, entry_ids);
+        let stored = blobs
+            .read_bytes(&result.failure_ref.expect("failure text"))
+            .await
+            .expect("failure blob");
+        assert_eq!(stored, message.as_bytes());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_context_limit_and_a_plain_failure_name_no_entries() {
+        let blobs = harness::storage::InMemoryBlobStore::new();
+        for (error, status, finish) in [
+            (
+                CoreAgentIoError::ContextLimit {
+                    message: "prompt is too long".to_owned(),
+                },
+                LlmGenerationStatus::Rejected,
+                LlmFinish::ContextLimit,
+            ),
+            (
+                CoreAgentIoError::Failed {
+                    message: "boom".to_owned(),
+                },
+                LlmGenerationStatus::Failed,
+                LlmFinish::Failed,
+            ),
+        ] {
+            let result = failed_generation_result_from_error(&blobs, generation_request(), error)
+                .await
+                .expect("the failure is stored");
+            assert_eq!(result.status, status);
+            assert_eq!(result.facts.finish, finish);
+            assert!(result.rejected_entry_ids.is_empty());
+        }
     }
 }

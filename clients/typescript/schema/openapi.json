@@ -4210,6 +4210,11 @@
             "const": "providerCompacted",
             "description": "A compaction the provider ran replaced them.",
             "type": "string"
+          },
+          {
+            "const": "inputRejected",
+            "description": "The request that first carried them was rejected, by the provider or by\nLightspeed before any provider call, so they were never delivered and\nwere withdrawn. These are entries of user input: a\nrun's own input or a steering message, as each entry's `source` said when\nit was applied. The event's `joins` name the run and the rejected turn,\nand the run ends right after, normally as failed with `requestRejected`.\nThe run record and the event history keep the input; later runs no\nlonger send it.",
+            "type": "string"
           }
         ]
       },
@@ -11594,7 +11599,7 @@
           },
           {
             "const": "requestRejected",
-            "description": "The provider rejected the request as invalid or larger than the model\naccepts. `message` is the provider's own text, unchanged; resending the\nsame context fails the same way.",
+            "description": "The request was rejected as invalid or larger than the model accepts.\n`message` is the rejection word for word: the provider's own text, or\nLightspeed's when it refused to send what the run brought, as when a\ntext-only model is sent an image. The failure's `entryIds` name the\ncontext entries it is about, when that could be told. Resending the same\ncontext fails the same way.",
             "type": "string"
           },
           {
@@ -11626,8 +11631,15 @@
       },
       "RunFailureView": {
         "additionalProperties": false,
-        "description": "Why a run failed. `kind` is the harness's classification; `message` is free text\nfor display, and the provider's own message for `requestRejected`.",
+        "description": "Why a run failed. `kind` is the harness's classification; `message` is free text\nfor display, and for `requestRejected` the rejection word for word: the\nprovider's own message, or Lightspeed's when it refused to send what the run\nbrought.",
         "properties": {
+          "entryIds": {
+            "description": "Context entries the rejection is about, when the provider or Lightspeed\ncould tell. They may no longer be in the active context: input the\nrejected request carried for the first time is withdrawn. Omitted when\nnone could be attributed, and for every kind but `requestRejected`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "kind": {
             "$ref": "#/components/schemas/RunFailureKindView"
           },
@@ -13541,8 +13553,15 @@
           },
           {
             "additionalProperties": false,
-            "description": "The run ended in failure. `kind` is the harness's classification;\n`message` is free text for display, and the provider's own message for\n`requestRejected`.",
+            "description": "The run ended in failure. `kind` is the harness's classification;\n`message` is free text for display, and for `requestRejected` the\nrejection word for word: the provider's own message, or Lightspeed's when\nit refused to send what the run brought.",
             "properties": {
+              "entryIds": {
+                "description": "Context entries the rejection is about, when the provider or\nLightspeed could tell. They may no longer be in the active context:\ninput the rejected request carried for the first time is withdrawn.\nOmitted when none could be attributed, and for every kind but\n`requestRejected`.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "kind": {
                 "$ref": "#/components/schemas/RunFailureKindView"
               },
@@ -17363,7 +17382,7 @@
           },
           {
             "const": "rejected",
-            "description": "The provider rejected the request instead of serving it.",
+            "description": "The request was rejected instead of served, by the provider or by\nLightspeed before any provider call.",
             "type": "string"
           }
         ]

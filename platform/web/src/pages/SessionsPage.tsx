@@ -1,6 +1,7 @@
 import { useWatchConnected } from "@/lib/universe-watch";
 import { DeleteSessionDialog } from "@/components/session/delete-session-dialog";
 import { useSessionCompaction } from "@/lib/sessions/compaction";
+import { useRepairOffer } from "@/lib/sessions/context-repair";
 import { useDictationAvailability } from "@/lib/use-dictation";
 import { ShareSessionDialog, useCanShareSession, useSessionOwner } from "@/components/session/sharing";
 import { EnvironmentAgentForm, type EnvironmentAgentSelection } from "@/components/session/environment-agent-form";
@@ -89,7 +90,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { sessionDraftKey } from "@/lib/sessions/draft";
-import { SessionComposer, type ComposerMessage, type ComposerMode } from "@/components/session/composer";
+import { SessionComposer, type ComposerHandle, type ComposerMessage, type ComposerMode } from "@/components/session/composer";
 import { activeEnvironmentItems, sessionResourceItems, useSessionResources } from "@/components/session/session-resources";
 import { openEnvironmentsQuery } from "@/lib/environments";
 import { hasLineage, SESSION_META, sessionMetaItems, sessionName, useSessionLineage } from "@/components/session/session-meta";
@@ -103,7 +104,9 @@ import {
   QueuedRunsBar,
   SystemChips,
   TranscriptEntryView,
+  UndeliveredResendContext,
   type QueuedRunItem,
+  type UndeliveredResend,
 } from "@/components/session/transcript-view";
 import { RunSectionView } from "@/components/session/run-section";
 import {
@@ -116,6 +119,7 @@ import {
 } from "@/components/session/interaction-cards";
 import { questionKey } from "@/lib/sessions/transcript";
 import type { TranscriptSection } from "@/lib/sessions/run-sections";
+import { ContextRepairCard } from "@/components/session/context-repair";
 import { TranscriptMotionProvider } from "@/components/session/transcript-motion";
 import { TranscriptLinksContext, type TranscriptLinks } from "@/components/session/tool-trace";
 import { projectSubmissions, submissionReducer, type LocalSubmission } from "@/lib/sessions/submissions";
@@ -134,7 +138,7 @@ import {
 import type { SentAttachment } from "@/lib/composer-attachments";
 import type { InteractionAction, InteractionView, RunView } from "@lightspeed-ai/sdk";
 import { postUntilAccepted } from "@/lib/sessions/held-request";
-import { queuedMessage, queuedRecoverySubmissionId, readQueuedRecovery, steeringWasNotSubmitted, storeQueuedRecovery, type QueuedMessageRecovery } from "@/lib/sessions/queued-message";
+import { queuedMessage, queuedRecoverySubmissionId, readQueuedRecovery, steeringWasNotSubmitted, storeQueuedRecovery, undeliveredMessage, type QueuedMessageRecovery } from "@/lib/sessions/queued-message";
 import { useSessionConfigEditorOptions } from "@/lib/sessions/editor-options";
 import { externalAgentSettingsIdle } from "@/lib/sessions/external-agent-settings";
 import { controlledSessionBotId, controlledSessionOwnerLabel } from "@/lib/sessions/lifecycle-controller";
@@ -1704,6 +1708,15 @@ export function SessionDetail({
       })),
   ];
   const closed = session.data?.lifecycleStatus === "closed";
+  const repair = useRepairOffer({
+    universeId,
+    sessionId,
+    canControl,
+    closed,
+    busy: runActive || queuedItems.length > 0 || Boolean(sessionActiveRun),
+    runs: sessionRuns,
+    entries: session.data?.activeContext?.entries,
+  });
   const integration = session.data?.integration;
   const controlled = session.data?.lifecycleControlled === true;
   const managerLabel = controlledSessionOwnerLabel(integration);
@@ -1776,6 +1789,9 @@ export function SessionDetail({
   // manager's ingress; resets when the operator navigates away.
   const controlledGate = controlled && !embedded;
   const [directInput, setDirectInput] = useState(false);
+  // Who may not send here: a reader, anyone once the session is closed, and
+  // an operator who has not switched a controlled session to direct input.
+  const sendingOff = !canControl || closed || (controlledGate && !directInput);
   const queueSteerTarget = useRef<string | null>(null);
   queueSteerTarget.current = canSteer && canStop && !closed && (!controlledGate || directInput) ? steerTargetRunId : null;
   useEffect(() => {
@@ -2029,6 +2045,40 @@ export function SessionDetail({
       void session.refetch();
     }
   };
+
+  /// "Edit and resend" on a message no model received: its run's recorded
+  /// input goes back into the composer. A composer that holds a draft keeps
+  /// it; the action is disabled while it does, and says so if a draft
+  /// appeared while the input was being read.
+  const composer = useRef<ComposerHandle>(null);
+  const [composerHoldsDraft, setComposerHoldsDraft] = useState(false);
+  const [refillingRunId, setRefillingRunId] = useState<string | null>(null);
+  const refilling = useRef(false);
+  const editUndelivered = async (runId: string) => {
+    if (refilling.current) return;
+    refilling.current = true;
+    setRefillingRunId(runId);
+    setSendError(null);
+    try {
+      const run = await api<RunView>("GET", `/api/ui/universes/${universeId}/sessions/${sessionId}/runs/${runId}`);
+      const message = await undeliveredMessage(run, loadFullText);
+      if (currentScope.current !== submissionScope) return;
+      if (!composer.current?.refill(message)) setSendError(COMPOSER_HOLDS_DRAFT);
+    } catch (error) {
+      if (currentScope.current === submissionScope) setSendError(error instanceof Error ? error.message : String(error));
+    } finally {
+      refilling.current = false;
+      if (currentScope.current === submissionScope) setRefillingRunId(null);
+    }
+  };
+  const editUndeliveredRef = useRef(editUndelivered);
+  editUndeliveredRef.current = editUndelivered;
+  const onResend = useCallback((runId: string) => void editUndeliveredRef.current(runId), []);
+  const undeliveredResend = useMemo<UndeliveredResend | null>(() => sendingOff ? null : {
+    onResend,
+    loadingRunId: refillingRunId,
+    ...(composerHoldsDraft ? { blockedReason: COMPOSER_HOLDS_DRAFT } : {}),
+  }, [sendingOff, onResend, refillingRunId, composerHoldsDraft]);
 
   const recoverQueuedMessage = (recovery: QueuedMessageRecovery) => {
     storeQueuedRecovery(recovery.scope, recovery.id, recovery);
@@ -2347,6 +2397,7 @@ export function SessionDetail({
       )}
       <TranscriptLinksContext.Provider value={transcriptLinks}>
       <InteractionResponseContext.Provider value={responder}>
+      <UndeliveredResendContext.Provider value={undeliveredResend}>
       <MessageScrollerProvider key={`${universeId}/${sessionId}`} autoScroll defaultScrollPosition="end">
         <TranscriptMotionProvider sections={displaySections} ready={tail.phase === "live"} historyRevision={tail.historyRevision}>
         <MessageScroller className="min-h-0 flex-1">
@@ -2384,6 +2435,17 @@ export function SessionDetail({
                   )}
                 </MessageScrollerItem>
               ))}
+              {repair && (
+                <MessageScrollerItem messageId={`context-repair-${repair.run.id}`}>
+                  <ContextRepairCard
+                    key={repair.run.id}
+                    universeId={universeId}
+                    sessionId={sessionId}
+                    run={repair.run}
+                    targets={repair.targets}
+                  />
+                </MessageScrollerItem>
+              )}
               {[...notices, ...submissionView.notices].map((notice) => (
                 <MessageScrollerItem key={notice.id} messageId={notice.id}>
                   <TranscriptEntryView
@@ -2422,6 +2484,7 @@ export function SessionDetail({
         />
         </TranscriptMotionProvider>
       </MessageScrollerProvider>
+      </UndeliveredResendContext.Provider>
       </InteractionResponseContext.Provider>
       </TranscriptLinksContext.Provider>
       {!closed && (
@@ -2443,7 +2506,7 @@ export function SessionDetail({
             </details>
             <div className="flex gap-2">
               <Button size="xs" variant="outline"
-                disabled={item.sending || !canControl || closed || (controlledGate && !directInput)}
+                disabled={item.sending || sendingOff}
                 onClick={() => void requeueRecovered(item.id, item.message)}>Queue again</Button>
               <Button size="xs" variant="ghost" disabled={item.sending}
                 onClick={() => dismissRecoveredMessage(item.scope, item.id)}>Dismiss</Button>
@@ -2452,6 +2515,8 @@ export function SessionDetail({
         </div>
       ))}
       <SessionComposer
+        ref={composer}
+        onDraftChange={setComposerHoldsDraft}
         dictation={{ ...dictation, settingsHref: `/u/${handle}/models` }}
         key={sessionDraftKey(universeId, sessionId)}
         draftKey={sessionDraftKey(universeId, sessionId)}
@@ -2460,7 +2525,7 @@ export function SessionDetail({
         steeringUnavailableReason={supportsSteering ? undefined : "This agent hasn’t advertised support for steering an active run."}
         stopping={stopping}
         canStop={canStop && !closed}
-        disabled={!canControl || closed || (controlledGate && !directInput)}
+        disabled={sendingOff}
         disabledReason={!canControl
           ? "You have read-only access to this session."
           : controlledGate && !directInput
@@ -2519,6 +2584,9 @@ export function SessionDetail({
     </>
   );
 }
+
+/// Why "Edit and resend" is unavailable while the composer holds a draft.
+const COMPOSER_HOLDS_DRAFT = "Send or clear the message in the composer first.";
 
 /// The attachment fields the message routes accept.
 function wireAttachment({ blobRef, mime, kind, name }: SentAttachment) {

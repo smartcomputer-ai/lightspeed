@@ -332,6 +332,7 @@ async fn summaries_match_memory_and_replay_and_preserve_nonvisible_revision() {
                 failure: RunFailure {
                     kind: RunFailureKind::ModelFailure,
                     message_ref: None,
+                    entry_ids: Vec::new(),
                 },
             }),
         ),

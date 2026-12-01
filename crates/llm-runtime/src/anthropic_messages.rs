@@ -45,8 +45,9 @@ use crate::{
     },
     provider_keys::{ModelProviderResolver, NoStoredModelProviders, resolve_model_provider},
     result::{
-        LlmGenerationExecution, RequestPositions, debug_dump_request, fail_on_invalid_response,
-        log_request_rejection, partial_output_entries, store_debug_dumps, truncation_failure_text,
+        LlmGenerationExecution, PositionForm, RequestPositions, cited_positions,
+        debug_dump_request, entries_at_positions, fail_on_invalid_response, log_request_rejection,
+        partial_output_entries, store_debug_dumps, truncation_failure_text,
     },
     secrets::{REDACTED_SECRET_PLACEHOLDER, SecretResolver, UnconfiguredSecretResolver},
 };
@@ -164,12 +165,26 @@ impl AnthropicMessagesLlmAdapter {
         }
     }
 
-    async fn log_rejection(&self, request: &LlmGenerationRequest, message: &str) {
+    /// The context entries at the `messages` position a rejection cites, logged
+    /// beside where every entry was lowered. Empty when it cites none.
+    async fn rejected_entries(
+        &self,
+        request: &LlmGenerationRequest,
+        rejection: &llm_clients::ProviderHttpError,
+    ) -> Vec<harness::ContextEntryId> {
         match materialize_messages_tracked(self.blobs.as_ref(), &message_entries(&request.request))
             .await
         {
-            Ok((_, positions)) => log_request_rejection(request, "messages", &positions, message),
-            Err(error) => tracing::warn!(%error, "could not map a rejected Anthropic request"),
+            Ok((_, positions)) => {
+                let cited =
+                    entries_at_positions(&positions, &rejected_message_positions(rejection));
+                log_request_rejection(request, "messages", &positions, &cited, &rejection.message);
+                cited
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not map a rejected Anthropic request");
+                Vec::new()
+            }
         }
     }
 
@@ -303,10 +318,14 @@ impl LlmGenerationAdapter for AnthropicMessagesLlmAdapter {
             let response = match response {
                 Ok(response) => response,
                 Err(error) => {
-                    if let Some(rejection) = error.request_rejection() {
-                        self.log_rejection(&request, &rejection.message).await;
-                    }
-                    return Err(error.into());
+                    let rejected_entry_ids = match error.request_rejection() {
+                        Some(rejection) => self.rejected_entries(&request, rejection).await,
+                        None => Vec::new(),
+                    };
+                    return Err(LlmAdapterError::Provider {
+                        source: Box::new(error),
+                        rejected_entry_ids,
+                    });
                 }
             };
             log_input_transformations(&request, &response.raw_json);
@@ -913,7 +932,9 @@ async fn materialize_messages_tracked(
 ) -> LlmAdapterResult<(Vec<am::MessageParam>, RequestPositions)> {
     let mut messages: Vec<am::MessageParam> = Vec::new();
     let mut positions = RequestPositions::with_capacity(entries.len());
-    let mut media = crate::media::RequestMedia::prepare(blobs, entries).await?;
+    let mut media =
+        crate::media::RequestMedia::prepare(blobs, entries, crate::media::MediaRoute::Native)
+            .await?;
     for entry in entries {
         if is_raw_input_message(entry) {
             let (role, blocks) = materialize_input_message(blobs, entry).await?;
@@ -943,6 +964,14 @@ async fn materialize_messages_tracked(
         positions.push((entry.entry_id, messages.len().saturating_sub(1)));
     }
     Ok((messages, positions))
+}
+
+/// The `messages` indexes an Anthropic rejection cites. Anthropic names the
+/// offending field as a dotted path into the request,
+/// `messages.3.content.1.image.source.base64: image exceeds 5 MB`, and the
+/// index counts the `messages` array alone: the system prompt travels beside it.
+fn rejected_message_positions(rejection: &llm_clients::ProviderHttpError) -> Vec<usize> {
+    cited_positions(&rejection.message, "messages", &[PositionForm::Dotted])
 }
 
 /// Entries the request lowers into `messages`; instructions become the
@@ -1560,6 +1589,7 @@ pub async fn result_from_response(
         turn_id: request.turn_id,
         status,
         failure_ref,
+        rejected_entry_ids: Vec::new(),
         context_entries,
         facts: LlmGenerationFacts {
             duration_ms: None,
@@ -1675,6 +1705,7 @@ async fn refused_generation_result(
         turn_id: request.turn_id,
         status: LlmGenerationStatus::Failed,
         failure_ref: Some(failure_ref),
+        rejected_entry_ids: Vec::new(),
         context_entries: Vec::new(),
         facts: LlmGenerationFacts {
             duration_ms: None,
@@ -5619,5 +5650,64 @@ mod tests {
             .find_map(|block| block["text"].as_str())
             .expect("first block");
         assert!(first_text.contains("omitted"), "{first_text}");
+    }
+
+    #[test]
+    fn a_rejection_cites_the_message_its_dotted_path_names() {
+        for (message, expected) in [
+            (
+                "messages.3.content.1.image.source.base64: image dimensions exceed max allowed \
+                 size for many-image requests: 2000 pixels",
+                3,
+            ),
+            (
+                "messages.0.content.2.image.source.base64.data: At least one of the image \
+                 dimensions exceed max allowed size: 8000 pixels",
+                0,
+            ),
+            (
+                "messages.5: `tool_use` ids were found without `tool_result` blocks immediately \
+                 after: toolu_01A09q90qw90lq917835lq9. Each `tool_use` block must have a \
+                 corresponding `tool_result` block in the next message.",
+                5,
+            ),
+            (
+                "messages.12.content.0: unexpected `tool_use_id` found in `tool_result` blocks: \
+                 toolu_01A09q90qw90lq917835lq9. Each `tool_result` block must have a \
+                 corresponding `tool_use` block in the previous message.",
+                12,
+            ),
+            ("messages.1.content.0.text.text: Field required", 1),
+        ] {
+            let rejection = crate::result::request_rejection_for_tests(message, None);
+            assert_eq!(
+                rejected_message_positions(&rejection),
+                [expected],
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rejection_that_names_no_message_cites_none() {
+        for message in [
+            "messages: text content blocks must be non-empty",
+            "messages: at least one message is required",
+            "Could not process image",
+            "A maximum of 100 PDF pages may be provided.",
+            "tools.0.custom.input_schema: JSON schema is invalid. It must match JSON Schema \
+             draft 2020-12 (https://json-schema.org/draft/2020-12).",
+            "Thinking may not be enabled when tool_choice forces tool use.",
+            "max_tokens: 400000 > 128000, which is the maximum allowed number of output tokens",
+            // Not a form this API writes.
+            "Invalid 'messages[3].content'",
+            "the 3 messages before it",
+        ] {
+            let rejection = crate::result::request_rejection_for_tests(message, None);
+            assert!(
+                rejected_message_positions(&rejection).is_empty(),
+                "{message}"
+            );
+        }
     }
 }

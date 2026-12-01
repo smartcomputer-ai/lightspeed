@@ -385,6 +385,120 @@ describe("queued message steering", () => {
   });
 });
 
+describe("a message no model received", () => {
+  const base = "/api/ui/universes/universe/sessions/session";
+  const question = "What does this chart show?";
+  const image = { blobRef: `sha256:${"c".repeat(64)}`, mime: "image/png", kind: "image", name: "chart.png" };
+  const rejected = { id: "run_1", status: "failed", source: { type: "input", items: [
+    { type: "media", ...image }, { type: "text", text: question },
+  ] } };
+  const event = (seq: number, kind: Record<string, unknown>) =>
+    ({ cursor: { seq }, observedAtMs: seq, joins: {}, sessionId: "session", kind }) as unknown as SessionEvent;
+  const source = (inputIndex: number) => ({ type: "runInput", runId: "run_1", inputIndex });
+
+  function prepare() {
+    transcript = applyEvents(emptyTranscript(), [
+      event(1, { type: "runAccepted", runId: "run_1", source: { type: "input", entries: [] } }),
+      event(2, { type: "runStarted", runId: "run_1" }),
+      event(3, { type: "contextEntriesApplied", baseRevision: 0, revision: 1, entries: [
+        { id: "item_1", kind: { type: "message", role: "user" }, preview: "[image: chart.png]", source: source(0),
+          content: { blobRef: image.blobRef, mime: "image/png", mediaHandle: "media:cccccccccccc" } },
+        { id: "item_2", kind: { type: "message", role: "user" }, text: question, source: source(1),
+          content: { blobRef: "sha256:02", mime: "text/plain" } },
+      ] }),
+      event(4, { type: "turnGenerationCompleted", runId: "run_1", turnId: "turn_1", status: "rejected" }),
+      event(5, { type: "contextEntriesRemoved", baseRevision: 1, revision: 2, entryIds: ["item_1", "item_2"], reason: "inputRejected" }),
+      event(6, { type: "runFailed", runId: "run_1", kind: "requestRejected",
+        message: "deepseek-v4-flash accepts text only, so the attached image/png was not sent" }),
+    ]);
+    mocks.api.mockImplementation(async (method) => method === "GET" ? rejected : { run: { id: "run_2", status: "running" } });
+  }
+  const resend = () => [...container.querySelectorAll("button")].find((button) => button.textContent === "Edit and resend");
+  const chips = () => container.querySelector('[aria-label="Attachments"]');
+
+  it.each<Pathway>(["session", "bot-main", "bot-other"])("goes back into the composer to be changed and sent again in %s", async (pathway) => {
+    prepare();
+    await show(pathway);
+    const transcriptText = container.querySelector('[data-testid="transcript"]')!.textContent!;
+    expect(transcriptText).toContain("Not delivered");
+    // The failure row says why, once.
+    expect(transcriptText.split("accepts text only").length).toBe(2);
+    await act(async () => resend()!.click());
+    expect(mocks.api.mock.calls).toEqual([["GET", `${base}/runs/run_1`]]);
+    expect(input().value).toBe(question);
+    expect(document.activeElement).toBe(input());
+    expect(chips()!.textContent).toContain("chart.png");
+    // The composer now holds the message, so it cannot be put there twice.
+    expect(resend()!.disabled).toBe(true);
+
+    await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Remove chart.png"]')!.click());
+    await enter();
+    expect(mocks.api).toHaveBeenLastCalledWith("POST", `${base}/messages`, { text: question, submissionId: expect.any(String) });
+    expect(input().value).toBe("");
+    expect(resend()!.disabled).toBe(false);
+  });
+
+  it("can be sent again unchanged, attachments included", async () => {
+    prepare();
+    await show("session");
+    await act(async () => resend()!.click());
+    await enter();
+    expect(mocks.api).toHaveBeenLastCalledWith("POST", `${base}/messages`, {
+      text: question, submissionId: expect.any(String), attachments: [image],
+    });
+  });
+
+  it("leaves a draft in the composer alone and says why the action is off", async () => {
+    prepare();
+    await show("session");
+    await type("Half a thought");
+    expect(resend()!.disabled).toBe(true);
+    expect(resend()!.parentElement!.title).toBe("Send or clear the message in the composer first.");
+    await act(async () => resend()!.click());
+    expect(mocks.api).not.toHaveBeenCalled();
+    expect(input().value).toBe("Half a thought");
+    await type("");
+    expect(resend()!.disabled).toBe(false);
+  });
+
+  it("keeps a draft typed while the message was being read back", async () => {
+    prepare();
+    let answer!: (run: unknown) => void;
+    mocks.api.mockReturnValue(new Promise((resolve) => { answer = resolve; }));
+    await show("session");
+    await act(async () => resend()!.click());
+    await type("Typed meanwhile");
+    await act(async () => answer(rejected));
+    expect(input().value).toBe("Typed meanwhile");
+    expect(chips()).toBeNull();
+    expect(container.querySelector("[role=alert]")?.textContent).toContain("Send or clear the message in the composer first.");
+  });
+
+  it("reports a message that could not be read back", async () => {
+    prepare();
+    mocks.api.mockRejectedValue(new Error("Run unavailable"));
+    await show("session");
+    await act(async () => resend()!.click());
+    expect(input().value).toBe("");
+    expect(container.querySelector("[role=alert]")?.textContent).toContain("Run unavailable");
+    expect(resend()!.disabled).toBe(false);
+  });
+
+  it.each([
+    ["a reader", () => { mocks.permissions.delete("controlSession"); }],
+    ["a closed session", () => { mocks.session = { id: "session", lifecycleStatus: "closed", retention: { rootSessionId: "session" } } as SessionView; }],
+    ["a controlled session without direct input", () => {
+      mocks.session = { id: "session", lifecycleControlled: true, lifecycleStatus: "open" } as SessionView;
+    }],
+  ])("stays marked without the action for %s", async (_label, restrict) => {
+    prepare();
+    restrict();
+    await show("session");
+    expect(container.querySelector("[data-undelivered]")!.textContent).toBe("Not delivered");
+    expect(resend()).toBeUndefined();
+  });
+});
+
 afterEach(async () => {
   await act(async () => root.unmount());
   container.remove();

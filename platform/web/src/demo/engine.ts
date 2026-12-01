@@ -6,6 +6,7 @@ import type {
   ContextEntryView,
   ContextMessageRoleView,
   ContextEntrySourceView,
+  ContextRemovalReason,
   EventJoinsView,
   InteractionAction,
   InteractionValue,
@@ -513,11 +514,24 @@ export function startRun(
       });
       return;
     }
-    applyEntries(
-      session,
-      inputEntries(store, input.text, input.media ?? [], { type: "runInput", inputIndex: 0, runId: run.id }, input.origin),
-      joins,
-    );
+    const entries = inputEntries(store, input.text, input.media ?? [], { type: "runInput", inputIndex: 0, runId: run.id }, input.origin);
+    applyEntries(session, entries, joins);
+    const refusal = textOnlyRefusal(session, input.media ?? []);
+    if (refusal) {
+      // The request never leaves: the run fails a moment after it starts.
+      const turnId = `${run.id}-turn-1`;
+      schedule(session, run, [
+        { delayMs: 0, apply: (at) => requestGeneration(session, run, turnId, at) },
+        {
+          delayMs: 600,
+          apply: (at) => {
+            rejectInput(session, run, turnId, entries.map((entry) => entry.id), refusal, at);
+            input.onFinished?.(run);
+          },
+        },
+      ], () => undefined);
+      return;
+    }
     const respond = session.responder ?? universe.responder;
     const context = { store, universe, session, turn: session.turns };
     const turn =
@@ -532,6 +546,45 @@ export function startRun(
     begin();
   }
   return run;
+}
+
+/// Providers whose models the demo treats as text only.
+const TEXT_ONLY_PROVIDERS: ReadonlySet<string> = new Set(["deepseek"]);
+
+/// Why a text-only model's adapter refuses this input, in the runtime's
+/// words, or null when it can be sent. Text documents reach the model as
+/// text; images and PDFs cannot.
+function textOnlyRefusal(session: SessionRecord, media: readonly MessageAttachment[]): string | null {
+  const model = modelOf(session.view.config);
+  if (!model || !TEXT_ONLY_PROVIDERS.has(model.providerId)) return null;
+  const refused = media.find((attachment) => attachment.kind === "image" || attachment.mime === "application/pdf");
+  return refused ? `${model.model} accepts text only, so the attached ${refused.mime} was not sent` : null;
+}
+
+function requestGeneration(session: SessionRecord, run: RunView, turnId: string, at: number): void {
+  const joins = { runId: run.id, turnId };
+  pushEvent(session, { type: "turnStarted", runId: run.id, turnId }, joins, at);
+  pushEvent(session, { type: "turnPlanned", runId: run.id, turnId }, joins, at);
+  pushEvent(session, { type: "turnGenerationRequested", runId: run.id, turnId }, joins, at);
+}
+
+/// The provider rejected the request that first carried this input: the
+/// turn ends rejected, the input leaves the active context, and the run
+/// fails. The event log and the run record keep what was sent, and the
+/// session goes on without it.
+function rejectInput(
+  session: SessionRecord,
+  run: RunView,
+  turnId: string,
+  entryIds: string[],
+  message: string,
+  at: number,
+): void {
+  const joins = { runId: run.id, turnId };
+  pushEvent(session, { type: "turnGenerationCompleted", runId: run.id, turnId, status: "rejected" }, joins, at);
+  pushEvent(session, { type: "turnCompleted", turnId }, joins, at);
+  removeEntries(session, entryIds, "inputRejected", joins, at);
+  finishRun(session, run, "failed", at, { kind: "requestRejected", message, entryIds });
 }
 
 /// Consumes admitted steering as extra turns, then completes the run.
@@ -750,12 +803,22 @@ function expireBlockingInteractions(session: SessionRecord, run: RunView, at: nu
   }
 }
 
+/// Why a demo run failed, with the context entries a rejection is about.
+type DemoFailure = { kind: RunFailureKindView; message: string; entryIds?: string[] };
+
+function failedEvent(runId: string, failure: DemoFailure) {
+  return {
+    type: "runFailed" as const, runId, kind: failure.kind, message: failure.message,
+    ...(failure.entryIds?.length ? { entryIds: failure.entryIds } : {}),
+  };
+}
+
 export function finishRun(
   session: SessionRecord,
   run: RunView,
   status: "completed" | "cancelled" | "failed",
   at = Date.now(),
-  failure: { kind: RunFailureKindView; message: string } = { kind: "internal", message: "demo run failed" },
+  failure: DemoFailure = { kind: "internal", message: "demo run failed" },
 ): void {
   for (const timer of session.timers) clearTimeout(timer);
   session.timers.clear();
@@ -771,12 +834,8 @@ export function finishRun(
   } else if (status === "cancelled") {
     pushEvent(session, { type: "runCancelled", runId: run.id }, joins, at);
   } else {
-    pushEvent(
-      session,
-      { type: "runFailed", runId: run.id, kind: failure.kind, message: failure.message },
-      joins,
-      at,
-    );
+    run.failure = failure;
+    pushEvent(session, failedEvent(run.id, failure), joins, at);
   }
   session.view.activity = "idle";
   const next = session.queue.shift();
@@ -1177,8 +1236,9 @@ export interface ScriptedRun {
   by?: string;
   /// Steering admitted after the 1-based step; it lands before the next one.
   steer?: { afterStep: number; text: string };
-  /// The run fails after its last step with this message.
-  failure?: string;
+  /// The run fails after its last step with this message, or as this kind;
+  /// `aboutLastTools` attributes it to the last step's tool results.
+  failure?: string | { kind: RunFailureKindView; message: string; aboutLastTools?: boolean };
 }
 
 function entryChars(entries: ContextEntryView[]): number {
@@ -1227,13 +1287,24 @@ function nativeCompactionEntry(store: DemoStore, session: SessionRecord, summary
 }
 
 function removeCompactedEntries(session: SessionRecord, entryIds: string[], joins: EventJoinsView, at: number): void {
+  removeEntries(session, entryIds, "providerCompacted", joins, at);
+}
+
+/// Takes entries out of the active context and records why.
+function removeEntries(
+  session: SessionRecord,
+  entryIds: string[],
+  reason: ContextRemovalReason,
+  joins: EventJoinsView,
+  at: number,
+): void {
   const covered = new Set(entryIds);
   const baseRevision = session.activeContext.revision++;
   session.activeContext.entries = session.activeContext.entries.filter((entry) => !covered.has(entry.id));
   refreshDemoCompactionView(session);
   pushEvent(session, {
     type: "contextEntriesRemoved", baseRevision, revision: session.activeContext.revision,
-    entryIds, reason: "providerCompacted",
+    entryIds, reason,
   }, joins, at);
 }
 
@@ -1345,6 +1416,7 @@ export function appendScriptedRun(store: DemoStore, session: SessionRecord, scri
   };
 
   let turn = 0;
+  let lastToolResults: string[] = [];
   script.steps.forEach((step, index) => {
     const tools = step.tools ?? [];
     if (step.compaction?.mode === "standalone") {
@@ -1402,6 +1474,7 @@ export function appendScriptedRun(store: DemoStore, session: SessionRecord, scri
         results.push(contextToolResult(store.nextId("entry"), call.callId, tool.output, tool.isError ?? false));
       });
       applyEntries(session, results, joins({ toolBatchId: batchId }), clock);
+      lastToolResults = results.map((entry) => entry.id);
       pushEvent(
         session,
         { type: "toolBatchCompleted", runId: run.id, turnId, batchId },
@@ -1455,17 +1528,65 @@ export function appendScriptedRun(store: DemoStore, session: SessionRecord, scri
   clock += 400;
   run.finishedAtMs = clock;
   if (script.failure) {
+    const { aboutLastTools, ...failure } = typeof script.failure === "string"
+      ? { kind: "internal" as const, message: script.failure } : script.failure;
     run.status = "failed";
-    pushEvent(
-      session,
-      { type: "runFailed", runId: run.id, kind: "internal", message: script.failure },
-      runJoins,
-      clock,
-    );
+    run.failure = aboutLastTools ? { ...failure, entryIds: lastToolResults } : failure;
+    pushEvent(session, failedEvent(run.id, run.failure), runJoins, clock);
   } else {
     run.status = "completed";
     completeRunOutput(session, run, clock);
   }
+  return run;
+}
+
+export interface RejectedRun {
+  /// When the user message arrived (ms since epoch).
+  at: number;
+  user: string;
+  /// Attachments sent with it, admitted before the text.
+  media?: MessageAttachment[];
+  /// The provider's rejection, or Lightspeed's own when it refuses to send.
+  message: string;
+  /// The member who sent it; the demo user by default.
+  by?: string;
+}
+
+/// Appends a run whose first request was rejected, as history: the input
+/// is applied, the turn ends rejected, the input is withdrawn from the
+/// active context, and the run fails as `requestRejected`.
+export function appendRejectedRun(store: DemoStore, session: SessionRecord, script: RejectedRun): RunView {
+  const media = script.media ?? [];
+  const origin = inputOrigin(script.user);
+  const run: DemoRun = {
+    id: store.nextId("run"),
+    status: "running",
+    acceptedAtMs: script.at,
+    source: {
+      type: "input",
+      items: [
+        ...media.map((attachment) => ({ type: "media" as const, ...attachment })),
+        ...(script.user.trim() ? [{ type: "text" as const, text: script.user }] : []),
+      ],
+      preview: script.user,
+      previewTruncated: false,
+    },
+    startedAtMs: script.at,
+  };
+  session.view.runs = [...(session.view.runs ?? []), run];
+  session.runs.set(run.id, run);
+  const joins: EventJoinsView = { runId: run.id };
+  pushEvent(session, {
+    type: "runAccepted", runId: run.id, source: inputSource(store, script.user, origin),
+    requestedBy: historyRequester(store, origin, script.by),
+  }, joins, script.at);
+  pushEvent(session, { type: "runStarted", runId: run.id }, joins, script.at);
+  session.turns += 1;
+  const entries = inputEntries(store, script.user, media, { type: "runInput", inputIndex: 0, runId: run.id }, origin);
+  applyEntries(session, entries, joins, script.at);
+  const turnId = `${run.id}-turn-1`;
+  requestGeneration(session, run, turnId, script.at + 300);
+  rejectInput(session, run, turnId, entries.map((entry) => entry.id), script.message, script.at + 900);
   return run;
 }
 
