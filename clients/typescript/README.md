@@ -281,8 +281,12 @@ Pass a browser `File` or a disk-backed Node `Blob` to `client.uploadFile(file)`.
 It hashes bounded slices, checks which parts exist, retries transient part
 failures, and returns the verified `{ blobRef, bytes }`. Repeating the call
 reuses completed parts. Options include `partBytes` (default 256 MiB),
-`signal` and `onProgress(phase, bytes)`. The workspace UI runs the helper in
-a worker and supplies a browser transport for byte-level send progress.
+`signal` and `onProgress(phase, bytes)`. With `uploadWhileHashing: true`,
+the client can send one batch while hashing the next. It checks for each
+part before sending it. If the complete file is already stored but its parts
+have expired, this mode can resend earlier parts before learning the final
+digest. The workspace UI enables this option in its worker and reports
+byte-level send progress.
 When a compose can take longer than your Node fetch transport's header
 timeout, supply a `fetch` implementation configured to wait for the response.
 

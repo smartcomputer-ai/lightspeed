@@ -1,6 +1,6 @@
 use super::*;
 use api::{BlobComposeParams, MAX_BLOB_COMPOSE_PARTS};
-use harness::storage::{BlobSource, MAX_BLOB_RANGE_BYTES};
+use harness::storage::BlobSource;
 use sha2::{Digest as _, Sha256};
 
 pub(super) async fn put_blobs(
@@ -50,7 +50,7 @@ pub(super) async fn has_blobs(
     Ok(BlobHasResponse { blobs })
 }
 /// Join part blobs into `params.blob_ref` through the store's verified
-/// streaming write. Parts are read in bounded ranges, so nothing is held whole.
+/// streaming write. Each part streams through one reader with bounded memory.
 pub(super) async fn compose_blob(
     store: &dyn BlobStore,
     params: BlobComposeParams,
@@ -112,6 +112,7 @@ pub(super) async fn compose_blob(
     let mut source = ComposeSource {
         store,
         parts,
+        reader: None,
         index: 0,
         offset: 0,
         digest: Sha256::new(),
@@ -134,6 +135,7 @@ pub(super) async fn compose_blob(
 struct ComposeSource<'a> {
     store: &'a dyn BlobStore,
     parts: Vec<(BlobRef, u64)>,
+    reader: Option<Box<dyn BlobSource + 'a>>,
     index: usize,
     offset: u64,
     digest: Sha256,
@@ -143,18 +145,25 @@ struct ComposeSource<'a> {
 impl BlobSource for ComposeSource<'_> {
     async fn read_chunk(&mut self, max_bytes: usize) -> Result<Vec<u8>, BlobStoreError> {
         while let Some((part, length)) = self.parts.get(self.index) {
-            if self.offset == *length {
-                self.index += 1;
-                self.offset = 0;
-                continue;
-            }
-            let count =
-                (*length - self.offset).min(max_bytes.min(MAX_BLOB_RANGE_BYTES) as u64) as usize;
-            let chunk = self.store.read_blob_range(part, self.offset, count).await?;
-            if chunk.len() != count {
+            let reader = match &mut self.reader {
+                Some(reader) => reader,
+                None => self.reader.insert(self.store.open_blob(part).await?),
+            };
+            let chunk = reader.read_chunk(max_bytes).await?;
+            let count = chunk.len();
+            if count > max_bytes
+                || count as u64 > length - self.offset
+                || (count == 0 && self.offset != *length)
+            {
                 return Err(BlobStoreError::Store {
                     message: format!("part {part} changed length while composing"),
                 });
+            }
+            if count == 0 {
+                self.reader = None;
+                self.index += 1;
+                self.offset = 0;
+                continue;
             }
             self.offset += count as u64;
             self.digest.update(&chunk);

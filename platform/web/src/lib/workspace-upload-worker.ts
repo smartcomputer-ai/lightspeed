@@ -25,6 +25,10 @@ function sendBlob(url: string, init: RequestInit, progress: (sent: number) => vo
         status: xhr.status, headers: { "content-type": xhr.getResponseHeader("content-type") ?? "" },
       }));
     };
+    const abort = () => xhr.abort();
+    init.signal?.throwIfAborted();
+    init.signal?.addEventListener("abort", abort, { once: true });
+    xhr.onloadend = () => init.signal?.removeEventListener("abort", abort);
     xhr.send(init.body as Blob);
   });
 }
@@ -45,6 +49,7 @@ self.onmessage = async ({ data }: MessageEvent<{ universeId: string; entries: Up
       let lastPhase: FileUploadPhase | undefined;
       let lastUpdate = 0;
       const result = await client.uploadFile(item.file, {
+        uploadWhileHashing: true,
         onProgress(phase, bytes) {
           const now = performance.now();
           if (phase === lastPhase && (phase === "hashing" || (now - lastUpdate < 100 && bytes < item.file.size))) return;

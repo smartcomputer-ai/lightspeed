@@ -36,7 +36,8 @@ default. Operators can set lower limits with
 `LIGHTSPEED_PLATFORM_WORKSPACE_UPLOAD_MAX_ENTRIES` (see the
 [environment-variable reference](../reference/environment-variables.md#platform-backend)).
 The browser hashes the files in a worker and sends missing content in parts
-of up to 256 MiB. The progress panel shows the current file and transfer
+of up to 256 MiB. For large files it can send one part while reading the
+next. The progress panel shows the current file and transfer
 phase. Cancel before publishing to leave the workspace at its previous
 revision. Select the same files again to reuse parts already stored in the
 universe. Later edits to the local files require another upload.

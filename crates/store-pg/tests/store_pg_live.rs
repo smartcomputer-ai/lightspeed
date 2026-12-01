@@ -1484,6 +1484,18 @@ async fn pg_live_streamed_blobs_verify_ranges_reuse_and_reject_corruption() {
                 bytes[offset.min(size)..(offset + 256 * 1024).min(size)]
             );
         }
+        let mut reader = store.open_blob(&expected).await.unwrap();
+        let mut offset = 0;
+        loop {
+            let chunk = reader.read_chunk(33 * 1024).await.unwrap();
+            if chunk.is_empty() {
+                break;
+            }
+            assert!(chunk.len() <= 33 * 1024);
+            assert_eq!(chunk, bytes[offset..offset + chunk.len()]);
+            offset += chunk.len();
+        }
+        assert_eq!(offset, size);
         assert_eq!(store.read_bytes(&expected).await.unwrap(), bytes);
 
         age_all_blobs(&store, 1_000).await;

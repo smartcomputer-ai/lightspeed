@@ -160,9 +160,52 @@ pub trait BlobSource: Send {
 /// refuse larger ranges, so callers moving bigger chunks read several ranges.
 pub const MAX_BLOB_RANGE_BYTES: usize = 1024 * 1024;
 
+struct RangedBlobSource<'a, S: ?Sized> {
+    store: &'a S,
+    blob_ref: BlobRef,
+    offset: u64,
+}
+
+#[async_trait]
+impl<S: BlobStore + ?Sized> BlobSource for RangedBlobSource<'_, S> {
+    async fn read_chunk(&mut self, max_bytes: usize) -> Result<Vec<u8>, BlobStoreError> {
+        let bytes = self
+            .store
+            .read_blob_range(
+                &self.blob_ref,
+                self.offset,
+                max_bytes.min(MAX_BLOB_RANGE_BYTES),
+            )
+            .await?;
+        self.offset += bytes.len() as u64;
+        Ok(bytes)
+    }
+}
+
+/// Sequential fallback for stores that expose bounded range reads.
+pub fn ranged_blob_source<S: BlobStore + ?Sized>(
+    store: &S,
+    blob_ref: BlobRef,
+) -> Box<dyn BlobSource + '_> {
+    Box::new(RangedBlobSource {
+        store,
+        blob_ref,
+        offset: 0,
+    })
+}
+
 #[async_trait]
 pub trait BlobStore: Send + Sync {
     async fn put_bytes(&self, bytes: Vec<u8>) -> Result<BlobRef, BlobStoreError>;
+
+    /// Open a sequential reader. Object stores can keep one response body open
+    /// while the consumer pulls small chunks with backpressure.
+    async fn open_blob(
+        &self,
+        blob_ref: &BlobRef,
+    ) -> Result<Box<dyn BlobSource + '_>, BlobStoreError> {
+        Ok(ranged_blob_source(self, blob_ref.clone()))
+    }
 
     /// Bounded range access for transfer, at most [`MAX_BLOB_RANGE_BYTES`] per call. Ranges
     /// are verified by the receiving whole-file hasher. The fallback deliberately rejects
@@ -303,6 +346,13 @@ where
 {
     async fn put_bytes(&self, bytes: Vec<u8>) -> Result<BlobRef, BlobStoreError> {
         self.as_ref().put_bytes(bytes).await
+    }
+
+    async fn open_blob(
+        &self,
+        blob_ref: &BlobRef,
+    ) -> Result<Box<dyn BlobSource + '_>, BlobStoreError> {
+        self.as_ref().open_blob(blob_ref).await
     }
 
     async fn read_blob_range(

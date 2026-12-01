@@ -1,7 +1,9 @@
 use async_trait::async_trait;
+use bytes::Bytes;
+use futures_util::{TryStreamExt, stream::BoxStream};
 use harness::{
     BlobRef,
-    storage::{BlobEdge, BlobGraphStore, BlobInfo, BlobStore, BlobStoreError},
+    storage::{BlobEdge, BlobGraphStore, BlobInfo, BlobSource, BlobStore, BlobStoreError},
 };
 use sqlx::Row;
 
@@ -267,6 +269,32 @@ impl PgStore {
     }
 }
 
+struct ObjectBlobSource {
+    key: String,
+    stream: BoxStream<'static, object_store::Result<Bytes>>,
+    pending: Bytes,
+}
+
+#[async_trait]
+impl BlobSource for ObjectBlobSource {
+    async fn read_chunk(&mut self, max_bytes: usize) -> Result<Vec<u8>, BlobStoreError> {
+        while self.pending.is_empty() {
+            let Some(bytes) =
+                self.stream.try_next().await.map_err(|e| {
+                    crate::shared::object_store_error("read blob stream", &self.key, e)
+                })?
+            else {
+                return Ok(Vec::new());
+            };
+            self.pending = bytes;
+        }
+        Ok(self
+            .pending
+            .split_to(max_bytes.min(self.pending.len()))
+            .to_vec())
+    }
+}
+
 #[async_trait]
 impl BlobStore for PgStore {
     async fn put_bytes(&self, bytes: Vec<u8>) -> Result<BlobRef, BlobStoreError> {
@@ -283,6 +311,46 @@ impl BlobStore for PgStore {
 
     async fn retain_blob(&self, blob_ref: &BlobRef) -> Result<(), BlobStoreError> {
         self.touch_blob_refs(std::slice::from_ref(blob_ref)).await
+    }
+
+    async fn open_blob(
+        &self,
+        blob_ref: &BlobRef,
+    ) -> Result<Box<dyn BlobSource + '_>, BlobStoreError> {
+        use object_store::ObjectStoreExt;
+        let key: Option<String> = sqlx::query_scalar(
+            "SELECT object_key FROM cas_blobs WHERE universe_id=$1 AND digest=$2",
+        )
+        .bind(self.config.universe_id)
+        .bind(sha256_hex(blob_ref)?)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| blob_sql_error("locate blob stream", e))?
+        .ok_or_else(|| BlobStoreError::NotFound {
+            blob_ref: blob_ref.clone(),
+        })?;
+        let Some(key) = key else {
+            // Legacy deployments may have large inline rows. Slice these in SQL.
+            return Ok(harness::storage::blobs::ranged_blob_source(
+                self,
+                blob_ref.clone(),
+            ));
+        };
+        let store = self
+            .object_store
+            .as_ref()
+            .ok_or_else(|| BlobStoreError::Store {
+                message: "object store unavailable".into(),
+            })?;
+        let object = store
+            .get(&object_store::path::Path::from(key.as_str()))
+            .await
+            .map_err(|e| crate::shared::object_store_error("open blob stream", &key, e))?;
+        Ok(Box::new(ObjectBlobSource {
+            key,
+            stream: object.into_stream(),
+            pending: Bytes::new(),
+        }))
     }
 
     async fn read_blob_range(
