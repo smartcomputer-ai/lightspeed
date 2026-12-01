@@ -1575,14 +1575,14 @@ Creates a model or GitHub credential source. Plaintext API keys/private keys are
 
 **Declare a credential provider**
 
-Makes the provider of this id exist with this configuration and credential. Repeating it changes nothing. A missing provider is created; one that differs is rewritten in place after the new settings validate, atomically, and its old credential deleted. Sessions and environment variables referencing the id keep working.
+Makes the provider of this id exist with this configuration and, if given, this credential; one left out is kept, removed only by clearCredential. A missing provider is created, a model API key provider possibly without its key; one that differs is rewritten in place after the new settings validate, atomically. Repeating it changes nothing.
 
 - HTTP: `PUT /api/v1/universes/{universe}/credentials/providers/{providerId}`
 - Success: `200`
 - Transfer: `json`
 - Query: none
 - Path input fields: `providerId` → `providerId`
-- Request body: JSON object: `config`, `credential`, `displayName`, `dryRun`
+- Request body: JSON object: `clearCredential`, `config`, `credential`, `displayName`, `dryRun`
 - Access: `{"action":"configureResource","kind":"universe"}`
 - Group: `credentials`
 - Role: `operator`

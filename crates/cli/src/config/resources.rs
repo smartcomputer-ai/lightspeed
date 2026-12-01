@@ -466,6 +466,13 @@ impl Resource for Providers {
         false
     }
     fn normalize(&self, entry: Value) -> Result<Value> {
+        // A document states what a provider is, never an action on its
+        // stored credential: leaving `credentialFrom` out keeps the key.
+        if entry.get("clearCredential").is_some() {
+            bail!(
+                "unknown field `clearCredential`; a document never removes a provider's credential, leaving `credentialFrom` out keeps it"
+            );
+        }
         let typed = strict::<api::CredentialProviderPutParams>(entry)?;
         let mut entry = without(typed, &["credential", "dryRun"]);
         normalize_request_headers(
@@ -478,7 +485,7 @@ impl Resource for Providers {
         schema_of::<api::CredentialProviderPutParams>(generator)
     }
     fn undeclared_fields(&self) -> &'static [&'static str] {
-        &["dryRun"]
+        &["dryRun", "clearCredential"]
     }
     fn adopt(&self, entry: &mut Value, live: &Value) {
         // A GitHub App without a base URL gets the public one.
@@ -1345,6 +1352,22 @@ mod tests {
                 .to_string();
             assert!(error.contains(&name.to_ascii_lowercase()), "{error}");
             assert!(!error.contains("sk-plain"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_provider_entry_cannot_remove_the_stored_credential() {
+        // Even `false`: the field is the API's action, not a setting.
+        for clear in [true, false] {
+            let error = Providers
+                .normalize(json!({
+                    "providerId": "model:openai",
+                    "config": { "type": "modelApiKey" },
+                    "clearCredential": clear,
+                }))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("`clearCredential`"), "{error}");
         }
     }
 

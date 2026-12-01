@@ -269,7 +269,7 @@ OPERATION_INFO = {
     'credentials/flows/start': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Start an OAuth authorization flow', 'description': 'Creates a short-lived PKCE flow carrying the immutable grant exposure choice and returns a browser authorization URL containing one-time state. Treat the URL as sensitive and poll credentials/flows/read for completion.', 'streaming': False, 'notifications': []},
     'credentials/flows/read': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Read OAuth flow status', 'description': "Polls a flow's pending/completed/failed/expired state and returns the resulting grant id when authorization succeeds; no token value is exposed.", 'streaming': False, 'notifications': []},
     'credentials/providers/create': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Register a credential provider', 'description': 'Creates a model or GitHub credential source. Plaintext API keys/private keys are encrypted on receipt and later represented only by configuration plus hasCredential.', 'streaming': False, 'notifications': []},
-    'credentials/providers/put': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Declare a credential provider', 'description': 'Makes the provider of this id exist with this configuration and credential. Repeating it changes nothing. A missing provider is created; one that differs is rewritten in place after the new settings validate, atomically, and its old credential deleted. Sessions and environment variables referencing the id keep working.', 'streaming': False, 'notifications': []},
+    'credentials/providers/put': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Declare a credential provider', 'description': 'Makes the provider of this id exist with this configuration and, if given, this credential; one left out is kept, removed only by clearCredential. A missing provider is created, a model API key provider possibly without its key; one that differs is rewritten in place after the new settings validate, atomically. Repeating it changes nothing.', 'streaming': False, 'notifications': []},
     'credentials/providers/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read credential provider metadata', 'description': 'Returns provider kind, non-secret configuration, credential-presence state, and status; stored credentials are never returned.', 'streaming': False, 'notifications': []},
     'credentials/providers/list': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'List credential providers', 'description': 'Lists non-secret model/GitHub provider registrations for the universe.', 'streaming': False, 'notifications': []},
     'credentials/providers/delete': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Delete a credential provider', 'description': 'Deletes the provider registration and its directly stored credential; separately stored grants remain independent records.', 'streaming': False, 'notifications': []},
@@ -2561,20 +2561,27 @@ class GeneratedClient:
             params['providerId'] = provider_id
         return cast(Api.CredentialProviderCreateResponse, await self._invoke('credentials/providers/create', params, headers))
 
-    async def put_credential_provider(self, provider_id: str, *, config: Api.CredentialProviderConfigInput, credential: str | None | Unset = UNSET, display_name: str | None | Unset = UNSET, dry_run: bool | Unset = UNSET, headers: HeadersInput | None = None) -> Api.CredentialProviderPutResponse:
+    async def put_credential_provider(self, provider_id: str, *, clear_credential: bool | Unset = UNSET, config: Api.CredentialProviderConfigInput, credential: str | None | Unset = UNSET, display_name: str | None | Unset = UNSET, dry_run: bool | Unset = UNSET, headers: HeadersInput | None = None) -> Api.CredentialProviderPutResponse:
         """Declare a credential provider
 
-        Makes the provider of this id exist with this configuration and credential. Repeating it
-        changes nothing. A missing provider is created; one that differs is rewritten in place after
-        the new settings validate, atomically, and its old credential deleted. Sessions and
-        environment variables referencing the id keep working.
+        Makes the provider of this id exist with this configuration and, if given, this credential;
+        one left out is kept, removed only by clearCredential. A missing provider is created, a
+        model API key provider possibly without its key; one that differs is rewritten in place
+        after the new settings validate, atomically. Repeating it changes nothing.
 
         Args:
-            credential: The provider's credential, for the kinds that take one. Absent leaves the
-                provider without a credential.
+            clear_credential: Remove the stored credential, leaving a `modelApiKey` provider without
+                its API key until one is set again. Only for the kinds that take a credential, and
+                refused for a GitHub App, which needs its private key. Excludes `credential`.
+            credential: The provider's credential (a model API key, or a GitHub App's private key
+                PEM): set, or replaced when the stored one differs. Omit to keep the stored
+                credential; a missing `modelApiKey` provider is then created without its API key.
+                Only the kinds that take a credential accept one. Excludes `clearCredential`.
             dry_run: Report what the declaration would do without doing it.
         """
         params: dict[str, Any] = {}
+        if clear_credential is not UNSET:
+            params['clearCredential'] = clear_credential
         params['config'] = config
         if credential is not UNSET:
             params['credential'] = credential

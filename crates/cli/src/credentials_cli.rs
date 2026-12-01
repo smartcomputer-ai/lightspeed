@@ -1181,6 +1181,7 @@ async fn model_put(args: CredentialModelPutArgs) -> Result<()> {
                 display_name: args.display_name.clone(),
                 config,
                 credential,
+                clear_credential: false,
                 dry_run: args.dry_run,
             },
         )

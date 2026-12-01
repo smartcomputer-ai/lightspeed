@@ -57,8 +57,9 @@ use environment_providers::map_environments_error;
 use environments::{activate_environment_command, deactivate_environment_command};
 use errors::*;
 use github_api::{
-    credential_provider_create_draft, credential_provider_view, github_installation_grant_draft,
-    github_installation_view, map_github_app_error, parse_credential_provider_id,
+    credential_provider_create_draft, credential_provider_put_draft, credential_provider_view,
+    declare_credential_provider, github_installation_grant_draft, github_installation_view,
+    map_github_app_error, parse_credential_provider_id,
 };
 use input::{context_entry_input_from_api, refuse_oversized_text, run_input_from_api};
 use mcp_api::{map_mcp_error, mcp_server_view, parse_mcp_server_id, put_mcp_server_record};
@@ -4341,19 +4342,7 @@ impl AgentApiService for GatewayAgentApi {
         self.authorize_method(METHOD_CREDENTIALS_PROVIDERS_PUT, None)
             .await?;
         let dry_run = params.dry_run;
-        let provider_id = parse_credential_provider_id(params.provider_id.clone())?;
-        let now = now_ms()?;
-        // Same validation as create, so the rules cannot drift; nothing is
-        // written until the whole declaration is known to be valid.
-        let draft = credential_provider_create_draft(
-            CredentialProviderCreateParams {
-                provider_id: Some(params.provider_id),
-                display_name: params.display_name,
-                config: params.config,
-                credential: params.credential,
-            },
-            now,
-        )?;
+        let (draft, clear_credential) = credential_provider_put_draft(params, now_ms()?)?;
         // A model_oauth binding must point at a real, active grant.
         if let credentials::CredentialProviderConfig::ModelOAuth(config) = &draft.provider.config {
             let grant = self
@@ -4370,110 +4359,19 @@ impl AgentApiService for GatewayAgentApi {
         }
         self.validate_model_endpoint_header_credentials(&draft.provider.config)
             .await?;
-        let current = match self.store.read_credential_provider(&provider_id).await {
-            Ok(record) => Some(record),
-            Err(credentials::CredentialRegistryError::ProviderNotFound { .. }) => None,
-            Err(error) => return Err(map_credential_error(error)),
-        };
-        let outcome = |record, created, credential_replaced| {
-            Ok(CredentialProviderPutResponse {
-                provider: credential_provider_view(record),
-                created,
-                credential_replaced,
-            })
-        };
-        let Some(current) = current else {
-            if dry_run {
-                return outcome(draft.provider.into_record(), true, false);
-            }
-            // The secret must exist before the provider row: credentials_providers
-            // carries a foreign key into credentials_secrets.
-            if let Some(secret) = &draft.secret {
-                self.store
-                    .put_secret(secret.clone())
-                    .await
-                    .map_err(map_credential_error)?;
-            }
-            return match self.store.create_credential_provider(draft.provider).await {
-                Ok(record) => {
-                    self.model_discovery
-                        .invalidate_credential_provider(record.provider_id.as_str());
-                    outcome(record, true, false)
-                }
-                Err(error) => {
-                    if let Some(secret) = &draft.secret {
-                        let _ = self.store.delete_secret(&secret.secret_id).await;
-                    }
-                    Err(map_credential_error(error))
-                }
-            };
-        };
-        // The stored credential is compared here, where it can be read.
-        let credential_replaced = match (&current.credential_secret, &draft.secret) {
-            (None, None) => false,
-            (Some(stored), Some(supplied)) => {
-                let (_, stored) = self
-                    .store
-                    .read_secret(stored)
-                    .await
-                    .map_err(map_credential_error)?;
-                credentials::secret_sha256_hex(stored.expose())
-                    != credentials::secret_sha256_hex(supplied.value.expose())
-            }
-            _ => true,
-        };
-        let mut declared = draft.provider.into_record();
-        declared.created_at_ms = current.created_at_ms;
-        if !credential_replaced {
-            declared.credential_secret = current.credential_secret.clone();
+        let response = declare_credential_provider(
+            self.store.as_ref(),
+            self.store.as_ref(),
+            draft,
+            clear_credential,
+            dry_run,
+        )
+        .await?;
+        if !dry_run {
+            self.model_discovery
+                .invalidate_credential_provider(&response.provider.provider_id);
         }
-        let unchanged = !credential_replaced && {
-            let mut same_time = declared.clone();
-            same_time.updated_at_ms = current.updated_at_ms;
-            same_time == current
-        };
-        if unchanged {
-            return outcome(current, false, false);
-        }
-        if dry_run {
-            return outcome(declared, false, credential_replaced);
-        }
-        let new_secret = draft.secret.filter(|_| credential_replaced);
-        if let Some(secret) = &new_secret {
-            self.store
-                .put_secret(secret.clone())
-                .await
-                .map_err(map_credential_error)?;
-        }
-        let written = self
-            .store
-            .replace_credential_provider(declared, current.credential_secret.as_ref())
-            .await;
-        let record = match written {
-            Ok(Some(record)) => record,
-            other => {
-                if let Some(secret) = &new_secret {
-                    let _ = self.store.delete_secret(&secret.secret_id).await;
-                }
-                return Err(match other {
-                    Ok(_) => AgentApiError::conflict(format!(
-                        "credential provider {provider_id} was changed while it was being declared; retry"
-                    )),
-                    Err(error) => map_credential_error(error),
-                });
-            }
-        };
-        self.model_discovery
-            .invalidate_credential_provider(record.provider_id.as_str());
-        // The old credential is unreferenced now. A failed delete leaves an
-        // unreachable sealed value behind, never a broken provider.
-        if credential_replaced
-            && let Some(old) = &current.credential_secret
-            && let Err(error) = self.store.delete_secret(old).await
-        {
-            tracing::warn!(provider_id = %provider_id, %error, "could not delete a replaced provider credential");
-        }
-        outcome(record, false, credential_replaced)
+        Ok(response)
     }
 
     async fn list_credential_providers(

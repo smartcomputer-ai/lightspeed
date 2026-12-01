@@ -4504,16 +4504,16 @@ HTTP_OPERATIONS: dict[str, Any] = {'universe/watch': {'access': {'action': 'read
                                           'kind': 'universe'},
                                'description': 'Makes the provider of this id '
                                               'exist with this configuration '
-                                              'and credential. Repeating it '
-                                              'changes nothing. A missing '
-                                              'provider is created; one that '
+                                              'and, if given, this credential; '
+                                              'one left out is kept, removed '
+                                              'only by clearCredential. A '
+                                              'missing provider is created, a '
+                                              'model API key provider possibly '
+                                              'without its key; one that '
                                               'differs is rewritten in place '
                                               'after the new settings '
-                                              'validate, atomically, and its '
-                                              'old credential deleted. '
-                                              'Sessions and environment '
-                                              'variables referencing the id '
-                                              'keep working.',
+                                              'validate, atomically. Repeating '
+                                              'it changes nothing.',
                                'events': None,
                                'group': 'credentials',
                                'method': 'PUT',

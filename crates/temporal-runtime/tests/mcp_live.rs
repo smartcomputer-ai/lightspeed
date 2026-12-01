@@ -1186,6 +1186,7 @@ async fn run_model_key_replacement_live_client(
             display_name: display_name.map(str::to_owned),
             config: api::CredentialProviderConfigInput::ModelApiKey { endpoint },
             credential: Some(credential.to_owned()),
+            clear_credential: false,
             dry_run,
         })
     };
@@ -1350,6 +1351,7 @@ async fn run_model_key_replacement_live_client(
             display_name: None,
             config: api::CredentialProviderConfigInput::ModelApiKey { endpoint: None },
             credential: Some("key-fresh".to_owned()),
+            clear_credential: false,
             dry_run: true,
         })
         .await?;
@@ -1367,6 +1369,7 @@ async fn run_model_key_replacement_live_client(
             display_name: None,
             config: api::CredentialProviderConfigInput::ModelApiKey { endpoint: None },
             credential: Some("key-fresh".to_owned()),
+            clear_credential: false,
             dry_run: false,
         })
         .await?;

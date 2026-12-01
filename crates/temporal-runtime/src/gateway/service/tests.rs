@@ -4122,3 +4122,394 @@ async fn compose_blob_refuses_wrong_lengths_digests_and_missing_parts() {
         AgentApiErrorKind::InvalidRequest
     );
 }
+
+fn router_put(
+    credential: Option<&str>,
+    display_name: &str,
+    clear_credential: bool,
+    dry_run: bool,
+) -> CredentialProviderPutParams {
+    CredentialProviderPutParams {
+        provider_id: "model:router".to_owned(),
+        display_name: Some(display_name.to_owned()),
+        config: api::CredentialProviderConfigInput::ModelApiKey { endpoint: None },
+        credential: credential.map(str::to_owned),
+        clear_credential,
+        dry_run,
+    }
+}
+
+/// `credentials/providers/put` as the gateway runs it, over the given stores.
+async fn declare_provider(
+    providers: &dyn credentials::CredentialProviderStore,
+    secrets: &dyn credentials::SecretStore,
+    params: CredentialProviderPutParams,
+    now_ms: i64,
+) -> Result<CredentialProviderPutResponse, AgentApiError> {
+    let dry_run = params.dry_run;
+    let (draft, clear_credential) = github_api::credential_provider_put_draft(params, now_ms)?;
+    github_api::declare_credential_provider(providers, secrets, draft, clear_credential, dry_run)
+        .await
+}
+
+async fn stored_key(
+    providers: &dyn credentials::CredentialProviderStore,
+    secrets: &dyn credentials::SecretStore,
+) -> Option<String> {
+    let provider = providers
+        .read_credential_provider(&credentials::CredentialProviderId::new("model:router"))
+        .await
+        .expect("the provider exists");
+    let secret_id = provider.credential_secret?;
+    let (_, value) = secrets.read_secret(&secret_id).await.expect("key");
+    Some(value.expose().to_owned())
+}
+
+async fn stored_secret_id(
+    providers: &dyn credentials::CredentialProviderStore,
+) -> Option<credentials::SecretId> {
+    providers
+        .read_credential_provider(&credentials::CredentialProviderId::new("model:router"))
+        .await
+        .expect("the provider exists")
+        .credential_secret
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_model_provider_is_declared_without_its_key_and_keeps_one_set_later() {
+    let providers = credentials::InMemoryCredentialProviderStore::new();
+    let secrets = credentials::InMemorySecretStore::new();
+    let declare = |params| declare_provider(&providers, &secrets, params, 4_000);
+
+    // Missing, no key: a dry run says it would be created without one and
+    // writes nothing.
+    let preview = declare(router_put(None, "Router", false, true))
+        .await
+        .expect("dry run");
+    assert!(preview.created && !preview.credential_replaced);
+    assert!(!preview.provider.has_credential);
+    assert!(matches!(
+        providers
+            .read_credential_provider(&credentials::CredentialProviderId::new("model:router"))
+            .await,
+        Err(credentials::CredentialRegistryError::ProviderNotFound { .. })
+    ));
+
+    // Created without its key, and active.
+    let created = declare(router_put(None, "Router", false, false))
+        .await
+        .expect("create without a key");
+    assert!(created.created && !created.credential_replaced);
+    assert!(!created.provider.has_credential);
+    assert_eq!(
+        created.provider.status,
+        api::CredentialProviderStatus::Active
+    );
+
+    // As declared: unchanged. Other settings change and it still has no key.
+    let same = declare_provider(
+        &providers,
+        &secrets,
+        router_put(None, "Router", false, false),
+        5_000,
+    )
+    .await
+    .expect("declare again");
+    assert!(!same.created && !same.credential_replaced);
+    assert_eq!(same.provider.updated_at_ms, created.provider.updated_at_ms);
+    let renamed = declare(router_put(None, "Models", false, false))
+        .await
+        .expect("rename without a key");
+    assert!(!renamed.credential_replaced && !renamed.provider.has_credential);
+    assert_eq!(renamed.provider.display_name.as_deref(), Some("Models"));
+
+    // The first key counts as replaced; a dry run stores nothing.
+    let preview = declare(router_put(Some("first-key"), "Models", false, true))
+        .await
+        .expect("dry run");
+    assert!(!preview.created && preview.credential_replaced);
+    assert!(preview.provider.has_credential);
+    assert_eq!(stored_key(&providers, &secrets).await, None);
+    let set = declare(router_put(Some("first-key"), "Models", false, false))
+        .await
+        .expect("set the first key");
+    assert!(set.credential_replaced && set.provider.has_credential);
+    assert_eq!(
+        stored_key(&providers, &secrets).await.as_deref(),
+        Some("first-key")
+    );
+
+    // The same key: unchanged.
+    let same = declare_provider(
+        &providers,
+        &secrets,
+        router_put(Some("first-key"), "Models", false, false),
+        6_000,
+    )
+    .await
+    .expect("declare again");
+    assert!(!same.credential_replaced);
+    assert_eq!(same.provider.updated_at_ms, set.provider.updated_at_ms);
+
+    // Left out: unchanged with its settings as stored, and kept while other
+    // settings change; a dry run says the key is not replaced.
+    let same = declare(router_put(None, "Models", false, false))
+        .await
+        .expect("declare without the key");
+    assert!(!same.credential_replaced && same.provider.has_credential);
+    assert_eq!(same.provider.updated_at_ms, set.provider.updated_at_ms);
+    let preview = declare(router_put(None, "Router", false, true))
+        .await
+        .expect("dry run");
+    assert!(!preview.credential_replaced && preview.provider.has_credential);
+    let renamed = declare(router_put(None, "Router", false, false))
+        .await
+        .expect("rename keeping the key");
+    assert!(!renamed.credential_replaced && renamed.provider.has_credential);
+    assert_eq!(
+        stored_key(&providers, &secrets).await.as_deref(),
+        Some("first-key")
+    );
+
+    // A different key replaces it, and the old one is deleted.
+    let first = stored_secret_id(&providers).await.expect("first key");
+    let replaced = declare(router_put(Some("second-key"), "Router", false, false))
+        .await
+        .expect("replace the key");
+    assert!(replaced.credential_replaced);
+    assert_eq!(
+        stored_key(&providers, &secrets).await.as_deref(),
+        Some("second-key")
+    );
+    assert!(secrets.read_secret(&first).await.is_err());
+
+    // clearCredential removes it; a dry run only reports that.
+    let second = stored_secret_id(&providers).await.expect("second key");
+    let preview = declare(router_put(None, "Router", true, true))
+        .await
+        .expect("dry run");
+    assert!(preview.credential_replaced && !preview.provider.has_credential);
+    assert!(stored_key(&providers, &secrets).await.is_some());
+    let cleared = declare(router_put(None, "Router", true, false))
+        .await
+        .expect("clear the key");
+    assert!(cleared.credential_replaced && !cleared.provider.has_credential);
+    assert_eq!(stored_key(&providers, &secrets).await, None);
+    assert!(secrets.read_secret(&second).await.is_err());
+
+    // Nothing left to clear: unchanged.
+    let same = declare(router_put(None, "Router", true, false))
+        .await
+        .expect("clear again");
+    assert!(!same.credential_replaced && !same.provider.has_credential);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_provider_declaration_refuses_what_cannot_hold_or_lose_a_credential() {
+    let providers = credentials::InMemoryCredentialProviderStore::new();
+    let secrets = credentials::InMemorySecretStore::new();
+    let kind = |result: Result<CredentialProviderPutResponse, AgentApiError>| {
+        result.expect_err("refused").kind
+    };
+
+    // A key and its removal at once.
+    assert_eq!(
+        kind(
+            declare_provider(
+                &providers,
+                &secrets,
+                router_put(Some("key"), "Router", true, false),
+                1
+            )
+            .await
+        ),
+        AgentApiErrorKind::InvalidRequest
+    );
+
+    // Kinds that take no credential have none to clear.
+    let endpoint = api::ModelEndpointConfig {
+        base_url: "https://router.example/v1".to_owned(),
+        headers: Default::default(),
+        api_kinds: vec!["openai:completions".to_owned()],
+    };
+    for config in [
+        api::CredentialProviderConfigInput::ModelEndpoint {
+            endpoint: endpoint.clone(),
+        },
+        api::CredentialProviderConfigInput::ModelOAuth {
+            grant_id: "authgrant_model".to_owned(),
+            audience: None,
+            endpoint: None,
+        },
+    ] {
+        let params = CredentialProviderPutParams {
+            config,
+            ..router_put(None, "Router", true, false)
+        };
+        assert_eq!(
+            kind(declare_provider(&providers, &secrets, params, 1).await),
+            AgentApiErrorKind::InvalidRequest
+        );
+    }
+
+    // A GitHub App needs its private key: it is neither created without one
+    // nor cleared, and keeps it when it is left out.
+    let github = |credential: Option<&str>, display_name: &str, clear_credential: bool| {
+        CredentialProviderPutParams {
+            provider_id: "github".to_owned(),
+            display_name: Some(display_name.to_owned()),
+            config: api::CredentialProviderConfigInput::GitHubApp {
+                app_id: "12345".to_owned(),
+                api_base_url: None,
+            },
+            credential: credential.map(str::to_owned),
+            clear_credential,
+            dry_run: false,
+        }
+    };
+    assert_eq!(
+        kind(declare_provider(&providers, &secrets, github(None, "App", false), 1).await),
+        AgentApiErrorKind::InvalidRequest
+    );
+    let key = include_str!("../../../../credentials/testdata/github_app_test_key.pem");
+    declare_provider(&providers, &secrets, github(Some(key), "App", false), 1)
+        .await
+        .expect("create with its key");
+    let renamed = declare_provider(&providers, &secrets, github(None, "Renamed", false), 2)
+        .await
+        .expect("rename keeping the key");
+    assert!(!renamed.credential_replaced && renamed.provider.has_credential);
+    assert_eq!(
+        kind(declare_provider(&providers, &secrets, github(None, "Renamed", true), 3).await),
+        AgentApiErrorKind::InvalidRequest
+    );
+    assert!(
+        providers
+            .read_credential_provider(&credentials::CredentialProviderId::new("github"))
+            .await
+            .expect("still there")
+            .credential_secret
+            .is_some()
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_change_to_a_kind_without_a_credential_drops_the_stored_key() {
+    let providers = credentials::InMemoryCredentialProviderStore::new();
+    let secrets = credentials::InMemorySecretStore::new();
+    declare_provider(
+        &providers,
+        &secrets,
+        router_put(Some("router-key"), "Router", false, false),
+        1,
+    )
+    .await
+    .expect("create with a key");
+    let key = stored_secret_id(&providers).await.expect("key");
+
+    let endpoint_only = CredentialProviderPutParams {
+        config: api::CredentialProviderConfigInput::ModelEndpoint {
+            endpoint: api::ModelEndpointConfig {
+                base_url: "https://router.example/v1".to_owned(),
+                headers: Default::default(),
+                api_kinds: vec!["openai:completions".to_owned()],
+            },
+        },
+        ..router_put(None, "Router", false, false)
+    };
+    let changed = declare_provider(&providers, &secrets, endpoint_only, 2)
+        .await
+        .expect("change the kind");
+    assert!(changed.credential_replaced && !changed.provider.has_credential);
+    assert!(secrets.read_secret(&key).await.is_err());
+}
+
+/// A secret store that lets another writer give the provider a key right
+/// after this declaration stored its own, before it is written.
+struct RacingProviderSecrets<'a> {
+    inner: credentials::InMemorySecretStore,
+    providers: &'a credentials::InMemoryCredentialProviderStore,
+    stored: std::sync::Mutex<Vec<credentials::SecretId>>,
+}
+
+#[async_trait::async_trait]
+impl credentials::SecretStore for RacingProviderSecrets<'_> {
+    async fn put_secret(
+        &self,
+        record: credentials::PutSecretRecord,
+    ) -> Result<credentials::SecretRecordMeta, credentials::CredentialRegistryError> {
+        self.stored.lock().unwrap().push(record.secret_id.clone());
+        let meta = self.inner.put_secret(record).await?;
+        let current = self
+            .providers
+            .read_credential_provider(&credentials::CredentialProviderId::new("model:router"))
+            .await?;
+        let expected = current.credential_secret.clone();
+        let raced = self
+            .providers
+            .replace_credential_provider(
+                credentials::CredentialProviderRecord {
+                    credential_secret: Some(credentials::SecretId::new("authsec_racer")),
+                    ..current
+                },
+                expected.as_ref(),
+            )
+            .await?;
+        assert!(raced.is_some(), "the other writer goes first");
+        Ok(meta)
+    }
+
+    async fn read_secret(
+        &self,
+        secret_id: &credentials::SecretId,
+    ) -> Result<
+        (credentials::SecretRecordMeta, credentials::SecretValue),
+        credentials::CredentialRegistryError,
+    > {
+        self.inner.read_secret(secret_id).await
+    }
+
+    async fn delete_secret(
+        &self,
+        secret_id: &credentials::SecretId,
+    ) -> Result<(), credentials::CredentialRegistryError> {
+        self.inner.delete_secret(secret_id).await
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn setting_a_first_provider_key_loses_to_a_concurrent_one_and_cleans_up() {
+    let providers = credentials::InMemoryCredentialProviderStore::new();
+    let plain = credentials::InMemorySecretStore::new();
+    declare_provider(
+        &providers,
+        &plain,
+        router_put(None, "Router", false, false),
+        1,
+    )
+    .await
+    .expect("create without a key");
+    let secrets = RacingProviderSecrets {
+        inner: credentials::InMemorySecretStore::new(),
+        providers: &providers,
+        stored: Default::default(),
+    };
+
+    let error = declare_provider(
+        &providers,
+        &secrets,
+        router_put(Some("first-key"), "Router", false, false),
+        2,
+    )
+    .await
+    .expect_err("another writer set a key first");
+    assert_eq!(error.kind, AgentApiErrorKind::Conflict);
+    // The other writer's key stands, and this declaration's is removed.
+    assert_eq!(
+        stored_secret_id(&providers).await,
+        Some(credentials::SecretId::new("authsec_racer"))
+    );
+    let ours = secrets.stored.lock().unwrap().clone();
+    assert_eq!(ours.len(), 1);
+    assert!(secrets.inner.read_secret(&ours[0]).await.is_err());
+}

@@ -6971,7 +6971,9 @@ class CredentialGrantRevokeResponse(TypedDict):
 class CredentialProviderConfigInputModelApiKey(TypedDict):
     """
     Stored model provider API key; the key arrives via `credential` and is
-    encrypted on receipt.
+    encrypted on receipt. Declared without it (`credentials/providers/put`),
+    the provider waits for its key and every use of it fails until one is
+    set.
     """
 
     endpoint: NotRequired[ModelEndpointConfig | None]
@@ -7066,21 +7068,43 @@ class CredentialProviderCreateParams(TypedDict):
 
 class CredentialProviderPutParams(TypedDict):
     """
-    Declare a provider: its id, its configuration and its credential. A
-    provider that is missing is created. One that exists is rewritten in place
-    as if it were created again under the same id, where it differs: the new
-    settings are validated before anything changes, so a rejected declaration
-    leaves the provider as it was, and sessions and environment variables
-    referencing the id keep working throughout. Declaring it again changes
-    nothing. `credential` is encrypted on receipt and never returned; `Debug`
-    output redacts it.
+    Declare a provider: its id, its configuration and, optionally, its
+    credential. A provider that is missing is created. One that exists is
+    rewritten in place as if it were created again under the same id, where
+    it differs: the new settings are validated before anything changes, so a
+    rejected declaration leaves the provider as it was, and sessions and
+    environment variables referencing the id keep working throughout.
+    Declaring it again changes nothing.
+
+    The credential is managed apart from the settings: a declaration without
+    `credential` keeps the stored one, so a provider whose key was set in the
+    UI keeps it however often its settings are declared. A `modelApiKey`
+    provider may be created without its API key (`hasCredential: false`): it
+    can be referenced like any other, but every use of it fails until a key is
+    set by declaring it again with `credential`. A GitHub App cannot be
+    created without its private key. A provider that needs no key is a
+    `modelEndpoint`; changing an existing provider to a kind that takes no
+    credential removes the one it held.
+
+    `credential` is encrypted on receipt and never returned; `Debug` output
+    redacts it.
     """
 
+    clearCredential: NotRequired[bool]
+    """
+    Remove the stored credential, leaving a `modelApiKey` provider without
+    its API key until one is set again. Only for the kinds that take a
+    credential, and refused for a GitHub App, which needs its private key.
+    Excludes `credential`.
+    """
     config: CredentialProviderConfigInput
     credential: NotRequired[str | None]
     """
-    The provider's credential, for the kinds that take one. Absent leaves
-    the provider without a credential.
+    The provider's credential (a model API key, or a GitHub App's private
+    key PEM): set, or replaced when the stored one differs. Omit to keep
+    the stored credential; a missing `modelApiKey` provider is then
+    created without its API key. Only the kinds that take a credential
+    accept one. Excludes `clearCredential`.
     """
     displayName: NotRequired[str | None]
     dryRun: NotRequired[bool]
@@ -7095,6 +7119,10 @@ class CredentialProviderView(TypedDict):
     createdAtMs: int
     displayName: NotRequired[str | None]
     hasCredential: bool
+    """
+    Whether a credential is stored. False for a `modelApiKey` provider
+    declared without its API key: every use of it fails until one is set.
+    """
     providerId: str
     providerKind: CredentialProviderKind
     status: CredentialProviderStatus
@@ -7791,8 +7819,11 @@ class CredentialProviderPutResponse(TypedDict):
     """
     credentialReplaced: bool
     """
-    True when an existing provider held a different credential, or gained
-    or lost one.
+    True when the credential of a provider that already existed changed:
+    it held a different one, it had none and `credential` set its first,
+    or it lost the one it held (`clearCredential`, or a change to a kind
+    that takes none). False when `credential` was left out and the stored
+    one kept.
     """
     provider: CredentialProviderView
     """

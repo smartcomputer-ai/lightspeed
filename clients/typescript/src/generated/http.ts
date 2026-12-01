@@ -13266,7 +13266,7 @@ export const HTTP_OPERATIONS = {
       "action": "configureResource",
       "kind": "universe"
     },
-    "description": "Makes the provider of this id exist with this configuration and credential. Repeating it changes nothing. A missing provider is created; one that differs is rewritten in place after the new settings validate, atomically, and its old credential deleted. Sessions and environment variables referencing the id keep working.",
+    "description": "Makes the provider of this id exist with this configuration and, if given, this credential; one left out is kept, removed only by clearCredential. A missing provider is created, a model API key provider possibly without its key; one that differs is rewritten in place after the new settings validate, atomically. Repeating it changes nothing.",
     "events": null,
     "group": "credentials",
     "method": "PUT",
