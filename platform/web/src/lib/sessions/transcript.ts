@@ -54,6 +54,10 @@ export type TranscriptEntry =
       sentAtMs?: number;
       /// Who sent a user message, when the loaded events say.
       author?: TranscriptMessageAuthor;
+      /// The provider rejected the request that first carried this input, so
+      /// no model received it and the session withdrew it from its context.
+      /// It stays in the transcript as what was typed, not as conversation.
+      undelivered?: true;
     }
   | {
       kind: "system";
@@ -381,6 +385,11 @@ export function applyEvents(
       case "contextKeyPrefixReplaced":
         applyItems(next, kind.entries);
         break;
+      case "contextEntriesRemoved":
+        // Compaction removes entries the model has already answered; they
+        // stay as conversation. Rejected input never reached a model.
+        if (kind.reason === "inputRejected") markUndelivered(next, kind.entryIds);
+        break;
       case "externalAgentMessageAccepted":
         applyItems(next, [kind.entry]);
         break;
@@ -613,6 +622,20 @@ export function applyEvents(
     }
   }
   return next;
+}
+
+/// Marks the user messages a rejected request withdrew. A band is keyed by
+/// the first context entry folded into it, and a withdrawal takes a run's
+/// whole input or a whole steering batch, so the band's key is among the
+/// ids. Entries older than the loaded window are marked when their page
+/// arrives and the window is folded again.
+function markUndelivered(state: TranscriptState, entryIds: readonly string[]) {
+  const withdrawn = new Set(entryIds);
+  state.entries.forEach((entry, index) => {
+    if (entry.kind === "message" && entry.role === "user" && !entry.undelivered && withdrawn.has(entry.key)) {
+      state.entries[index] = { ...entry, undelivered: true };
+    }
+  });
 }
 
 function runSummary(

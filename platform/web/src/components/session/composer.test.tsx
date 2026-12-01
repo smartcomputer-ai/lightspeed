@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
-import { act } from "react";
+import { act, createRef } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { ModelOption } from "@/api";
 import { waitForUi } from "@/test/wait-for-ui";
-import { SessionComposer } from "./composer";
+import { SessionComposer, type ComposerHandle } from "./composer";
 import { settings } from "@/lib/settings";
 
 const mocks = vi.hoisted(() => ({ api: vi.fn() }));
@@ -43,11 +43,13 @@ async function setup({ runActive = true, canSteer = true, steeringUnavailableRea
   document.body.append(container);
   root = createRoot(container);
   const onSend = vi.fn();
-  await act(async () => root.render(<SessionComposer draftKey="composer-test" runActive={runActive}
+  const onDraftChange = vi.fn();
+  const handle = createRef<ComposerHandle>();
+  await act(async () => root.render(<SessionComposer ref={handle} onDraftChange={onDraftChange} draftKey="composer-test" runActive={runActive}
     canSteer={canSteer} steeringUnavailableReason={steeringUnavailableReason} error={null} onSend={onSend} onStop={vi.fn()}
     attachments={{ universeId: "u1", apiKind: "anthropic:messages" }}
     model={{ config, models, canSaveDefault: true, onSaveDefault }} />));
-  return { onSend, onSaveDefault };
+  return { onSend, onSaveDefault, onDraftChange, handle };
 }
 const button = (label: string) =>
   [...document.querySelectorAll("button")].find((node) => node.getAttribute("aria-label") === label || node.textContent === label)!;
@@ -189,4 +191,50 @@ it("does not send run options with steering", async () => {
   const { onSend } = await setup();
   await press("Enter", { ctrlKey: true });
   expect(onSend).toHaveBeenCalledWith({ text: "Change direction", attachments: [] }, "steer");
+});
+
+const sentImage = { blobRef: `sha256:${"d".repeat(64)}`, mime: "image/png", kind: "image" as const, name: "chart.png", size: 0 };
+
+it("refills an empty composer with a sent message's text and attachments, and keeps them as the draft", async () => {
+  const { onSend, onDraftChange, handle } = await setup({ runActive: false, text: "" });
+  expect(onDraftChange).toHaveBeenLastCalledWith(false);
+  let refilled = false;
+  await act(async () => { refilled = handle.current!.refill({ text: "What does this chart show?", attachments: [sentImage] }); });
+  expect(refilled).toBe(true);
+  expect(textarea().value).toBe("What does this chart show?");
+  expect(document.activeElement).toBe(textarea());
+  expect(textarea().selectionStart).toBe("What does this chart show?".length);
+  const chips = container.querySelector('[aria-label="Attachments"]')!;
+  expect(chips.textContent).toContain("chart.png");
+  // A sent attachment has no known size to show.
+  expect(chips.textContent).toContain("PNG");
+  expect(chips.textContent).not.toContain("0 B");
+  expect(onDraftChange).toHaveBeenLastCalledWith(true);
+  await settings.flush();
+  expect(localStorage.getItem("composer-test")).toBe("What does this chart show?");
+  expect(JSON.parse(localStorage.getItem("composer-test:attachments")!)).toMatchObject([{ name: "chart.png", blobRef: sentImage.blobRef }]);
+
+  // The point of editing: drop the image, then send.
+  await act(async () => button("Remove chart.png").click());
+  await act(async () => button("Send message").click());
+  expect(onSend).toHaveBeenCalledWith({ text: "What does this chart show?", attachments: [] }, null);
+  expect(onDraftChange).toHaveBeenLastCalledWith(false);
+});
+
+it("refills attachments alone and still moves focus to the message field", async () => {
+  const { onSend, handle } = await setup({ runActive: false, text: "" });
+  await act(async () => { handle.current!.refill({ text: "", attachments: [sentImage] }); });
+  expect(document.activeElement).toBe(textarea());
+  await act(async () => button("Send message").click());
+  expect(onSend).toHaveBeenCalledWith({ text: "", attachments: [sentImage] }, null);
+});
+
+it("keeps the draft it holds when asked to refill", async () => {
+  const { onDraftChange, handle } = await setup({ runActive: false });
+  expect(onDraftChange).toHaveBeenLastCalledWith(true);
+  let refilled = true;
+  await act(async () => { refilled = handle.current!.refill({ text: "Another message", attachments: [sentImage] }); });
+  expect(refilled).toBe(false);
+  expect(textarea().value).toBe("  Change direction  ");
+  expect(container.querySelector('[aria-label="Attachments"]')).toBeNull();
 });

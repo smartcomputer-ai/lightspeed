@@ -184,6 +184,19 @@ export function useComposerAttachments(universeId: string | undefined, apiKind: 
     return sent;
   }, []);
 
+  /// Puts attachments that are already uploaded back into an empty composer,
+  /// for a message sent before and now edited again. They have no thumbnail,
+  /// like attachments restored from a saved draft.
+  const restore = useCallback((attachments: readonly MessageAttachment[]) => {
+    const restored = attachments.slice(0, MAX_MESSAGE_ATTACHMENTS).map((attachment): ComposerAttachment => ({
+      id: crypto.randomUUID(), name: attachment.name, mime: attachment.mime, kind: attachment.kind,
+      size: 0, status: "ready", blobRef: attachment.blobRef,
+    }));
+    itemsRef.current = restored;
+    setItems(restored);
+    setNotice(undefined);
+  }, []);
+
   return {
     items,
     notice,
@@ -192,6 +205,7 @@ export function useComposerAttachments(universeId: string | undefined, apiKind: 
     remove,
     retry,
     take,
+    restore,
     uploading: items.some((item) => item.status === "uploading"),
     failed: items.some((item) => item.status === "failed"),
     ready: items.filter((item) => item.status === "ready").length,

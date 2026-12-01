@@ -69,6 +69,27 @@ describe("repairTargets", () => {
   });
 });
 
+describe("input a rejected request withdrew", () => {
+  // The session withdrew run_2's image and text before the run failed, so
+  // the active context no longer lists them.
+  const rejected = failed("run_2", "deepseek-v4-flash accepts text only, so the attached image/png was not sent", "requestRejected");
+  const question = entry("item_1", { text: "hello", source: { type: "runInput", runId: "run_1", inputIndex: 0 } });
+  const answer = entry("item_2", { kind: { type: "message", role: "assistant" }, source: { type: "assistantOutput", runId: "run_1", turnId: "turn_1" } });
+
+  it("offers no repair: nothing of the run is left to send again", () => {
+    expect(repairTargets([rejected, completed("run_1")], [question, answer])).toEqual([]);
+    expect(repairOffer({
+      canControl: true, closed: false, busy: false, runs: [rejected, completed("run_1")], entries: [question, answer], replaced: new Set(),
+    })).toBeNull();
+  });
+
+  it("still offers what an earlier failed run left in context", () => {
+    const earlier = image("item_3", "run_1");
+    const targets = repairTargets([rejected, failed("run_1", "provider error", "requestRejected")], [question, earlier]);
+    expect(targets.map((target) => target.entry.id)).toEqual(["item_1", "item_3"]);
+  });
+});
+
 describe("failed streaks", () => {
   // An image breaks run_1; "hi" then fails the same way in run_2.
   const picture = image("item_2", "run_1");

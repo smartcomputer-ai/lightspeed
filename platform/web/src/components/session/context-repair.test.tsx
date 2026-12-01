@@ -102,6 +102,18 @@ it("sends written text and keeps the dialog open on a refused entry", async () =
   expect(container.textContent).toContain("Repair it to keep chatting");
 });
 
+it("does not say the run's input is sent again when only earlier input is left to repair", async () => {
+  // run_3's own input was withdrawn as not delivered; run_2's image is still in context.
+  const latest = { ...run, id: "run_3", failure: { kind: "requestRejected", message: "the attached image/png was not sent" } } as SessionRunView;
+  await act(async () => root.render(<QueryClientProvider client={client}>
+    <ContextRepairCard universeId="u" sessionId="s" run={latest} targets={repairTargets([latest, run], entries)} />
+  </QueryClientProvider>));
+  expect(container.textContent).toContain("Every new message still sends earlier input to the model.");
+  expect(container.textContent).not.toContain("this run's input");
+  await show();
+  expect(container.textContent).toContain("Every new message sends this run's input to the model again.");
+});
+
 function Chat() {
   const repair = useRepairOffer({ universeId: "u", sessionId: "s", canControl: true, closed: false, busy: false, runs: [run], entries });
   return repair ? <ContextRepairCard universeId="u" sessionId="s" run={repair.run} targets={repair.targets} /> : null;

@@ -32,7 +32,8 @@ function AttachmentChip({ item, disabled, onRemove, onRetry }: {
     ? "Upload failed"
     : uploading
       ? "Uploading…"
-      : `${attachmentLabel(item)} · ${formatBytes(item.size)}`;
+      // An attachment put back from a sent message carries no size.
+      : item.size > 0 ? `${attachmentLabel(item)} · ${formatBytes(item.size)}` : attachmentLabel(item);
   return (
     <li
       className={cn(

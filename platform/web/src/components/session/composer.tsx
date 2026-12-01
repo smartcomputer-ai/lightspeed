@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type DragEvent, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useImperativeHandle, useRef, useState, type DragEvent, type KeyboardEvent, type ReactNode, type Ref } from "react";
 import { AttachIcon, DismissIcon, DropdownCaretIcon, LoadingIcon, LockedIcon, QueueIcon, SteerIcon, StopIcon, SubmitIcon, WarningIcon } from "@/icons";
 import { ATTACHMENT_ACCEPT, ATTACHMENT_SUMMARY, type MessageRunOptions } from "@lightspeed-ai/platform-shared";
 import type { ModelOption } from "@/api";
@@ -35,6 +35,15 @@ export interface ComposerMessage {
   options?: MessageRunOptions;
 }
 
+/// What the page can do to the composer from outside it.
+export interface ComposerHandle {
+  /// Puts a message that was sent before back into the composer, to be
+  /// changed and sent again, and moves focus there. A composer that already
+  /// holds text or attachments keeps them: nothing changes and the result
+  /// is false.
+  refill: (message: Pick<ComposerMessage, "text" | "attachments">) => boolean;
+}
+
 const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
 const steerKeyLabel = isMac ? "⌘↵" : "Ctrl+↵";
 const VOICE_BUSY = new Set(["requesting", "recording", "transcribing", "error"]);
@@ -48,6 +57,7 @@ const VOICE_BUSY = new Set(["requesting", "recording", "transcribing", "error"])
 /// it into the current run, and Stop cancels the active run. Closed
 /// sessions render the composer read-only for transcript inspection.
 export function SessionComposer({
+  ref,
   draftKey,
   dictation,
   attachments: attachmentOptions,
@@ -65,7 +75,9 @@ export function SessionComposer({
   onDismissError,
   onSend,
   onStop,
+  onDraftChange,
 }: {
+  ref?: Ref<ComposerHandle>;
   /// Stable universe + session storage key; also used as the React key.
   draftKey: string;
   dictation?: { universeId: string; disabledReason?: string; settingsHref?: string };
@@ -102,6 +114,8 @@ export function SessionComposer({
   onDismissError?: () => void;
   onSend: (message: ComposerMessage, mode: ComposerMode | null) => void;
   onStop: () => void;
+  /// Told whether the composer holds text or attachments, when that changes.
+  onDraftChange?: (holdsDraft: boolean) => void;
 }) {
   // The field owns its text while it is open, so a draft another tab saves
   // never moves the caret; it is read again when the composer mounts.
@@ -180,6 +194,28 @@ export function SessionComposer({
 
   const hasContent = text.trim().length > 0 || files.items.length > 0;
   const voiceCanSubmit = voice.phase === "recording" || voice.phase === "transcribing";
+  const draftListener = useRef(onDraftChange);
+  draftListener.current = onDraftChange;
+  useEffect(() => draftListener.current?.(hasContent), [hasContent]);
+
+  useImperativeHandle(ref, () => ({
+    refill: (message) => {
+      if (disabled || hasContent) return false;
+      files.restore(message.attachments);
+      const input = textarea.current;
+      if (message.text === textRef.current) {
+        input?.focus();
+      } else {
+        // The effect on the new text places the caret and moves focus.
+        caretAfterInsert.current = message.text.length;
+        updateText(message.text);
+      }
+      setNotice(undefined);
+      setAnnouncement("Message put back in the composer. Change it before sending again.");
+      setFlash(true);
+      return true;
+    },
+  }));
 
   const cancelVoice = () => {
     setPendingSubmit(null);

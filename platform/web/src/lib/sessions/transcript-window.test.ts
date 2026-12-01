@@ -64,3 +64,42 @@ it("derives metadata again only for events that can change it", () => {
   window.append([accepted(5, 9_000, "run-2", "user-marco")]);
   expect(messages(window)[0]).toBe(stamped);
 });
+
+const withdrawn = (seq: number, at: number, entryIds: string[], reason: "inputRejected" | "providerCompacted" = "inputRejected") =>
+  event(seq, at, { type: "contextEntriesRemoved", baseRevision: seq - 1, revision: seq, entryIds, reason });
+
+it("keeps a withdrawn message marked, with its time and author, through live events and older pages", () => {
+  const window = new TranscriptWindow("session-1");
+  window.append([accepted(2, 2_000, "run-1", "user-priya"), applied(3, 3_000, [input("entry-1", "run-1")])]);
+  // The removal arrives in a later live batch, which does not derive metadata again.
+  window.append([withdrawn(4, 4_000, ["entry-1"])]);
+  expect(messages(window)).toMatchObject([
+    { key: "entry-1", undelivered: true, sentAtMs: 2_000, author: { id: "user-priya" } },
+  ]);
+  // The next message annotates every entry again.
+  window.append([accepted(5, 9_000, "run-2", "user-marco"), applied(6, 9_500, [input("entry-2", "run-2")])]);
+  expect(messages(window)).toMatchObject([
+    { key: "entry-1", undelivered: true, sentAtMs: 2_000, author: { id: "user-priya" } },
+    { key: "entry-2", sentAtMs: 9_000, author: { id: "user-marco" } },
+  ]);
+  expect(messages(window)[1]).not.toHaveProperty("undelivered");
+  window.prepend([applied(1, 1_000, [message("entry-0", "assistant", { type: "assistantOutput", runId: "run-0", turnId: "turn-0" })])]);
+  expect(messages(window)).toMatchObject([
+    { key: "entry-0" },
+    { key: "entry-1", undelivered: true, sentAtMs: 2_000, author: { id: "user-priya" } },
+    { key: "entry-2" },
+  ]);
+});
+
+it("marks a withdrawn message once the older page holding it arrives, and never a compacted one", () => {
+  const window = new TranscriptWindow("session-1");
+  window.append([withdrawn(4, 4_000, ["entry-1"]), withdrawn(5, 5_000, ["entry-0"], "providerCompacted")]);
+  expect(messages(window)).toEqual([]);
+  window.prepend([
+    applied(1, 1_000, [input("entry-0", "run-0")]),
+    accepted(2, 2_000, "run-1", "user-priya"),
+    applied(3, 3_000, [input("entry-1", "run-1")]),
+  ]);
+  expect(messages(window)).toMatchObject([{ key: "entry-0" }, { key: "entry-1", undelivered: true, sentAtMs: 2_000 }]);
+  expect(messages(window)[0]).not.toHaveProperty("undelivered");
+});

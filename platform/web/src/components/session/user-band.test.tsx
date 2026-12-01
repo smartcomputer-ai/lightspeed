@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { TranscriptLinksContext } from "./tool-trace";
-import { TranscriptEntryView, UserBand } from "./transcript-view";
+import { TranscriptEntryView, UndeliveredResendContext, UserBand, type UndeliveredResend } from "./transcript-view";
 
 let root: Root;
 let container: HTMLDivElement;
@@ -118,4 +118,72 @@ it("names non-bot event sources by their family and leaves unknown headers alone
   expect(container.querySelector("[data-icon-role=InboxIcon]")?.getAttribute("class")).toContain("text-teal-700 dark:text-teal-300");
   await act(async () => root.render(<TranscriptEntryView entry={{ kind: "message", key: "plain", role: "user", text: "just text", origin: "event" }} />));
   expect(container.textContent).toBe("just text");
+});
+
+const withdrawnInput = {
+  kind: "message" as const, key: "item_1", role: "user" as const, runId: "run_1", undelivered: true as const,
+  text: "What does this chart show?",
+  media: [{ handle: "media:cccccccccccc", blobRef: `sha256:${"c".repeat(64)}`, mime: "image/png", kind: "image" as const, name: "chart.png" }],
+};
+const resendButton = () => [...container.querySelectorAll("button")].find((button) => button.textContent === "Edit and resend");
+async function showWithdrawn(entry: Parameters<typeof TranscriptEntryView>[0]["entry"], resend: UndeliveredResend | null) {
+  await act(async () => root.render(
+    <UndeliveredResendContext.Provider value={resend}>
+      <TranscriptEntryView entry={entry} />
+    </UndeliveredResendContext.Provider>,
+  ));
+}
+
+it("shows a withdrawn message muted, with its media, as not delivered", async () => {
+  await showWithdrawn(withdrawnInput, null);
+  const content = container.querySelector('[data-slot="bubble-content"]')!;
+  expect(content.className).toContain("border-dashed");
+  expect(content.className).toContain("text-muted-foreground");
+  expect(content.textContent).toContain("What does this chart show?");
+  expect(container.querySelector('[aria-label="Media"]')).not.toBeNull();
+  const line = container.querySelector("[data-undelivered]")!;
+  expect(line.textContent).toBe("Not delivered");
+  expect(line.className).toContain("text-xs text-muted-foreground");
+  // Without permission to send there is nothing to act on.
+  expect(resendButton()).toBeUndefined();
+});
+
+it("leaves a delivered message as it was", async () => {
+  const onResend = vi.fn();
+  await showWithdrawn({ ...withdrawnInput, undelivered: undefined }, { onResend });
+  expect(container.querySelector("[data-undelivered]")).toBeNull();
+  expect(container.querySelector('[data-slot="bubble-content"]')!.className).not.toContain("border-dashed");
+  expect(resendButton()).toBeUndefined();
+});
+
+it("offers to edit and resend a withdrawn run input to a caller who may send", async () => {
+  const onResend = vi.fn();
+  await showWithdrawn(withdrawnInput, { onResend });
+  expect(container.querySelector("[data-undelivered]")!.textContent).toBe("Not delivered·Edit and resend");
+  expect(resendButton()!.disabled).toBe(false);
+  await act(async () => resendButton()!.click());
+  expect(onResend).toHaveBeenCalledExactlyOnceWith("run_1");
+});
+
+it("disables the action with its reason while the composer holds a draft, and while a message is read back", async () => {
+  const onResend = vi.fn();
+  const reason = "Send or clear the message in the composer first.";
+  await showWithdrawn(withdrawnInput, { onResend, blockedReason: reason });
+  expect(resendButton()!.disabled).toBe(true);
+  expect(resendButton()!.parentElement!.title).toBe(reason);
+  await act(async () => resendButton()!.click());
+  expect(onResend).not.toHaveBeenCalled();
+  await showWithdrawn(withdrawnInput, { onResend, loadingRunId: "run_1" });
+  expect(resendButton()!.disabled).toBe(true);
+  expect(resendButton()!.querySelector("svg")).not.toBeNull();
+});
+
+it.each([
+  ["steering", { steering: true, steeringId: "steering_1" }],
+  ["a delivered bot event", { origin: "event", text: "── event #7 · build.failed · webhook:ci · 09:15\nThe build failed." }],
+  ["input with no known run", { runId: undefined }],
+])("marks withdrawn %s as not delivered without offering to resend it", async (_label, overrides) => {
+  await showWithdrawn({ ...withdrawnInput, ...overrides }, { onResend: vi.fn() });
+  expect(container.querySelector("[data-undelivered]")!.textContent).toBe("Not delivered");
+  expect(resendButton()).toBeUndefined();
 });

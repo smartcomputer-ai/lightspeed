@@ -25,11 +25,19 @@ export function ContextRepairCard({ universeId, sessionId, run, targets }: {
   const [open, setOpen] = useState(false);
   const [repaired, setRepaired] = useState(false);
   if (repaired || targets.length === 0) return null;
+  // Input a rejected request withdrew is no longer in context and is never a
+  // target, so when none of this run's input is left to repair, the card
+  // must not say the run's input is sent again: its message reads "Not
+  // delivered" right above.
+  const ownInput = targets.some(({ entry }) =>
+    (entry.source?.type === "runInput" || entry.source?.type === "steering") && entry.source.runId === run.id);
   return (
     <div className="flex min-w-0 flex-wrap items-center gap-2 rounded-lg border border-destructive/30 px-3 py-2 text-xs text-muted-foreground">
       <WarningIcon className="size-3.5 shrink-0 text-destructive" aria-hidden="true" />
       <span className="min-w-0 flex-1">
-        Every new message sends this run&apos;s input to the model again. Repair it to keep chatting.
+        {ownInput
+          ? "Every new message sends this run's input to the model again. Repair it to keep chatting."
+          : "Every new message still sends earlier input to the model. Repair it to keep chatting."}
       </span>
       <Button size="xs" variant="outline" onClick={() => setOpen(true)}>Repair</Button>
       {open && <ContextRepairDialog
