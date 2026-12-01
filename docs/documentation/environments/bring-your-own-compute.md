@@ -18,6 +18,10 @@ the universe. The [local quickstart](../getting-started/quickstart.md)
 provides both. For a deployed installation, the operator must expose the
 environment registration routes described in
 [Self-hosting](../deployment/self-hosting.md#configure-the-public-edge).
+If the deployment reserves creating and rotating registration keys to admins
+([`LIGHTSPEED_PLATFORM_REGISTRATION_KEYS_ADMIN_ONLY`](../reference/environment-variables.md#platform-settings)),
+an Organization Admin must create the key; Operators can still edit and
+revoke it.
 
 Use a machine and operating-system account whose permissions fit the work you
 want the agent to do. Commands execute as the daemon's user. A working directory

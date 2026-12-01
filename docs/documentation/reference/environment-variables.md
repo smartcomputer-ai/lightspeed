@@ -404,6 +404,7 @@ acceptance checks, follow [Company sign-in (SSO)](../access-and-security/single-
 | `LIGHTSPEED_PLATFORM_REQUEST_TIMEOUT_MS` | `1800000` (30 minutes) | Time allowed to receive one HTTP request, including a binary upload part. Set this to accommodate the slowest expected connection. The ingress must also allow the part body and keep the compose connection open while storage assembles the file. |
 | `LIGHTSPEED_PLATFORM_WORKSPACE_UPLOAD_MAX_BYTES` | `1099511627776` (1 TiB) | Total file content allowed in one workspace upload, from 1 byte to 1 TiB. The web UI reads this limit from the workspace tree. File bytes travel separately in binary parts. The Runtime setting `LIGHTSPEED_GATEWAY_MAX_BLOB_UPLOAD_BYTES` and ingress limits must admit each part (256 MiB for large browser uploads). |
 | `LIGHTSPEED_PLATFORM_WORKSPACE_UPLOAD_MAX_ENTRIES` | `10000` | Files and folders one workspace upload may contain, from 1 to 1,000,000. |
+| `LIGHTSPEED_PLATFORM_CONTENT_SECURITY_POLICY` | `img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'` | `Content-Security-Policy` header sent with the web UI's pages under `/app`. The default allows images only from the Platform's origin and `data:`/`blob:` URLs, allows requests only to the Platform's origin, and forbids framing; scripts and styles are not restricted. Set a full policy to replace it, or an empty value to send none. |
 | `LIGHTSPEED_PLATFORM_DEV_ENVD_ENDPOINT` | unset | Development only: `lightspeed-envd` endpoint offered as the default when registering an external environment. Set by `./dev.sh`; never in deployed configuration. |
 | `LIGHTSPEED_PLATFORM_DEV_SEED` | `false` (`true` in the authenticated full dev profile) | Development only: ensure the Test universe and Admin, Operator, Contributor, Viewer logins at startup. New logins share the bootstrap Admin password; existing passwords are preserved. |
 
@@ -420,6 +421,7 @@ default limit.
 | `LIGHTSPEED_PLATFORM_PERSONAL_ORGANIZATIONS` | `true` | Provision a personal organization for each admitted user. |
 | `LIGHTSPEED_PLATFORM_PERSONAL_UNIVERSE_QUOTA` | `25` | Default universe limit for personal organizations. Accepts 0 to 100,000. |
 | `LIGHTSPEED_PLATFORM_SHARED_UNIVERSE_QUOTA` | `100` | Default universe limit for shared organizations. Accepts 0 to 100,000. |
+| `LIGHTSPEED_PLATFORM_REGISTRATION_KEYS_ADMIN_ONLY` | `false` | Let only Organization Admins (and Platform Admins) create, rotate and declare environment registration keys, the operations that return a secret. Operators can still list, edit and revoke keys. |
 
 ### Saved CLI connections
 
