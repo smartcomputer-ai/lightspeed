@@ -6,6 +6,8 @@ import { identityEnv } from "../../test/identity-fixture.js";
 import { ensurePersonalOrganization } from "../personal-organizations.js";
 import { listPlatformSettings, platformSettings, putPlatformSetting, registrationKeysAdminOnly } from "../platform-settings.js";
 import { GateRefusal } from "../runtime-client.js";
+import { universeForPrincipal } from "./universes.js";
+import { serviceUserSubject } from "../../test/subject-fixture.js";
 
 let fixture: Awaited<ReturnType<typeof organizationFixture>>;
 beforeEach(async () => { fixture = await organizationFixture(); }, 30000);
@@ -84,6 +86,18 @@ it("reserves minting registration keys to Organization Admins while the setting 
   await fixture.asUser("owner");
   const listed = (await (await fixture.request("/api/ui/universes")).json()) as { handle: string; canMintRegistrationKeys: boolean }[];
   expect(listed.find(universe => universe.handle === "work")?.canMintRegistrationKeys).toBe(false);
+});
+
+it("lets an automation's service user mint registration keys while it is Organization Admin", async () => {
+  await fixture.db.insert(schema.platformSettings).values({ key: "registrationKeysAdminOnly", value: true });
+  const mints = async (role: "admin" | "member") => {
+    const [serviceUser] = await fixture.db.insert(schema.serviceUsers).values({ organizationId: "organization-a", name: `GitOps ${role}`, role }).returning();
+    await fixture.db.insert(schema.universeGrants).values({ universeId: fixture.universe.id, serviceUserId: serviceUser!.id, role: "owner" });
+    return (await universeForPrincipal(fixture.context, serviceUserSubject(serviceUser!), fixture.universe.id))?.caller.mintsRegistrationKeys;
+  };
+  expect(await mints("admin")).toBe(true);
+  // Owner of the universe alone is not enough.
+  expect(await mints("member")).toBe(false);
 });
 
 it("lets the environment decide whether only Organization Admins mint registration keys", async () => {
