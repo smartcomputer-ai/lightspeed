@@ -632,11 +632,7 @@ mod tests {
         let mut settings_only = replacement("authsec_2");
         settings_only.display_name = None;
         let kept = store
-            .update_token_credential(
-                &grant_id,
-                Some(&SecretId::new("authsec_2")),
-                settings_only,
-            )
+            .update_token_credential(&grant_id, Some(&SecretId::new("authsec_2")), settings_only)
             .await
             .expect("update")
             .expect("expected value matched");

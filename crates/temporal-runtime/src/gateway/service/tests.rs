@@ -849,18 +849,28 @@ async fn a_token_credential_is_declared_without_its_value_and_gets_one_later() {
     assert!(missing().await);
 
     // Created without a value, and still active.
-    let created = declare_tracker(&grants, &secrets, tracker_put(None, "Tracker", false), 4_000)
-        .await
-        .expect("create without a value");
+    let created = declare_tracker(
+        &grants,
+        &secrets,
+        tracker_put(None, "Tracker", false),
+        4_000,
+    )
+    .await
+    .expect("create without a value");
     assert!(created.created && !created.token_replaced);
     assert!(!created.grant.has_access_token);
     assert_eq!(created.grant.status, api::CredentialGrantStatus::Active);
     assert_eq!(stored_value(&grants, &secrets).await, None);
 
     // Exists without a value, no token, same settings: unchanged.
-    let same = declare_tracker(&grants, &secrets, tracker_put(None, "Tracker", false), 5_000)
-        .await
-        .expect("declare again");
+    let same = declare_tracker(
+        &grants,
+        &secrets,
+        tracker_put(None, "Tracker", false),
+        5_000,
+    )
+    .await
+    .expect("declare again");
     assert!(!same.created && !same.token_replaced);
     assert_eq!(same.grant.updated_at_ms, created.grant.updated_at_ms);
 
@@ -925,9 +935,14 @@ async fn a_token_credential_is_declared_without_its_value_and_gets_one_later() {
         .expect("declare without the token");
     assert!(!same.created && !same.token_replaced);
     assert_eq!(same.grant.updated_at_ms, set.grant.updated_at_ms);
-    let renamed = declare_tracker(&grants, &secrets, tracker_put(None, "Tracker", false), 7_000)
-        .await
-        .expect("rename keeping the value");
+    let renamed = declare_tracker(
+        &grants,
+        &secrets,
+        tracker_put(None, "Tracker", false),
+        7_000,
+    )
+    .await
+    .expect("rename keeping the value");
     assert!(!renamed.token_replaced && renamed.grant.has_access_token);
     assert_eq!(renamed.grant.display_name.as_deref(), Some("Tracker"));
     assert_eq!(

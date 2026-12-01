@@ -959,7 +959,9 @@ mod tests {
         };
         assert_eq!(
             message,
-            format!("model endpoint header \"x-api-key\": credential authgrant_router {NO_VALUE_YET}")
+            format!(
+                "model endpoint header \"x-api-key\": credential authgrant_router {NO_VALUE_YET}"
+            )
         );
     }
 

@@ -1716,7 +1716,10 @@ mod tests {
         let unset = grant("staticToken", false);
         assert!(lacks_value(&unset));
         assert_eq!(grant_row(&unset).unwrap()["status"], "active (no value)");
-        assert!(no_value_notice("tracker-token").contains("lightspeed credential replace tracker-token"));
+        assert!(
+            no_value_notice("tracker-token")
+                .contains("lightspeed credential replace tracker-token")
+        );
 
         // A credential with a value, or one that mints its token on demand,
         // reads as before.

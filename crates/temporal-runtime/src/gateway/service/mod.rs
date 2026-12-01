@@ -46,10 +46,9 @@ use catalogs::parse_client_context_key;
 use common::now_ms;
 use credentials_api::{
     api_credential_provider_kind, credential_grant_import_draft, credential_grant_put_draft,
-    credential_grant_view,
-    map_credential_broker_error, map_credential_error, parse_credential_grant_id,
-    registry_credential_grant_exposure, registry_credential_grant_status_for_filter,
-    require_retrievable_grant,
+    credential_grant_view, map_credential_broker_error, map_credential_error,
+    parse_credential_grant_id, registry_credential_grant_exposure,
+    registry_credential_grant_status_for_filter, require_retrievable_grant,
 };
 pub use environment_lifecycle::ReconcileFailureLog;
 use environment_lifecycle::parse_registry_environment_id;
@@ -4045,9 +4044,12 @@ impl AgentApiService for GatewayAgentApi {
         self.authorize_method(METHOD_CREDENTIALS_GRANTS_IMPORT, None)
             .await?;
         let draft = credential_grant_import_draft(params, now_ms()?)?;
-        let record =
-            credentials_api::create_token_credential(self.store.as_ref(), self.store.as_ref(), draft)
-                .await?;
+        let record = credentials_api::create_token_credential(
+            self.store.as_ref(),
+            self.store.as_ref(),
+            draft,
+        )
+        .await?;
         Ok(CredentialGrantImportResponse {
             grant: credential_grant_view(record),
         })
