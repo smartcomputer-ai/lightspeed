@@ -232,6 +232,29 @@ pub enum TurnOutcome {
     Cancelled,
 }
 
+impl TurnOutcome {
+    /// Whether a turn ending this way delivered the user input its request carried:
+    /// the provider accepted the request and the model's answer to it is now in the
+    /// context.
+    ///
+    /// A final output, queued tool calls and approval requests are such answers.
+    /// Nothing else is. A rejected request was refused outright. A context-limit
+    /// turn keeps none of the model's output, whether the provider refused the
+    /// request for its size or cut the answer off, so the retry after compaction is
+    /// still the first delivery. A failed or cancelled turn ends its run, so nothing
+    /// asks after it; an outage, a filtered answer and a truncated one are not
+    /// counted as delivery either way.
+    pub fn delivers_carried_input(&self) -> bool {
+        match self {
+            Self::FinalOutput { .. } | Self::ToolCallsQueued | Self::ApprovalsRequested => true,
+            Self::ContextLimit { .. }
+            | Self::Failed { .. }
+            | Self::Rejected { .. }
+            | Self::Cancelled => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LlmGenerationFacts {
     pub provider_response_id: Option<String>,
@@ -493,6 +516,9 @@ pub(crate) fn apply_event(state: &mut CoreAgentState, event: &Event) -> Result<(
                 TurnOutcome::Cancelled => TurnStatus::Cancelled,
             };
             active_run.active_turn_id = None;
+            if outcome.delivers_carried_input() {
+                crate::core::components::run::mark_carried_input_delivered(active_run);
+            }
             crate::core::components::run::prune_settled_run_records(active_run);
             Ok(())
         }
@@ -571,4 +597,24 @@ fn active_turn_mut(
     active_run.turns.get_mut(&turn_id).ok_or_else(|| {
         DomainError::InvariantViolation(format!("active turn {} is missing", turn_id))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_answer_kept_in_context_delivers_the_input_it_was_given() {
+        for (outcome, delivers) in [
+            (TurnOutcome::FinalOutput { output: None }, true),
+            (TurnOutcome::ToolCallsQueued, true),
+            (TurnOutcome::ApprovalsRequested, true),
+            (TurnOutcome::ContextLimit { failure_ref: None }, false),
+            (TurnOutcome::Failed { failure_ref: None }, false),
+            (TurnOutcome::Rejected { failure_ref: None }, false),
+            (TurnOutcome::Cancelled, false),
+        ] {
+            assert_eq!(outcome.delivers_carried_input(), delivers, "{outcome:?}");
+        }
+    }
 }

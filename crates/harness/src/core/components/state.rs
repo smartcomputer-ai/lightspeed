@@ -12,7 +12,7 @@ use crate::{
 /// replay would have set differently: a new field filled from events already in the log,
 /// a changed reduction, or a removed field something still needs. A field only new event
 /// kinds can fill does not need it, because replay would leave it empty too.
-pub const SESSION_CHECKPOINT_FORMAT_VERSION: u32 = 3;
+pub const SESSION_CHECKPOINT_FORMAT_VERSION: u32 = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]

@@ -666,7 +666,7 @@ async fn temporal_live_session_start_then_run_start_completes_openai_run() -> an
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires ./dev.sh infra, Postgres, Temporal, and OPENAI_API_KEY (costs real money)"]
-async fn temporal_live_provider_rejection_then_redaction_lets_the_session_continue()
+async fn temporal_live_provider_rejection_withdraws_the_input_and_the_session_continues()
 -> anyhow::Result<()> {
     let _lock = LIVE_TEST_LOCK.lock().await;
     let _ = dotenvy::dotenv();
@@ -2301,7 +2301,8 @@ async fn run_session_metadata_live_client(
 /// An image the provider cannot process: admission sees a PNG signature, the
 /// runtime cannot read its header and sends it unchanged, and the provider
 /// rejects the whole request. The run fails as `requestRejected` and its
-/// message is the provider's own text, not a runtime wrapper.
+/// message is the provider's own text, not a runtime wrapper. No model took the
+/// input, so it leaves the active context and the next run succeeds.
 async fn run_provider_rejection_live_client(
     client: Client,
     task_queue: String,
@@ -2400,23 +2401,84 @@ async fn run_provider_rejection_live_client(
         "the provider's message is kept without runtime wrapping: {message}"
     );
 
-    // Every later run resends the image and fails the same way. Replacing it
-    // in place with a placeholder lets the session continue.
-    let image = read_session_view(&api, &session_id)
+    // The provider never took the input, so the session withdrew it before the
+    // run failed: both entries, joined to the run, ahead of `runFailed`.
+    let input: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            api::SessionEventKindView::ContextEntriesApplied { entries, .. } => Some(entries),
+            _ => None,
+        })
+        .flatten()
+        .filter(|entry| {
+            matches!(
+                &entry.source,
+                Some(api::ContextEntrySourceView::RunInput { run_id, .. })
+                    if run_id.as_str() == run.id.as_str()
+            )
+        })
+        .map(|entry| entry.id.clone())
+        .collect();
+    assert!(input.len() >= 2, "the image and the text: {input:?}");
+    let withdrawn = events
+        .iter()
+        .find(|event| {
+            matches!(
+                event.kind,
+                api::SessionEventKindView::ContextEntriesRemoved {
+                    reason: api::ContextRemovalReason::InputRejected,
+                    ..
+                }
+            )
+        })
+        .expect("the rejected input is withdrawn");
+    assert_eq!(withdrawn.joins.run_id.as_deref(), Some(run.id.as_str()));
+    let api::SessionEventKindView::ContextEntriesRemoved { entry_ids, .. } = &withdrawn.kind else {
+        unreachable!("matched above");
+    };
+    assert_eq!(entry_ids, &input);
+    let failed_seq = events
+        .iter()
+        .find(|event| matches!(event.kind, api::SessionEventKindView::RunFailed { .. }))
+        .map(|event| event.cursor.seq)
+        .expect("runFailed event");
+    assert!(withdrawn.cursor.seq < failed_seq);
+    let active = read_session_view(&api, &session_id)
+        .await?
+        .active_context
+        .entries;
+    assert!(
+        active
+            .iter()
+            .all(|entry| !input.contains(&entry.id) && entry.content.media_handle.is_none()),
+        "the image is no longer in the active context"
+    );
+
+    // So the session simply continues, with no repair.
+    let next = start_text_run(&api, &session_id, "Reply with the single word: continued").await?;
+    let next = wait_for_terminal_run(&api, &session_id, next.id.as_str()).await?;
+    assert_eq!(next.status, api::RunStatus::Completed, "{next:?}");
+
+    // Replacing an active entry in place by id, here the message just sent,
+    // keeps its id and is a no-op when repeated.
+    let message = read_session_view(&api, &session_id)
         .await?
         .active_context
         .entries
         .into_iter()
-        .find(|entry| entry.content.media_handle.is_some())
-        .expect("image entry in active context");
-    let placeholder = format!(
-        "[image · {} · removed by operator]",
-        image.content.media_handle.as_deref().unwrap_or_default()
-    );
+        .find(|entry| {
+            matches!(
+                &entry.source,
+                Some(api::ContextEntrySourceView::RunInput { run_id, .. })
+                    if run_id.as_str() == next.id.as_str()
+            )
+        })
+        .expect("the follow-up message in active context");
+    let placeholder = "[removed by operator]".to_owned();
     let replace = api::ContextReplaceParams {
         session_id: session_id.as_str().to_owned(),
         entries: vec![api::ContextReplaceEntry {
-            entry_id: image.id.clone(),
+            entry_id: message.id.clone(),
             item: InputItem::Text {
                 provenance_ref: None,
                 origin: None,
@@ -2428,7 +2490,7 @@ async fn run_provider_rejection_live_client(
     assert_eq!(
         replaced.results,
         vec![api::ContextReplaceResult {
-            entry_id: image.id.clone(),
+            entry_id: message.id.clone(),
             status: api::ContextReplaceStatus::Replaced,
             failure: None,
         }]
@@ -2438,9 +2500,8 @@ async fn run_provider_rejection_live_client(
         .active_context
         .entries
         .into_iter()
-        .find(|entry| entry.id == image.id)
+        .find(|entry| entry.id == message.id)
         .expect("replaced entry keeps its id");
-    assert_eq!(entry.content.media_handle, None);
     assert_eq!(entry.text.as_deref(), Some(placeholder.as_str()));
     let retried = api.replace_context(replace).await?;
     assert_eq!(
@@ -2448,14 +2509,5 @@ async fn run_provider_rejection_live_client(
         api::ContextReplaceStatus::Unchanged
     );
     assert_eq!(retried.context_revision, replaced.context_revision);
-
-    let next = start_text_run(
-        &api,
-        &session_id,
-        "The image was removed. Reply with the single word: continued",
-    )
-    .await?;
-    let next = wait_for_terminal_run(&api, &session_id, next.id.as_str()).await?;
-    assert_eq!(next.status, api::RunStatus::Completed, "{next:?}");
     Ok(())
 }

@@ -2123,6 +2123,7 @@ fn tool_event_revision(base_revision: u64) -> Result<u64, AgentApiError> {
 fn context_removal_reason_to_api(reason: &ContextRemovalReason) -> api::ContextRemovalReason {
     match reason {
         ContextRemovalReason::ProviderCompacted => api::ContextRemovalReason::ProviderCompacted,
+        ContextRemovalReason::InputRejected => api::ContextRemovalReason::InputRejected,
     }
 }
 
@@ -4904,6 +4905,34 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn withdrawn_rejected_input_projects_its_reason() {
+        let blobs = InMemoryBlobStore::new();
+        let projector = CoreAgentProjector::new(&blobs);
+
+        let removed = projector
+            .project_event_kind(&CoreAgentEvent::Context(ContextEvent::EntriesRemoved {
+                base_revision: 3,
+                entry_ids: vec![ContextEntryId::new(5), ContextEntryId::new(6)],
+                reason: ContextRemovalReason::InputRejected,
+            }))
+            .await
+            .expect("project rejected-input removal");
+        assert_eq!(
+            removed,
+            SessionEventKindView::ContextEntriesRemoved {
+                base_revision: 3,
+                revision: 4,
+                entry_ids: vec!["item_5".to_owned(), "item_6".to_owned()],
+                reason: api::ContextRemovalReason::InputRejected,
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(&removed).expect("event serializes")["reason"],
+            serde_json::json!("inputRejected")
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn workflow_tool_config_projects_bounded_diagnostics() {
         let blobs = InMemoryBlobStore::new();
         let projector = CoreAgentProjector::new(&blobs);
@@ -6047,6 +6076,7 @@ mod tests {
             source: RunSource::Input { input: Vec::new() },
             input_entry_ids: Vec::new(),
             input_consumed_by_turn_id: None,
+            input_delivered: false,
             run_config: Default::default(),
             input_limit_tokens: None,
             config_revision: 0,

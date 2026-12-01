@@ -2437,6 +2437,15 @@ mod tests {
             .await
             .expect("read message");
         assert_eq!(message, REJECTION.as_bytes());
+        // The provider never took the input, so the next run does not send it again.
+        assert!(
+            driven
+                .state
+                .context
+                .entries
+                .iter()
+                .all(|entry| !matches!(entry.source, harness::ContextEntrySource::RunInput { .. }))
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

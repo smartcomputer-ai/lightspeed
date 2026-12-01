@@ -214,6 +214,9 @@ impl ContextSnapshot {
 #[serde(rename_all = "snake_case")]
 pub enum ContextRemovalReason {
     ProviderCompacted,
+    /// The provider rejected the request that first carried these entries of user
+    /// input, so no model ever took them and their run withdrew them before it ended.
+    InputRejected,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1018,6 +1021,10 @@ pub fn plan_next(state: &CoreAgentState) -> Result<Vec<CoreAgentEventProposal>, 
     if state.context.compaction.is_pending() {
         return Ok(Vec::new());
     }
+    // Ahead of any compaction, so a summary never takes in what the provider refused.
+    if let Some(proposal) = rejected_input_withdrawal_proposal(state) {
+        return Ok(vec![proposal]);
+    }
     if let Some(proposal) = provider_compacted_prune_proposal(state)? {
         return Ok(vec![proposal]);
     }
@@ -1410,6 +1417,80 @@ pub(crate) fn missing_steering_entries_after(
     }
 
     context_entries_after(state, last_entry_id, inputs)
+}
+
+/// User input the run's latest request carried to a provider for the first time,
+/// when the provider rejected that request: the run's input and each steering batch
+/// that some request has carried and none has delivered, as far as their entries are
+/// still active. In context order.
+///
+/// A rejected request delivered nothing, so this input never reached a model. Left in
+/// the context it would be sent again by every later run and rejected the same way.
+/// Input an earlier turn of the run delivered stays: the model answered it, and that
+/// answer is in the context. So does steering no request has carried, which was not
+/// rejected and is written down for the next run.
+///
+/// How the run then ends does not matter: a cancel that arrives after the rejection
+/// still leaves input no provider will take. Empty once the entries are removed, so
+/// the withdrawal is proposed once.
+fn rejected_input_entry_ids(
+    state: &CoreAgentState,
+    active_run: &crate::ActiveRun,
+) -> Vec<ContextEntryId> {
+    let rejected = active_run.turns.values().next_back().is_some_and(|turn| {
+        turn.status == crate::TurnStatus::Failed
+            && matches!(turn.outcome, Some(crate::TurnOutcome::Rejected { .. }))
+    });
+    if !rejected {
+        return Vec::new();
+    }
+    let mut undelivered = BTreeSet::new();
+    if active_run.input_consumed_by_turn_id.is_some() && !active_run.input_delivered {
+        undelivered.extend(active_run.input_entry_ids.iter().copied());
+    }
+    for steering in &active_run.steering {
+        if steering.consumed_by_turn_id.is_some() && !steering.delivered {
+            undelivered.extend(steering.entry_ids.iter().copied());
+        }
+    }
+    state
+        .context
+        .entries
+        .iter()
+        .map(|entry| entry.entry_id)
+        .filter(|entry_id| undelivered.contains(entry_id))
+        .collect()
+}
+
+/// The run planner holds the run's terminal event back while this is true.
+pub(crate) fn has_rejected_input_to_withdraw(
+    state: &CoreAgentState,
+    active_run: &crate::ActiveRun,
+) -> bool {
+    !rejected_input_entry_ids(state, active_run).is_empty()
+}
+
+/// Withdraws [`rejected_input_entry_ids`] from the active context. The event log and
+/// the run record keep the input. Joined to the run and the rejected turn, so a
+/// reader of the log can tell which request the entries went out with.
+fn rejected_input_withdrawal_proposal(state: &CoreAgentState) -> Option<CoreAgentEventProposal> {
+    let active_run = state.runs.active.as_ref()?;
+    let entry_ids = rejected_input_entry_ids(state, active_run);
+    if entry_ids.is_empty() {
+        return None;
+    }
+    Some(CoreAgentEventProposal::new(
+        CoreAgentJoins {
+            run_id: Some(active_run.run_id),
+            turn_id: active_run.turns.keys().next_back().copied(),
+            ..CoreAgentJoins::default()
+        },
+        CoreAgentEvent::Context(Event::EntriesRemoved {
+            base_revision: state.context.revision,
+            entry_ids,
+            reason: ContextRemovalReason::InputRejected,
+        }),
+    ))
 }
 
 fn input_index(index: usize) -> Result<u32, DomainError> {

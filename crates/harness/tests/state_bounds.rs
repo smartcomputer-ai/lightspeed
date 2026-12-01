@@ -700,10 +700,112 @@ fn steering_keeps_a_window_and_never_drops_what_has_not_reached_a_turn() {
     session.assert_replays();
 }
 
+/// The window drops only batches a model has answered. More than a window of them
+/// going out for the first time in a request the provider rejects are all withdrawn.
+#[test]
+fn steering_a_rejected_request_first_carried_is_withdrawn_past_any_window() {
+    let mut session = Session::open();
+    session.admit(request_run(1));
+    let request = session.tool_turns(1, |_, _| {});
+    let batches = MAX_RETAINED_STEERING_BATCHES as u64 + 8;
+    for index in 1..=batches {
+        session.admit(CoreAgentCommand::RequestRunSteering {
+            run_id: request.run_id,
+            submission_id: SubmissionId::new(format!("steer-{index}")),
+            input: vec![message(
+                ContextMessageRole::User,
+                format!("steer-{index}"),
+                None,
+            )],
+            requested_by: None,
+        });
+    }
+    session.generate(tool_turn(&request));
+    let request = session.tool_turns(0, |_, _| {});
+    let carried = session
+        .active_run()
+        .steering
+        .iter()
+        .filter(|steering| steering.consumed_by_turn_id == Some(request.turn_id))
+        .count();
+    assert_eq!(carried as u64, batches);
+
+    let mut rejected = generation(&request, facts(LlmFinish::Failed));
+    rejected.status = LlmGenerationStatus::Rejected;
+    rejected.facts.usage = None;
+    session.generate(rejected);
+    assert_eq!(session.active_run().steering.len() as u64, batches);
+    assert!(matches!(session.pump(), CoreAgentAction::Idle));
+
+    let withdrawn: Vec<_> = session
+        .log
+        .iter()
+        .filter_map(
+            |entry| match CoreAgentCodec.decode_entry(entry).expect("decode").event {
+                CoreAgentEvent::Context(ContextEvent::EntriesRemoved {
+                    entry_ids,
+                    reason: ContextRemovalReason::InputRejected,
+                    ..
+                }) => Some(entry_ids),
+                _ => None,
+            },
+        )
+        .collect();
+    assert_eq!(withdrawn.len(), 1);
+    assert_eq!(withdrawn[0].len() as u64, batches);
+    assert!(
+        session
+            .state()
+            .context
+            .entries
+            .iter()
+            .all(|entry| !matches!(entry.source, ContextEntrySource::Steering { .. }))
+    );
+    session.assert_replays();
+}
+
 const UNIVERSE: u128 = 7;
 const CODE_TOOL: &str = "code_execute";
 const NOTIFY_TOOL: &str = "notify";
 const SUBMIT_TOOL: &str = "job_submit";
+
+/// Whether a model answered a run's input is decided by a turn whose record is long
+/// gone when a late request is rejected. The run keeps that fact itself, so the
+/// rejection withdraws nothing and the log reduces to the same answer.
+#[test]
+fn a_rejection_late_in_a_run_keeps_input_whose_answering_turn_is_gone() {
+    let mut session = Session::open();
+    session.admit(request_run(1));
+    // Short of the first compaction, which would cover the input.
+    let request = session.tool_turns(20, |_, _| {});
+    let run = session.active_run();
+    assert!(run.input_delivered);
+    assert!(
+        !run.turns
+            .contains_key(&run.input_consumed_by_turn_id.expect("carried"))
+    );
+    let before = session.state().context.entries.clone();
+
+    let mut rejected = generation(&request, facts(LlmFinish::Failed));
+    rejected.status = LlmGenerationStatus::Rejected;
+    rejected.facts.usage = None;
+    session.generate(rejected);
+    assert!(matches!(session.pump(), CoreAgentAction::Idle));
+
+    let record = session.state().runs.finished.last().expect("record");
+    assert_eq!(
+        record.failure.as_ref().map(|failure| &failure.kind),
+        Some(&RunFailureKind::RequestRejected)
+    );
+    assert_eq!(session.state().context.entries, before);
+    assert!(
+        session
+            .log
+            .iter()
+            .all(|entry| entry.event.kind != event_kind::CONTEXT_ENTRIES_REMOVED)
+    );
+    session.assert_replays();
+}
 
 fn system_tool(
     name: &str,

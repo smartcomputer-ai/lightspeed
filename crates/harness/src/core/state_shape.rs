@@ -379,6 +379,7 @@ fn active_run() -> ActiveRun {
         source: run_source(),
         input_entry_ids: vec![ContextEntryId::new(1)],
         input_consumed_by_turn_id: Some(TurnId::new(10)),
+        input_delivered: true,
         run_config: RunConfig {
             max_turns: Some(10),
             model_override: Some(model()),
@@ -400,6 +401,8 @@ fn active_run() -> ActiveRun {
             input: vec![input_entry("steer")],
             entry_ids: vec![ContextEntryId::new(2)],
             consumed_by_turn_id: Some(TurnId::new(11)),
+            // The value an absent field does not read as.
+            delivered: false,
         }],
         turns: BTreeMap::from([
             turn_state(

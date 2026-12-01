@@ -1070,6 +1070,7 @@ fn workflow_with_parked_tool_batch(spec: harness::AwaitSpec) -> AgentSessionWork
         },
         input_entry_ids: Vec::new(),
         input_consumed_by_turn_id: None,
+        input_delivered: false,
         run_config: crate::default_run_config(),
         input_limit_tokens: None,
         config_revision: 0,

@@ -784,6 +784,7 @@ mod tests {
             source: crate::RunSource::Input { input: Vec::new() },
             input_entry_ids: Vec::new(),
             input_consumed_by_turn_id: None,
+            input_delivered: false,
             run_config: crate::RunConfig::default(),
             input_limit_tokens: None,
             config_revision: 0,

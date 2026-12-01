@@ -8290,6 +8290,23 @@ mod tests {
             )
             .expect("resume rejected generation");
         entries.extend(commit_action(&mut drive, resumed));
+        // The rejected input leaves the context in an append of its own, and the
+        // run fails on the next.
+        let withdraw = drive.next_action(31, 8).expect("withdraw input");
+        let withdrawn = commit_action(&mut drive, withdraw);
+        assert!(matches!(
+            withdrawn.as_slice(),
+            [CoreAgentEntry {
+                event: CoreAgentEvent::Context(ContextEvent::EntriesRemoved {
+                    reason: ContextRemovalReason::InputRejected,
+                    ..
+                }),
+                ..
+            }]
+        ));
+        assert!(drive.state().runs.active.is_some());
+        assert!(drive.state().context.entries.is_empty());
+        entries.extend(withdrawn);
         let fail_run = drive.next_action(31, 8).expect("fail run");
         entries.extend(commit_action(&mut drive, fail_run));
 
@@ -14583,6 +14600,12 @@ mod tests {
             (LlmGenerationStatus::Succeeded, LlmFinish::ContentFilter),
             (LlmGenerationStatus::Rejected, LlmFinish::Failed),
         ] {
+            // A rejected request takes the input it carried out with it.
+            let expected: &[&str] = if status == LlmGenerationStatus::Rejected {
+                &["ReasoningState"]
+            } else {
+                &["User", "ReasoningState"]
+            };
             let mut logged = LoggedDrive::open(config(), &["tool_a"]);
             logged.request_run(b"input");
             let request = logged.until_generate();
@@ -14595,7 +14618,7 @@ mod tests {
             ));
             assert!(matches!(logged.pump(), CoreAgentAction::Idle));
             assert_eq!(logged.last_run().status, RunStatus::Failed);
-            assert_eq!(context_kinds(&logged.drive), ["User", "ReasoningState"]);
+            assert_eq!(context_kinds(&logged.drive), expected);
             logged.request_run(b"next");
             let next = logged.until_generate();
             assert_tool_calls_answered(openai_items(&next));
@@ -18164,5 +18187,472 @@ mod tests {
         until_compaction(&mut logged);
         let run = logged.drive.state().runs.active.as_ref().expect("a run");
         assert!(!run.entry_guard_attempted);
+    }
+
+    fn rejected_turn(request: &LlmGenerationRequest) -> LlmGenerationResult {
+        generation_result(
+            request,
+            LlmGenerationStatus::Rejected,
+            LlmFinish::Failed,
+            Vec::new(),
+            Vec::new(),
+        )
+    }
+
+    /// Each withdrawal of rejected input in the log: its position, its joins and
+    /// the entries it removed.
+    fn rejected_input_withdrawals(
+        log: &[CoreAgentEntry],
+    ) -> Vec<(usize, &CoreAgentJoins, &[ContextEntryId])> {
+        log.iter()
+            .enumerate()
+            .filter_map(|(index, entry)| match &entry.event {
+                CoreAgentEvent::Context(ContextEvent::EntriesRemoved {
+                    entry_ids,
+                    reason: ContextRemovalReason::InputRejected,
+                    ..
+                }) => Some((index, &entry.joins, entry_ids.as_slice())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn input_entries_of(entries: &[ContextEntry], run_id: RunId) -> Vec<ContextEntryId> {
+        entries
+            .iter()
+            .filter(|entry| {
+                matches!(entry.source, ContextEntrySource::RunInput { run_id: of, .. } if of == run_id)
+            })
+            .map(|entry| entry.entry_id)
+            .collect()
+    }
+
+    fn assert_failed_as_rejected(logged: &LoggedDrive) {
+        let run = logged.last_run();
+        assert_eq!(run.status, RunStatus::Failed);
+        assert_eq!(
+            run.failure.as_ref().map(|failure| &failure.kind),
+            Some(&RunFailureKind::RequestRejected)
+        );
+    }
+
+    /// The session this is for: a message the provider will never take must not be
+    /// sent again by every run after it.
+    #[test]
+    fn a_rejected_first_request_withdraws_the_runs_input_before_the_run_fails() {
+        let mut logged = LoggedDrive::open(config(), &[]);
+        logged.request_run(b"earlier");
+        let request = logged.until_generate();
+        logged.resume(final_turn(&request));
+        assert!(matches!(logged.pump(), CoreAgentAction::Idle));
+        let earlier = logged.drive.state().context.entries.clone();
+
+        logged.request_run(b"an image this model cannot read");
+        let request = logged.until_generate();
+        let input = input_entries_of(openai_items(&request), request.run_id);
+        assert_eq!(input.len(), 1);
+        let run = logged.drive.state().runs.active.as_ref().expect("active");
+        assert_eq!(run.input_consumed_by_turn_id, Some(request.turn_id));
+        assert!(!run.input_delivered, "planned is not delivered");
+        logged.resume(rejected_turn(&request));
+        assert!(matches!(logged.pump(), CoreAgentAction::Idle));
+
+        // Rejected turn, withdrawal, failure: in that order and nothing between.
+        let tail = &logged.log[logged.log.len() - 3..];
+        assert!(matches!(
+            tail[0].event,
+            CoreAgentEvent::Turn(TurnEvent::Completed {
+                outcome: TurnOutcome::Rejected { .. },
+                ..
+            })
+        ));
+        let withdrawals = rejected_input_withdrawals(&logged.log);
+        let [(index, joins, entry_ids)] = withdrawals.as_slice() else {
+            panic!("one withdrawal, got {withdrawals:?}");
+        };
+        assert_eq!(*index, logged.log.len() - 2);
+        assert_eq!(*entry_ids, input.as_slice());
+        assert_eq!(joins.run_id, Some(request.run_id));
+        assert_eq!(joins.turn_id, Some(request.turn_id));
+        assert!(matches!(
+            tail[2].event,
+            CoreAgentEvent::Run(RunEvent::Failed { .. })
+        ));
+        assert_failed_as_rejected(&logged);
+        assert_eq!(turns_started(&logged.log), 2, "no turn after the rejection");
+
+        // Only the active context changed. The record still has what was sent.
+        assert_eq!(logged.drive.state().context.entries, earlier);
+        let crate::RunSource::Input { input: recorded } = &logged.last_run().source;
+        assert_eq!(
+            recorded[0].content.content_ref,
+            BlobRef::from_bytes(b"an image this model cannot read")
+        );
+        logged.assert_replays(|_| {});
+
+        // The session goes on as if the message had never been sent.
+        logged.request_run(b"next");
+        let next = logged.until_generate();
+        assert!(
+            openai_items(&next)
+                .iter()
+                .all(|entry| !input.contains(&entry.entry_id))
+        );
+        assert_eq!(
+            input_entries_of(openai_items(&next), request.run_id),
+            Vec::<ContextEntryId>::new()
+        );
+        logged.resume(final_turn(&next));
+        assert!(matches!(logged.pump(), CoreAgentAction::Idle));
+        assert_eq!(logged.last_run().status, RunStatus::Completed);
+        assert_eq!(rejected_input_withdrawals(&logged.log).len(), 1);
+        logged.assert_replays(|_| {});
+    }
+
+    #[test]
+    fn every_entry_of_a_rejected_input_is_withdrawn_together() {
+        let mut logged = LoggedDrive::open(config(), &[]);
+        let image = ContextEntryInput {
+            preview: Some("[image: chart.png]".to_owned()),
+            content: crate::ContentRef {
+                content_ref: BlobRef::from_bytes(b"png-bytes"),
+                media_type: Some("image/png".to_owned()),
+                provider_kind: None,
+            },
+            ..message_input(ContextMessageRole::User, BlobRef::from_bytes(b"png-bytes"))
+        };
+        logged.admit(request_run_command(
+            None,
+            vec![
+                message_input(
+                    ContextMessageRole::User,
+                    BlobRef::from_bytes(b"look at this"),
+                ),
+                image,
+            ],
+            run_config(),
+        ));
+        let request = logged.until_generate();
+        let input = input_entries_of(openai_items(&request), request.run_id);
+        assert_eq!(input.len(), 2);
+        logged.resume(rejected_turn(&request));
+        assert!(matches!(logged.pump(), CoreAgentAction::Idle));
+
+        let withdrawals = rejected_input_withdrawals(&logged.log);
+        let [(_, _, entry_ids)] = withdrawals.as_slice() else {
+            panic!("one withdrawal, got {withdrawals:?}");
+        };
+        assert_eq!(*entry_ids, input.as_slice());
+        assert!(logged.drive.state().context.entries.is_empty());
+        assert_failed_as_rejected(&logged);
+        logged.assert_replays(|_| {});
+    }
+
+    /// The model answered the input with a tool call, and that call and its result
+    /// are in the context. Taking the input out from under them would leave a
+    /// conversation nobody had. The answering turn's record is pruned by then, so
+    /// this reads the run's own marker.
+    #[test]
+    fn a_rejection_after_the_model_answered_the_input_withdraws_nothing() {
+        let mut logged = LoggedDrive::open(config(), &["tool_a"]);
+        logged.request_run(b"input");
+        tool_round(&mut logged, 0);
+        let run = logged.drive.state().runs.active.as_ref().expect("active");
+        assert!(run.input_delivered);
+        let request = logged.until_generate();
+        let before = logged.drive.state().context.entries.clone();
+        logged.resume(rejected_turn(&request));
+        let run = logged.drive.state().runs.active.as_ref().expect("active");
+        assert_eq!(run.turns.len(), 1, "only the rejected turn is still held");
+        assert!(matches!(logged.pump(), CoreAgentAction::Idle));
+
+        assert!(rejected_input_withdrawals(&logged.log).is_empty());
+        assert_eq!(logged.drive.state().context.entries, before);
+        assert_eq!(
+            input_entries_of(&logged.drive.state().context.entries, request.run_id).len(),
+            1
+        );
+        assert_failed_as_rejected(&logged);
+        logged.assert_replays(|_| {});
+    }
+
+    /// An overflow keeps nothing of the model's, so the retry after compaction is
+    /// still the first time the input could be delivered.
+    #[test]
+    fn a_rejection_after_an_overflow_and_compaction_still_withdraws_the_input() {
+        let mut logged = LoggedDrive::open(compaction_config(), &[]);
+        // Enough settled turns that compaction covers a prefix and leaves the tail.
+        for text in [&b"first"[..], b"second", b"third"] {
+            logged.request_run(text);
+            let request = logged.until_generate();
+            logged.resume(final_turn(&request));
+            assert!(matches!(logged.pump(), CoreAgentAction::Idle));
+        }
+
+        logged.request_run(b"input");
+        let request = logged.until_generate();
+        let input = input_entries_of(openai_items(&request), request.run_id);
+        logged.resume(overflow_result(&request));
+        let run = logged.drive.state().runs.active.as_ref().expect("active");
+        assert!(!run.input_delivered, "an overflow delivers nothing");
+        let compaction = until_compaction(&mut logged);
+        finish_compaction(&mut logged, &compaction, ContextCompactionStatus::Succeeded);
+        let retry = logged.until_generate();
+        assert_eq!(
+            input_entries_of(openai_items(&retry), retry.run_id),
+            input,
+            "the retry carries the input again"
+        );
+        logged.resume(rejected_turn(&retry));
+        assert!(matches!(logged.pump(), CoreAgentAction::Idle));
+
+        let withdrawals = rejected_input_withdrawals(&logged.log);
+        let [(_, joins, entry_ids)] = withdrawals.as_slice() else {
+            panic!("one withdrawal, got {withdrawals:?}");
+        };
+        assert_eq!(*entry_ids, input.as_slice());
+        assert_eq!(joins.turn_id, Some(retry.turn_id));
+        assert_failed_as_rejected(&logged);
+        logged.assert_replays(|_| {});
+    }
+
+    /// One tool round with a steer landing while the batch runs, so the next
+    /// request is the first to carry it.
+    fn tool_round_with_steering(logged: &mut LoggedDrive, text: &[u8]) {
+        let request = logged.until_generate();
+        logged.resume(tool_call_turn(
+            &request,
+            LlmFinish::ToolCalls,
+            vec![observed_call("call_steered", "tool_a")],
+        ));
+        let batch = logged.until_tools();
+        logged.steer(batch.run_id, text);
+        let action = logged
+            .drive
+            .resume_tool_batch(completed_tool_result(&batch), 80)
+            .expect("resume batch");
+        logged.commit(action);
+    }
+
+    fn steering_entries_of(entries: &[ContextEntry]) -> Vec<ContextEntryId> {
+        entries
+            .iter()
+            .filter(|entry| matches!(entry.source, ContextEntrySource::Steering { .. }))
+            .map(|entry| entry.entry_id)
+            .collect()
+    }
+
+    /// The input was answered; the steer went out for the first time with the
+    /// request the provider refused.
+    #[test]
+    fn steering_first_carried_by_a_rejected_request_is_withdrawn_and_the_input_stays() {
+        let mut logged = LoggedDrive::open(config(), &["tool_a"]);
+        logged.request_run(b"input");
+        tool_round_with_steering(&mut logged, b"a correction it cannot read");
+        let request = logged.until_generate();
+        let steering = steering_entries_of(openai_items(&request));
+        assert_eq!(steering.len(), 1);
+        let run = logged.drive.state().runs.active.as_ref().expect("active");
+        assert_eq!(run.steering[0].consumed_by_turn_id, Some(request.turn_id));
+        assert!(!run.steering[0].delivered);
+        logged.resume(rejected_turn(&request));
+        assert!(matches!(logged.pump(), CoreAgentAction::Idle));
+
+        let withdrawals = rejected_input_withdrawals(&logged.log);
+        let [(_, joins, entry_ids)] = withdrawals.as_slice() else {
+            panic!("one withdrawal, got {withdrawals:?}");
+        };
+        assert_eq!(*entry_ids, steering.as_slice());
+        assert_eq!(joins.turn_id, Some(request.turn_id));
+        let entries = &logged.drive.state().context.entries;
+        assert_eq!(input_entries_of(entries, request.run_id).len(), 1);
+        assert_eq!(steering_in_context(&logged.drive), 0);
+        assert_tool_calls_answered(entries);
+        assert_failed_as_rejected(&logged);
+        logged.assert_replays(|_| {});
+    }
+
+    #[test]
+    fn steering_the_model_answered_in_an_earlier_turn_survives_a_later_rejection() {
+        let mut logged = LoggedDrive::open(config(), &["tool_a"]);
+        logged.request_run(b"input");
+        tool_round_with_steering(&mut logged, b"a correction");
+        tool_round(&mut logged, 1);
+        let run = logged.drive.state().runs.active.as_ref().expect("active");
+        assert!(run.steering[0].delivered);
+        let request = logged.until_generate();
+        logged.resume(rejected_turn(&request));
+        assert!(matches!(logged.pump(), CoreAgentAction::Idle));
+
+        assert!(rejected_input_withdrawals(&logged.log).is_empty());
+        assert_eq!(steering_in_context(&logged.drive), 1);
+        assert_failed_as_rejected(&logged);
+        logged.assert_replays(|_| {});
+    }
+
+    /// The API acknowledged this steer and no request carried it, so nothing
+    /// rejected it. It is written down for the next run while the input goes.
+    #[test]
+    fn steering_no_request_carried_is_still_written_when_the_input_is_withdrawn() {
+        let mut logged = LoggedDrive::open(config(), &[]);
+        logged.request_run(b"input");
+        let request = logged.until_generate();
+        logged.steer(request.run_id, b"a correction");
+        logged.resume(rejected_turn(&request));
+        assert!(matches!(logged.pump(), CoreAgentAction::Idle));
+
+        let tail = &logged.log[logged.log.len() - 3..];
+        assert!(matches!(
+            tail[0].event,
+            CoreAgentEvent::Context(ContextEvent::EntriesRemoved {
+                reason: ContextRemovalReason::InputRejected,
+                ..
+            })
+        ));
+        let CoreAgentEvent::Context(ContextEvent::EntriesApplied { entries, .. }) = &tail[1].event
+        else {
+            panic!("the steer is written after the withdrawal: {:?}", tail[1]);
+        };
+        assert!(matches!(
+            entries[0].source,
+            ContextEntrySource::Steering { .. }
+        ));
+        assert!(matches!(
+            tail[2].event,
+            CoreAgentEvent::Run(RunEvent::Failed { .. })
+        ));
+        let entries = &logged.drive.state().context.entries;
+        assert!(input_entries_of(entries, request.run_id).is_empty());
+        assert_eq!(steering_in_context(&logged.drive), 1);
+        assert_failed_as_rejected(&logged);
+        logged.assert_replays(|_| {});
+
+        logged.request_run(b"next");
+        let next = logged.until_generate();
+        assert_eq!(steering_entries_of(openai_items(&next)).len(), 1);
+        assert!(input_entries_of(openai_items(&next), request.run_id).is_empty());
+    }
+
+    /// Only a rejection says the provider would not take the request. An outage,
+    /// a filtered or truncated answer and a provider's own cancel leave the input
+    /// where it is, to be retried.
+    #[test]
+    fn a_turn_that_fails_any_other_way_keeps_the_runs_input() {
+        for (status, finish) in [
+            (LlmGenerationStatus::Failed, LlmFinish::Failed),
+            (LlmGenerationStatus::Failed, LlmFinish::Length),
+            (LlmGenerationStatus::Succeeded, LlmFinish::Length),
+            (LlmGenerationStatus::Failed, LlmFinish::ContentFilter),
+            (LlmGenerationStatus::Succeeded, LlmFinish::ContentFilter),
+            (LlmGenerationStatus::Cancelled, LlmFinish::Cancelled),
+        ] {
+            let mut logged = LoggedDrive::open(config(), &[]);
+            logged.request_run(b"input");
+            let request = logged.until_generate();
+            logged.resume(generation_result(
+                &request,
+                status.clone(),
+                finish.clone(),
+                Vec::new(),
+                Vec::new(),
+            ));
+            assert!(matches!(logged.pump(), CoreAgentAction::Idle));
+
+            assert_eq!(logged.last_run().status, RunStatus::Failed);
+            assert!(
+                rejected_input_withdrawals(&logged.log).is_empty(),
+                "{status:?} {finish:?}"
+            );
+            assert_eq!(
+                input_entries_of(&logged.drive.state().context.entries, request.run_id).len(),
+                1,
+                "{status:?} {finish:?}"
+            );
+        }
+    }
+
+    /// A cancel that lands after the rejection ends the run as cancelled. What the
+    /// provider refused goes all the same, or the next run would send it again.
+    #[test]
+    fn a_cancel_arriving_after_a_rejection_still_withdraws_the_input() {
+        let mut logged = LoggedDrive::open(config(), &[]);
+        logged.request_run(b"input");
+        let request = logged.until_generate();
+        logged.resume(rejected_turn(&request));
+        logged.admit(CoreAgentCommand::CancelRun {
+            run_id: request.run_id,
+            requested_by: None,
+        });
+        assert!(matches!(logged.pump(), CoreAgentAction::Idle));
+
+        let tail = &logged.log[logged.log.len() - 2..];
+        assert!(matches!(
+            tail[0].event,
+            CoreAgentEvent::Context(ContextEvent::EntriesRemoved {
+                reason: ContextRemovalReason::InputRejected,
+                ..
+            })
+        ));
+        assert!(matches!(
+            tail[1].event,
+            CoreAgentEvent::Run(RunEvent::Cancelled { .. })
+        ));
+        assert_eq!(logged.last_run().status, RunStatus::Cancelled);
+        assert!(logged.drive.state().context.entries.is_empty());
+        logged.assert_replays(|_| {});
+    }
+
+    /// State written before delivery was recorded says nothing either way. It reads
+    /// as delivered, so a run that crosses the change is never stripped of input a
+    /// model may have answered.
+    #[test]
+    fn state_recorded_before_delivery_was_tracked_withdraws_nothing() {
+        let mut logged = LoggedDrive::open(config(), &["tool_a"]);
+        logged.request_run(b"input");
+        tool_round_with_steering(&mut logged, b"a correction");
+        let request = logged.until_generate();
+
+        let mut stored = serde_json::to_value(logged.drive.state()).expect("state encodes");
+        let run = &mut stored["runs"]["active"];
+        assert_eq!(run["input_delivered"], serde_json::json!(true));
+        assert_eq!(run["steering"][0]["delivered"], serde_json::json!(false));
+        run.as_object_mut()
+            .expect("run")
+            .remove("input_delivered")
+            .expect("field");
+        run["steering"][0]
+            .as_object_mut()
+            .expect("batch")
+            .remove("delivered")
+            .expect("field");
+        let restored: CoreAgentState = serde_json::from_value(stored).expect("old state decodes");
+        let run = restored.runs.active.as_ref().expect("active");
+        assert!(run.input_delivered);
+        assert!(run.steering[0].delivered);
+
+        let mut drive = CoreAgentDrive::from_replayed(logged.drive.session_id().clone(), restored);
+        let action = drive
+            .resume_generation(rejected_turn(&request), 70)
+            .expect("resume");
+        let mut log = commit_action(&mut drive, action);
+        loop {
+            match drive.next_action_unbounded(71).expect("next action") {
+                action @ CoreAgentAction::AppendEvents { .. } => {
+                    log.extend(commit_action(&mut drive, action));
+                }
+                CoreAgentAction::Idle => break,
+                other => panic!("unexpected action {other:?}"),
+            }
+        }
+
+        assert!(rejected_input_withdrawals(&log).is_empty());
+        let entries = &drive.state().context.entries;
+        assert_eq!(input_entries_of(entries, request.run_id).len(), 1);
+        assert_eq!(steering_entries_of(entries).len(), 1);
+        let run = drive.state().runs.finished.last().expect("finished");
+        assert_eq!(
+            run.failure.as_ref().map(|failure| &failure.kind),
+            Some(&RunFailureKind::RequestRejected)
+        );
     }
 }
