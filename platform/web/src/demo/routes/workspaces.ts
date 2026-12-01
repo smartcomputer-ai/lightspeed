@@ -5,7 +5,7 @@
 /// bump on the workspace row; the head manifest lives on the record.
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
-import { DEFAULT_WORKSPACE_UPLOAD_LIMITS, workspaceUploadBodyBytes, workspaceUploadSchema, prepareWorkspaceUpload, workspaceDownload, WorkspaceTransferError, workspaceEntryDeleteSchema, removeWorkspaceEntry } from "@lightspeed-ai/platform-shared";
+import { DEMO_WORKSPACE_UPLOAD_LIMITS, workspaceUploadBodyBytes, workspaceUploadSchemaFor, prepareWorkspaceUpload, workspaceDownload, WorkspaceTransferError, workspaceEntryDeleteSchema, removeWorkspaceEntry } from "@lightspeed-ai/platform-shared";
 import { workspaceEntryRenameSchema, renameWorkspaceEntry, workspaceEntryMoveSchema, moveWorkspaceEntry, workspaceRenameSchema } from "@lightspeed-ai/platform-shared";
 import type { VfsDirEntry, VfsFileEntry, VfsTreeEntry, WorkspaceRow, WorkspaceTree } from "@/api";
 import { base64ToBytes, type DemoStore, type WorkspaceRecord } from "../store";
@@ -20,6 +20,30 @@ const WORKSPACE_ID = /^[a-z0-9][a-z0-9._-]*$/;
 /// How long the demo takes to save a file, so a save shows that it runs
 /// (the save button's Saving… state) as it would against a real server.
 const FILE_SAVE_DELAY_MS = 600;
+
+/** The demo stores bounded files in memory. Slice the base64 at byte-aligned offsets for previews. */
+export function demoBlobContent(store: DemoStore): Hono {
+  const app = new Hono();
+  app.get("/:id/blobs/:ref/content", c => {
+    if (!universeFor(store, c)) return notFound(c);
+    const blob = store.blobs.get(c.req.param("ref"));
+    if (!blob) return notFound(c);
+    const range = c.req.header("range")?.match(/^bytes=(\d+)-(\d*)$/);
+    const start = range ? Number(range[1]) : 0;
+    const end = range?.[2] ? Math.min(blob.bytes, Number(range[2]) + 1) : blob.bytes;
+    if (range && (start >= blob.bytes || end <= start)) {
+      return new Response(null, { status: 416, headers: { "content-range": `bytes */${blob.bytes}` } });
+    }
+    const base = Math.floor(start / 3);
+    const bytes = base64ToBytes(blob.bytesBase64.slice(base * 4, Math.ceil(end / 3) * 4));
+    const partial = start !== 0 || end !== blob.bytes;
+    const headers = new Headers({ "content-type": "application/octet-stream",
+      "content-length": String(end - start), "accept-ranges": "bytes" });
+    if (partial) headers.set("content-range", `bytes ${start}-${end - 1}/${blob.bytes}`);
+    return new Response(new Uint8Array(bytes.subarray(start - base * 3, end - base * 3)), { status: partial ? 206 : 200, headers });
+  });
+  return app;
+}
 
 export function workspaceRoutes(store: DemoStore): Hono {
   const app = new Hono();
@@ -97,7 +121,7 @@ export function workspaceRoutes(store: DemoStore): Hono {
     const tree: WorkspaceTree = {
       workspace: record.row,
       manifest: record.manifest,
-      uploadLimits: DEFAULT_WORKSPACE_UPLOAD_LIMITS,
+      uploadLimits: DEMO_WORKSPACE_UPLOAD_LIMITS,
     };
     return c.json(tree);
   });
@@ -105,7 +129,7 @@ export function workspaceRoutes(store: DemoStore): Hono {
   app.post(
     "/:id/workspaces/:workspaceId/upload",
     bodyLimit({
-      maxSize: workspaceUploadBodyBytes(DEFAULT_WORKSPACE_UPLOAD_LIMITS),
+      maxSize: workspaceUploadBodyBytes(DEMO_WORKSPACE_UPLOAD_LIMITS),
       onError: (c) =>
         c.json(
           {
@@ -119,7 +143,7 @@ export function workspaceRoutes(store: DemoStore): Hono {
         c.req.param("workspaceId"),
       );
       if (!record) return notFound(c);
-      const parsed = workspaceUploadSchema.safeParse(await readBody(c));
+      const parsed = workspaceUploadSchemaFor(DEMO_WORKSPACE_UPLOAD_LIMITS).safeParse(await readBody(c));
       if (!parsed.success)
         return badRequest(c, parsed.error.issues[0]?.message ?? "Invalid upload");
       if (record.row.revision !== parsed.data.expectedRevision)
@@ -132,8 +156,11 @@ export function workspaceRoutes(store: DemoStore): Hono {
           record.manifest,
           parsed.data,
         );
-        for (const { input, entry } of files)
-          entry.blob_ref = store.putBytes(base64ToBytes(input.contentBase64));
+        for (const { input, entry } of files) {
+          if ("blobRef" in input) {
+            if (store.blobs.get(input.blobRef)?.bytes !== input.sizeBytes) return badRequest(c, "Unknown blob or size");
+          } else entry.blob_ref = store.putBytes(base64ToBytes(input.contentBase64));
+        }
         return c.json({ workspace: commitHead(store, record, manifest) });
       } catch (error) {
         if (error instanceof WorkspaceTransferError)
@@ -219,7 +246,7 @@ export function workspaceRoutes(store: DemoStore): Hono {
         async (ref) => {
           const blob = store.blobs.get(ref);
           if (!blob) throw new Error("Blob not found");
-          return new Uint8Array(base64ToBytes(blob.bytesBase64));
+          return new Response(new Uint8Array(base64ToBytes(blob.bytesBase64)));
         },
       );
     } catch (error) {

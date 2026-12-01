@@ -275,6 +275,22 @@ runtime helper, generated or handwritten, to its operation;
 covers them in full. Types are named by the API, and `OperationResult<"session/read">` and
 `SessionEventKindOf<"runFailed">` cover the common cases.
 
+### Resumable file transfers
+
+Pass a browser `File` or a disk-backed Node `Blob` to `client.uploadFile(file)`.
+It hashes bounded slices, checks which parts exist, retries transient part
+failures, and returns the verified `{ blobRef, bytes }`. Repeating the call
+reuses completed parts. Options include `partBytes` (default 256 MiB),
+`signal` and `onProgress(phase, bytes)`. The workspace UI runs the helper in
+a worker and supplies a browser transport for byte-level send progress.
+When a compose can take longer than your Node fetch transport's header
+timeout, supply a `fetch` implementation configured to wait for the response.
+
+To resume a download, call `client.openDownload("blobs/read", { blobRef },
+{ offset })` and consume the response stream. Before appending, check that
+the status is 206 and the Content-Range starts at the requested offset. A
+200 response contains the full file.
+
 ## Wait for a run
 
 `awaitRun` returns `{ run, cursor }` once the run has finished, where `run` is the same

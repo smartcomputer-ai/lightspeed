@@ -60,6 +60,7 @@ export interface ServerEnv {
   /// external environment. Never set in deployed configuration.
   devEnvdEndpoint: string | null;
   /// Workspace upload limits for the web UI and the upload route.
+  requestTimeoutMs?: number;
   workspaceUploadLimits?: WorkspaceUploadLimits;
 }
 
@@ -124,6 +125,7 @@ export function loadEnv(): ServerEnv {
     lightspeedApiUrl: process.env.LIGHTSPEED_API_URL ?? null,
     lightspeedApiToken,
     devEnvdEndpoint: process.env.LIGHTSPEED_PLATFORM_DEV_ENVD_ENDPOINT ?? null,
+    requestTimeoutMs: integerEnv("LIGHTSPEED_PLATFORM_REQUEST_TIMEOUT_MS", 30 * 60_000, 1, 2_147_483_647),
     workspaceUploadLimits: {
       maxBytes: integerEnv(
         "LIGHTSPEED_PLATFORM_WORKSPACE_UPLOAD_MAX_BYTES",

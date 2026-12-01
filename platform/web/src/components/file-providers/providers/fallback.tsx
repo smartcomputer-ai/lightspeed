@@ -2,6 +2,7 @@ import { DownloadIcon, InfoIcon } from "@/icons";
 import { fileIcon } from "@/components/file-icon";
 import { fileTypeName } from "@/components/workspace-file-meta";
 import { Button } from "@/components/ui/button";
+import { MAX_PREVIEW_BYTES } from "@/lib/blob-preview";
 import { formatBytes } from "@/lib/composer-attachments";
 import type { FileModeProps, FileProvider } from "../types";
 
@@ -16,7 +17,11 @@ function FileInfo({ file, download }: FileModeProps) {
         <p className="text-sm text-muted-foreground">
           {fileTypeName(file.name, file.mediaType)} · {formatBytes(file.sizeBytes)}
         </p>
-        <p className="text-sm text-muted-foreground">There is no preview for this kind of file.</p>
+        <p className="text-sm text-muted-foreground">
+          {file.sizeBytes > MAX_PREVIEW_BYTES
+            ? `Preview is available for files up to ${formatBytes(MAX_PREVIEW_BYTES)}.`
+            : "There is no preview for this kind of file."}
+        </p>
       </div>
       {download && (
         <Button variant="secondary" size="sm" onClick={download}>

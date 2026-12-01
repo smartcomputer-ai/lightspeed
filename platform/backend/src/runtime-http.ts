@@ -1,5 +1,6 @@
 import { listOrganizationsForPrincipal, withOwnerNames } from "./organization-access.js";
 import type { PlatformConnectionDetails } from "@lightspeed-ai/platform-shared";
+import { Agent } from "undici";
 import { Hono, type Context } from "hono";
 import { LightspeedApiError, type ConnectionResponse, type UniverseWatchParams } from "@lightspeed-ai/sdk";
 import { HTTP_CONTRACT_REVISION, HTTP_OPERATIONS } from "@lightspeed-ai/sdk/server";
@@ -10,7 +11,10 @@ import { clientOptions, deploymentClient, GateRefusal, universeClient } from "./
 import { ADMIN_OPERATIONS, MEMBER_OPERATIONS, NATIVE_OPERATIONS } from "./runtime-admission.js";
 import { deleteManagedUniverse, listUniverseAccesses, renameManagedUniverse, universeForRequest, updateUniverseLifecycle } from "./routes/universes.js";
 
+type HttpOperation = (typeof HTTP_OPERATIONS)[keyof typeof HTTP_OPERATIONS];
 type ApiContext = Context<{ Variables: ApiVariables }>;
+// A compose returns headers only after object storage has verified the complete file.
+const composeDispatcher = new Agent({ headersTimeout: 0 });
 const MAX_POLICY_BODY = 1024 * 1024;
 
 /** Only explicitly reviewed operations become routes. The runtime contract owns
@@ -81,7 +85,7 @@ export function runtimeHttpRoutes(ctx: AppContext) {
         for (const field of spec.pathFields) upstreamPath = upstreamPath.replace(`{${field.parameter}}`, encodeURIComponent(c.req.param(field.parameter)!));
         url.pathname = url.pathname.replace(/\/$/, "") + upstreamPath.replace(/^\/api\/v1/, "");
         url.search = incoming.search;
-        return forward(c.req.raw, url, options.headers, body, spec.transfer === "sse");
+        return forward(c.req.raw, url, options.headers, spec, body);
       }
       if (!deploymentAllows(auth, "configureDeployment")) throw new GateRefusal(403, "deployment permission required: configureDeployment");
       if (!reference) enforceRestrictions(auth, { operation: spec.operationId, write: spec.method !== "GET" });
@@ -96,7 +100,7 @@ export function runtimeHttpRoutes(ctx: AppContext) {
       for (const field of spec.pathFields) upstreamPath = upstreamPath.replace(`{${field.parameter}}`, encodeURIComponent(c.req.param(field.parameter)!));
       url.pathname = url.pathname.replace(/\/$/, "") + upstreamPath.replace(/^\/api\/v1/, "");
       url.search = incoming.search;
-      return forward(c.req.raw, url, options.headers);
+      return forward(c.req.raw, url, options.headers, spec);
     });
   }
   app.all("*", c => problem(c, 404, "notFound", "operation not exposed by Platform"));
@@ -157,7 +161,7 @@ function deleteField(object: Record<string, unknown>, field: string) {
 
 /** Web streams propagate demand and cancellation; identity and hop-by-hop
  * headers never cross from the caller to the trusted runtime connection. */
-async function forward(request: Request, url: URL, identity: Record<string, string>, rewrittenBody?: string, watch = false): Promise<Response> {
+async function forward(request: Request, url: URL, identity: Record<string, string>, spec: HttpOperation, rewrittenBody?: string): Promise<Response> {
   const headers = new Headers(identity);
   headers.set("accept-encoding", "identity");
   for (const name of ["content-type", "accept", "if-match", "if-none-match", "last-event-id", "range"]) {
@@ -165,7 +169,8 @@ async function forward(request: Request, url: URL, identity: Record<string, stri
   }
   if (rewrittenBody === undefined && request.headers.has("content-length")) headers.set("content-length", request.headers.get("content-length")!);
   if (rewrittenBody !== undefined) headers.set("content-type", "application/json");
-  return proxyRuntimeResponse(request.signal, watch, signal => fetch(url, {
+  return proxyRuntimeResponse(request.signal, spec.transfer === "sse", signal => fetch(url, {
+    ...(spec.operationId === "blobs/compose" ? { dispatcher: composeDispatcher } : {}),
     method: request.method, headers, body: rewrittenBody ?? request.body, signal, redirect: "error", duplex: "half",
   } as RequestInit));
 }

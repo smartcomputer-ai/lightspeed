@@ -2,6 +2,7 @@ import {
   LightspeedClient,
   LightspeedApiError,
   type CallOptions,
+  type DownloadOptions,
   type ClientOperationId,
   type ClientOperationParams,
   type ClientOperationResult,
@@ -133,7 +134,7 @@ export class UniverseClient extends LightspeedClient {
       || (operation === "session/runs/start" && !this.can("configureSession"));
   }
 
-  override async openDownload(operation: "blobs/read" | "vfs/workspaces/files/read", params: OperationParams<typeof operation>, options: CallOptions = {}): Promise<Response> {
+  override async openDownload(operation: "blobs/read" | "vfs/workspaces/files/read", params: OperationParams<typeof operation>, options: DownloadOptions = {}): Promise<Response> {
     await this.authorizeOperation(operation, params as unknown as Record<string, unknown>, options);
     return super.openDownload(operation, params, options);
   }

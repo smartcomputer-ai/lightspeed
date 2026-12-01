@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { mockBlobPreviewFetch } from "@/test/blob-preview-fetch";
 import { act, type ReactNode, type ReactElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider, notifyManager } from "@tanstack/react-query";
@@ -14,6 +15,12 @@ import {
 import { WorkspaceFileTree } from "./workspace-file-tree";
 import { waitForUi } from "@/test/wait-for-ui";
 
+vi.mock("@/lib/workspace-transfers", async (original) => ({
+  ...(await original<typeof import("@/lib/workspace-transfers")>()),
+  stageWorkspaceFiles: async (_universe: string, entries: import("@/lib/workspace-transfers").UploadEntry[]) => entries.map(entry =>
+    entry.kind === "directory" ? entry : { kind: "file", path: entry.path, sizeBytes: entry.file.size,
+      blobRef: "sha256:" + "a".repeat(64), ...(entry.file.type ? { mediaType: entry.file.type } : {}) }),
+}));
 const mocks = vi.hoisted(() => ({
   api: vi.fn(),
   editable: true,
@@ -126,6 +133,7 @@ const tree = (revision = 3) => ({
   manifest: { root: { entries }, totals: { files: 1, bytes: 1 } },
 });
 beforeEach(() => {
+  mockBlobPreviewFetch(path => mocks.api("GET", path));
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   notifyManager.setNotifyFunction((notify) => act(notify));
   transferClient = createQueryClient();
@@ -303,7 +311,7 @@ it("highlights the exact drop destination and uploads to the folder shown", asyn
   await waitForWrites();
   expect(writes()[0]?.[2].entries[0].path).toBe("docs/nested/new.txt");
   expect(highlighted()).toHaveLength(0);
-  expect(container.querySelector('[role="status"]')).toBeNull();
+  expect(container.querySelector('[role="status"]')?.textContent).toBe("Uploaded 1 file to /docs/nested");
 });
 
 it("switches back to the root destination and clears the hint when dragging leaves or ends", async () => {
@@ -791,7 +799,8 @@ it("puts workspace actions in one menu, and uploads new files without a modal", 
         {
           kind: "file",
           path: "new.pdf",
-          contentBase64: "AP8=",
+          sizeBytes: 2,
+          blobRef: "sha256:" + "a".repeat(64),
           mediaType: "application/pdf",
         },
       ],
@@ -832,7 +841,7 @@ it("reports download failures in a dialog", async () => {
   await menu("File actions: docs/a #?.txt");
   await click(item("Download"));
   expect(document.querySelector('[role="dialog"]')?.textContent).toContain(
-    "File no longer exists",
+    "404",
   );
   expect(container.querySelector('[role="status"]')).toBeNull();
 });
@@ -852,7 +861,7 @@ it("replaces the selected file at its original path after confirmation", async (
   expect(writes()[0]?.[2]).toMatchObject({
     replace: true,
     expectedRevision: 3,
-    entries: [{ path: "docs/a #?.txt", contentBase64: "bmV3" }],
+    entries: [{ path: "docs/a #?.txt", sizeBytes: 3 }],
   });
 });
 
@@ -950,7 +959,7 @@ it("downloads from the file menu with the original filename", async () => {
   await click(item("Download"));
   expect(fetchMock).toHaveBeenCalledWith(
     "/api/ui/universes/u/workspaces/ws/download?path=docs%2Fa+%23%3F.txt",
-    { credentials: "same-origin" },
+    { method: "HEAD", credentials: "same-origin" },
   );
   await waitForUi(() => expect(names).toEqual(["a #?.txt"]));
 });
@@ -995,7 +1004,7 @@ it("offers the open file’s actions in its detail header and on its row’s rig
   await waitForUi(() => {
     expect(mocks.api).toHaveBeenCalledWith(
       "GET",
-      "/api/ui/universes/u/blobs/old",
+      "/api/v1/universes/u/blobs/old/content",
     );
   });
   expect(container.querySelector('textarea[aria-label="File contents"]')).toBeNull();
@@ -1068,7 +1077,7 @@ it.each(["", "docs"])(
           return { workspace: workspace() };
         }
         if (path.includes("/blobs/"))
-          return { bytesBase64: path.endsWith("/empty") ? "" : "eA==", bytes: 0 };
+          return { bytesBase64: path.endsWith("/empty/content") ? "" : "eA==", bytes: 0 };
         throw new Error(`Unexpected request: ${path}`);
       },
     );
@@ -1615,8 +1624,8 @@ it.each(["changed", "deleted"])("preserves a dirty draft when its file is extern
   mocks.api.mockImplementation(async (_method: string, path: string) => {
     if (path.endsWith("/workspaces")) return [workspace];
     if (path.endsWith("/tree")) return { ...tree(), workspace };
-    if (path.endsWith("/blobs/old")) return { bytesBase64: btoa("original"), bytes: 8 };
-    if (path.endsWith("/blobs/external")) return { bytesBase64: btoa("external"), bytes: 8 };
+    if (path.endsWith("/blobs/old/content")) return { bytesBase64: btoa("original"), bytes: 8 };
+    if (path.endsWith("/blobs/external/content")) return { bytesBase64: btoa("external"), bytes: 8 };
     throw new Error(`Unexpected request: ${path}`);
   });
   const client = createQueryClient();

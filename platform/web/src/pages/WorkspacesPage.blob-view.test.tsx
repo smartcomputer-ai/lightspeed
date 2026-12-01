@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { mockBlobPreviewFetch } from "@/test/blob-preview-fetch";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider, notifyManager } from "@tanstack/react-query";
@@ -72,6 +73,7 @@ const tree = () => ({
   },
 });
 beforeEach(() => {
+  mockBlobPreviewFetch(path => mocks.api("GET", path));
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   notifyManager.setNotifyFunction((notify) => act(notify));
   mocks.editable = true;
@@ -82,7 +84,7 @@ beforeEach(() => {
   mocks.api
     .mockReset()
     .mockImplementation(async (method: string, path: string) => {
-      if (!path.startsWith("/api/ui/")) throw new Error(`Expected a UI adapter request: ${path}`);
+      if (!path.startsWith("/api/ui/") && !path.endsWith("/content")) throw new Error(`Expected a UI adapter request: ${path}`);
       if (path.endsWith("/workspaces")) return [tree().workspace];
       if (path.endsWith("/tree")) return tree();
       if (method === "PUT") return { workspace: { ...tree().workspace, revision: 4 } };

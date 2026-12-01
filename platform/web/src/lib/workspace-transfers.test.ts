@@ -115,16 +115,16 @@ it("rejects unreadable drops, duplicates and excessive sizes before uploading", 
     ]),
   ).toThrow("Duplicate");
   const file = new File([], "large");
-  Object.defineProperty(file, "size", { value: 33 * 1024 * 1024 });
-  expect(() => validateUploadEntries(selectedFiles([file]))).toThrow("32 MiB");
+  Object.defineProperty(file, "size", { value: 1024 ** 4 + 1 });
+  expect(() => validateUploadEntries(selectedFiles([file]))).toThrow("1 TiB");
 });
 
 it("validates against the deployment's limits and names them", async () => {
   const limits = { maxBytes: 200 * 1024 * 1024, maxEntries: 2 };
   const large = new File(["x"], "large.bin");
   Object.defineProperty(large, "size", { value: 100 * 1024 * 1024 });
-  // Above the default 32 MiB, within the configured 200 MiB.
-  expect(() => validateUploadEntries(selectedFiles([large]))).toThrow("32 MiB");
+  // Within both the default policy and this deployment’s lower limit.
+  expect(() => validateUploadEntries(selectedFiles([large]))).not.toThrow();
   expect(() => validateUploadEntries(selectedFiles([large]), limits)).not.toThrow();
 
   const three = selectedFiles([new File(["a"], "a"), new File(["b"], "b"), new File(["c"], "c")]);

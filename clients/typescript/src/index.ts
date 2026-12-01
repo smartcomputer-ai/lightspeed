@@ -9,6 +9,7 @@ export type {
   AwaitRunOptions,
   AwaitRunResult,
   CallOptions,
+  DownloadOptions,
   LightspeedClientOptions,
   ReadEventsOptions,
   SessionEventKindOf,
@@ -54,3 +55,5 @@ export type * from "./generated/platform-types.js";
 export { normalizeEndpoint } from "./endpoint.js";
 export type { ClientConnectionResponse, ClientOperationId, ClientOperationMap, ClientOperationParams, ClientOperationResult } from "./operations.js";
 export { PLATFORM_CLIENT_HELPERS } from "./generated/platform-helpers.js";
+
+export type { FileUploadOptions, FileUploadPhase } from "./file-upload.js";

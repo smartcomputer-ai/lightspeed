@@ -20,7 +20,7 @@ const context = { db, pool, auth, env };
 const app = buildApp(context);
 const stopUniverseSync = startDeclaredUniverseSync(context);
 
-const server = serve({ fetch: app.fetch, port: env.port }, (info) => {
+const server = serve({ fetch: app.fetch, port: env.port, serverOptions: { requestTimeout: env.requestTimeoutMs } }, (info) => {
   console.log(`[main] Lightspeed platform listening on :${info.port}`);
 });
 

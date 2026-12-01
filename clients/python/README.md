@@ -285,6 +285,19 @@ The
 [API reference](https://github.com/smartcomputer-ai/lightspeed/blob/main/crates/api/contract/api-reference.md)
 covers every method in full.
 
+### Resumable file transfers
+
+`await client.upload_file(path)` streams a local file using 256 MiB parts
+and returns its verified blob reference and length. Pass `part_bytes` to
+adjust the part size. Rerun the same call after an interruption to reuse
+parts already uploaded. The default client waits for storage to finish composing.
+If you supply an HTTPX client, its read timeout must cover that operation.
+
+Use `async with client.open_download("blobs/read", {"blobRef": ref},
+offset=offset) as response` to stream a download from a byte offset.
+Append only after checking for a 206 response with a matching Content-Range.
+A 200 response starts at byte zero.
+
 ## Wait for a run
 
 `await_run` returns `{"run": ..., "cursor": ...}` once the run has finished, where `run`

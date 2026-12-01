@@ -16,7 +16,7 @@ import { profileRoutes } from "./routes/profiles";
 import { secretRoutes } from "./routes/secrets";
 import { transcriptionRoutes } from "./routes/transcriptions";
 import { sessionRoutes } from "./routes/sessions";
-import { workspaceRoutes } from "./routes/workspaces";
+import { workspaceRoutes, demoBlobContent } from "./routes/workspaces";
 
 export function createDemoRouter(store: DemoStore): Hono {
   const app = new Hono();
@@ -87,6 +87,7 @@ export function createDemoRouter(store: DemoStore): Hono {
   app.route("/api/ui", api);
   app.route("/api/v1/platform", organizationRoutes(store));
   app.route("/api/v1/universes", watchRoutes(store));
+  app.route("/api/v1/universes", demoBlobContent(store));
 
   // A missing stub surfaces as an ordinary API error in the UI instead of a
   // silent hang, which is how gaps get found.

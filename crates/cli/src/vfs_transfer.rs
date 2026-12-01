@@ -28,7 +28,8 @@ use crate::api_client::HttpAgentApi;
 
 pub(crate) const DEFAULT_PUT_MANY_MAX_BATCH_BYTES: u64 = 32 * 1024 * 1024;
 pub(crate) const DEFAULT_PUT_MANY_MAX_BATCH_FILES: usize = 128;
-pub(crate) const DEFAULT_HAS_MANY_MAX_REFS: usize = 1_000;
+// Presence sends digests as URL query parameters. Bound the default request line.
+pub(crate) const DEFAULT_HAS_MANY_MAX_REFS: usize = 64;
 pub(crate) const DEFAULT_MAX_FILES: u64 = 10_000;
 pub(crate) const DEFAULT_MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
 /// Large files go up in parts joined by `blobs/compose`, so a file is bounded

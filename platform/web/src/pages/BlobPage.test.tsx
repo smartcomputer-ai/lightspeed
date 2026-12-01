@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { mockBlobPreviewFetch } from "@/test/blob-preview-fetch";
 import { act } from "react";
 import { organizationActions, universeActions } from "@lightspeed-ai/platform-shared";
 import { createRoot, type Root } from "react-dom/client";
@@ -21,6 +22,7 @@ let container: HTMLDivElement;
 let stored: string;
 let client: QueryClient;
 beforeEach(() => {
+  mockBlobPreviewFetch(path => mocks.api("GET", path));
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
   stored = "# Instructions\n\n<script>alert(1)</script>";
@@ -37,7 +39,7 @@ beforeEach(() => {
       } } },
     };
     if (path.endsWith("/workspaces/private/tree")) throw new Error("not found");
-    if (path.endsWith(`/blobs/${encodeURIComponent(`sha256:${digest}`)}`)) {
+    if (path.endsWith(`/blobs/${encodeURIComponent(`sha256:${digest}`)}/content`)) {
       const bytes = new TextEncoder().encode(stored);
       return { bytesBase64: btoa(String.fromCharCode(...bytes)), bytes: bytes.length };
     }

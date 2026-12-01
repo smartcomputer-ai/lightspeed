@@ -67,13 +67,13 @@ function sniffImage(bytes: Uint8Array): string | null {
 /// browser's own viewers; UTF-8 text retains its exact source for display or
 /// Markdown preview; anything else is download-only. Stored HTML and SVG are
 /// never rendered as web pages.
-export function blobView(bytes: Uint8Array, hint: string | undefined): BlobView {
+export function blobView(bytes: Uint8Array, hint: string | undefined, prefix = false): BlobView {
   const image = sniffImage(bytes);
   if (image) return { kind: "image", mime: image };
   if (startsWith(bytes, [0x25, 0x50, 0x44, 0x46, 0x2d])) return { kind: "pdf", mime: "application/pdf" };
   const type = hint?.split(";")[0]?.trim().toLowerCase() || undefined;
   try {
-    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes, { stream: prefix });
     return { kind: "text", mime: type && !type.startsWith("image/") && type !== "application/pdf" ? type : "text/plain", text };
   } catch {
     return { kind: "binary", mime: "application/octet-stream" };

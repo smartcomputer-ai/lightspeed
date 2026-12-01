@@ -1,3 +1,5 @@
+import { MAX_PREVIEW_BYTES, previewUnavailable, readBlobPreview } from "@/lib/blob-preview";
+import { fallbackProvider } from "@/components/file-providers/providers/fallback";
 import { useWatchConnected } from "@/lib/universe-watch";
 import { useActionPermissions } from "@/lib/permissions";
 import { useDocumentTitle } from "@/lib/document-title";
@@ -9,7 +11,6 @@ import { slugify, workspaceCreateSchema, validWorkspaceTransferPath } from "@lig
 import { AddIcon, DownloadIcon, FileIcon, WorkspaceIcon } from "@/icons";
 import {
   api,
-  type BlobContent,
   type VfsFileEntry,
   type VfsTreeEntry,
   type WorkspaceRow,
@@ -355,6 +356,7 @@ function FileDetail({
   const file = tree.data
     ? findFile(tree.data.manifest.root.entries, filePath)
     : null;
+  const metadataOnly = !!file && (file.size_bytes > MAX_PREVIEW_BYTES || previewUnavailable(filePath, file.media_type));
   const blob = useQuery({
     queryKey: [
       "workspace-file",
@@ -363,12 +365,9 @@ function FileDetail({
       filePath,
       file?.blob_ref,
     ],
-    queryFn: () =>
-      api<BlobContent>(
-        "GET",
-        `/api/ui/universes/${universeId}/blobs/${encodeURIComponent(file!.blob_ref)}`,
-      ),
-    enabled: !!file,
+    queryFn: ({ signal }) => readBlobPreview(universeId, file!.blob_ref, signal,
+      head => providerFor(fileFacts(filePath, file, head)).content !== "none"),
+    enabled: !!file && !metadataOnly,
     placeholderData: (previous, query) =>
       query?.queryKey[1] === universeId &&
       query.queryKey[2] === workspaceId &&
@@ -377,13 +376,9 @@ function FileDetail({
         : undefined,
   });
 
-  const bytes = useMemo(
-    () => (blob.data ? Uint8Array.from(atob(blob.data.bytesBase64), (c) => c.charCodeAt(0)) : null),
-    [blob.data],
-  );
-  const facts = fileFacts(filePath, file, bytes ?? EMPTY_BYTES);
-  // Decided once the content is here: its first bytes are part of the match.
-  const matched = bytes ? providerFor(facts) : null;
+  const bytes = metadataOnly ? null : blob.data?.bytes ?? null;
+  const facts = fileFacts(filePath, file, bytes?.subarray(0, 1024) ?? EMPTY_BYTES);
+  const matched = metadataOnly || blob.data?.bytes === null ? fallbackProvider : bytes ? providerFor(facts) : null;
   const text = useMemo(
     () => (bytes && matched?.content === "text" ? new TextDecoder().decode(bytes) : null),
     [bytes, matched?.content],

@@ -1,3 +1,4 @@
+import { uploadFile, type FileUploadOptions } from "./file-upload.js";
 import { normalizeEndpoint } from "./endpoint.js";
 import type { ClientConnectionResponse, ClientOperationId, ClientOperationParams, ClientOperationResult } from "./operations.js";
 import { PlatformHelpers } from "./generated/platform-helpers.js";
@@ -37,9 +38,19 @@ export interface CallOptions {
   headers?: HeadersInit;
   signal?: AbortSignal;
   /** Raw bytes or stream for binary upload operations. */
-  body?: Uint8Array | ReadableStream<Uint8Array>;
+  body?: Blob | Uint8Array | ReadableStream<Uint8Array>;
   /** Required for stream uploads; byte arrays determine their own length. */
   contentLength?: number;
+}
+
+export interface DownloadOptions extends CallOptions {
+  offset?: number;
+  /** Return the 416 response with its Content-Range so a proxy can forward it. */
+  acceptUnsatisfiableRange?: boolean;
+}
+
+interface UploadOptions extends CallOptions {
+  onUploadProgress?: (sent: number) => void;
 }
 
 export interface LightspeedClientOptions {
@@ -62,6 +73,8 @@ export interface LightspeedClientOptions {
    */
   actor?: string;
   fetch?: typeof fetch;
+  /** Optional browser transport for binary Blob bodies with upload progress. */
+  sendBlob?: (url: string, init: RequestInit, progress: (sent: number) => void) => Promise<Response>;
   headers?: HeadersInit | (() => HeadersInit | Promise<HeadersInit>);
 }
 
@@ -286,17 +299,25 @@ export class LightspeedClient extends LightspeedHelpers {
 
   /** Open a download without buffering it. The caller consumes or cancels its body. */
   openDownload<M extends "blobs/read" | "vfs/workspaces/files/read">(
-    operation: M, params: OperationParams<M>, options: CallOptions = {},
+    operation: M, params: OperationParams<M>, options: DownloadOptions = {},
   ): Promise<Response> {
-    return this.request(operation, params, options);
+    if (options.offset === undefined) return this.request(operation, params, options);
+    if (!Number.isSafeInteger(options.offset) || options.offset < 0) throw new RangeError("Invalid download offset");
+    const headers = new Headers(options.headers);
+    headers.set("range", `bytes=${options.offset}-`);
+    return this.request(operation, params, { ...options, headers });
+  }
+
+  uploadFile(file: Blob, options: FileUploadOptions = {}) {
+    return uploadFile(this, file, options);
   }
 
   /** Upload content-addressed bytes, checking the expected digest in the runtime. */
-  uploadBlob(blobRef: string, body: Uint8Array | ReadableStream<Uint8Array>, options: CallOptions = {}) {
+  uploadBlob(blobRef: string, body: Blob | Uint8Array | ReadableStream<Uint8Array>, options: UploadOptions = {}) {
     return this.call("blobs/upload", { blobRef }, { ...options, body });
   }
 
-  private async request<M extends OperationId>(operation: M, params: OperationParams<M>, options: CallOptions): Promise<Response> {
+  private async request<M extends OperationId>(operation: M, params: OperationParams<M>, options: UploadOptions & DownloadOptions): Promise<Response> {
     const request = prepareHttpRequest(operation, params, {
       endpoint: this.endpoint, ...(this.options.universe === undefined ? {} : { universe: this.options.universe }),
     });
@@ -308,24 +329,26 @@ export class LightspeedClient extends LightspeedHelpers {
     if (transfer === "binaryUpload") {
       const body = options.body;
       if (!body) throw new TypeError("A binary upload requires body bytes or a stream");
-      const length = body instanceof Uint8Array ? body.byteLength : options.contentLength;
+      const length = body instanceof Blob ? body.size : body instanceof Uint8Array ? body.byteLength : options.contentLength;
       if (length === undefined || !Number.isSafeInteger(length) || length < 0) throw new TypeError("A binary upload requires a valid contentLength");
       headers.set("content-type", "application/octet-stream");
-      headers.set("content-length", String(length));
+      if (!(body instanceof Blob)) headers.set("content-length", String(length));
       init.body = body instanceof Uint8Array ? new Uint8Array(body) : body;
       if (body instanceof ReadableStream) init.duplex = "half";
     } else if (request.body !== undefined) {
       headers.set("content-type", "application/json");
         init.body = JSON.stringify(request.body);
     }
-    return this.send(request.url, init, options.signal);
+    return this.send(request.url, init, options.signal, options.onUploadProgress, options.acceptUnsatisfiableRange);
   }
 
-  private async send(url: string | URL, init: RequestInit, signal?: AbortSignal): Promise<Response> {
+  private async send(url: string | URL, init: RequestInit, signal?: AbortSignal, progress?: (sent: number) => void, acceptUnsatisfiableRange = false): Promise<Response> {
     let response: Response;
     try {
       const { fetchImpl } = this;
-      response = await fetchImpl(url, { ...init, redirect: "manual" });
+      response = init.body instanceof Blob && progress && this.options.sendBlob
+        ? await this.options.sendBlob(String(url), init, progress)
+        : await fetchImpl(url, { ...init, redirect: "manual" });
     } catch (cause) {
       signal?.throwIfAborted();
       throw new LightspeedTransportError(`Lightspeed API request failed: ${errorMessage(cause)}`, { cause });
@@ -343,7 +366,7 @@ export class LightspeedClient extends LightspeedHelpers {
       try { await this.options.onSessionToken(rotated, authorization.slice(7)); }
       catch (error) { await response.body?.cancel(); throw error; }
     }
-    if (!response.ok) await this.readBody(response, signal);
+    if (!response.ok && !(acceptUnsatisfiableRange && response.status === 416)) await this.readBody(response, signal);
     return response;
   }
 
