@@ -254,10 +254,12 @@ impl ModelProviderResolver for StoredModelProviderResolver {
         }
         match &record.config {
             CredentialProviderConfig::ModelApiKey(config) => {
+                // Declared before its key was set: every use says where to
+                // set it.
                 let Some(secret_id) = &record.credential_secret else {
-                    return Err(ProviderKeyError::NotUsable {
+                    return Err(ProviderKeyError::KeyNotSet {
                         provider_id: provider_id.to_owned(),
-                        message: format!("credential provider {row_id} has no credential secret"),
+                        message: credentials::model_api_key_not_set_message(provider_id),
                     });
                 };
                 let (_, value) = self.secrets.read_secret(secret_id).await.map_err(|error| {
@@ -1262,6 +1264,47 @@ mod tests {
             .expect_err("disabled provider must fail");
 
         assert!(matches!(error, ProviderKeyError::NotUsable { .. }));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_model_provider_without_its_key_says_where_to_set_it() {
+        let providers = Arc::new(credentials::InMemoryCredentialProviderStore::new());
+        providers
+            .create_credential_provider(credentials::CreateCredentialProviderRecord {
+                provider_id: CredentialProviderId::new(model_auth_provider_id("openai")),
+                display_name: None,
+                config: CredentialProviderConfig::ModelApiKey(
+                    credentials::ModelApiKeyConfig::default(),
+                ),
+                credential_secret: None,
+                status: CredentialProviderStatus::Active,
+                created_at_ms: 10,
+            })
+            .await
+            .expect("create provider");
+        let resolver = StoredProviderKeyResolver::new(
+            providers,
+            Arc::new(InMemorySecretStore::new()),
+            empty_broker(),
+        );
+
+        // No fallback to a deployment key: the declared provider has none yet.
+        let error = resolver
+            .resolve_model_provider("openai")
+            .await
+            .expect_err("no key to send");
+
+        assert_eq!(
+            error,
+            ProviderKeyError::KeyNotSet {
+                provider_id: "openai".to_owned(),
+                message: "model provider openai has no API key yet; set it under Models".to_owned(),
+            }
+        );
+        assert_eq!(
+            error.to_string(),
+            "model provider openai has no API key yet; set it under Models"
+        );
     }
 
     #[tokio::test]

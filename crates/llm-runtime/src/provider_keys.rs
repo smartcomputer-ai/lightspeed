@@ -29,6 +29,15 @@ pub enum ProviderKeyError {
         message: String,
     },
 
+    /// The provider is declared to take an API key and none is set yet.
+    /// `message` names the provider and where to set its key, and is what the
+    /// user sees, word for word.
+    #[error("{message}")]
+    KeyNotSet {
+        provider_id: String,
+        message: String,
+    },
+
     #[error("stored credential lookup failed for model provider {provider_id}: {message}")]
     Backend {
         provider_id: String,
@@ -153,9 +162,14 @@ pub(crate) async fn resolve_model_provider(
         provider_api_kind_name(&model.api_kind),
     )
     .await
-    .map_err(|error| LlmAdapterError::ProviderKeyResolution {
-        transient: matches!(error, ProviderKeyError::Backend { .. }),
-        message: error.to_string(),
+    .map_err(|error| match error {
+        ProviderKeyError::KeyNotSet { message, .. } => {
+            LlmAdapterError::ProviderKeyNotSet { message }
+        }
+        error => LlmAdapterError::ProviderKeyResolution {
+            transient: matches!(error, ProviderKeyError::Backend { .. }),
+            message: error.to_string(),
+        },
     })
 }
 
@@ -408,6 +422,38 @@ mod tests {
             rejected,
             Err(LlmAdapterError::ProviderKeyResolution { .. })
         ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_provider_without_its_key_fails_with_the_resolvers_words() {
+        struct KeyNotSet;
+        #[async_trait]
+        impl ModelProviderResolver for KeyNotSet {
+            async fn resolve_model_provider(
+                &self,
+                provider_id: &str,
+            ) -> Result<Option<ResolvedModelProvider>, ProviderKeyError> {
+                Err(ProviderKeyError::KeyNotSet {
+                    provider_id: provider_id.to_owned(),
+                    message: format!("model provider {provider_id} has no API key yet"),
+                })
+            }
+        }
+        let error = resolve_model_provider(
+            &KeyNotSet,
+            &ModelSelection {
+                api_kind: ProviderApiKind::OpenAiResponses,
+                provider_id: "openai".to_owned(),
+                model: "model".to_owned(),
+            },
+        )
+        .await
+        .expect_err("no key to send");
+        assert!(matches!(error, LlmAdapterError::ProviderKeyNotSet { .. }));
+        assert_eq!(
+            error.to_string(),
+            "model provider openai has no API key yet"
+        );
     }
 }
 

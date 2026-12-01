@@ -76,6 +76,11 @@ pub enum LlmAdapterError {
     #[error("failed to resolve provider API key: {message}")]
     ProviderKeyResolution { message: String, transient: bool },
 
+    /// The model provider is declared without its API key. The message names
+    /// the provider and where to set the key; a run fails with it unchanged.
+    #[error("{message}")]
+    ProviderKeyNotSet { message: String },
+
     /// A provider client call failed. The typed client error is retained so
     /// the runtime can preserve its retry disposition instead of flattening
     /// classification into a string. When the provider rejected the request

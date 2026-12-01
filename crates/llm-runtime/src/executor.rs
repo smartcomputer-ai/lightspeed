@@ -362,6 +362,18 @@ mod tests {
             CoreAgentIoError::Failed { .. }
         ));
 
+        // A provider without its API key fails the run with the words that
+        // say where to set it, unprefixed.
+        let not_set = LlmAdapterError::ProviderKeyNotSet {
+            message: "model provider openai has no API key yet".to_owned(),
+        };
+        match io_error_from_adapter_error(not_set) {
+            CoreAgentIoError::Failed { message } => {
+                assert_eq!(message, "model provider openai has no API key yet");
+            }
+            other => panic!("expected a terminal failure, found {other:?}"),
+        }
+
         for (transient, retried) in [(true, true), (false, false)] {
             let key = LlmAdapterError::ProviderKeyResolution {
                 message: "lookup".to_owned(),

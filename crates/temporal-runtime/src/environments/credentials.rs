@@ -136,12 +136,8 @@ fn provider_credential_source(
     }
     require_bindable_provider(&provider.provider_id, provider.provider_kind)
         .map_err(map_credential_source_refusal)?;
-    if provider.credential_secret.is_none() {
-        return Err(AgentApiError::rejected(format!(
-            "credential provider has no stored API key: {}",
-            provider.provider_id
-        )));
-    }
+    // A provider declared before its key is set binds like any other; a
+    // command started while it has none fails and says where to set it.
     Ok(EnvironmentCredentialSource::CredentialProviderCredential {
         provider_id: provider.provider_id.clone(),
     })
@@ -355,13 +351,17 @@ mod tests {
     }
 
     #[test]
-    fn a_model_provider_without_a_stored_key_is_refused_at_bind_time() {
+    fn a_model_provider_waiting_for_its_key_can_be_bound() {
         let record = provider(
             "model:openai",
             CredentialProviderConfig::ModelApiKey(ModelApiKeyConfig::default()),
             None,
         );
-        let error = provider_credential_source(&record).expect_err("no key to bind");
-        assert_eq!(error.kind, AgentApiErrorKind::Rejected);
+        assert_eq!(
+            provider_credential_source(&record).expect("binds before its key is set"),
+            EnvironmentCredentialSource::CredentialProviderCredential {
+                provider_id: CredentialProviderId::new("model:openai"),
+            }
+        );
     }
 }
