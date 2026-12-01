@@ -560,6 +560,50 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn a_bound_credential_without_a_value_says_so_when_a_command_runs() {
+        let environment_id = EnvironmentId::new("environment_1");
+        let grants = Arc::new(InMemoryCredentialGrantStore::new());
+        let mut grant = static_token_grant("tracker-token", CredentialGrantExposure::Retrievable);
+        grant.access_token_secret = None;
+        grants.create_grant(grant).await.expect("create grant");
+        let secrets = Arc::new(InMemorySecretStore::new());
+        let broker = Arc::new(credentials::RegistryTokenBroker::new(
+            grants.clone(),
+            secrets.clone(),
+            Arc::new(credentials::InMemoryGrantLocks::new()),
+        ));
+        let resolver = EnvironmentCredentialResolver::new(
+            Arc::new(FixedCredentialStore {
+                credentials: vec![binding(
+                    &environment_id,
+                    "TRACKER_TOKEN",
+                    EnvironmentCredentialSource::CredentialGrant {
+                        grant_id: CredentialGrantId::new("tracker-token"),
+                    },
+                )],
+            }),
+            grants,
+            Arc::new(InMemoryCredentialProviderStore::new()),
+            secrets,
+            Some(broker),
+        );
+
+        let error = resolver
+            .resolve_secret_env(&environment_id, &BTreeMap::new())
+            .await
+            .expect_err("no value to bind");
+
+        let EnvironmentCredentialResolutionError::Source { env_name, message } = error else {
+            panic!("unexpected error: {error:?}");
+        };
+        assert_eq!(env_name, "TRACKER_TOKEN");
+        assert_eq!(
+            message,
+            "credential tracker-token has no value yet; set it under Credentials or with lightspeed credential replace"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn a_bound_brokered_grant_is_refused_before_the_broker_is_asked() {
         let environment_id = EnvironmentId::new("environment_1");
         let grants = Arc::new(InMemoryCredentialGrantStore::new());

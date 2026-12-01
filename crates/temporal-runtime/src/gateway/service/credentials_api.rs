@@ -329,6 +329,7 @@ pub(super) fn map_credential_broker_error(
         credentials::CredentialBrokerError::GrantNotActive { .. }
         | credentials::CredentialBrokerError::GrantExpired { .. }
         | credentials::CredentialBrokerError::AudienceMismatch { .. }
+        | credentials::CredentialBrokerError::ValueNotSet { .. }
         | credentials::CredentialBrokerError::SecretMissing { .. }
         | credentials::CredentialBrokerError::RefreshFailed { .. }
         | credentials::CredentialBrokerError::MintFailed { .. }

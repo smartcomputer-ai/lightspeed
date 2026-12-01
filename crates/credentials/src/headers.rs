@@ -334,6 +334,12 @@ pub enum CredentialHeaderError {
     #[error("credential {grant_id} does not cover the URL the header is sent to")]
     AudienceMismatch { grant_id: CredentialGrantId },
 
+    /// The credential was declared without its value, which is set later.
+    #[error(
+        "credential {grant_id} has no value yet; set it under Credentials or with lightspeed credential replace"
+    )]
+    ValueNotSet { grant_id: CredentialGrantId },
+
     #[error("credential {grant_id} cannot be used: {message}")]
     NotUsable {
         grant_id: CredentialGrantId,
@@ -365,6 +371,9 @@ pub async fn resolve_credential_header(
             }
             CredentialBrokerError::AudienceMismatch { grant_id, .. } => {
                 CredentialHeaderError::AudienceMismatch { grant_id }
+            }
+            CredentialBrokerError::ValueNotSet { grant_id } => {
+                CredentialHeaderError::ValueNotSet { grant_id }
             }
             CredentialBrokerError::Store { message } => CredentialHeaderError::Store { message },
             other => CredentialHeaderError::NotUsable {
@@ -783,5 +792,47 @@ mod tests {
             .expect_err("a token that is not a header value");
         assert_eq!(invalid, CredentialHeaderError::InvalidValue);
         assert!(!invalid.to_string().contains("s3cr3t"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_credential_without_a_value_may_be_named_but_says_so_when_used() {
+        let target = "https://crm.example/mcp";
+        let mut draft = grant_draft(
+            CredentialProviderKind::StaticToken,
+            CredentialGrantStatus::Active,
+            None,
+        );
+        draft.access_token_secret = None;
+
+        // A header may name it before its value is set.
+        assert_eq!(
+            POLICY.check_credential("x-api-key", target, &draft.clone().into_record()),
+            Ok(())
+        );
+
+        let grants = Arc::new(InMemoryCredentialGrantStore::new());
+        grants.create_grant(draft).await.expect("create grant");
+        let broker = RegistryTokenBroker::new(
+            grants,
+            Arc::new(InMemorySecretStore::new()),
+            Arc::new(InMemoryGrantLocks::new()),
+        );
+        let error = resolve_credential_header(
+            &broker,
+            &CredentialGrantId::new("authgrant_header"),
+            &TokenAudience::McpResource(target.to_owned()),
+        )
+        .await
+        .expect_err("no value to send");
+        assert_eq!(
+            error,
+            CredentialHeaderError::ValueNotSet {
+                grant_id: CredentialGrantId::new("authgrant_header"),
+            }
+        );
+        assert_eq!(
+            error.to_string(),
+            "credential authgrant_header has no value yet; set it under Credentials or with lightspeed credential replace"
+        );
     }
 }

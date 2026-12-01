@@ -610,6 +610,18 @@ fn grant_leases_require_creation_time_retrievable_exposure() {
     require_retrievable_grant(&retrievable).expect("retrievable grant accepted");
 }
 
+#[test]
+fn a_lease_of_a_credential_without_a_value_is_rejected_with_why() {
+    let error = map_credential_broker_error(credentials::CredentialBrokerError::ValueNotSet {
+        grant_id: credentials::CredentialGrantId::new("tracker-token"),
+    });
+    assert_eq!(error.kind, AgentApiErrorKind::Rejected);
+    assert_eq!(
+        error.message,
+        "credential tracker-token has no value yet; set it under Credentials or with lightspeed credential replace"
+    );
+}
+
 fn mcp_config_attachment() -> harness::McpServerAttachment {
     harness::McpServerAttachment {
         server_id: "crm".to_owned(),

@@ -63,6 +63,13 @@ pub enum CredentialBrokerError {
         requested: String,
     },
 
+    /// A token credential declared without its value, which is set later.
+    #[error(
+        "credential {grant_id} has no value yet; set it under Credentials or with lightspeed credential replace"
+    )]
+    ValueNotSet { grant_id: CredentialGrantId },
+
+    /// The grant names a stored token that cannot be read.
     #[error("credential grant {grant_id} has no resolvable token secret")]
     SecretMissing { grant_id: CredentialGrantId },
 
@@ -195,9 +202,19 @@ impl StoredTokenSource {
         grant: &CredentialGrantRecord,
     ) -> Result<SecretValue, CredentialBrokerError> {
         let Some(secret_id) = &grant.access_token_secret else {
-            return Err(CredentialBrokerError::SecretMissing {
-                grant_id: grant.grant_id.clone(),
-            });
+            // A token credential may be declared before its value is set;
+            // an OAuth grant always holds the token its flow returned.
+            return Err(
+                if grant.provider_kind == CredentialProviderKind::StaticToken {
+                    CredentialBrokerError::ValueNotSet {
+                        grant_id: grant.grant_id.clone(),
+                    }
+                } else {
+                    CredentialBrokerError::SecretMissing {
+                        grant_id: grant.grant_id.clone(),
+                    }
+                },
+            );
         };
         let (_, value) =
             self.secrets
@@ -791,6 +808,32 @@ mod tests {
             .expect_err("missing secret must fail");
 
         assert!(matches!(error, CredentialBrokerError::SecretMissing { .. }));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn broker_says_a_token_credential_has_no_value_yet() {
+        let mut request = grant_request("tracker-token", None);
+        request.access_token_secret = None;
+        let broker = broker_with(request, None).await;
+
+        let error = broker
+            .bearer_token(
+                &CredentialGrantId::new("tracker-token"),
+                &mcp_audience("https://crm.example.com/mcp"),
+            )
+            .await
+            .expect_err("a credential without a value must fail");
+
+        assert_eq!(
+            error,
+            CredentialBrokerError::ValueNotSet {
+                grant_id: CredentialGrantId::new("tracker-token"),
+            }
+        );
+        assert_eq!(
+            error.to_string(),
+            "credential tracker-token has no value yet; set it under Credentials or with lightspeed credential replace"
+        );
     }
 
     struct CountingTokenClient {

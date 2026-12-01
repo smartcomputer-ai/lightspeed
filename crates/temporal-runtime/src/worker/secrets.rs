@@ -884,6 +884,83 @@ mod tests {
         assert!(!error.to_string().contains("s3cr3t"));
     }
 
+    const NO_VALUE_YET: &str =
+        "has no value yet; set it under Credentials or with lightspeed credential replace";
+
+    /// Turns a token credential into one declared without its value.
+    async fn clear_value(grants: &InMemoryCredentialGrantStore, grant_id: &str) {
+        let grant_id = CredentialGrantId::new(grant_id);
+        let current = grants.read_grant(&grant_id).await.expect("read grant");
+        grants
+            .update_token_credential(
+                &grant_id,
+                current.access_token_secret.as_ref(),
+                credentials::TokenCredentialUpdate {
+                    access_token_secret: None,
+                    display_name: current.display_name,
+                    subject_hint: current.subject_hint,
+                    scopes: current.scopes,
+                    audience: current.audience,
+                    metadata: current.metadata,
+                    expires_at_ms: current.expires_at_ms,
+                    updated_at_ms: current.updated_at_ms,
+                },
+            )
+            .await
+            .expect("update")
+            .expect("value cleared");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn mcp_credentials_without_a_value_say_so_when_used() {
+        let fixture = resolver_with_grant(None).await;
+        add_crm_headers(&fixture).await;
+        clear_value(&fixture.grants, "authgrant_1").await;
+        let audience = Some("https://crm.example.com/mcp");
+
+        let bearer = fixture
+            .resolver
+            .resolve(&mcp_server_ref("crm"), audience)
+            .await
+            .expect_err("no bearer value");
+        let SecretResolveError::Backend { message, .. } = bearer else {
+            panic!("unexpected error: {bearer:?}");
+        };
+        assert_eq!(message, format!("credential authgrant_1 {NO_VALUE_YET}"));
+
+        let header = fixture
+            .resolver
+            .resolve(&mcp_header_ref("crm/x-upstream-token"), audience)
+            .await
+            .expect_err("no header value");
+        let SecretResolveError::Backend { message, .. } = header else {
+            panic!("unexpected error: {header:?}");
+        };
+        assert_eq!(
+            message,
+            format!("MCP header \"x-upstream-token\": credential authgrant_1 {NO_VALUE_YET}")
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn model_endpoint_header_credentials_without_a_value_say_so_when_used() {
+        let (resolver, grants, _secrets) =
+            endpoint_header_resolver("https://router.example/v1", None).await;
+        clear_value(&grants, "authgrant_router").await;
+
+        let error = resolver
+            .resolve_model_provider("router")
+            .await
+            .expect_err("no header value");
+        let ProviderKeyError::NotUsable { message, .. } = error else {
+            panic!("unexpected error: {error:?}");
+        };
+        assert_eq!(
+            message,
+            format!("model endpoint header \"x-api-key\": credential authgrant_router {NO_VALUE_YET}")
+        );
+    }
+
     /// Broker over empty stores: good enough for the api-key paths, which
     /// never consult it.
     fn empty_broker() -> Arc<dyn CredentialTokenBroker> {

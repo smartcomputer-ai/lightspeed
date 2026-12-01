@@ -3883,6 +3883,14 @@ impl AgentApiService for GatewayAgentApi {
                 Err(credentials::CredentialBrokerError::Store { message }) => {
                     return Err(AgentApiError::internal(message));
                 }
+                Err(error @ credentials::CredentialBrokerError::ValueNotSet { .. }) => {
+                    return Ok(mcp_api::mcp_tool_discovery_failure(
+                        mcp::McpToolDiscoveryFailure::new(
+                            mcp::McpToolDiscoveryFailureKind::CredentialAbsent,
+                            error.to_string(),
+                        ),
+                    ));
+                }
                 Err(_) => {
                     return Ok(mcp_api::mcp_tool_discovery_failure(
                         mcp::McpToolDiscoveryFailure::new(

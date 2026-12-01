@@ -281,6 +281,16 @@ mod tests {
     }
 
     #[test]
+    fn a_retrievable_grant_without_a_value_can_be_bound_before_it_gets_one() {
+        let mut unset = grant(
+            CredentialGrantExposure::Retrievable,
+            CredentialGrantStatus::Active,
+        );
+        unset.access_token_secret = None;
+        assert!(grant_credential_source(&unset).is_ok());
+    }
+
+    #[test]
     fn a_brokered_grant_is_refused_at_bind_time() {
         let error = grant_credential_source(&grant(
             CredentialGrantExposure::Brokered,
