@@ -174,6 +174,10 @@ function credentialStatus(
   if (secret?.status === "active" && secret.hasCredential) {
     return { credential: "configured", credentialSource: "universe", error: null };
   }
+  // Declared without its key: the universe row wins over any deployment key.
+  if (secret?.status === "active" && secret.config.type === "modelApiKey") {
+    return { credential: "missing", credentialSource: "universe", error: null };
+  }
   if (secret?.status === "active" && secret.config.type === "modelEndpoint") {
     return { credential: "notRequired", credentialSource: "universe", error: null };
   }
@@ -321,8 +325,9 @@ export function secretRoutes(store: DemoStore): Hono {
   });
 
   /// A new value for an active token or environment secret, kept under the
-  /// same id like the engine's in-place replacement. The demo stores no
-  /// values, so only the grant's timestamps move.
+  /// same id like the engine's in-place replacement; a credential declared
+  /// without a value gets its first one. The demo stores no values, so only
+  /// the grant's value flag and timestamps move.
   app.post("/:id/secrets/grants/:grantId/replace", async (c) => {
     const universe = universeFor(store, c);
     const grant = universe ? findGrant(universe, c.req.param("grantId")) : undefined;
@@ -334,6 +339,7 @@ export function secretRoutes(store: DemoStore): Hono {
     if (grant.providerKind !== "staticToken" || grant.status !== "active") {
       return badRequest(c, "only active token credentials can have their value replaced");
     }
+    grant.hasAccessToken = true;
     grant.updatedAtMs = Date.now();
     return c.json(grant);
   });

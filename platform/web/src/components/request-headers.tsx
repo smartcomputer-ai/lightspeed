@@ -18,6 +18,7 @@ import {
   type RequestHeaderOwner,
   type RequestHeaderRow,
 } from "@/lib/request-headers";
+import { credentialValueSuffix } from "@/lib/credential-value";
 
 export function headerCredentialLabel(grant: CredentialGrantOption): string {
   const name = grant.displayName || grant.subjectHint || grant.grantId;
@@ -135,7 +136,7 @@ export function RequestHeaderEditor({
                     )}
                     {grants.map((grant) => (
                       <SelectItem key={grant.grantId} value={grant.grantId}>
-                        {headerCredentialLabel(grant)}
+                        {headerCredentialLabel(grant)}{credentialValueSuffix(grant)}
                       </SelectItem>
                     ))}
                   </SelectContent>

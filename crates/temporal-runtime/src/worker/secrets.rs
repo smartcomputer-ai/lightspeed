@@ -254,10 +254,12 @@ impl ModelProviderResolver for StoredModelProviderResolver {
         }
         match &record.config {
             CredentialProviderConfig::ModelApiKey(config) => {
+                // Declared before its key was set: every use says where to
+                // set it.
                 let Some(secret_id) = &record.credential_secret else {
-                    return Err(ProviderKeyError::NotUsable {
+                    return Err(ProviderKeyError::KeyNotSet {
                         provider_id: provider_id.to_owned(),
-                        message: format!("credential provider {row_id} has no credential secret"),
+                        message: credentials::model_api_key_not_set_message(provider_id),
                     });
                 };
                 let (_, value) = self.secrets.read_secret(secret_id).await.map_err(|error| {
@@ -884,6 +886,85 @@ mod tests {
         assert!(!error.to_string().contains("s3cr3t"));
     }
 
+    const NO_VALUE_YET: &str =
+        "has no value yet; set it under Credentials or with lightspeed credential replace";
+
+    /// Turns a token credential into one declared without its value.
+    async fn clear_value(grants: &InMemoryCredentialGrantStore, grant_id: &str) {
+        let grant_id = CredentialGrantId::new(grant_id);
+        let current = grants.read_grant(&grant_id).await.expect("read grant");
+        grants
+            .update_token_credential(
+                &grant_id,
+                current.access_token_secret.as_ref(),
+                credentials::TokenCredentialUpdate {
+                    access_token_secret: None,
+                    display_name: current.display_name,
+                    subject_hint: current.subject_hint,
+                    scopes: current.scopes,
+                    audience: current.audience,
+                    metadata: current.metadata,
+                    expires_at_ms: current.expires_at_ms,
+                    updated_at_ms: current.updated_at_ms,
+                },
+            )
+            .await
+            .expect("update")
+            .expect("value cleared");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn mcp_credentials_without_a_value_say_so_when_used() {
+        let fixture = resolver_with_grant(None).await;
+        add_crm_headers(&fixture).await;
+        clear_value(&fixture.grants, "authgrant_1").await;
+        let audience = Some("https://crm.example.com/mcp");
+
+        let bearer = fixture
+            .resolver
+            .resolve(&mcp_server_ref("crm"), audience)
+            .await
+            .expect_err("no bearer value");
+        let SecretResolveError::Backend { message, .. } = bearer else {
+            panic!("unexpected error: {bearer:?}");
+        };
+        assert_eq!(message, format!("credential authgrant_1 {NO_VALUE_YET}"));
+
+        let header = fixture
+            .resolver
+            .resolve(&mcp_header_ref("crm/x-upstream-token"), audience)
+            .await
+            .expect_err("no header value");
+        let SecretResolveError::Backend { message, .. } = header else {
+            panic!("unexpected error: {header:?}");
+        };
+        assert_eq!(
+            message,
+            format!("MCP header \"x-upstream-token\": credential authgrant_1 {NO_VALUE_YET}")
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn model_endpoint_header_credentials_without_a_value_say_so_when_used() {
+        let (resolver, grants, _secrets) =
+            endpoint_header_resolver("https://router.example/v1", None).await;
+        clear_value(&grants, "authgrant_router").await;
+
+        let error = resolver
+            .resolve_model_provider("router")
+            .await
+            .expect_err("no header value");
+        let ProviderKeyError::NotUsable { message, .. } = error else {
+            panic!("unexpected error: {error:?}");
+        };
+        assert_eq!(
+            message,
+            format!(
+                "model endpoint header \"x-api-key\": credential authgrant_router {NO_VALUE_YET}"
+            )
+        );
+    }
+
     /// Broker over empty stores: good enough for the api-key paths, which
     /// never consult it.
     fn empty_broker() -> Arc<dyn CredentialTokenBroker> {
@@ -1185,6 +1266,47 @@ mod tests {
             .expect_err("disabled provider must fail");
 
         assert!(matches!(error, ProviderKeyError::NotUsable { .. }));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_model_provider_without_its_key_says_where_to_set_it() {
+        let providers = Arc::new(credentials::InMemoryCredentialProviderStore::new());
+        providers
+            .create_credential_provider(credentials::CreateCredentialProviderRecord {
+                provider_id: CredentialProviderId::new(model_auth_provider_id("openai")),
+                display_name: None,
+                config: CredentialProviderConfig::ModelApiKey(
+                    credentials::ModelApiKeyConfig::default(),
+                ),
+                credential_secret: None,
+                status: CredentialProviderStatus::Active,
+                created_at_ms: 10,
+            })
+            .await
+            .expect("create provider");
+        let resolver = StoredProviderKeyResolver::new(
+            providers,
+            Arc::new(InMemorySecretStore::new()),
+            empty_broker(),
+        );
+
+        // No fallback to a deployment key: the declared provider has none yet.
+        let error = resolver
+            .resolve_model_provider("openai")
+            .await
+            .expect_err("no key to send");
+
+        assert_eq!(
+            error,
+            ProviderKeyError::KeyNotSet {
+                provider_id: "openai".to_owned(),
+                message: "model provider openai has no API key yet; set it under Models".to_owned(),
+            }
+        );
+        assert_eq!(
+            error.to_string(),
+            "model provider openai has no API key yet; set it under Models"
+        );
     }
 
     #[tokio::test]

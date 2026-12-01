@@ -52,6 +52,8 @@ import { TableCell } from "@/components/ui/table";
 import { EmptyState, LoadingNote, PageHeader, UniverseNotFound } from "@/components/page";
 import { ProgressSteps } from "@/components/ui/progress-steps";
 import { useActiveUniverse } from "@/lib/universes";
+import { credentialValueSuffix, mcpServerCredentialIds, referencedCredentialsNeedingValue } from "@/lib/credential-value";
+import { MissingCredentialValueNotes } from "@/components/credential-value-note";
 
 const MCP_CREATE_STEPS = [
   { id: 1 as const, label: "Server" },
@@ -173,8 +175,10 @@ function ServerDetails({ universeId, server, credentialGrants, credentialGrantsL
     onSuccess: () => { onChanged(); onDeleted(); },
   });
   const grant = credentialGrants.find((candidate) => candidate.grantId === server.credential?.grantId);
+  const needingValue = referencedCredentialsNeedingValue(mcpServerCredentialIds(server), credentialGrants);
   return (
     <>
+      <MissingCredentialValueNotes universeId={universeId} grants={needingValue} />
       <ResourceDetailsGrid>
         <ResourceDetail label="Server ID" mono>{server.serverId}</ResourceDetail>
         <ResourceDetail label="Status"><ResourceStatus status={mcpServerStatus(server)} /></ResourceDetail>
@@ -1005,7 +1009,7 @@ function CredentialSelect({
           )}
           {grants.map((grant) => (
             <SelectItem key={grant.grantId} value={grant.grantId}>
-              {credentialGrantLabel(grant)}
+              {credentialGrantLabel(grant)}{credentialValueSuffix(grant)}
             </SelectItem>
           ))}
         </SelectContent>

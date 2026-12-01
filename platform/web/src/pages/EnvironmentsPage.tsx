@@ -63,9 +63,12 @@ import { EnvironmentPowerControls } from "@/components/environment/power-control
 import { EnvironmentAgents, EnvironmentAgentsCell } from "@/components/environment/agents";
 import { IdlePolicyFields, idlePolicyProblem, idleStagesFor } from "@/components/environment/idle-policy-fields";
 import { MetadataMapEditor } from "@/components/session/metadata-editor";
+import { MissingCredentialValueNotes } from "@/components/credential-value-note";
+import { NO_VALUE_SUFFIX, referencedCredentialsNeedingValue } from "@/lib/credential-value";
 import {
   brokeredCredentialNote,
   environmentCredentialAvailable,
+  environmentCredentialNeedingValue,
   environmentCredentialOptions,
   environmentCredentialSourceFromValue,
   environmentCredentialSourceLabel,
@@ -512,6 +515,10 @@ function EnvironmentCredentials({
       }),
   });
   const rows = (credentials.data ?? []).slice().sort((a, b) => a.envName.localeCompare(b.envName));
+  const needingValue = referencedCredentialsNeedingValue(
+    rows.map((row) => row.source.type === "authGrant" ? row.source.grantId : null),
+    secrets?.grants ?? [],
+  );
   const canAssign = environment.state !== "closed" && environment.state !== "closing";
 
   return (
@@ -549,10 +556,12 @@ function EnvironmentCredentials({
           No secret environment variables assigned.
         </p>
       )}
+      <MissingCredentialValueNotes universeId={universeId} grants={needingValue} className="mt-3" />
       {rows.length > 0 && (
         <div className="mt-3 divide-y rounded-lg border">
           {rows.map((credential) => {
             const available = environmentCredentialAvailable(credential.source, secrets);
+            const noValue = environmentCredentialNeedingValue(credential.source, secrets) !== undefined;
             return (
               <div
                 key={credential.envName}
@@ -563,6 +572,7 @@ function EnvironmentCredentials({
                 </code>
                 <span className="max-w-full truncate text-xs text-muted-foreground">
                   {environmentCredentialSourceLabel(credential.source, secrets)}
+                  {noValue && NO_VALUE_SUFFIX}
                 </span>
                 {!available && (
                   <Badge variant="outline" className="border-destructive/50 text-destructive">

@@ -57,7 +57,8 @@ pub struct GitHubAppConfig {
 
 /// Stored API key for a model provider. The key itself is the
 /// provider row's credential secret; the config carries no secret material.
-/// Rows use the `model:<provider_id>` provider-id convention, keyed off the
+/// A provider may be declared before its key is set: until then the row has
+/// no credential secret and every use of it fails. Rows use the `model:<provider_id>` provider-id convention, keyed off the
 /// session's `ModelSelection.provider_id`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -137,6 +138,14 @@ pub struct ModelEndpointOnlyConfig {
 /// `model:<provider_id>`.
 pub fn model_auth_provider_id(provider_id: &str) -> String {
     format!("model:{provider_id}")
+}
+
+/// What every use of a model API key provider declared without its key says:
+/// the provider is configured, and its key is set later. Takes the model
+/// provider id (`openai`) or its row id (`model:openai`).
+pub fn model_api_key_not_set_message(provider_id: &str) -> String {
+    let provider_id = provider_id.strip_prefix("model:").unwrap_or(provider_id);
+    format!("model provider {provider_id} has no API key yet; set it under Models")
 }
 
 impl CredentialProviderConfig {
@@ -350,13 +359,6 @@ impl CredentialProviderRecord {
                 message: "github_app providers require a private key credential".to_owned(),
             });
         }
-        if matches!(self.config, CredentialProviderConfig::ModelApiKey(_))
-            && self.credential_secret.is_none()
-        {
-            return Err(CredentialRegistryError::InvalidInput {
-                message: "model_api_key providers require the API key credential".to_owned(),
-            });
-        }
         if matches!(self.config, CredentialProviderConfig::ModelOAuth(_))
             && self.credential_secret.is_some()
         {
@@ -524,7 +526,7 @@ mod tests {
     }
 
     #[test]
-    fn model_api_key_providers_require_a_credential() {
+    fn a_model_api_key_provider_may_wait_for_its_key() {
         let record = CreateCredentialProviderRecord {
             provider_id: CredentialProviderId::new("model:openai"),
             display_name: None,
@@ -535,10 +537,17 @@ mod tests {
         }
         .into_record();
 
-        assert!(matches!(
-            record.validate(),
-            Err(CredentialRegistryError::InvalidInput { .. })
-        ));
+        record
+            .validate()
+            .expect("a model API key provider is declared before its key is set");
+        assert_eq!(
+            model_api_key_not_set_message("model:openai"),
+            "model provider openai has no API key yet; set it under Models"
+        );
+        assert_eq!(
+            model_api_key_not_set_message("openai"),
+            model_api_key_not_set_message("model:openai")
+        );
     }
 
     #[test]

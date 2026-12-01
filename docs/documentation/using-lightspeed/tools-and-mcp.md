@@ -162,6 +162,22 @@ To change a token later, choose **Replace value** on its row in
 **Credentials**. The credential keeps its ID, so the server sends the new
 value from its next request without being edited.
 
+A token can exist without a value, for example when a
+[configuration document](../deployment/configuration-as-code.md#leave-a-value-to-the-ui)
+declares it and leaves the value to be set in the web app. **Credentials**
+marks such a token **No value yet** and lists it in a callout at the top,
+"N credentials need a value", with what uses it: MCP servers and model
+provider headers. For Operators and Owners, the **Credentials** item in the
+sidebar shows the count. Choose **Set value** and paste the value, or run
+`lightspeed credential replace ID --token-stdin`.
+
+Until then, credential pickers show the token with "(no value yet)", and the
+details of an MCP server, model provider, or environment that uses it say
+"Credential NAME has no value yet". Every use fails with
+`credential ID has no value yet; set it under Credentials or with lightspeed credential replace`.
+This covers bearer tokens, request headers, environment variables, and bot
+polls. The server starts working from its next request once the value is set.
+
 ## Select tools and grant the server
 
 A newly registered server initially allows all of its advertised tools.

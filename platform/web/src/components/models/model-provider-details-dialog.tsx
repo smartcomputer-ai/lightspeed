@@ -7,16 +7,19 @@ import { ModelApiKeyDetails, OpenAiCompatibleDetails } from "./model-api-key";
 import type { ConnectedModelProvider } from "./use-model-providers";
 
 /// Details/configuration for one connected model provider; content is
-/// dispatched on the provider kind.
+/// dispatched on the provider kind. `settingKey` opens on the form that sets
+/// the key of a provider declared without one.
 export function ModelProviderDetailsDialog({
   universeId,
   provider,
+  settingKey = false,
   onOpenChange,
   onChanged,
   finalFocus,
 }: {
   universeId: string;
   provider: ConnectedModelProvider | null;
+  settingKey?: boolean;
   onOpenChange: (open: boolean) => void;
   onChanged: () => void;
   finalFocus?: RefObject<HTMLElement | null>;
@@ -39,8 +42,8 @@ export function ModelProviderDetailsDialog({
             <ResourceDetail label="Created">{resourceTimestamp(provider.createdAtMs)}</ResourceDetail>
             <ResourceDetail label="Updated">{resourceTimestamp(provider.updatedAtMs)}</ResourceDetail>
           </ResourceDetailsGrid>
-          <ModelProviderDetails key={provider.id} universeId={universeId} provider={provider}
-            onChanged={onChanged} onClose={() => onOpenChange(false)} />
+          <ModelProviderDetails key={`${provider.id}:${settingKey}`} universeId={universeId} provider={provider}
+            settingKey={settingKey} onChanged={onChanged} onClose={() => onOpenChange(false)} />
         </>
       )}
     </ResourceDetailsDialog>
@@ -50,11 +53,13 @@ export function ModelProviderDetailsDialog({
 function ModelProviderDetails({
   universeId,
   provider,
+  settingKey,
   onChanged,
   onClose,
 }: {
   universeId: string;
   provider: ConnectedModelProvider;
+  settingKey: boolean;
   onChanged: () => void;
   onClose: () => void;
 }) {
@@ -69,6 +74,7 @@ function ModelProviderDetails({
         <ModelApiKeyDetails
           universeId={universeId}
           provider={provider.provider}
+          settingKey={settingKey}
           onChanged={onChanged}
           onRemoved={removed}
         />
@@ -78,6 +84,7 @@ function ModelProviderDetails({
         <OpenAiCompatibleDetails
           universeId={universeId}
           provider={provider.provider}
+          settingKey={settingKey}
           onChanged={onChanged}
           onRemoved={removed}
         />

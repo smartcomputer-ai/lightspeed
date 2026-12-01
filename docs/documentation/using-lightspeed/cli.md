@@ -159,7 +159,9 @@ lightspeed chat --provider openai --api-kind openai:responses --model MODEL_ID
 
 For a compatible endpoint, also give `model provider put` its `--base-url`
 and one or more `--api-kind` values. Use `--no-auth` for a service that needs
-no primary credential. See [Models and credentials](models-and-credentials.md)
+no primary credential. Without a key source, `model provider put` keeps the
+stored key, and creates a missing provider without one. `--clear-credential`
+removes the stored key. See [Models and credentials](models-and-credentials.md)
 for choosing providers and configuring headers.
 
 `lightspeed chat` uses the selected profile's model, if supplied, or the

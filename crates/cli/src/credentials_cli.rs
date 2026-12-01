@@ -39,6 +39,8 @@ enum CredentialModelCommand {
     /// with this endpoint and this credential. The credential is an API key
     /// (stored encrypted), a credential obtained through sign-in (`--grant`,
     /// sent as a refreshed OAuth bearer token), or none (`--no-auth`).
+    /// Without an API key source the stored key is kept, and a missing
+    /// provider is created without one, to be set later.
     /// Repeating the command changes nothing.
     Put(Box<CredentialModelPutArgs>),
     /// List stored model provider credentials.
@@ -49,7 +51,7 @@ enum CredentialModelCommand {
 }
 
 #[derive(Args, Clone)]
-#[command(group(ArgGroup::new("api_key_source").required(true)))]
+#[command(group(ArgGroup::new("api_key_source")))]
 struct CredentialModelPutArgs {
     /// Emit the result as JSON.
     #[arg(long)]
@@ -89,6 +91,10 @@ struct CredentialModelPutArgs {
     /// Register a credentialless endpoint.
     #[arg(long, group = "api_key_source", requires = "base_url")]
     no_auth: bool,
+    /// Remove the stored API key; runs using the provider fail until one is
+    /// set again.
+    #[arg(long, group = "api_key_source")]
+    clear_credential: bool,
     /// Use a credential obtained through sign-in (for example from
     /// `lightspeed credential login`) instead of an API key.
     #[arg(long = "grant", group = "api_key_source")]
@@ -113,6 +119,7 @@ impl std::fmt::Debug for CredentialModelPutArgs {
             .field("api_key_file", &self.api_key_file)
             .field("api_key_env", &self.api_key_env)
             .field("api_key_stdin", &self.api_key_stdin)
+            .field("clear_credential", &self.clear_credential)
             .finish_non_exhaustive()
     }
 }
@@ -294,8 +301,9 @@ enum CredentialGrantCommand {
     /// exists with these settings and holds exactly this token. Repeating
     /// the command changes nothing; unset flags clear their setting.
     Put(CredentialGrantPutArgs),
-    /// Replace the value of a token credential, keeping its settings, its id
-    /// and every server, header or environment variable that references it.
+    /// Set or replace the value of a token credential, keeping its settings,
+    /// its id and every server, header or environment variable that
+    /// references it.
     Replace(CredentialGrantReplaceArgs),
     /// List stored external credentials.
     List(CredentialGrantListArgs),
@@ -745,7 +753,7 @@ async fn grant_put(args: CredentialGrantPutArgs) -> Result<()> {
             grant_id: args.grant_id.clone(),
             provider_id: args.provider_id.clone(),
             exposure: exposure(args.retrievable),
-            token,
+            token: Some(token),
             display_name: args.display_name.clone(),
             subject_hint: args.subject_hint.clone(),
             scopes: args.scopes.clone(),
@@ -780,7 +788,7 @@ async fn grant_replace(args: CredentialGrantReplaceArgs) -> Result<()> {
             grant_id: current.grant_id,
             provider_id: Some(current.provider_id),
             exposure: current.exposure,
-            token,
+            token: Some(token),
             display_name: current.display_name,
             subject_hint: current.subject_hint,
             scopes: current.scopes,
@@ -832,8 +840,13 @@ async fn grant_list(args: CredentialGrantListArgs) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&response)?);
         return Ok(());
     }
+    let rows = response
+        .grants
+        .iter()
+        .map(grant_row)
+        .collect::<Result<Vec<_>>>()?;
     crate::output::table(
-        &response.grants,
+        &rows,
         &[
             ("grantId", "ID"),
             ("displayName", "NAME"),
@@ -843,6 +856,22 @@ async fn grant_list(args: CredentialGrantListArgs) -> Result<()> {
         ],
         "No credentials found.",
     )
+}
+
+/// A token credential declared without its value is active but unusable
+/// until one is set; the list says so beside its status.
+fn grant_row(grant: &api::CredentialGrantView) -> Result<serde_json::Value> {
+    let mut row = serde_json::to_value(grant)?;
+    if lacks_value(grant) {
+        let status = row["status"].as_str().unwrap_or_default().to_owned();
+        row["status"] = serde_json::Value::String(format!("{status} (no value)"));
+    }
+    Ok(row)
+}
+
+/// A token credential holds its value; other kinds obtain theirs on demand.
+fn lacks_value(grant: &api::CredentialGrantView) -> bool {
+    grant.provider_kind == api::CredentialProviderKind::StaticToken && !grant.has_access_token
 }
 
 async fn grant_read(args: CredentialGrantReadArgs) -> Result<()> {
@@ -1078,16 +1107,6 @@ fn resolve_private_key(args: &CredentialGithubAppAddArgs) -> Result<String> {
     Ok(key)
 }
 
-/// Normalize a CLI-supplied model provider id to the `model:<provider_id>` auth
-/// provider row id.
-fn model_provider_row_id(provider_id: &str) -> String {
-    if provider_id.starts_with("model:") {
-        provider_id.to_owned()
-    } else {
-        format!("model:{provider_id}")
-    }
-}
-
 fn resolve_model_api_key(args: &CredentialModelPutArgs) -> Result<String> {
     if let Some(path) = &args.api_key_file {
         let key = std::fs::read_to_string(path)
@@ -1118,10 +1137,12 @@ fn resolve_model_api_key(args: &CredentialModelPutArgs) -> Result<String> {
 }
 
 async fn model_put(args: CredentialModelPutArgs) -> Result<()> {
-    let credential = if args.no_auth || args.grant_id.is_some() {
-        None
-    } else {
+    let has_key_source =
+        args.api_key_file.is_some() || args.api_key_env.is_some() || args.api_key_stdin;
+    let credential = if has_key_source {
         Some(resolve_model_api_key(&args)?)
+    } else {
+        None
     };
     let endpoint = args
         .base_url
@@ -1155,10 +1176,11 @@ async fn model_put(args: CredentialModelPutArgs) -> Result<()> {
         .request(
             api::METHOD_CREDENTIALS_PROVIDERS_PUT,
             api::CredentialProviderPutParams {
-                provider_id: model_provider_row_id(&args.provider_id),
+                provider_id: api::model_provider_registry_id(&args.provider_id),
                 display_name: args.display_name.clone(),
                 config,
                 credential,
+                clear_credential: args.clear_credential,
                 dry_run: args.dry_run,
             },
         )
@@ -1172,16 +1194,54 @@ async fn model_put(args: CredentialModelPutArgs) -> Result<()> {
     println!();
     println!(
         "{}",
-        match (response.created, response.credential_replaced, args.dry_run) {
-            (true, _, false) => "Created.",
-            (true, _, true) => "Would be created.",
-            (false, true, false) => "Updated; the stored credential was replaced.",
-            (false, true, true) => "Would be updated; the stored credential would be replaced.",
-            (false, false, false) => "Declared; the credential is unchanged.",
-            (false, false, true) => "Settings would be applied; the credential is unchanged.",
+        match (
+            response.created,
+            response.credential_replaced,
+            args.clear_credential,
+            args.dry_run,
+        ) {
+            (true, _, _, false) => "Created.",
+            (true, _, _, true) => "Would be created.",
+            (false, true, true, false) => "Updated; the stored credential was removed.",
+            (false, true, true, true) =>
+                "Would be updated; the stored credential would be removed.",
+            (false, true, false, false) => "Updated; the stored credential was replaced.",
+            (false, true, false, true) => {
+                "Would be updated; the stored credential would be replaced."
+            }
+            (false, false, _, false) => "Declared; the credential is unchanged.",
+            (false, false, _, true) => "Settings would be applied; the credential is unchanged.",
         }
     );
+    if lacks_api_key(&response.provider) {
+        println!("{}", no_api_key_notice(&response.provider.provider_id));
+    }
     Ok(())
+}
+
+/// A model API key provider declared without its key is active but every
+/// use of it fails until one is set.
+fn lacks_api_key(provider: &api::CredentialProviderView) -> bool {
+    provider.provider_kind == api::CredentialProviderKind::ModelApiKey && !provider.has_credential
+}
+
+/// No command sets only a provider's key: `put` with a key source declares
+/// its settings too, so the notice says so.
+fn no_api_key_notice(provider_id: &str) -> String {
+    let provider_id = provider_id.strip_prefix("model:").unwrap_or(provider_id);
+    format!(
+        "No API key yet: runs using this provider fail until one is set under Models, or with `lightspeed models provider put {provider_id}` and an API key source, which declares its other settings too."
+    )
+}
+
+/// The list says beside its status that a provider has no API key yet.
+fn model_provider_row(provider: &api::CredentialProviderView) -> Result<serde_json::Value> {
+    let mut row = serde_json::to_value(provider)?;
+    if lacks_api_key(provider) {
+        let status = row["status"].as_str().unwrap_or_default().to_owned();
+        row["status"] = serde_json::Value::String(format!("{status} (no API key)"));
+    }
+    Ok(row)
 }
 
 async fn model_list(args: CredentialModelListArgs) -> Result<()> {
@@ -1206,8 +1266,12 @@ async fn model_list(args: CredentialModelListArgs) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&providers)?);
         return Ok(());
     }
+    let rows = providers
+        .into_iter()
+        .map(model_provider_row)
+        .collect::<Result<Vec<_>>>()?;
     crate::output::table(
-        &providers,
+        &rows,
         &[
             ("providerId", "ID"),
             ("displayName", "NAME"),
@@ -1220,7 +1284,11 @@ async fn model_list(args: CredentialModelListArgs) -> Result<()> {
 
 async fn model_read(args: CredentialModelRemoveArgs) -> Result<()> {
     let provider = read_model_provider(&HttpAgentApi::from_active(), &args.provider_id).await?;
-    crate::output::show(args.json, &provider)
+    crate::output::show(args.json, &provider)?;
+    if !args.json && lacks_api_key(&provider) {
+        println!("{}", no_api_key_notice(&provider.provider_id));
+    }
+    Ok(())
 }
 async fn read_model_provider(
     client: &HttpAgentApi,
@@ -1228,7 +1296,7 @@ async fn read_model_provider(
 ) -> Result<api::CredentialProviderView> {
     let provider = client
         .read_credential_provider(api::CredentialProviderReadParams {
-            provider_id: model_provider_row_id(id),
+            provider_id: api::model_provider_registry_id(id),
         })
         .await?
         .provider;
@@ -1249,7 +1317,7 @@ async fn model_remove(args: CredentialModelRemoveArgs) -> Result<()> {
     read_model_provider(&api, &args.provider_id).await?;
     let response = api
         .delete_credential_provider(api::CredentialProviderDeleteParams {
-            provider_id: model_provider_row_id(&args.provider_id),
+            provider_id: api::model_provider_registry_id(&args.provider_id),
         })
         .await
         .map_err(crate::api_client::api_error)?;
@@ -1426,6 +1494,15 @@ fn print_client(client: &api::OAuthClientView) {
 
 fn print_grant(grant: &api::CredentialGrantView) {
     crate::output::show(false, grant).expect("serializable credential metadata");
+    if lacks_value(grant) {
+        println!("{}", no_value_notice(&grant.grant_id));
+    }
+}
+
+fn no_value_notice(grant_id: &str) -> String {
+    format!(
+        "No value yet: anything using this credential fails until one is set in the UI or with `lightspeed credential replace {grant_id}`."
+    )
 }
 
 #[cfg(test)]
@@ -1557,5 +1634,88 @@ mod tests {
             put(&["--retrievable"]),
             api::CredentialGrantExposure::Retrievable
         );
+    }
+
+    #[test]
+    fn a_model_provider_without_its_key_says_so() {
+        let provider = |kind: &str, config: serde_json::Value, has_credential: bool| {
+            serde_json::from_value::<api::CredentialProviderView>(serde_json::json!({
+                "providerId": "model:openai",
+                "providerKind": kind,
+                "config": config,
+                "hasCredential": has_credential,
+                "status": "active",
+                "createdAtMs": 1,
+                "updatedAtMs": 1,
+            }))
+            .expect("view")
+        };
+
+        let unset = provider(
+            "modelApiKey",
+            serde_json::json!({ "type": "modelApiKey" }),
+            false,
+        );
+        assert!(lacks_api_key(&unset));
+        assert_eq!(
+            model_provider_row(&unset).unwrap()["status"],
+            "active (no API key)"
+        );
+        assert!(
+            no_api_key_notice(&unset.provider_id)
+                .contains("`lightspeed models provider put openai`")
+        );
+
+        // One with a key, or one that takes none, reads as before.
+        let endpoint = serde_json::json!({
+            "type": "modelEndpoint",
+            "endpoint": { "baseUrl": "http://127.0.0.1:1/v1", "apiKinds": ["openai:completions"] },
+        });
+        for view in [
+            provider(
+                "modelApiKey",
+                serde_json::json!({ "type": "modelApiKey" }),
+                true,
+            ),
+            provider("modelEndpoint", endpoint, false),
+        ] {
+            assert!(!lacks_api_key(&view));
+            assert_eq!(model_provider_row(&view).unwrap()["status"], "active");
+        }
+    }
+
+    #[test]
+    fn a_token_credential_without_a_value_says_so() {
+        let grant = |kind: &str, has_access_token: bool| -> api::CredentialGrantView {
+            serde_json::from_value(serde_json::json!({
+                "grantId": "tracker-token",
+                "providerId": "static",
+                "providerKind": kind,
+                "exposure": "brokered",
+                "createdBy": { "kind": "local" },
+                "hasAccessToken": has_access_token,
+                "hasRefreshToken": false,
+                "status": "active",
+                "leaseCount": 0,
+                "createdAtMs": 1,
+                "updatedAtMs": 1,
+            }))
+            .expect("view")
+        };
+
+        let unset = grant("staticToken", false);
+        assert!(lacks_value(&unset));
+        assert_eq!(grant_row(&unset).unwrap()["status"], "active (no value)");
+        assert!(
+            no_value_notice("tracker-token")
+                .contains("lightspeed credential replace tracker-token")
+        );
+
+        // A credential with a value, or one that mints its token on demand,
+        // reads as before.
+        for view in [grant("staticToken", true), grant("gitHubApp", false)] {
+            assert!(!lacks_value(&view));
+            assert_eq!(grant_row(&view).unwrap()["status"], "active");
+        }
     }
 }

@@ -74,7 +74,7 @@ const PROFILE = {
 } as const;
 const WORKSPACE = { kb: "developer-kb", postmortems: "postmortems" } as const;
 const ENV_SUPPORT_TOOLS = "env-support-tools";
-const MCP = { zendesk: "zendesk", statuspage: "statuspage", github: "github", pagerduty: "pagerduty" } as const;
+const MCP = { zendesk: "zendesk", statuspage: "statuspage", github: "github", pagerduty: "pagerduty", issueTracker: "issue-tracker" } as const;
 const GRANT = {
   zendesk: "grant-zendesk-oauth",
   statuspage: "grant-statuspage-token",
@@ -82,6 +82,7 @@ const GRANT = {
   github: "grant-github-app",
   pagerdutySigning: "grant-pagerduty-signing",
   pagerdutyApi: "grant-pagerduty-api",
+  issueTracker: "issue-tracker-token",
 } as const;
 const BOT = { helpdesk: "helpdesk", escalations: "escalations", statusWatch: "status-watch", oncall: "oncall" } as const;
 const STATUS_PAGE_URL = "https://status.northwind.dev";
@@ -564,6 +565,9 @@ const DIGEST_PROFILE: ProfileInit = {
 /// A text-only model, for the session that shows what happens when a
 /// message carries an image it cannot take.
 const DEEPSEEK_FLASH: ModelConfig = { providerId: "deepseek", apiKind: "openai:completions", model: "deepseek-v4-flash" };
+/// Served by a provider declared without its API key: discovery leaves it out
+/// until someone sets the key on Models.
+const REGIONAL_CHAT: ModelConfig = { providerId: "regional-gateway", apiKind: "openai:completions", model: "regional-chat-1" };
 
 const KB_AUTHOR_CONFIG: Record<string, unknown> = {
   model: SONNET,
@@ -763,6 +767,20 @@ function seedIntegrations(universe: UniverseState): void {
       createdAtMs: ago(29 * DAY_MS),
       updatedAtMs: ago(29 * DAY_MS),
     }),
+    // Declared in a configuration document together with its credential,
+    // whose value someone still has to set under Credentials.
+    mcpServer({
+      serverId: MCP.issueTracker,
+      displayName: "Issue tracker",
+      serverUrl: "https://tracker.northwind.dev/mcp",
+      description: "Bugs and feature requests filed against the Northwind API.",
+      execution: "runtime",
+      authPolicy: { type: "none" },
+      headers: { "x-api-key": { type: "credential", grantId: GRANT.issueTracker } },
+      status: "active",
+      createdAtMs: ago(1 * DAY_MS),
+      updatedAtMs: ago(1 * DAY_MS),
+    }),
   ]) {
     universe.mcpServers.set(server.serverId, server);
   }
@@ -895,12 +913,36 @@ function seedIntegrations(universe: UniverseState): void {
       createdAtMs: ago(29 * DAY_MS),
       updatedAtMs: ago(4 * DAY_MS),
     },
+    {
+      // Declared without its value: referenced by the issue tracker's
+      // request header, unusable until someone sets the token.
+      grantId: GRANT.issueTracker,
+      providerId: "static",
+      providerKind: "staticToken",
+      displayName: "Issue tracker token",
+      subjectHint: null,
+      status: "active",
+      exposure: "brokered",
+      createdBy: { kind: "actor", id: "user-ada" },
+      scopes: [],
+      hasAccessToken: false,
+      hasRefreshToken: false,
+      expiresAtMs: null,
+      lastLeasedAtMs: null,
+      leaseCount: 0,
+      metadata: {},
+      createdAtMs: ago(1 * DAY_MS),
+      updatedAtMs: ago(1 * DAY_MS),
+    },
   ];
   universe.secrets = {
     providers: [
       modelProvider("anthropic", "Anthropic", { type: "modelApiKey", endpoint: null }, true, ago(47 * DAY_MS), ago(47 * DAY_MS)),
       modelProvider("openai", "OpenAI", { type: "modelApiKey", endpoint: null }, true, ago(31 * DAY_MS), ago(31 * DAY_MS)),
       modelProvider("deepseek", "DeepSeek", { type: "modelApiKey", endpoint: { baseUrl: "https://api.deepseek.com", apiKinds: ["openai:completions"] } }, true, ago(9 * DAY_MS), ago(9 * DAY_MS)),
+      // Declared by configuration as code without its key, which the team
+      // enters on Models.
+      modelProvider("regional-gateway", "Regional model gateway", { type: "modelApiKey", endpoint: { baseUrl: "https://models.regional-gateway.example/v1", apiKinds: ["openai:completions"] } }, false, ago(1 * DAY_MS), ago(1 * DAY_MS)),
     ],
     grants,
   };
@@ -914,11 +956,13 @@ function seedIntegrations(universe: UniverseState): void {
       modelOption(GPT, "GPT-5.4", { maxInputTokens: 272_000, maxOutputTokens: 128_000, parallelToolUse: true, reasoningEfforts: ["none", "low", "medium", "high", "xhigh"] }, fetchedAtMs),
       modelOption({ ...GPT, model: "gpt-5.4-mini" }, "GPT-5.4 mini", { maxInputTokens: 272_000, maxOutputTokens: 128_000, parallelToolUse: true, reasoningEfforts: ["none", "low", "medium", "high"] }, fetchedAtMs),
       modelOption(DEEPSEEK_FLASH, "DeepSeek V4 Flash", { maxInputTokens: 128_000, maxOutputTokens: 8_000, parallelToolUse: true, reasoningEfforts: [] }, fetchedAtMs),
+      modelOption(REGIONAL_CHAT, "Regional Chat 1", { maxInputTokens: 128_000, maxOutputTokens: 16_000, parallelToolUse: true, reasoningEfforts: [] }, fetchedAtMs),
     ],
     providers: [
       modelDiscovery("anthropic", ["anthropic:messages"], "configured", "universe", fetchedAtMs),
       modelDiscovery("openai", ["openai:responses", "openai:completions"], "configured", "universe", fetchedAtMs),
       modelDiscovery("deepseek", ["openai:completions"], "configured", "universe", fetchedAtMs),
+      modelDiscovery("regional-gateway", ["openai:completions"], "missing", "universe", fetchedAtMs),
     ],
   };
 

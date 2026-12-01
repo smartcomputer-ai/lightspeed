@@ -7,7 +7,7 @@ import {
   universeHandleFromName,
   universeHandleSchema,
 } from "@lightspeed-ai/platform-shared";
-import { useDeploymentPermissions } from "@/lib/permissions";
+import { isTeamOrOwnOrganization, useDeploymentPermissions } from "@/lib/permissions";
 import { organizationLabel } from "@/lib/admin-access";
 import { platformApi, useOrganizations } from "@/lib/platform-api";
 import { useDialogWarp } from "@/lib/dialog-warp";
@@ -40,7 +40,8 @@ export function NewUniverseDialog({
   const distinguishPersonal = useDeploymentPermissions().can("administerOrganizations");
   const organizations = useOrganizations();
   const eligible = (organizations.data?.organizations ?? []).filter(
-    (candidate) => (!fixedOrganizationId || candidate.id === fixedOrganizationId) && candidate.canCreateUniverse,
+    (candidate) => candidate.canCreateUniverse &&
+      (fixedOrganizationId ? candidate.id === fixedOrganizationId : isTeamOrOwnOrganization(candidate)),
   );
   const preferred = eligible.find((candidate) => candidate.id === (fixedOrganizationId ?? defaultOrganizationId))?.id ?? eligible[0]?.id ?? "";
   const [selectedOrganization, setSelectedOrganization] = useState(preferred);
@@ -54,7 +55,7 @@ export function NewUniverseDialog({
   // The caller owns what it creates. A Platform Admin outside the
   // organization cannot, so names a member instead; anyone else gives
   // others ownership afterwards, under the universe's Members.
-  const outsider = !!organization && organization.role == null;
+  const outsider = !!organization && (organization.direct === false || organization.role == null);
   const [ownerChoice, setOwnerChoice] = useState<{ organizationId: string; userId: string } | null>(null);
   const owners = useQuery({
     queryKey: ["organization-members", organizationId],
@@ -62,7 +63,7 @@ export function NewUniverseDialog({
     queryFn: () => platformApi("platform/organizations/members/list", { organizationId }),
   });
   const ownerId = ownerChoice?.organizationId === organizationId ? ownerChoice.userId : "";
-  const owner = owners.data?.members.find((candidate) => candidate.userId === ownerId);
+  const owner = outsider ? owners.data?.members.find((candidate) => candidate.userId === ownerId) : undefined;
 
   const universeId = useRef(crypto.randomUUID());
   const [name, setName] = useState("");
@@ -79,7 +80,7 @@ export function NewUniverseDialog({
           universeId: universeId.current,
           name: name.trim(),
           handle: handle.trim(),
-          ...(ownerId ? { initialOwner: { kind: "user" as const, id: ownerId } } : {}),
+          ...(owner ? { initialOwner: { kind: "user" as const, id: owner.userId } } : {}),
         })
       ).universe,
     onSuccess: async (created) => {
@@ -100,7 +101,7 @@ export function NewUniverseDialog({
   });
   // A taken handle is fixed where the handle is, so that field opens.
   const handleTaken = !!create.error && /handle/i.test(create.error.message);
-  const ready = !!organizationId && !!name.trim() && handleValid && (!outsider || !!ownerId) && !create.isPending;
+  const ready = !!organizationId && !!name.trim() && handleValid && (!outsider || !!owner) && !create.isPending;
 
   const submit = (event: FormEvent) => {
     event.preventDefault();

@@ -139,6 +139,14 @@ deployment fallback key. Removing the record permits fallback again, so do
 not confuse removal with disabling access. Follow
 [Models and credentials](../using-lightspeed/models-and-credentials.md).
 
+A run failing with `model provider ID has no API key yet; set it under
+Models` uses a provider created without its key. A request failing with
+`credential ID has no value yet; set it under Credentials or with lightspeed
+credential replace` uses a token credential created without a value. An
+Operator or Owner sets the key with **Set key** on **Models**, or the value
+with **Set value** on **Credentials**. See
+[Leave a value to the UI](configuration-as-code.md#leave-a-value-to-the-ui).
+
 If session creation reports `modelDefaultUnset`, select an explicit session
 or profile model, or configure **Models → Defaults → Agent runs**. A provider
 key alone does not choose a model. Voice preparation and dictation need the

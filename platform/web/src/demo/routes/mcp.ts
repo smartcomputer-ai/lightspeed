@@ -169,6 +169,17 @@ export function mcpRoutes(store: DemoStore): Hono {
         message: "This MCP server needs a credential before its tools can be discovered",
       });
     }
+    const valueless = [server.credential?.grantId, ...Object.values(server.headers ?? {}).map((header) =>
+      header.type === "credential" ? header.grantId : undefined)]
+      .map((grantId) => universe.secrets.grants.find((grant) => grant.grantId === grantId))
+      .find((grant) => grant?.providerKind === "staticToken" && grant.status === "active" && !grant.hasAccessToken);
+    if (valueless) {
+      return c.json({
+        status: "failure" as const,
+        code: "credentialAbsent" as const,
+        message: `credential ${valueless.grantId} has no value yet; set it under Credentials or with lightspeed credential replace`,
+      });
+    }
     return c.json({
       status: "success" as const,
       tools: [

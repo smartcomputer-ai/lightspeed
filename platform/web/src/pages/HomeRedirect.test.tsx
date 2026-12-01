@@ -88,7 +88,10 @@ it("offers an admin a first universe when there is none", async () => {
 
 it("tells a creator whose organizations are full why there is no create action", async () => {
   mocks.api.mockResolvedValue([]);
-  client.setQueryData(["organizations"], { organizations: [{ id: "team", name: "Team", role: "creator", actions: [...organizationActions(["creator"])], canCreateUniverse: false }] });
+  client.setQueryData(["organizations"], { organizations: [
+    { id: "team", name: "Team", role: "creator", actions: [...organizationActions(["creator"])], canCreateUniverse: false },
+    { id: "other", name: "Other", personal: true, direct: false, role: "admin", actions: [...organizationActions(["admin"])], canCreateUniverse: true },
+  ] });
   await show(true);
   await waitForUi(() => expect(container.textContent).toContain("reached their universe limit"));
   expect([...container.querySelectorAll("button")].some((node) => node.textContent?.includes("New universe"))).toBe(false);

@@ -1,4 +1,4 @@
-import { organizationAllows, useDeploymentPermissions } from "@/lib/permissions";
+import { globalUniverseCreation, useDeploymentPermissions } from "@/lib/permissions";
 import { organizationLabel } from "@/lib/admin-access";
 import { useOrganizations } from "@/lib/platform-api";
 import { useEffect, useRef, useState, type RefObject } from "react";
@@ -149,12 +149,7 @@ export function UniverseSwitcher({
   // A short list is quicker to scan than to search.
   const searchable = mine.length > SEARCH_THRESHOLD;
   const organizations = useOrganizations();
-  // Shown to anyone who creates universes somewhere; enabled while one of
-  // those organizations is under its universe limit.
-  const creates = organizations.data?.organizations.some((organization) =>
-    organizationAllows(organization, "createUniverse"),
-  );
-  const canCreate = organizations.data?.organizations.some((organization) => organization.canCreateUniverse);
+  const { creates, canCreate } = globalUniverseCreation(organizations.data?.organizations);
   const iconRef = useRef<HTMLSpanElement>(null);
   const organizationName = (id?: string) => {
     const organization = organizations.data?.organizations.find(

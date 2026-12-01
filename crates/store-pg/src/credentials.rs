@@ -449,9 +449,11 @@ impl CredentialGrantStore for PgStore {
     async fn update_token_credential(
         &self,
         grant_id: &CredentialGrantId,
-        expected: &SecretId,
+        expected: Option<&SecretId>,
         update: TokenCredentialUpdate,
     ) -> Result<Option<CredentialGrantRecord>, CredentialRegistryError> {
+        // `IS NOT DISTINCT FROM` so a credential without a value is matched
+        // by an expected `None`.
         let query = format!(
             r#"
             UPDATE credentials_grants
@@ -463,15 +465,16 @@ impl CredentialGrantStore for PgStore {
                 metadata_json = $9,
                 expires_at_ms = $10,
                 updated_at_ms = GREATEST(updated_at_ms, $11)
-            WHERE universe_id = $1 AND grant_id = $2 AND access_token_secret_id = $3
+            WHERE universe_id = $1 AND grant_id = $2
+                AND access_token_secret_id IS NOT DISTINCT FROM $3
             RETURNING {GRANT_COLUMNS}
             "#
         );
         let row = sqlx::query(sqlx::AssertSqlSafe(query))
             .bind(self.config.universe_id)
             .bind(grant_id.as_str())
-            .bind(expected.as_str())
-            .bind(update.access_token_secret.as_str())
+            .bind(expected.map(SecretId::as_str))
+            .bind(update.access_token_secret.as_ref().map(SecretId::as_str))
             .bind(update.display_name.as_deref())
             .bind(update.subject_hint.as_deref())
             .bind(&update.scopes)

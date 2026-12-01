@@ -749,6 +749,11 @@ impl DiscoveryError {
         attempted: ModelProviderCredentialSource,
     ) -> (ModelProviderCredentialStatus, ModelProviderCredentialSource) {
         match self {
+            // A universe row is declared without its API key yet.
+            Self::ProviderKey(ProviderKeyError::KeyNotSet { .. }) => (
+                ModelProviderCredentialStatus::Missing,
+                ModelProviderCredentialSource::Universe,
+            ),
             // A universe row exists but is disabled/legacy/unusable.
             Self::ProviderKey(ProviderKeyError::NotUsable { .. }) => (
                 ModelProviderCredentialStatus::Invalid,
@@ -770,6 +775,8 @@ impl DiscoveryError {
 
     fn sanitized_message(&self) -> String {
         match self {
+            // Names the provider and where to set its key; holds no secret.
+            Self::ProviderKey(ProviderKeyError::KeyNotSet { message, .. }) => message.clone(),
             Self::ProviderKey(ProviderKeyError::NotUsable { .. }) => {
                 "provider credential is not usable".to_owned()
             }
@@ -1346,5 +1353,77 @@ mod tests {
         // Discovery resolves the endpoint's credential header like a model call.
         assert!(request.contains("x-api-key: router-token"));
         assert!(!request.contains("authorization:"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_model_api_key_provider_without_its_key_is_reported_missing() {
+        let providers = Arc::new(InMemoryCredentialProviderStore::new());
+        for (provider_id, endpoint) in [
+            // Never contacted: discovery stops at the missing key.
+            (
+                "model:router",
+                Some(ModelEndpointConfig {
+                    base_url: "http://127.0.0.1:9/v1".to_owned(),
+                    headers: BTreeMap::new(),
+                    api_kinds: vec![OPENAI_COMPLETIONS_API_KIND.to_owned()],
+                }),
+            ),
+            ("model:openai", None),
+        ] {
+            providers
+                .create_credential_provider(CreateCredentialProviderRecord {
+                    provider_id: CredentialProviderId::new(provider_id),
+                    display_name: None,
+                    config: CredentialProviderConfig::ModelApiKey(credentials::ModelApiKeyConfig {
+                        endpoint,
+                    }),
+                    credential_secret: None,
+                    status: CredentialProviderStatus::Active,
+                    created_at_ms: 1,
+                })
+                .await
+                .expect("provider row");
+        }
+        let secrets = Arc::new(InMemorySecretStore::new());
+        let resolver = crate::worker::StoredProviderKeyResolver::new(
+            providers.clone(),
+            secrets.clone(),
+            Arc::new(RegistryTokenBroker::new(
+                Arc::new(InMemoryCredentialGrantStore::new()),
+                secrets,
+                Arc::new(InMemoryGrantLocks::new()),
+            )),
+        );
+        let service = ModelDiscoveryService::new(
+            Arc::new(
+                openai::Client::new(openai::Config::without_api_key()).expect("OpenAI client"),
+            ),
+            Arc::new(
+                anthropic::Client::new(anthropic::Config::without_api_key())
+                    .expect("Anthropic client"),
+            ),
+            Arc::new(resolver),
+            providers,
+        );
+
+        let (models, statuses) = service.list_custom_providers().await;
+        let (builtin_models, builtin) = service.list_openai().await;
+
+        assert!(models.is_empty() && builtin_models.is_empty());
+        for (status, provider_id) in [(&statuses[0], "router"), (&builtin, "openai")] {
+            assert_eq!(status.provider_id, provider_id);
+            assert_eq!(status.credential, ModelProviderCredentialStatus::Missing);
+            assert_eq!(
+                status.credential_source,
+                ModelProviderCredentialSource::Universe
+            );
+            assert_eq!(
+                status.error.as_deref(),
+                Some(
+                    format!("model provider {provider_id} has no API key yet; set it under Models")
+                        .as_str()
+                )
+            );
+        }
     }
 }

@@ -32,6 +32,10 @@ import {
   type RequestHeaderRow,
 } from "@/lib/request-headers";
 import { providerEndpoint } from "./use-model-providers";
+import { MissingCredentialValueNotes } from "@/components/credential-value-note";
+import { referencedCredentialsNeedingValue } from "@/lib/credential-value";
+import { modelProviderNeedsKey } from "@/lib/model-provider-key";
+import { useSecretsInventory } from "@/lib/environment-credentials";
 
 export type ModelKeyProvider = "openai" | "anthropic";
 
@@ -86,11 +90,13 @@ export function compatibleProviderPreset(id: string) {
 
 /// Add or replace the API key Lightspeed sessions use for a model provider
 /// (`model:<provider>` row). Rendered in the Add-model-provider dialog and in
-/// the details dialog (replace mode).
+/// the details dialog (replace mode). Replacing starts from the provider's
+/// current settings (`initial`), since saving declares the whole row again.
 export function ModelApiKeyForm({
   universeId,
   provider,
   replace,
+  initial,
   onSaved,
   onCancel,
   cancelLabel = "Back",
@@ -98,15 +104,20 @@ export function ModelApiKeyForm({
   universeId: string;
   provider: ModelKeyProvider;
   replace: boolean;
+  initial?: SecretProvider;
   onSaved: (provider: SecretProvider) => void;
   onCancel: () => void;
   cancelLabel?: string;
 }) {
   const copy = COPY[provider];
-  const [displayName, setDisplayName] = useState("");
+  const initialEndpoint = initial ? providerEndpoint(initial) : undefined;
+  // A provider declared without its key gets its first one: nothing old is
+  // replaced, and sessions using it start working.
+  const setting = replace && initial !== undefined && modelProviderNeedsKey(initial);
+  const [displayName, setDisplayName] = useState(initial?.displayName ?? "");
   const [key, setKey] = useState("");
-  const [baseUrl, setBaseUrl] = useState("");
-  const [headerRows, setHeaderRows] = useState<RequestHeaderRow[]>([]);
+  const [baseUrl, setBaseUrl] = useState(initialEndpoint?.baseUrl ?? "");
+  const [headerRows, setHeaderRows] = useState<RequestHeaderRow[]>(() => requestHeaderRows(initialEndpoint?.headers));
   const [error, setError] = useState<string | null>(null);
 
   const save = useMutation<SecretProvider, Error, void>({
@@ -115,7 +126,7 @@ export function ModelApiKeyForm({
         ? {
             baseUrl: baseUrl.trim(),
             headers: checkedEndpointHeaders(headerRows),
-            apiKinds: ["openai:responses", "openai:completions"],
+            apiKinds: initialEndpoint?.apiKinds ?? ["openai:responses", "openai:completions"],
           }
         : undefined;
       return api<SecretProvider>(
@@ -153,8 +164,11 @@ export function ModelApiKeyForm({
         <span className="font-mono">model.providerId = {provider}</span> will
         use this key for model discovery and inference instead of the
         deployment-wide fallback key.
-        {replace && " Saving replaces the current key."} The key is sent once to
-        Lightspeed, encrypted, and never returned by an API.
+        {setting
+          ? " This provider has no API key yet; sessions using it fail until one is set."
+          : replace && " Saving replaces the current key."}{" "}
+        The key is sent once to Lightspeed, encrypted, and never returned by an
+        API.
       </p>
       <Field>
         <FieldLabel htmlFor={`model-key-name-${provider}`}>
@@ -226,29 +240,35 @@ export function ModelApiKeyForm({
         <Button type="submit" disabled={save.isPending}>
           {save.isPending
             ? "Encrypting…"
-            : replace
-              ? "Replace key"
-              : "Save key"}
+            : setting
+              ? "Set key"
+              : replace
+                ? "Replace key"
+                : "Save key"}
         </Button>
       </DialogFooter>
     </form>
   );
 }
 
-/// Details for a connected model API key: status, replace, remove.
+/// Details for a connected model API key: status, replace (or set the first
+/// key), remove. `settingKey` opens straight on the key form.
 export function ModelApiKeyDetails({
   universeId,
   provider,
+  settingKey = false,
   onChanged,
   onRemoved,
 }: {
   universeId: string;
   provider: SecretProvider;
+  settingKey?: boolean;
   onChanged: () => void;
   onRemoved: () => void;
 }) {
   const writable = useActionPermissions(universeId).can("configureResource");
-  const [replacing, setReplacing] = useState(false);
+  const [replacing, setReplacing] = useState(settingKey);
+  const needsKey = modelProviderNeedsKey(provider);
   const remove = useMutation({
     mutationFn: () =>
       api<SecretProvider>(
@@ -267,6 +287,7 @@ export function ModelApiKeyDetails({
         universeId={universeId}
         provider={providerKey}
         replace
+        initial={provider}
         onSaved={() => {
           setReplacing(false);
           onChanged();
@@ -286,7 +307,7 @@ export function ModelApiKeyDetails({
         </span>
         . Not injected into environments.
       </p>
-      {endpoint && <EndpointSummary endpoint={endpoint} />}
+      {endpoint && <EndpointSummary universeId={universeId} endpoint={endpoint} />}
       <ProviderModelList
         universeId={universeId}
         providerId={provider.providerId}
@@ -297,8 +318,10 @@ export function ModelApiKeyDetails({
       {writable && (
         <ResourceActions>
           <ConfirmDangerButton
-            label="Remove key"
-            title="Remove this API key?"
+            // Removing deletes the provider row; without a key there is no
+            // key to speak of.
+            label={needsKey ? "Remove provider" : "Remove key"}
+            title={needsKey ? "Remove this model provider?" : "Remove this API key?"}
             description={
               <>
                 Sessions using{" "}
@@ -310,7 +333,7 @@ export function ModelApiKeyDetails({
             pending={remove.isPending}
             onConfirm={() => remove.mutate()}
           />
-          <Button className="ml-auto" size="sm" onClick={() => setReplacing(true)}>Replace key</Button>
+          <Button className="ml-auto" size="sm" onClick={() => setReplacing(true)}>{needsKey ? "Set key" : "Replace key"}</Button>
         </ResourceActions>
       )}
     </div>
@@ -360,6 +383,11 @@ export function OpenAiCompatibleForm({
     initialEndpoint?.apiKinds.includes("openai:completions") ?? true,
   );
   const [error, setError] = useState<string | null>(null);
+  // A provider that authenticates with a key keeps it when saved without one;
+  // one that has no key yet is being given its first.
+  const setting = replace && initial !== undefined && modelProviderNeedsKey(initial);
+  const keyRequired = setting;
+  const keepsKey = replace && initial?.hasCredential === true;
   const changeProvider = (choice: CompatibleProviderChoice) => {
     setProviderChoice(choice);
     setError(null);
@@ -414,18 +442,17 @@ export function OpenAiCompatibleForm({
           setError("provider ID and base URL are required");
           return;
         }
-        if (replace && initial?.hasCredential && !key) {
-          setError(
-            "paste the replacement API key; existing keys cannot be read back",
-          );
+        if (keyRequired && !key) {
+          setError("paste the API key; this provider authenticates with one");
           return;
         }
         save.mutate();
       }}
     >
       <p className="text-sm text-muted-foreground">
-        Add an OpenAI-compatible Responses or Chat Completions endpoint. API
-        keys are optional for local credentialless servers.
+        {setting
+          ? "This provider has no API key yet; sessions using it fail until one is set. The key is sent once to Lightspeed, encrypted, and never returned by an API."
+          : "Add an OpenAI-compatible Responses or Chat Completions endpoint. API keys are optional for local credentialless servers."}
       </p>
       <Field>
         <FieldLabel htmlFor="compatible-provider">Provider</FieldLabel>
@@ -491,12 +518,18 @@ export function OpenAiCompatibleForm({
         />
       </Field>
       <Field>
-        <FieldLabel>API key (optional)</FieldLabel>
+        <FieldLabel htmlFor="compatible-provider-key">{keyRequired || keepsKey ? "API key" : "API key (optional)"}</FieldLabel>
         <Input
+          id="compatible-provider-key"
           type="password"
           value={key}
-          onChange={(event) => setKey(event.target.value)}
+          onChange={(event) => {
+            setKey(event.target.value);
+            setError(null);
+          }}
           autoComplete="new-password"
+          autoFocus={setting}
+          {...(keepsKey ? { placeholder: "Leave empty to keep the current key" } : {})}
         />
       </Field>
       <Field>
@@ -539,7 +572,7 @@ export function OpenAiCompatibleForm({
           Cancel
         </Button>
         <Button type="submit" disabled={save.isPending}>
-          {save.isPending ? "Saving…" : "Save provider"}
+          {save.isPending ? "Saving…" : setting ? "Set key" : "Save provider"}
         </Button>
       </DialogFooter>
     </form>
@@ -548,19 +581,22 @@ export function OpenAiCompatibleForm({
 
 /// Details for an OpenAI-compatible provider, and for any other model
 /// provider row: status, endpoint, authentication, edit, remove.
+/// `settingKey` opens straight on the form, for a provider without its key.
 export function OpenAiCompatibleDetails({
   universeId,
   provider,
+  settingKey = false,
   onChanged,
   onRemoved,
 }: {
   universeId: string;
   provider: SecretProvider;
+  settingKey?: boolean;
   onChanged: () => void;
   onRemoved: () => void;
 }) {
   const writable = useActionPermissions(universeId).can("configureResource");
-  const [editing, setEditing] = useState(false);
+  const [editing, setEditing] = useState(settingKey);
   const remove = useMutation({
     mutationFn: () =>
       api(
@@ -585,7 +621,7 @@ export function OpenAiCompatibleDetails({
     );
   return (
     <div className="grid gap-4">
-      {endpoint && <EndpointSummary endpoint={endpoint} />}
+      {endpoint && <EndpointSummary universeId={universeId} endpoint={endpoint} />}
       <ProviderModelList
         universeId={universeId}
         providerId={provider.providerId}
@@ -602,7 +638,7 @@ export function OpenAiCompatibleDetails({
             pending={remove.isPending}
             onConfirm={() => remove.mutate()}
           />
-          {endpoint && <Button className="ml-auto" size="sm" onClick={() => setEditing(true)}>Edit provider</Button>}
+          {endpoint && <Button className="ml-auto" size="sm" onClick={() => setEditing(true)}>{modelProviderNeedsKey(provider) ? "Set key" : "Edit provider"}</Button>}
         </ResourceActions>
       )}
     </div>
@@ -755,6 +791,10 @@ export function ProviderModelList({
         <p className="text-sm text-destructive">
           Model discovery failed: {discovery.error.message}
         </p>
+      ) : provider?.credential === "missing" ? (
+        <p className="text-sm text-muted-foreground">
+          No API key yet. Models are listed once a key is set.
+        </p>
       ) : provider?.error ? (
         <p className="text-sm text-destructive">
           Model discovery failed: {provider.error}
@@ -813,7 +853,24 @@ function formatApiKind(apiKind: string): string {
   return apiKind;
 }
 
-function EndpointSummary({ endpoint }: { endpoint: ModelEndpointConfig }) {
+function EndpointSummary({ universeId, endpoint }: { universeId: string; endpoint: ModelEndpointConfig }) {
+  return (
+    <>
+      <EndpointHeaderCredentialNotes universeId={universeId} endpoint={endpoint} />
+      <EndpointDetails endpoint={endpoint} />
+    </>
+  );
+}
+
+/// Header credentials still waiting for a value. The credential list is the
+/// one the Models page already holds.
+function EndpointHeaderCredentialNotes({ universeId, endpoint }: { universeId: string; endpoint: ModelEndpointConfig }) {
+  const ids = Object.values(endpoint.headers ?? {}).map((header) => header.type === "credential" ? header.grantId : null);
+  const secrets = useSecretsInventory(universeId, ids.some(Boolean));
+  return <MissingCredentialValueNotes universeId={universeId} grants={referencedCredentialsNeedingValue(ids, secrets.data?.grants ?? [])} />;
+}
+
+function EndpointDetails({ endpoint }: { endpoint: ModelEndpointConfig }) {
   return (
     <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm">
       <dt className="text-muted-foreground">Base URL</dt>

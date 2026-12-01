@@ -167,12 +167,12 @@ impl EnvironmentCredentialResolver {
                         refusal,
                     },
                 )?;
+                // Only a model API key binds, and it may be declared before
+                // its key is set.
                 let Some(secret_id) = provider.credential_secret else {
                     return Err(EnvironmentCredentialResolutionError::Source {
                         env_name: env_name.to_owned(),
-                        message: format!(
-                            "credential provider has no credential secret: {provider_id}"
-                        ),
+                        message: credentials::model_api_key_not_set_message(provider_id.as_str()),
                     });
                 };
                 let (_, value) = self
@@ -557,6 +557,90 @@ mod tests {
 
         assert_eq!(resolved["GH_TOKEN"].expose(), "grant-token");
         assert_eq!(broker.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_bound_model_provider_without_its_key_says_so_when_a_command_runs() {
+        let environment_id = EnvironmentId::new("environment_1");
+        let providers = Arc::new(InMemoryCredentialProviderStore::new());
+        providers
+            .create_credential_provider(CreateCredentialProviderRecord {
+                provider_id: CredentialProviderId::new(MODEL_PROVIDER),
+                display_name: None,
+                config: CredentialProviderConfig::ModelApiKey(ModelApiKeyConfig::default()),
+                credential_secret: None,
+                status: CredentialProviderStatus::Active,
+                created_at_ms: 1,
+            })
+            .await
+            .expect("create model provider");
+        let resolver = EnvironmentCredentialResolver::new(
+            Arc::new(FixedCredentialStore {
+                credentials: vec![model_api_key_binding(&environment_id)],
+            }),
+            Arc::new(InMemoryCredentialGrantStore::new()),
+            providers,
+            Arc::new(InMemorySecretStore::new()),
+            None,
+        );
+
+        let error = resolver
+            .resolve_secret_env(&environment_id, &BTreeMap::new())
+            .await
+            .expect_err("no key to bind");
+
+        let EnvironmentCredentialResolutionError::Source { env_name, message } = error else {
+            panic!("unexpected error: {error:?}");
+        };
+        assert_eq!(env_name, "OPENAI_API_KEY");
+        assert_eq!(
+            message,
+            "model provider openai has no API key yet; set it under Models"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_bound_credential_without_a_value_says_so_when_a_command_runs() {
+        let environment_id = EnvironmentId::new("environment_1");
+        let grants = Arc::new(InMemoryCredentialGrantStore::new());
+        let mut grant = static_token_grant("tracker-token", CredentialGrantExposure::Retrievable);
+        grant.access_token_secret = None;
+        grants.create_grant(grant).await.expect("create grant");
+        let secrets = Arc::new(InMemorySecretStore::new());
+        let broker = Arc::new(credentials::RegistryTokenBroker::new(
+            grants.clone(),
+            secrets.clone(),
+            Arc::new(credentials::InMemoryGrantLocks::new()),
+        ));
+        let resolver = EnvironmentCredentialResolver::new(
+            Arc::new(FixedCredentialStore {
+                credentials: vec![binding(
+                    &environment_id,
+                    "TRACKER_TOKEN",
+                    EnvironmentCredentialSource::CredentialGrant {
+                        grant_id: CredentialGrantId::new("tracker-token"),
+                    },
+                )],
+            }),
+            grants,
+            Arc::new(InMemoryCredentialProviderStore::new()),
+            secrets,
+            Some(broker),
+        );
+
+        let error = resolver
+            .resolve_secret_env(&environment_id, &BTreeMap::new())
+            .await
+            .expect_err("no value to bind");
+
+        let EnvironmentCredentialResolutionError::Source { env_name, message } = error else {
+            panic!("unexpected error: {error:?}");
+        };
+        assert_eq!(env_name, "TRACKER_TOKEN");
+        assert_eq!(
+            message,
+            "credential tracker-token has no value yet; set it under Credentials or with lightspeed credential replace"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

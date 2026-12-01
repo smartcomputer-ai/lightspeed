@@ -130,3 +130,91 @@ it("replaces an environment secret's value exactly, under the same credential", 
   expect(call?.[2]).toEqual({ value });
 });
 
+
+const tracker = grant("tracker", "staticToken", { providerId: "static", displayName: "Issue tracker token", hasAccessToken: false });
+const crm = grant("crm-token", "staticToken", { providerId: "static", displayName: null, hasAccessToken: false });
+const trackerServer = {
+  serverId: "tracker", displayName: "Tracker", serverUrl: "https://tracker.example/mcp", defaultServerLabel: "tracker",
+  execution: "runtime", exposure: "inject", approval: "never", allowPrivateNetwork: false, authPolicy: { type: "none" },
+  headers: { "x-api-key": { type: "credential", grantId: "tracker" } }, status: "active", revision: 1, createdAtMs: 1, updatedAtMs: 1,
+};
+const bearerServer = { ...trackerServer, serverId: "crm", displayName: null, headers: null, authPolicy: { type: "requiredBearer" }, credential: { type: "authGrant", grantId: "crm-token" } };
+const gateway = {
+  providerId: "gateway", credentialId: "model:gateway", usableForModels: true, providerKind: "modelEndpoint", displayName: "Gateway",
+  config: { type: "modelEndpoint", endpoint: { baseUrl: "https://gateway.example/v1", apiKinds: ["openai:completions"], headers: { "x-tenant-key": { type: "credential", grantId: "tracker" } } } },
+  hasCredential: true, status: "active", createdAtMs: 1, updatedAtMs: 1,
+};
+
+async function renderWithMissingValues(grants: SecretGrant[]) {
+  mocks.api.mockImplementation(async (method: string, path: string) => {
+    if (path.endsWith("/secrets")) return { providers: [gateway], grants: [...reusable, ...grants] };
+    if (path.endsWith("/mcp-servers")) return [trackerServer, bearerServer];
+    if (path.endsWith("/integrations/github")) return { apps: [], grants: [] };
+    if (method === "POST" && path.endsWith("/replace")) return { ...tracker, hasAccessToken: true };
+    throw new Error(`Unexpected request: ${path}`);
+  });
+  await act(async () => root.render(
+    <QueryClientProvider client={client}><PermissionIdentityProvider userId="user" platformAdmin={false}><MemoryRouter>
+      <CredentialsPage />
+    </MemoryRouter></PermissionIdentityProvider></QueryClientProvider>,
+  ));
+  await settleQueries(client);
+}
+
+const callout = () => container.querySelector<HTMLElement>('[data-slot="info-box"][data-tone="warning"]');
+
+it("marks each credential without a value and lists them at the top with where they are used", async () => {
+  await renderWithMissingValues([tracker]);
+
+  const rows = [...container.querySelectorAll("tbody tr")];
+  const row = (name: string) => rows.find((candidate) => candidate.textContent?.includes(name))!;
+  expect(row("Issue tracker token").textContent).toContain("No value yet");
+  expect(row("bearer credential").textContent).not.toContain("No value yet");
+  const rowAction = row("Issue tracker token").querySelector<HTMLButtonElement>('[aria-label="Set value of Issue tracker token"]')!;
+  expect(rowAction.title).toBe("Set value");
+  expect(row("bearer credential").querySelector('[aria-label="Replace value of bearer credential"]')).not.toBeNull();
+
+  expect(callout()!.textContent).toContain("1 credential needs a value");
+  const entries = [...callout()!.querySelectorAll("li")];
+  expect(entries).toHaveLength(1);
+  expect(entries[0]!.textContent).toContain("Issue tracker token");
+  expect(entries[0]!.textContent).toContain("Used by: MCP server Tracker, model provider Gateway");
+  expect(entries[0]!.querySelector("button")!.textContent).toBe("Set value");
+});
+
+it("counts several credentials without a value and names one without a display name by its ID", async () => {
+  await renderWithMissingValues([tracker, crm]);
+  expect(callout()!.textContent).toContain("2 credentials need a value");
+  const entries = [...callout()!.querySelectorAll("li")].map((entry) => entry.textContent);
+  expect(entries.find((text) => text?.includes("crm-token"))).toContain("Used by: MCP server crm");
+});
+
+it("shows no callout when every credential has a value", async () => {
+  await renderWithMissingValues([]);
+  expect(callout()).toBeNull();
+  expect(container.textContent).not.toContain("No value yet");
+  expect(mocks.api.mock.calls.some(([, path]) => String(path).endsWith("/mcp-servers"))).toBe(false);
+});
+
+it("sets the first value of a credential from the callout, without talk of replacing", async () => {
+  await renderWithMissingValues([tracker]);
+  await act(async () => callout()!.querySelector<HTMLButtonElement>('[aria-label="Set value of Issue tracker token"]')!.click());
+
+  const dialog = [...document.body.querySelectorAll<HTMLElement>('[role="dialog"]')].at(-1)!;
+  expect(dialog.querySelector("h2")?.textContent).toBe("Set value");
+  expect(dialog.textContent).toContain("has no value yet");
+  expect(dialog.textContent).not.toMatch(/replace|old value|new value/i);
+  const field = dialog.querySelector<HTMLInputElement>("input#replace-value")!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, "tracker-secret");
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  const submit = [...dialog.querySelectorAll<HTMLButtonElement>('button[type="submit"]')].at(-1)!;
+  expect(submit.textContent).toBe("Set value");
+  await act(async () => submit.click());
+  await settleQueries(client);
+
+  const call = mocks.api.mock.calls.find(([method, path]) => method === "POST" && (path as string).endsWith("/replace"));
+  expect(call?.[1]).toBe("/api/ui/universes/universe/secrets/grants/tracker/replace");
+  expect(call?.[2]).toEqual({ value: "tracker-secret" });
+});

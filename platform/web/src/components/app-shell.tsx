@@ -4,7 +4,7 @@ import { organizationAdminPath, useAdminAccess } from "@/lib/admin-access";
 import type { DeploymentAction } from "@lightspeed-ai/platform-shared";
 import { useActionPermissions } from "@/lib/permissions";
 import { LightspeedMark } from "@/components/brand/lightspeed-logo";
-import { useEffect, type ComponentType, type CSSProperties } from "react";
+import { useEffect, type ComponentType, type CSSProperties, type ReactNode } from "react";
 import { Link, matchPath, NavLink, Outlet, useLocation, useMatch } from "react-router-dom";
 import { ApiKeyIcon, AppearanceIcon, AuditLogIcon, BackIcon, ResetIcon, ReducedMotionOnIcon, EnvironmentProviderIcon, SignInIcon, SettingsIcon, UniversesIcon, UserAdminIcon, UserIcon } from "@/icons";
 import {
@@ -92,10 +92,12 @@ function NavItem({
   to,
   icon: Icon,
   label,
+  badge,
 }: {
   to: string;
   icon: ComponentType;
   label: string;
+  badge?: ReactNode;
 }) {
   const location = useLocation();
   const isActive = location.pathname === to || location.pathname.startsWith(`${to}/`);
@@ -112,6 +114,7 @@ function NavItem({
         <Icon />
         <span>{label}</span>
       </SidebarMenuButton>
+      {badge}
     </SidebarMenuItem>
   );
 }
@@ -242,6 +245,7 @@ export function AppShell({ user }: { user: SessionUser }) {
                         to={`/u/${active.handle}/${item.path}`}
                         icon={item.icon}
                         label={item.label}
+                        badge={item.badge && <item.badge universeId={active.id} />}
                       />
                     ))}
                   </SidebarMenu>

@@ -243,6 +243,7 @@ checks like the one above rather than printing credentials into the transcript.
 | The variable is absent | Check the target environment and exact name, then start a new process rather than continuing one already running. |
 | Submission reports an environment-variable collision | Remove the bound name from explicit command or job `env`. |
 | Credential resolution fails before execution | Check that the referenced source is active, unexpired, and suitable for the requested audience. A message that the source "may not be bound into an environment" means the credential is brokered or the provider is not a model API key provider: bind a retrievable credential under that variable name. |
+| Resolution fails with `credential ID has no value yet` | The credential was created without a value. Choose **Set value** on its row in **Credentials**, or run `lightspeed credential replace ID --token-stdin`, then start a new process. |
 | The credential is missing from the source picker | It is brokered. Add a retrievable credential with the same value and assign that one. |
 | A profile change did not rotate the machine's token | Profiles do not manage credentials. Change the environment binding directly. |
 | A queued job uses an old token | Its values were resolved at admission. Submit new work after updating the binding. |

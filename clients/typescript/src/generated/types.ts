@@ -3669,6 +3669,10 @@ export interface CredentialGrantView {
   expiresAtMs?: number | null;
   exposure: CredentialGrantExposure;
   grantId: string;
+  /**
+   * Whether the credential holds a value. False for a token credential
+   * declared without one: every use of it fails until a value is set.
+   */
   hasAccessToken: boolean;
   hasRefreshToken: boolean;
   lastLeasedAtMs?: number | null;
@@ -3756,12 +3760,18 @@ export interface CredentialGrantListResponse {
   grants?: CredentialGrantView[];
 }
 /**
- * Declare a token credential (`staticToken`): its id, its settings and the
- * token it holds. A credential that is missing is created. One that exists
- * has its settings replaced by these (an absent field is unset) and, when it
- * holds a different token, that token replaced, so MCP servers, headers,
- * bot polls and environment variables referencing the id use the new value
- * from their next request or process. Declaring it again changes nothing.
+ * Declare a token credential (`staticToken`): its id, its settings and,
+ * optionally, the token it holds. A credential that is missing is created.
+ * One that exists has its settings replaced by these (an absent field is
+ * unset). Declaring it again changes nothing.
+ *
+ * With `token`, the credential's value is set, or replaced when it holds a
+ * different one, so MCP servers, headers, bot polls and environment
+ * variables referencing the id use the new value from their next request or
+ * process. Without `token`, a missing credential is created without a value
+ * (`hasAccessToken: false`), and an existing one keeps the value it holds.
+ * A credential without a value can be referenced like any other, but every
+ * use of it fails until a value is set by declaring it again with `token`.
  *
  * `token` is encrypted on receipt and never returned; `Debug` output redacts
  * it and request logging must never echo these params.
@@ -3797,7 +3807,11 @@ export interface CredentialGrantPutParams {
   providerId?: string | null;
   scopes?: string[];
   subjectHint?: string | null;
-  token: string;
+  /**
+   * The credential's value. Absent creates a missing credential without
+   * a value and keeps the value of one that exists.
+   */
+  token?: string | null;
 }
 export interface CredentialGrantPutResponse {
   /**
@@ -3810,7 +3824,8 @@ export interface CredentialGrantPutResponse {
    */
   grant: CredentialGrantView;
   /**
-   * True when an existing credential held a different token.
+   * True when the value of a credential that already existed changed:
+   * it held a different token, or it had none and `token` set its first.
    */
   tokenReplaced: boolean;
 }
@@ -3850,6 +3865,10 @@ export interface CredentialProviderCreateParams {
   config: CredentialProviderConfigInput;
   credential?: string | null;
   displayName?: string | null;
+  /**
+   * For a model provider, `openai` and `model:openai` register the same
+   * credential registry ID, `model:openai`. GitHub App IDs are used as supplied.
+   */
   providerId?: string | null;
 }
 export interface CredentialProviderCreateResponse {
@@ -3859,7 +3878,15 @@ export interface CredentialProviderView {
   config: CredentialProviderConfigView;
   createdAtMs: number;
   displayName?: string | null;
+  /**
+   * Whether a credential is stored. False for a `modelApiKey` provider
+   * declared without its API key: every use of it fails until one is set.
+   */
   hasCredential: boolean;
+  /**
+   * Credential registry ID. Use this exact value for generic provider reads,
+   * deletes, and credential references. Model providers return `model:<id>`.
+   */
   providerId: string;
   providerKind: CredentialProviderKind;
   status: CredentialProviderStatus;
@@ -3876,20 +3903,42 @@ export interface CredentialProviderListResponse {
   providers?: CredentialProviderView[];
 }
 /**
- * Declare a provider: its id, its configuration and its credential. A
- * provider that is missing is created. One that exists is rewritten in place
- * as if it were created again under the same id, where it differs: the new
- * settings are validated before anything changes, so a rejected declaration
- * leaves the provider as it was, and sessions and environment variables
- * referencing the id keep working throughout. Declaring it again changes
- * nothing. `credential` is encrypted on receipt and never returned; `Debug`
- * output redacts it.
+ * Declare a provider: its id, its configuration and, optionally, its
+ * credential. A provider that is missing is created. One that exists is
+ * rewritten in place as if it were created again under the same id, where
+ * it differs: the new settings are validated before anything changes, so a
+ * rejected declaration leaves the provider as it was, and sessions and
+ * environment variables referencing the id keep working throughout.
+ * Declaring it again changes nothing.
+ *
+ * The credential is managed apart from the settings: a declaration without
+ * `credential` keeps the stored one, so a provider whose key was set in the
+ * UI keeps it however often its settings are declared. A `modelApiKey`
+ * provider may be created without its API key (`hasCredential: false`): it
+ * can be referenced like any other, but every use of it fails until a key is
+ * set by declaring it again with `credential`. A GitHub App cannot be
+ * created without its private key. A provider that needs no key is a
+ * `modelEndpoint`; changing an existing provider to a kind that takes no
+ * credential removes the one it held.
+ *
+ * `credential` is encrypted on receipt and never returned; `Debug` output
+ * redacts it.
  */
 export interface CredentialProviderPutParams {
+  /**
+   * Remove the stored credential, leaving a `modelApiKey` provider without
+   * its API key until one is set again. Only for the kinds that take a
+   * credential, and refused for a GitHub App, which needs its private key.
+   * Excludes `credential`.
+   */
+  clearCredential?: boolean;
   config: CredentialProviderConfigInput;
   /**
-   * The provider's credential, for the kinds that take one. Absent leaves
-   * the provider without a credential.
+   * The provider's credential (a model API key, or a GitHub App's private
+   * key PEM): set, or replaced when the stored one differs. Omit to keep
+   * the stored credential; a missing `modelApiKey` provider is then
+   * created without its API key. Only the kinds that take a credential
+   * accept one. Excludes `clearCredential`.
    */
   credential?: string | null;
   displayName?: string | null;
@@ -3897,6 +3946,10 @@ export interface CredentialProviderPutParams {
    * Report what the declaration would do without doing it.
    */
   dryRun?: boolean;
+  /**
+   * For a model provider, `openai` and `model:openai` declare the same
+   * credential registry ID, `model:openai`. GitHub App IDs are used as supplied.
+   */
   providerId: string;
 }
 export interface CredentialProviderPutResponse {
@@ -3905,8 +3958,11 @@ export interface CredentialProviderPutResponse {
    */
   created: boolean;
   /**
-   * True when an existing provider held a different credential, or gained
-   * or lost one.
+   * True when the credential of a provider that already existed changed:
+   * it held a different one, it had none and `credential` set its first,
+   * or it lost the one it held (`clearCredential`, or a change to a kind
+   * that takes none). False when `credential` was left out and the stored
+   * one kept.
    */
   credentialReplaced: boolean;
   /**

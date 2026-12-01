@@ -406,7 +406,7 @@ credentials:
     exposure: retrievable
     tokenFrom: { env: TRACKER_TOKEN }
 providers:
-  - providerId: model:primary
+  - providerId: primary
     config:
       type: modelApiKey
       endpoint: { baseUrl: "https://models.example.com/v1", apiKinds: ["openai:completions"] }
@@ -520,7 +520,7 @@ profiles:
                 .unwrap()
                 .contains(&json!("credentialFrom"))
         );
-        // A credential without a token source keeps the stored token.
+        // A credential without a token source has its value managed elsewhere.
         let credential = &schema["definitions"]["CredentialsEntry"];
         assert!(credential["properties"].get("tokenFrom").is_some());
         assert!(

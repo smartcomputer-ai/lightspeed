@@ -1435,7 +1435,7 @@ Lists non-secret grant metadata for the universe, optionally filtered by status.
 
 **Declare a token credential**
 
-Makes the token credential of this id exist with these settings and hold exactly the supplied token, encrypted on receipt. Repeating it changes nothing. A missing credential is created; a different token replaces the stored one for everything referencing the id. Conflict: another kind of grant, a revoked one, or changed exposure.
+Makes the token credential of this id exist with these settings. A supplied token is encrypted and replaces a different stored one; without one the value is kept, or a missing credential is created without one and fails every use until it is set. Repeating it changes nothing. Conflict: another kind of grant, a revoked one, or changed exposure.
 
 - HTTP: `PUT /api/v1/universes/{universe}/credentials/grants/{grantId}`
 - Success: `200`
@@ -1575,14 +1575,14 @@ Creates a model or GitHub credential source. Plaintext API keys/private keys are
 
 **Declare a credential provider**
 
-Makes the provider of this id exist with this configuration and credential. Repeating it changes nothing. A missing provider is created; one that differs is rewritten in place after the new settings validate, atomically, and its old credential deleted. Sessions and environment variables referencing the id keep working.
+Makes the provider of this id exist with this configuration and, if given, this credential; one left out is kept, removed only by clearCredential. A missing provider is created, a model API key provider possibly without its key; one that differs is rewritten in place after the new settings validate, atomically. Repeating it changes nothing.
 
 - HTTP: `PUT /api/v1/universes/{universe}/credentials/providers/{providerId}`
 - Success: `200`
 - Transfer: `json`
 - Query: none
 - Path input fields: `providerId` → `providerId`
-- Request body: JSON object: `config`, `credential`, `displayName`, `dryRun`
+- Request body: JSON object: `clearCredential`, `config`, `credential`, `displayName`, `dryRun`
 - Access: `{"action":"configureResource","kind":"universe"}`
 - Group: `credentials`
 - Role: `operator`

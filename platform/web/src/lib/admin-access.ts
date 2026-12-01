@@ -1,7 +1,7 @@
 import { useParams } from "react-router-dom";
 import { useOrganizations } from "@/lib/platform-api";
 import type { DeploymentAction, OrganizationAction } from "@lightspeed-ai/platform-shared";
-import { organizationAllows, useDeploymentPermissions } from "@/lib/permissions";
+import { isTeamOrOwnOrganization, organizationAllows, useDeploymentPermissions } from "@/lib/permissions";
 import { useUniverses } from "@/lib/universes";
 
 export const organizationAdminPath = (id: string) =>
@@ -39,10 +39,9 @@ export function useAdminAccess() {
         administersUniverseIn(organization.id)),
   );
   const selected = administrable.find((organization) => organization.id === organizationId);
-  // The switcher lists the organizations the caller belongs to itself, and
-  // the one on screen. Platform Admins find the rest under All Organizations.
   const manageable = administrable.filter(
-    (organization) => organization.direct !== false || organization.id === selected?.id,
+    (organization) => isTeamOrOwnOrganization(organization) &&
+      (organization.direct !== false || organization.id === selected?.id),
   );
   const deploymentArea = PLATFORM_AREA_ACTIONS.some((action) => deployment.can(action));
   return {

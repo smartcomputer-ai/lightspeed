@@ -11,12 +11,15 @@ import { ModelProviderList } from "@/components/models/model-provider-list";
 import {
   useInvalidateModelProviders,
   useModelProviders,
+  type ConnectedModelProvider,
 } from "@/components/models/use-model-providers";
 import { MODEL_PROVIDER_CATALOG, type ModelProviderKind } from "@/components/models/catalog";
 import { DefaultModelDialog, ModelDefaultsSection, type DefaultSlot } from "@/components/models/model-defaults";
 import { useModelDefaults } from "@/lib/model-defaults";
 import type { ModelDefaults } from "@/api";
 import { useActiveUniverse } from "@/lib/universes";
+import { InfoBox } from "@/components/ui/info-box";
+import { modelProviderNeedsKey } from "@/lib/model-provider-key";
 
 export function ModelsPage() {
   const { universe, handle, isLoading } = useActiveUniverse();
@@ -46,6 +49,8 @@ function Models({ universeId }: { universeId: string }) {
     }
   }, [requestedKind]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  // Whether the details dialog opened on the form for a missing key.
+  const [settingKey, setSettingKey] = useState(false);
   const detailsTriggerRef = useRef<HTMLElement | null>(null);
   const { connected, isLoading, hasData, error } = useModelProviders(universeId);
   const invalidate = useInvalidateModelProviders(universeId);
@@ -53,6 +58,12 @@ function Models({ universeId }: { universeId: string }) {
   // Keep the details dialog on the freshest copy of its provider.
   const current = connected.find((provider) => provider.id === selectedId) ?? null;
   const legacy = connected.some((entry) => !entry.provider.usableForModels);
+  const needingKey = connected.filter((entry) => modelProviderNeedsKey(entry.provider));
+  const openDetails = (provider: ConnectedModelProvider, trigger: HTMLElement | null, setKey: boolean) => {
+    detailsTriggerRef.current = trigger;
+    setSettingKey(setKey);
+    setSelectedId(provider.id);
+  };
 
   return (
     <>
@@ -66,6 +77,9 @@ function Models({ universeId }: { universeId: string }) {
           </Button>
         )}
       />
+      {needingKey.length > 0 && (
+        <NeedsKeyCallout providers={needingKey} writable={writable} onSetKey={(provider, trigger) => openDetails(provider, trigger, true)} />
+      )}
       <h2 className="mb-3 text-sm font-semibold">Providers</h2>
       {legacy && (
         <p className="mb-4 rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm text-destructive">
@@ -75,10 +89,7 @@ function Models({ universeId }: { universeId: string }) {
       )}
       {isLoading && connected.length === 0 && <LoadingNote />}
       {error && <ReadError error={error} loading={!hasData} prefix="Model providers unavailable" />}
-      <ModelProviderList providers={connected} showEmpty={hasData && !error} onSelect={(provider, trigger) => {
-        detailsTriggerRef.current = trigger;
-        setSelectedId(provider.id);
-      }} />
+      <ModelProviderList providers={connected} showEmpty={hasData && !error} onSelect={(provider, trigger) => openDetails(provider, trigger, false)} />
       <ModelDefaultsSection universeId={universeId} writable={writable} onEdit={(defaults, slot) => setEditingDefaults({ defaults, slot })} />
       {writable && (
         <AddModelProviderDialog
@@ -98,6 +109,7 @@ function Models({ universeId }: { universeId: string }) {
       <ModelProviderDetailsDialog
         universeId={universeId}
         provider={current}
+        settingKey={settingKey}
         finalFocus={detailsTriggerRef}
         onOpenChange={(open) => {
           if (!open) setSelectedId(null);
@@ -105,6 +117,43 @@ function Models({ universeId }: { universeId: string }) {
         onChanged={() => void invalidate()}
       />
     </>
+  );
+}
+
+/// The API-key providers that were declared without their key, above the
+/// list so nobody has to look for them. Callers who may configure providers
+/// set each key from here.
+function NeedsKeyCallout({
+  providers,
+  writable,
+  onSetKey,
+}: {
+  providers: ConnectedModelProvider[];
+  writable: boolean;
+  onSetKey: (provider: ConnectedModelProvider, trigger: HTMLButtonElement) => void;
+}) {
+  const title = providers.length === 1 ? "1 model provider needs an API key" : `${providers.length} model providers need an API key`;
+  return (
+    <InfoBox tone="warning" title={title} className="mb-4">
+      <p>Sessions that use one fail until its key is set.</p>
+      <ul className="mt-2 grid gap-2">
+        {providers.map((provider) => (
+          <li key={provider.id} className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <span className="min-w-0 flex-1 font-medium text-foreground">
+              {provider.title}
+              {provider.subtitle !== provider.title && (
+                <span className="ml-1.5 font-mono font-normal text-muted-foreground">{provider.subtitle}</span>
+              )}
+            </span>
+            {writable && (
+              <Button size="xs" aria-label={`Set key for ${provider.title}`} onClick={(event) => onSetKey(provider, event.currentTarget)}>
+                Set key
+              </Button>
+            )}
+          </li>
+        ))}
+      </ul>
+    </InfoBox>
   );
 }
 

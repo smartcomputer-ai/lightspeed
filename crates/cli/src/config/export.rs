@@ -353,7 +353,54 @@ fn include_path(file: &Path, document_dir: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::resources::{McpServers, RegistrationKeys};
+    use crate::config::resources::{Credentials, McpServers, Providers, RegistrationKeys};
+
+    #[test]
+    fn a_credential_without_a_value_is_exported_without_a_token_source() {
+        let live = |has_secret: bool| Live {
+            entry: Credentials
+                .normalize(json!({ "grantId": "tracker-token", "displayName": "Tracker" }))
+                .unwrap(),
+            has_secret,
+            exportable: true,
+            ..Live::default()
+        };
+        // Applying the export keeps it without a value.
+        assert_eq!(
+            export_entry(&Credentials, "tracker-token", &live(false)),
+            json!({ "grantId": "tracker-token", "displayName": "Tracker" })
+        );
+        // One with a value names where its token comes from.
+        assert_eq!(
+            export_entry(&Credentials, "tracker-token", &live(true))["tokenFrom"],
+            json!({ "env": "TRACKER_TOKEN" })
+        );
+    }
+
+    #[test]
+    fn a_model_provider_without_its_key_is_exported_without_a_credential_source() {
+        let live = |has_secret: bool| Live {
+            entry: Providers
+                .normalize(
+                    json!({ "providerId": "model:openai", "config": { "type": "modelApiKey" } }),
+                )
+                .unwrap(),
+            has_secret,
+            exportable: true,
+            ..Live::default()
+        };
+        // Applying the export keeps it without a key.
+        assert_eq!(
+            export_entry(&Providers, "model:openai", &live(false)),
+            json!({ "providerId": "model:openai", "config": { "type": "modelApiKey" } })
+        );
+        // One with a key names where it comes from.
+        assert!(
+            export_entry(&Providers, "model:openai", &live(true))
+                .get("credentialFrom")
+                .is_some()
+        );
+    }
 
     #[test]
     fn an_exported_entry_states_only_what_differs_from_the_defaults() {

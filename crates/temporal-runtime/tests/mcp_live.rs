@@ -1186,6 +1186,7 @@ async fn run_model_key_replacement_live_client(
             display_name: display_name.map(str::to_owned),
             config: api::CredentialProviderConfigInput::ModelApiKey { endpoint },
             credential: Some(credential.to_owned()),
+            clear_credential: false,
             dry_run,
         })
     };
@@ -1350,6 +1351,7 @@ async fn run_model_key_replacement_live_client(
             display_name: None,
             config: api::CredentialProviderConfigInput::ModelApiKey { endpoint: None },
             credential: Some("key-fresh".to_owned()),
+            clear_credential: false,
             dry_run: true,
         })
         .await?;
@@ -1367,6 +1369,7 @@ async fn run_model_key_replacement_live_client(
             display_name: None,
             config: api::CredentialProviderConfigInput::ModelApiKey { endpoint: None },
             credential: Some("key-fresh".to_owned()),
+            clear_credential: false,
             dry_run: false,
         })
         .await?;
@@ -1531,7 +1534,7 @@ async fn run_custom_headers_live_client(
             grant_id: grant_id.clone(),
             provider_id: None,
             exposure: api::CredentialGrantExposure::Brokered,
-            token: token.to_owned(),
+            token: Some(token.to_owned()),
             display_name: Some(display_name.to_owned()),
             subject_hint: None,
             scopes: Vec::new(),
@@ -1558,7 +1561,7 @@ async fn run_custom_headers_live_client(
             grant_id: grant_id.clone(),
             provider_id: None,
             exposure: api::CredentialGrantExposure::Retrievable,
-            token: token.clone(),
+            token: Some(token.clone()),
             display_name: None,
             subject_hint: None,
             scopes: Vec::new(),

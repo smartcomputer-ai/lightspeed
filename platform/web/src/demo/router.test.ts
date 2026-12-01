@@ -1117,3 +1117,49 @@ it("names the members who sent messages in the shared CI investigation", async (
     { id: "user-ada", name: "Ada Demo", kind: "user" },
   ] });
 });
+
+it("lets an operator set the value of a credential declared without one", async () => {
+  const { call } = await boot();
+  const base = `/api/ui/universes/${TECHNICAL_SUPPORT_UNIVERSE_ID}`;
+  const tokenOf = async () => ((await call("GET", `${base}/secrets`)).json as { grants: { grantId: string; status: string; hasAccessToken: boolean }[] })
+    .grants.find((grant) => grant.grantId === "issue-tracker-token");
+  expect(await tokenOf()).toMatchObject({ status: "active", hasAccessToken: false });
+  const pickable = (await call("GET", `${base}/credential-grants`)).json as { grantId: string; hasAccessToken?: boolean }[];
+  expect(pickable.find((grant) => grant.grantId === "issue-tracker-token")).toMatchObject({ hasAccessToken: false });
+  const servers = (await call("GET", `${base}/mcp-servers`)).json as McpServer[];
+  expect(servers.find((server) => server.serverId === "issue-tracker")?.headers)
+    .toEqual({ "x-api-key": { type: "credential", grantId: "issue-tracker-token" } });
+
+  const discover = `${base}/mcp-servers/issue-tracker/tools/discover`;
+  expect((await call("POST", discover, {})).json).toMatchObject({ status: "failure", code: "credentialAbsent" });
+  const set = await call("POST", `${base}/secrets/grants/issue-tracker-token/replace`, { value: "tracker-secret" });
+  expect(set.status).toBe(200);
+  expect(set.json).toMatchObject({ grantId: "issue-tracker-token", hasAccessToken: true });
+  expect(await tokenOf()).toMatchObject({ status: "active", hasAccessToken: true });
+  expect((await call("POST", discover, {})).json).toMatchObject({ status: "success" });
+});
+
+it("lets an operator set the key of a model provider declared without one", async () => {
+  const { call } = await boot();
+  const base = `/api/ui/universes/${TECHNICAL_SUPPORT_UNIVERSE_ID}`;
+  const providerOf = async () => ((await call("GET", `${base}/secrets`)).json as { providers: { providerId: string; providerKind: string; hasCredential: boolean; config: { type: string } }[] })
+    .providers.find((provider) => provider.providerId === "regional-gateway");
+  const discovery = async () => (await call("GET", `${base}/models`)).json as { models: { providerId: string; model: string }[]; providers: { providerId: string; credential: string }[] };
+  expect(await providerOf()).toMatchObject({ providerKind: "modelApiKey", hasCredential: false, config: { type: "modelApiKey" } });
+  const before = await discovery();
+  expect(before.providers.find((provider) => provider.providerId === "regional-gateway")).toMatchObject({ credential: "missing" });
+  expect(before.models.some((model) => model.providerId === "regional-gateway")).toBe(false);
+
+  const set = await call("POST", `${base}/integrations/model-keys`, {
+    provider: "regional-gateway",
+    credential: "regional-secret",
+    endpoint: { baseUrl: "https://models.regional-gateway.example/v1", apiKinds: ["openai:completions"], headers: {} },
+    displayName: "Regional model gateway",
+    replace: true,
+  });
+  expect(set.status).toBe(201);
+  expect(await providerOf()).toMatchObject({ providerKind: "modelApiKey", hasCredential: true, config: { type: "modelApiKey" } });
+  const after = await discovery();
+  expect(after.providers.find((provider) => provider.providerId === "regional-gateway")).toMatchObject({ credential: "configured" });
+  expect(after.models.filter((model) => model.providerId === "regional-gateway").map((model) => model.model)).toEqual(["regional-chat-1"]);
+});

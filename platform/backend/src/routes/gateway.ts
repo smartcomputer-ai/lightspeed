@@ -1317,8 +1317,12 @@ export function gatewayRoutes(ctx: AppContext) {
     return withApiErrors(c, async () => {
       const client = universeClient(ctx.env, access.universe, access.caller);
       const providerId = modelProviderCredentialId(body.data.provider);
+      // Without a key, an endpoint needs none, unless it is a provider that
+      // authenticates with a key already: saving its settings keeps that key.
+      const keyed = !body.data.credential && body.data.endpoint && body.data.replace
+        && await existingModelApiKeyProvider(client, providerId);
       const config: CredentialProviderCreateParams["config"] = body.data.endpoint
-        ? body.data.credential
+        ? body.data.credential || keyed
           ? { type: "modelApiKey", endpoint: body.data.endpoint }
           : { type: "modelEndpoint", endpoint: body.data.endpoint }
         : { type: "modelApiKey" };
@@ -1337,6 +1341,19 @@ export function gatewayRoutes(ctx: AppContext) {
       return c.json(modelProviderCredentialView(response.provider), 201);
     });
   });
+
+  /// Whether `providerId` exists as a provider that authenticates with an API
+  /// key, so a save without a key keeps it rather than declaring an endpoint
+  /// that needs none.
+  async function existingModelApiKeyProvider(client: ReturnType<typeof universeClient>, providerId: string): Promise<boolean> {
+    try {
+      const { provider } = await client.call("credentials/providers/read", { providerId });
+      return provider.config.type === "modelApiKey";
+    } catch (error) {
+      if (error instanceof LightspeedApiError && error.kind === "notFound") return false;
+      throw error;
+    }
+  }
 
   /// GitHub integration inventory: universe-owned GitHub Apps (BYO providers)
   /// and the installation grants minted through them. No secret material.

@@ -156,7 +156,7 @@ pub use providers::{
     CreateCredentialProviderRecord, CredentialProviderConfig, CredentialProviderRecord,
     CredentialProviderStatus, CredentialProviderStore, GitHubAppConfig,
     MODEL_ENDPOINT_HEADER_POLICY, ModelApiKeyConfig, ModelEndpointConfig, ModelEndpointOnlyConfig,
-    ModelOAuthConfig, model_auth_provider_id,
+    ModelOAuthConfig, model_api_key_not_set_message, model_auth_provider_id,
 };
 pub use safe_http::{
     DEFAULT_OAUTH_HTTP_MAX_BODY_BYTES, DEFAULT_OAUTH_HTTP_MAX_HEADER_BYTES,

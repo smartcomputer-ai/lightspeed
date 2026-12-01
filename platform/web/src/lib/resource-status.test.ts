@@ -8,7 +8,7 @@ const provider: SecretProvider = {
 };
 
 it("explains missing model credentials and gives disabled state precedence", () => {
-  expect(modelProviderStatus({ ...provider, hasCredential: false })).toMatchObject({ label: "Needs API key", tone: "warning" });
+  expect(modelProviderStatus({ ...provider, hasCredential: false })).toMatchObject({ label: "No API key yet", tone: "warning" });
   expect(modelProviderStatus({ ...provider, hasCredential: false, status: "disabled" })).toEqual({ label: "Disabled", tone: "neutral" });
   expect(modelProviderStatus({ ...provider, config: { type: "modelEndpoint", endpoint: { baseUrl: "http://localhost:11434/v1", apiKinds: ["openai:completions"] } }, hasCredential: false })).toEqual({ label: "Active", tone: "positive" });
 });

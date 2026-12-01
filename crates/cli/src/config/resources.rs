@@ -114,11 +114,10 @@ pub(crate) trait Resource: Send + Sync {
     fn secret_required(&self) -> bool {
         self.secret_field().is_some()
     }
-    /// Whether every write must carry the secret. An entry that names no
-    /// source then keeps what is stored: it can match an existing resource,
-    /// but neither create nor change it.
-    fn write_needs_secret(&self) -> bool {
-        false
+    /// What a plan says beside creating the resource, for example that it
+    /// is created without the secret the entry leaves out.
+    fn create_note(&self, _id: &str, _entry: &Value, _secret: Option<&str>) -> Option<String> {
+        None
     }
     /// Settings that cannot change once the resource exists.
     fn fixed_fields(&self) -> &'static [&'static str] {
@@ -205,11 +204,15 @@ pub(crate) fn schema_of<P: schemars::JsonSchema>(
 /// Decode an entry into the API's input type and encode it again. Unknown
 /// fields are an error at every level.
 fn strict<P: DeserializeOwned + Serialize>(entry: Value) -> Result<Value> {
+    Ok(serde_json::to_value(decode_strict::<P>(entry)?)?)
+}
+
+fn decode_strict<P: DeserializeOwned>(entry: Value) -> Result<P> {
     let mut unknown = Vec::new();
     let typed: P = serde_ignored::deserialize(entry, |path| unknown.push(path.to_string()))
         .map_err(|error| anyhow!("{error}"))?;
     match unknown.as_slice() {
-        [] => Ok(serde_json::to_value(typed)?),
+        [] => Ok(typed),
         [field] => bail!("unknown field `{field}`"),
         fields => bail!("unknown fields `{}`", fields.join("`, `")),
     }
@@ -261,19 +264,21 @@ fn list(value: &Value, field: &str) -> Vec<Value> {
 
 /// Token credentials (`credentials/grants/put`). The runtime compares the supplied
 /// token itself, so a dry run says whether it would be replaced. An entry may
-/// leave the token out to keep the stored one, for example one set in the UI;
-/// the runtime takes the token on every write, so such an entry can only
-/// match an existing credential.
+/// leave the token out so its value is managed elsewhere, for example in the
+/// UI: such an entry writes only the credential's settings, keeps the stored
+/// value, and creates a missing credential without one.
 pub(crate) struct Credentials;
 
 impl Credentials {
-    fn params(entry: &Value, token: Option<&str>, dry_run: bool) -> Result<Value> {
-        let token = token.context("a credential needs its token")?;
-        let mut params = with(entry.clone(), "token", json!(token));
+    pub(super) fn params(entry: &Value, token: Option<&str>, dry_run: bool) -> Value {
+        let mut params = entry.clone();
+        if let Some(token) = token {
+            params = with(params, "token", json!(token));
+        }
         if dry_run {
             params = with(params, "dryRun", json!(true));
         }
-        Ok(params)
+        params
     }
 }
 
@@ -291,8 +296,10 @@ impl Resource for Credentials {
     fn secret_required(&self) -> bool {
         false
     }
-    fn write_needs_secret(&self) -> bool {
-        true
+    fn create_note(&self, id: &str, _entry: &Value, secret: Option<&str>) -> Option<String> {
+        secret.is_none().then(|| {
+            format!("no value; set it in the UI or with `lightspeed credential replace {id}`")
+        })
     }
     /// Exposure says where the plain token may go and is decided when the
     /// credential is created; the runtime refuses to change it, so `apply`
@@ -309,7 +316,7 @@ impl Resource for Credentials {
         (field == "providerId").then(|| json!("static"))
     }
     fn normalize(&self, entry: Value) -> Result<Value> {
-        let typed = strict::<api::CredentialGrantPutParams>(with(entry, "token", json!("")))?;
+        let typed = strict::<api::CredentialGrantPutParams>(entry)?;
         Ok(without(typed, &["token", "dryRun"]))
     }
     fn input_schema(&self, generator: &mut schemars::SchemaGenerator) -> Value {
@@ -330,10 +337,9 @@ impl Resource for Credentials {
             };
             let token_credential = text(&view, "providerKind") == Some("staticToken");
             let active = text(&view, "status") == Some("active");
-            let entry =
-                from_view::<api::CredentialGrantPutParams>(with(view.clone(), "token", json!("")))
-                    .map(|entry| without(entry, &["token", "dryRun"]))
-                    .unwrap_or(Value::Null);
+            let entry = from_view::<api::CredentialGrantPutParams>(view.clone())
+                .map(|entry| without(entry, &["token", "dryRun"]))
+                .unwrap_or(Value::Null);
             live.insert(
                 id,
                 Live {
@@ -343,7 +349,9 @@ impl Resource for Credentials {
                             .to_owned()
                     }),
                     exportable: token_credential && active,
-                    has_secret: true,
+                    // One declared without its value is exported without a
+                    // source, so applying the export keeps it that way.
+                    has_secret: view["hasAccessToken"] == json!(true),
                     ..Live::default()
                 },
             );
@@ -357,8 +365,13 @@ impl Resource for Credentials {
         secret: Option<&str>,
         _live: &Live,
     ) -> Result<bool> {
+        // Without a token the stored value is kept, so there is nothing to
+        // compare.
+        if secret.is_none() {
+            return Ok(false);
+        }
         let response = target
-            .call("credentials/grants/put", Self::params(entry, secret, true)?)
+            .call("credentials/grants/put", Self::params(entry, secret, true))
             .await?;
         Ok(response["tokenReplaced"] == json!(true))
     }
@@ -370,10 +383,7 @@ impl Resource for Credentials {
         _live: Option<&Live>,
     ) -> Result<()> {
         target
-            .call(
-                "credentials/grants/put",
-                Self::params(entry, secret, false)?,
-            )
+            .call("credentials/grants/put", Self::params(entry, secret, false))
             .await
             .map(drop)
     }
@@ -410,11 +420,15 @@ fn normalize_request_headers(headers: Option<&mut Value>, what: &str) -> Result<
 // --- providers ---------------------------------------------------------------
 
 /// Model providers and GitHub Apps (`credentials/providers/put`). A provider's
-/// credential is optional; a dry run says whether it would change.
+/// credential is optional: an entry without `credentialFrom` leaves it to be
+/// managed elsewhere, for example under Models in the UI. Such an entry writes
+/// only the provider's settings and keeps the stored credential, and creates
+/// a missing model API key provider without its key. With a credential, a dry
+/// run says whether it would change.
 pub(crate) struct Providers;
 
 impl Providers {
-    fn params(entry: &Value, credential: Option<&str>, dry_run: bool) -> Value {
+    pub(super) fn params(entry: &Value, credential: Option<&str>, dry_run: bool) -> Value {
         let mut params = entry.clone();
         if let Some(credential) = credential {
             params = with(params, "credential", json!(credential));
@@ -459,9 +473,21 @@ impl Resource for Providers {
     fn secret_required(&self) -> bool {
         false
     }
+    fn create_note(&self, _id: &str, entry: &Value, secret: Option<&str>) -> Option<String> {
+        (secret.is_none() && text(&entry["config"], "type") == Some("modelApiKey"))
+            .then(|| "no API key; set it under Models".to_owned())
+    }
     fn normalize(&self, entry: Value) -> Result<Value> {
-        let typed = strict::<api::CredentialProviderPutParams>(entry)?;
-        let mut entry = without(typed, &["credential", "dryRun"]);
+        // A document states what a provider is, never an action on its
+        // stored credential: leaving `credentialFrom` out keeps the key.
+        if entry.get("clearCredential").is_some() {
+            bail!(
+                "unknown field `clearCredential`; a document never removes a provider's credential, leaving `credentialFrom` out keeps it"
+            );
+        }
+        let mut typed = decode_strict::<api::CredentialProviderPutParams>(entry)?;
+        typed.provider_id = typed.config.registry_id(&typed.provider_id);
+        let mut entry = without(serde_json::to_value(typed)?, &["credential", "dryRun"]);
         normalize_request_headers(
             entry.pointer_mut("/config/endpoint/headers"),
             "endpoint header",
@@ -472,7 +498,7 @@ impl Resource for Providers {
         schema_of::<api::CredentialProviderPutParams>(generator)
     }
     fn undeclared_fields(&self) -> &'static [&'static str] {
-        &["dryRun"]
+        &["dryRun", "clearCredential"]
     }
     fn adopt(&self, entry: &mut Value, live: &Value) {
         // A GitHub App without a base URL gets the public one.
@@ -520,8 +546,14 @@ impl Resource for Providers {
         target: &Target,
         entry: &Value,
         secret: Option<&str>,
-        _live: &Live,
+        live: &Live,
     ) -> Result<bool> {
+        // Left out, the stored credential is kept, so there is nothing to
+        // compare; only a change to another kind drops the one it holds.
+        if secret.is_none() {
+            let kind = |entry: &Value| text(&entry["config"], "type").map(str::to_owned);
+            return Ok(live.has_secret && kind(entry) != kind(&live.entry));
+        }
         let response = target
             .call(
                 "credentials/providers/put",
@@ -1339,6 +1371,22 @@ mod tests {
                 .to_string();
             assert!(error.contains(&name.to_ascii_lowercase()), "{error}");
             assert!(!error.contains("sk-plain"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_provider_entry_cannot_remove_the_stored_credential() {
+        // Even `false`: the field is the API's action, not a setting.
+        for clear in [true, false] {
+            let error = Providers
+                .normalize(json!({
+                    "providerId": "model:openai",
+                    "config": { "type": "modelApiKey" },
+                    "clearCredential": clear,
+                }))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("`clearCredential`"), "{error}");
         }
     }
 

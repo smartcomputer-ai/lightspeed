@@ -371,3 +371,59 @@ it("reflects refreshed server data and revokes management controls when permissi
   expect(button("Edit server")).toBeUndefined();
   expect(button("Delete server")).toBeUndefined();
 });
+
+const valueless = { grantId: "tracker", providerId: "static", providerKind: "staticToken", displayName: "Tracker token", status: "active", exposure: "brokered", hasAccessToken: false };
+const withValue = { grantId: "crm", providerId: "static", providerKind: "staticToken", displayName: "CRM token", status: "active", exposure: "brokered", hasAccessToken: true };
+function grantsAnswer(grants: unknown[]) {
+  const implementation = mocks.api.getMockImplementation()!;
+  mocks.api.mockImplementation(async (method, path, body) =>
+    path.endsWith("/credential-grants") ? grants : implementation(method, path, body));
+}
+
+it("warns on details that a header credential has no value and links operators to Credentials", async () => {
+  servers = [{ ...saved, status: "active", headers: { "x-api-key": { type: "credential", grantId: "tracker" } } } as typeof saved];
+  grantsAnswer([valueless, withValue]);
+  await show();
+  await click(container.querySelector<HTMLButtonElement>('[aria-label="Details for Research tools"]'));
+  const notes = [...dialog().querySelectorAll('[data-slot="info-box"]')];
+  expect(notes.map((note) => note.textContent)).toEqual(["Credential Tracker token has no value yet. Set it under Credentials"]);
+  expect(notes[0]!.querySelector("a")?.getAttribute("href")).toBe("/u/test/credentials");
+});
+
+it("warns readers about a bearer credential without a value but offers them no link", async () => {
+  mocks.role = "viewer";
+  servers = [{ ...saved, status: "active", authPolicy: { type: "requiredBearer" }, credential: { type: "authGrant", grantId: "tracker" } } as typeof saved];
+  grantsAnswer([valueless]);
+  await show();
+  await click(container.querySelector<HTMLButtonElement>('[aria-label="Details for Research tools"]'));
+  const note = dialog().querySelector('[data-slot="info-box"]')!;
+  expect(note.textContent).toBe("Credential Tracker token has no value yet.");
+  expect(note.querySelector("a")).toBeNull();
+});
+
+it("shows no credential warning when every referenced credential has a value", async () => {
+  servers = [{ ...saved, status: "active", headers: { "x-api-key": { type: "credential", grantId: "crm" } } } as typeof saved];
+  grantsAnswer([valueless, withValue]);
+  await show();
+  await click(container.querySelector<HTMLButtonElement>('[aria-label="Details for Research tools"]'));
+  expect(dialog().querySelector('[data-slot="info-box"]')).toBeNull();
+});
+
+it("marks credentials without a value in the credential and header pickers", async () => {
+  servers = [{ ...saved, status: "active" }];
+  grantsAnswer([valueless, withValue]);
+  await show();
+  await click(container.querySelector<HTMLButtonElement>('[aria-label="Details for Research tools"]'));
+  await click(button("Edit server"));
+  await choose("Authentication", "bearer");
+  const bearer = [...dialog().querySelectorAll<HTMLOptionElement>('select[aria-label="Credential"] option')].map((option) => option.textContent);
+  expect(bearer).toContain("Tracker token (static) (no value yet)");
+  expect(bearer).toContain("CRM token (static)");
+
+  await choose("Authentication", "none");
+  await click(field('[aria-label="Customize connection options"]') as HTMLButtonElement);
+  await click(button("Add header"));
+  await choose("Header 1 source", "credential");
+  const header = [...dialog().querySelectorAll<HTMLOptionElement>('select[aria-label="Header 1 credential"] option')].map((option) => option.textContent);
+  expect(header).toEqual(["Choose a credential", "CRM token (static)", "Tracker token (static) (no value yet)"]);
+});

@@ -6,6 +6,7 @@ import {
   type SecretProvider,
   type SecretsInventory,
 } from "@/api";
+import { credentialNeedsValue, credentialValueSuffix } from "@/lib/credential-value";
 
 /// Shared helpers for choosing an environment credential source from the
 /// universe secrets inventory (Environments → Assign credential, and profile
@@ -51,9 +52,9 @@ export function environmentCredentialOptions(
       .filter(isBindableGrant)
       .map((grant) => ({
         value: `grant:${grant.grantId}`,
-        label: grant.providerId === "environment-secret"
+        label: (grant.providerId === "environment-secret"
           ? `${accessGrantName(grant)} · Environment secret`
-          : `${accessGrantName(grant)} · Access credential`,
+          : `${accessGrantName(grant)} · Access credential`) + credentialValueSuffix(grant),
       })),
     ...secrets.providers
       .filter(isBindableProvider)
@@ -107,6 +108,16 @@ export function environmentCredentialAvailable(
   return secrets.providers.some(
     (provider) => provider.credentialId === source.providerId && isBindableProvider(provider),
   );
+}
+
+/// The assigned access credential that has no value yet, if this source is one.
+export function environmentCredentialNeedingValue(
+  source: EnvironmentCredentialSource,
+  secrets: SecretsInventory | undefined,
+): SecretGrant | undefined {
+  if (source.type !== "authGrant") return undefined;
+  const grant = secrets?.grants.find((candidate) => candidate.grantId === source.grantId);
+  return grant && credentialNeedsValue(grant) ? grant : undefined;
 }
 
 export function accessGrantName(grant: SecretGrant): string {

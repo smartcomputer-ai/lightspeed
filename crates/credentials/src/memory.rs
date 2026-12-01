@@ -117,7 +117,7 @@ impl CredentialGrantStore for InMemoryCredentialGrantStore {
     async fn update_token_credential(
         &self,
         grant_id: &CredentialGrantId,
-        expected: &SecretId,
+        expected: Option<&SecretId>,
         update: TokenCredentialUpdate,
     ) -> Result<Option<CredentialGrantRecord>, CredentialRegistryError> {
         let mut inner = self.inner.write().map_err(|_| lock_poisoned())?;
@@ -127,7 +127,7 @@ impl CredentialGrantStore for InMemoryCredentialGrantStore {
                 .ok_or_else(|| CredentialRegistryError::GrantNotFound {
                     grant_id: grant_id.clone(),
                 })?;
-        if record.access_token_secret.as_ref() != Some(expected) {
+        if record.access_token_secret.as_ref() != expected {
             return Ok(None);
         }
         let next = update.apply(record);
@@ -600,7 +600,7 @@ mod tests {
             .await
             .expect("create grant");
         let replacement = |secret: &str| TokenCredentialUpdate {
-            access_token_secret: SecretId::new(secret),
+            access_token_secret: Some(SecretId::new(secret)),
             display_name: Some("Renamed".into()),
             subject_hint: None,
             scopes: vec!["read".into()],
@@ -613,7 +613,7 @@ mod tests {
         let swapped = store
             .update_token_credential(
                 &grant_id,
-                &SecretId::new("authsec_1"),
+                Some(&SecretId::new("authsec_1")),
                 replacement("authsec_2"),
             )
             .await
@@ -632,23 +632,26 @@ mod tests {
         let mut settings_only = replacement("authsec_2");
         settings_only.display_name = None;
         let kept = store
-            .update_token_credential(&grant_id, &SecretId::new("authsec_2"), settings_only)
+            .update_token_credential(&grant_id, Some(&SecretId::new("authsec_2")), settings_only)
             .await
             .expect("update")
             .expect("expected value matched");
         assert_eq!(kept.access_token_secret, Some(SecretId::new("authsec_2")));
         assert_eq!(kept.display_name, None);
 
-        // A writer that read the old value loses and changes nothing.
-        let stale = store
-            .update_token_credential(
-                &grant_id,
-                &SecretId::new("authsec_1"),
-                replacement("authsec_3"),
-            )
-            .await
-            .expect("update");
-        assert!(stale.is_none());
+        // A writer that read the old value loses and changes nothing, and so
+        // does one that saw no value at all.
+        for stale_expected in [Some(SecretId::new("authsec_1")), None] {
+            let stale = store
+                .update_token_credential(
+                    &grant_id,
+                    stale_expected.as_ref(),
+                    replacement("authsec_3"),
+                )
+                .await
+                .expect("update");
+            assert!(stale.is_none(), "{stale_expected:?}");
+        }
         assert_eq!(
             store
                 .read_grant(&grant_id)
@@ -662,12 +665,69 @@ mod tests {
             store
                 .update_token_credential(
                     &CredentialGrantId::new("authgrant_missing"),
-                    &SecretId::new("authsec_1"),
+                    Some(&SecretId::new("authsec_1")),
                     replacement("authsec_4"),
                 )
                 .await,
             Err(CredentialRegistryError::GrantNotFound { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn in_memory_token_credential_without_a_value_updates_only_while_it_has_none() {
+        let store = InMemoryCredentialGrantStore::new();
+        let grant_id = CredentialGrantId::new("authgrant_unset");
+        let mut request = grant_request("authgrant_unset");
+        request.access_token_secret = None;
+        store.create_grant(request).await.expect("create grant");
+        let update = |secret: Option<&str>| TokenCredentialUpdate {
+            access_token_secret: secret.map(SecretId::new),
+            display_name: Some("Tracker".into()),
+            subject_hint: None,
+            scopes: Vec::new(),
+            audience: None,
+            metadata: serde_json::json!({}),
+            expires_at_ms: None,
+            updated_at_ms: 20,
+        };
+
+        // Settings change while it still has no value, and it keeps none.
+        let renamed = store
+            .update_token_credential(&grant_id, None, update(None))
+            .await
+            .expect("update")
+            .expect("still without a value");
+        assert_eq!(renamed.access_token_secret, None);
+        assert_eq!(renamed.display_name.as_deref(), Some("Tracker"));
+
+        // A writer that expected some value loses.
+        assert!(
+            store
+                .update_token_credential(
+                    &grant_id,
+                    Some(&SecretId::new("authsec_1")),
+                    update(Some("authsec_2")),
+                )
+                .await
+                .expect("update")
+                .is_none()
+        );
+
+        // The first value is set over none; a second writer that also saw
+        // none then loses.
+        let set = store
+            .update_token_credential(&grant_id, None, update(Some("authsec_2")))
+            .await
+            .expect("update")
+            .expect("still without a value");
+        assert_eq!(set.access_token_secret, Some(SecretId::new("authsec_2")));
+        assert!(
+            store
+                .update_token_credential(&grant_id, None, update(Some("authsec_3")))
+                .await
+                .expect("update")
+                .is_none()
+        );
     }
 
     #[tokio::test]

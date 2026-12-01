@@ -8,35 +8,61 @@ pub(super) fn parse_credential_grant_id(
     })
 }
 
+/// A token credential as declared or imported: the grant, and the value it
+/// points at unless it was declared without one.
 pub(super) struct CredentialGrantImportDraft {
-    pub(super) secret: credentials::PutSecretRecord,
+    pub(super) secret: Option<credentials::PutSecretRecord>,
     pub(super) grant: credentials::CreateCredentialGrantRecord,
 }
 
+/// An import always carries its token; it is validated exactly as a
+/// declaration is, so the rules cannot drift.
 pub(super) fn credential_grant_import_draft(
     params: CredentialGrantImportParams,
     now_ms: i64,
 ) -> Result<CredentialGrantImportDraft, AgentApiError> {
-    let grant_id = match params.grant_id {
-        Some(grant_id) => parse_credential_grant_id(grant_id)?,
-        None => credentials::CredentialGrantId::try_new(format!(
-            "authgrant_{}",
-            uuid::Uuid::new_v4().simple()
-        ))
-        .map_err(|error| {
-            AgentApiError::internal(format!("generate credential grant id: {error}"))
-        })?,
-    };
-    let secret_id =
-        credentials::SecretId::try_new(format!("authsec_{}", uuid::Uuid::new_v4().simple()))
-            .map_err(|error| AgentApiError::internal(format!("generate secret id: {error}")))?;
+    let grant_id = params
+        .grant_id
+        .unwrap_or_else(|| format!("authgrant_{}", uuid::Uuid::new_v4().simple()));
+    credential_grant_put_draft(
+        CredentialGrantPutParams {
+            grant_id,
+            provider_id: params.provider_id,
+            exposure: params.exposure,
+            token: Some(params.token),
+            display_name: params.display_name,
+            subject_hint: params.subject_hint,
+            scopes: params.scopes,
+            audience: params.audience,
+            expires_at_ms: params.expires_at_ms,
+            metadata: params.metadata,
+            dry_run: false,
+        },
+        now_ms,
+    )
+}
 
-    let secret = credentials::PutSecretRecord {
-        secret_id: secret_id.clone(),
-        secret_kind: credentials::SECRET_KIND_STATIC_TOKEN.to_owned(),
-        value: credentials::SecretValue::new(params.token),
-        created_at_ms: now_ms,
-    };
+pub(super) fn credential_grant_put_draft(
+    params: CredentialGrantPutParams,
+    now_ms: i64,
+) -> Result<CredentialGrantImportDraft, AgentApiError> {
+    let grant_id = parse_credential_grant_id(params.grant_id)?;
+    let secret = params
+        .token
+        .map(|token| {
+            let secret_id = credentials::SecretId::try_new(format!(
+                "authsec_{}",
+                uuid::Uuid::new_v4().simple()
+            ))
+            .map_err(|error| AgentApiError::internal(format!("generate secret id: {error}")))?;
+            Ok::<_, AgentApiError>(credentials::PutSecretRecord {
+                secret_id,
+                secret_kind: credentials::SECRET_KIND_STATIC_TOKEN.to_owned(),
+                value: credentials::SecretValue::new(token),
+                created_at_ms: now_ms,
+            })
+        })
+        .transpose()?;
     let grant = credentials::CreateCredentialGrantRecord {
         grant_id,
         provider_id: params.provider_id.unwrap_or_else(|| "static".to_owned()),
@@ -47,7 +73,7 @@ pub(super) fn credential_grant_import_draft(
         subject_hint: params.subject_hint,
         scopes: params.scopes,
         audience: params.audience,
-        access_token_secret: Some(secret_id),
+        access_token_secret: secret.as_ref().map(|secret| secret.secret_id.clone()),
         refresh_token_secret: None,
         oauth_client: None,
         metadata: params
@@ -57,7 +83,9 @@ pub(super) fn credential_grant_import_draft(
         status: credentials::CredentialGrantStatus::Active,
         created_at_ms: now_ms,
     };
-    secret.validate().map_err(map_credential_error)?;
+    if let Some(secret) = &secret {
+        secret.validate().map_err(map_credential_error)?;
+    }
     grant
         .clone()
         .into_record()
@@ -67,17 +95,24 @@ pub(super) fn credential_grant_import_draft(
 }
 
 /// What a declaration writes over the token credential that exists: the
-/// secret it is expected to still point at, and its declared settings (still
-/// pointing at that secret; the caller swaps in a new one when the token
-/// differs). Refuses what a declaration never changes: another kind of grant,
-/// so OAuth, GitHub App and model grants keep their own refresh and
-/// reconnect paths; a credential that is not active, so a revoked one stays
-/// revoked; and a different provider label or exposure.
+/// secret it is expected to still point at (`None` while it has no value),
+/// and its declared settings (still pointing at that secret; the caller
+/// swaps in a new one when a declared token differs). Refuses what a
+/// declaration never changes: another kind of grant, so OAuth, GitHub App
+/// and model grants keep their own refresh and reconnect paths; a credential
+/// that is not active, so a revoked one stays revoked; and a different
+/// provider label or exposure.
 pub(super) fn token_credential_update(
     current: &credentials::CredentialGrantRecord,
     draft: &CredentialGrantImportDraft,
     now_ms: i64,
-) -> Result<(credentials::SecretId, credentials::TokenCredentialUpdate), AgentApiError> {
+) -> Result<
+    (
+        Option<credentials::SecretId>,
+        credentials::TokenCredentialUpdate,
+    ),
+    AgentApiError,
+> {
     let grant_id = &current.grant_id;
     if current.provider_kind != credentials::CredentialProviderKind::StaticToken {
         return Err(AgentApiError::conflict(format!(
@@ -102,11 +137,7 @@ pub(super) fn token_credential_update(
             current.provider_id
         )));
     }
-    let Some(expected) = current.access_token_secret.clone() else {
-        return Err(AgentApiError::internal(format!(
-            "token credential {grant_id} has no stored value"
-        )));
-    };
+    let expected = current.access_token_secret.clone();
     let update = credentials::TokenCredentialUpdate {
         access_token_secret: expected.clone(),
         display_name: draft.grant.display_name.clone(),
@@ -118,6 +149,136 @@ pub(super) fn token_credential_update(
         updated_at_ms: now_ms,
     };
     Ok((expected, update))
+}
+
+/// Store a token credential that does not exist yet, with its value first
+/// when it has one. A failed create removes that value again best-effort, so
+/// it does not leave sealed values behind.
+pub(super) async fn create_token_credential(
+    grants: &dyn credentials::CredentialGrantStore,
+    secrets: &dyn credentials::SecretStore,
+    draft: CredentialGrantImportDraft,
+) -> Result<credentials::CredentialGrantRecord, AgentApiError> {
+    if let Some(secret) = &draft.secret {
+        secrets
+            .put_secret(secret.clone())
+            .await
+            .map_err(map_credential_error)?;
+    }
+    match grants.create_grant(draft.grant).await {
+        Ok(record) => Ok(record),
+        Err(error) => {
+            if let Some(secret) = &draft.secret {
+                let _ = secrets.delete_secret(&secret.secret_id).await;
+            }
+            Err(map_credential_error(error))
+        }
+    }
+}
+
+/// Apply a validated declaration of a token credential (see
+/// [`CredentialGrantPutParams`]): create it when it is missing, with or
+/// without a value; otherwise write its settings and, when a declared token
+/// differs from the stored one or the credential has none yet, its value.
+/// A declaration without a token keeps the stored value, or its absence.
+pub(super) async fn declare_token_credential(
+    grants: &dyn credentials::CredentialGrantStore,
+    secrets: &dyn credentials::SecretStore,
+    draft: CredentialGrantImportDraft,
+    dry_run: bool,
+    now_ms: i64,
+) -> Result<CredentialGrantPutResponse, AgentApiError> {
+    let grant_id = draft.grant.grant_id.clone();
+    let current = match grants.read_grant(&grant_id).await {
+        Ok(record) => Some(record),
+        Err(credentials::CredentialRegistryError::GrantNotFound { .. }) => None,
+        Err(error) => return Err(map_credential_error(error)),
+    };
+    let outcome = |record, created, token_replaced| {
+        Ok(CredentialGrantPutResponse {
+            grant: credential_grant_view(record),
+            created,
+            token_replaced,
+        })
+    };
+    let Some(current) = current else {
+        if dry_run {
+            return outcome(draft.grant.into_record(), true, false);
+        }
+        let record = create_token_credential(grants, secrets, draft).await?;
+        return outcome(record, true, false);
+    };
+    let (expected, update) = token_credential_update(&current, &draft, now_ms)?;
+    // The stored token is compared here, where it can be read, so the caller
+    // never has to keep a fingerprint of what it last supplied.
+    let token_replaced = match (&draft.secret, &expected) {
+        (None, _) => false,
+        (Some(_), None) => true,
+        (Some(declared), Some(expected)) => {
+            let (_, stored) = secrets
+                .read_secret(expected)
+                .await
+                .map_err(map_credential_error)?;
+            credentials::secret_sha256_hex(stored.expose())
+                != credentials::secret_sha256_hex(declared.value.expose())
+        }
+    };
+    let replacement = draft.secret.as_ref().filter(|_| token_replaced);
+    let update = credentials::TokenCredentialUpdate {
+        access_token_secret: match replacement {
+            Some(secret) => Some(secret.secret_id.clone()),
+            None => expected.clone(),
+        },
+        ..update
+    };
+    let declared = update.apply(&current);
+    declared.validate().map_err(map_credential_error)?;
+    let unchanged = !token_replaced && {
+        let mut same_time = declared.clone();
+        same_time.updated_at_ms = current.updated_at_ms;
+        same_time == current
+    };
+    if unchanged {
+        return outcome(current, false, false);
+    }
+    if dry_run {
+        return outcome(declared, false, token_replaced);
+    }
+    if let Some(secret) = replacement {
+        secrets
+            .put_secret(secret.clone())
+            .await
+            .map_err(map_credential_error)?;
+    }
+    // Write only if nobody changed the value since the read (including
+    // giving a credential without a value its first), so two concurrent
+    // declarations never strand each other's secrets.
+    let written = grants
+        .update_token_credential(&grant_id, expected.as_ref(), update)
+        .await;
+    let record = match written {
+        Ok(Some(record)) => record,
+        other => {
+            if let Some(secret) = replacement {
+                let _ = secrets.delete_secret(&secret.secret_id).await;
+            }
+            return Err(match other {
+                Ok(_) => AgentApiError::conflict(format!(
+                    "credential grant {grant_id} was changed while it was being declared; retry"
+                )),
+                Err(error) => map_credential_error(error),
+            });
+        }
+    };
+    // The old value is unreferenced now. A failed delete leaves an
+    // unreachable sealed value behind, never a broken credential.
+    if token_replaced
+        && let Some(expected) = &expected
+        && let Err(error) = secrets.delete_secret(expected).await
+    {
+        tracing::warn!(grant_id = %grant_id, %error, "could not delete a replaced credential value");
+    }
+    outcome(record, false, token_replaced)
 }
 
 pub(super) fn credential_grant_view(
@@ -168,6 +329,7 @@ pub(super) fn map_credential_broker_error(
         credentials::CredentialBrokerError::GrantNotActive { .. }
         | credentials::CredentialBrokerError::GrantExpired { .. }
         | credentials::CredentialBrokerError::AudienceMismatch { .. }
+        | credentials::CredentialBrokerError::ValueNotSet { .. }
         | credentials::CredentialBrokerError::SecretMissing { .. }
         | credentials::CredentialBrokerError::RefreshFailed { .. }
         | credentials::CredentialBrokerError::MintFailed { .. }
