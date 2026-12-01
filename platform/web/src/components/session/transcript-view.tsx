@@ -9,7 +9,11 @@ import { RunOutcomeLine } from "@/components/session/run-stats";
 import type { FullTextLoader } from "@/components/session/expandable-content";
 import { ReasoningTrace, ToolGroupTrace } from "@/components/session/tool-trace";
 import { TranscriptLinksContext } from "@/components/session/transcript-links";
+import type { TranscriptMessageAuthor } from "@lightspeed-ai/sdk";
 import { type TranscriptEntry, type TranscriptMedia } from "@/lib/sessions/transcript";
+import { useAuthorName } from "@/lib/people";
+import { usePermissionIdentity } from "@/lib/permissions";
+import { relativeResourceTime, resourceTimestamp } from "@/lib/resource-status";
 import { MediaStrip } from "@/components/session/media";
 import { QuestionRow } from "@/components/session/interaction-cards";
 import { cn } from "@/lib/utils";
@@ -17,8 +21,10 @@ import { TranscriptEntrance } from "./transcript-motion";
 import { ReplyCopyMenu } from "./reply-copy-menu";
 import { revealSlot, useTextReveal } from "./text-reveal";
 
-/// Full-width transcript rows without avatars. User inputs use muted bands;
-/// assistant output is plain rendered text, with compact tool and lifecycle markers.
+/// Full-width transcript rows without avatars. User inputs use muted bands,
+/// headed by their author and time when somebody other than the viewer sent
+/// them; assistant output is plain rendered text, with compact tool and
+/// lifecycle markers.
 
 export function TranscriptEntryView({
   entry,
@@ -42,6 +48,8 @@ export function TranscriptEntryView({
             origin={entry.origin}
             steering={entry.steering === true}
             media={entry.media}
+            author={entry.author}
+            sentAtMs={entry.sentAtMs}
           />
         </TranscriptEntrance>
       ) : (
@@ -192,6 +200,8 @@ export function UserBand({
   senderSessionId,
   steering = false,
   media,
+  author,
+  sentAtMs,
 }: {
   text: string;
   /// Application-supplied origin of the input; `event` marks a delivered bot
@@ -202,8 +212,13 @@ export function UserBand({
   steering?: boolean;
   /// Images and documents sent with the input.
   media?: TranscriptMedia[];
+  /// Who sent the message; another member's messages carry a header.
+  author?: TranscriptMessageAuthor;
+  /// When the message was accepted, shown in full on hover.
+  sentAtMs?: number;
 }) {
   const contentId = useId();
+  const viewerId = usePermissionIdentity();
   const contentRef = useRef<HTMLDivElement>(null);
   const [overflowing, setOverflowing] = useState(false);
   const [expanded, setExpanded] = useState(false);
@@ -211,6 +226,7 @@ export function UserBand({
   const senderHref = senderSessionId && links.sessionHref?.(senderSessionId);
   const event = origin === "event" ? parseEventPrompt(text) : null;
   const body = event ? event.body : text;
+  const otherAuthor = author?.kind === "actor" && author.id !== viewerId ? author : undefined;
 
   useLayoutEffect(() => {
     const content = contentRef.current;
@@ -229,8 +245,9 @@ export function UserBand({
   return (
     <Message>
       <MessageContent>
-        <Bubble variant="muted" className="w-full max-w-full">
+        <Bubble variant="muted" className="w-full max-w-full" title={sentAtMs !== undefined ? resourceTimestamp(sentAtMs) : undefined}>
           <BubbleContent className="w-full">
+            {otherAuthor && <AuthorLine author={otherAuthor} sentAtMs={sentAtMs} />}
             {senderSessionId && (
               <div className="mb-1.5 text-xs text-muted-foreground [overflow-wrap:anywhere]">
                 Message from {senderHref
@@ -303,6 +320,23 @@ export function UserBand({
         </Bubble>
       </MessageContent>
     </Message>
+  );
+}
+
+/// Another member's name and when they sent the message. The name reads
+/// "Another member" until it resolves, and stays so when the server does not
+/// name them.
+function AuthorLine({ author, sentAtMs }: { author: TranscriptMessageAuthor; sentAtMs?: number }) {
+  const name = useAuthorName(author);
+  return (
+    <div className="mb-1.5 flex min-w-0 items-baseline gap-x-2 text-xs text-muted-foreground">
+      <span className="min-w-0 truncate font-medium text-foreground">{name ?? "Another member"}</span>
+      {sentAtMs !== undefined && (
+        <time className="shrink-0 tabular-nums" dateTime={new Date(sentAtMs).toISOString()}>
+          {relativeResourceTime(sentAtMs)}
+        </time>
+      )}
+    </div>
   );
 }
 

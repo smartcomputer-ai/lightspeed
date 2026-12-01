@@ -12,6 +12,7 @@ import { effectiveUniverseQuota, platformSettings, registrationKeysAdminOnly } f
 import { deploymentClient, GateRefusal, type UniverseCaller } from "../runtime-client.js";
 import { requireAvailableCachedHandle } from "../universe-handles.js";
 import { parseBody, withApiErrors } from "../http.js";
+import { PEOPLE_LOOKUP_LIMIT, universePeople } from "../universe-people.js";
 
 type ApiContext = Context<{ Variables: ApiVariables }>;
 type UniverseRow = typeof schema.universes.$inferSelect;
@@ -373,6 +374,14 @@ export function universeRoutes(ctx: AppContext) {
   }));
   app.get("/:id", c => withApiErrors(c, async () => { const access = await universeForRequest(ctx, c, c.req.param("id"), true); if (!access) throw new GateRefusal(404, "universe not found"); return c.json(universeView(access)); }));
   app.delete("/:id", c => withApiErrors(c, async () => { const access = await universeForRequest(ctx, c, c.req.param("id"), true); if (!access) throw new GateRefusal(404, "universe not found"); return c.json({ ok: true, purge: await deleteManagedUniverse(ctx, access) }); }));
+  // Names the transcript's authors by ID; see universePeople for who is named.
+  app.get("/:id/people", c => withApiErrors(c, async () => {
+    const access = await universeForRequest(ctx, c, c.req.param("id")); if (!access) throw new GateRefusal(404, "universe not found");
+    if (!access.actions.has("read")) throw new GateRefusal(403, "universe permission required: read");
+    const ids = [...new Set((c.req.query("ids") ?? "").split(",").map(id => id.trim()).filter(Boolean))];
+    if (ids.length > PEOPLE_LOOKUP_LIMIT) throw new GateRefusal(400, `name at most ${PEOPLE_LOOKUP_LIMIT} people at a time`);
+    return c.json({ people: await universePeople(ctx, access, ids.filter(id => id.length <= 256)) });
+  }));
   app.put("/:id/handle", c => withApiErrors(c, async () => { const access = await universeForRequest(ctx, c, c.req.param("id")); if (!access) throw new GateRefusal(404, "universe not found"); const body = await c.req.json() as { handle?: unknown }; const handle = universeHandleSchema.parse(body.handle); return c.json((await renameManagedUniverse(ctx, access, handle)).view); }));
   app.patch("/:id", c => withApiErrors(c, async () => {
     const access = await universeForRequest(ctx, c, c.req.param("id")); if (!access) throw new GateRefusal(404, "universe not found");

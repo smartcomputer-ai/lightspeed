@@ -20,6 +20,16 @@ import { TranscriptWindow } from "./transcript-window";
 import { sectionsByRun, type RunSection } from "./run-sections";
 
 type EventKind = SessionEvent["kind"];
+
+/// A window also stamps message times and authors, which a bare fold of the
+/// same events does not; compare everything else.
+function plain<T>(value: T): T {
+  if (Array.isArray(value)) return value.map(plain) as T;
+  if (!value || typeof value !== "object" || value instanceof Map || value instanceof Set) return value;
+  return Object.fromEntries(Object.entries(value)
+    .filter(([key]) => key !== "sentAtMs" && key !== "author")
+    .map(([key, nested]) => [key, plain(nested)])) as T;
+}
 type EventInput<T extends EventKind["type"]> =
   & { type: T }
   & Partial<Omit<Extract<EventKind, { type: T }>, "type">>;
@@ -265,7 +275,7 @@ describe("transcript history windows", () => {
     expect(section(history).reply?.key).toBe("answer");
     history.prepend(events.slice(0, 2));
     expect(section(history)).toEqual(section(live));
-    expect(history.state.entries).toEqual(applyEvents(emptyTranscript(), events).entries);
+    expect(plain(history.state.entries)).toEqual(applyEvents(emptyTranscript(), events).entries);
   });
   it("retains the completion entry when a newer session snapshot arrives before its event", () => {
     const window = new TranscriptWindow();
@@ -306,7 +316,7 @@ describe("transcript history windows", () => {
       runId: "active", work: [{ kind: "message", text: "sleep 10", steering: true }], summary: { status: "completed" },
     }]);
     window.prepend([event(1, { type: "runAccepted", runId: "active" })]);
-    expect(sectionsByRun(window.state.entries, null)).toEqual(sections);
+    expect(plain(sectionsByRun(window.state.entries, null))).toEqual(plain(sections));
   });
   it("keeps queued cancellation hidden across partial history rebuilds", () => {
     const window = new TranscriptWindow();
@@ -346,7 +356,7 @@ describe("transcript history windows", () => {
     expect(window.state.activeRun).toBeNull();
     expect(window.state.runRevision).toBe(revision);
     expect(window.state.runPhases.get("run-test")).toBe("terminal");
-    expect(window.state.entries).toEqual(applyEvents(emptyTranscript(), events).entries);
+    expect(plain(window.state.entries)).toEqual(applyEvents(emptyTranscript(), events).entries);
     window.prepend(events); // Overlapping retries neither duplicate nor count usage twice.
     expect(window.state.entries).toHaveLength(3);
   });
@@ -374,7 +384,7 @@ describe("transcript history windows", () => {
     window.append(events.slice(-500));
     expect(window.state.entries.some((entry) => entry.key === "message-10499")).toBe(true);
     for (let end = events.length - 500; end > 0; end -= 500) window.prepend(events.slice(Math.max(0, end - 500), end));
-    expect(window.state.entries).toEqual(applyEvents(emptyTranscript(), events).entries);
+    expect(plain(window.state.entries)).toEqual(applyEvents(emptyTranscript(), events).entries);
   });
 });
 
@@ -1273,10 +1283,10 @@ describe("standalone compaction", () => {
       const window = new TranscriptWindow();
       window.append(events.slice(3));
       window.prepend(events.slice(0, 3));
-      expect(window.state.entries).toEqual(state.entries);
+      expect(plain(window.state.entries)).toEqual(state.entries);
       expect(window.state.compaction).toBeNull();
       window.append(events);
-      expect(window.state.entries).toEqual(state.entries);
+      expect(plain(window.state.entries)).toEqual(state.entries);
     },
   );
 

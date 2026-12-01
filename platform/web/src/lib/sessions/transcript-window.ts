@@ -1,18 +1,28 @@
+import { transcriptMetadata } from "@lightspeed-ai/sdk";
 import type { SessionEvent, SessionRunView } from "@/api";
-import { applyEvents, emptyTranscript, reconcileRuns } from "./transcript";
+import { annotateMessages, applyEvents, emptyTranscript, MESSAGE_METADATA_EVENTS, reconcileRuns, type TranscriptState } from "./transcript";
 
 /** A contiguous loaded window, with independent historical and live state.
  * Older events are folded chronologically into a fresh projection. Only its
  * display and projection indexes replace the current transcript; old lifecycle
  * events never re-enter the live controls or trigger session refetches.
+ *
+ * Message times and authors come from the whole loaded window, so they are
+ * derived again whenever an older page or a relevant live event arrives,
+ * and never for the run-progress events in between.
  */
 export class TranscriptWindow {
   private events = new Map<number, SessionEvent>();
   state = emptyTranscript();
 
+  private readonly sessionId: string | undefined;
+
+  constructor(sessionId?: string) { this.sessionId = sessionId; }
+
   append(events: SessionEvent[]) {
     const fresh = this.remember(events);
-    this.state = applyEvents(this.state, fresh);
+    const next = applyEvents(this.state, fresh);
+    this.state = fresh.some((event) => MESSAGE_METADATA_EVENTS.has(event.kind.type)) ? this.annotate(next) : next;
   }
 
   prepend(events: SessionEvent[]) {
@@ -46,7 +56,7 @@ export class TranscriptWindow {
       rebuilt.entries = rebuilt.entries.map((entry) => entry.key === rebuiltKey
         ? { ...entry, key: compaction.markerKey } : entry);
     }
-    this.state = {
+    this.state = this.annotate({
       ...rebuilt,
       activeRun: live.activeRun,
       queuedRuns: live.queuedRuns,
@@ -56,11 +66,17 @@ export class TranscriptWindow {
       runRevision: live.runRevision,
       closed: live.closed,
       compaction,
-    };
+    });
   }
 
   reconcile(runs: SessionRunView[]) {
     this.state = reconcileRuns(this.state, runs);
+  }
+
+  private annotate(state: TranscriptState): TranscriptState {
+    const events = [...this.events.values()];
+    const sessionId = this.sessionId ?? events[0]?.sessionId;
+    return sessionId ? annotateMessages(state, transcriptMetadata(sessionId, events)) : state;
   }
 
   private remember(events: SessionEvent[]) {
