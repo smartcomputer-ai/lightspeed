@@ -4,6 +4,58 @@ export interface AudioCapture {
   result: Promise<Blob>;
   stop: () => void;
   name: string;
+  /// Current input level from 0 to 1, or undefined while no live meter is
+  /// running (unsupported browser, demo build, or recording over). The UI then
+  /// shows an idle animation instead of a level.
+  level?: () => number | undefined;
+}
+
+interface Meter { level: () => number; close: () => void }
+
+/// A level meter needs an AudioContext, and constructing a default one makes
+/// Chrome open the audio output device, which can block the page for seconds.
+/// A context created with `sinkId: { type: "none" }` renders to no device, so
+/// it is the only kind built here. Browsers that understand that option also
+/// have `AudioContext.prototype.setSinkId` (Chrome 110+, Edge); others (Firefox,
+/// Safari) would ignore the option and open the default output, so they get no
+/// meter. The check reads the prototype and never constructs a context.
+function supportsSilentAudioContext(): boolean {
+  try {
+    return typeof globalThis.AudioContext === "function" && "setSinkId" in globalThis.AudioContext.prototype;
+  } catch {
+    return false;
+  }
+}
+
+/// Reads the microphone's loudness beside the recorder. The meter is only
+/// feedback, so any failure leaves it absent and the recording untouched.
+function levelMeter(stream: MediaStream): Meter | undefined {
+  if (!supportsSilentAudioContext()) return;
+  let context: AudioContext | undefined;
+  const close = () => { try { void context?.close().catch(() => {}); } catch { /* already closed */ } };
+  try {
+    context = new AudioContext({ sinkId: { type: "none" } } as AudioContextOptions);
+    // Chrome starts a context suspended without a recent user gesture, which
+    // would leave the meter flat for the whole recording.
+    if (context.state === "suspended") void context.resume().catch(() => {});
+    const analyser = context.createAnalyser();
+    analyser.fftSize = 512;
+    context.createMediaStreamSource(stream).connect(analyser);
+    const samples = new Uint8Array(analyser.fftSize);
+    return {
+      level: () => {
+        analyser.getByteTimeDomainData(samples);
+        let sum = 0;
+        for (const sample of samples) sum += ((sample - 128) / 128) ** 2;
+        // Speech sits around 0.02–0.2 RMS; scale so normal speech fills the meter.
+        return Math.min(1, Math.sqrt(sum / samples.length) * 4);
+      },
+      close,
+    };
+  } catch {
+    close();
+    return;
+  }
 }
 
 export const isDemoDictation = import.meta.env.MODE === "demo";
@@ -33,9 +85,15 @@ export async function startAudioCapture(signal: AbortSignal, onError: (error: Er
   const format = formats.find(([mime]) => MediaRecorder.isTypeSupported(mime));
   if (!format) throw new Error("This browser cannot record a supported audio format.");
   const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1 }, video: false });
-  // Keep capture independent of audio output: constructing an AudioContext for
-  // a level meter can synchronously block the UI while opening the output device.
-  const release = () => stream.getTracks().forEach((track) => track.stop());
+  // The meter is built on the first level read, which only happens once
+  // recording runs, so starting a recording never waits on Web Audio.
+  // Undefined: not tried yet; null: unavailable or closed.
+  let meter: Meter | null | undefined;
+  const release = () => {
+    meter?.close();
+    meter = null;
+    stream.getTracks().forEach((track) => track.stop());
+  };
   if (signal.aborted) { release(); signal.throwIfAborted(); }
   try {
     const recorder = new MediaRecorder(stream, { mimeType: format[0], audioBitsPerSecond: 64_000 });
@@ -86,6 +144,17 @@ export async function startAudioCapture(signal: AbortSignal, onError: (error: Er
     stream.getTracks().forEach((track) => track.addEventListener("ended", ended, { once: true }));
     signal.addEventListener("abort", abort, { once: true });
     try { recorder.start(1000); } catch (error) { cleanup(); throw error; }
-    return { result, stop, name: `dictation.${format[1]}` };
+    const level = () => {
+      if (settled || recorder.state !== "recording") return undefined;
+      if (meter === undefined) meter = levelMeter(stream) ?? null;
+      try {
+        return meter?.level();
+      } catch {
+        meter?.close();
+        meter = null;
+        return undefined;
+      }
+    };
+    return { result, stop, name: `dictation.${format[1]}`, level };
   } catch (error) { release(); throw error; }
 }

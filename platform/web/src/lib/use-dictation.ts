@@ -103,7 +103,9 @@ export function useDictation(universeId: string | undefined, enabled: boolean, o
       }, 250);
     } catch (cause) { fail(attempt, cause); }
   };
-  return { phase, error, seconds, start, stop, cancel,
+  /// The live input level (0 to 1), or undefined when there is no meter.
+  const level = useCallback(() => active.current?.capture?.level?.(), []);
+  return { phase, error, seconds, start, stop, cancel, level,
     retry: () => { if (active.current) void transcribe(active.current); },
     canRetry: phase === "error" && recording.current !== null,
   };

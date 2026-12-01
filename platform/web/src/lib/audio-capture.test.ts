@@ -34,19 +34,93 @@ it("chooses a supported format and releases the microphone after stopping", asyn
   expect(capture.name).toBe("dictation.m4a");
   expect(track.stop).toHaveBeenCalled();
 });
-it("records without initializing audio output devices", async () => {
-  const audioContext = vi.fn(function () { throw new Error("Audio output is unavailable"); });
-  vi.stubGlobal("AudioContext", audioContext);
-  vi.stubGlobal("webkitAudioContext", audioContext);
+/// A stand-in Web Audio context that records how each one was constructed.
+/// `silent` adds `setSinkId`, the mark of a browser that honours `sinkId: { type: "none" }`.
+function stubAudioContext({ silent = true, sample = 136, fail = false } = {}) {
+  const contexts: Array<{ options: unknown; close: ReturnType<typeof vi.fn> }> = [];
+  class FakeAudioContext {
+    state = "running";
+    close = vi.fn(() => Promise.resolve());
+    constructor(options?: unknown) { contexts.push({ options, close: this.close }); }
+    resume() { return Promise.resolve(); }
+    createAnalyser() {
+      if (fail) throw new Error("Analyser unavailable");
+      return { fftSize: 0, getByteTimeDomainData: (samples: Uint8Array) => samples.fill(sample) };
+    }
+    createMediaStreamSource() { return { connect: vi.fn() }; }
+  }
+  if (silent) Object.assign(FakeAudioContext.prototype, { setSinkId: vi.fn() });
+  vi.stubGlobal("AudioContext", FakeAudioContext);
+  return contexts;
+}
+const silentOnly = (contexts: Array<{ options: unknown }>) =>
+  contexts.forEach(({ options }) => expect(options).toEqual({ sinkId: { type: "none" } }));
 
+it("builds the level meter only once recording runs, on a context with no output device", async () => {
+  const contexts = stubAudioContext();
+  let grant!: (value: unknown) => void;
+  getUserMedia.mockImplementation(() => new Promise((resolve) => { grant = resolve; }));
+  const pending = startAudioCapture(new AbortController().signal, vi.fn());
+  await vi.waitFor(() => expect(getUserMedia).toHaveBeenCalled());
+  grant({ getTracks: () => [track] });
+  const capture = await pending;
+  expect(mock.instances[0].state).toBe("recording");
+  expect(contexts).toHaveLength(0);
+
+  // 8/128 RMS, scaled by four.
+  expect(capture.level?.()).toBeCloseTo(0.25);
+  expect(capture.level?.()).toBeCloseTo(0.25);
+  expect(contexts).toHaveLength(1);
+  silentOnly(contexts);
+
+  mock.instances[0].ondataavailable({ data: new Blob(["audio"], { type: "audio/mp4" }) });
+  capture.stop();
+  expect(contexts[0]!.close).toHaveBeenCalled();
+  expect(capture.level?.()).toBeUndefined();
+  expect((await capture.result).size).toBe(5);
+  expect(contexts).toHaveLength(1);
+});
+it("closes the level meter when recording is cancelled", async () => {
+  const contexts = stubAudioContext();
+  const controller = new AbortController();
+  const capture = await startAudioCapture(controller.signal, vi.fn());
+  expect(capture.level?.()).toBeDefined();
+  controller.abort();
+  await expect(capture.result).rejects.toMatchObject({ name: "AbortError" });
+  expect(contexts[0]!.close).toHaveBeenCalled();
+  expect(capture.level?.()).toBeUndefined();
+  silentOnly(contexts);
+});
+it("records without a meter where an audio context would open the output device", async () => {
+  const contexts = stubAudioContext({ silent: false });
   const capture = await startAudioCapture(new AbortController().signal, vi.fn());
+  expect(capture.level?.()).toBeUndefined();
+  mock.instances[0].ondataavailable({ data: new Blob(["audio"], { type: "audio/mp4" }) });
+  capture.stop();
+  expect((await capture.result).size).toBe(5);
+  expect(track.stop).toHaveBeenCalled();
+  expect(contexts).toHaveLength(0);
+});
+it("keeps recording when the level meter fails", async () => {
+  const contexts = stubAudioContext({ fail: true });
+  const capture = await startAudioCapture(new AbortController().signal, vi.fn());
+  expect(capture.level?.()).toBeUndefined();
+  expect(capture.level?.()).toBeUndefined();
+  expect(contexts).toHaveLength(1);
+  expect(contexts[0]!.close).toHaveBeenCalled();
   expect(mock.instances[0].state).toBe("recording");
   mock.instances[0].ondataavailable({ data: new Blob(["audio"], { type: "audio/mp4" }) });
   capture.stop();
-
   expect((await capture.result).size).toBe(5);
-  expect(track.stop).toHaveBeenCalled();
-  expect(audioContext).not.toHaveBeenCalled();
+  silentOnly(contexts);
+});
+it("keeps recording when constructing the audio context throws", async () => {
+  vi.stubGlobal("AudioContext", Object.assign(function () { throw new Error("No audio"); }, { prototype: { setSinkId() {} } }));
+  const capture = await startAudioCapture(new AbortController().signal, vi.fn());
+  expect(capture.level?.()).toBeUndefined();
+  mock.instances[0].ondataavailable({ data: new Blob(["audio"], { type: "audio/mp4" }) });
+  capture.stop();
+  expect((await capture.result).size).toBe(5);
 });
 it("releases a microphone granted after cancellation", async () => {
   let grant!: (value: unknown) => void;

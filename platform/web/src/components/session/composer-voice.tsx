@@ -1,9 +1,11 @@
+import { useEffect, useRef } from "react";
 import { Link } from "react-router-dom";
 import { CancelIcon, DictateIcon, DictationUnavailableIcon, LoadingIcon, RetryIcon, StopIcon } from "@/icons";
 import { MAX_DICTATION_SECONDS } from "@lightspeed-ai/platform-shared";
 import type { useDictation } from "@/lib/use-dictation";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { useReducedMotion } from "@/lib/reduced-motion";
 import { cn } from "@/lib/utils";
 
 type Voice = ReturnType<typeof useDictation>;
@@ -11,6 +13,7 @@ type Voice = ReturnType<typeof useDictation>;
 const clock = (seconds: number) => `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 /// The timer turns amber in the last half minute before the automatic stop.
 const WARN_AT = MAX_DICTATION_SECONDS - 30;
+const BARS = [0.55, 0.85, 1, 0.75, 0.5];
 
 /// Dictation lives in one control. Idle, it is a microphone icon; while
 /// recording, transcribing, or failed, the icon grows into a pill that
@@ -41,6 +44,7 @@ export function VoiceControl({ voice, unavailableReason, settingsHref, demo, onS
           title={warn ? `Recording stops at ${clock(MAX_DICTATION_SECONDS)}` : undefined}>
           {clock(voice.seconds)}
         </span>
+        <LevelMeter level={voice.level} />
         <PillButton label="Cancel dictation" title="Discard recording (Esc)" onClick={voice.cancel}><CancelIcon /></PillButton>
         <PillButton label="Stop recording" title="Stop and insert transcript" onClick={() => void voice.stop()}>
           <StopIcon className="fill-current" />
@@ -117,5 +121,48 @@ function PillButton({ label, title, onClick, children }: { label: string; title?
       className="text-current hover:bg-foreground/10 hover:text-current" onClick={onClick}>
       {children}
     </Button>
+  );
+}
+
+/// Five bars beside the timer. With a live meter they follow the input level.
+/// Without one (no silent audio context, or the demo) they drift in a slow,
+/// even wave that does not pretend to follow the voice, and stand still under
+/// reduced motion. Updated per animation frame through refs, so a recording
+/// does not re-render the composer.
+function LevelMeter({ level }: { level: () => number | undefined }) {
+  const meter = useRef<HTMLSpanElement>(null);
+  const bars = useRef<Array<HTMLSpanElement | null>>([]);
+  const reduced = useReducedMotion();
+  useEffect(() => {
+    if (typeof requestAnimationFrame !== "function") return;
+    let frame = 0;
+    let smoothed = 0;
+    const tick = (now: number) => {
+      const value = level();
+      const mode = value !== undefined ? "live" : reduced ? "still" : "idle";
+      if (value !== undefined) smoothed = smoothed * 0.6 + value * 0.4;
+      if (meter.current) {
+        meter.current.dataset.meter = mode;
+        meter.current.style.opacity = mode === "live" ? "" : "0.7";
+      }
+      bars.current.forEach((bar, index) => {
+        const weight = BARS[index]!;
+        const scale = mode === "live" ? smoothed * weight * 1.6
+          : mode === "idle" ? weight * (0.35 + 0.15 * Math.sin((now / 1600) * 2 * Math.PI - index * 0.7))
+          : weight * 0.45;
+        if (bar) bar.style.transform = `scaleY(${Math.max(0.18, Math.min(1, scale))})`;
+      });
+      frame = requestAnimationFrame(tick);
+    };
+    frame = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(frame);
+  }, [level, reduced]);
+  return (
+    <span ref={meter} className="flex h-3.5 items-center gap-0.5" aria-hidden>
+      {BARS.map((_, index) => (
+        <span key={index} ref={(node) => { bars.current[index] = node; }} style={{ transform: "scaleY(0.18)" }}
+          className="h-full w-0.5 origin-center rounded-full bg-current transition-transform duration-75 motion-reduce:transition-none" />
+      ))}
+    </span>
   );
 }

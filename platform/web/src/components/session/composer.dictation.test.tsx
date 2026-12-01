@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
 import { act, type ComponentProps } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, expect, it, vi, type Mock } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { waitForUi } from "@/test/wait-for-ui";
 import { SessionComposer } from "./composer";
-import { settings } from "@/lib/settings";
+import { SETTINGS, settings } from "@/lib/settings";
 
 const mocks = vi.hoisted(() => ({ capture: vi.fn(), transcribe: vi.fn(), cancel: vi.fn(), api: vi.fn() }));
 vi.mock("@/api", async original => ({ ...await original<typeof import("@/api")>(), api: mocks.api }));
@@ -265,4 +265,57 @@ it("keeps the completed transcript for review when an attachment upload fails", 
   expect(onSend).not.toHaveBeenCalled();
   await click("Send message");
   expect(onSend).toHaveBeenCalledExactlyOnceWith({ text: "Spoken text", attachments: [] }, null);
+});
+
+describe("level meter", () => {
+  let frames: FrameRequestCallback[];
+  const frame = async (now: number) => {
+    const pending = frames;
+    frames = [];
+    await act(async () => pending.forEach((callback) => callback(now)));
+  };
+  const meter = () => container.querySelector<HTMLElement>("[data-meter]");
+  const bars = () => [...meter()!.children].map((bar) => (bar as HTMLElement).style.transform);
+  beforeEach(() => {
+    frames = [];
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => frames.push(callback));
+    vi.stubGlobal("cancelAnimationFrame", vi.fn());
+  });
+  afterEach(() => settings.set(SETTINGS.reducedMotion, "system"));
+
+  it("follows the input level when the capture has a live meter", async () => {
+    let level = 0;
+    mocks.capture.mockResolvedValue({ stop, name: "dictation.webm", result: Promise.resolve(new Blob(["audio"])), level: () => level });
+    await show();
+    await click("Dictate message");
+    await frame(0);
+    expect(meter()!.dataset.meter).toBe("live");
+    expect(bars().every((bar) => bar === "scaleY(0.18)")).toBe(true);
+    level = 1;
+    await frame(16);
+    await frame(32);
+    expect(bars()[2]).not.toBe("scaleY(0.18)");
+  });
+
+  it("drifts gently without a live meter", async () => {
+    mocks.capture.mockResolvedValue({ stop, name: "dictation.webm", result: Promise.resolve(new Blob(["audio"])), level: () => undefined });
+    await show();
+    await click("Dictate message");
+    await frame(0);
+    expect(meter()!.dataset.meter).toBe("idle");
+    const first = bars();
+    await frame(400);
+    expect(bars()).not.toEqual(first);
+  });
+
+  it("holds the bars still under reduced motion without a live meter", async () => {
+    settings.set(SETTINGS.reducedMotion, "on");
+    await show();
+    await click("Dictate message");
+    await frame(0);
+    expect(meter()!.dataset.meter).toBe("still");
+    const first = bars();
+    await frame(400);
+    expect(bars()).toEqual(first);
+  });
 });
