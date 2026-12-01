@@ -22,6 +22,7 @@ import { TECHNICAL_SUPPORT_UNIVERSE_ID } from "./fixtures/technical-support";
 import { undeliveredMessage } from "@/lib/sessions/queued-message";
 import { applyEvents, emptyTranscript } from "@/lib/sessions/transcript";
 import { sectionsByRun } from "@/lib/sessions/run-sections";
+import { replacedSinceFailure, repairOffer } from "@/lib/sessions/context-repair";
 import { appendScriptedRun, startRun } from "./engine";
 
 /// Walks the demo router the way the UI does: every read path each page
@@ -396,7 +397,11 @@ describe("demo router", () => {
     expect(removed.kind).toMatchObject({ reason: "inputRejected", entryIds: applied.map((entry) => entry.id) });
     expect(removed.joins).toMatchObject({ runId: failed.id, turnId: turn.kind.turnId });
     expect(removed.kind.revision).toBe(removed.kind.baseRevision + 1);
-    expect(kindOf("runFailed").kind).toMatchObject({ kind: "requestRejected" });
+    expect(kindOf("runFailed").kind).toMatchObject({ kind: "requestRejected", entryIds: removed.kind.entryIds });
+    expect(failed.failure?.entryIds).toEqual(removed.kind.entryIds);
+    // Everything it named was withdrawn, so the chat offers no repair.
+    expect(repairOffer({ canControl: true, closed: false, busy: false, runs: [...view.runs!].reverse(),
+      entries: store.universe(TECHNICAL_SUPPORT_UNIVERSE_ID)!.sessions.get("session-ts-latency-alert")!.activeContext.entries, replaced: new Set() })).toBeNull();
 
     // The session's context goes on without the withdrawn input.
     const session = store.universe(TECHNICAL_SUPPORT_UNIVERSE_ID)!.sessions.get("session-ts-latency-alert")!;
@@ -422,6 +427,24 @@ describe("demo router", () => {
       attachments: [{ kind: "image", mime: "image/png", name: "delivery-latency-p95.png" }],
     });
     expect(atob(store.blobs.get(message.attachments[0]!.blobRef)!.bytesBase64).slice(1, 4)).toBe("PNG");
+  });
+
+  it("seeds a tool result the provider refused, which the chat repairs in place", async () => {
+    const { store, call } = await boot();
+    const path = `/api/ui/universes/${TECHNICAL_SUPPORT_UNIVERSE_ID}/sessions/session-ts-delivery-log`;
+    const view = (await call("GET", path)).json as SessionView;
+    const runs = [...view.runs!].reverse();
+    const result = view.activeContext!.entries!.find((entry) => entry.kind.type === "toolResult")!;
+    expect(runs[0]).toMatchObject({ status: "failed", failure: { kind: "requestRejected", entryIds: [result.id] } });
+    const offer = repairOffer({ canControl: true, closed: false, busy: false, runs, entries: view.activeContext?.entries, replaced: new Set() });
+    expect(offer?.targets).toMatchObject([{ entry: { id: result.id }, reason: "named", toolName: "vfs_read_file" }, { reason: "input" }]);
+
+    const repaired = await call("POST", `${path}/context/replace`, { entries: [{ entryId: result.id, text: "[tool result removed by operator]" }, { entryId: "item_0", text: "x" }] });
+    expect(repaired.json).toMatchObject({ results: [{ entryId: result.id, status: "replaced" }, { entryId: "item_0", status: "absent" }] });
+    const session = store.universe(TECHNICAL_SUPPORT_UNIVERSE_ID)!.sessions.get("session-ts-delivery-log")!;
+    expect(session.activeContext.entries.find((entry) => entry.id === result.id)).toMatchObject({ text: "[tool result removed by operator]", source: result.source });
+    expect(session.events.at(-1)!.kind).toMatchObject({ type: "contextEntriesReplaced", entries: [{ id: result.id }] });
+    expect(replacedSinceFailure(session.events, runs[0]!.id)).toEqual(new Set([result.id]));
   });
 
   it("refuses an image on a text-only model as it arrives, and answers the same message without it", async ({ onTestFinished }) => {

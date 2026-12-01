@@ -2010,7 +2010,15 @@ Item 1 (sign the stored bytes, byte-identical test) is done.
 const LATENCY_CHART_PNG =
   "iVBORw0KGgoAAAANSUhEUgAAAWgAAACgCAIAAACuS2HvAAAELUlEQVR42u3dS04jMRRAUTYDG2NPWR0jxCwrgBFICMQ3KT//7ROdQXfTpJsq143tRKqbl5dngCQ3DgEgHIBwAMIBCAcgHADCAQgHIByAcPxwOp0cXxAO4QCEAxAOQDgA4QCEQzgo5eHuzkEQDuFAOIRDOBAOhAPhYOhwPD09AjMy4wAsVQDhAIRDOLA5KhzCgXAgHAgHwoFwIByAcDi+IBzCAQgHIBzYHEU4EA6EA4RDOIQD4RAO4QCEAxAOQDgA4RAObI4Kh3AgHAgHK4Tj9v78zhETDjgUjs9qaIdwwHPqXEM7hAMSwvHfbxEOuFKNzz90ZIQDksOhHcKBzdGEagiHcEAkHNqxcjjc8psj3sLx35fe0nDhSxe+irvVs+mM4+qcwozDUgUi4dAO4YC0CYVwCAdEoiAcwgGRcGiHcGBzNG0qIRzCgXBE1iDCIRwIR/I8QjiEA+GIhEM7hAPSJhHCIRwQWX0Ih3CgGmfhEA5oEQ7tEA623hwNJEA4hAPhOMfmKY6kcLBpOMJzB+EQDoSjxc4IwsGmb8QKh3BA1opDOIQDb8QKh3BAk3Boh3Cw3eZo5mUvHMKBcFitCAdcC0eR+YJwCAfCYbUiHFB/siAcwoFwWK0IBzSZKQiHcCAcViv7hcMtvzl4t/qC9513F3t3q2eXd1XKzhHMOCxVEA6rFeEA4RAO4WDMlYVwCAfCIRzCAfWXFVYrwoFwCIdwwPcr/PdNp61WhAO6hUM7hINl1ynCIRzCwSjh0A7hwBuxwiEc0OqqFg7hQDhMOoQD65RV8iQcwkHr6Ua9zVHtEA6EQziEA+uUj1/XDod2CAcLbos2C4d2CAfeTzHpEA5UQzuEQzgYNhzaIRyoRrAd8iEczB2OBpuj2iEcrDbdaBwO+RAOsi6YxpfNUOHoeyiEIysczlyvK+RPvXY3eoXjwsExZoYLx8FB7OTV60X7y2aKc2oQjhiO8CAucv52GxCBn7fqIZrrmCtI53B8vXv4V8fvOf6nnO+NPeEsivxoxQ/OvAc5c7RMPfw6zziKNDs1BOGpzZiriS6vkKWebY1X7CIjcKi1eeZ/pm446k16C56DLnuEswy+zGc++L19N0ernr55h1//cEw6JjpOLkZ7sQr8W0l/f6JwrDT8fI5j6PO3xjbb8VoFfljhqJqPGs8pHBWP9ZI78zUmQcIx3fATjvLnb5N38nwAZ9h8NDgjwlHsNLiE6PuRnJbDTziqbKcb7gz+bo5wmKKjIK1HoHDQn81RHzkXDoRDOIQD4UA4EA6EAxAOQDgcXxAO4QCEA5ujCAfCgXAgHAgHCIdwCAcIh3AAwgEIByAcYHNUOIQD4RAO4UA4EA6Eg3nC4eHhMemjWzgAMw4A4QCEAxAOQDgA4QCEA0A4AOEAhAMQDkA4AIQDEA5AOADhAIQDQDiAfK+OEeU0R1VkDgAAAABJRU5ErkJggg==";
 
-const LATENCY_FIRST_ANSWER = `Start with what changed, then with what is slow:
+/// The head of a customer's webhook delivery export, as the file read shows it.
+const DELIVERY_LOG = [
+  `{"deliveryId":"dlv_7Qm2","endpoint":"https://hooks.example.com/nw","status":200,"attempt":1,"at":"2026-08-19T15:03:11Z"}`,
+  `{"deliveryId":"dlv_7Qm3","endpoint":"https://hooks.example.com/nw","status":503,"attempt":1,"at":"2026-08-19T15:03:12Z"}`,
+  `{"deliveryId":"dlv_7Qm3","endpoint":"https://hooks.example.com/nw","status":200,"attempt":2,"at":"2026-08-19T15:04:12Z"}`,
+  "… 118,204 more lines",
+].join("\n");
+
+const LATENCY_FIRST_ANSWER =`Start with what changed, then with what is slow:
 
 1. **Deploys in the window.** A p95 jump that starts within a few minutes of a deploy and does not recover on its own is usually that deploy.
 2. **Queue depth against latency.** If depth rises with latency, deliveries are waiting on workers; if depth is flat, the time is spent inside the delivery itself (signing, the customer's endpoint, DNS).
@@ -2087,6 +2095,27 @@ function seedInteractiveSessions(store: DemoStore, universe: UniverseState): voi
       name: "delivery-latency-p95.png",
     }],
     message: "deepseek-v4-flash accepts text only, so the attached image/png was not sent",
+  });
+
+  // A tool result the provider refuses: the run read a customer's delivery
+  // log, and the request carrying it was rejected. The result stays in
+  // context, so every later message would fail too; the chat offers repair.
+  const deliveryLog = newSession(store, universe, {
+    id: "session-ts-delivery-log",
+    displayName: "Customer delivery log",
+    config: { model: { ...GPT } },
+    createdAtMs: ago(2 * HOUR_MS),
+  });
+  deliveryLog.showsContext = true;
+  appendScriptedRun(store, deliveryLog, {
+    at: ago(2 * HOUR_MS),
+    user: "A customer uploaded their webhook delivery log to /uploads/deliveries-0819.jsonl. Which deliveries failed, and why?",
+    steps: [{ tools: [vfsReadFile("/uploads/deliveries-0819.jsonl", DELIVERY_LOG)] }],
+    failure: {
+      kind: "requestRejected",
+      message: "Invalid 'input[3].output': string too long. Expected a string with maximum length 10485760, but got a string with length 14680064 instead.",
+      aboutLastTools: true,
+    },
   });
 
   const postmortem = newSession(store, universe, {

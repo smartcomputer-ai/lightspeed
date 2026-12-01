@@ -584,7 +584,7 @@ function rejectInput(
   pushEvent(session, { type: "turnGenerationCompleted", runId: run.id, turnId, status: "rejected" }, joins, at);
   pushEvent(session, { type: "turnCompleted", turnId }, joins, at);
   removeEntries(session, entryIds, "inputRejected", joins, at);
-  finishRun(session, run, "failed", at, { kind: "requestRejected", message });
+  finishRun(session, run, "failed", at, { kind: "requestRejected", message, entryIds });
 }
 
 /// Consumes admitted steering as extra turns, then completes the run.
@@ -803,12 +803,22 @@ function expireBlockingInteractions(session: SessionRecord, run: RunView, at: nu
   }
 }
 
+/// Why a demo run failed, with the context entries a rejection is about.
+type DemoFailure = { kind: RunFailureKindView; message: string; entryIds?: string[] };
+
+function failedEvent(runId: string, failure: DemoFailure) {
+  return {
+    type: "runFailed" as const, runId, kind: failure.kind, message: failure.message,
+    ...(failure.entryIds?.length ? { entryIds: failure.entryIds } : {}),
+  };
+}
+
 export function finishRun(
   session: SessionRecord,
   run: RunView,
   status: "completed" | "cancelled" | "failed",
   at = Date.now(),
-  failure: { kind: RunFailureKindView; message: string } = { kind: "internal", message: "demo run failed" },
+  failure: DemoFailure = { kind: "internal", message: "demo run failed" },
 ): void {
   for (const timer of session.timers) clearTimeout(timer);
   session.timers.clear();
@@ -825,12 +835,7 @@ export function finishRun(
     pushEvent(session, { type: "runCancelled", runId: run.id }, joins, at);
   } else {
     run.failure = failure;
-    pushEvent(
-      session,
-      { type: "runFailed", runId: run.id, kind: failure.kind, message: failure.message },
-      joins,
-      at,
-    );
+    pushEvent(session, failedEvent(run.id, failure), joins, at);
   }
   session.view.activity = "idle";
   const next = session.queue.shift();
@@ -1231,8 +1236,9 @@ export interface ScriptedRun {
   by?: string;
   /// Steering admitted after the 1-based step; it lands before the next one.
   steer?: { afterStep: number; text: string };
-  /// The run fails after its last step with this message.
-  failure?: string;
+  /// The run fails after its last step with this message, or as this kind;
+  /// `aboutLastTools` attributes it to the last step's tool results.
+  failure?: string | { kind: RunFailureKindView; message: string; aboutLastTools?: boolean };
 }
 
 function entryChars(entries: ContextEntryView[]): number {
@@ -1410,6 +1416,7 @@ export function appendScriptedRun(store: DemoStore, session: SessionRecord, scri
   };
 
   let turn = 0;
+  let lastToolResults: string[] = [];
   script.steps.forEach((step, index) => {
     const tools = step.tools ?? [];
     if (step.compaction?.mode === "standalone") {
@@ -1467,6 +1474,7 @@ export function appendScriptedRun(store: DemoStore, session: SessionRecord, scri
         results.push(contextToolResult(store.nextId("entry"), call.callId, tool.output, tool.isError ?? false));
       });
       applyEntries(session, results, joins({ toolBatchId: batchId }), clock);
+      lastToolResults = results.map((entry) => entry.id);
       pushEvent(
         session,
         { type: "toolBatchCompleted", runId: run.id, turnId, batchId },
@@ -1520,13 +1528,11 @@ export function appendScriptedRun(store: DemoStore, session: SessionRecord, scri
   clock += 400;
   run.finishedAtMs = clock;
   if (script.failure) {
+    const { aboutLastTools, ...failure } = typeof script.failure === "string"
+      ? { kind: "internal" as const, message: script.failure } : script.failure;
     run.status = "failed";
-    pushEvent(
-      session,
-      { type: "runFailed", runId: run.id, kind: "internal", message: script.failure },
-      runJoins,
-      clock,
-    );
+    run.failure = aboutLastTools ? { ...failure, entryIds: lastToolResults } : failure;
+    pushEvent(session, failedEvent(run.id, run.failure), runJoins, clock);
   } else {
     run.status = "completed";
     completeRunOutput(session, run, clock);
