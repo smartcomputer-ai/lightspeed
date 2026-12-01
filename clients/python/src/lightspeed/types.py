@@ -788,7 +788,7 @@ ContextEntrySourceView: TypeAlias = (
 ContextMessageRoleView: TypeAlias = Literal['user', 'assistant']
 
 
-ContextRemovalReason: TypeAlias = Literal['providerCompacted']
+ContextRemovalReason: TypeAlias = Literal['providerCompacted', 'inputRejected']
 """
 Why entries left the active context.
 """

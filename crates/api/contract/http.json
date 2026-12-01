@@ -34917,6 +34917,11 @@
           "const": "providerCompacted",
           "description": "A compaction the provider ran replaced them.",
           "type": "string"
+        },
+        {
+          "const": "inputRejected",
+          "description": "The provider rejected the request that first carried them, so they were\nnever delivered and were withdrawn. These are entries of user input: a\nrun's own input or a steering message, as each entry's `source` said when\nit was applied. The event's `joins` name the run and the rejected turn,\nand the run ends right after, normally as failed with `requestRejected`.\nThe run record and the event history keep the input; later runs no\nlonger send it.",
+          "type": "string"
         }
       ]
     },

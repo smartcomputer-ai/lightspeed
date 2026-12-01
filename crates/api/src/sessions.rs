@@ -1896,6 +1896,14 @@ pub enum TurnGenerationStatus {
 pub enum ContextRemovalReason {
     /// A compaction the provider ran replaced them.
     ProviderCompacted,
+    /// The provider rejected the request that first carried them, so they were
+    /// never delivered and were withdrawn. These are entries of user input: a
+    /// run's own input or a steering message, as each entry's `source` said when
+    /// it was applied. The event's `joins` name the run and the rejected turn,
+    /// and the run ends right after, normally as failed with `requestRejected`.
+    /// The run record and the event history keep the input; later runs no
+    /// longer send it.
+    InputRejected,
 }
 
 /// What asked for a compaction.

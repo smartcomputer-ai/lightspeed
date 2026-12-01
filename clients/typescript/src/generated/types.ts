@@ -752,7 +752,7 @@ export type ToolCallDisplayGroup =
 /**
  * Why entries left the active context.
  */
-export type ContextRemovalReason = "providerCompacted";
+export type ContextRemovalReason = "providerCompacted" | "inputRejected";
 export type ContextRemoveStatus = "removed" | "absent" | "failed";
 export type ContextReplaceStatus = ("replaced" | "failed") | "unchanged" | "absent";
 /**
