@@ -3,7 +3,7 @@ import type { WorkspaceUpload } from "@lightspeed-ai/platform-shared";
 import type { UploadEntry } from "./workspace-transfers";
 
 export type UploadMessage =
-  | { kind: "progress"; phase: FileUploadPhase; path: string; index: number; bytes: number; fileBytes: number; completedBytes: number }
+  | { kind: "progress"; phase: FileUploadPhase; path: string; index: number; bytes: number; completedBytes: number }
   | { kind: "complete"; entries: WorkspaceUpload["entries"] }
   | { kind: "error"; message: string };
 
@@ -47,10 +47,10 @@ self.onmessage = async ({ data }: MessageEvent<{ universeId: string; entries: Up
       const result = await client.uploadFile(item.file, {
         onProgress(phase, bytes) {
           const now = performance.now();
-          if (phase === lastPhase && now - lastUpdate < 100 && bytes < item.file.size) return;
+          if (phase === lastPhase && (phase === "hashing" || (now - lastUpdate < 100 && bytes < item.file.size))) return;
           lastPhase = phase;
           lastUpdate = now;
-          post({ kind: "progress", phase, path: item.path, index, bytes, fileBytes: item.file.size, completedBytes });
+          post({ kind: "progress", phase, path: item.path, index, bytes, completedBytes });
         },
       });
       entries.push({ kind: "file", path: item.path, blobRef: result.blobRef, sizeBytes: item.file.size,

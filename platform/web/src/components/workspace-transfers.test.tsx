@@ -14,12 +14,13 @@ import {
 } from "./workspace-transfers";
 import { WorkspaceFileTree } from "./workspace-file-tree";
 import { waitForUi } from "@/test/wait-for-ui";
+import { stageWorkspaceFiles } from "@/lib/workspace-transfers";
 
 vi.mock("@/lib/workspace-transfers", async (original) => ({
   ...(await original<typeof import("@/lib/workspace-transfers")>()),
-  stageWorkspaceFiles: async (_universe: string, entries: import("@/lib/workspace-transfers").UploadEntry[]) => entries.map(entry =>
+  stageWorkspaceFiles: vi.fn<typeof stageWorkspaceFiles>(async (_universe, entries) => entries.map(entry =>
     entry.kind === "directory" ? entry : { kind: "file", path: entry.path, sizeBytes: entry.file.size,
-      blobRef: "sha256:" + "a".repeat(64), ...(entry.file.type ? { mediaType: entry.file.type } : {}) }),
+      blobRef: "sha256:" + "a".repeat(64), ...(entry.file.type ? { mediaType: entry.file.type } : {}) })),
 }));
 const mocks = vi.hoisted(() => ({
   api: vi.fn(),
@@ -255,6 +256,48 @@ async function select(files: File[], replacement = false) {
 }
 const writes = () =>
   mocks.api.mock.calls.filter(([method]) => method === "POST");
+
+it("keeps one transfer bar across reads, retries, reused bytes and file boundaries", async () => {
+  const started = deferred<Parameters<typeof stageWorkspaceFiles>[3]>();
+  const staged = deferred<Awaited<ReturnType<typeof stageWorkspaceFiles>>>();
+  const published = deferred<unknown>();
+  vi.mocked(stageWorkspaceFiles).mockImplementationOnce(async (_id, _entries, _signal, report) => {
+    started.resolve(report);
+    return staged.promise;
+  });
+  mocks.api.mockImplementation(async method => method === "POST" ? published.promise : tree());
+  await render();
+  const files = [new File(["abcd"], "first.dmg"), new File(["efgh"], "second.dmg")];
+  await select(files);
+  const report = await started.promise;
+  const panel = await waitForUi(() => {
+    const panel = container.querySelector('[aria-label="Workspace upload"]');
+    expect(panel).not.toBeNull();
+    return panel!;
+  });
+  const update = async (index: number, phase: "hashing" | "uploading" | "composing", bytes: number, expected: number) => {
+    await act(() => report({
+      kind: "progress", index, path: files[index - 1]!.name, phase, bytes, completedBytes: (index - 1) * 4,
+    }));
+    const bar = panel.querySelector("progress")!;
+    expect([bar.value, bar.max]).toEqual([expected, 8]);
+    expect(panel.textContent).toContain(`File ${index} of 2`);
+    expect(panel.textContent).toContain(`${expected} bytes of 8 bytes`);
+  };
+  await update(1, "hashing", 4, 0);
+  await update(1, "uploading", 3, 3);
+  await update(1, "uploading", 0, 3); // The server asked for this part again.
+  await update(1, "composing", 4, 4);
+  await update(2, "hashing", 4, 4);
+  await update(2, "composing", 4, 8); // The second file already exists in storage.
+  expect(panel.querySelector('[role="status"]')?.textContent).toBe("Assembling file");
+  expect(panel.textContent).not.toContain("·");
+  await act(() => staged.resolve([]));
+  expect(panel.textContent).toContain("Publishing workspace");
+  expect(panel.querySelector("progress")).toBeNull();
+  await act(() => published.resolve(tree()));
+  expect(container.contains(panel)).toBe(false);
+});
 
 async function drag(type: string, target: Element, types = ["Files"]) {
   const event = new Event(type, { bubbles: true, cancelable: true });

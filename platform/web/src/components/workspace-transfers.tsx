@@ -161,7 +161,13 @@ export function WorkspaceTransfers({
   const activeUpload = useRef<AbortController | null>(null);
   const [uploadPanel, setUploadPanel] = useState(false);
   const [publishing, setPublishing] = useState(false);
-  const [fraction, setFraction] = useState<number | undefined>();
+  const [fileProgress, setFileProgress] = useState<{
+    path: string;
+    index: number;
+    count: number;
+    transferred: number;
+    total: number;
+  } | null>(null);
   const [confirmation, setConfirmation] = useState("");
   useEffect(() => () => activeUpload.current?.abort(), [universeId, workspaceId]);
   useEffect(() => {
@@ -218,7 +224,7 @@ export function WorkspaceTransfers({
     activeUpload.current = controller;
     const timer = setTimeout(() => setUploadPanel(true), 300);
     setPublishing(false);
-    setFraction(undefined);
+    setFileProgress(null);
     setConfirmation("");
     setProgress("Preparing upload…");
     setError(null);
@@ -244,19 +250,20 @@ export function WorkspaceTransfers({
       setReview(null);
       const files = entries.filter(item => item.kind === "file");
       const total = files.reduce((sum, item) => sum + item.file.size, 0);
+      let transferred = 0;
       const staged = import.meta.env.MODE === "demo"
         ? (await uploadPayload(entries, "", revision, approvedRevision !== undefined,
           done => setProgress(`Preparing ${done} of ${entries.length}…`), uploadLimits, controller.signal)).entries
         : await stageWorkspaceFiles(universeId, entries, controller.signal, event => {
-          const phase = { hashing: "Reading", uploading: "Sending", composing: "Assembling" }[event.phase];
-          const transferred = event.completedBytes + (event.phase === "hashing" ? 0 : event.bytes);
-          setFraction(event.phase === "composing" ? undefined : event.phase === "hashing"
-            ? event.bytes / Math.max(1, event.fileBytes) : transferred / Math.max(1, total));
-          setProgress(`${phase} ${event.path} · file ${event.index} of ${files.length} · ${formatUploadBytes(transferred)} of ${formatUploadBytes(total)} sent`);
+          // Hashing reads local bytes. A retried part can report the same bytes again.
+          const fileBytes = event.phase === "hashing" ? 0 : event.bytes;
+          transferred = Math.max(transferred, event.completedBytes + fileBytes);
+          setFileProgress({ path: event.path, index: event.index, count: files.length, transferred, total });
+          setProgress({ hashing: "Reading file", uploading: "Uploading file", composing: "Assembling file" }[event.phase]);
         });
       controller.signal.throwIfAborted();
       setPublishing(true);
-      setFraction(undefined);
+      setFileProgress(null);
       setProgress("Publishing workspace…");
       attempted = true;
       await api("POST", `${baseUrl}/upload`, { entries: staged, expectedRevision: revision, replace: approvedRevision !== undefined });
@@ -733,8 +740,23 @@ export function WorkspaceTransfers({
             <span className="truncate text-sm font-medium">Upload to /{target.current}</span>
             {!publishing && <Button size="sm" variant="ghost" onClick={() => activeUpload.current?.abort()}>Cancel</Button>}
           </div>
-          <p className="break-words text-xs text-muted-foreground" role="status">{progress}</p>
-          <progress aria-label="Upload progress" className="h-1.5 w-full" max={1} value={fraction} />
+          {fileProgress && (
+            <div className="flex items-baseline justify-between gap-3">
+              <span className="min-w-0 text-sm [overflow-wrap:anywhere]">{fileProgress.path}</span>
+              {fileProgress.count > 1 && (
+                <span className="shrink-0 text-xs text-muted-foreground">File {fileProgress.index} of {fileProgress.count}</span>
+              )}
+            </div>
+          )}
+          {fileProgress && fileProgress.total > 0 && (
+            <progress aria-label="Upload progress" className="h-1.5 w-full" max={fileProgress.total} value={fileProgress.transferred} />
+          )}
+          <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-xs text-muted-foreground">
+            <span role="status">{progress}</span>
+            {fileProgress && fileProgress.total > 0 && (
+              <span className="tabular-nums">{formatUploadBytes(fileProgress.transferred)} of {formatUploadBytes(fileProgress.total)}</span>
+            )}
+          </div>
         </section>}
         {confirmation && <div role="status" className="absolute bottom-3 right-3 z-20 rounded-lg border bg-popover px-3 py-2 text-sm shadow-md">{confirmation}</div>}
         {dragTarget !== null && (
