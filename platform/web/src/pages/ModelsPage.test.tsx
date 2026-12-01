@@ -226,3 +226,23 @@ it("configures speech separately from the agent default and clears only speech",
   expect(defaults).toMatchObject({ revision: 9, agentRun: { model: "gpt-6-sol" }, speechToText: null });
   expect(mocks.api.mock.calls.filter(([method]) => method === "PUT").map(([, , body]) => body.slot)).toEqual(["speechToText", "speechToText"]);
 });
+
+it("warns on a provider's details that a header credential has no value", async () => {
+  const gateway = {
+    providerId: "gateway", credentialId: "model:gateway", usableForModels: true, providerKind: "modelEndpoint", displayName: "Gateway",
+    config: { type: "modelEndpoint", endpoint: { baseUrl: "https://gateway.example/v1", apiKinds: ["openai:completions"], headers: { "x-tenant-key": { type: "credential", grantId: "tracker" } } } },
+    hasCredential: true, status: "active", createdAtMs: 1, updatedAtMs: 1,
+  };
+  const tracker = { grantId: "tracker", providerId: "static", providerKind: "staticToken", displayName: "Gateway tenant key", status: "active", exposure: "brokered", hasAccessToken: false };
+  const implementation = mocks.api.getMockImplementation()!;
+  mocks.api.mockImplementation(async (method, path, body) => {
+    if (path.endsWith("/secrets")) return { providers: [gateway], grants: [tracker] };
+    return implementation(method, path, body);
+  });
+  await show();
+  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Details for Gateway"]')!.click());
+  await settleQueries(client);
+  const note = document.body.querySelector('[role="dialog"] [data-slot="info-box"][data-tone="warning"]')!;
+  expect(note.textContent).toBe("Credential Gateway tenant key has no value yet. Set it under Credentials");
+  expect(note.querySelector("a")?.getAttribute("href")).toBe("/u/test/credentials");
+});

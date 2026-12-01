@@ -3,6 +3,7 @@ import type { SecretGrant, SecretProvider, SecretsInventory } from "@/api";
 import {
   brokeredCredentialNote,
   environmentCredentialAvailable,
+  environmentCredentialNeedingValue,
   environmentCredentialOptions,
   environmentCredentialSourceFromValue,
   environmentCredentialSourceValue,
@@ -10,7 +11,7 @@ import {
 
 function grant(
   grantId: string,
-  overrides: Partial<Pick<SecretGrant, "exposure" | "status" | "providerId">> = {},
+  overrides: Partial<Pick<SecretGrant, "exposure" | "status" | "providerId" | "hasAccessToken">> = {},
 ): SecretGrant {
   return {
     grantId,
@@ -47,6 +48,20 @@ const inventory = (
 ): SecretsInventory => ({ grants, providers });
 
 describe("environment credential sources", () => {
+  it("marks a credential without a value in the picker and on an assignment", () => {
+    const secrets = inventory([
+      grant("deploy-key", { providerId: "static", hasAccessToken: false }),
+      grant("release-token"),
+    ]);
+    expect(environmentCredentialOptions(secrets).map((option) => option.label)).toEqual([
+      "deploy-key · Access credential (no value yet)",
+      "release-token · Environment secret",
+    ]);
+    expect(environmentCredentialNeedingValue({ type: "authGrant", grantId: "deploy-key" }, secrets)?.grantId).toBe("deploy-key");
+    expect(environmentCredentialNeedingValue({ type: "authGrant", grantId: "release-token" }, secrets)).toBeUndefined();
+    expect(environmentCredentialNeedingValue({ type: "authProviderCredential", providerId: "model:openai" }, secrets)).toBeUndefined();
+  });
+
   it("offers only active retrievable credentials", () => {
     const options = environmentCredentialOptions(
       inventory([

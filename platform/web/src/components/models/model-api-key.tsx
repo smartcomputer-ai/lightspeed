@@ -32,6 +32,9 @@ import {
   type RequestHeaderRow,
 } from "@/lib/request-headers";
 import { providerEndpoint } from "./use-model-providers";
+import { MissingCredentialValueNotes } from "@/components/credential-value-note";
+import { referencedCredentialsNeedingValue } from "@/lib/credential-value";
+import { useSecretsInventory } from "@/lib/environment-credentials";
 
 export type ModelKeyProvider = "openai" | "anthropic";
 
@@ -286,7 +289,7 @@ export function ModelApiKeyDetails({
         </span>
         . Not injected into environments.
       </p>
-      {endpoint && <EndpointSummary endpoint={endpoint} />}
+      {endpoint && <EndpointSummary universeId={universeId} endpoint={endpoint} />}
       <ProviderModelList
         universeId={universeId}
         providerId={provider.providerId}
@@ -585,7 +588,7 @@ export function OpenAiCompatibleDetails({
     );
   return (
     <div className="grid gap-4">
-      {endpoint && <EndpointSummary endpoint={endpoint} />}
+      {endpoint && <EndpointSummary universeId={universeId} endpoint={endpoint} />}
       <ProviderModelList
         universeId={universeId}
         providerId={provider.providerId}
@@ -813,7 +816,24 @@ function formatApiKind(apiKind: string): string {
   return apiKind;
 }
 
-function EndpointSummary({ endpoint }: { endpoint: ModelEndpointConfig }) {
+function EndpointSummary({ universeId, endpoint }: { universeId: string; endpoint: ModelEndpointConfig }) {
+  return (
+    <>
+      <EndpointHeaderCredentialNotes universeId={universeId} endpoint={endpoint} />
+      <EndpointDetails endpoint={endpoint} />
+    </>
+  );
+}
+
+/// Header credentials still waiting for a value. The credential list is the
+/// one the Models page already holds.
+function EndpointHeaderCredentialNotes({ universeId, endpoint }: { universeId: string; endpoint: ModelEndpointConfig }) {
+  const ids = Object.values(endpoint.headers ?? {}).map((header) => header.type === "credential" ? header.grantId : null);
+  const secrets = useSecretsInventory(universeId, ids.some(Boolean));
+  return <MissingCredentialValueNotes universeId={universeId} grants={referencedCredentialsNeedingValue(ids, secrets.data?.grants ?? [])} />;
+}
+
+function EndpointDetails({ endpoint }: { endpoint: ModelEndpointConfig }) {
   return (
     <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm">
       <dt className="text-muted-foreground">Base URL</dt>
