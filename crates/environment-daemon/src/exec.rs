@@ -19,7 +19,7 @@ pub(crate) mod log;
 pub(crate) mod outcome;
 pub(crate) mod spawn_record;
 #[cfg(windows)]
-mod windows;
+pub(crate) mod windows;
 #[cfg(all(test, windows))]
 mod windows_tests;
 

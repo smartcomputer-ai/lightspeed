@@ -231,22 +231,22 @@ pub async fn handle_request(
         JobStart::NAME => answer::<JobStart, _, _>(params, |p| jobs.start(ctx, p)).await,
         JobRead::NAME => answer::<JobRead, _, _>(params, |p| jobs.read(ctx, p)).await,
         JobCancel::NAME => answer::<JobCancel, _, _>(params, |p| jobs.cancel(ctx, p)).await,
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         manifest::ServerStart::NAME => {
             let servers = runtime.servers()?;
             answer::<manifest::ServerStart, _, _>(params, |p| servers.start(ctx, p)).await
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         manifest::ServerSend::NAME => {
             let servers = runtime.servers()?;
             answer::<manifest::ServerSend, _, _>(params, |p| servers.send(ctx, p)).await
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         manifest::ServerRead::NAME => {
             let servers = runtime.servers()?;
             answer::<manifest::ServerRead, _, _>(params, |p| servers.read(ctx, p)).await
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         manifest::ServerStop::NAME => {
             let servers = runtime.servers()?;
             answer::<manifest::ServerStop, _, _>(params, |p| servers.stop(ctx, p)).await

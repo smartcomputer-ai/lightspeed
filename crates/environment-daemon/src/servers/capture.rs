@@ -3,16 +3,16 @@
 use std::{io, time::Duration};
 
 use environment_protocol::{bytes::ByteChunk, data::server::ServerMessage, error::ProtocolError};
-use tokio::{
-    io::{AsyncRead, AsyncReadExt},
-    process::{ChildStderr, ChildStdout},
-};
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::process_group::OUTPUT_DRAIN_GRACE;
 use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
 
-use super::{Instance, Manager};
+use super::{
+    Instance, Manager,
+    launch::{Stderr, Stdout},
+};
 
 /// How often a full timed-release journal is offered its held line again.
 const TIMED_RELEASE_POLL: Duration = Duration::from_secs(1);
@@ -62,7 +62,7 @@ impl<T: AsyncRead + Unpin> Pipe<T> {
 }
 
 pub(super) async fn stdout(
-    stdout: ChildStdout,
+    stdout: Stdout,
     manager: &Manager,
     live: &Instance,
 ) -> Result<(), ProtocolError> {
@@ -116,7 +116,7 @@ pub(super) async fn stdout(
 }
 
 pub(super) async fn stderr(
-    stderr: ChildStderr,
+    stderr: Stderr,
     manager: &Manager,
     live: &Instance,
 ) -> Result<(), ProtocolError> {

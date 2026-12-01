@@ -10,7 +10,7 @@ mod process_group;
 mod redaction;
 pub mod registration;
 pub mod server;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod servers;
 mod state_db;
 pub mod upgrade;
@@ -37,7 +37,7 @@ use environment_protocol::{
             ScanCeilings, SearchCeilings, TransferCeilings,
         },
         idle::GetIdleResponse,
-        platform::{InterruptCapabilities, PlatformFacts, ProcessTree, TerminationMode},
+        platform::{InterruptCapabilities, PlatformFacts},
     },
     error::{Capability, ProtocolError},
     handshake::{ImplementationInfo, Plane},
@@ -77,7 +77,7 @@ struct RuntimeInner {
     filesystem: LocalFileSystem,
     processes: ProcessManager,
     jobs: JobManager,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     servers: Option<servers::ServerManager>,
     next_connection_id: AtomicU64,
     activity: Arc<ActivityClock>,
@@ -158,7 +158,7 @@ impl DaemonRuntime {
             Confinement::protecting(config.fs_root.clone(), config.state_dir.clone(), protected)
                 .map_err(|error| anyhow::anyhow!("filesystem confinement: {error}"))?,
         );
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let (servers, capabilities, limits) = {
             let mut capabilities = capabilities;
             let mut limits = limits;
@@ -170,6 +170,7 @@ impl DaemonRuntime {
                         state_dir: config.state_dir.clone(),
                         confinement: confinement.clone(),
                         scrubbed_env: config.scrubbed_env.clone(),
+                        #[cfg(not(windows))]
                         instance_id: instance_id.clone(),
                         limits: settings.limits.clone(),
                         max_wait_ms: limits.max_wait_ms,
@@ -184,13 +185,13 @@ impl DaemonRuntime {
             };
             (manager, capabilities, limits)
         };
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         anyhow::ensure!(
             !config
                 .state_dir
-                .join(config::servers::FILE_NAME)
+                .join(config::SERVER_CONFIG_FILE_NAME)
                 .try_exists()?,
-            "configured server supervision requires Linux or macOS"
+            "configured server supervision requires Linux, macOS, or Windows"
         );
         let filesystem = LocalFileSystem::new(FilesystemConfig {
             confinement: confinement.clone(),
@@ -234,7 +235,7 @@ impl DaemonRuntime {
                 filesystem,
                 processes,
                 jobs,
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 servers,
                 next_connection_id: AtomicU64::new(1),
                 activity,
@@ -259,13 +260,13 @@ impl DaemonRuntime {
     pub async fn idle_report(&self) -> GetIdleResponse {
         let running_process_count = self.inner.processes.running_count().await;
         let running_job_count = self.inner.jobs.running_count().await;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let running_server_count = self
             .inner
             .servers
             .as_ref()
             .map_or(0, servers::ServerManager::running_count);
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         let running_server_count = 0;
         let leftover_process_group_count = self.inner.processes.leftover_group_count();
         let working = running_process_count > 0
@@ -366,7 +367,7 @@ impl DaemonRuntime {
         &self.inner.jobs
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     fn servers(&self) -> Result<&servers::ServerManager, ProtocolError> {
         self.inner.servers.as_ref().ok_or_else(|| {
             ProtocolError::capability_unavailable(
@@ -376,9 +377,9 @@ impl DaemonRuntime {
         })
     }
 
-    /// Stop every supervised server gracefully before the daemon exits.
+    /// Stop every supervised server before the daemon exits.
     pub(crate) async fn shutdown_servers(&self) {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if let Some(manager) = &self.inner.servers {
             manager.shutdown_and_wait().await;
         }
@@ -392,16 +393,8 @@ fn data_capabilities(config: &DaemonConfig) -> DataCapabilities {
     if !cfg!(any(unix, windows)) {
         return DataCapabilities::default();
     }
-    let tree = if cfg!(windows) {
-        ProcessTree::WindowsJobObject
-    } else {
-        ProcessTree::PosixProcessGroup
-    };
-    let termination = if cfg!(windows) {
-        TerminationMode::ImmediateKill
-    } else {
-        TerminationMode::GracefulThenKill
-    };
+    let tree = process_group::TREE;
+    let termination = process_group::TERMINATION;
     DataCapabilities {
         filesystem: Some(FilesystemCapabilities {
             write: !config.read_only_fs,

@@ -54,11 +54,23 @@ pub struct Daemon {
 
 impl Daemon {
     pub async fn start(read_only: bool) -> Self {
+        Self::start_with_servers(read_only, None).await
+    }
+
+    pub async fn start_with_servers(read_only: bool, servers: Option<serde_json::Value>) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let base = PathBuf::from(wire(&temp.path().canonicalize().unwrap()).to_native());
         let root = base.join("workspace ü 空");
         std::fs::create_dir(&root).unwrap();
         let state = base.join("state");
+        if let Some(servers) = servers {
+            std::fs::create_dir(&state).unwrap();
+            std::fs::write(
+                state.join("servers.json"),
+                serde_json::to_vec(&servers).unwrap(),
+            )
+            .unwrap();
+        }
         let log = base.join("envd.log");
         let (child, endpoint, client) = Self::launch(&root, &state, &log, read_only).await;
         Self {

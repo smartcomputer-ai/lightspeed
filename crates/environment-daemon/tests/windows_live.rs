@@ -2,6 +2,8 @@
 //! Run with the MSVC/Rust environment loaded and PowerShell 7 plus Git for
 //! Windows installed: cargo test -p environment-daemon --test windows_live -- --ignored
 #![cfg(windows)]
+#[path = "windows_live/servers.rs"]
+mod servers;
 #[path = "windows_live/support.rs"]
 mod support;
 #[path = "windows_live/transfers.rs"]
@@ -21,7 +23,7 @@ async fn packaged_release_smoke() {
     let executable = std::env::var_os("LIGHTSPEED_TEST_ENVD_BINARY")
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_lightspeed-envd").into());
     assert!(std::path::Path::new(&executable).is_absolute());
-    let daemon = Daemon::start(false).await;
+    let mut daemon = Daemon::start_with_servers(false, Some(servers::catalog())).await;
     let content = "release smoke ü 空".as_bytes();
     daemon
         .client
@@ -64,6 +66,7 @@ async fn packaged_release_smoke() {
     assert!(String::from_utf8(output).unwrap().contains("release-smoke"));
     assert_eq!(result.exit, Some(ExitStatus::Code { code: 7 }));
     assert!(result.error.is_none());
+    servers::round_trip(&mut daemon).await;
 }
 
 #[tokio::test(flavor = "current_thread")]

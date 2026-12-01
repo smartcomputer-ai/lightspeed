@@ -15,9 +15,9 @@ use environment_protocol::{
     routes::{CanonicalOrigin, canonical_origin, gateway_stream_url},
 };
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) mod servers;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) use servers::ServerLaunch;
 
 /// Listener address when the daemon is not registering outbound.
@@ -42,6 +42,7 @@ pub(crate) const AUTO_UPGRADE_ATTEMPTED_ENV: &str = "LIGHTSPEED_ENVD_AUTO_UPGRAD
 /// Name below the execution account's local application data on Windows, or
 /// `$XDG_STATE_HOME` (else `$HOME/.local/state`) on Unix.
 pub const STATE_DIR_NAME: &str = "lightspeed-envd";
+pub(crate) const SERVER_CONFIG_FILE_NAME: &str = "servers.json";
 
 #[derive(Parser, Debug)]
 #[command(
