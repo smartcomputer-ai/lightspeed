@@ -1117,3 +1117,24 @@ it("names the members who sent messages in the shared CI investigation", async (
     { id: "user-ada", name: "Ada Demo", kind: "user" },
   ] });
 });
+
+it("lets an operator set the value of a credential declared without one", async () => {
+  const { call } = await boot();
+  const base = `/api/ui/universes/${TECHNICAL_SUPPORT_UNIVERSE_ID}`;
+  const tokenOf = async () => ((await call("GET", `${base}/secrets`)).json as { grants: { grantId: string; status: string; hasAccessToken: boolean }[] })
+    .grants.find((grant) => grant.grantId === "issue-tracker-token");
+  expect(await tokenOf()).toMatchObject({ status: "active", hasAccessToken: false });
+  const pickable = (await call("GET", `${base}/credential-grants`)).json as { grantId: string; hasAccessToken?: boolean }[];
+  expect(pickable.find((grant) => grant.grantId === "issue-tracker-token")).toMatchObject({ hasAccessToken: false });
+  const servers = (await call("GET", `${base}/mcp-servers`)).json as McpServer[];
+  expect(servers.find((server) => server.serverId === "issue-tracker")?.headers)
+    .toEqual({ "x-api-key": { type: "credential", grantId: "issue-tracker-token" } });
+
+  const discover = `${base}/mcp-servers/issue-tracker/tools/discover`;
+  expect((await call("POST", discover, {})).json).toMatchObject({ status: "failure", code: "credentialAbsent" });
+  const set = await call("POST", `${base}/secrets/grants/issue-tracker-token/replace`, { value: "tracker-secret" });
+  expect(set.status).toBe(200);
+  expect(set.json).toMatchObject({ grantId: "issue-tracker-token", hasAccessToken: true });
+  expect(await tokenOf()).toMatchObject({ status: "active", hasAccessToken: true });
+  expect((await call("POST", discover, {})).json).toMatchObject({ status: "success" });
+});

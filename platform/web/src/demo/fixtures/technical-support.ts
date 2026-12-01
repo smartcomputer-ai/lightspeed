@@ -74,7 +74,7 @@ const PROFILE = {
 } as const;
 const WORKSPACE = { kb: "developer-kb", postmortems: "postmortems" } as const;
 const ENV_SUPPORT_TOOLS = "env-support-tools";
-const MCP = { zendesk: "zendesk", statuspage: "statuspage", github: "github", pagerduty: "pagerduty" } as const;
+const MCP = { zendesk: "zendesk", statuspage: "statuspage", github: "github", pagerduty: "pagerduty", issueTracker: "issue-tracker" } as const;
 const GRANT = {
   zendesk: "grant-zendesk-oauth",
   statuspage: "grant-statuspage-token",
@@ -82,6 +82,7 @@ const GRANT = {
   github: "grant-github-app",
   pagerdutySigning: "grant-pagerduty-signing",
   pagerdutyApi: "grant-pagerduty-api",
+  issueTracker: "issue-tracker-token",
 } as const;
 const BOT = { helpdesk: "helpdesk", escalations: "escalations", statusWatch: "status-watch", oncall: "oncall" } as const;
 const STATUS_PAGE_URL = "https://status.northwind.dev";
@@ -763,6 +764,20 @@ function seedIntegrations(universe: UniverseState): void {
       createdAtMs: ago(29 * DAY_MS),
       updatedAtMs: ago(29 * DAY_MS),
     }),
+    // Declared in a configuration document together with its credential,
+    // whose value someone still has to set under Credentials.
+    mcpServer({
+      serverId: MCP.issueTracker,
+      displayName: "Issue tracker",
+      serverUrl: "https://tracker.northwind.dev/mcp",
+      description: "Bugs and feature requests filed against the Northwind API.",
+      execution: "runtime",
+      authPolicy: { type: "none" },
+      headers: { "x-api-key": { type: "credential", grantId: GRANT.issueTracker } },
+      status: "active",
+      createdAtMs: ago(1 * DAY_MS),
+      updatedAtMs: ago(1 * DAY_MS),
+    }),
   ]) {
     universe.mcpServers.set(server.serverId, server);
   }
@@ -894,6 +909,27 @@ function seedIntegrations(universe: UniverseState): void {
       metadata: { note: "Rejected by PagerDuty since 2026-08-24 (token rotated there); re-enter the API token." },
       createdAtMs: ago(29 * DAY_MS),
       updatedAtMs: ago(4 * DAY_MS),
+    },
+    {
+      // Declared without its value: referenced by the issue tracker's
+      // request header, unusable until someone sets the token.
+      grantId: GRANT.issueTracker,
+      providerId: "static",
+      providerKind: "staticToken",
+      displayName: "Issue tracker token",
+      subjectHint: null,
+      status: "active",
+      exposure: "brokered",
+      createdBy: { kind: "actor", id: "user-ada" },
+      scopes: [],
+      hasAccessToken: false,
+      hasRefreshToken: false,
+      expiresAtMs: null,
+      lastLeasedAtMs: null,
+      leaseCount: 0,
+      metadata: {},
+      createdAtMs: ago(1 * DAY_MS),
+      updatedAtMs: ago(1 * DAY_MS),
     },
   ];
   universe.secrets = {
