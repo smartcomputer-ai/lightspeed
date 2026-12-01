@@ -913,7 +913,9 @@ async fn materialize_messages_tracked(
 ) -> LlmAdapterResult<(Vec<am::MessageParam>, RequestPositions)> {
     let mut messages: Vec<am::MessageParam> = Vec::new();
     let mut positions = RequestPositions::with_capacity(entries.len());
-    let mut media = crate::media::RequestMedia::prepare(blobs, entries).await?;
+    let mut media =
+        crate::media::RequestMedia::prepare(blobs, entries, crate::media::MediaRoute::Native)
+            .await?;
     for entry in entries {
         if is_raw_input_message(entry) {
             let (role, blocks) = materialize_input_message(blobs, entry).await?;

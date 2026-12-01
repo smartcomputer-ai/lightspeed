@@ -609,7 +609,9 @@ async fn materialize_input_items_tracked(
 ) -> LlmAdapterResult<(Vec<oai::ResponseInputItem>, RequestPositions)> {
     let mut input: Vec<oai::ResponseInputItem> = Vec::with_capacity(entries.len());
     let mut positions = RequestPositions::with_capacity(entries.len());
-    let mut media = crate::media::RequestMedia::prepare(blobs, entries).await?;
+    let mut media =
+        crate::media::RequestMedia::prepare(blobs, entries, crate::media::MediaRoute::Native)
+            .await?;
     let mut custom_calls = BTreeSet::new();
     for item in entries {
         let mut next = materialize_input_item(blobs, item, &mut media).await?;

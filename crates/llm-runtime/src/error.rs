@@ -31,6 +31,17 @@ pub enum LlmAdapterError {
     #[error("invalid provider request: {message}")]
     InvalidProviderRequest { message: String },
 
+    /// Input the current run brought that the request's route cannot carry,
+    /// decided here before any provider call. Resending fails the same way,
+    /// so it ends the run like a provider's own rejection. `message` is what
+    /// the user reads as the run failure, word for word; `entry_ids` are the
+    /// context entries it is about.
+    #[error("{message}")]
+    InputRejected {
+        entry_ids: Vec<ContextEntryId>,
+        message: String,
+    },
+
     /// A response the provider sent that could not be read, such as a tool
     /// name or call id outside the harness grammar. The generation was already
     /// served, so an adapter ends it as a failed result with its usage intact.

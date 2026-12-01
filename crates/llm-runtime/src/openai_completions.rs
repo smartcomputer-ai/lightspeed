@@ -13,9 +13,10 @@ use harness::{
     CompactionPolicy, ContextCompactionRequest, ContextCompactionResult, ContextCompactionStatus,
     ContextCompactionTask, ContextEntry, ContextEntryInput, ContextEntryKind, ContextEntrySource,
     ContextMessageRole, LlmFinish, LlmGenerationFacts, LlmGenerationRequest, LlmGenerationResult,
-    LlmGenerationStatus, LlmRequest, LlmUsage, OPENAI_COMPLETIONS_COMPACTION_PROVIDER_KIND,
-    ObservedToolCall, ProviderApiKind, RemoteMcpExecution, RemoteMcpExposure, TokenEstimate,
-    TokenEstimateQuality, ToolCallId, ToolKind, ToolName, storage::BlobStore,
+    LlmGenerationStatus, LlmRequest, LlmUsage, ModelSelection,
+    OPENAI_COMPLETIONS_COMPACTION_PROVIDER_KIND, ObservedToolCall, ProviderApiKind,
+    RemoteMcpExecution, RemoteMcpExposure, RunId, TokenEstimate, TokenEstimateQuality, ToolCallId,
+    ToolKind, ToolName, storage::BlobStore,
 };
 use llm_clients::{ApiResponse, openai::completions as oai_c};
 use serde_json::{Value, json};
@@ -27,11 +28,13 @@ use crate::{
     error::{LlmAdapterError, LlmAdapterResult},
     executor::{LlmCompactionAdapter, LlmGenerationAdapter},
     mcp::{McpInventoryResolver, UnconfiguredMcpInventoryResolver, injected_runtime_tools},
+    media::{MediaRoute, MediaTreatment},
     params::{openai_completions_params, validate_openai_reasoning_effort},
     provider_keys::{ModelProviderResolver, NoStoredModelProviders, resolve_model_provider},
     result::{
         LlmGenerationExecution, RequestPositions, debug_dump_request, fail_on_invalid_response,
-        log_request_rejection, partial_output_entries, store_debug_dumps, truncation_failure_text,
+        log_input_rejection, log_request_rejection, partial_output_entries, store_debug_dumps,
+        truncation_failure_text,
     },
 };
 
@@ -79,6 +82,24 @@ impl CompletionDialect {
 
     fn uses_max_completion_tokens(self) -> bool {
         matches!(self, Self::OpenAi | Self::OpenRouter)
+    }
+
+    /// How this route takes images and PDFs, for a request generated for
+    /// `current_run` (`None` when the request belongs to no run).
+    ///
+    /// This is the one place that knows a Chat Completions route to be
+    /// text-only: DeepSeek's API takes text content on every model. A route is
+    /// named here only when that is certain. On every other route the
+    /// provider judges what its model reads, since an OpenAI-compatible
+    /// endpoint says nothing about the models behind it.
+    fn media_route(self, model: &ModelSelection, current_run: Option<RunId>) -> MediaRoute<'_> {
+        match self {
+            Self::DeepSeek => MediaRoute::TextOnly {
+                model: &model.model,
+                current_run,
+            },
+            Self::OpenAi | Self::OpenRouter | Self::Compatible => MediaRoute::Native,
+        }
     }
 }
 
@@ -151,11 +172,13 @@ impl OpenAiCompletionsLlmAdapter {
 
     /// Enable or disable storing raw provider request/response dumps.
     async fn log_rejection(&self, request: &LlmGenerationRequest, message: &str) {
-        let dialect = CompletionDialect::for_provider(&request.request.model.provider_id);
+        let model = &request.request.model;
+        let dialect = CompletionDialect::for_provider(&model.provider_id);
         match materialize_messages_tracked(
             self.blobs.as_ref(),
             &request.request.context.entries,
             dialect,
+            dialect.media_route(model, Some(request.run_id)),
         )
         .await
         {
@@ -229,8 +252,10 @@ impl LlmGenerationAdapter for OpenAiCompletionsLlmAdapter {
             &mcp,
             &request.request,
             &mut catalog,
+            Some(request.run_id),
         )
-        .await?;
+        .await
+        .inspect_err(|error| log_input_rejection(&request, error))?;
         let notice = mcp
             .notice(self.blobs.as_ref(), &request.request.context)
             .await?;
@@ -340,6 +365,8 @@ impl LlmCompactionAdapter for OpenAiCompletionsLlmAdapter {
     }
 }
 
+/// The provider request for `request` outside any run. With no current run,
+/// a text-only route has nothing to refuse and omits all media.
 pub async fn materialize_create_request(
     blobs: &dyn BlobStore,
     request: &LlmRequest,
@@ -354,14 +381,17 @@ async fn materialize_create_request_with_inventory(
     request: &LlmRequest,
 ) -> LlmAdapterResult<oai_c::CreateCompletionRequest> {
     let mut catalog = crate::tool_catalog::ToolCatalog::resolve_for_request(blobs, request).await?;
-    materialize_request_with_catalog(blobs, inventory, request, &mut catalog).await
+    materialize_request_with_catalog(blobs, inventory, request, &mut catalog, None).await
 }
 
+/// `current_run` is the run the request is generated for, which decides what
+/// a text-only route refuses, see [`MediaRoute`].
 async fn materialize_request_with_catalog(
     blobs: &dyn BlobStore,
     inventory: &dyn McpInventoryResolver,
     request: &LlmRequest,
     catalog: &mut crate::tool_catalog::ToolCatalog,
+    current_run: Option<RunId>,
 ) -> LlmAdapterResult<oai_c::CreateCompletionRequest> {
     if matches!(
         request.compaction,
@@ -373,8 +403,10 @@ async fn materialize_request_with_catalog(
     }
 
     let dialect = CompletionDialect::for_provider(&request.model.provider_id);
+    let media_route = dialect.media_route(&request.model, current_run);
     let params = openai_completions_params(request.params.as_ref())?;
     validate_dialect_capabilities(request, &params, dialect)?;
+    media_route.reject_current_run_media(&request.context.entries)?;
     let mut extra = params.extra;
     let service_tier = crate::params::take_openai_service_tier(&mut extra, params.service_tier)?
         .or(crate::params::openai_processing_service_tier(
@@ -398,7 +430,8 @@ async fn materialize_request_with_catalog(
 
     Ok(oai_c::CreateCompletionRequest {
         model: request.model.model.clone(),
-        messages: materialize_messages(blobs, &request.context.entries, dialect).await?,
+        messages: materialize_messages(blobs, &request.context.entries, dialect, media_route)
+            .await?,
         tools,
         tool_choice: materialize_tool_choice(
             catalog.tool_choice(request.tool_choice.as_ref())?.as_ref(),
@@ -428,7 +461,11 @@ pub async fn materialize_compact_request(
     task: &ContextCompactionTask,
 ) -> LlmAdapterResult<oai_c::CreateCompletionRequest> {
     let dialect = CompletionDialect::for_provider(&task.model.provider_id);
-    let mut messages = materialize_messages(blobs, &task.context.entries, dialect).await?;
+    // Compaction belongs to no run, so a text-only route omits every media
+    // entry it covers and refuses none.
+    let media_route = dialect.media_route(&task.model, None);
+    let mut messages =
+        materialize_messages(blobs, &task.context.entries, dialect, media_route).await?;
     messages.push(oai_c::CompletionMessage::user(compaction_instruction(
         task.target_tokens,
     )));
@@ -468,10 +505,13 @@ async fn materialize_messages(
     blobs: &dyn BlobStore,
     entries: &[ContextEntry],
     dialect: CompletionDialect,
+    media_route: MediaRoute<'_>,
 ) -> LlmAdapterResult<Vec<oai_c::CompletionMessage>> {
-    Ok(materialize_messages_tracked(blobs, entries, dialect)
-        .await?
-        .0)
+    Ok(
+        materialize_messages_tracked(blobs, entries, dialect, media_route)
+            .await?
+            .0,
+    )
 }
 
 /// [`materialize_messages`] plus the message each entry landed in.
@@ -479,11 +519,12 @@ async fn materialize_messages_tracked(
     blobs: &dyn BlobStore,
     entries: &[ContextEntry],
     dialect: CompletionDialect,
+    media_route: MediaRoute<'_>,
 ) -> LlmAdapterResult<(Vec<oai_c::CompletionMessage>, RequestPositions)> {
     let mut messages = Vec::new();
     let mut positions = RequestPositions::with_capacity(entries.len());
     let mut last_assistant_source: Option<ContextEntrySource> = None;
-    let mut media = crate::media::RequestMedia::prepare(blobs, entries).await?;
+    let mut media = crate::media::RequestMedia::prepare(blobs, entries, media_route).await?;
 
     let mut instruction_layers = Vec::new();
     for entry in entries {
@@ -604,7 +645,7 @@ async fn materialize_messages_tracked(
             }
             _ => {
                 reject_foreign_provider_kind(entry)?;
-                let message = materialize_message(blobs, entry, dialect, &mut media).await?;
+                let message = materialize_message(blobs, entry, media_route, &mut media).await?;
                 let assistant = message.role == "assistant";
                 push_message(&mut messages, message);
                 last_assistant_source = assistant.then(|| entry.source.clone());
@@ -703,7 +744,7 @@ fn take_parts(content: Option<oai_c::CompletionMessageContent>) -> Vec<oai_c::Co
 async fn materialize_message(
     blobs: &dyn BlobStore,
     entry: &ContextEntry,
-    dialect: CompletionDialect,
+    media_route: MediaRoute<'_>,
     media: &mut crate::media::RequestMedia,
 ) -> LlmAdapterResult<oai_c::CompletionMessage> {
     match &entry.kind {
@@ -742,35 +783,29 @@ async fn materialize_message(
                     ..Default::default()
                 });
             }
-            // Tool-produced media never fails a request: a text-only dialect
-            // drops it with a note, while run-input media keeps its rejection
-            // in `validate_dialect_capabilities`.
-            let drop_media =
-                dialect == CompletionDialect::DeepSeek && crate::blob_io::is_tool_sourced(entry);
-            let content = if media.is_omitted(entry) && !drop_media {
+            // Media the route does not take lowers as a note in its place,
+            // whoever produced it. Media the current run brought never gets
+            // here: the request is refused before it is lowered.
+            let content = if media_route.treatment(entry) != MediaTreatment::Lower {
+                oai_c::CompletionMessageContent::Text(crate::blob_io::text_only_omission(entry))
+            } else if media.is_omitted(entry) {
                 oai_c::CompletionMessageContent::Text(crate::media::omission_placeholder(entry))
             } else if let Some(mime) =
                 crate::blob_io::image_media_type(entry.content.media_type.as_deref())
             {
-                if drop_media {
-                    oai_c::CompletionMessageContent::Text(crate::blob_io::text_only_omission(entry))
-                } else {
-                    let image = media.image(blobs, entry, mime).await?;
-                    oai_c::CompletionMessageContent::Parts(vec![
-                        text_part(image.announcement(entry)),
-                        part_with_extra(
-                            "image_url",
-                            "image_url",
-                            json!({
-                                "url": format!("data:{};base64,{}", image.media_type, image.base64)
-                            }),
-                        ),
-                    ])
-                }
+                let image = media.image(blobs, entry, mime).await?;
+                oai_c::CompletionMessageContent::Parts(vec![
+                    text_part(image.announcement(entry)),
+                    part_with_extra(
+                        "image_url",
+                        "image_url",
+                        json!({
+                            "url": format!("data:{};base64,{}", image.media_type, image.base64)
+                        }),
+                    ),
+                ])
             } else if let Some(document) = crate::blob_io::document_entry(entry) {
-                if document.is_pdf && drop_media {
-                    oai_c::CompletionMessageContent::Text(crate::blob_io::text_only_omission(entry))
-                } else if document.is_pdf {
+                if document.is_pdf {
                     let data = media.pdf_base64(blobs, entry).await?;
                     oai_c::CompletionMessageContent::Parts(vec![
                         text_part(crate::blob_io::media_announcement(entry)),
@@ -966,26 +1001,6 @@ fn validate_dialect_capabilities(
     }
     if dialect != CompletionDialect::DeepSeek {
         return Ok(());
-    }
-
-    for entry in &request.context.entries {
-        // Tool-produced media is dropped with a note at materialization
-        // instead; only deliberate run input is rejected here.
-        if crate::blob_io::is_tool_sourced(entry) {
-            continue;
-        }
-        let is_image =
-            crate::blob_io::image_media_type(entry.content.media_type.as_deref()).is_some();
-        let is_pdf = crate::blob_io::document_entry(entry).is_some_and(|document| document.is_pdf);
-        if is_image || is_pdf {
-            return Err(LlmAdapterError::InvalidProviderRequest {
-                message: format!(
-                    "DeepSeek Chat Completions accepts text input only; context entry {} is {}",
-                    entry.entry_id,
-                    entry.content.media_type.as_deref().unwrap_or("binary")
-                ),
-            });
-        }
     }
 
     if params
@@ -1801,6 +1816,17 @@ mod tests {
         }
     }
 
+    /// The media route of `dialect` for a request that belongs to no run.
+    fn no_run_route(dialect: CompletionDialect) -> MediaRoute<'static> {
+        match dialect.media_route(&model(), None) {
+            MediaRoute::Native => MediaRoute::Native,
+            MediaRoute::TextOnly { current_run, .. } => MediaRoute::TextOnly {
+                model: "test-model",
+                current_run,
+            },
+        }
+    }
+
     fn generation_request(request: LlmRequest) -> LlmGenerationRequest {
         LlmGenerationRequest {
             session_id: SessionId::try_new("session_test").expect("session id"),
@@ -2066,25 +2092,8 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn deepseek_rejects_nonportable_multimodal_schema_and_strict_features_before_io() {
+    async fn deepseek_rejects_nonportable_schema_and_strict_features_before_io() {
         let blobs = InMemoryBlobStore::new();
-        let image_ref = blobs.put_bytes(vec![1, 2, 3]).await.expect("image");
-        let mut image = entry(
-            1,
-            ContextEntryKind::Message {
-                role: ContextMessageRole::User,
-            },
-            ContextEntrySource::ContextEdit,
-            image_ref,
-        );
-        image.content.media_type = Some("image/png".to_owned());
-        let mut image_request = request(vec![image]);
-        image_request.model = model_for("deepseek", "deepseek-v4-flash");
-        assert!(matches!(
-            materialize_create_request(&blobs, &image_request).await,
-            Err(LlmAdapterError::InvalidProviderRequest { .. })
-        ));
-
         let mut schema_request = request(Vec::new());
         schema_request.model = model_for("deepseek", "deepseek-v4-flash");
         schema_request.params = Some(ProviderParams::new(
@@ -2645,9 +2654,14 @@ mod tests {
         assert!(!tool_names.contains(&"apply_patch"));
 
         let deepseek_replay = serde_json::to_value(
-            materialize_messages(&blobs, &entries, CompletionDialect::DeepSeek)
-                .await
-                .expect("DeepSeek replay"),
+            materialize_messages(
+                &blobs,
+                &entries,
+                CompletionDialect::DeepSeek,
+                no_run_route(CompletionDialect::DeepSeek),
+            )
+            .await
+            .expect("DeepSeek replay"),
         )
         .expect("DeepSeek JSON");
         assert_eq!(deepseek_replay[0]["content"], "");
@@ -2710,6 +2724,7 @@ mod tests {
             &blobs,
             std::slice::from_ref(&entry),
             CompletionDialect::OpenAi,
+            MediaRoute::Native,
         )
         .await
         .expect("replay");
@@ -3059,48 +3074,386 @@ mod tests {
         assert_eq!(parts[3]["file"]["filename"], "report.pdf");
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn deepseek_drops_tool_media_with_a_note_but_still_rejects_run_input_media() {
-        let blobs = InMemoryBlobStore::new();
-        let mut tool_request = request(tool_result_with_media(&blobs).await);
-        tool_request.model = model_for("deepseek", "deepseek-v4-flash");
-        let value = serde_json::to_value(
-            materialize_create_request(&blobs, &tool_request)
-                .await
-                .expect("tool media never fails a text-only request"),
-        )
-        .expect("json");
-        let messages = value["messages"].as_array().expect("messages");
-        assert_eq!(messages.len(), 2, "{messages:?}");
-        let user = serde_json::to_string(&messages[1]).expect("user");
-        assert!(
-            user.contains("omitted: this model accepts text only"),
-            "{user}"
-        );
-        assert!(!user.contains("image_url"), "{user}");
-        assert!(!user.contains("file_data"), "{user}");
-        assert!(user.contains("[image · media:"), "{user}");
-        assert!(user.contains("[document: report.pdf · media:"), "{user}");
+    const TEXT_ONLY_MODEL: &str = "deepseek-v4-flash";
 
-        let image_ref = blobs.put_bytes(vec![1, 2, 3]).await.expect("image");
-        let mut image = entry(
-            1,
+    /// The request `request` lowers to when it is generated for run `run`.
+    async fn materialize_for_run(
+        blobs: &InMemoryBlobStore,
+        request: &LlmRequest,
+        run: u64,
+    ) -> LlmAdapterResult<oai_c::CreateCompletionRequest> {
+        let mut catalog =
+            crate::tool_catalog::ToolCatalog::resolve_for_request(blobs, request).await?;
+        materialize_request_with_catalog(
+            blobs,
+            &UnconfiguredMcpInventoryResolver,
+            request,
+            &mut catalog,
+            Some(RunId::new(run)),
+        )
+        .await
+    }
+
+    fn run_input(run: u64, input_index: u32) -> ContextEntrySource {
+        ContextEntrySource::RunInput {
+            run_id: RunId::new(run),
+            input_index,
+        }
+    }
+
+    fn steering(run: u64) -> ContextEntrySource {
+        ContextEntrySource::Steering {
+            run_id: RunId::new(run),
+            steering_id: harness::SteeringId::new(1),
+            input_index: 0,
+        }
+    }
+
+    /// A user-role media entry as admission writes it. Its blob is never
+    /// stored, so lowering fails if anything reads it.
+    fn unread_media(
+        id: u64,
+        source: ContextEntrySource,
+        media_type: &str,
+        preview: &str,
+    ) -> ContextEntry {
+        let mut media = entry(
+            id,
             ContextEntryKind::Message {
                 role: ContextMessageRole::User,
             },
-            ContextEntrySource::RunInput {
-                run_id: RunId::new(1),
-                input_index: 0,
-            },
-            image_ref,
+            source,
+            BlobRef::from_bytes(format!("media {id} that no request reads").as_bytes()),
         );
-        image.content.media_type = Some("image/png".to_owned());
-        let mut input_request = request(vec![image]);
-        input_request.model = model_for("deepseek", "deepseek-v4-flash");
-        assert!(matches!(
-            materialize_create_request(&blobs, &input_request).await,
-            Err(LlmAdapterError::InvalidProviderRequest { .. })
+        media.content.media_type = Some(media_type.to_owned());
+        media.preview = Some(preview.to_owned());
+        media
+    }
+
+    fn text_only_note(entry: &ContextEntry, head: &str) -> String {
+        format!(
+            "[{head} · {} · {} omitted: this model accepts text only]",
+            harness::media::media_handle(&entry.content.content_ref),
+            entry.content.media_type.as_deref().expect("media type"),
+        )
+    }
+
+    /// A session whose first run sent an image, a PDF and a steered image,
+    /// followed by the text input of run 2.
+    async fn history_with_media(blobs: &InMemoryBlobStore) -> Vec<ContextEntry> {
+        let user = ContextEntryKind::Message {
+            role: ContextMessageRole::User,
+        };
+        vec![
+            entry(
+                1,
+                user.clone(),
+                run_input(1, 0),
+                blobs.insert_text("What is in these?").await,
+            ),
+            unread_media(2, run_input(1, 1), "image/png", "[image: cat.png]"),
+            unread_media(
+                3,
+                run_input(1, 2),
+                "application/pdf",
+                "[document: report.pdf]",
+            ),
+            unread_media(4, steering(1), "image/jpeg", "[image]"),
+            entry(
+                5,
+                ContextEntryKind::Message {
+                    role: ContextMessageRole::Assistant,
+                },
+                ContextEntrySource::AssistantOutput {
+                    run_id: RunId::new(1),
+                    turn_id: TurnId::new(1),
+                },
+                blobs.insert_text("A cat and a report.").await,
+            ),
+            entry(
+                6,
+                user,
+                run_input(2, 0),
+                blobs.insert_text("And now?").await,
+            ),
+        ]
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_text_only_route_omits_tool_media_with_a_note() {
+        let blobs = InMemoryBlobStore::new();
+        let mut tool_request = request(tool_result_with_media(&blobs).await);
+        tool_request.model = model_for("deepseek", TEXT_ONLY_MODEL);
+        // The tool ran in run 1: its media is omitted in that run and after it.
+        for run in [1, 2] {
+            let value = serde_json::to_value(
+                materialize_for_run(&blobs, &tool_request, run)
+                    .await
+                    .expect("tool media never fails a text-only request"),
+            )
+            .expect("json");
+            let messages = value["messages"].as_array().expect("messages");
+            assert_eq!(messages.len(), 2, "{messages:?}");
+            let user = serde_json::to_string(&messages[1]).expect("user");
+            assert!(
+                user.contains("omitted: this model accepts text only"),
+                "{user}"
+            );
+            assert!(!user.contains("image_url"), "{user}");
+            assert!(!user.contains("file_data"), "{user}");
+            assert!(user.contains("[image · media:"), "{user}");
+            assert!(user.contains("[document: report.pdf · media:"), "{user}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_text_only_route_omits_media_of_earlier_runs_with_a_note() {
+        let blobs = InMemoryBlobStore::new();
+        let entries = history_with_media(&blobs).await;
+        let mut history_request = request(entries.clone());
+        history_request.model = model_for("deepseek", TEXT_ONLY_MODEL);
+
+        let materialized = materialize_for_run(&blobs, &history_request, 2)
+            .await
+            .expect("history media never fails a text-only request");
+
+        assert_eq!(
+            serde_json::to_value(&materialized.messages).expect("json"),
+            json!([
+                {"role": "user", "content": [
+                    {"type": "text", "text": "What is in these?"},
+                    {"type": "text", "text": text_only_note(&entries[1], "image: cat.png")},
+                    {"type": "text", "text": text_only_note(&entries[2], "document: report.pdf")},
+                    {"type": "text", "text": text_only_note(&entries[3], "image")}
+                ]},
+                {"role": "assistant", "content": "A cat and a report."},
+                {"role": "user", "content": "And now?"}
+            ])
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_text_only_route_refuses_media_the_current_run_brought() {
+        let blobs = InMemoryBlobStore::new();
+        let history = history_with_media(&blobs).await;
+        let refused = |entries: Vec<ContextEntry>| {
+            let blobs = &blobs;
+            async move {
+                let mut refused_request = request(entries);
+                refused_request.model = model_for("deepseek", TEXT_ONLY_MODEL);
+                match materialize_for_run(blobs, &refused_request, 2).await {
+                    Err(LlmAdapterError::InputRejected { entry_ids, message }) => (
+                        entry_ids.iter().map(|id| id.as_u64()).collect::<Vec<_>>(),
+                        message,
+                    ),
+                    other => panic!("expected the input to be refused, got {other:?}"),
+                }
+            }
+        };
+
+        let mut with_input = history.clone();
+        with_input.push(unread_media(7, run_input(2, 1), "image/png", "[image]"));
+        assert_eq!(
+            refused(with_input.clone()).await,
+            (
+                vec![7],
+                "deepseek-v4-flash accepts text only, so the attached image/png was not sent"
+                    .to_owned()
+            )
+        );
+
+        let mut with_steering = history.clone();
+        with_steering.push(unread_media(
+            7,
+            steering(2),
+            "application/pdf",
+            "[document: a.pdf]",
         ));
+        assert_eq!(
+            refused(with_steering).await,
+            (
+                vec![7],
+                "deepseek-v4-flash accepts text only, so the attached application/pdf was not sent"
+                    .to_owned()
+            )
+        );
+
+        let mut with_both = with_input;
+        with_both.push(unread_media(8, steering(2), "image/png", "[image]"));
+        with_both.push(unread_media(
+            9,
+            steering(2),
+            "application/pdf",
+            "[document: a.pdf]",
+        ));
+        assert_eq!(
+            refused(with_both).await,
+            (
+                vec![7, 8, 9],
+                "deepseek-v4-flash accepts text only, so the 3 attachments (image/png, \
+                 application/pdf) were not sent"
+                    .to_owned()
+            )
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn refused_run_input_reaches_no_provider() {
+        let blobs = Arc::new(InMemoryBlobStore::new());
+        let api = fake_api();
+        let adapter = OpenAiCompletionsLlmAdapter::new(api.clone(), blobs.clone());
+        // `generation_request` generates for run 2.
+        let mut refused_request = request(vec![unread_media(
+            1,
+            run_input(2, 0),
+            "image/png",
+            "[image]",
+        )]);
+        refused_request.model = model_for("deepseek", TEXT_ONLY_MODEL);
+
+        let error = adapter
+            .generate(generation_request(refused_request))
+            .await
+            .expect_err("the run's own image is refused");
+
+        assert!(
+            matches!(&error, LlmAdapterError::InputRejected { entry_ids, .. }
+                if entry_ids == &[ContextEntryId::new(1)]),
+            "{error:?}"
+        );
+        assert!(api.seen_auth.lock().expect("lock").is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn compaction_on_a_text_only_route_omits_media_and_is_never_refused() {
+        let blobs = InMemoryBlobStore::new();
+        let mut entries = history_with_media(&blobs).await;
+        // Media of the newest run is history to a compaction as well.
+        entries.push(unread_media(7, run_input(2, 1), "image/png", "[image]"));
+        let task = ContextCompactionTask {
+            covered_entry_ids: Vec::new(),
+            tools: Vec::new(),
+            input_limit_tokens: None,
+            model: model_for("deepseek", TEXT_ONLY_MODEL),
+            request_fingerprint: "sha256:compact".to_owned(),
+            context: request(entries.clone()).context,
+            target_tokens: None,
+        };
+
+        let compact = materialize_compact_request(&blobs, &task)
+            .await
+            .expect("media never fails a text-only compaction");
+
+        let messages = serde_json::to_value(&compact.messages).expect("json");
+        assert_eq!(
+            messages[0]["content"],
+            json!([
+                {"type": "text", "text": "What is in these?"},
+                {"type": "text", "text": text_only_note(&entries[1], "image: cat.png")},
+                {"type": "text", "text": text_only_note(&entries[2], "document: report.pdf")},
+                {"type": "text", "text": text_only_note(&entries[3], "image")}
+            ])
+        );
+        assert_eq!(
+            messages[2]["content"],
+            json!([
+                {"type": "text", "text": "And now?"},
+                {"type": "text", "text": text_only_note(&entries[6], "image")}
+            ])
+        );
+        assert_eq!(messages[3]["content"], compaction_instruction(None));
+        assert_eq!(messages.as_array().expect("messages").len(), 4);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn routes_not_known_to_be_text_only_send_media_of_every_run() {
+        let blobs = InMemoryBlobStore::new();
+        let user = ContextEntryKind::Message {
+            role: ContextMessageRole::User,
+        };
+        let mut earlier = entry(
+            1,
+            user.clone(),
+            run_input(1, 0),
+            blobs.put_bytes(vec![1, 2, 3]).await.expect("image"),
+        );
+        earlier.content.media_type = Some("image/png".to_owned());
+        let mut current = entry(
+            2,
+            user,
+            run_input(2, 0),
+            blobs
+                .put_bytes(b"%PDF-1.4 fake".to_vec())
+                .await
+                .expect("pdf"),
+        );
+        current.content.media_type = Some("application/pdf".to_owned());
+
+        for provider in ["openai", "openrouter", "some-compatible-endpoint"] {
+            let mut media_request = request(vec![earlier.clone(), current.clone()]);
+            media_request.model = model_for(provider, "test-model");
+            let value = serde_json::to_value(
+                materialize_for_run(&blobs, &media_request, 2)
+                    .await
+                    .expect("media is sent"),
+            )
+            .expect("json");
+            let kinds = value["messages"][0]["content"]
+                .as_array()
+                .expect("parts")
+                .iter()
+                .map(|part| part["type"].as_str().unwrap_or_default().to_owned())
+                .collect::<Vec<_>>();
+            assert_eq!(kinds, ["text", "image_url", "text", "file"], "{provider}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn omitted_media_lowers_to_the_same_bytes_on_every_request() {
+        let blobs = InMemoryBlobStore::new();
+        let entries = history_with_media(&blobs).await;
+        let mut history_request = request(entries.clone());
+        history_request.model = model_for("deepseek", TEXT_ONLY_MODEL);
+        let bytes = async |request: &LlmRequest, run: u64| {
+            serde_json::to_vec(
+                &materialize_for_run(&blobs, request, run)
+                    .await
+                    .expect("materialize"),
+            )
+            .expect("json")
+        };
+
+        let first = bytes(&history_request, 2).await;
+        assert_eq!(first, bytes(&history_request, 2).await);
+
+        // What run 2 sent stays a byte-identical prefix of what run 3 sends,
+        // so the provider's prefix cache keeps hitting.
+        let mut next_entries = entries;
+        next_entries.push(entry(
+            7,
+            ContextEntryKind::Message {
+                role: ContextMessageRole::Assistant,
+            },
+            ContextEntrySource::AssistantOutput {
+                run_id: RunId::new(2),
+                turn_id: TurnId::new(2),
+            },
+            blobs.insert_text("Still a cat.").await,
+        ));
+        let mut next_request = request(next_entries);
+        next_request.model = model_for("deepseek", TEXT_ONLY_MODEL);
+        let earlier_messages = materialize_for_run(&blobs, &history_request, 2)
+            .await
+            .expect("run 2")
+            .messages;
+        let later_messages = materialize_for_run(&blobs, &next_request, 3)
+            .await
+            .expect("run 3")
+            .messages;
+        assert_eq!(
+            serde_json::to_value(&later_messages[..earlier_messages.len()]).expect("json"),
+            serde_json::to_value(&earlier_messages).expect("json")
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -3146,12 +3499,14 @@ mod tests {
             ("local-qwen", "system"),
         ] {
             let dialect = CompletionDialect::for_provider(provider);
-            let before = materialize_messages(&blobs, &entries[..5], dialect)
-                .await
-                .unwrap();
-            let (messages, positions) = materialize_messages_tracked(&blobs, &entries, dialect)
-                .await
-                .unwrap();
+            let before =
+                materialize_messages(&blobs, &entries[..5], dialect, no_run_route(dialect))
+                    .await
+                    .unwrap();
+            let (messages, positions) =
+                materialize_messages_tracked(&blobs, &entries, dialect, no_run_route(dialect))
+                    .await
+                    .unwrap();
             assert!(
                 messages.starts_with(&before),
                 "{provider}: catalog refresh rewrote history"
@@ -3220,10 +3575,14 @@ mod tests {
             ),
         ];
         let user = oai_c::CompletionMessage::user("Hello");
-        let (mixed, positions) =
-            materialize_messages_tracked(&blobs, &entries, CompletionDialect::Compatible)
-                .await
-                .unwrap();
+        let (mixed, positions) = materialize_messages_tracked(
+            &blobs,
+            &entries,
+            CompletionDialect::Compatible,
+            MediaRoute::Native,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             mixed,
             [
@@ -3236,10 +3595,14 @@ mod tests {
             [(entries[0].entry_id, 0), (entries[3].entry_id, 1)]
         );
 
-        let (all_blank, positions) =
-            materialize_messages_tracked(&blobs, &entries[1..], CompletionDialect::Compatible)
-                .await
-                .unwrap();
+        let (all_blank, positions) = materialize_messages_tracked(
+            &blobs,
+            &entries[1..],
+            CompletionDialect::Compatible,
+            MediaRoute::Native,
+        )
+        .await
+        .unwrap();
         assert_eq!(all_blank, [user]);
         assert_eq!(positions, [(entries[3].entry_id, 0)]);
     }
@@ -3266,10 +3629,14 @@ mod tests {
             message(3, ContextMessageRole::User),
         ];
 
-        let (messages, positions) =
-            materialize_messages_tracked(&blobs, &entries, CompletionDialect::OpenAi)
-                .await
-                .expect("materialize");
+        let (messages, positions) = materialize_messages_tracked(
+            &blobs,
+            &entries,
+            CompletionDialect::OpenAi,
+            MediaRoute::Native,
+        )
+        .await
+        .expect("materialize");
 
         assert_eq!(messages.len(), 3);
         assert_eq!(

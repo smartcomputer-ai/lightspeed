@@ -15,19 +15,16 @@ pub fn image_media_type(media_type: Option<&str>) -> Option<&str> {
     }
 }
 
-/// True for entries a tool appended (results and their media companions),
-/// as opposed to deliberate run input or steering.
-pub fn is_tool_sourced(entry: &harness::ContextEntry) -> bool {
-    matches!(entry.source, harness::ContextEntrySource::Tool { .. })
-}
-
 /// The text block written immediately before a media entry's provider-native
 /// block, naming it for the model: `[image · media:3f9a2c1d4e7b · image/png]`.
 pub fn media_announcement(entry: &harness::ContextEntry) -> String {
     harness::media::media_announcement(&entry.content, entry.preview.as_deref())
 }
 
-/// The text a text-only dialect materializes in place of tool-produced media.
+/// The text a route that accepts text only sends in place of media it omits:
+/// `[image · media:3f9a2c1d4e7b · image/png omitted: this model accepts text
+/// only]`. The handle stays, so the model can still name the media, and the
+/// text is a pure function of the entry, so it never changes between requests.
 pub fn text_only_omission(entry: &harness::ContextEntry) -> String {
     let announcement = media_announcement(entry);
     let inner = announcement

@@ -183,11 +183,15 @@ impl LlmRuntime {
 /// Preserves the client-derived retry disposition and request rejections
 /// across the generic I/O boundary. Provider errors with explicit transient
 /// evidence and failures of our own stores become `Retryable`; a provider refusing
-/// the request itself becomes `Rejected` with the provider's message unchanged;
-/// every other adapter error stays terminal.
+/// the request itself becomes `Rejected` with the provider's message unchanged,
+/// and so does run input an adapter knows its route cannot carry, with the
+/// adapter's message unchanged; every other adapter error stays terminal.
 fn io_error_from_adapter_error(error: LlmAdapterError) -> CoreAgentIoError {
     match &error {
         LlmAdapterError::ContextLimit { message } => CoreAgentIoError::ContextLimit {
+            message: message.clone(),
+        },
+        LlmAdapterError::InputRejected { message, .. } => CoreAgentIoError::Rejected {
             message: message.clone(),
         },
         LlmAdapterError::Provider { source } if source.retryable() => CoreAgentIoError::Retryable {
@@ -292,6 +296,20 @@ mod tests {
         assert!(matches!(&error, CoreAgentIoError::Failed { .. }));
         assert!(error.to_string().contains("provider call failed"));
         assert!(error.to_string().contains("boom"));
+    }
+
+    #[test]
+    fn refused_run_input_is_a_rejection_with_the_adapter_message_unchanged() {
+        let message = "text-model accepts text only, so the attached image/png was not sent";
+        assert_eq!(
+            io_error_from_adapter_error(LlmAdapterError::InputRejected {
+                entry_ids: vec![harness::ContextEntryId::new(7)],
+                message: message.to_owned(),
+            }),
+            CoreAgentIoError::Rejected {
+                message: message.to_owned()
+            }
+        );
     }
 
     #[test]

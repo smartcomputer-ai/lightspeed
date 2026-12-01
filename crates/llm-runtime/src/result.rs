@@ -237,6 +237,28 @@ pub(crate) fn log_request_rejection(
     );
 }
 
+/// Log the entries of a request this runtime refused to send because of the
+/// input its run brought. Any other error is not logged here.
+pub(crate) fn log_input_rejection(request: &LlmGenerationRequest, error: &LlmAdapterError) {
+    let LlmAdapterError::InputRejected { entry_ids, message } = error else {
+        return;
+    };
+    let entry_ids = entry_ids
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    tracing::warn!(
+        session_id = %request.session_id,
+        run_id = %request.run_id,
+        turn_id = %request.turn_id,
+        model = %request.request.model.model,
+        rejection = message,
+        entry_ids = %entry_ids,
+        "refused to send the run's input"
+    );
+}
+
 /// `messages.0=[1,2] messages.1=[3]`: the entry IDs each position holds.
 fn format_request_positions(field: &str, positions: &[(ContextEntryId, usize)]) -> String {
     let mut by_position = BTreeMap::<usize, Vec<String>>::new();
