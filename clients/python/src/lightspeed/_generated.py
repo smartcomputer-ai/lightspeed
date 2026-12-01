@@ -16,6 +16,7 @@ OPERATIONS = (
     'session/start',
     'session/read',
     'session/list',
+    'session/config/options',
     'session/config/put',
     'session/rename',
     'session/metadata/put',
@@ -24,6 +25,7 @@ OPERATIONS = (
     'session/close',
     'session/delete',
     'session/share',
+    'session/events/follow',
     'session/events/read',
     'session/context/append',
     'session/context/remove',
@@ -33,7 +35,7 @@ OPERATIONS = (
     'session/runs/list',
     'session/runs/read',
     'session/runs/cancel',
-    'session/runs/approvals/decide',
+    'session/interactions/respond',
     'session/runs/steer',
     'session/skills/list',
     'session/profiles/apply',
@@ -44,6 +46,7 @@ OPERATIONS = (
     'environments/credentials/unbind',
     'environments/create',
     'environments/read',
+    'environments/agents/list',
     'environments/update',
     'environments/list',
     'environments/close',
@@ -160,16 +163,19 @@ NOTIFICATIONS = (
     'watch/reset',
     'workspaces/changed',
     'workspaces/removed',
+    'session/follow/read',
+    'session/follow/update',
 )
 
 OPERATION_INFO = {
     'universe/watch': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Watch universe list changes', 'description': 'Requires Accept: text/event-stream. Emits list rows after a short batching window, starting with watch/reset. Refetch on reset and periodically: signals can be lost. Ends after 15 minutes; reconnect to reauthenticate. Includes sub-agents; visibleTo restricts session access as on session/list.', 'streaming': True, 'notifications': ['bots/changed', 'bots/removed', 'environments/changed', 'environments/removed', 'session/changed', 'session/removed', 'watch/reset', 'workspaces/changed', 'workspaces/removed']},
     'vfs/workspaces/files/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read a workspace file', 'description': 'Reads bytes at a path in the current workspace head.', 'streaming': False, 'notifications': []},
     'initialize': {'scope': 'connection', 'access': {'kind': 'connection'}, 'summary': 'Inspect the runtime connection', 'description': 'Returns runtime identity, HTTP contract revision and configured-token attribution before selecting a universe. Requires authentication in authenticated mode; universe target headers are refused.', 'streaming': False, 'notifications': []},
-    'session/start': {'scope': 'universe', 'access': {'action': 'createSession', 'kind': 'universe'}, 'summary': 'Start a session', 'description': 'Creates a session, unshared unless access says universe, with optional config, profile and immutable integration. Explicit values override profile metadata and retention; the default environment attachment becomes active. Retrying an id returns it and restarts a stopped execution from its log, unless integrated. Failed setup closes a server-allocated id.', 'streaming': False, 'notifications': []},
+    'session/start': {'scope': 'universe', 'access': {'action': 'createSession', 'kind': 'universe'}, 'summary': 'Start a session', 'description': 'Defaults to Lightspeed. Set engine to use an advertised agent. Sessions start unshared by default. For Lightspeed, explicit metadata and retention override profile values, and the default environment becomes active. Retrying an ID returns the session and restarts it if stopped and without an integration. Failed Lightspeed setup closes a server-allocated ID.', 'streaming': False, 'notifications': []},
     'session/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read a session', 'description': 'Returns stored state plus a bounded newest-first run-summary page, and needs no worker. An open session whose execution has stopped reports executionFailure. Follow nextRunCursor with session/runs/list when hasOlderRuns is true; use session/events/read for the transcript.', 'streaming': False, 'notifications': []},
     'session/list': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'List sessions', 'description': 'Returns a cursor-paginated summary list ordered by most recent update, optionally narrowed by filters such as visibleTo, which keeps sessions whose root is shared with the universe or was created by that actor. An unknown parameter is refused. Pages may shift while sessions are changing.', 'streaming': False, 'notifications': []},
-    'session/config/put': {'scope': 'universe', 'access': {'action': 'configureSession', 'kind': 'universe'}, 'summary': 'Replace session configuration', 'description': 'Replaces the complete sparse config while the session is idle. Use the current config revision for safe read-modify-write; omitted features are revoked, an omitted model preserves the current model, and an identical document is a no-op. A newly attached MCP server must be usable; a held one that has gone away only drops out of later runs.', 'streaming': False, 'notifications': []},
+    'session/config/options': {'scope': 'universe', 'access': {'action': 'configureSession', 'kind': 'universe'}, 'summary': 'Discover external session settings', 'description': "Returns the harness's current settings and this session's saved overrides. May wake the selected external agent. Requires an open external session.", 'streaming': False, 'notifications': []},
+    'session/config/put': {'scope': 'universe', 'access': {'action': 'configureSession', 'kind': 'universe'}, 'summary': 'Replace session configuration', 'description': "Replaces the idle session's config. Pass expectedConfigRevision to guard edits. Identical writes preserve the revision. For a Lightspeed session, omitting the model keeps the current model. Any omitted features are revoked, and new MCP attachments must be usable. Removing an external option releases its override. The agent may keep its current value.", 'streaming': False, 'notifications': []},
     'session/rename': {'scope': 'universe', 'access': {'action': 'controlSession', 'kind': 'universe'}, 'summary': 'Rename a session', 'description': 'Sets the display name, or clears it when displayName is omitted.', 'streaming': False, 'notifications': []},
     'session/metadata/put': {'scope': 'universe', 'access': {'action': 'configureSession', 'kind': 'universe'}, 'summary': 'Replace session metadata', 'description': 'Replaces the complete descriptive key/value map (bounded like session/start); an omitted or empty map clears it. Record-only: the event log and updatedAtMs are untouched.', 'streaming': False, 'notifications': []},
     'session/retention/put': {'scope': 'universe', 'access': {'action': 'setSessionRetention', 'kind': 'universe'}, 'summary': 'Replace session retention', 'description': 'Sets the positive close-relative automatic soft-deletion duration on a retention root, or clears it with null. Delegated children inherit the root policy and cannot override it. Retention does not permanently delete stored history.', 'streaming': False, 'notifications': []},
@@ -177,6 +183,7 @@ OPERATION_INFO = {
     'session/close': {'scope': 'universe', 'access': {'action': 'closeSession', 'kind': 'universe'}, 'summary': 'Close a session', 'description': 'Closes an idle session and detaches its environment bindings. Without force, active work of any kind, including a pending detached promise, rejects the call. Force mode cancels active work, drops queued runs, and can recover a session whose workflow is unavailable.', 'streaming': False, 'notifications': []},
     'session/delete': {'scope': 'universe', 'access': {'action': 'deleteSession', 'kind': 'universe'}, 'summary': 'Delete closed sessions', 'description': 'Permanently deletes a closed retention-tree leaf, or its closed delegated-child subtree when cascade is true. Set softDelete to true to hide sessions while retaining records and history until a deployment administrator purges them. Prior soft deletion is not required for permanent deletion.', 'streaming': False, 'notifications': []},
     'session/share': {'scope': 'universe', 'access': {'action': 'shareSession', 'kind': 'universe'}, 'summary': 'Share a session with the universe', 'description': "Moves an unshared root session to universe visibility, one way; its delegated children follow it. Refused on a bot's session, a delegated child, and a session already shared. Core applies it for any caller of the method; who may share is the caller's gate's decision.", 'streaming': False, 'notifications': []},
+    'session/events/follow': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Follow one session transcript', 'description': 'Requires Accept: text/event-stream. Apply durable events and then draft changes before rendering. A frame that commits an item removes its draft. On disconnect, reconnect after the last applied sequence and rebuild drafts from the new stream. Streams rotate after 15 minutes.', 'streaming': True, 'notifications': ['session/follow/read', 'session/follow/update']},
     'session/events/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read the session event stream', 'description': 'Returns chronological events. Forward (default) follows after and supports long-polling. Backward reads the latest window below before (or the head); pass nextCursor as before until complete. Follow live events after the initial backward headCursor. Windows may split runs/tool batches; keep historical reconstruction separate from live controls.', 'streaming': False, 'notifications': []},
     'session/context/append': {'scope': 'universe', 'access': {'action': 'controlSession', 'kind': 'universe'}, 'summary': 'Append keyed session context', 'description': 'Admits a batch of keyed context entries with per-entry results. The same content under a key is a no-op. Different content replaces the earlier entry, which leaves active context, and goes last under a new id; a catalog supersedes instead. Invalid input can fail one entry without discarding successful entries.', 'streaming': False, 'notifications': []},
     'session/context/remove': {'scope': 'universe', 'access': {'action': 'controlSession', 'kind': 'universe'}, 'summary': 'Remove keyed session context', 'description': 'Removes active entries by stable key with per-key results. Missing keys are idempotent no-ops; runtime-reserved run keys cannot be removed.', 'streaming': False, 'notifications': []},
@@ -186,8 +193,8 @@ OPERATION_INFO = {
     'session/runs/list': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'List session runs', 'description': "Returns a newest-first keyset page of bounded run summaries, from current state for recent runs and from the session's log for older ones.", 'streaming': False, 'notifications': []},
     'session/runs/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read one session run', 'description': "Projects one run from its events. A run past the server's detail limit keeps its opening and its most recent turns and sets earlierEventsOmitted; session/events/read has the rest.", 'streaming': False, 'notifications': []},
     'session/runs/cancel': {'scope': 'universe', 'access': {'action': 'stopSession', 'kind': 'universe'}, 'summary': 'Cancel a run', 'description': 'Requests cancellation of the named queued or active run and returns its summary; observe session events for terminal completion. In-flight model and tool activity is aborted; no grace turn runs.', 'streaming': False, 'notifications': []},
-    'session/runs/approvals/decide': {'scope': 'universe', 'access': {'action': 'controlSession', 'kind': 'universe'}, 'summary': 'Decide pending run approvals', 'description': 'Approves or rejects pending MCP tool calls on the named active run. Valid decisions apply independently; the run resumes only after every pending approval has a decision. A decision whose wait runs out reports status pending and can still apply.', 'streaming': False, 'notifications': []},
-    'session/runs/steer': {'scope': 'universe', 'access': {'action': 'controlSession', 'kind': 'universe'}, 'summary': 'Steer the active run', 'description': 'Injects input into the named active run; the model sees it at the next turn boundary without interrupting the in-flight turn. A parked run holds it without waking. Rejected for queued, cancelling, or finished runs. Supply submissionId so a retry lands once; a wait that runs out fails with operationPending and the steering can still land.', 'streaming': False, 'notifications': []},
+    'session/interactions/respond': {'scope': 'universe', 'access': {'action': 'controlSession', 'kind': 'universe'}, 'summary': 'Respond to session interactions', 'description': "Accepts or declines open approvals and questions, with values for a question's fields. Responses apply independently; the first valid one settles an interaction. An accepted non-blocking answer steers the active run or starts one, named by deliveredTo. A response whose wait runs out reports pending and can still apply.", 'streaming': False, 'notifications': []},
+    'session/runs/steer': {'scope': 'universe', 'access': {'action': 'controlSession', 'kind': 'universe'}, 'summary': 'Steer the active run', 'description': 'A Lightspeed run receives steering at its next turn boundary. A parked run holds the instruction until it resumes. An external agent that supports steering can receive text during its active prompt. Queued, cancelling, and finished runs reject steering. Retry with the same submissionId. On operationPending, the instruction may still arrive.', 'streaming': False, 'notifications': []},
     'session/skills/list': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'List available session skills', 'description': 'Returns separate VFS and environment catalogs with source, reference, availability, readable skill paths, and warnings. Refreshes only when open with no active or queued run, without waking environments. Absent catalogs are omitted.', 'streaming': False, 'notifications': []},
     'session/profiles/apply': {'scope': 'universe', 'access': {'action': 'configureSession', 'kind': 'universe'}, 'summary': 'Apply a profile to a session', 'description': "Applies a named or inline profile's config, instructions, and environment setup to an existing session; mutating profile sections require it to be open and idle. Pass current revisions to guard concurrent changes.", 'streaming': False, 'notifications': []},
     'session/environments/activate': {'scope': 'universe', 'access': {'action': 'configureSession', 'kind': 'universe'}, 'summary': 'Activate a session environment', 'description': 'Selects an attached, live universe environment for environment-targeted tools while the session is idle.', 'streaming': False, 'notifications': []},
@@ -197,6 +204,7 @@ OPERATION_INFO = {
     'environments/credentials/unbind': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Unbind an environment credential', 'description': 'Removes one variable-to-credential mapping without deleting the underlying grant or provider credential.', 'streaming': False, 'notifications': []},
     'environments/create': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Create an environment', 'description': "Creates a provisioned environment, attributed to the caller, from a template of a provider enabled for the universe. Idempotent per requestId: same inputs, same environment; others conflict. Provisioning until the target's first envd handshake, then open; idle overrides the template default.", 'streaming': False, 'notifications': []},
     'environments/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read an environment', 'description': 'Returns one environment: its source, lifecycle state, derived display status, state message, close reason, daemon build, and the latest provider observation.', 'streaming': False, 'notifications': []},
+    'environments/agents/list': {'scope': 'universe', 'access': {'action': 'useResource', 'kind': 'universe'}, 'summary': 'List environment agents', 'description': 'Reads the configured agents advertised by the live environment daemon. An environment without configured agents returns an empty list. A powered-down environment can wake on this handshake.', 'streaming': False, 'notifications': []},
     'environments/update': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Update an environment', 'description': 'Replaces the display name and caller metadata of an environment of any kind. Refused for a closed environment.', 'streaming': False, 'notifications': []},
     'environments/list': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'List environments', 'description': 'Lists the universe environments in id order, one page at a time, optionally filtered by provider, registration key, state, or metadata. Closed environments are omitted unless includeClosed is set or state is closed. Continue from nextAfter.', 'streaming': False, 'notifications': []},
     'environments/close': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Close an environment', 'description': 'Closes an environment; idempotent. A provisioned environment moves to closing while Lightspeed asks its provider to remove the target, retrying until it is gone, then closed. External and registered environments close at once, and a connected registered daemon is told its environment closed.', 'streaming': False, 'notifications': []},
@@ -310,6 +318,7 @@ CLIENT_HELPERS = {
     'list_sessions': 'session/list',
     'rename_session': 'session/rename',
     'put_session_metadata': 'session/metadata/put',
+    'get_session_config_options': 'session/config/options',
     'put_session_config': 'session/config/put',
     'share_session': 'session/share',
     'restart_session': 'session/restart',
@@ -318,7 +327,7 @@ CLIENT_HELPERS = {
     'list_runs': 'session/runs/list',
     'read_run': 'session/runs/read',
     'cancel_run': 'session/runs/cancel',
-    'decide_approvals': 'session/runs/approvals/decide',
+    'respond_interactions': 'session/interactions/respond',
     'append_context': 'session/context/append',
     'compact_context': 'session/context/compact',
     'apply_profile': 'session/profiles/apply',
@@ -334,6 +343,7 @@ CLIENT_HELPERS = {
     'read_model_defaults': 'models/defaults/read',
     'create_environment': 'environments/create',
     'read_environment': 'environments/read',
+    'list_environment_agents': 'environments/agents/list',
     'list_environments': 'environments/list',
     'close_environment': 'environments/close',
     'list_environment_templates': 'environments/templates/list',
@@ -437,6 +447,7 @@ CLIENT_HELPERS = {
     'put_universe_environment_provider_binding': 'deployment/environment-providers/bindings/put',
     'delete_universe_environment_provider_binding': 'deployment/environment-providers/bindings/delete',
     'watch': 'universe/watch',
+    'follow_session': 'session/events/follow',
     'start_run': 'session/runs/start',
     'steer_run': 'session/runs/steer',
     'read_events': 'session/events/read',
@@ -446,6 +457,7 @@ CLIENT_HELPERS = {
 
 MANUAL_CLIENT_HELPERS = {
     'watch': 'universe/watch',
+    'follow_session': 'session/events/follow',
     'start_run': 'session/runs/start',
     'steer_run': 'session/runs/steer',
     'read_events': 'session/events/read',
@@ -480,6 +492,9 @@ class GeneratedClient:
     async def call(self, method: Literal['session/list'], params: Api.SessionListParams | None = None,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.SessionListResponse: ...
     @overload
+    async def call(self, method: Literal['session/config/options'], params: Api.SessionConfigOptionsParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.SessionConfigOptionsResponse: ...
+    @overload
     async def call(self, method: Literal['session/config/put'], params: Api.SessionConfigPutParams,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.SessionConfigPutResponse: ...
     @overload
@@ -503,6 +518,9 @@ class GeneratedClient:
     @overload
     async def call(self, method: Literal['session/share'], params: Api.SessionShareParams,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.SessionShareResponse: ...
+    @overload
+    async def call(self, method: Literal['session/events/follow'], params: Api.SessionFollowParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Never: ...
     @overload
     async def call(self, method: Literal['session/events/read'], params: Api.SessionEventsReadParams,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.SessionEventsReadResponse: ...
@@ -531,8 +549,8 @@ class GeneratedClient:
     async def call(self, method: Literal['session/runs/cancel'], params: Api.RunCancelParams,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.RunCancelResponse: ...
     @overload
-    async def call(self, method: Literal['session/runs/approvals/decide'], params: Api.RunApprovalsDecideParams,
-                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.RunApprovalsDecideResponse: ...
+    async def call(self, method: Literal['session/interactions/respond'], params: Api.InteractionsRespondParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.InteractionsRespondResponse: ...
     @overload
     async def call(self, method: Literal['session/runs/steer'], params: Api.RunSteerParams,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.RunSteerResponse: ...
@@ -563,6 +581,9 @@ class GeneratedClient:
     @overload
     async def call(self, method: Literal['environments/read'], params: Api.EnvironmentReadParams,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.EnvironmentReadResponse: ...
+    @overload
+    async def call(self, method: Literal['environments/agents/list'], params: Api.EnvironmentAgentListParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.EnvironmentAgentListResponse: ...
     @overload
     async def call(self, method: Literal['environments/update'], params: Api.EnvironmentUpdateParams,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.EnvironmentUpdateResponse: ...
@@ -1002,21 +1023,25 @@ class GeneratedClient:
         params: dict[str, Any] = {}
         return cast(ClientConnectionResponse, await self._invoke('initialize', params, headers))
 
-    async def start_session(self, *, access: Api.AccessInput | None | Unset = UNSET, config: Api.SessionConfig | None | Unset = UNSET, delete_after_close_ms: int | None | Unset = UNSET, display_name: str | None | Unset = UNSET, integration: Api.SessionIntegrationInput | None | Unset = UNSET, metadata: dict[str, str] | Unset = UNSET, profile: Api.ProfileSource | None | Unset = UNSET, session_id: str | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.SessionStartResponse:
+    async def start_session(self, *, access: Api.AccessInput | None | Unset = UNSET, config: Api.SessionConfigDocument | None | Unset = UNSET, delete_after_close_ms: int | None | Unset = UNSET, display_name: str | None | Unset = UNSET, engine: Api.SessionEngineInput | None | Unset = UNSET, integration: Api.SessionIntegrationInput | None | Unset = UNSET, metadata: dict[str, str] | Unset = UNSET, profile: Api.ProfileSource | None | Unset = UNSET, session_id: str | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.SessionStartResponse:
         """Start a session
 
-        Creates a session, unshared unless access says universe, with optional config, profile and
-        immutable integration. Explicit values override profile metadata and retention; the default
-        environment attachment becomes active. Retrying an id returns it and restarts a stopped
-        execution from its log, unless integrated. Failed setup closes a server-allocated id.
+        Defaults to Lightspeed. Set engine to use an advertised agent. Sessions start unshared by
+        default. For Lightspeed, explicit metadata and retention override profile values, and the
+        default environment becomes active. Retrying an ID returns the session and restarts it if
+        stopped and without an integration. Failed Lightspeed setup closes a server-allocated ID.
 
         Args:
             access: Audience of the new session, set atomically with its creation. Absent means
                 unshared until `session/share`; a retry keeps the original.
+            config: Must match the selected engine. External overrides are stored at creation and
+                applied when the harness conversation runs.
             delete_after_close_ms: Root-owned automatic soft deletion measured from close. Absent
                 inherits a profile default, explicit null keeps the tree, and a duration overrides
                 the profile.
             display_name: Cannot contain NUL.
+            engine: Immutable engine selection. A new session defaults to the Lightspeed core. A
+                named retry may omit the engine to observe the existing session.
             integration: Immutable lifecycle controller and workflow tools connecting this session
                 to outside workflows, admitted only when it is first created, with bound dispatch
                 stated explicitly. This document is not part of `SessionConfig` and cannot be
@@ -1038,6 +1063,8 @@ class GeneratedClient:
             params['deleteAfterCloseMs'] = delete_after_close_ms
         if display_name is not UNSET:
             params['displayName'] = display_name
+        if engine is not UNSET:
+            params['engine'] = engine
         if integration is not UNSET:
             params['integration'] = integration
         if metadata is not UNSET:
@@ -1137,13 +1164,23 @@ class GeneratedClient:
         params['sessionId'] = session_id
         return cast(Api.SessionMetadataPutResponse, await self._invoke('session/metadata/put', params, headers))
 
-    async def put_session_config(self, session_id: str, *, config: Api.SessionConfig, expected_config_revision: int | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.SessionConfigPutResponse:
+    async def get_session_config_options(self, session_id: str, *, headers: HeadersInput | None = None) -> Api.SessionConfigOptionsResponse:
+        """Discover external session settings
+
+        Returns the harness's current settings and this session's saved overrides. May wake the
+        selected external agent. Requires an open external session.
+        """
+        params: dict[str, Any] = {}
+        params['sessionId'] = session_id
+        return cast(Api.SessionConfigOptionsResponse, await self._invoke('session/config/options', params, headers))
+
+    async def put_session_config(self, session_id: str, *, config: Api.SessionConfigDocument, expected_config_revision: int | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.SessionConfigPutResponse:
         """Replace session configuration
 
-        Replaces the complete sparse config while the session is idle. Use the current config
-        revision for safe read-modify-write; omitted features are revoked, an omitted model
-        preserves the current model, and an identical document is a no-op. A newly attached MCP
-        server must be usable; a held one that has gone away only drops out of later runs.
+        Replaces the idle session's config. Pass expectedConfigRevision to guard edits. Identical
+        writes preserve the revision. For a Lightspeed session, omitting the model keeps the current
+        model. Any omitted features are revoked, and new MCP attachments must be usable. Removing an
+        external option releases its override. The agent may keep its current value.
 
         Args:
             expected_config_revision: Checked against the session's current config revision when
@@ -1264,18 +1301,18 @@ class GeneratedClient:
         params['sessionId'] = session_id
         return cast(Api.RunCancelResponse, await self._invoke('session/runs/cancel', params, headers))
 
-    async def decide_approvals(self, session_id: str, run_id: str, *, decisions: list[Api.ApprovalDecisionInput], headers: HeadersInput | None = None) -> Api.RunApprovalsDecideResponse:
-        """Decide pending run approvals
+    async def respond_interactions(self, session_id: str, *, responses: list[Api.InteractionResponseInput], headers: HeadersInput | None = None) -> Api.InteractionsRespondResponse:
+        """Respond to session interactions
 
-        Approves or rejects pending MCP tool calls on the named active run. Valid decisions apply
-        independently; the run resumes only after every pending approval has a decision. A decision
-        whose wait runs out reports status pending and can still apply.
+        Accepts or declines open approvals and questions, with values for a question's fields.
+        Responses apply independently; the first valid one settles an interaction. An accepted
+        non-blocking answer steers the active run or starts one, named by deliveredTo. A response
+        whose wait runs out reports pending and can still apply.
         """
         params: dict[str, Any] = {}
-        params['decisions'] = decisions
-        params['runId'] = run_id
+        params['responses'] = responses
         params['sessionId'] = session_id
-        return cast(Api.RunApprovalsDecideResponse, await self._invoke('session/runs/approvals/decide', params, headers))
+        return cast(Api.InteractionsRespondResponse, await self._invoke('session/interactions/respond', params, headers))
 
     async def append_context(self, session_id: str, *, entries: list[Api.ContextAppendEntry], headers: HeadersInput | None = None) -> Api.ContextAppendResponse:
         """Append keyed session context
@@ -1473,6 +1510,17 @@ class GeneratedClient:
         params: dict[str, Any] = {}
         params['environmentId'] = environment_id
         return cast(Api.EnvironmentReadResponse, await self._invoke('environments/read', params, headers))
+
+    async def list_environment_agents(self, environment_id: str, *, headers: HeadersInput | None = None) -> Api.EnvironmentAgentListResponse:
+        """List environment agents
+
+        Reads the configured agents advertised by the live environment daemon. An environment
+        without configured agents returns an empty list. A powered-down environment can wake on this
+        handshake.
+        """
+        params: dict[str, Any] = {}
+        params['environmentId'] = environment_id
+        return cast(Api.EnvironmentAgentListResponse, await self._invoke('environments/agents/list', params, headers))
 
     async def list_environments(self, *, after: str | None | Unset = UNSET, include_closed: bool | Unset = UNSET, limit: int | None | Unset = UNSET, metadata: dict[str, str] | Unset = UNSET, provider_id: str | None | Unset = UNSET, registration_key_id: str | None | Unset = UNSET, state: Api.EnvironmentStateView | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.EnvironmentListResponse:
         """List environments
@@ -2272,8 +2320,8 @@ class GeneratedClient:
 
         Args:
             metadata: Non-secret, caller-defined metadata stored on the grant and returned by reads
-                (for example which product a pasted subscription token belongs to). Must be a JSON
-                object; never put secret material here.
+                (for example which system a pasted token belongs to). Must be a JSON object; never
+                put secret material here.
         """
         params: dict[str, Any] = {}
         if audience is not UNSET:

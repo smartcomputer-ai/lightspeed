@@ -19,6 +19,8 @@ pub enum AgentApiErrorKind {
     Forbidden,
     /// No model was supplied and this universe has no default for the requested use.
     ModelDefaultUnset,
+    /// The session engine does not support the requested control or input.
+    SessionCapabilityUnavailable,
     AudioBlobTooLarge,
     /// The session's agent workflow exists but failed during bootstrap
     /// (rehydration) and cannot serve runs. Distinct from `NotFound` (no
@@ -29,6 +31,10 @@ pub enum AgentApiErrorKind {
     /// has stopped, so nothing can serve it. Nothing restarts it behind the caller:
     /// `session/restart`, or a retried `session/start` with its id, brings it back.
     SessionExecutionStopped,
+    /// An external session's agent can no longer load its recorded
+    /// conversation, so the session cannot run again. It stays readable and
+    /// closable; a new session starts a new conversation.
+    ConversationLost,
     /// The environment exists but is not reachable yet: it is still
     /// provisioning, its provider is waking or booting it after a data
     /// route dial, or its registered daemon is reconnecting. Distinct from
@@ -257,7 +263,7 @@ macro_rules! for_each_universe_operation {
         ["Inspect the runtime connection", "Returns server identity, HTTP contract revision, token attribution and the default universe when configured. Requires authentication in authenticated mode. Universe selection belongs in resource URLs."], access: $crate::MethodAccess::Connection,
         http: (GET, "/api/v1/connection", [], [], Json, Ok),
     $crate::METHOD_SESSION_START => start_session($crate::SessionStartParams) -> $crate::SessionStartResponse =>
-        ["Start a session", "Creates a session, unshared unless access says universe, with optional config, profile and immutable integration. Explicit values override profile metadata and retention; the default environment attachment becomes active. Retrying an id returns it and restarts a stopped execution from its log, unless integrated. Failed setup closes a server-allocated id."], access: $crate::MethodAccess::Universe($crate::UniverseAction::CreateSession),
+        ["Start a session", "Defaults to Lightspeed. Set engine to use an advertised agent. Sessions start unshared by default. For Lightspeed, explicit metadata and retention override profile values, and the default environment becomes active. Retrying an ID returns the session and restarts it if stopped and without an integration. Failed Lightspeed setup closes a server-allocated ID."], access: $crate::MethodAccess::Universe($crate::UniverseAction::CreateSession),
         http: (POST, "/api/v1/universes/{universe}/sessions", [], [], Json, Ok),
     $crate::METHOD_SESSION_READ => read_session($crate::SessionReadParams) -> $crate::SessionReadResponse =>
         ["Read a session", "Returns stored state plus a bounded newest-first run-summary page, and needs no worker. An open session whose execution has stopped reports executionFailure. Follow nextRunCursor with session/runs/list when hasOlderRuns is true; use session/events/read for the transcript."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
@@ -265,8 +271,11 @@ macro_rules! for_each_universe_operation {
     $crate::METHOD_SESSION_LIST => list_sessions($crate::SessionListParams) -> $crate::SessionListResponse =>
         ["List sessions", "Returns a cursor-paginated summary list ordered by most recent update, optionally narrowed by filters such as visibleTo, which keeps sessions whose root is shared with the universe or was created by that actor. An unknown parameter is refused. Pages may shift while sessions are changing."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
         http: (GET, "/api/v1/universes/{universe}/sessions", [], ["closed", "cursor", "lifecycleControlled", "limit", "metadata", "parent", "subagent", "trees", "visibleTo"], Json, Ok),
+    $crate::METHOD_SESSION_CONFIG_OPTIONS => session_config_options($crate::SessionConfigOptionsParams) -> $crate::SessionConfigOptionsResponse =>
+        ["Discover external session settings", "Returns the harness's current settings and this session's saved overrides. May wake the selected external agent. Requires an open external session."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureSession),
+        http: (POST, "/api/v1/universes/{universe}/sessions/{sessionId}/config/options", [("sessionId", "sessionId")], [], Json, Ok),
     $crate::METHOD_SESSION_CONFIG_PUT => put_session_config($crate::SessionConfigPutParams) -> $crate::SessionConfigPutResponse =>
-        ["Replace session configuration", "Replaces the complete sparse config while the session is idle. Use the current config revision for safe read-modify-write; omitted features are revoked, an omitted model preserves the current model, and an identical document is a no-op. A newly attached MCP server must be usable; a held one that has gone away only drops out of later runs."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureSession),
+        ["Replace session configuration", "Replaces the idle session's config. Pass expectedConfigRevision to guard edits. Identical writes preserve the revision. For a Lightspeed session, omitting the model keeps the current model. Any omitted features are revoked, and new MCP attachments must be usable. Removing an external option releases its override. The agent may keep its current value."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureSession),
         http: (PUT, "/api/v1/universes/{universe}/sessions/{sessionId}/config", [("sessionId", "sessionId")], [], Json, Ok),
     $crate::METHOD_SESSION_RENAME => rename_session($crate::SessionRenameParams) -> $crate::SessionRenameResponse =>
         ["Rename a session", "Sets the display name, or clears it when displayName is omitted."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ControlSession),
@@ -289,6 +298,9 @@ macro_rules! for_each_universe_operation {
     $crate::METHOD_SESSION_SHARE => share_session($crate::SessionShareParams) -> $crate::SessionShareResponse =>
         ["Share a session with the universe", "Moves an unshared root session to universe visibility, one way; its delegated children follow it. Refused on a bot's session, a delegated child, and a session already shared. Core applies it for any caller of the method; who may share is the caller's gate's decision."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ShareSession),
         http: (POST, "/api/v1/universes/{universe}/sessions/{sessionId}/share", [("sessionId", "sessionId")], [], Json, Ok),
+    $crate::METHOD_SESSION_EVENTS_FOLLOW => follow_session($crate::SessionFollowParams) -> () =>
+        ["Follow one session transcript", "Requires Accept: text/event-stream. Apply durable events and then draft changes before rendering. A frame that commits an item removes its draft. On disconnect, reconnect after the last applied sequence and rebuild drafts from the new stream. Streams rotate after 15 minutes."], streaming: $crate::SESSION_FOLLOW_NOTIFICATIONS, access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
+        http: (GET, "/api/v1/universes/{universe}/sessions/{sessionId}/follow", [("sessionId", "sessionId")], ["after"], Sse, Ok),
     $crate::METHOD_SESSION_EVENTS_READ => read_session_events($crate::SessionEventsReadParams) -> $crate::SessionEventsReadResponse =>
         ["Read the session event stream", "Returns chronological events. Forward (default) follows after and supports long-polling. Backward reads the latest window below before (or the head); pass nextCursor as before until complete. Follow live events after the initial backward headCursor. Windows may split runs/tool batches; keep historical reconstruction separate from live controls."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
         http: (GET, "/api/v1/universes/{universe}/sessions/{sessionId}/events", [("sessionId", "sessionId")], ["after", "before", "direction", "limit", "waitMs"], Json, Ok),
@@ -316,11 +328,11 @@ macro_rules! for_each_universe_operation {
     $crate::METHOD_SESSION_RUNS_CANCEL => cancel_run($crate::RunCancelParams) -> $crate::RunCancelResponse =>
         ["Cancel a run", "Requests cancellation of the named queued or active run and returns its summary; observe session events for terminal completion. In-flight model and tool activity is aborted; no grace turn runs."], access: $crate::MethodAccess::Universe($crate::UniverseAction::StopSession),
         http: (POST, "/api/v1/universes/{universe}/sessions/{sessionId}/runs/{runId}/cancel", [("sessionId", "sessionId"), ("runId", "runId")], [], Json, Ok),
-    $crate::METHOD_SESSION_RUNS_APPROVALS_DECIDE => decide_run_approvals($crate::RunApprovalsDecideParams) -> $crate::RunApprovalsDecideResponse =>
-        ["Decide pending run approvals", "Approves or rejects pending MCP tool calls on the named active run. Valid decisions apply independently; the run resumes only after every pending approval has a decision. A decision whose wait runs out reports status pending and can still apply."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ControlSession),
-        http: (POST, "/api/v1/universes/{universe}/sessions/{sessionId}/runs/{runId}/approvals/decide", [("sessionId", "sessionId"), ("runId", "runId")], [], Json, Ok),
+    $crate::METHOD_SESSION_INTERACTIONS_RESPOND => respond_interactions($crate::InteractionsRespondParams) -> $crate::InteractionsRespondResponse =>
+        ["Respond to session interactions", "Accepts or declines open approvals and questions, with values for a question's fields. Responses apply independently; the first valid one settles an interaction. An accepted non-blocking answer steers the active run or starts one, named by deliveredTo. A response whose wait runs out reports pending and can still apply."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ControlSession),
+        http: (POST, "/api/v1/universes/{universe}/sessions/{sessionId}/interactions/respond", [("sessionId", "sessionId")], [], Json, Ok),
     $crate::METHOD_SESSION_RUNS_STEER => steer_run($crate::RunSteerParams) -> $crate::RunSteerResponse =>
-        ["Steer the active run", "Injects input into the named active run; the model sees it at the next turn boundary without interrupting the in-flight turn. A parked run holds it without waking. Rejected for queued, cancelling, or finished runs. Supply submissionId so a retry lands once; a wait that runs out fails with operationPending and the steering can still land."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ControlSession),
+        ["Steer the active run", "A Lightspeed run receives steering at its next turn boundary. A parked run holds the instruction until it resumes. An external agent that supports steering can receive text during its active prompt. Queued, cancelling, and finished runs reject steering. Retry with the same submissionId. On operationPending, the instruction may still arrive."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ControlSession),
         http: (POST, "/api/v1/universes/{universe}/sessions/{sessionId}/runs/{runId}/steer", [("sessionId", "sessionId"), ("runId", "runId")], [], Json, Ok),
     $crate::METHOD_SESSION_SKILLS_LIST => list_skills($crate::SkillListParams) -> $crate::SkillListResponse =>
         ["List available session skills", "Returns separate VFS and environment catalogs with source, reference, availability, readable skill paths, and warnings. Refreshes only when open with no active or queued run, without waking environments. Absent catalogs are omitted."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
@@ -349,6 +361,9 @@ macro_rules! for_each_universe_operation {
     $crate::METHOD_ENVIRONMENTS_READ => read_environment($crate::EnvironmentReadParams) -> $crate::EnvironmentReadResponse =>
         ["Read an environment", "Returns one environment: its source, lifecycle state, derived display status, state message, close reason, daemon build, and the latest provider observation."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
         http: (GET, "/api/v1/universes/{universe}/environments/{environmentId}", [("environmentId", "environmentId")], [], Json, Ok),
+    $crate::METHOD_ENVIRONMENTS_AGENTS_LIST => list_environment_agents($crate::EnvironmentAgentListParams) -> $crate::EnvironmentAgentListResponse =>
+        ["List environment agents", "Reads the configured agents advertised by the live environment daemon. An environment without configured agents returns an empty list. A powered-down environment can wake on this handshake."], access: $crate::MethodAccess::Universe($crate::UniverseAction::UseResource),
+        http: (GET, "/api/v1/universes/{universe}/environments/{environmentId}/agents", [("environmentId", "environmentId")], [], Json, Ok),
     $crate::METHOD_ENVIRONMENTS_UPDATE => update_environment($crate::EnvironmentUpdateParams) -> $crate::EnvironmentUpdateResponse =>
         ["Update an environment", "Replaces the display name and caller metadata of an environment of any kind. Refused for a closed environment."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
         http: (PATCH, "/api/v1/universes/{universe}/environments/{environmentId}", [("environmentId", "environmentId")], [], Json, Ok),

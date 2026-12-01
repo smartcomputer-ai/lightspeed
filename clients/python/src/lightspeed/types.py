@@ -19,8 +19,10 @@ AgentApiErrorKind: TypeAlias = (
     | Literal['unauthenticated']
     | Literal['forbidden']
     | Literal['modelDefaultUnset']
+    | Literal['sessionCapabilityUnavailable']
     | Literal['sessionBootstrapFailed']
     | Literal['sessionExecutionStopped']
+    | Literal['conversationLost']
     | Literal['environmentNotReady']
     | Literal['responseTooLarge']
     | Literal['operationPending']
@@ -66,39 +68,6 @@ class AgentNotificationWorkspacesRemoved(TypedDict):
 class AgentNotificationWatchReset(TypedDict):
     method: Literal['watch/reset']
     params: dict[str, Any]
-
-
-ApprovalDecisionFailureKind: TypeAlias = (
-    Literal[
-        'invalidId',
-        'unknown',
-        'foreignRun',
-        'alreadyDecided',
-        'cancelled',
-        'duplicate',
-        'invalidNote',
-        'rejected',
-    ]
-    | Literal['internal']
-)
-
-
-ApprovalDecisionKind: TypeAlias = Literal['approve', 'reject']
-
-
-ApprovalDecisionStatus: TypeAlias = Literal['decided', 'failed'] | Literal['pending']
-
-
-class ApprovalSubjectView1(TypedDict):
-    argumentsPreview: str
-    argumentsRef: str
-    kind: Literal['mcpToolCall']
-    serverId: str
-    serverLabel: str
-    toolName: str
-
-
-ApprovalSubjectView: TypeAlias = ApprovalSubjectView1
 
 
 class AttachmentSourceView(TypedDict):
@@ -745,10 +714,10 @@ class ContextEntrySourceViewAssistantOutput(TypedDict):
     type: Literal['assistantOutput']
 
 
-class ContextEntrySourceViewApprovalDecision(TypedDict):
-    approvalId: str
+class ContextEntrySourceViewInteractionResponse(TypedDict):
+    interactionId: str
     runId: str
-    type: Literal['approvalDecision']
+    type: Literal['interactionResponse']
 
 
 class ContextEntrySourceViewTool(TypedDict):
@@ -769,15 +738,26 @@ class ContextEntrySourceViewRuntime(TypedDict):
     type: Literal['runtime']
 
 
+class ContextEntrySourceViewExternalAgent(TypedDict):
+    """
+    Produced by an external session's agent during the run: a message,
+    reasoning, a tool call or a tool result. External runs have no turns.
+    """
+
+    runId: str
+    type: Literal['externalAgent']
+
+
 ContextEntrySourceView: TypeAlias = (
     ContextEntrySourceViewContextEdit
     | ContextEntrySourceViewRunInput
     | ContextEntrySourceViewSteering
     | ContextEntrySourceViewAssistantOutput
-    | ContextEntrySourceViewApprovalDecision
+    | ContextEntrySourceViewInteractionResponse
     | ContextEntrySourceViewTool
     | ContextEntrySourceViewReasoning
     | ContextEntrySourceViewRuntime
+    | ContextEntrySourceViewExternalAgent
 )
 
 
@@ -877,8 +857,8 @@ class CredentialGrantImportParams(TypedDict):
     metadata: NotRequired[Any]
     """
     Non-secret, caller-defined metadata stored on the grant and returned
-    by reads (for example which product a pasted subscription token
-    belongs to). Must be a JSON object; never put secret material here.
+    by reads (for example which system a pasted token belongs to). Must
+    be a JSON object; never put secret material here.
     """
     providerId: NotRequired[str | None]
     scopes: NotRequired[list[str]]
@@ -1269,6 +1249,26 @@ read-only files with commands is deliberately not expressible.
 """
 
 
+class EnvironmentAgentListParams(TypedDict):
+    environmentId: str
+
+
+class EnvironmentAgentView(TypedDict):
+    """
+    A configured agent available for external sessions on this environment.
+    """
+
+    agentId: str
+    """
+    Environment-local identity accepted by external session creation.
+    """
+    displayName: str
+    driver: str
+    """
+    Protocol driver advertised by the daemon, for example `acp`.
+    """
+
+
 class EnvironmentAttachment(TypedDict):
     """
     One environment the session may use. Exactly one of `environmentId` and
@@ -1439,6 +1439,19 @@ class EnvironmentIngressPutParams(TypedDict):
     Ensure (`true`) or remove (`false`) the provider's public ingress.
     """
     environmentId: str
+
+
+class EnvironmentMcpServerView(TypedDict):
+    """
+    An MCP server installed on this environment.
+    """
+
+    displayName: str
+    name: str
+    """
+    Environment-local name. A session's tools of this server are named
+    `<name>__<tool>`.
+    """
 
 
 EnvironmentPowerStateView: TypeAlias = (
@@ -1870,6 +1883,98 @@ class EventJoinsView(TypedDict):
     turnId: NotRequired[str | None]
 
 
+class ExternalAgentDiagnosticViewInstanceStarted(TypedDict):
+    """
+    What the supervisor observed about an external session's agent process.
+    Diagnostic only: the transcript and the run lifecycle never depend on it.
+    """
+
+    type: Literal['instanceStarted']
+
+
+class ExternalAgentDiagnosticViewInstanceStopped(TypedDict):
+    """
+    What the supervisor observed about an external session's agent process.
+    Diagnostic only: the transcript and the run lifecycle never depend on it.
+    """
+
+    type: Literal['instanceStopped']
+
+
+class ExternalAgentDiagnosticViewInstanceLost(TypedDict):
+    """
+    The instance ended without being asked to stop.
+    """
+
+    reason: str
+    type: Literal['instanceLost']
+
+
+class ExternalAgentDiagnosticViewCapabilitiesNegotiated(TypedDict):
+    """
+    What the supervisor observed about an external session's agent process.
+    Diagnostic only: the transcript and the run lifecycle never depend on it.
+    """
+
+    loadSession: bool
+    supportsSteering: bool
+    type: Literal['capabilitiesNegotiated']
+
+
+class ExternalAgentDiagnosticViewConversationBound(TypedDict):
+    """
+    The instance opened a new agent conversation or restored the recorded one.
+    """
+
+    conversationId: str
+    restored: bool
+    type: Literal['conversationBound']
+
+
+class ExternalAgentDiagnosticViewCommandDispatched(TypedDict):
+    """
+    A command was written to the agent.
+    """
+
+    agentMessageWarning: NotRequired[str | None]
+    """
+    Passive agent notes omitted from this prompt due to its delivery limits.
+    """
+    operationId: str
+    type: Literal['commandDispatched']
+
+
+ExternalAgentDiagnosticViewJournalGap = TypedDict(
+    'ExternalAgentDiagnosticViewJournalGap',
+    {
+        'from': int,
+        'through': int,
+        'type': Literal['journalGap'],
+    },
+)
+
+
+ExternalAgentDiagnosticView: TypeAlias = (
+    ExternalAgentDiagnosticViewInstanceStarted
+    | ExternalAgentDiagnosticViewInstanceStopped
+    | ExternalAgentDiagnosticViewInstanceLost
+    | ExternalAgentDiagnosticViewCapabilitiesNegotiated
+    | ExternalAgentDiagnosticViewConversationBound
+    | ExternalAgentDiagnosticViewCommandDispatched
+    | ExternalAgentDiagnosticViewJournalGap
+)
+"""
+What the supervisor observed about an external session's agent process.
+Diagnostic only: the transcript and the run lifecycle never depend on it.
+"""
+
+
+ExternalOptionValue: TypeAlias = str | bool
+
+
+ExternalSessionConfigKind: TypeAlias = Literal['external']
+
+
 class GitHubInstallationView(TypedDict):
     accountLogin: NotRequired[str | None]
     installationId: int
@@ -1929,10 +2034,8 @@ class InputItemCatalog(TypedDict):
     A client-owned catalog document: what the model may pick from (a
     directory, a roster, a menu), rendered by the client as text. Accepted
     only by `session/context/append` under a client key; run input rejects
-    it. A changed catalog supersedes the earlier version instead of
-    replacing it, so the earlier version stays rendered and the provider
-    prefix cache holds; superseded versions are dropped at the next
-    context rewrite or beyond a per-key cap.
+    it. Each changed version appends to the model's history. Earlier
+    versions keep their positions until compaction covers them.
     """
 
     text: str
@@ -1945,6 +2048,174 @@ class InputItemCatalog(TypedDict):
     Cannot contain NUL.
     """
     type: Literal['catalog']
+
+
+InteractionAction: TypeAlias = Literal['accept', 'decline']
+
+
+class InteractionChoiceView(TypedDict):
+    label: NotRequired[str | None]
+    value: str
+
+
+class InteractionFieldInputViewText(TypedDict):
+    """
+    The value a field takes: text is a string, a number a JSON number, a
+    boolean a JSON boolean, and a choice the chosen option's value, or a list
+    of values when `multiple` is set.
+    """
+
+    maxLength: NotRequired[int | None]
+    type: Literal['text']
+
+
+class InteractionFieldInputViewNumber(TypedDict):
+    """
+    The value a field takes: text is a string, a number a JSON number, a
+    boolean a JSON boolean, and a choice the chosen option's value, or a list
+    of values when `multiple` is set.
+    """
+
+    integer: NotRequired[bool]
+    maximum: NotRequired[float | None]
+    minimum: NotRequired[float | None]
+    type: Literal['number']
+
+
+class InteractionFieldInputViewBoolean(TypedDict):
+    """
+    The value a field takes: text is a string, a number a JSON number, a
+    boolean a JSON boolean, and a choice the chosen option's value, or a list
+    of values when `multiple` is set.
+    """
+
+    type: Literal['boolean']
+
+
+class InteractionFieldInputViewChoice(TypedDict):
+    """
+    The value a field takes: text is a string, a number a JSON number, a
+    boolean a JSON boolean, and a choice the chosen option's value, or a list
+    of values when `multiple` is set.
+    """
+
+    allowOther: NotRequired[bool]
+    """
+    A value outside the options is accepted as the responder's own answer.
+    """
+    multiple: NotRequired[bool]
+    options: list[InteractionChoiceView]
+    type: Literal['choice']
+
+
+InteractionFieldInputView: TypeAlias = (
+    InteractionFieldInputViewText
+    | InteractionFieldInputViewNumber
+    | InteractionFieldInputViewBoolean
+    | InteractionFieldInputViewChoice
+)
+"""
+The value a field takes: text is a string, a number a JSON number, a
+boolean a JSON boolean, and a choice the chosen option's value, or a list
+of values when `multiple` is set.
+"""
+
+
+class InteractionFieldView(TypedDict):
+    """
+    One value an accepted response supplies.
+    """
+
+    description: NotRequired[str | None]
+    id: str
+    input: InteractionFieldInputView
+    required: NotRequired[bool]
+    title: NotRequired[str | None]
+
+
+InteractionKind: TypeAlias = Literal['approval', 'input']
+
+
+InteractionResponseFailureKind: TypeAlias = (
+    Literal['invalidId', 'unknown', 'duplicate', 'invalidNote', 'rejected']
+    | Literal['alreadySettled']
+    | Literal['expired']
+    | Literal['invalidValues']
+    | Literal['internal']
+)
+
+
+InteractionResponseStatus: TypeAlias = (
+    Literal['responded', 'failed'] | Literal['pending']
+)
+
+
+class InteractionSubjectViewExternalAgent(TypedDict):
+    """
+    A permission requested by the environment's external harness.
+    """
+
+    kind: Literal['externalAgent']
+    options: list[str]
+    title: str
+
+
+class InteractionSubjectViewMcpToolCall(TypedDict):
+    argumentsPreview: str
+    argumentsRef: str
+    kind: Literal['mcpToolCall']
+    serverId: str
+    serverLabel: str
+    toolName: str
+
+
+class InteractionSubjectViewQuestion(TypedDict):
+    """
+    A question from the agent. Its fields say what an answer supplies.
+    """
+
+    kind: Literal['question']
+    message: str
+
+
+InteractionSubjectView: TypeAlias = (
+    InteractionSubjectViewExternalAgent
+    | InteractionSubjectViewMcpToolCall
+    | InteractionSubjectViewQuestion
+)
+
+
+InteractionValue: TypeAlias = bool | float | str | list[str]
+"""
+One value of a response: a string, number, boolean, or list of strings,
+as the field's input type requires.
+"""
+
+
+class InteractionView(TypedDict):
+    """
+    A request a run raised for a response from outside the run. An approval
+    asks for a decision that grants authority; an input request asks for
+    information. A blocking interaction holds its run and expires with it. A
+    non-blocking one stays open after its run ends; an accepted response then
+    reaches the session as input. Anyone allowed to control the session can
+    respond, whether a person, a program or another agent.
+    """
+
+    blocking: bool
+    fields: NotRequired[list[InteractionFieldView]]
+    """
+    What an accepted response supplies, keyed by field id in `values`.
+    Empty for a plain decision.
+    """
+    interactionId: str
+    kind: InteractionKind
+    requestedAtMs: int
+    runId: str
+    """
+    The run that raised it.
+    """
+    subject: InteractionSubjectView
 
 
 class LimitsConfig(TypedDict):
@@ -2338,12 +2609,6 @@ class ModelView(TypedDict):
     """
 
 
-class PendingApprovalView(TypedDict):
-    approvalId: str
-    requestedAtMs: int
-    subject: ApprovalSubjectView
-
-
 class PollCursorSpecIdSet(TypedDict):
     """
     Dot path to each item's id.
@@ -2561,6 +2826,7 @@ class RunCancelParams(TypedDict):
 
 
 RunFailureKindView: TypeAlias = Literal[
+    'agentInterrupted',
     'contextFailure',
     'modelFailure',
     'requestRejected',
@@ -2568,6 +2834,7 @@ RunFailureKindView: TypeAlias = Literal[
     'contentFiltered',
     'limitExceeded',
     'internal',
+    'conversationLost',
 ]
 """
 Why a run failed, as the harness classified it.
@@ -2636,7 +2903,11 @@ class RunSummaryView(TypedDict):
     """
     finishedAtMs: NotRequired[int | None]
     id: str
-    pendingApprovals: NotRequired[list[PendingApprovalView]]
+    pendingInteractions: NotRequired[list[InteractionView]]
+    """
+    Open interactions this run raised. A blocking one holds the run; a
+    non-blocking one may stay open after the run ends.
+    """
     source: RunSummarySourceView
     startedAtMs: NotRequired[int | None]
     status: RunStatus
@@ -2698,6 +2969,34 @@ class SessionCloseParams(TypedDict):
     sessionId: str
 
 
+class SessionConfigChoice(TypedDict):
+    description: NotRequired[str | None]
+    name: str
+    value: str
+
+
+class SessionConfigOptionBoolean(TypedDict):
+    category: NotRequired[str | None]
+    currentValue: bool
+    description: NotRequired[str | None]
+    id: str
+    name: str
+    type: Literal['boolean']
+
+
+class SessionConfigOptionsParams(TypedDict):
+    sessionId: str
+
+
+class SessionConfigSelectEntry1(TypedDict):
+    group: str
+    name: str
+    options: list[SessionConfigChoice]
+
+
+SessionConfigSelectEntry: TypeAlias = SessionConfigChoice | SessionConfigSelectEntry1
+
+
 class SessionDeleteParams(TypedDict):
     cascade: NotRequired[bool]
     """
@@ -2717,6 +3016,71 @@ class SessionDeleteParams(TypedDict):
     """
 
 
+class SessionDraftChangeAppend(TypedDict):
+    """
+    Extend an existing item's text.
+    """
+
+    generation: str
+    """
+    Provider attempt or environment agent instance owning the item.
+    """
+    itemId: str
+    runId: str
+    text: str
+    turnId: NotRequired[str | None]
+    type: Literal['append']
+
+
+class SessionDraftChangeRemove(TypedDict):
+    """
+    Identity of one live item within a follow connection.
+    """
+
+    generation: str
+    """
+    Provider attempt or environment agent instance owning the item.
+    """
+    itemId: str
+    runId: str
+    turnId: NotRequired[str | None]
+    type: Literal['remove']
+
+
+SessionDraftKind: TypeAlias = Literal['assistant', 'reasoning', 'tool']
+
+
+SessionEngine: TypeAlias = Literal['core', 'external']
+
+
+class SessionEngineInputCore(TypedDict):
+    """
+    The external launch is owned and advertised by the selected environment.
+    """
+
+    type: Literal['core']
+
+
+class SessionEngineInputExternal(TypedDict):
+    """
+    The external launch is owned and advertised by the selected environment.
+    """
+
+    agentId: str
+    cwd: NotRequired[str | None]
+    """
+    Absolute path in the environment. Omit to use envd's working directory.
+    """
+    environmentId: str
+    type: Literal['external']
+
+
+SessionEngineInput: TypeAlias = SessionEngineInputCore | SessionEngineInputExternal
+"""
+The external launch is owned and advertised by the selected environment.
+"""
+
+
 class SessionEnvironmentActivateParams(TypedDict):
     environmentId: str
     sessionId: str
@@ -2727,6 +3091,40 @@ class SessionEnvironmentDeactivateParams(TypedDict):
 
 
 SessionEventDirection: TypeAlias = Literal['forward', 'backward']
+
+
+class SessionEventKindViewExternalSessionOpened(TypedDict):
+    """
+    A supervised harness started a session on an environment.
+    """
+
+    agentId: str
+    cwd: NotRequired[str | None]
+    driver: str
+    environmentId: str
+    type: Literal['externalSessionOpened']
+
+
+class SessionEventKindViewExternalAgentDiagnostic(TypedDict):
+    """
+    Supervision of the agent process that serves this external session.
+    """
+
+    diagnostic: ExternalAgentDiagnosticView
+    instanceId: str
+    type: Literal['externalAgentDiagnostic']
+
+
+class SessionEventKindViewExternalConversationLost(TypedDict):
+    """
+    The external agent's conversation can no longer be loaded, so the
+    session cannot continue it. Final: runs already accepted fail with
+    `conversationLost`, and new runs are refused with the error kind
+    `conversationLost`. The session stays readable and closable.
+    """
+
+    reason: str
+    type: Literal['externalConversationLost']
 
 
 class SessionEventKindViewSessionOpened(TypedDict):
@@ -2837,41 +3235,59 @@ class SessionEventKindViewRunCancellationRequested(TypedDict):
     type: Literal['runCancellationRequested']
 
 
-class SessionEventKindViewApprovalRequested(TypedDict):
-    approvalId: str
-    runId: str
-    subject: ApprovalSubjectView
-    type: Literal['approvalRequested']
-
-
-class SessionEventKindViewApprovalRunParked(TypedDict):
-    runId: str
-    type: Literal['approvalRunParked']
-
-
-class SessionEventKindViewApprovalRunUnparked(TypedDict):
+class SessionEventKindViewInteractionRequested(TypedDict):
     """
-    No approval remains and no batch holds the run parked, so it is working
-    again even if no other event follows for a while.
+    The run raised an interaction. `interaction` is as it appears in
+    `pendingInteractions`.
+    """
+
+    interaction: InteractionView
+    runId: str
+    type: Literal['interactionRequested']
+
+
+class SessionEventKindViewInteractionRunParked(TypedDict):
+    """
+    The run waits on its blocking interactions.
     """
 
     runId: str
-    type: Literal['approvalRunUnparked']
+    type: Literal['interactionRunParked']
 
 
-class SessionEventKindViewApprovalDecided(TypedDict):
-    approvalId: str
-    decidedBy: NotRequired[Attribution | None]
-    decision: ApprovalDecisionKind
+class SessionEventKindViewInteractionRunUnparked(TypedDict):
+    """
+    No blocking interaction remains and no batch holds the run parked, so it
+    is working again even if no other event follows for a while.
+    """
+
+    runId: str
+    type: Literal['interactionRunUnparked']
+
+
+class SessionEventKindViewInteractionResponded(TypedDict):
+    """
+    `run_id` is the run that raised the interaction, which for a
+    non-blocking interaction may have ended.
+    """
+
+    action: InteractionAction
+    interactionId: str
     note: NotRequired[str | None]
+    respondedBy: NotRequired[Attribution | None]
     runId: str
-    type: Literal['approvalDecided']
+    type: Literal['interactionResponded']
+    values: NotRequired[dict[str, InteractionValue]]
 
 
-class SessionEventKindViewApprovalCancelled(TypedDict):
-    approvalId: str
+class SessionEventKindViewInteractionExpired(TypedDict):
+    """
+    The interaction ended without a response, as when its run ended.
+    """
+
+    interactionId: str
     runId: str
-    type: Literal['approvalCancelled']
+    type: Literal['interactionExpired']
 
 
 class SessionEventKindViewRunCompleted(TypedDict):
@@ -3091,6 +3507,14 @@ SessionExecutionFailureView: TypeAlias = Literal[
 How an open session's workflow execution stopped. A session that closed
 normally never reports one.
 """
+
+
+class SessionFollowParams(TypedDict):
+    after: NotRequired[int | None]
+    """
+    Last durable sequence applied. Omission starts at the beginning of history.
+    """
+    sessionId: str
 
 
 SessionJobCancelScopeView: TypeAlias = Literal['job', 'dependents']
@@ -3407,9 +3831,10 @@ class SkillLocationView(TypedDict):
     skillDocPath: str
 
 
-class SubagentAgentPin(TypedDict):
+class SubagentAgentPin1(TypedDict):
     """
-    The profile a sub-agent was spawned from, pinned at its revision.
+    The delegate selected when the child was created. Native children pin a
+    profile revision. External children pin the named environment agent.
     """
 
     profileId: ProfileId
@@ -3418,6 +3843,15 @@ class SubagentAgentPin(TypedDict):
 
 class SubagentAgentRef(TypedDict):
     profileId: ProfileId
+
+
+class SubagentEnvironmentAgent(TypedDict):
+    """
+    Identifies an advertised agent on its environment.
+    """
+
+    agentId: str
+    environmentId: str
 
 
 class SubagentLimitsView(TypedDict):
@@ -3431,21 +3865,22 @@ class SubagentLimitsView(TypedDict):
 
 class SubagentsFeature(TypedDict):
     """
-    Grants sub-agent delegation: `agent_run` (joined, result inline) and
-    `agent_spawn` (promise, joined with `await`) over the listed agent
-    profiles. Limits are root-scoped and attenuating: every descendant of a
-    root session counts against the root, and a nested grant can narrow but
-    never widen the limits pinned on its origin.
+    Grants `agent_run` and `agent_delegate` over the listed profiles and
+    environment agents. Every outstanding assignment counts against the root
+    session's concurrency limit. Nested grants can further narrow the limits.
     """
 
-    agents: list[SubagentAgentRef]
+    agents: NotRequired[list[SubagentAgentRef]]
     """
-    The agent menu. Every id must name an existing profile; the model
-    picks by id and reads descriptions from the sub-agent catalog.
+    Native delegates available by profile ID.
+    """
+    allowEnvironmentAgents: NotRequired[bool]
+    """
+    Allow delegation to agents advertised by attached environments with exec or jobs access.
     """
     maxConcurrent: NotRequired[int]
     """
-    Open sessions under the root at any time, excluding the root.
+    Maximum outstanding assignments across the delegation tree.
     """
     maxDepth: NotRequired[int]
     """
@@ -4080,23 +4515,6 @@ class AgentProfileSummary(TypedDict):
     profileId: ProfileId
     revision: int
     updatedAtMs: int
-
-
-class ApprovalDecisionFailure(TypedDict):
-    kind: ApprovalDecisionFailureKind
-    message: str
-
-
-class ApprovalDecisionInput(TypedDict):
-    approvalId: str
-    decision: ApprovalDecisionKind
-    note: NotRequired[str | None]
-
-
-class ApprovalDecisionResult(TypedDict):
-    approvalId: str
-    failure: NotRequired[ApprovalDecisionFailure | None]
-    status: ApprovalDecisionStatus
 
 
 class AvailableEnvironmentProviderListResponse(TypedDict):
@@ -4890,6 +5308,19 @@ class DeploymentUniverseDeleteResponse(TypedDict):
     universeId: str
 
 
+class EnvironmentAgentListResponse(TypedDict):
+    agents: list[EnvironmentAgentView]
+    """
+    The agents advertised by the environment's current daemon.
+    """
+    mcpServers: NotRequired[list[EnvironmentMcpServerView]]
+    """
+    The MCP servers installed on the environment, as its current daemon
+    advertises them. A session offers them to its model through the
+    `environment` setting of its `mcp` feature.
+    """
+
+
 class EnvironmentCreateParams(TypedDict):
     displayName: NotRequired[str | None]
     environmentId: NotRequired[str | None]
@@ -4996,6 +5427,37 @@ class EnvironmentListParams(TypedDict):
     """
     Only environments in this lifecycle state. `closed` lists closed
     environments without `includeClosed`.
+    """
+
+
+class EnvironmentMcpConfig(TypedDict):
+    """
+    How a session uses the MCP servers its active environment advertises:
+    the stdio servers an operator installed on the machine. They are not in
+    the universe catalog, so exposure and approval are set here for all of
+    them.
+
+    Lightspeed always runs these servers on the environment and calls them
+    itself, so they work with every model provider. A server's process is
+    shared by the session's calls and keeps its state, such as an open browser
+    page, until it has been unused for a while. The next call then starts a
+    new process and tells the model that the earlier state is gone.
+
+    The servers belong to the active environment and need `exec` access to it.
+    Their tools are named `<server>__<tool>`.
+    """
+
+    approval: NotRequired[RemoteMcpApprovalPolicy]
+    exposure: NotRequired[RemoteMcpExposure]
+    """
+    `search`, the default, lets the model find tools on demand and starts
+    a server only when one is used. `inject` puts every tool into each
+    request, which starts the servers when a turn begins.
+    """
+    servers: NotRequired[list[str] | None]
+    """
+    Non-empty subset of the advertised server names offered to this
+    session; absent offers every advertised server.
     """
 
 
@@ -5203,6 +5665,14 @@ class EnvironmentView(TypedDict):
     updatedAtMs: int
 
 
+class ExternalSessionConfig(TypedDict):
+    options: dict[str, ExternalOptionValue]
+    """
+    Explicit overrides. Omitted IDs follow the harness's settings.
+    """
+    type: ExternalSessionConfigKind
+
+
 class GenerationConfig(TypedDict):
     """
     Turn-shaping defaults applied to every LLM generation. Per-run overrides
@@ -5268,6 +5738,42 @@ InputItem: TypeAlias = (
 )
 
 
+class InteractionResponseFailure(TypedDict):
+    kind: InteractionResponseFailureKind
+    message: str
+
+
+class InteractionResponseInput(TypedDict):
+    action: InteractionAction
+    interactionId: str
+    note: NotRequired[str | None]
+    values: NotRequired[dict[str, InteractionValue]]
+    """
+    Answers keyed by field id. Required with `accept` for each required
+    field; a decline carries none.
+    """
+
+
+class InteractionResponseResult(TypedDict):
+    deliveredTo: NotRequired[str | None]
+    """
+    The run that received a non-blocking response as input: the active run
+    it steered, or the run it started.
+    """
+    failure: NotRequired[InteractionResponseFailure | None]
+    interactionId: str
+    status: InteractionResponseStatus
+
+
+class InteractionsRespondParams(TypedDict):
+    responses: list[InteractionResponseInput]
+    sessionId: str
+
+
+class InteractionsRespondResponse(TypedDict):
+    results: list[InteractionResponseResult]
+
+
 class McpAdvertisedToolView(TypedDict):
     annotations: NotRequired[McpToolAnnotationsView | None]
     description: NotRequired[str | None]
@@ -5281,6 +5787,11 @@ class McpFeature(TypedDict):
     catalog. Server ids must be unique; an empty list grants no MCP tools.
     """
 
+    environment: NotRequired[EnvironmentMcpConfig | None]
+    """
+    Offers the MCP servers installed on the session's active environment.
+    Absent offers none. Requires the `environments` feature.
+    """
     servers: NotRequired[list[McpServerAttachment]]
     version: NotRequired[int]
 
@@ -5457,10 +5968,27 @@ class ProfileListResponse(TypedDict):
 
 
 class ProviderContextDisplayView(TypedDict):
+    """
+    The tool step of a context entry whose tool Lightspeed did not schedule: a
+    provider-hosted tool, or a tool an external agent ran. Scheduled tools report
+    through tool batches instead.
+    """
+
     arguments: NotRequired[str | None]
+    """
+    Absent on an external agent's tool call, whose entry `text` holds them.
+    """
+    durationMs: NotRequired[int | None]
+    """
+    Elapsed milliseconds of the call, when the tool's host reported or
+    observed them. Present only on a finished call.
+    """
     error: NotRequired[str | None]
     isError: NotRequired[bool]
     output: NotRequired[str | None]
+    """
+    Absent on an external agent's tool result, whose entry `text` holds it.
+    """
     status: ToolItemStatus
     summary: ToolCallDisplayView
     toolName: str
@@ -5478,17 +6006,6 @@ class ResourceAccessSummary(TypedDict):
     Absent for work whose creator was not recorded.
     """
     visibility: Visibility
-
-
-class RunApprovalsDecideParams(TypedDict):
-    decisions: list[ApprovalDecisionInput]
-    runId: str
-    sessionId: str
-
-
-class RunApprovalsDecideResponse(TypedDict):
-    results: list[ApprovalDecisionResult]
-    run: RunSummaryView
 
 
 class RunCancelResponse(TypedDict):
@@ -5531,7 +6048,8 @@ class RunSteerParams(TypedDict):
     at the next turn boundary of the run; it does not interrupt the
     in-flight turn or wake a parked run. If the run fails before that
     boundary, the input still enters context and the next run sees it as
-    history. Cancelling the run drops it.
+    history. Cancelling the run drops it. External agents that advertise
+    steering accept user text and acknowledge injection into the active prompt.
     """
     runId: str
     """
@@ -5568,8 +6086,58 @@ class SessionCloseResponse(TypedDict):
     session: SessionMutationView
 
 
+class SessionConfigOptionSelect(TypedDict):
+    category: NotRequired[str | None]
+    currentValue: str
+    description: NotRequired[str | None]
+    id: str
+    name: str
+    options: list[SessionConfigSelectEntry]
+    type: Literal['select']
+
+
+SessionConfigOption: TypeAlias = SessionConfigOptionSelect | SessionConfigOptionBoolean
+
+
+class SessionConfigOptionsResponse(TypedDict):
+    config: ExternalSessionConfig
+    configRevision: int
+    options: list[SessionConfigOption]
+    """
+    Settings advertised by this harness session, in its preferred order.
+    """
+    requiresConfirmation: NotRequired[bool]
+    """
+    A previous write may have changed the harness before it failed. Save
+    the desired configuration successfully before starting another run.
+    """
+
+
 class SessionConfigPutResponse(TypedDict):
     session: SessionMutationView
+
+
+class SessionDraftItemView(TypedDict):
+    """
+    A live item: text a run is still producing, shown until a committed event replaces it.
+    """
+
+    callId: NotRequired[str | None]
+    """
+    For a tool draft, the `callId` of the committed tool call whose output it shows.
+    """
+    generation: str
+    """
+    Provider attempt or environment agent instance owning the item.
+    """
+    itemId: str
+    kind: SessionDraftKind
+    runId: str
+    text: str
+    """
+    The item's text from its first byte. Appends may still extend it.
+    """
+    turnId: NotRequired[str | None]
 
 
 class SessionEventKindViewTurnGenerationCompleted(TypedDict):
@@ -5683,115 +6251,8 @@ class SessionJobStartedView(TypedDict):
     status: SessionJobStatusView
 
 
-class SessionOriginView(TypedDict):
-    """
-    Typed provenance of a delegated (sub-agent) session: who created it,
-    under which root, at what depth, and the effective limits it was spawned
-    with. Provenance, never ownership — the child is an ordinary session.
-    """
-
-    agent: SubagentAgentPin
-    depth: int
-    """
-    Absolute depth from the root; a root's direct child is 1.
-    """
-    invocationId: str
-    """
-    The workflow-tool invocation that created the child.
-    """
-    kind: SessionOriginKind
-    limits: SubagentLimitsView
-    parentRunId: str
-    parentSessionId: str
-    rootSessionId: str
-    """
-    Nearest ancestor without an origin; root-scoped limits count every
-    session naming this root.
-    """
-
-
 class SessionShareResponse(TypedDict):
     access: ResourceAccessSummary
-
-
-class SessionSummaryView(TypedDict):
-    """
-    Display fields materialized with the session log.
-    """
-
-    access: ResourceAccessSummary
-    """
-    The audience of the session's root: whether it is shared with the
-    universe, and who created it.
-    """
-    activeEnvironmentId: NotRequired[str | None]
-    """
-    Environment selected by the session event log.
-    """
-    activity: SessionActivity
-    """
-    What the session is doing now: idle, working on a run, or waiting for
-    an approval.
-    """
-    activityPhase: NotRequired[str | None]
-    """
-    Open vocabulary: awaiting while a run is parked on promises. Approval waiting remains in activity.
-    """
-    activitySinceMs: NotRequired[int | None]
-    """
-    When the current non-idle activity or phase began; absent while idle.
-    """
-    attachments: NotRequired[SessionAttachmentsView]
-    """
-    Attached catalog resource ids, grouped by kind.
-    """
-    closedAtMs: NotRequired[int | None]
-    createdAtMs: int
-    displayName: NotRequired[str | None]
-    executionFailure: NotRequired[SessionExecutionFailureView | None]
-    """
-    Last observed stopped workflow execution, cleared on recovery.
-    """
-    id: str
-    lastMessageAtMs: NotRequired[int | None]
-    """
-    Observation time when the preview message entered the event log.
-    """
-    lastMessageOrigin: NotRequired[str | None]
-    """
-    Application-supplied display provenance of the preview message; not authenticated identity.
-    """
-    lastMessagePreview: NotRequired[str | None]
-    """
-    Latest nonempty user or assistant message reduced to one plain line of at most 200 Unicode characters.
-    """
-    lastMessageRole: NotRequired[ContextMessageRoleView | None]
-    """
-    Role of the message represented by lastMessagePreview.
-    """
-    lastRun: NotRequired[SessionLastRunView | None]
-    """
-    Most recent terminal run, independent of the current activity.
-    """
-    lifecycleControlled: bool
-    """
-    True only when the session's integration names a lifecycle controller.
-    """
-    lifecycleStatus: SessionLifecycleStatus
-    metadata: NotRequired[dict[str, str]]
-    """
-    Descriptive key/value metadata; empty when none was set.
-    """
-    origin: NotRequired[SessionOriginView | None]
-    """
-    Sub-agent lineage; absent for root sessions.
-    """
-    retention: SessionRetentionView
-    revision: NotRequired[int]
-    """
-    Monotonic revision of visible summary fields; log-only appends do not advance it.
-    """
-    updatedAtMs: int
 
 
 class SkillListItem(TypedDict):
@@ -5804,6 +6265,22 @@ class SkillListItem(TypedDict):
     name: str
     shortDescription: NotRequired[str | None]
     skillId: str
+
+
+class SubagentAgentPin2(TypedDict):
+    """
+    The delegate selected when the child was created. Native children pin a
+    profile revision. External children pin the named environment agent.
+    """
+
+    external: SubagentEnvironmentAgent
+
+
+SubagentAgentPin: TypeAlias = SubagentAgentPin1 | SubagentAgentPin2
+"""
+The delegate selected when the child was created. Native children pin a
+profile revision. External children pin the named environment agent.
+"""
 
 
 class ToolCallView(TypedDict):
@@ -6006,15 +6483,6 @@ class WorkflowToolDefinitionInput(TypedDict):
     The workflow-tool namespace: what invocations and bindings are keyed on. The
     registry identity the model sees through `activeTools` is `tool.name`.
     """
-
-
-class Params(TypedDict):
-    session: SessionSummaryView
-
-
-class AgentNotificationSessionChanged(TypedDict):
-    method: Literal['session/changed']
-    params: Params
 
 
 class Params4(TypedDict):
@@ -6233,20 +6701,6 @@ class BotReadResponse(TypedDict):
     status: NotRequired[BotListStatus]
 
 
-class BotStateView(TypedDict):
-    controller: NotRequired[BotControllerSnapshot | None]
-    """
-    Absent when the controller workflow is not running (a bot that never
-    received an event, or a closed bot whose workflow completed).
-    """
-    sessions: NotRequired[list[SessionSummaryView]]
-    """
-    The bot's sessions and their sub-agents, most recently updated
-    first, each with what it is doing now. Bounded at 2,000 sessions;
-    the least recently updated fall off a larger tree.
-    """
-
-
 class BotTriggerDeleteResponse(TypedDict):
     trigger: BotTriggerView
 
@@ -6319,7 +6773,16 @@ class ContextEntryView(TypedDict):
     """
     content: ContentRefView
     display: NotRequired[ProviderContextDisplayView | None]
+    """
+    Tool step of a provider-hosted tool entry, or of an external agent's tool
+    call or result. Absent for tools Lightspeed scheduled, whose status is in
+    their tool batch.
+    """
     id: str
+    """
+    Unique within the session. An external agent's entry carries its
+    transcript item id, which the item's live draft also uses.
+    """
     key: NotRequired[str | None]
     kind: ContextEntryKindView
     origin: NotRequired[str | None]
@@ -6331,7 +6794,8 @@ class ContextEntryView(TypedDict):
     preview: NotRequired[str | None]
     provenanceRef: NotRequired[str | None]
     """
-    Immutable artifact recording this entry's origin or construction.
+    Immutable artifact recording this entry's origin or construction. For
+    an external agent's entry, the agent's native record of the item.
     """
     providerItemId: NotRequired[str | None]
     """
@@ -6774,15 +7238,23 @@ class SessionConfig(TypedDict):
     """
 
 
+SessionConfigDocument: TypeAlias = ExternalSessionConfig | SessionConfig
+"""
+A session's configuration. The Lightspeed engine uses its existing sparse
+document. An external engine stores selected values by the harness's option ID.
+"""
+
+
 class SessionConfigPutParams(TypedDict):
     """
-    Replace the session config with a complete document. Anything omitted
-    from the document reverts to defaults; an absent feature is revoked.
-    Requires an idle session; putting an identical document is a no-op that
-    leaves the revision untouched.
+    Replace the configuration of an idle session. For core sessions, an
+    absent feature is revoked and an omitted model preserves the current model.
+    For external sessions, removing an option releases the override. The harness
+    determines its effective value and can retain its current setting.
+    Putting an identical document leaves the revision untouched.
     """
 
-    config: SessionConfig
+    config: SessionConfigDocument
     expectedConfigRevision: NotRequired[int | None]
     """
     Checked against the session's current config revision when present;
@@ -6791,9 +7263,42 @@ class SessionConfigPutParams(TypedDict):
     sessionId: str
 
 
-class SessionDeleteResponse(TypedDict):
-    deletedSessionCount: int
-    session: SessionSummaryView
+class SessionDraftChangePut(TypedDict):
+    """
+    Add an item at the end of the live list, or replace an existing item's text in place.
+    """
+
+    item: SessionDraftItemView
+    type: Literal['put']
+
+
+SessionDraftChange: TypeAlias = (
+    SessionDraftChangePut | SessionDraftChangeAppend | SessionDraftChangeRemove
+)
+
+
+class SessionEventKindViewExternalAgentMessageAccepted(TypedDict):
+    """
+    A passive agent note recorded for a future prompt in this external session.
+    """
+
+    entry: ContextEntryView
+    type: Literal['externalAgentMessageAccepted']
+
+
+class SessionEventKindViewExternalEntriesCommitted(TypedDict):
+    """
+    Conversation content of an external session, in the entry shapes native
+    sessions use: the run's input and accepted steering as user messages, and
+    the agent's messages, reasoning, tool calls and tool results, each coalesced
+    and final. Entry sources tie every entry to its run. A tool call or result
+    carries its status, activity display and duration in `display`. External
+    runs have no turns or tool batches, so no `toolBatch*` or `toolCall*`
+    events accompany these entries.
+    """
+
+    entries: list[ContextEntryView]
+    type: Literal['externalEntriesCommitted']
 
 
 class SessionEventKindViewRunAccepted(TypedDict):
@@ -6847,7 +7352,12 @@ class SessionEventKindViewContextKeyPrefixReplaced(TypedDict):
 
 
 SessionEventKindView: TypeAlias = (
-    SessionEventKindViewSessionOpened
+    SessionEventKindViewExternalAgentMessageAccepted
+    | SessionEventKindViewExternalEntriesCommitted
+    | SessionEventKindViewExternalSessionOpened
+    | SessionEventKindViewExternalAgentDiagnostic
+    | SessionEventKindViewExternalConversationLost
+    | SessionEventKindViewSessionOpened
     | SessionEventKindViewSessionConfigChanged
     | SessionEventKindViewWorkflowToolsConfigured
     | SessionEventKindViewSystemWorkflowToolConfigured
@@ -6860,11 +7370,11 @@ SessionEventKindView: TypeAlias = (
     | SessionEventKindViewRunStarted
     | SessionEventKindViewRunSteeringAccepted
     | SessionEventKindViewRunCancellationRequested
-    | SessionEventKindViewApprovalRequested
-    | SessionEventKindViewApprovalRunParked
-    | SessionEventKindViewApprovalRunUnparked
-    | SessionEventKindViewApprovalDecided
-    | SessionEventKindViewApprovalCancelled
+    | SessionEventKindViewInteractionRequested
+    | SessionEventKindViewInteractionRunParked
+    | SessionEventKindViewInteractionRunUnparked
+    | SessionEventKindViewInteractionResponded
+    | SessionEventKindViewInteractionExpired
     | SessionEventKindViewRunCompleted
     | SessionEventKindViewRunFailed
     | SessionEventKindViewRunCancelled
@@ -6934,25 +7444,147 @@ class SessionEventsReadResponse(TypedDict):
     """
 
 
-class SessionListResponse(TypedDict):
-    nextCursor: NotRequired[str | None]
+class SessionFollowRead(TypedDict):
     """
-    Present when more sessions exist past this page. Ordering is most
-    recently updated first; pages can drift under concurrent activity.
+    An update whose single durable event, the one after `after`, exceeds the frame limit.
     """
-    sessions: NotRequired[list[SessionSummaryView]]
+
+    after: EventCursor
+    drafts: list[SessionDraftChange]
+    """
+    Applied after the event, in order.
+    """
 
 
-class SessionMetadataPutResponse(TypedDict):
-    session: SessionSummaryView
+class SessionFollowUpdate(TypedDict):
+    """
+    One applicable follow frame.
+    """
+
+    drafts: list[SessionDraftChange]
+    """
+    Applied after the events, in order.
+    """
+    events: list[SessionEventView]
+    """
+    Consecutive durable events after the previous frame, possibly none.
+    """
+    through: EventCursor
+    """
+    Durable cursor after this frame.
+    """
 
 
-class SessionRenameResponse(TypedDict):
-    session: SessionSummaryView
+class SessionOriginView(TypedDict):
+    """
+    Typed provenance of a delegated (sub-agent) session: who created it,
+    under which root, at what depth, and the effective limits it was spawned
+    with. Provenance, never ownership — the child is an ordinary session.
+    """
+
+    agent: SubagentAgentPin
+    depth: int
+    """
+    Absolute depth from the root; a root's direct child is 1.
+    """
+    invocationId: str
+    """
+    The workflow-tool invocation that created the child.
+    """
+    kind: SessionOriginKind
+    limits: SubagentLimitsView
+    parentRunId: str
+    parentSessionId: str
+    rootSessionId: str
+    """
+    Nearest ancestor without an origin; root-scoped limits count every
+    session naming this root.
+    """
 
 
-class SessionRetentionPutResponse(TypedDict):
-    session: SessionSummaryView
+class SessionSummaryView(TypedDict):
+    """
+    Display fields materialized with the session log.
+    """
+
+    access: ResourceAccessSummary
+    """
+    The audience of the session's root: whether it is shared with the
+    universe, and who created it.
+    """
+    activeEnvironmentId: NotRequired[str | None]
+    """
+    Environment selected by the session event log.
+    """
+    activity: SessionActivity
+    """
+    What the session is doing now: idle, working on a run, or waiting for
+    a response to a blocking interaction.
+    """
+    activityPhase: NotRequired[str | None]
+    """
+    Open vocabulary: awaiting while a run is parked on promises. Approval waiting remains in activity.
+    """
+    activitySinceMs: NotRequired[int | None]
+    """
+    When the current non-idle activity or phase began; absent while idle.
+    """
+    attachments: NotRequired[SessionAttachmentsView]
+    """
+    Attached catalog resource ids, grouped by kind.
+    """
+    closedAtMs: NotRequired[int | None]
+    createdAtMs: int
+    displayName: NotRequired[str | None]
+    engine: NotRequired[SessionEngine]
+    executionFailure: NotRequired[SessionExecutionFailureView | None]
+    """
+    Last observed stopped workflow execution, cleared on recovery.
+    """
+    externalAgentId: NotRequired[str | None]
+    """
+    Environment-defined agent ID selected when an external session opened.
+    """
+    id: str
+    lastMessageAtMs: NotRequired[int | None]
+    """
+    Observation time when the preview message entered the event log.
+    """
+    lastMessageOrigin: NotRequired[str | None]
+    """
+    Application-supplied display provenance of the preview message; not authenticated identity.
+    """
+    lastMessagePreview: NotRequired[str | None]
+    """
+    Latest nonempty user or assistant message reduced to one plain line of at most 200 Unicode characters.
+    """
+    lastMessageRole: NotRequired[ContextMessageRoleView | None]
+    """
+    Role of the message represented by lastMessagePreview.
+    """
+    lastRun: NotRequired[SessionLastRunView | None]
+    """
+    Most recent terminal run, independent of the current activity.
+    """
+    lifecycleControlled: bool
+    """
+    True only when the session's integration names a lifecycle controller.
+    """
+    lifecycleStatus: SessionLifecycleStatus
+    metadata: NotRequired[dict[str, str]]
+    """
+    Descriptive key/value metadata; empty when none was set.
+    """
+    origin: NotRequired[SessionOriginView | None]
+    """
+    Sub-agent lineage; absent for root sessions.
+    """
+    retention: SessionRetentionView
+    revision: NotRequired[int]
+    """
+    Monotonic revision of visible summary fields; log-only appends do not advance it.
+    """
+    updatedAtMs: int
 
 
 class SkillCatalogView(TypedDict):
@@ -6986,6 +7618,15 @@ class WorkflowToolDeclarationInput(TypedDict):
     completion: WorkflowToolCompletionInput
     definition: WorkflowToolDefinitionInput
     target: WorkflowToolTargetInput
+
+
+class Params(TypedDict):
+    session: SessionSummaryView
+
+
+class AgentNotificationSessionChanged(TypedDict):
+    method: Literal['session/changed']
+    params: Params
 
 
 class Params2(TypedDict):
@@ -7053,8 +7694,18 @@ class AgentProfileInput(TypedDict):
     """
 
 
-class BotStateReadResponse(TypedDict):
-    state: BotStateView
+class BotStateView(TypedDict):
+    controller: NotRequired[BotControllerSnapshot | None]
+    """
+    Absent when the controller workflow is not running (a bot that never
+    received an event, or a closed bot whose workflow completed).
+    """
+    sessions: NotRequired[list[SessionSummaryView]]
+    """
+    The bot's sessions and their sub-agents, most recently updated
+    first, each with what it is doing now. Bounded at 2,000 sessions;
+    the least recently updated fall off a larger tree.
+    """
 
 
 class ContextAppendResult(TypedDict):
@@ -7196,7 +7847,11 @@ class RunView(TypedDict):
     Complete visible text derived from `output`; absent for non-text output
     or runs without a terminal output. Native metadata stays in the blob.
     """
-    pendingApprovals: NotRequired[list[PendingApprovalView]]
+    pendingInteractions: NotRequired[list[InteractionView]]
+    """
+    Open interactions this run raised. A blocking one holds the run; a
+    non-blocking one may stay open after the run ends.
+    """
     source: RunViewSource
     startedAtMs: NotRequired[int | None]
     """
@@ -7213,10 +7868,57 @@ class RunView(TypedDict):
     """
 
 
+class SessionDeleteResponse(TypedDict):
+    deletedSessionCount: int
+    session: SessionSummaryView
+
+
+class SessionFollowNotificationSessionFollowUpdate(TypedDict):
+    method: Literal['session/follow/update']
+    params: SessionFollowUpdate
+
+
+class SessionFollowNotificationSessionFollowRead(TypedDict):
+    """
+    Read the event using session/events/read with this after cursor and limit 1, then
+    apply it and the draft changes as one update through `after + 1`.
+    """
+
+    method: Literal['session/follow/read']
+    params: SessionFollowRead
+
+
+SessionFollowNotification: TypeAlias = (
+    SessionFollowNotificationSessionFollowUpdate
+    | SessionFollowNotificationSessionFollowRead
+)
+
+
 class SessionIntegrationInput(TypedDict):
     lifecycleController: NotRequired[WorkflowEndpointInput | None]
     tools: list[WorkflowToolDeclarationInput]
     version: int
+
+
+class SessionListResponse(TypedDict):
+    nextCursor: NotRequired[str | None]
+    """
+    Present when more sessions exist past this page. Ordering is most
+    recently updated first; pages can drift under concurrent activity.
+    """
+    sessions: NotRequired[list[SessionSummaryView]]
+
+
+class SessionMetadataPutResponse(TypedDict):
+    session: SessionSummaryView
+
+
+class SessionRenameResponse(TypedDict):
+    session: SessionSummaryView
+
+
+class SessionRetentionPutResponse(TypedDict):
+    session: SessionSummaryView
 
 
 class SessionStartParams(TypedDict):
@@ -7225,7 +7927,11 @@ class SessionStartParams(TypedDict):
     Audience of the new session, set atomically with its creation. Absent
     means unshared until `session/share`; a retry keeps the original.
     """
-    config: NotRequired[SessionConfig | None]
+    config: NotRequired[SessionConfigDocument | None]
+    """
+    Must match the selected engine. External overrides are stored at creation
+    and applied when the harness conversation runs.
+    """
     deleteAfterCloseMs: NotRequired[int | None]
     """
     Root-owned automatic soft deletion measured from close. Absent inherits a
@@ -7235,6 +7941,11 @@ class SessionStartParams(TypedDict):
     displayName: NotRequired[str | None]
     """
     Cannot contain NUL.
+    """
+    engine: NotRequired[SessionEngineInput | None]
+    """
+    Immutable engine selection. A new session defaults to the Lightspeed core.
+    A named retry may omit the engine to observe the existing session.
     """
     integration: NotRequired[SessionIntegrationInput | None]
     """
@@ -7280,24 +7991,34 @@ class SessionView(TypedDict):
     activity: SessionActivity
     """
     What the session is doing now: idle, working on a run, or waiting for
-    an approval. Lists carry the same value.
+    a response to a blocking interaction. Lists carry the same value.
     """
     closedAtMs: NotRequired[int | None]
-    config: NotRequired[SessionConfig | None]
+    config: NotRequired[SessionConfigDocument | None]
     """
-    The stored sparse config document, exactly as last put (model and
-    feature versions materialized at admission). Effective tool reality
-    is visible via `active_tools`.
+    The stored sparse config document. Core sessions materialize the model
+    and feature versions at admission. External sessions carry only explicit
+    overrides. Discover their effective values with `session/config/options`.
     """
     configRevision: int
     createdAtMs: int
     displayName: NotRequired[str | None]
+    engine: NotRequired[SessionEngine]
     executionFailure: NotRequired[SessionExecutionFailureView | None]
     """
     Set by `session/read` when the session is still open but its workflow
     execution has stopped. Nothing is running and the rest of the view is
     the stored log, so `activity` can still say what it last did. Lists do not check
     the execution, so a list and a read of the same session can differ.
+    """
+    externalAgentId: NotRequired[str | None]
+    """
+    Environment-defined agent ID selected when an external session opened.
+    """
+    externalCwd: NotRequired[str | None]
+    """
+    Working directory an external session's agent was launched in. Absent
+    when the launch left it to the environment daemon.
     """
     id: str
     integration: NotRequired[SessionIntegrationInput | None]
@@ -7322,9 +8043,24 @@ class SessionView(TypedDict):
     """
     Sub-agent lineage; absent for root sessions.
     """
+    pendingInteractions: NotRequired[list[InteractionView]]
+    """
+    Every open interaction of the session, oldest first: the blocking ones
+    holding the active run and the non-blocking ones still awaiting an
+    answer. Answer them with `session/interactions/respond`.
+    """
     retention: SessionRetentionView
     runs: NotRequired[list[RunSummaryView]]
+    supportsSteering: NotRequired[bool]
+    """
+    Whether this engine can inject user input into its active run. External
+    sessions acquire this capability when the current agent negotiates it.
+    """
     updatedAtMs: int
+
+
+class BotStateReadResponse(TypedDict):
+    state: BotStateView
 
 
 class ContextAppendResponse(TypedDict):

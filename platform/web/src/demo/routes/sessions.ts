@@ -11,22 +11,23 @@ import {
   attachmentUploadSchema,
   canCloseSession,
   canDeleteSession,
+  externalSessionEngineSchema,
   sessionMessageSchema,
   sessionSteerSchema,
   type MessageAttachment,
 } from "@lightspeed-ai/platform-shared";
 import type { Environment, ModelConfig, ProfileSessionRetention, ProfileSource, SessionView } from "@/api";
-import type { ProfileInstructions } from "@lightspeed-ai/sdk";
+import type { InteractionValue, ProfileInstructions } from "@lightspeed-ai/sdk";
 import {
   refreshDemoCompactionView,
   PROFILE_INSTRUCTIONS_KEY,
   cancelRun,
   closeSession,
-  decideApprovals,
   findRun,
   modelOf,
   newSession,
   pushEvent,
+  respondInteractions,
   setInstructions,
   startRun,
   steerRun,
@@ -34,6 +35,7 @@ import {
 } from "../engine";
 import { sessionSummary, type DemoStore, type SessionRecord, type UniverseState } from "../store";
 import { badRequest, conflict, intQuery, notFound, readBody, universeFor } from "./common";
+import { discoverDemoAgents } from "./environments";
 
 /// What a session start consumes from a profile, whichever source it came
 /// from. `profileId` is null for inline profiles.
@@ -123,11 +125,34 @@ export function sessionRoutes(store: DemoStore): Hono {
       metadata?: Record<string, string>;
       deleteAfterCloseMs?: number | null;
       profile?: ProfileSource;
+      engine?: unknown;
+      access?: { visibility: "restricted" | "universe" };
     }>(c);
     if (Object.hasOwn(body, "environment")) return badRequest(c, "environment is not a session creation field; configure environment attachments instead");
-    if (!body.profile) return badRequest(c, "profile is required");
     const actions = demoUniverseActions(store, universe);
     if (!actions.has("setSessionRetention") && body.deleteAfterCloseMs != null) return c.json({ error: "universe permission required for deletion retention: setSessionRetention" }, 403);
+    if (body.engine !== undefined) {
+      const parsed = externalSessionEngineSchema.safeParse(body.engine);
+      if (!parsed.success || body.profile !== undefined) return badRequest(c, "choose an environment agent or a profile");
+      if (!actions.has("createSession") || !actions.has("configureSession") || !actions.has("useResource")) {
+        return c.json({ error: "permission required to launch an environment agent" }, 403);
+      }
+      const { environmentId, agentId, cwd } = parsed.data;
+      const environment = universe.environments.get(environmentId);
+      if (!environment) return notFound(c, "environment not found");
+      const agents = discoverDemoAgents(environment);
+      if (!agents) return conflict(c, "environment is unavailable");
+      const agent = agents.find((item) => item.agentId === agentId);
+      if (!agent) return badRequest(c, "unknown environment agent");
+      return c.json(newSession(store, universe, {
+        displayName: body.displayName?.trim() || null,
+        metadata: body.metadata,
+        deleteAfterCloseMs: body.deleteAfterCloseMs,
+        access: { visibility: body.access?.visibility ?? "restricted", createdBy: { kind: "actor", id: store.currentUser.id } },
+        external: { environmentId, agentId, driver: agent.driver, cwd },
+      }).view);
+    }
+    if (!body.profile) return badRequest(c, "profile is required");
     const profile = resolveProfile(universe, body.profile);
     if (!profile) return notFound(c, "not found in engine");
     const config = sessionConfig(profile.config, universe.modelDefaults.agentRun);
@@ -313,6 +338,51 @@ export function sessionRoutes(store: DemoStore): Hono {
     return c.json(await waitForEvents(found.session, after, Math.min(limit, 500), Math.min(waitMs, 30_000), c.req.raw.signal));
   });
 
+  /// The session follow stream. The demo produces no drafts, so each frame carries
+  /// committed events alone. Like the runtime, every connection sends a first frame.
+  app.get("/:id/sessions/:sessionId/follow", (c) => {
+    const found = lookup(c);
+    if (!found) return notFound(c, "not found in engine");
+    const after = Number(c.req.query("after") ?? 0);
+    if (!Number.isSafeInteger(after) || after < 0) return badRequest(c, "Invalid follow cursor");
+    const { session } = found;
+    // Stop when the client aborts the request or stops reading the body.
+    const stop = new AbortController();
+    const signal = AbortSignal.any([c.req.raw.signal, stop.signal]);
+    const encoder = new TextEncoder();
+    const body = new ReadableStream<Uint8Array>({
+      async start(output) {
+        let cursor = after;
+        let first = true;
+        while (!signal.aborted) {
+          const page = await waitForEvents(session, cursor, 500, first ? 0 : 25_000, signal);
+          if (signal.aborted) return;
+          const events = page.events ?? [];
+          if (events.length || first) {
+            cursor = events.at(-1)?.cursor.seq ?? cursor;
+            output.enqueue(encoder.encode(`event: session/follow/update\ndata: ${JSON.stringify({ events, through: { seq: cursor }, drafts: [] })}\n\n`));
+          } else {
+            output.enqueue(encoder.encode(": keepalive\n\n"));
+          }
+          first = false;
+        }
+      },
+      cancel() { stop.abort(); },
+    });
+    return new Response(body, { headers: { "content-type": "text/event-stream", "cache-control": "no-store" } });
+  });
+
+  app.post("/:id/sessions/:sessionId/config/options", (c) => {
+    const found = lookup(c);
+    if (!found) return notFound(c, "not found in engine");
+    if (!demoUniverseActions(store, found.universe).has("configureSession")) return c.json({ error: "Operator permission is required." }, 403);
+    const { view } = found.session;
+    if (view.engine !== "external") return badRequest(c, "Options require an external session.");
+    if (view.lifecycleStatus === "closed" || view.activity !== "idle") return conflict(c, "Agent settings require an open, idle session.");
+    // The demo's echo agent advertises no configuration controls.
+    return c.json({ configRevision: view.configRevision, config: view.config, options: [], requiresConfirmation: false });
+  });
+
   /// Whole-document replace with optimistic concurrency, applied at once:
   /// the demo has no turn boundary to wait for.
   app.put("/:id/sessions/:sessionId/config", async (c) => {
@@ -330,6 +400,15 @@ export function sessionRoutes(store: DemoStore): Hono {
         `engine conflict: expected config revision ${body.expectedConfigRevision}, got ${session.view.configRevision}`,
       );
     }
+    if (session.view.engine === "external") {
+      if (!demoUniverseActions(store, found.universe).has("configureSession")) return c.json({ error: "Operator permission is required." }, 403);
+      if (session.view.lifecycleStatus === "closed" || session.view.activity !== "idle") return conflict(c, "Agent settings require an open, idle session.");
+      if (body.config.type !== "external" || !isRecord(body.config.options) || Object.keys(body.config.options).length || Object.keys(body.config).length !== 2) {
+        return badRequest(c, "The echo agent accepts an external configuration with an empty options map.");
+      }
+      return c.json(session.view);
+    }
+    if (body.config.type === "external") return badRequest(c, "External configuration requires an external session.");
     const config = sessionConfig(body.config, modelOf(session.view.config));
     if (!config) return badRequest(c, "Session has no model.");
     session.view.config = config;
@@ -448,6 +527,9 @@ export function sessionRoutes(store: DemoStore): Hono {
     // The runtime keeps provider identity and API kind fixed per session.
     const pinned = modelFromConfig(session.view.config);
     const override = body.data.options?.model;
+    if (session.view.engine === "external" && (body.data.attachments.length || body.data.options)) {
+      return badRequest(c, "environment agents accept text messages");
+    }
     if (override && pinned && (override.providerId !== pinned.providerId || override.apiKind !== pinned.apiKind)) {
       return badRequest(c, "a run model override must keep the session's provider and API kind");
     }
@@ -501,23 +583,26 @@ export function sessionRoutes(store: DemoStore): Hono {
     });
   });
 
-  app.post("/:id/sessions/:sessionId/runs/:runId/approvals", async (c) => {
+  app.post("/:id/sessions/:sessionId/interactions/respond", async (c) => {
     const found = lookup(c);
     if (!found) return notFound(c, "not found in engine");
-    const runId = c.req.param("runId");
-    const run = findRun(found.session, runId);
-    if (!run) return notFound(c, "not found in engine");
     const body = await readBody<{
-      decisions?: Array<{ approvalId?: unknown; decision?: unknown; note?: unknown }>;
+      responses?: Array<{ interactionId?: unknown; action?: unknown; values?: unknown; note?: unknown }>;
     }>(c);
-    if (!Array.isArray(body.decisions) || body.decisions.length === 0) {
-      return badRequest(c, "decisions are required");
+    if (!Array.isArray(body.responses) || body.responses.length === 0) {
+      return badRequest(c, "responses are required");
     }
-    const results = decideApprovals(found.session, run, body.decisions.map((decision) => ({
-      approvalId: typeof decision.approvalId === "string" ? decision.approvalId : "",
-      decision: decision.decision === "approve" ? "approve" as const : "reject" as const,
-    })));
-    return c.json({ results, run });
+    if (body.responses.some((response) => response.action !== "accept" && response.action !== "decline")) {
+      return badRequest(c, "action must be accept or decline");
+    }
+    const results = respondInteractions(store, found.universe, found.session, body.responses.map((response) => ({
+      interactionId: typeof response.interactionId === "string" ? response.interactionId : "",
+      action: response.action === "accept" ? "accept" as const : "decline" as const,
+      ...(response.values && typeof response.values === "object" && !Array.isArray(response.values)
+        ? { values: response.values as Record<string, InteractionValue> } : {}),
+      ...(typeof response.note === "string" && response.note.trim() ? { note: response.note.trim() } : {}),
+    })), { kind: "actor", id: store.currentUser.id });
+    return c.json({ results });
   });
 
   return app;

@@ -1,0 +1,25 @@
+{
+  "params": {
+    "instanceId": "inst-1",
+    "after": 20,
+    "ack": 20,
+    "maxEntries": 10,
+    "waitMs": 20000,
+    "stderrTailBytes": 64
+  },
+  "response": {
+    "entries": [
+      {"kind": "gap", "from": 21, "through": 22, "reason": "lost"},
+      {"kind": "message", "seq": 23, "receivedMs": 114, "data": "e30="}
+    ],
+    "next": 23,
+    "end": 23,
+    "stderr": {"end": 6, "data": "cmVhZHkK"},
+    "state": {"kind": "interrupted"}
+  },
+  "error": {
+    "code": -32004,
+    "message": "server instance inst-1 expired",
+    "data": {"kind": "notFound", "reason": "expired"}
+  }
+}

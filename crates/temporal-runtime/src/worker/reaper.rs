@@ -21,8 +21,8 @@ use harness::{
     Promise, PromiseId, PromiseResolution, PromiseScope, PromiseSource, RunId, SessionId,
     storage::{
         AppendSessionEvents, BlobStore, DeleteClosedSessions, DeleteClosedSessionsResult,
-        ListSessions, RetentionRootCursor, SessionLifecycleStatus, SessionListCursor,
-        SessionRecord, SessionStore, SessionStoreError, harness_blob_refs,
+        ListSessions, RetentionRootCursor, SessionEngine, SessionLifecycleStatus,
+        SessionListCursor, SessionRecord, SessionStore, SessionStoreError, harness_blob_refs,
     },
 };
 use store_pg::{
@@ -852,9 +852,9 @@ impl PromiseReaper {
     }
 }
 
-/// Walks a universe's open sessions one at a time, so at most one reduced state
-/// is in memory however many sessions the universe holds. Closed sessions cannot
-/// hold pending promises and are not read.
+/// Walks a universe's open core sessions one at a time, so at most one reduced
+/// state is in memory. Closed sessions cannot hold pending promises, and
+/// external sessions use their own workflow and event log.
 async fn reap_universe_once(
     universe_id: Uuid,
     sessions: &dyn SessionStore,
@@ -887,6 +887,9 @@ async fn reap_universe_once(
             }
         };
         for record in page.sessions {
+            if record.engine != SessionEngine::Core {
+                continue;
+            }
             reap_session(
                 universe_id,
                 &record.session_id,
@@ -998,7 +1001,7 @@ async fn reap_session(
             };
             if let Some(run_id) = active_or_queued_run(&state) {
                 stats.stale_active_projections += 1;
-                if let Err(error) = sessions
+                match sessions
                     .record_execution_failure(
                         session_id,
                         Some(observation.revision),
@@ -1007,20 +1010,23 @@ async fn reap_session(
                     )
                     .await
                 {
-                    stats.errors += 1;
-                    tracing::warn!(%error, "could not record stopped execution");
+                    Ok(true) => tracing::error!(
+                        target: "temporal_runtime",
+                        event = "stale_active_projection",
+                        %universe_id,
+                        %session_id,
+                        workflow_id = %compose_workflow_id(universe_id, session_id),
+                        lightspeed_run_id = run_id.as_u64(),
+                        session_head_seq = state.reduced_to.as_ref().map(|head| head.seq.as_u64()),
+                        temporal_status,
+                        "session log has an active or queued run but its workflow has stopped"
+                    ),
+                    Ok(false) => {}
+                    Err(error) => {
+                        stats.errors += 1;
+                        tracing::warn!(%universe_id, %session_id, %error, "could not record stopped execution");
+                    }
                 }
-                tracing::error!(
-                    target: "temporal_runtime",
-                    event = "stale_active_projection",
-                    %universe_id,
-                    %session_id,
-                    workflow_id = %compose_workflow_id(universe_id, session_id),
-                    lightspeed_run_id = run_id.as_u64(),
-                    session_head_seq = state.reduced_to.as_ref().map(|head| head.seq.as_u64()),
-                    temporal_status,
-                    "session log has an active or queued run but its workflow has stopped"
-                );
             }
         }
     }
@@ -1661,9 +1667,64 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn external_sessions_are_not_replayed_by_the_promise_reaper() {
+        let store = harness::storage::InMemorySessionStore::new();
+        let session_id = SessionId::new("external");
+        store
+            .create_session_with_engine(
+                harness::storage::CreateSession {
+                    session_id: session_id.clone(),
+                    display_name: None,
+                    metadata: Default::default(),
+                    origin: None,
+                    delete_after_close_ms: None,
+                    created_at_ms: 1,
+                },
+                SessionEngine::External,
+            )
+            .await
+            .unwrap();
+        store
+            .append(AppendSessionEvents {
+                session_id,
+                expected_head: None,
+                events: vec![
+                    harness::external::ExternalEvent::Opened {
+                        environment_id: "environment".to_owned(),
+                        agent_id: "agent".to_owned(),
+                        driver: "acp".to_owned(),
+                        cwd: None,
+                    }
+                    .uncommitted(1)
+                    .unwrap(),
+                ],
+            })
+            .await
+            .unwrap();
+
+        let stats = reap(
+            &store,
+            &FakeWorkflows::default(),
+            &mut SignalledRepairs::default(),
+            10,
+        )
+        .await;
+        assert_eq!(stats.errors, 0);
+        assert_eq!(stats.sessions_scanned, 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn stopped_workflow_with_active_run_is_observed_as_stale() {
         let store = harness::storage::InMemorySessionStore::new();
         let session_id = session_with_active_run(&store, "stale").await;
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let writer = LogWriter(logs.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .without_time()
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
         let workflows = FakeWorkflows {
             statuses: BTreeMap::from([(
                 session_id.clone(),
@@ -1679,6 +1740,18 @@ mod tests {
             observed.summary.execution_failure,
             Some(harness::storage::summary::ExecutionFailure::Failed)
         );
+        let repeated = reap(&store, &workflows, &mut SignalledRepairs::default(), 15).await;
+        assert_eq!(repeated.stale_active_projections, 1);
+        let captured = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        let diagnostics: Vec<serde_json::Value> = captured
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|log| log["fields"]["event"] == "stale_active_projection")
+            .collect();
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0]["level"], "ERROR");
+        assert_eq!(diagnostics[0]["fields"]["session_id"], session_id.as_str());
+
         let recovered = FakeWorkflows {
             statuses: BTreeMap::from([(session_id.clone(), SessionWorkflowStatus::Running)]),
             ..FakeWorkflows::default()
@@ -1989,7 +2062,12 @@ mod tests {
         }
     }
 
-    async fn closed_root(store: &harness::storage::InMemorySessionStore, id: &str, at_ms: u64) {
+    async fn closed_root(
+        store: &harness::storage::InMemorySessionStore,
+        id: &str,
+        at_ms: u64,
+        child: Option<&str>,
+    ) {
         let session_id = SessionId::new(id);
         store
             .create_session(harness::storage::CreateSession {
@@ -2002,6 +2080,9 @@ mod tests {
             })
             .await
             .unwrap();
+        if let Some(child) = child {
+            reserved_child(store, id, child).await;
+        }
         store
             .append(AppendSessionEvents {
                 session_id,
@@ -2041,8 +2122,10 @@ mod tests {
                     root_session_id: SessionId::new(root),
                     depth: 1,
                     invocation_id: format!("invocation-{id}"),
-                    profile_id: "reviewer".to_owned(),
-                    profile_revision: 1,
+                    agent: harness::storage::SubagentOriginAgent::Profile {
+                        profile_id: "reviewer".to_owned(),
+                        profile_revision: 1,
+                    },
                     limits: harness::SubagentLimits::default(),
                 }),
                 delete_after_close_ms: None,
@@ -2059,10 +2142,15 @@ mod tests {
         let blocked = SESSION_PAGE_LIMIT + 2;
         for index in 0..blocked {
             let root = format!("blocked-{index:04}");
-            closed_root(&store, &root, 10 + index as u64).await;
-            reserved_child(&store, &root, &format!("child-{index:04}")).await;
+            closed_root(
+                &store,
+                &root,
+                10 + index as u64,
+                Some(&format!("child-{index:04}")),
+            )
+            .await;
         }
-        closed_root(&store, "clean-root", 10_000).await;
+        closed_root(&store, "clean-root", 10_000, None).await;
 
         let mut stats = SessionRetentionReaperStats::default();
         reap_due_roots(Uuid::from_u128(1), &store, 20_000, &mut stats).await;

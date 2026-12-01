@@ -379,16 +379,16 @@ async fn auto_reject_pending_approvals(
     drive: &mut CoreAgentDrive,
 ) -> anyhow::Result<bool> {
     const NOTE: &str = "approval required, but no approval surface reaches this session";
-    let Some(run_id) = drive.state().runs.active.as_ref().map(|run| run.run_id) else {
+    if drive.state().runs.active.is_none() {
         return Ok(false);
-    };
+    }
     let pending = drive
         .state()
         .runs
         .active
         .as_ref()
         .expect("active run was resolved above")
-        .pending_approvals()
+        .open_interactions()
         .map(|record| record.request.clone())
         .collect::<Vec<_>>();
     if pending.is_empty() {
@@ -396,7 +396,7 @@ async fn auto_reject_pending_approvals(
     }
     for approval in pending {
         let response = match &approval.continuation {
-            harness::ApprovalContinuation::ProviderMcp {
+            harness::InteractionContinuation::ProviderMcp {
                 provider_request_id,
             } => {
                 let (bytes, entry) = crate::provider_mcp_approval_response(
@@ -407,18 +407,20 @@ async fn auto_reject_pending_approvals(
                 put_detached_followup_blob(ctx, bytes).await?;
                 Some(entry)
             }
-            harness::ApprovalContinuation::RuntimeMcp { .. } => None,
+            harness::InteractionContinuation::RuntimeMcp { .. }
+            | harness::InteractionContinuation::Input => None,
         };
         match admit_and_append_command(
             ctx,
             drive,
-            CoreAgentCommand::DecideApproval(harness::ApprovalDecisionCommand {
-                approval_id: approval.approval_id,
-                run_id,
-                decision: harness::ApprovalDecision::Rejected,
+            CoreAgentCommand::RespondInteraction(harness::InteractionResponseCommand {
+                interaction_id: approval.interaction_id,
+                action: harness::InteractionAction::Decline,
+                values: Default::default(),
                 note: Some(NOTE.to_owned()),
-                decided_by: None,
+                responded_by: None,
                 response,
+                delivery: None,
             }),
             None,
         )
@@ -545,6 +547,9 @@ pub(super) async fn append_events(
     // Invalidation uses only recorded source identity. It performs no discovery,
     // including when selection changed in a tool result during an active run.
     if let Some(command) = invalid_environment_prompt_command(drive.state()) {
+        Box::pin(append_command(ctx, drive, command)).await?;
+    }
+    if let Some(command) = retired_environment_platform_catalog_command(drive.state()) {
         Box::pin(append_command(ctx, drive, command)).await?;
     }
     if let Some(command) = invalid_environment_catalog_command(drive.state()) {
@@ -843,6 +848,21 @@ pub(super) fn environment_prompt_publication_is_obsolete(
 }
 
 const ENVIRONMENT_ATTACHMENT_CATALOG_KEY: &str = "runtime.catalog.environments";
+pub(super) const RETIRED_ENVIRONMENT_PLATFORM_CATALOG_KEY: &str =
+    "runtime.catalog.active_environment";
+
+/// Remove observations persisted by earlier workers. Live details come from environment_read.
+pub(super) fn retired_environment_platform_catalog_command(
+    state: &CoreAgentState,
+) -> Option<CoreAgentCommand> {
+    let key = ContextEntryKey::new(RETIRED_ENVIRONMENT_PLATFORM_CATALOG_KEY);
+    harness::current_context_entry(state, &key)?;
+    (state.lifecycle.status == CoreAgentStatus::Open && !state.context.compaction.is_pending())
+        .then_some(CoreAgentCommand::RemoveContext {
+            expected_revision: None,
+            key,
+        })
+}
 
 fn environment_attachment_catalog_matches(state: &CoreAgentState, origin: Option<&str>) -> bool {
     state

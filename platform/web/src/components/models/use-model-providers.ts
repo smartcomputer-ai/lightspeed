@@ -1,44 +1,31 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, type SecretGrant, type SecretProvider, type SecretsInventory } from "@/api";
-import { subscriptionAccountLabel, subscriptionProviderOf } from "@/lib/subscriptions";
 import type { ModelProviderKind } from "./catalog";
-import { modelProviderStatus, subscriptionStatus, type ResourceStatusInfo } from "@/lib/resource-status";
+import { modelProviderStatus, type ResourceStatusInfo } from "@/lib/resource-status";
 
-/// One connected model provider as the list shows it. Each variant keeps its
-/// source record so the details dialog can render kind-specific content.
-export type ConnectedModelProvider = {
+/// One connected model provider as the list shows it, with its source record
+/// so the details dialog can render kind-specific content.
+export interface ConnectedModelProvider {
+  kind: ModelProviderKind;
   id: string;
   title: string;
   subtitle: string;
-  subtitleMono: boolean;
   connection: string;
-  connectionDescription?: string;
   status: ResourceStatusInfo;
   createdAtMs: number;
   updatedAtMs: number;
-} & (
-  | {
-      kind: "anthropicSubscription" | "openAiSubscription";
-      grant: SecretGrant;
-    }
-  | {
-      kind: "openAiApiKey" | "anthropicApiKey" | "openAiCompatible";
-      provider: SecretProvider;
-      /// The access credential behind an OAuth-configured provider.
-      oauthGrant?: SecretGrant;
-    }
-);
+  provider: SecretProvider;
+  /// The access credential behind an OAuth-configured provider.
+  oauthGrant?: SecretGrant;
+}
 
 /// Every model provider row in the universe inventory, including legacy and
-/// OAuth-configured rows no add form creates, and connected coding-agent
-/// subscriptions, sorted by their displayed name.
+/// OAuth-configured rows no add form creates, sorted by their displayed name.
 export function connectedModelProviders(
   inventory: SecretsInventory | undefined,
-  subscriptions: SecretGrant[] | undefined,
 ): ConnectedModelProvider[] {
   const grants = inventory?.grants ?? [];
-  const providers = (inventory?.providers ?? [])
-    .slice()
+  return (inventory?.providers ?? [])
     .map((provider): ConnectedModelProvider => {
       const builtIn = provider.providerId === "openai" || provider.providerId === "anthropic";
       const config = provider.config;
@@ -49,7 +36,6 @@ export function connectedModelProviders(
         id: `model-provider:${provider.credentialId}`,
         status: modelProviderStatus(provider, oauthGrant),
         connection: config.type === "modelOAuth" ? "OAuth" : config.type === "modelEndpoint" ? "No authentication" : "API key",
-        subtitleMono: true,
         createdAtMs: provider.createdAtMs,
         updatedAtMs: provider.updatedAtMs,
         provider,
@@ -66,31 +52,8 @@ export function connectedModelProviders(
         title: provider.displayName ?? provider.providerId,
         subtitle: provider.providerId,
       };
-    });
-  const connectedSubscriptions = (subscriptions ?? [])
-    .filter((grant) => grant.status !== "revoked")
-    .flatMap((grant): ConnectedModelProvider[] => {
-      const provider = subscriptionProviderOf(grant);
-      if (!provider) return [];
-      const kind: ModelProviderKind =
-        provider === "anthropic" ? "anthropicSubscription" : "openAiSubscription";
-      const name = provider === "anthropic" ? "Claude Code" : "Codex";
-      const account = subscriptionAccountLabel(grant);
-      return [{
-        kind,
-        id: `subscription:${grant.grantId}`,
-        title: grant.displayName || name,
-        subtitle: account || grant.grantId,
-        subtitleMono: !account,
-        connection: "Subscription",
-        connectionDescription: name,
-        status: subscriptionStatus(grant),
-        createdAtMs: grant.createdAtMs,
-        updatedAtMs: grant.updatedAtMs,
-        grant,
-      }];
-    });
-  return [...providers, ...connectedSubscriptions].sort((a, b) => a.title.localeCompare(b.title) || a.id.localeCompare(b.id));
+    })
+    .sort((a, b) => a.title.localeCompare(b.title) || a.id.localeCompare(b.id));
 }
 
 export function providerEndpoint(provider: SecretProvider) {
@@ -98,21 +61,15 @@ export function providerEndpoint(provider: SecretProvider) {
 }
 
 export function useModelProviders(universeId: string) {
-  const subscriptions = useQuery({
-    queryKey: ["integrations", "subscriptions", universeId],
-    queryFn: () =>
-      api<SecretGrant[]>("GET", `/api/ui/universes/${universeId}/integrations/subscriptions`),
-  });
   const secrets = useQuery({
     queryKey: ["secrets", universeId],
     queryFn: () => api<SecretsInventory>("GET", `/api/ui/universes/${universeId}/secrets`),
   });
   return {
-    connected: connectedModelProviders(secrets.data, subscriptions.data),
-    isLoading: subscriptions.isLoading || secrets.isLoading,
-    hasData: subscriptions.data !== undefined || secrets.data !== undefined,
-    isComplete: subscriptions.data !== undefined && secrets.data !== undefined,
-    error: subscriptions.error ?? secrets.error ?? null,
+    connected: connectedModelProviders(secrets.data),
+    isLoading: secrets.isLoading,
+    hasData: secrets.data !== undefined,
+    error: secrets.error,
   };
 }
 
@@ -120,7 +77,6 @@ export function useInvalidateModelProviders(universeId: string) {
   const queryClient = useQueryClient();
   return () =>
     Promise.all([
-      queryClient.invalidateQueries({ queryKey: ["integrations"] }),
       queryClient.invalidateQueries({ queryKey: ["secrets", universeId] }),
       queryClient.invalidateQueries({ queryKey: ["models", universeId] }),
     ]);

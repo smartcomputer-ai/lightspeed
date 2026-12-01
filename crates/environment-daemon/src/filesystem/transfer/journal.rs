@@ -1,19 +1,22 @@
-//! Durable transfer records under `<state>/transfers`.
+//! Durable transfer records in the daemon's record database.
 //!
 //! An operation is recorded at begin, before its staging directory exists,
 //! so a restart can discard its staging directory and spool; when its commit
 //! starts; and when it finishes, as its receipt. A receipt keeps the staging
 //! and spool records until a sweep confirmed their removal. A completed
-//! capture also keeps its sealed inventory beside its receipt, one entry
-//! per line, so a retried capture can page it again. The
-//! record tags its native path encoding. Foreign encodings and undecodable
-//! records are renamed aside instead of interpreted for cleanup.
+//! capture also keeps its sealed inventory with its receipt, so a retried
+//! capture can page it again; removing the receipt removes the inventory.
+//! Every write is on disk when it returns.
+//!
+//! The record tags its native path encoding. Foreign encodings and
+//! undecodable records are moved to a quarantine table instead of
+//! interpreted for cleanup, which frees their operation id. A quarantined
+//! record is deleted once it is older than the anomaly retention.
 
 use std::{
     ffi::OsString,
-    fs::File,
-    io::{BufRead, BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard},
 };
 
 use environment_protocol::{
@@ -21,21 +24,18 @@ use environment_protocol::{
     error::ProtocolError,
     ids::TransferOperationId,
 };
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 #[cfg(windows)]
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 
-use crate::filesystem::io_error;
-
-/// Largest record read back; records hold no inventories.
-const MAX_RECORD_BYTES: u64 = 1024 * 1024;
+use crate::state_db::{self, ANOMALY_RETENTION, Durability};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Record {
-    #[serde(default)]
     pub format: JournalFormat,
     pub params: BeginTransferParams,
     pub status: TransferStatus,
@@ -51,11 +51,11 @@ pub(super) struct Record {
     pub committing: bool,
 }
 
-/// Missing format is the legacy Unix record. Never reinterpret it on Windows.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// How a record's native paths are encoded. A record of the other
+/// convention is never interpreted for cleanup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) enum JournalFormat {
-    #[default]
     PosixBytes,
     WindowsUtf16Le,
 }
@@ -138,212 +138,239 @@ pub(super) fn now_ms() -> i64 {
         .unwrap_or_default()
 }
 
-fn record_path(directory: &Path, id: &TransferOperationId) -> PathBuf {
-    directory.join(format!("{}.json", id.as_str()))
+fn store_error(error: impl std::fmt::Display) -> ProtocolError {
+    ProtocolError::internal(format!("transfer journal: {error}"))
 }
 
-const INVENTORY_EXTENSION: &str = "inventory";
-
-fn inventory_path(directory: &Path, id: &TransferOperationId) -> PathBuf {
-    directory.join(format!("{}.{INVENTORY_EXTENSION}", id.as_str()))
+/// The transfer records of one daemon.
+pub(super) struct Journal {
+    connection: Mutex<Connection>,
 }
 
-/// Write a completed capture's inventory atomically and durably, before
-/// its receipt.
-pub(super) fn write_inventory(
-    directory: &Path,
-    id: &TransferOperationId,
-    entries: &[InventoryEntry],
-) -> Result<(), ProtocolError> {
-    let io = |error| io_error(error, format!("transfer journal {}", directory.display()));
-    let temporary = tempfile::NamedTempFile::new_in(directory).map_err(io)?;
-    let mut writer = BufWriter::new(temporary);
-    for entry in entries {
-        serde_json::to_writer(&mut writer, entry).map_err(|error| {
-            ProtocolError::internal(format!("encode transfer inventory: {error}"))
-        })?;
-        writer.write_all(b"\n").map_err(io)?;
+impl Journal {
+    pub fn open(state_dir: &Path) -> Result<Self, ProtocolError> {
+        let connection = state_db::connect(state_dir, Durability::Synced).map_err(store_error)?;
+        Ok(Self {
+            connection: Mutex::new(connection),
+        })
     }
-    let temporary = writer
-        .into_inner()
-        .map_err(|error| io(error.into_error()))?;
-    temporary.as_file().sync_all().map_err(io)?;
-    persist(temporary, &inventory_path(directory, id)).map_err(io)?;
-    sync_directory(directory).map_err(io)
-}
 
-/// Up to `limit` entries of a retained inventory from `index`, and whether
-/// more follow; `Ok(None)` when none is retained.
-pub(super) fn read_inventory(
-    directory: &Path,
-    id: &TransferOperationId,
-    index: usize,
-    limit: usize,
-) -> Result<Option<(Vec<InventoryEntry>, bool)>, ProtocolError> {
-    let path = inventory_path(directory, id);
-    let file = match File::open(&path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(io_error(error, path.display())),
-    };
-    let mut lines = BufReader::new(file).lines().skip(index);
-    let mut entries = Vec::new();
-    for line in lines.by_ref().take(limit) {
-        let line = line.map_err(|error| io_error(error, path.display()))?;
-        entries.push(serde_json::from_str(&line).map_err(|error| {
-            ProtocolError::internal(format!("decode transfer inventory: {error}"))
-        })?);
+    fn connection(&self) -> MutexGuard<'_, Connection> {
+        self.connection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
-    Ok(Some((entries, lines.next().is_some())))
-}
 
-/// Write a record atomically and durably.
-pub(super) fn write(
-    directory: &Path,
-    id: &TransferOperationId,
-    record: &Record,
-) -> Result<(), ProtocolError> {
-    let io = |error| io_error(error, format!("transfer journal {}", directory.display()));
-    let mut temporary = tempfile::NamedTempFile::new_in(directory).map_err(io)?;
-    serde_json::to_writer(&mut temporary, record)
-        .map_err(|error| ProtocolError::internal(format!("encode transfer record: {error}")))?;
-    temporary.as_file().sync_all().map_err(io)?;
-    persist(temporary, &record_path(directory, id)).map_err(io)?;
-    sync_directory(directory).map_err(io)
-}
-
-fn sync_directory(directory: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        File::open(directory)?.sync_all()
-    }
-    #[cfg(windows)]
-    // Records are flushed before write-through replacement. Windows provides
-    // no unprivileged directory fsync; recovery covers daemon restart, not a
-    // guarantee that directory updates survive power loss.
-    {
-        let _ = directory;
-        Ok(())
-    }
-}
-
-fn persist(file: tempfile::NamedTempFile, destination: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        file.persist(destination)
-            .map(|_| ())
-            .map_err(|error| error.error)
-    }
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::Storage::FileSystem::{
-            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-        };
-        let path = file.into_temp_path();
-        let source: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        let destination: Vec<_> = destination
-            .as_os_str()
-            .encode_wide()
-            .chain(Some(0))
-            .collect();
-        // SAFETY: both NUL-terminated names are inside the private journal;
-        // the flushed temporary file is closed before atomic replacement.
-        if unsafe {
-            MoveFileExW(
-                source.as_ptr(),
-                destination.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+    /// Write a record, keeping any inventory retained with it.
+    pub fn write(&self, id: &TransferOperationId, record: &Record) -> Result<(), ProtocolError> {
+        let encoded = serde_json::to_string(record)
+            .map_err(|error| ProtocolError::internal(format!("encode transfer record: {error}")))?;
+        self.connection()
+            .execute(
+                "INSERT INTO transfers(id, record) VALUES (?1, ?2)
+                 ON CONFLICT(id) DO UPDATE SET record = excluded.record",
+                params![id.as_str(), encoded],
             )
-        } == 0
-        {
-            return Err(std::io::Error::last_os_error());
-        }
+            .map_err(store_error)?;
         Ok(())
     }
-}
 
-/// Read a record; `Ok(None)` when there is none or it was quarantined.
-pub(super) fn read(
-    directory: &Path,
-    id: &TransferOperationId,
-) -> Result<Option<Record>, ProtocolError> {
-    read_path(&record_path(directory, id))
-}
-
-fn read_path(path: &Path) -> Result<Option<Record>, ProtocolError> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(io_error(error, path.display())),
-    };
-    match serde_json::from_reader::<_, Record>(file.take(MAX_RECORD_BYTES)) {
-        Ok(record) if record.format == JournalFormat::native() => Ok(Some(record)),
-        Ok(_) => {
-            quarantine(path, "journal path convention differs from this daemon");
-            Ok(None)
-        }
-        Err(error) => {
-            quarantine(path, &error.to_string());
-            Ok(None)
-        }
-    }
-}
-
-/// Remove a record and any inventory retained with it.
-pub(super) fn remove(directory: &Path, id: &TransferOperationId) {
-    let _ = std::fs::remove_file(record_path(directory, id));
-    let _ = std::fs::remove_file(inventory_path(directory, id));
-}
-
-/// Retained inventories whose record is gone (a crash between writing the
-/// inventory and its receipt, or between removing the two).
-pub(super) fn remove_orphan_inventories(directory: &Path) {
-    let Ok(entries) = std::fs::read_dir(directory) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path
-            .extension()
-            .is_some_and(|extension| extension == INVENTORY_EXTENSION)
-            && !path.with_extension("json").exists()
-        {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-}
-
-fn quarantine(path: &Path, reason: &str) {
-    let aside = path.with_extension("quarantined");
-    eprintln!(
-        "lightspeed-envd: unreadable transfer record {} moved to {}: {reason}",
-        path.display(),
-        aside.display()
-    );
-    let _ = std::fs::rename(path, aside);
-}
-
-/// Every readable record with its id, in no particular order.
-pub(super) fn all(directory: &Path) -> Vec<(TransferOperationId, Record)> {
-    let Ok(entries) = std::fs::read_dir(directory) else {
-        return Vec::new();
-    };
-    let mut records = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().is_none_or(|extension| extension != "json") {
-            continue;
-        }
-        let Some(id) = path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .and_then(|stem| TransferOperationId::new(stem).ok())
-        else {
-            continue;
+    /// Read a record; `Ok(None)` when there is none or it was quarantined.
+    pub fn read(&self, id: &TransferOperationId) -> Result<Option<Record>, ProtocolError> {
+        let mut connection = self.connection();
+        let stored: Option<String> = connection
+            .query_row(
+                "SELECT record FROM transfers WHERE id = ?1",
+                [id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(store_error)?;
+        let Some(stored) = stored else {
+            return Ok(None);
         };
-        if let Ok(Some(record)) = read_path(&path) {
-            records.push((id, record));
+        match decode(&stored) {
+            Ok(record) => Ok(Some(record)),
+            Err(reason) => {
+                quarantine(&mut connection, id.as_str(), &reason);
+                Ok(None)
+            }
         }
     }
-    records
+
+    /// Every readable record with its id, in no particular order.
+    pub fn all(&self) -> Vec<(TransferOperationId, Record)> {
+        let mut connection = self.connection();
+        let stored: rusqlite::Result<Vec<(String, String)>> = connection
+            .prepare("SELECT id, record FROM transfers")
+            .and_then(|mut statement| {
+                statement
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect()
+            });
+        let stored = match stored {
+            Ok(stored) => stored,
+            Err(error) => {
+                eprintln!("lightspeed-envd: reading the transfer journal: {error}");
+                return Vec::new();
+            }
+        };
+        let mut records = Vec::new();
+        for (id, stored) in stored {
+            let decoded = decode(&stored).and_then(|record| {
+                TransferOperationId::new(&id)
+                    .map(|id| (id, record))
+                    .map_err(|error| error.to_string())
+            });
+            match decoded {
+                Ok(entry) => records.push(entry),
+                Err(reason) => quarantine(&mut connection, &id, &reason),
+            }
+        }
+        records
+    }
+
+    /// Remove a record and any inventory retained with it.
+    pub fn remove(&self, id: &TransferOperationId) {
+        if let Err(error) = self
+            .connection()
+            .execute("DELETE FROM transfers WHERE id = ?1", [id.as_str()])
+        {
+            eprintln!("lightspeed-envd: removing the record of transfer {id}: {error}");
+        }
+    }
+
+    /// Retain a completed capture's inventory with its record, before its
+    /// receipt.
+    pub fn write_inventory(
+        &self,
+        id: &TransferOperationId,
+        entries: &[InventoryEntry],
+    ) -> Result<(), ProtocolError> {
+        let mut connection = self.connection();
+        let tx = connection.transaction().map_err(store_error)?;
+        tx.execute(
+            "DELETE FROM transfer_inventory WHERE id = ?1",
+            [id.as_str()],
+        )
+        .map_err(store_error)?;
+        {
+            let mut insert = tx
+                .prepare("INSERT INTO transfer_inventory(id, position, entry) VALUES (?1, ?2, ?3)")
+                .map_err(store_error)?;
+            for (position, entry) in entries.iter().enumerate() {
+                let encoded = serde_json::to_string(entry).map_err(|error| {
+                    ProtocolError::internal(format!("encode transfer inventory: {error}"))
+                })?;
+                insert
+                    .execute(params![id.as_str(), position as i64, encoded])
+                    .map_err(store_error)?;
+            }
+        }
+        let recorded = tx
+            .execute(
+                "UPDATE transfers SET has_inventory = 1 WHERE id = ?1",
+                [id.as_str()],
+            )
+            .map_err(store_error)?;
+        if recorded != 1 {
+            return Err(store_error(format!("transfer {id} has no record")));
+        }
+        tx.commit().map_err(store_error)
+    }
+
+    /// Up to `limit` entries of a retained inventory from `index`, and
+    /// whether more follow; `Ok(None)` when none is retained.
+    pub fn read_inventory(
+        &self,
+        id: &TransferOperationId,
+        index: usize,
+        limit: usize,
+    ) -> Result<Option<(Vec<InventoryEntry>, bool)>, ProtocolError> {
+        let connection = self.connection();
+        let retained: Option<bool> = connection
+            .query_row(
+                "SELECT has_inventory FROM transfers WHERE id = ?1",
+                [id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(store_error)?;
+        if retained != Some(true) {
+            return Ok(None);
+        }
+        let mut statement = connection
+            .prepare(
+                "SELECT entry FROM transfer_inventory WHERE id = ?1 AND position >= ?2
+                 ORDER BY position LIMIT ?3",
+            )
+            .map_err(store_error)?;
+        // One more than asked for tells whether more follow.
+        let fetch = i64::try_from(limit).map_or(i64::MAX, |limit| limit.saturating_add(1));
+        let stored: Vec<String> = statement
+            .query_map(
+                params![id.as_str(), i64::try_from(index).unwrap_or(i64::MAX), fetch],
+                |row| row.get(0),
+            )
+            .and_then(Iterator::collect)
+            .map_err(store_error)?;
+        let more = stored.len() > limit;
+        let entries = stored
+            .iter()
+            .take(limit)
+            .map(|entry| {
+                serde_json::from_str(entry).map_err(|error| {
+                    ProtocolError::internal(format!("decode transfer inventory: {error}"))
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Some((entries, more)))
+    }
+}
+
+#[cfg(test)]
+impl Journal {
+    /// Ids of quarantined records, oldest first.
+    pub fn quarantined(&self) -> Vec<String> {
+        let connection = self.connection();
+        let mut statement = connection
+            .prepare("SELECT id FROM transfer_quarantine ORDER BY rowid")
+            .unwrap();
+        statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+}
+
+fn decode(stored: &str) -> Result<Record, String> {
+    match serde_json::from_str::<Record>(stored) {
+        Ok(record) if record.format == JournalFormat::native() => Ok(record),
+        Ok(_) => Err("journal path convention differs from this daemon".to_owned()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Move a record this daemon cannot interpret out of the journal, and
+/// drop quarantined records past their retention.
+fn quarantine(connection: &mut Connection, id: &str, reason: &str) {
+    eprintln!("lightspeed-envd: unreadable record of transfer {id} quarantined: {reason}");
+    let retention = i64::try_from(ANOMALY_RETENTION.as_millis()).unwrap_or(i64::MAX);
+    let moved = connection.transaction().and_then(|tx| {
+        tx.execute(
+            "DELETE FROM transfer_quarantine WHERE quarantined_ms <= ?1",
+            [now_ms().saturating_sub(retention)],
+        )?;
+        tx.execute(
+            "INSERT INTO transfer_quarantine(id, record, reason, quarantined_ms)
+             SELECT id, record, ?2, ?3 FROM transfers WHERE id = ?1",
+            params![id, reason, now_ms()],
+        )?;
+        tx.execute("DELETE FROM transfers WHERE id = ?1", [id])?;
+        tx.commit()
+    });
+    if let Err(error) = moved {
+        eprintln!("lightspeed-envd: quarantining the record of transfer {id}: {error}");
+    }
 }

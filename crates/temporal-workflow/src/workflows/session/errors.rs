@@ -6,7 +6,7 @@ use super::*;
 /// The session store refused an append because of the data in it. Nothing was written
 /// and the state did not move, so the drive can discard the events and fail the run.
 #[derive(Debug)]
-pub(super) struct StoreDataRejection {
+pub(crate) struct StoreDataRejection {
     pub(super) message: String,
 }
 
@@ -53,7 +53,7 @@ pub(crate) fn activity_failure_message(error: &ActivityExecutionError) -> String
 
 /// Why an append failed, keeping a data rejection recognizable to the drive's failure
 /// path. Every other failure stays untyped and fatal.
-pub(super) fn append_failure(error: &ActivityExecutionError) -> anyhow::Error {
+pub(crate) fn append_failure(error: &ActivityExecutionError) -> anyhow::Error {
     let message = activity_failure_message(error);
     let rejected = application_failure(error).is_some_and(|failure| {
         failure.type_name() == Some(crate::SESSION_DATA_REJECTED_ERROR_TYPE)

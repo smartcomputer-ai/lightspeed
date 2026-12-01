@@ -47,12 +47,12 @@ function Models({ universeId }: { universeId: string }) {
   }, [requestedKind]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const detailsTriggerRef = useRef<HTMLElement | null>(null);
-  const { connected, isLoading, hasData, isComplete, error } = useModelProviders(universeId);
+  const { connected, isLoading, hasData, error } = useModelProviders(universeId);
   const invalidate = useInvalidateModelProviders(universeId);
 
   // Keep the details dialog on the freshest copy of its provider.
   const current = connected.find((provider) => provider.id === selectedId) ?? null;
-  const legacy = connected.some((entry) => "provider" in entry && !entry.provider.usableForModels);
+  const legacy = connected.some((entry) => !entry.provider.usableForModels);
 
   return (
     <>
@@ -75,7 +75,7 @@ function Models({ universeId }: { universeId: string }) {
       )}
       {isLoading && connected.length === 0 && <LoadingNote />}
       {error && <ReadError error={error} loading={!hasData} prefix="Model providers unavailable" />}
-      <ModelProviderList providers={connected} showEmpty={isComplete && !error} onSelect={(provider, trigger) => {
+      <ModelProviderList providers={connected} showEmpty={hasData && !error} onSelect={(provider, trigger) => {
         detailsTriggerRef.current = trigger;
         setSelectedId(provider.id);
       }} />

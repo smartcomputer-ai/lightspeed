@@ -5,6 +5,8 @@ mod code_execution;
 mod code_tools;
 pub use code_tools::*;
 mod config;
+mod external_session;
+pub use external_session::*;
 mod environment_jobs;
 pub use environment_jobs::{
     EnvironmentJobCancelActivityRequest, EnvironmentJobCancelActivityResult,
@@ -41,7 +43,7 @@ pub use activities::{
     ACTIVITY_ENVIRONMENT_JOB_START, ACTIVITY_LLM_GENERATE, ACTIVITY_MATERIALIZE_AWAIT_RESULT,
     ACTIVITY_PREPARE_JOINED_CONTEXT, ACTIVITY_PUT_BLOB, ACTIVITY_READ_BLOB,
     ACTIVITY_RUNTIME_PROJECTION_REFRESH, ACTIVITY_START_WORKFLOW_TOOL_EXECUTION,
-    ACTIVITY_SUBAGENT_CLOSE, ACTIVITY_SUBAGENT_LIVENESS, ACTIVITY_SUBAGENT_PREPARE,
+    ACTIVITY_SUBAGENT_FINISH_ASSIGNMENT, ACTIVITY_SUBAGENT_LIVENESS, ACTIVITY_SUBAGENT_PREPARE,
     ACTIVITY_SUBAGENT_RESOLVE, ACTIVITY_TOOL_INVOKE_BATCH, ACTIVITY_TOOL_INVOKE_CALL,
     ACTIVITY_TOOL_PREPARE_PROMISE_CONTROLS, ACTIVITY_VALIDATE_WORKFLOW_TOOL_REPLY,
     WorkflowActivities,
@@ -57,14 +59,17 @@ pub use config::{
     CODE_TOOL_PREPARE_SCOPE_SCHEDULE_TO_CLOSE, DEFAULT_BOOTSTRAP_PAYLOAD_BUDGET_BYTES,
     DEFAULT_CONTINUE_AS_NEW_HISTORY_THRESHOLD, DEFAULT_TASK_QUEUE, DEFAULT_TEMPORAL_NAMESPACE,
     DEFAULT_TEMPORAL_TARGET, ENVIRONMENT_READY_GRACE, ENVIRONMENT_READY_HEARTBEAT_TIMEOUT,
-    ENVIRONMENT_READY_POLL_INTERVAL, ENVIRONMENT_READY_WAIT, FAKE_TOOL_NAME,
+    ENVIRONMENT_READY_POLL_INTERVAL, ENVIRONMENT_READY_WAIT,
+    EXTERNAL_ENVIRONMENT_CALL_SCHEDULE_TO_CLOSE, EXTERNAL_ENVIRONMENT_CALL_START_TO_CLOSE,
+    EXTERNAL_PUMP_COMMIT_MARGIN, EXTERNAL_PUMP_HEARTBEAT_TIMEOUT, FAKE_TOOL_NAME,
     LLM_RETRY_MAX_ATTEMPTS, LLM_RETRY_MAX_INTERVAL, LLM_SCHEDULE_TO_CLOSE, LLM_START_TO_CLOSE,
     MAX_CONCURRENT_TOOL_CALLS_PER_BATCH, PROCESS_TIMEOUT_CEILING,
     SUBAGENT_ACTIVITY_SCHEDULE_TO_CLOSE, SUBAGENT_LIVENESS_CHECK_INTERVAL,
     TOOL_INTERACTIVE_OPERATION_TIMEOUT, TOOL_PROCESS_GRACE, TOOL_REMOTE_OPERATION_TIMEOUT,
     TOOL_RETRY_SAFE_MAX_ATTEMPTS, activity_options, boundary_error_blob_activity_options,
     code_tool_prepare_scope_activity_options, default_instructions, default_run_config,
-    default_session_config, environment_ready_activity_options, llm_activity_options,
+    default_session_config, environment_ready_activity_options,
+    external_environment_activity_options, external_pump_activity_options, llm_activity_options,
     recovery_poll_activity_options, subagent_activity_options, tool_batch_activity_options,
     tool_call_activity_options, tool_call_operation_timeout,
 };
@@ -91,12 +96,12 @@ pub use types::{
     PendingPromiseCancellation, PendingSourceResolution, PendingToolBatchUnpark, PromiseSourcePoll,
     PutBlobRequest, ReadBlobRequest, ReadBlobResult, RuntimeProjectionRefreshActivityRequest,
     RuntimeProjectionRefreshActivityResult, SESSION_DATA_REJECTED_ERROR_TYPE,
-    SessionBootstrapPayloadTooLarge, SubagentChildRef, SubagentCloseActivityRequest,
-    SubagentExecutionInput, SubagentExecutionPhase, SubagentExecutionResume,
-    SubagentExecutionSnapshot, SubagentLivenessActivityRequest, SubagentLivenessActivityResult,
-    SubagentPrepareActivityRequest, SubagentPrepareActivityResult, SubagentResolveActivityRequest,
-    SubagentTerminal, SubagentWaitPolicy, ToolInvokeBatchActivityRequest,
-    ToolInvokeCallActivityRequest, ToolInvokeCallActivityResult,
+    SessionBootstrapPayloadTooLarge, SubagentChildRef, SubagentExecutionInput,
+    SubagentExecutionPhase, SubagentExecutionResume, SubagentExecutionSnapshot,
+    SubagentFinishAssignmentRequest, SubagentLivenessActivityRequest,
+    SubagentLivenessActivityResult, SubagentPrepareActivityRequest, SubagentPrepareActivityResult,
+    SubagentResolveActivityRequest, SubagentTerminal, SubagentWaitPolicy,
+    ToolInvokeBatchActivityRequest, ToolInvokeCallActivityRequest, ToolInvokeCallActivityResult,
     ToolPreparePromiseControlsActivityRequest, UNIVERSE_UNKNOWN_ERROR_TYPE,
     WORKFLOW_TOOL_RECIPE_FINGERPRINT_PREFIX, WORKFLOW_TOOL_RECIPE_FORMAT_V1,
     WORKFLOW_TOOL_RECOVERY_QUERY, WorkflowToolExecutionCancelRequest,
@@ -109,8 +114,9 @@ pub use types::{
 pub use workflows::bots;
 pub use workflows::{
     AgentSessionWorkflow, BotControllerWorkflow, BotTriggerFireWorkflow, CodeExecutionWorkflow,
-    EnvironmentJobWorkflow, SubagentExecutionWorkflow, TranscriptionActivityResult,
-    TranscriptionSnapshot, TranscriptionWorkflow, TranscriptionWorkflowArgs, emission_signal_input,
+    EnvironmentJobWorkflow, ExternalSessionWorkflow, SUBAGENT_SESSION_ID_PREFIX,
+    SubagentExecutionWorkflow, TranscriptionActivityResult, TranscriptionSnapshot,
+    TranscriptionWorkflow, TranscriptionWorkflowArgs, emission_signal_input,
     run_terminal_emissions, subagent_child_session_id, subagent_submission_id, transcription_id,
     transcription_workflow_id,
 };

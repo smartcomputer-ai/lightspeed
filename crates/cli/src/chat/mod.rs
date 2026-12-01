@@ -1,4 +1,5 @@
 pub(crate) mod driver;
+mod follow_stream;
 mod preview;
 pub(crate) mod protocol;
 mod recent;

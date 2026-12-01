@@ -132,7 +132,14 @@ export function projectSubmissions(state: TranscriptState, submissions: LocalSub
     return section;
   };
   for (const item of pendingRuns) {
-    if (!queued.has(item.id)) sectionFor(item).input ??= echo(item);
+    if (queued.has(item.id)) continue;
+    const section = sectionFor(item);
+    section.input ??= echo(item);
+    const phase = item.runId ? state.runPhases.get(item.runId) : undefined;
+    if (!section.live && phase !== "terminal" && item.status !== "completed"
+      && item.status !== "failed" && item.status !== "cancelled") {
+      section.starting = true;
+    }
   }
   // Steering lives in the run's work list from the first render. Confirmation
   // changes its data at the same key and parent, rather than moving a bottom row.

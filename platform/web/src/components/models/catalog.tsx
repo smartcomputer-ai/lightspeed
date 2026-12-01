@@ -6,9 +6,7 @@ import { AnthropicLogo, CompatibleProviderLogo, OpenAiLogo, type IconComponent }
 export type ModelProviderKind =
   | "openAiApiKey"
   | "openAiCompatible"
-  | "anthropicApiKey"
-  | "anthropicSubscription"
-  | "openAiSubscription";
+  | "anthropicApiKey";
 
 export interface ModelProviderDefinition {
   kind: ModelProviderKind;
@@ -40,22 +38,6 @@ export const MODEL_PROVIDER_CATALOG: ModelProviderDefinition[] = [
     name: "OpenAI-compatible provider",
     tagline: "Connect OpenRouter, vLLM, Ollama, or another compatible endpoint.",
     Logo: CompatibleProviderLogo,
-    multiple: true,
-  },
-  {
-    kind: "anthropicSubscription",
-    name: "Claude Code (subscription)",
-    tagline:
-      "Lets the Claude Code agent run inside environments on your Claude Pro/Max/Team plan. Not used by Lightspeed's own sessions.",
-    Logo: AnthropicLogo,
-    multiple: true,
-  },
-  {
-    kind: "openAiSubscription",
-    name: "Codex (ChatGPT subscription)",
-    tagline:
-      "Lets the Codex agent run inside environments on your ChatGPT Plus/Pro/Team/Enterprise plan. Not used by Lightspeed's own sessions.",
-    Logo: OpenAiLogo,
     multiple: true,
   },
 ];

@@ -65,11 +65,13 @@ function environmentPage(path: string) {
 }
 const isEnvironmentList = (path: string) => path.split("?")[0]!.endsWith("/environments");
 const listReads = () => mocks.api.mock.calls.filter(([, path]) => isEnvironmentList(path)).map(([, path]) => path as string);
+const agentChecks = () => mocks.api.mock.calls.filter(([, path]) => path.endsWith("/agents"));
 
 beforeEach(() => {
   vi.useFakeTimers();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("PointerEvent", MouseEvent);
+  window.localStorage.clear();
   mocks.role = "viewer";
   rows = [registered, external, provisioned];
   keys = [];
@@ -171,10 +173,75 @@ it("shows one sorted semantic inventory with source-specific signals and lazy mo
     "/api/ui/universes/universe/environments/Runner/credentials",
   ]);
   expect(dialog().textContent).not.toContain("Close environment");
+  expect(buttonLabels()).not.toContain("Check agents");
+  expect(agentChecks()).toHaveLength(0);
   await closeDetails();
   expect(dialog()).toBeNull();
   expect(document.activeElement).toBe(button);
   expect(table.querySelectorAll("tbody tr")).toHaveLength(3);
+});
+
+it("checks agents on request and keeps the result visible after a failed recheck", async () => {
+  mocks.role = "contributor";
+  const path = "/api/ui/universes/universe/environments/Build%20box/agents";
+  const fallback = mocks.api.getMockImplementation()!;
+  const agents = [
+    { agentId: "codex", displayName: "Codex", driver: "acp" },
+    { agentId: "claude-code", displayName: "Claude Team", driver: "acp" },
+    { agentId: "custom-build", displayName: "Build agent", driver: "other" },
+  ];
+  mocks.api.mockImplementation(async (method: string, request: string) => {
+    if (request !== path) return fallback(method, request);
+    if (agentChecks().length > 1) throw new ApiError(409, { error: "Daemon unavailable" });
+    return { agents };
+  });
+
+  await show();
+  const table = container.querySelector('table[aria-label="Environments"]')!;
+  expect([...table.querySelectorAll("thead th")].map((cell) => cell.textContent)).toEqual(["Environment", "Source", "Agents", "Status", "Details"]);
+  const row = table.querySelector("tbody tr")!;
+  const agentCell = row.querySelectorAll("td")[2]!;
+  expect(agentCell.textContent).toBe("Unknown");
+  expect(agentChecks()).toHaveLength(0);
+
+  await details("Build box");
+  expect(dialog().textContent).toContain("Checking agents may wake this environment.");
+  expect(agentChecks()).toHaveLength(0);
+  await click(buttonIn(dialog(), "Check agents"));
+  expect(agentChecks().map(([, url]) => url)).toEqual([path]);
+  expect([...agentCell.querySelectorAll("[data-icon-role]")].map((icon) => icon.getAttribute("data-icon-role")))
+    .toEqual(["OpenAiLogo", "AnthropicLogo"]);
+  expect(agentCell.textContent).toContain("+1");
+  const inventory = dialog().querySelector('section[aria-labelledby]')!;
+  expect([...inventory.querySelectorAll("li")].map((item) => item.textContent))
+    .toEqual(["CodexcodexACP", "Claude Teamclaude-codeACP", "Build agentcustom-buildother"]);
+  expect(inventory.querySelector("time")?.dateTime).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+
+  await closeDetails();
+  await details("Build box");
+  expect(dialog().textContent).toContain("Claude Team");
+  expect(agentChecks()).toHaveLength(1);
+  await click(buttonIn(dialog(), "Check agents"));
+  expect(agentChecks()).toHaveLength(2);
+  expect(dialog().querySelector('[role="alert"]')?.textContent).toContain("Daemon unavailable");
+  expect(dialog().textContent).toContain("Claude Team");
+  expect(agentCell.textContent).toContain("+1");
+});
+
+it("distinguishes a checked empty catalog from an unknown one", async () => {
+  mocks.role = "operator";
+  const fallback = mocks.api.getMockImplementation()!;
+  mocks.api.mockImplementation(async (method: string, path: string) => {
+    if (path.endsWith("/environments/External%20box/agents")) return { agents: [] };
+    return fallback(method, path);
+  });
+  await show();
+  const cells = container.querySelectorAll('table[aria-label="Environments"] tbody tr td:nth-child(3)');
+  expect([...cells].map((cell) => cell.textContent)).toEqual(["Unknown", "Unknown", "Unknown"]);
+  await details("External box");
+  await click(buttonIn(dialog(), "Check agents"));
+  expect([...cells].map((cell) => cell.textContent)).toEqual(["Unknown", "None", "Unknown"]);
+  expect(dialog().textContent).toContain("This environment advertises no agents.");
 });
 
 it("opens details from the row and dismisses them with Escape", async () => {

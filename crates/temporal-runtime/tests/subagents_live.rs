@@ -1,5 +1,14 @@
 //! Live coverage for joined and detached sub-agent execution.
 
+#[path = "subagents_live/close.rs"]
+mod close;
+#[cfg(unix)]
+#[path = "subagents_live/external.rs"]
+mod external;
+#[path = "subagents_live/messages.rs"]
+mod messages;
+#[path = "subagents_live/receipts.rs"]
+mod receipts;
 mod support;
 
 use std::{future::Future, sync::Arc, time::Duration};
@@ -34,7 +43,7 @@ use temporal_workflow::{
 use temporalio_client::{Client, WorkflowQueryOptions};
 use tools::{
     concurrency::AWAIT_TOOL_NAME,
-    subagents::{AGENT_RUN_TOOL_NAME, AGENT_SPAWN_TOOL_NAME},
+    subagents::{AGENT_DELEGATE_TOOL_NAME, AGENT_RUN_TOOL_NAME},
 };
 
 #[tokio::test(flavor = "current_thread")]
@@ -75,7 +84,7 @@ async fn temporal_live_agent_run_hands_up_only_explicitly_linked_files() -> anyh
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires ./dev.sh infra or compatible Temporal + Postgres env"]
-async fn temporal_live_agent_spawn_await_hands_up_file_metadata_without_model_input()
+async fn temporal_live_agent_delegate_await_hands_up_file_metadata_without_model_input()
 -> anyhow::Result<()> {
     let _lock = LIVE_TEST_LOCK.lock().await;
     let _ = dotenvy::dotenv();
@@ -108,15 +117,15 @@ async fn temporal_live_agent_run_rejects_over_root_limit() -> anyhow::Result<()>
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires ./dev.sh infra or compatible Temporal + Postgres env"]
-async fn temporal_live_agent_spawn_await_and_parent_cancel_closes_child() -> anyhow::Result<()> {
+async fn temporal_live_parent_cancel_cancels_the_spawned_assignment() -> anyhow::Result<()> {
     let _lock = LIVE_TEST_LOCK.lock().await;
     let _ = dotenvy::dotenv();
     require_storage_live_env()?;
 
     // Cancel while parked on a spawned child: the await resolves cancelled,
     // the run-scoped promise cascades to the execution, and the execution
-    // closes the child session.
-    run_with_scripted_subagent_live_worker(run_agent_spawn_cancel_live_client).await
+    // cancels the child run.
+    run_with_scripted_subagent_live_worker(run_agent_delegate_cancel_live_client).await
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -133,22 +142,21 @@ async fn temporal_live_agent_run_inherits_parent_environment() -> anyhow::Result
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires ./dev.sh infra or compatible Temporal + Postgres env"]
-async fn temporal_live_agent_run_deadline_fails_the_reply_and_closes_the_child()
--> anyhow::Result<()> {
+async fn temporal_live_agent_run_deadline_fails_the_reply_and_keeps_the_child() -> anyhow::Result<()>
+{
     let _lock = LIVE_TEST_LOCK.lock().await;
     let _ = dotenvy::dotenv();
     require_storage_live_env()?;
 
     // The grant's `runTimeoutMs` is enforced inside the execution: a child
-    // that outlives it is closed and the parent's joined call fails with a
+    // run that outlives it is cancelled and the parent's joined call fails with a
     // `deadline` envelope.
     run_with_scripted_subagent_live_worker(run_agent_run_deadline_live_client).await
 }
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires ./dev.sh infra or compatible Temporal + Postgres env"]
-async fn temporal_live_stopped_child_session_fails_the_delegation_and_closes_the_child()
--> anyhow::Result<()> {
+async fn temporal_live_stopped_child_session_fails_the_delegation() -> anyhow::Result<()> {
     let _lock = LIVE_TEST_LOCK.lock().await;
     let _ = dotenvy::dotenv();
     require_storage_live_env()?;
@@ -235,19 +243,16 @@ async fn temporal_live_force_close_discards_a_session_that_never_opened() -> any
 #[derive(Clone)]
 struct SubagentScriptedLlm {
     blobs: Arc<dyn BlobStore>,
+    message_test_gate: Option<Arc<tokio::sync::Notify>>,
 }
 
 /// Scripted parent/child model for the sub-agent live scenarios. Parent
 /// scripts are user messages: `AGENT_RUN <profile> [<count>]` emits that many
 /// `agent_run` calls in one batch; `AGENT_RUN_SLOW <profile>` emits one
-/// joined `agent_run` of the slow child; `AGENT_SPAWN_SLOW <profile>` emits one
-/// `agent_spawn` and then awaits its promise. Children answer their briefs:
+/// joined `agent_run` of the slow child; `AGENT_DELEGATE_SLOW <profile>` emits one
+/// `agent_delegate` and then awaits its promise. Children answer their briefs:
 /// `CHILD_TASK <n>` completes at once, `SLOW_CHILD` completes after 12 s.
 impl SubagentScriptedLlm {
-    fn new(blobs: Arc<dyn BlobStore>) -> Self {
-        Self { blobs }
-    }
-
     async fn latest_text_for_kind(
         &self,
         request: &LlmGenerationRequest,
@@ -406,6 +411,9 @@ impl CoreAgentLlm for SubagentScriptedLlm {
         &self,
         request: LlmGenerationRequest,
     ) -> Result<LlmGenerationResult, CoreAgentIoError> {
+        if let Some(gate) = &self.message_test_gate {
+            return messages::generate(self, &request, gate).await;
+        }
         let user_text = self
             .latest_text_for_kind(&request, |kind| {
                 matches!(
@@ -418,14 +426,130 @@ impl CoreAgentLlm for SubagentScriptedLlm {
             .await?
             .unwrap_or_default();
 
+        if close::handles(&user_text) {
+            return close::generate(self, &request, &user_text).await;
+        }
+        #[cfg(unix)]
+        if user_text.starts_with("BRIEF_SIBLING ")
+            || user_text.starts_with("MESSAGE_TESTER ")
+            || user_text.starts_with("START_ENV_REVIEW ")
+            || user_text.starts_with("USE_CHILD ")
+            || user_text == "DELEGATE_ENV_HOLD"
+        {
+            return external::generate_peer_exchange(self, &request, &user_text).await;
+        }
+
+        if matches!(
+            user_text.as_str(),
+            "RECHECK_PREVIOUS_REVIEWER" | "BATCH_SAME_REVIEWER"
+        ) || user_text.starts_with("RECHECK_ENV_REVIEW ")
+        {
+            let mut outputs = Vec::new();
+            for entry in request
+                .request
+                .context
+                .entries
+                .iter()
+                .rev()
+                .take_while(|entry| {
+                    !matches!(
+                        entry.kind,
+                        ContextEntryKind::Message {
+                            role: ContextMessageRole::User
+                        }
+                    )
+                })
+            {
+                if matches!(entry.kind, ContextEntryKind::ToolResult { .. }) {
+                    outputs.push(
+                        self.blobs
+                            .read_text(&entry.content.content_ref)
+                            .await
+                            .map_err(io_error)?,
+                    );
+                }
+            }
+            if !outputs.is_empty() {
+                return self.final_result(&request, outputs.join(" | ")).await;
+            }
+            let catalog = request
+                .request
+                .context
+                .entries
+                .iter()
+                .rfind(|entry| {
+                    entry
+                        .key
+                        .as_ref()
+                        .is_some_and(|k| k.as_str() == tools::catalog::SUBAGENT_CATALOG_CONTEXT_KEY)
+                })
+                .ok_or_else(|| io_error("missing reviewer catalog"))?;
+            let menu = self
+                .blobs
+                .read_text(&catalog.content.content_ref)
+                .await
+                .map_err(io_error)?;
+            let child = menu
+                .lines()
+                .filter_map(|line| line.strip_prefix("- "))
+                .filter_map(|line| line.split_once(": child ("))
+                .map(|(id, _)| id)
+                .find(|id| id.starts_with("agent_"))
+                .ok_or_else(|| io_error("missing reusable reviewer in catalog"))?;
+            let briefs = if user_text == "BATCH_SAME_REVIEWER" {
+                vec!["QUEUE_REVIEW left", "QUEUE_REVIEW right"]
+            } else {
+                vec![
+                    user_text
+                        .strip_prefix("RECHECK_ENV_REVIEW ")
+                        .unwrap_or("CHECK_PRIOR_REVIEW"),
+                ]
+            };
+            let calls = briefs
+                .into_iter()
+                .map(|input| {
+                    (
+                        AGENT_RUN_TOOL_NAME,
+                        serde_json::json!({"child_session_id":child, "input":input}),
+                    )
+                })
+                .collect();
+            return self.tool_calls_result(&request, calls).await;
+        }
+        if let Some(brief) = user_text.strip_prefix("QUEUE_REVIEW ") {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            return self
+                .final_result(&request, format!("reviewed {brief}"))
+                .await;
+        }
+        if user_text == "CHECK_PRIOR_REVIEW" {
+            let answer = self
+                .latest_text_for_kind(&request, |k| {
+                    matches!(
+                        k,
+                        ContextEntryKind::Message {
+                            role: ContextMessageRole::Assistant
+                        }
+                    )
+                })
+                .await?
+                .ok_or_else(|| io_error("reviewer lost its earlier answer"))?;
+            let blocks = serde_json::from_str(&answer).map_err(io_error)?;
+            let earlier = llm_clients::content::anthropic_text_blocks(&blocks)
+                .ok_or_else(|| io_error("earlier review has no text"))?;
+            return self
+                .final_result(&request, format!("rechecked: {earlier}"))
+                .await;
+        }
+
         if let Some(tool_result) = self
             .latest_text_for_kind(&request, |kind| {
                 matches!(kind, ContextEntryKind::ToolResult { .. })
             })
             .await?
         {
-            if (user_text.starts_with("AGENT_SPAWN_SLOW")
-                || user_text.starts_with("AGENT_SPAWN_FILES"))
+            if (user_text.starts_with("AGENT_DELEGATE_SLOW")
+                || user_text.starts_with("AGENT_DELEGATE_FILES"))
                 && let Some(promise_id) = parse_reply_promise(&tool_result)
             {
                 return self
@@ -519,10 +643,10 @@ impl CoreAgentLlm for SubagentScriptedLlm {
         }
         if let Some(profile) = user_text
             .strip_prefix("AGENT_RUN_FILES ")
-            .or_else(|| user_text.strip_prefix("AGENT_SPAWN_FILES "))
+            .or_else(|| user_text.strip_prefix("AGENT_DELEGATE_FILES "))
         {
-            let tool = if user_text.starts_with("AGENT_SPAWN_FILES") {
-                AGENT_SPAWN_TOOL_NAME
+            let tool = if user_text.starts_with("AGENT_DELEGATE_FILES") {
+                AGENT_DELEGATE_TOOL_NAME
             } else {
                 AGENT_RUN_TOOL_NAME
             };
@@ -602,12 +726,12 @@ impl CoreAgentLlm for SubagentScriptedLlm {
                 )
                 .await;
         }
-        if let Some(profile) = user_text.strip_prefix("AGENT_SPAWN_SLOW ") {
+        if let Some(profile) = user_text.strip_prefix("AGENT_DELEGATE_SLOW ") {
             return self
                 .tool_calls_result(
                     &request,
                     vec![(
-                        AGENT_SPAWN_TOOL_NAME,
+                        AGENT_DELEGATE_TOOL_NAME,
                         serde_json::json!({
                             "agent": profile.trim(),
                             "input": "SLOW_CHILD",
@@ -669,6 +793,34 @@ where
     ) -> Fut,
     Fut: Future<Output = anyhow::Result<()>>,
 {
+    run_with_subagent_gateway(
+        wait,
+        None,
+        None,
+        support::live::LIVE_TEST_BUDGET,
+        run_client,
+    )
+    .await
+}
+
+async fn run_with_subagent_gateway<F, Fut>(
+    wait: SubagentWaitPolicy,
+    gateway: Option<temporal_runtime::environments::gateway::EnvironmentGatewayClientConfig>,
+    message_test_gate: Option<Arc<tokio::sync::Notify>>,
+    budget: Duration,
+    run_client: F,
+) -> anyhow::Result<()>
+where
+    F: FnOnce(
+        Client,
+        SessionId,
+        Arc<GatewayAgentApi>,
+        Arc<dyn BlobStore>,
+        Arc<dyn SessionStore>,
+        ModelSelection,
+    ) -> Fut,
+    Fut: Future<Output = anyhow::Result<()>>,
+{
     let task_queue = format!("lightspeed-agent-live-{}", uuid::Uuid::new_v4().simple());
     let session_id = SessionId::new(format!("session_live_{}", uuid::Uuid::new_v4().simple()));
 
@@ -677,24 +829,29 @@ where
     let store = pg_store_from_env().await?;
     let model = support::live::openai_live_model();
     support::live::seed_agent_default(&store, &model).await?;
-    let api = Arc::new(
-        GatewayAgentApi::builder(client.clone(), store.clone())
-            .with_task_queue(task_queue.clone())
-            .build(),
-    );
+    let mut builder =
+        GatewayAgentApi::builder(client.clone(), store.clone()).with_task_queue(task_queue.clone());
+    if let Some(config) = &gateway {
+        builder = builder.with_environment_gateway(config.clone());
+    }
+    let api = Arc::new(builder.build());
 
     let blobs_for_worker: Arc<dyn BlobStore> = store.clone();
-    let llm = Arc::new(SubagentScriptedLlm::new(blobs_for_worker.clone())) as Arc<dyn CoreAgentLlm>;
+    let llm = Arc::new(SubagentScriptedLlm {
+        blobs: blobs_for_worker.clone(),
+        message_test_gate,
+    }) as Arc<dyn CoreAgentLlm>;
     let hosted = Arc::new(SessionTools::from_pg_store(store.clone()));
     let tools = hosted.clone() as Arc<dyn CoreAgentTools>;
-    let activities = WorkerActivities::for_universe(
-        store.config().universe_id,
-        ActivityState::from_pg_store(store.clone(), llm, tools)
-            .with_hosted_tools(hosted)
-            .with_workflow_tool_executions(client.clone())
-            .with_subagent_runtime(Arc::new(AgentApiSubagentRuntime::new(api.clone())))
-            .with_subagent_wait_policy(wait),
-    );
+    let mut state = ActivityState::from_pg_store(store.clone(), llm, tools)
+        .with_hosted_tools(hosted)
+        .with_workflow_tool_executions(client.clone())
+        .with_subagent_runtime(Arc::new(AgentApiSubagentRuntime::new(api.clone())))
+        .with_subagent_wait_policy(wait);
+    if let Some(config) = gateway {
+        state = state.with_environment_gateway(config);
+    }
+    let activities = WorkerActivities::for_universe(store.config().universe_id, state);
     let mut worker = sessions_worker(&runtime, client.clone(), task_queue.clone(), activities)?;
     let shutdown_worker = worker.shutdown_handle();
     let worker_future = async { worker.run().await.map_err(anyhow::Error::from) };
@@ -722,7 +879,7 @@ where
                 Err(error) => Err(error.context("Temporal worker failed")),
             };
         }
-        client_result = support::live::bounded_live_test("subagents_live", support::live::LIVE_TEST_BUDGET, client_future.as_mut()) => client_result,
+        client_result = support::live::bounded_live_test("subagents_live", budget, client_future.as_mut()) => client_result,
     };
 
     shutdown_worker();
@@ -755,6 +912,7 @@ fn subagents_features_with_deadline(
 ) -> api::FeaturesConfig {
     api::FeaturesConfig {
         subagents: Some(api::SubagentsFeature {
+            allow_environment_agents: false,
             version: api::CURRENT_FEATURE_VERSION,
             agents: vec![api::SubagentAgentRef {
                 profile_id: profile_id.clone(),
@@ -825,15 +983,19 @@ async fn start_subagent_parent_with_features(
     script: &str,
 ) -> anyhow::Result<String> {
     api.start_session(SessionStartParams {
+        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
         display_name: None,
-        config: Some(SessionConfig {
-            model: Some(model_to_api(model)),
-            features: Some(features),
-            ..SessionConfig::default()
-        }),
+        config: Some(
+            SessionConfig {
+                model: Some(model_to_api(model)),
+                features: Some(features),
+                ..SessionConfig::default()
+            }
+            .into(),
+        ),
         profile: None,
         delete_after_close_ms: None,
         integration: None,
@@ -871,20 +1033,20 @@ async fn list_children(
         .sessions)
 }
 
-async fn wait_for_children_closed(
+async fn wait_for_reusable_children(
     sessions: &Arc<dyn SessionStore>,
     parent: &SessionId,
     expected: usize,
 ) -> anyhow::Result<Vec<harness::storage::SessionRecord>> {
     let mut children = Vec::new();
     wait_until(
-        "sub-agent children to close",
+        "sub-agent children to become available",
         Duration::from_secs(60),
         async || {
             children = list_children(sessions, parent).await?;
             Ok(children.len() == expected
                 && children.iter().all(|child| {
-                    child.lifecycle_status == harness::storage::SessionLifecycleStatus::Closed
+                    child.lifecycle_status == harness::storage::SessionLifecycleStatus::Open
                 }))
         },
     )
@@ -1048,7 +1210,7 @@ async fn run_file_attachment_live_client(
         }]}}}))?;
     let profile_id = create_child_profile_with_config(api.as_ref(), child_config).await?;
     let script = if spawned {
-        "AGENT_SPAWN_FILES"
+        "AGENT_DELEGATE_FILES"
     } else {
         "AGENT_RUN_FILES"
     };
@@ -1188,14 +1350,15 @@ async fn run_agent_run_inline_live_client(
     assert_eq!(agent_calls[0].tool_id.as_deref(), Some("subagent.run"));
     assert_eq!(agent_calls[0].status, api::ToolItemStatus::Succeeded);
 
-    let children = wait_for_children_closed(&sessions, &session_id, 1).await?;
+    let children = wait_for_reusable_children(&sessions, &session_id, 1).await?;
     let child = &children[0];
     let origin = child.origin.as_ref().expect("child origin");
     assert_eq!(origin.parent_session_id, session_id);
     assert_eq!(origin.root_session_id, session_id);
     assert_eq!(origin.depth, 1);
-    assert_eq!(origin.profile_id, profile_id.as_str());
-    assert_eq!(origin.profile_revision, profile.revision);
+    assert!(
+        matches!(&origin.agent, harness::storage::SubagentOriginAgent::Profile { profile_id: id, profile_revision } if id == profile_id.as_str() && *profile_revision == profile.revision)
+    );
     assert_eq!(child.display_name.as_deref(), Some("child 0"));
     assert_eq!(child.source_session_id, None);
 
@@ -1209,10 +1372,12 @@ async fn run_agent_run_inline_live_client(
     let child_origin = child_view.origin.expect("child origin view");
     assert_eq!(child_origin.parent_session_id, session_id.as_str());
     assert_eq!(child_origin.parent_run_id, run_id);
-    assert_eq!(child_origin.agent.profile_id, profile_id);
+    assert!(
+        matches!(child_origin.agent, api::SubagentAgentPin::Profile { profile_id: id, .. } if id == profile_id)
+    );
     assert_eq!(
         child_view.lifecycle_status,
-        api::SessionLifecycleStatus::Closed
+        api::SessionLifecycleStatus::Open
     );
     let listed = api
         .list_sessions(api::SessionListParams {
@@ -1243,6 +1408,56 @@ async fn run_agent_run_inline_live_client(
                 == Some(tools::catalog::SUBAGENT_CATALOG_CONTEXT_KEY)
                 && matches!(entry.kind, ContextEntryKindView::Catalog { .. })),
         "expected a sub-agent catalog context entry on the parent"
+    );
+
+    let check =
+        support::live::start_text_run(&api, &session_id, "RECHECK_PREVIOUS_REVIEWER").await?;
+    let check = wait_for_terminal_run(&api, &session_id, &check.id).await?;
+    assert_eq!(check.status, api::RunStatus::Completed);
+    let followup = final_assistant_text(&check).expect("follow-up result");
+    assert!(
+        followup.contains("rechecked: child completed 0"),
+        "{followup}"
+    );
+    assert_eq!(list_children(&sessions, &session_id).await?.len(), 1);
+    let reused = api
+        .read_session(SessionReadParams {
+            session_id: child.session_id.to_string(),
+            run_limit: None,
+        })
+        .await?;
+    assert_eq!(reused.session.runs.len(), 2);
+    assert_ne!(reused.session.runs[0].id, reused.session.runs[1].id);
+    let batch = support::live::start_text_run(&api, &session_id, "BATCH_SAME_REVIEWER").await?;
+    let batch = wait_for_terminal_run(&api, &session_id, &batch.id).await?;
+    assert_eq!(batch.status, api::RunStatus::Completed);
+    let output = final_assistant_text(&batch).expect("both reviews");
+    assert!(
+        output.contains("reviewed left") && output.contains("reviewed right"),
+        "{output}"
+    );
+    let reviewed = api
+        .read_session(SessionReadParams {
+            session_id: child.session_id.to_string(),
+            run_limit: None,
+        })
+        .await?;
+    assert_eq!(reviewed.session.runs.len(), 4);
+    assert!(
+        reviewed
+            .session
+            .runs
+            .iter()
+            .all(|run| run.status == api::RunStatus::Completed)
+    );
+    api.close_session(SessionCloseParams {
+        session_id: session_id.to_string(),
+        force: false,
+    })
+    .await?;
+    assert_eq!(
+        list_children(&sessions, &session_id).await?[0].lifecycle_status,
+        harness::storage::SessionLifecycleStatus::Closed
     );
 
     let child_ids = children
@@ -1303,7 +1518,7 @@ async fn run_agent_run_fan_out_live_client(
             .iter()
             .all(|call| call.status == api::ToolItemStatus::Succeeded)
     );
-    let children = wait_for_children_closed(&sessions, &session_id, 3).await?;
+    let children = wait_for_reusable_children(&sessions, &session_id, 3).await?;
     assert!(children.iter().all(|child| {
         child
             .origin
@@ -1365,7 +1580,7 @@ async fn run_agent_run_limit_live_client(
         parent_output.contains("maxConcurrent"),
         "expected the refusal to name the limit, got: {parent_output}"
     );
-    let children = wait_for_children_closed(&sessions, &session_id, 1).await?;
+    let children = wait_for_reusable_children(&sessions, &session_id, 1).await?;
 
     let mut all = vec![session_id];
     all.extend(children.iter().map(|child| child.session_id.clone()));
@@ -1417,8 +1632,8 @@ async fn run_agent_run_deadline_live_client(
         "expected a deadline envelope without the child's output, got: {parent_output}"
     );
 
-    // The execution closed the child well before its 12 s script finished.
-    let children = wait_for_children_closed(&sessions, &session_id, 1).await?;
+    // The reviewer remains available after its deadline.
+    let children = wait_for_reusable_children(&sessions, &session_id, 1).await?;
     assert_eq!(children[0].display_name.as_deref(), Some("slow child"));
 
     let mut all = vec![session_id];
@@ -1495,7 +1710,7 @@ async fn run_stopped_child_live_client(
         "expected a failed envelope saying the child's session stopped, got: {parent_output}"
     );
 
-    let children = wait_for_children_closed(&sessions, &session_id, 1).await?;
+    let children = wait_for_reusable_children(&sessions, &session_id, 1).await?;
     let mut all = vec![session_id];
     all.extend(children.iter().map(|child| child.session_id.clone()));
     cleanup_subagent_test(&client, api.as_ref(), profile_id, &all).await;
@@ -1555,7 +1770,7 @@ async fn run_deadline_across_rollovers_live_client(
     );
     wait_for_rollovers_since(&client, rolled_over_before).await?;
 
-    let children = wait_for_children_closed(&sessions, &session_id, 1).await?;
+    let children = wait_for_reusable_children(&sessions, &session_id, 1).await?;
     let mut all = vec![session_id];
     all.extend(children.iter().map(|child| child.session_id.clone()));
     cleanup_subagent_test(&client, api.as_ref(), profile_id, &all).await;
@@ -1595,7 +1810,7 @@ async fn run_result_across_rollovers_live_client(
     );
     wait_for_rollovers_since(&client, rolled_over_before).await?;
 
-    let children = wait_for_children_closed(&sessions, &session_id, 1).await?;
+    let children = wait_for_reusable_children(&sessions, &session_id, 1).await?;
     let mut all = vec![session_id];
     all.extend(children.iter().map(|child| child.session_id.clone()));
     cleanup_subagent_test(&client, api.as_ref(), profile_id, &all).await;
@@ -1666,6 +1881,7 @@ async fn run_agent_run_inherit_environment_live_client(
         .environment;
     // Parent selects an independently created environment and may run the child.
     api.start_session(SessionStartParams {
+        engine: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
         display_name: None,
@@ -1735,9 +1951,8 @@ async fn run_agent_run_inherit_environment_live_client(
         "expected the child result inline, got: {parent_output}"
     );
 
-    let children = wait_for_children_closed(&sessions, &session_id, 1).await?;
-    // The closed child no longer projects an active environment; its log
-    // records the activation of exactly the parent's environment.
+    let children = wait_for_reusable_children(&sessions, &session_id, 1).await?;
+    // Check the durable activation of the parent's environment.
     let child_events = api
         .read_session_events(SessionEventsReadParams {
             direction: Default::default(),
@@ -1835,7 +2050,7 @@ async fn register_fake_provider(
     Ok(())
 }
 
-async fn run_agent_spawn_cancel_live_client(
+async fn run_agent_delegate_cancel_live_client(
     client: Client,
     session_id: SessionId,
     api: Arc<GatewayAgentApi>,
@@ -1850,7 +2065,7 @@ async fn run_agent_spawn_cancel_live_client(
         &model,
         &profile_id,
         16,
-        &format!("AGENT_SPAWN_SLOW {profile_id}"),
+        &format!("AGENT_DELEGATE_SLOW {profile_id}"),
     )
     .await?;
 
@@ -1896,6 +2111,28 @@ async fn run_agent_spawn_cancel_live_client(
     .await?;
     let child_id = children[0].session_id.clone();
 
+    let mut active_child_run = None;
+    wait_until(
+        "the child assignment to start",
+        Duration::from_secs(30),
+        async || {
+            let session = api
+                .read_session(SessionReadParams {
+                    session_id: child_id.to_string(),
+                    run_limit: None,
+                })
+                .await?
+                .session;
+            active_child_run = session
+                .runs
+                .iter()
+                .find(|run| run.status == api::RunStatus::Running)
+                .map(|run| run.id.clone());
+            Ok(active_child_run.is_some())
+        },
+    )
+    .await?;
+
     api.cancel_run(api::RunCancelParams {
         session_id: session_id.as_str().to_owned(),
         run_id: run_id.clone(),
@@ -1920,13 +2157,11 @@ async fn run_agent_spawn_cancel_live_client(
     );
 
     // The cascade: run-scoped promise cancelled -> execution cancelled ->
-    // child closed by the execution, well before its 12 s script finishes.
-    let children = wait_for_children_closed(&sessions, &session_id, 1).await?;
+    // child assignment cancelled by the execution.
+    let children = wait_for_reusable_children(&sessions, &session_id, 1).await?;
     assert_eq!(children[0].session_id, child_id);
 
-    // The database close precedes the close operation's acknowledgement.
-    // Let the supervisor finish its activity before terminating the child's
-    // workflow, otherwise that activity can wait forever for its receipt.
+    // Wait for cancellation to reach the child before retiring the test worker.
     let events = api
         .read_session_events(SessionEventsReadParams {
             session_id: session_id.to_string(),
@@ -1970,6 +2205,9 @@ async fn run_agent_spawn_cancel_live_client(
         },
     )
     .await?;
+
+    let child_run = wait_for_terminal_run(&api, &child_id, &active_child_run.unwrap()).await?;
+    assert_eq!(child_run.status, api::RunStatus::Cancelled);
 
     cleanup_subagent_test(&client, api.as_ref(), profile_id, &[session_id, child_id]).await;
     Ok(())

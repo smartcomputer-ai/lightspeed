@@ -1,6 +1,6 @@
 import { useEffect, type ReactNode } from "react";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
-import { api, type SessionListPage, type SessionOrigin, type SessionSummary, type SessionView } from "@/api";
+import { api, subagentName, type SessionListPage, type SessionOrigin, type SessionSummary, type SessionView } from "@/api";
 import { sessionDotState } from "@/components/activity-dot";
 import { botColor } from "@/components/bot/face";
 import { relativeTime } from "@/components/bot/status";
@@ -12,8 +12,9 @@ import {
   MetaDetailsList,
   MetaDetailsRow,
 } from "@/components/meta-details";
-import { BotIcon, ManagedIcon, ParentAgentIcon, PrivateIcon, SessionCloseIcon, SharedIcon, ShowMoreIcon, SubAgentIcon } from "@/icons";
+import { BotIcon, ManagedIcon, ParentAgentIcon, PrivateIcon, SessionCloseIcon, SharedIcon, ShowMoreIcon, SubAgentIcon, type IconComponent } from "@/icons";
 import type { MetaItem, MetaPlace, MetaTone } from "@/components/meta-toolbar";
+import { agentMark } from "@/lib/agent-marks";
 
 /// The places of the page: its header and the strip under it.
 const PAGE: MetaPlace[] = ["header", "strip"];
@@ -23,7 +24,8 @@ const PAGE: MetaPlace[] = ["header", "strip"];
 /// header more, the strip under the header everything.
 ///
 ///                list  header  strip
-///   parent agent  -      x      x     leftmost; its state on click
+///   external agent x     x      x     which environment agent runs this session
+///   parent agent  -      x      x     its state on click
 ///   activity      -      x      x     Stopped, Working, Waiting (a row has its dot)
 ///   closed        x      x      x
 ///   controller    x      x      x     the bot or integration that drives it
@@ -36,7 +38,7 @@ const PAGE: MetaPlace[] = ["header", "strip"];
 /// What a session's meta items are built from: the summary any list has,
 /// and what a session's page knows besides.
 export interface SessionMetaInput {
-  session: Pick<SessionSummary, "id" | "access" | "activity" | "lifecycleStatus" | "lifecycleControlled" | "closedAtMs" | "retention" | "origin">
+  session: Pick<SessionSummary, "id" | "access" | "activity" | "lifecycleStatus" | "lifecycleControlled" | "closedAtMs" | "retention" | "origin" | "engine" | "externalAgentId">
     & Partial<Pick<SessionView, "executionFailure">>;
   /// Sub-agent sessions under it, when known; `more` when there are more
   /// than counted, `first` the first one's name.
@@ -50,6 +52,7 @@ export interface SessionMetaInput {
   lineageHref?: (sessionId: string) => string;
   /// What it can reach, as items (see sessionResourceItems).
   resources?: MetaItem[];
+  onOpenAgentSettings?: () => void;
 }
 
 /// The keys of the meta items callers single out.
@@ -59,6 +62,16 @@ export const SESSION_META = {
 } as const;
 
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? "" : "s"}`;
+
+/// The environment agent an external session runs: its advertised ID, and
+/// the name and mark of the agents this UI knows.
+export function externalAgentIdentity(session: Pick<SessionSummary, "externalAgentId" | "origin">): {
+  id?: string; name: string; icon: IconComponent;
+} {
+  const origin = session.origin?.agent;
+  const id = session.externalAgentId ?? (origin && "external" in origin ? origin.external.agentId : undefined);
+  return { id, ...agentMark(id) };
+}
 
 /// A date and time in the viewer's locale, for tooltips.
 function whenLabel(ms: number): string {
@@ -89,11 +102,22 @@ export function compactSessionId(id: string, length = 18): string {
 }
 
 /// The session's meta items, most important first in each group.
-export function sessionMetaItems({ session, subAgents, controller, lineage, lineageHref, resources = [] }: SessionMetaInput): MetaItem[] {
+export function sessionMetaItems({ session, subAgents, controller, lineage, lineageHref, resources = [], onOpenAgentSettings }: SessionMetaInput): MetaItem[] {
   const items: MetaItem[] = [];
   const closed = session.lifecycleStatus === "closed";
 
-  // The agent that delegated to it, leftmost: where this session came from.
+  if (session.engine === "external") {
+    const { id, name, icon } = externalAgentIdentity(session);
+    const label = id ? `External session running ${name}` : "External ACP session";
+    items.push({
+      key: "external-agent", label, icon,
+      value: <span className="block max-w-24 truncate">{name}</span>, text: name,
+      tooltip: onOpenAgentSettings ? `${label} · Session settings` : label,
+      onSelect: onOpenAgentSettings, priority: 11,
+    });
+  }
+
+  // The agent that delegated to it: where this session came from.
   if (lineage?.parent && lineageHref) {
     const parent = lineage.parent;
     items.push({
@@ -115,8 +139,8 @@ export function sessionMetaItems({ session, subAgents, controller, lineage, line
     items.push({ key: "closed", label: "Closed", icon: SessionCloseIcon, text: "Closed", tooltip: closedTip(session), priority: 10 });
   } else if (session.activity === "waiting") {
     items.push({
-      key: SESSION_META.activity, label: "Waiting for approval", value: "Waiting for approval", tone: "warning", priority: 10, places: PAGE,
-      tooltip: "Waiting for approval: a run is paused until someone decides on a tool call",
+      key: SESSION_META.activity, label: "Waiting for a response", value: "Waiting for a response", tone: "warning", priority: 10, places: PAGE,
+      tooltip: "Waiting for a response: a run is paused until someone answers an approval or a question",
     });
   } else if (session.activity === "working") {
     items.push({
@@ -231,7 +255,7 @@ function lineageFacts(session: Pick<SessionSummary, "activity" | "lifecycleStatu
   return {
     tone: state.tone,
     closed,
-    facts: [session.origin?.agent?.profileId, state.label ?? (closed ? "Closed" : "Idle"), ago(session.updatedAtMs)],
+    facts: [session.origin ? subagentName(session.origin.agent) : undefined, state.label ?? (closed ? "Closed" : "Idle"), ago(session.updatedAtMs)],
   };
 }
 

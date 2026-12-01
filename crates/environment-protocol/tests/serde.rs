@@ -13,6 +13,7 @@ use environment_protocol::{
         job::{JobDependency, JobReadEntry, JobStatus, ReadJobsResponse, StartJobsParams},
         process::{ReadProcessParams, ReadProcessResponse},
         scan::{ScanResponse, ScanRootResult},
+        server::StartServerParams,
     },
     error::{NotFoundReason, ProtocolError, ProtocolErrorKind},
     handshake::Plane,
@@ -35,7 +36,7 @@ fn decode<T: DeserializeOwned>(value: &Value) -> T {
 
 #[test]
 fn data_and_controller_versions_are_independent() {
-    assert_eq!(ENVD_PROTOCOL_VERSION, 5);
+    assert_eq!(ENVD_PROTOCOL_VERSION, 6);
     assert_eq!(CONTROLLER_PROTOCOL_VERSION, 4);
 }
 
@@ -94,6 +95,12 @@ fn windows_lifecycle_requires_matching_paths_tree_and_grace() {
     assert_eq!(response.validate_platform(), Err(PlatformError::Lifecycle));
     response.limits.process.terminate_grace_ms = 0;
     response.limits.job.cancel_grace_ms = 0;
+    assert_eq!(response.validate_platform(), Err(PlatformError::Lifecycle));
+    let server = response.capabilities.server.as_mut().unwrap();
+    server.tree = ProcessTree::WindowsJobObject;
+    server.termination = TerminationMode::ImmediateKill;
+    assert_eq!(response.validate_platform(), Err(PlatformError::Lifecycle));
+    response.limits.server.as_mut().unwrap().stop_grace_ms = 0;
     response.validate_platform().unwrap();
     let encoded = serde_json::to_value(&response).unwrap();
     assert_eq!(encoded["capabilities"]["process"]["interrupt"], json!({}));
@@ -102,6 +109,80 @@ fn windows_lifecycle_requires_matching_paths_tree_and_grace() {
     assert_eq!(decoded, response);
     let native_code: ExitStatus = decode(&json!({"kind": "code", "code": -1073741819}));
     assert_eq!(native_code, ExitStatus::Code { code: -1073741819 });
+}
+
+#[test]
+fn initialize_requires_unambiguous_servers_and_matching_limits() {
+    use environment_protocol::data::platform::PlatformError;
+
+    let mut response: InitializeResponse = decode(&fixture("data/initialize.json")["response"]);
+    let server = response.capabilities.server.as_mut().unwrap();
+    // The same name under another driver is a different server.
+    let mut other_driver = server.servers[0].clone();
+    other_driver.driver = server.servers[1].driver.clone();
+    server.servers.push(other_driver);
+    response.validate_platform().unwrap();
+    let server = response.capabilities.server.as_mut().unwrap();
+    let duplicate = server.servers[0].clone();
+    server.servers.push(duplicate.clone());
+    assert_eq!(
+        response.validate_platform(),
+        Err(PlatformError::DuplicateServer {
+            driver: duplicate.driver,
+            name: duplicate.name,
+        })
+    );
+    response.capabilities.server.as_mut().unwrap().servers.pop();
+    for zeroed in [
+        |limits: &mut environment_protocol::data::server::ServerLimits| limits.max_idle_stop_ms = 0,
+        |limits: &mut environment_protocol::data::server::ServerLimits| {
+            limits.timed_retention_ms = 0
+        },
+    ] {
+        let mut invalid = response.clone();
+        zeroed(invalid.limits.server.as_mut().unwrap());
+        assert_eq!(
+            invalid.validate_platform(),
+            Err(PlatformError::ServerLifetimeLimits)
+        );
+    }
+    let advertised = response.capabilities.server.take();
+    assert_eq!(
+        response.validate_platform(),
+        Err(PlatformError::ServerLimitsPresence)
+    );
+    response.limits.server = None;
+    response.validate_platform().unwrap();
+    response.capabilities.server = advertised;
+    assert_eq!(
+        response.validate_platform(),
+        Err(PlatformError::ServerLimitsPresence)
+    );
+}
+
+#[test]
+fn initialize_requires_a_readable_largest_message() {
+    use environment_protocol::data::platform::PlatformError;
+
+    let mut wire = fixture("data/initialize.json")["response"].clone();
+    let valid = wire["limits"]["server"].clone();
+    let message = valid["maxMessageBytes"].as_u64().unwrap();
+    for (field, value) in [
+        ("maxReadEntries", 0),
+        ("maxMessageBytes", 0),
+        ("maxReadBytes", message - 1),
+        ("maxUnacknowledgedBytes", message),
+        ("maxStderrBytes", u64::MAX),
+    ] {
+        wire["limits"]["server"] = valid.clone();
+        wire["limits"]["server"][field] = json!(value);
+        let response: InitializeResponse = decode(&wire);
+        assert_eq!(
+            response.validate_platform(),
+            Err(PlatformError::ServerJournalLimits),
+            "{field}"
+        );
+    }
 }
 
 #[test]
@@ -257,4 +338,62 @@ fn errors_carry_typed_data() {
     ));
     assert!(!error.is_retryable());
     assert_eq!(ProcessRead::NAME, "process/read");
+}
+
+#[test]
+fn server_start_only_selects_an_environment_defined_command() {
+    let start = fixture("data/server.start.json")["params"].clone();
+    for (field, value) in [
+        ("command", json!({"argv": ["other-server"]})),
+        ("argv", json!(["other-server"])),
+        ("env", json!({"SERVER_HOME": "/other"})),
+        ("secretEnv", json!({"TOKEN": "placeholder"})),
+    ] {
+        let mut override_start = start.clone();
+        override_start[field] = value;
+        assert!(
+            serde_json::from_value::<StartServerParams>(override_start).is_err(),
+            "server/start accepted a launch definition override through {field}"
+        );
+    }
+}
+
+#[test]
+fn server_start_addresses_an_instance_by_id_or_by_key() {
+    use environment_protocol::data::server::{JournalRelease, ServerInstanceSelection};
+
+    let by_id: StartServerParams = decode(&fixture("data/server.start.json")["params"]);
+    assert!(matches!(by_id.instance, ServerInstanceSelection::Id { .. }));
+    assert_eq!(by_id.release, JournalRelease::Acknowledged);
+    assert!(
+        serde_json::to_value(&by_id)
+            .unwrap()
+            .get("release")
+            .is_none(),
+        "the default release stays off the wire"
+    );
+
+    let keyed = json!({
+        "driver": "mcp",
+        "name": "browser",
+        "instance": {"by": "key", "key": "session-1", "startId": "call-1", "idleStopMs": 900000},
+        "release": "timed"
+    });
+    let decoded: StartServerParams = decode(&keyed);
+    assert_eq!(decoded.release, JournalRelease::Timed);
+    assert_eq!(serde_json::to_value(&decoded).unwrap(), keyed);
+
+    for invalid in [
+        json!({"by": "key", "key": "session-1", "startId": "call-1"}),
+        json!({"by": "key", "key": "session-1", "idleStopMs": 1}),
+        json!({"by": "id", "instanceId": "one", "idleStopMs": 1}),
+        json!({"by": "id", "instanceId": "one", "key": "session-1"}),
+    ] {
+        let mut start = keyed.clone();
+        start["instance"] = invalid.clone();
+        assert!(
+            serde_json::from_value::<StartServerParams>(start).is_err(),
+            "{invalid}"
+        );
+    }
 }

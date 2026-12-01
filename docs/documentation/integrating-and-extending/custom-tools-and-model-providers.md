@@ -168,6 +168,14 @@ connection; it does not borrow a built-in deployment key when that record is
 missing. See [Models and credentials](../using-lightspeed/models-and-credentials.md)
 for the UI flow and fallback behavior.
 
+Lightspeed requests `stream: true` for generation. An endpoint can also
+return one JSON response, which works without a live preview. A Chat
+Completions stream must report a finish reason for each choice. A Responses
+stream must send a terminal response event. If the stream ends early,
+Lightspeed retries the whole attempt. Chat Completions requests ask for usage via
+`stream_options.include_usage`. Without a usage chunk, Lightspeed records no
+usage for that generation.
+
 Compatibility still needs validation. A service can accept one model request
 while rejecting tool schemas, media, or reasoning settings. The runtime also
 has targeted request adjustments for exact provider IDs such as `deepseek`
@@ -205,10 +213,9 @@ needs to branch. Endpoints, keys, and transport headers belong outside durable
 session state and provider-neutral harness facts.
 
 Define behavior for tool results, multimodal input, usage, prompt caching,
-compaction, and failures. If a feature is unsupported, make that explicit
-instead of accepting configuration that cannot work. Classify retries from
-known transient conditions; a validation error is not made recoverable by
-repeating it.
+compaction, streaming, and failures. Reject configuration for unsupported
+features. Classify provider errors reported in a stream the same way you
+would classify their HTTP equivalents. Retry known transient failures.
 
 <a id="regenerate-and-verify-the-changed-boundary"></a>
 

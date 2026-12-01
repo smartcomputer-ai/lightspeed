@@ -126,7 +126,7 @@ fn serialized_fixtures_validate_against_exported_schemas() {
         entries: Vec::new(),
         tool_batches: Vec::new(),
         usage: None,
-        pending_approvals: Vec::new(),
+        pending_interactions: Vec::new(),
         failure: None,
         earlier_events_omitted: false,
     };
@@ -142,7 +142,7 @@ fn serialized_fixtures_validate_against_exported_schemas() {
             preview_truncated: false,
         },
         usage: None,
-        pending_approvals: Vec::new(),
+        pending_interactions: Vec::new(),
         failure: Some(RunFailureView {
             kind: RunFailureKindView::ModelFailure,
             message: "the provider refused".to_owned(),

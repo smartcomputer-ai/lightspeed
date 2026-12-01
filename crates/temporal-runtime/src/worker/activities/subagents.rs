@@ -1,5 +1,5 @@
 use temporal_workflow::{
-    SubagentCloseActivityRequest, SubagentLivenessActivityRequest, SubagentLivenessActivityResult,
+    SubagentLivenessActivityRequest, SubagentLivenessActivityResult,
     SubagentPrepareActivityRequest, SubagentPrepareActivityResult, SubagentResolveActivityRequest,
 };
 use temporalio_sdk::activities::ActivityError;
@@ -25,10 +25,12 @@ fn subagent_failure(error: api::AgentApiError) -> ActivityError {
         | Kind::Forbidden
         | Kind::Rejected
         | Kind::Unauthenticated
+        | Kind::SessionCapabilityUnavailable
         | Kind::ModelDefaultUnset
         | Kind::AudioBlobTooLarge
         | Kind::ResponseTooLarge
-        | Kind::SessionExecutionStopped => non_retryable_activity_error(error),
+        | Kind::SessionExecutionStopped
+        | Kind::ConversationLost => non_retryable_activity_error(error),
         Kind::Conflict
         | Kind::EnvironmentNotReady
         | Kind::SessionBootstrapFailed
@@ -65,23 +67,20 @@ pub(super) async fn resolve(
         .map_err(subagent_failure)
 }
 
-pub(super) async fn close(
+pub(super) async fn finish_assignment(
     deps: Option<&SubagentActivityDeps>,
-    request: SubagentCloseActivityRequest,
+    request: temporal_workflow::SubagentFinishAssignmentRequest,
 ) -> Result<(), ActivityError> {
     let deps = deps
         .ok_or_else(|| activity_error(anyhow::anyhow!("subagent activities are not configured")))?;
     deps.service
-        .close(&request.session_id)
+        .finish_assignment(
+            &request.execution_id,
+            &request.parent_session_id,
+            request.cancel,
+        )
         .await
-        .map_err(|error| {
-            tracing::warn!(
-                session_id = %request.session_id,
-                %error,
-                "could not close a sub-agent child; it holds a delegation slot until force closed"
-            );
-            subagent_failure(error)
-        })
+        .map_err(subagent_failure)
 }
 
 pub(super) async fn liveness(

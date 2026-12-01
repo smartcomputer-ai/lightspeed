@@ -26,6 +26,10 @@ fn optional_nullable_delete_after_close_ms_schema(
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionStartParams {
+    /// Immutable engine selection. A new session defaults to the Lightspeed core.
+    /// A named retry may omit the engine to observe the existing session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<SessionEngineInput>,
     pub session_id: Option<SessionId>,
     /// Cannot contain NUL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -37,8 +41,10 @@ pub struct SessionStartParams {
     /// `session/list`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, String>,
+    /// Must match the selected engine. External overrides are stored at creation
+    /// and applied when the harness conversation runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub config: Option<SessionConfig>,
+    pub config: Option<SessionConfigDocument>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<ProfileSource>,
     /// Root-owned automatic soft deletion measured from close. Absent inherits a
@@ -65,6 +71,33 @@ pub struct SessionStartParams {
     /// restarting it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integration: Option<SessionIntegrationInput>,
+}
+
+/// The external launch is owned and advertised by the selected environment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum SessionEngineInput {
+    Core,
+    External {
+        environment_id: EnvironmentId,
+        agent_id: String,
+        /// Absolute path in the environment. Omit to use envd's working directory.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum SessionEngine {
+    #[default]
+    Core,
+    External,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -531,23 +564,24 @@ impl Default for CodeModeFeature {
     }
 }
 
-/// Grants sub-agent delegation: `agent_run` (joined, result inline) and
-/// `agent_spawn` (promise, joined with `await`) over the listed agent
-/// profiles. Limits are root-scoped and attenuating: every descendant of a
-/// root session counts against the root, and a nested grant can narrow but
-/// never widen the limits pinned on its origin.
+/// Grants `agent_run` and `agent_delegate` over the listed profiles and
+/// environment agents. Every outstanding assignment counts against the root
+/// session's concurrency limit. Nested grants can further narrow the limits.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SubagentsFeature {
     #[serde(default = "default_feature_version")]
     pub version: u32,
-    /// The agent menu. Every id must name an existing profile; the model
-    /// picks by id and reads descriptions from the sub-agent catalog.
+    /// Native delegates available by profile ID.
+    #[serde(default)]
     pub agents: Vec<SubagentAgentRef>,
+    /// Allow delegation to agents advertised by attached environments with exec or jobs access.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_environment_agents: bool,
     /// A child at depth `d` may spawn only while `d + 1 <= maxDepth`.
     #[serde(default = "default_subagent_max_depth")]
     pub max_depth: u32,
-    /// Open sessions under the root at any time, excluding the root.
+    /// Maximum outstanding assignments across the delegation tree.
     #[serde(default = "default_subagent_max_concurrent")]
     pub max_concurrent: u32,
     /// Per-child run deadline in milliseconds. Omit it for no time limit.
@@ -559,6 +593,14 @@ pub struct SubagentsFeature {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SubagentAgentRef {
     pub profile_id: ProfileId,
+}
+
+/// Identifies an advertised agent on its environment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SubagentEnvironmentAgent {
+    pub environment_id: EnvironmentId,
+    pub agent_id: String,
 }
 
 fn default_subagent_max_depth() -> u32 {
@@ -685,6 +727,43 @@ pub struct McpFeature {
     pub version: u32,
     #[serde(default)]
     pub servers: Vec<McpServerAttachment>,
+    /// Offers the MCP servers installed on the session's active environment.
+    /// Absent offers none. Requires the `environments` feature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<EnvironmentMcpConfig>,
+}
+
+/// How a session uses the MCP servers its active environment advertises:
+/// the stdio servers an operator installed on the machine. They are not in
+/// the universe catalog, so exposure and approval are set here for all of
+/// them.
+///
+/// Lightspeed always runs these servers on the environment and calls them
+/// itself, so they work with every model provider. A server's process is
+/// shared by the session's calls and keeps its state, such as an open browser
+/// page, until it has been unused for a while. The next call then starts a
+/// new process and tells the model that the earlier state is gone.
+///
+/// The servers belong to the active environment and need `exec` access to it.
+/// Their tools are named `<server>__<tool>`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EnvironmentMcpConfig {
+    /// `search`, the default, lets the model find tools on demand and starts
+    /// a server only when one is used. `inject` puts every tool into each
+    /// request, which starts the servers when a turn begins.
+    #[serde(default = "search_exposure")]
+    pub exposure: RemoteMcpExposure,
+    #[serde(default)]
+    pub approval: RemoteMcpApprovalPolicy,
+    /// Non-empty subset of the advertised server names offered to this
+    /// session; absent offers every advertised server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub servers: Option<Vec<String>>,
+}
+
+fn search_exposure() -> RemoteMcpExposure {
+    RemoteMcpExposure::Search
 }
 
 /// A selected universe MCP server. Its catalog record owns connection,
@@ -725,10 +804,11 @@ pub struct SessionMutationView {
     pub context_revision: u64,
 }
 
-/// Replace the session config with a complete document. Anything omitted
-/// from the document reverts to defaults; an absent feature is revoked.
-/// Requires an idle session; putting an identical document is a no-op that
-/// leaves the revision untouched.
+/// Replace the configuration of an idle session. For core sessions, an
+/// absent feature is revoked and an omitted model preserves the current model.
+/// For external sessions, removing an option releases the override. The harness
+/// determines its effective value and can retain its current setting.
+/// Putting an identical document leaves the revision untouched.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionConfigPutParams {
@@ -737,7 +817,7 @@ pub struct SessionConfigPutParams {
     /// absent replaces unconditionally.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_config_revision: Option<u64>,
-    pub config: SessionConfig,
+    pub config: SessionConfigDocument,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1034,6 +1114,8 @@ pub struct SessionListResponse {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSummaryView {
+    #[serde(default)]
+    pub engine: SessionEngine,
     /// Monotonic revision of visible summary fields; log-only appends do not advance it.
     #[serde(default)]
     pub revision: u64,
@@ -1047,7 +1129,7 @@ pub struct SessionSummaryView {
     pub metadata: BTreeMap<String, String>,
     pub lifecycle_status: SessionLifecycleStatus,
     /// What the session is doing now: idle, working on a run, or waiting for
-    /// an approval.
+    /// a response to a blocking interaction.
     pub activity: SessionActivity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed_at_ms: Option<u64>,
@@ -1073,7 +1155,7 @@ pub enum SessionActivity {
     Idle,
     /// A run has started and not yet ended.
     Working,
-    /// The active run is parked on approvals: it needs a person.
+    /// The active run is parked on blocking interactions: it needs a response.
     Waiting,
 }
 
@@ -1115,12 +1197,19 @@ pub enum SessionOriginKind {
     Subagent,
 }
 
-/// The profile a sub-agent was spawned from, pinned at its revision.
+/// The delegate selected when the child was created. Native children pin a
+/// profile revision. External children pin the named environment agent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct SubagentAgentPin {
-    pub profile_id: ProfileId,
-    pub revision: u64,
+#[serde(untagged)]
+pub enum SubagentAgentPin {
+    Profile {
+        #[serde(rename = "profileId")]
+        profile_id: ProfileId,
+        revision: u64,
+    },
+    External {
+        external: SubagentEnvironmentAgent,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1385,6 +1474,45 @@ pub enum CodeToolProgressPhase {
     ScopeClosed,
 }
 
+/// What the supervisor observed about an external session's agent process.
+/// Diagnostic only: the transcript and the run lifecycle never depend on it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum ExternalAgentDiagnosticView {
+    InstanceStarted,
+    InstanceStopped,
+    /// The instance ended without being asked to stop.
+    InstanceLost {
+        reason: String,
+    },
+    CapabilitiesNegotiated {
+        load_session: bool,
+        supports_steering: bool,
+    },
+    /// The instance opened a new agent conversation or restored the recorded one.
+    ConversationBound {
+        conversation_id: String,
+        restored: bool,
+    },
+    /// A command was written to the agent.
+    CommandDispatched {
+        operation_id: String,
+        /// Passive agent notes omitted from this prompt due to its delivery limits.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_message_warning: Option<String>,
+    },
+    /// Agent output between these journal positions was lost; open items were
+    /// committed as they stood.
+    JournalGap {
+        from: u64,
+        through: u64,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(
     tag = "type",
@@ -1392,6 +1520,40 @@ pub enum CodeToolProgressPhase {
     rename_all_fields = "camelCase"
 )]
 pub enum SessionEventKindView {
+    /// A passive agent note recorded for a future prompt in this external session.
+    ExternalAgentMessageAccepted {
+        entry: Box<ContextEntryView>,
+    },
+    /// Conversation content of an external session, in the entry shapes native
+    /// sessions use: the run's input and accepted steering as user messages, and
+    /// the agent's messages, reasoning, tool calls and tool results, each coalesced
+    /// and final. Entry sources tie every entry to its run. A tool call or result
+    /// carries its status, activity display and duration in `display`. External
+    /// runs have no turns or tool batches, so no `toolBatch*` or `toolCall*`
+    /// events accompany these entries.
+    ExternalEntriesCommitted {
+        entries: Vec<ContextEntryView>,
+    },
+    /// A supervised harness started a session on an environment.
+    ExternalSessionOpened {
+        environment_id: EnvironmentId,
+        agent_id: String,
+        driver: String,
+        cwd: Option<String>,
+    },
+    /// Supervision of the agent process that serves this external session.
+    ExternalAgentDiagnostic {
+        instance_id: String,
+        diagnostic: ExternalAgentDiagnosticView,
+    },
+    /// The external agent's conversation can no longer be loaded, so the
+    /// session cannot continue it. Final: runs already accepted fail with
+    /// `conversationLost`, and new runs are refused with the error kind
+    /// `conversationLost`. The session stays readable and closable.
+    ExternalConversationLost {
+        reason: String,
+    },
+
     SessionOpened {
         model: Option<ModelConfig>,
     },
@@ -1481,31 +1643,38 @@ pub enum SessionEventKindView {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         requested_by: Option<Attribution>,
     },
-    ApprovalRequested {
+    /// The run raised an interaction. `interaction` is as it appears in
+    /// `pendingInteractions`.
+    InteractionRequested {
         run_id: RunId,
-        approval_id: String,
-        subject: ApprovalSubjectView,
+        interaction: InteractionView,
     },
-    ApprovalRunParked {
-        run_id: RunId,
-    },
-    /// No approval remains and no batch holds the run parked, so it is working
-    /// again even if no other event follows for a while.
-    ApprovalRunUnparked {
+    /// The run waits on its blocking interactions.
+    InteractionRunParked {
         run_id: RunId,
     },
-    ApprovalDecided {
+    /// No blocking interaction remains and no batch holds the run parked, so it
+    /// is working again even if no other event follows for a while.
+    InteractionRunUnparked {
         run_id: RunId,
-        approval_id: String,
-        decision: ApprovalDecisionKind,
+    },
+    /// `run_id` is the run that raised the interaction, which for a
+    /// non-blocking interaction may have ended.
+    InteractionResponded {
+        run_id: RunId,
+        interaction_id: String,
+        action: InteractionAction,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        values: BTreeMap<String, InteractionValue>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        decided_by: Option<Attribution>,
+        responded_by: Option<Attribution>,
     },
-    ApprovalCancelled {
+    /// The interaction ended without a response, as when its run ended.
+    InteractionExpired {
         run_id: RunId,
-        approval_id: String,
+        interaction_id: String,
     },
     RunCompleted {
         run_id: RunId,
@@ -1752,6 +1921,9 @@ pub enum ContextCompactionStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum RunFailureKindView {
+    /// The harness or message stream was interrupted. A pending prompt can have an unknown outcome.
+    AgentInterrupted,
+
     /// The context no longer fits the model, or holds too many entries to keep
     /// running, and compaction did not bring it down. `message` says what to do.
     ContextFailure,
@@ -1776,6 +1948,11 @@ pub enum RunFailureKindView {
     /// `message` is the refusal's own text. The session stays usable, and open
     /// tool calls were answered as cancelled.
     Internal,
+    /// An external session's agent conversation can no longer be loaded, so
+    /// the session cannot continue it. Runs already accepted fail this way;
+    /// new runs are refused with the error kind `conversationLost`. The
+    /// session stays readable and closable.
+    ConversationLost,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1836,6 +2013,9 @@ mod compaction_wire_tests {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, rename_all = "camelCase")]
 pub struct SessionSummaryDetails {
+    /// Environment-defined agent ID selected when an external session opened.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_agent_id: Option<String>,
     /// Open vocabulary: awaiting while a run is parked on promises. Approval waiting remains in activity.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub activity_phase: Option<String>,

@@ -24,6 +24,10 @@ pub(crate) enum SlashCommand {
         approval_id: String,
         note: Option<String>,
     },
+    Answer {
+        interaction_id: String,
+        answer: String,
+    },
     SkillsList,
     SkillPick,
     SkillUse {
@@ -47,6 +51,7 @@ pub(crate) enum SlashCommandKind {
     Steer,
     Approve,
     Reject,
+    Answer,
     SkillsList,
     SkillUse,
     Quit,
@@ -117,6 +122,7 @@ impl SlashCommandKind {
             SlashCommandKind::Steer,
             SlashCommandKind::Approve,
             SlashCommandKind::Reject,
+            SlashCommandKind::Answer,
             SlashCommandKind::Help,
             SlashCommandKind::Status,
             SlashCommandKind::Stats,
@@ -141,6 +147,7 @@ impl SlashCommandKind {
             SlashCommandKind::Steer => "steer",
             SlashCommandKind::Approve => "approve",
             SlashCommandKind::Reject => "reject",
+            SlashCommandKind::Answer => "answer",
             SlashCommandKind::SkillsList => "skills",
             SlashCommandKind::SkillUse => "skill",
             SlashCommandKind::Quit => "quit",
@@ -162,6 +169,7 @@ impl SlashCommandKind {
             SlashCommandKind::Interrupt => "interrupt the active run",
             SlashCommandKind::Steer => "send guidance to the active run",
             SlashCommandKind::Approve => "approve one pending tool call",
+            SlashCommandKind::Answer => "answer an open question",
             SlashCommandKind::Reject => "reject one pending tool call",
             SlashCommandKind::SkillsList => "list available session skills",
             SlashCommandKind::SkillUse => "use a skill by id",
@@ -189,6 +197,10 @@ impl SlashCommandKind {
             SlashCommandKind::Reject => SlashCommand::Reject {
                 approval_id: String::new(),
                 note: None,
+            },
+            SlashCommandKind::Answer => SlashCommand::Answer {
+                interaction_id: String::new(),
+                answer: String::new(),
             },
             SlashCommandKind::SkillsList => SlashCommand::SkillsList,
             SlashCommandKind::SkillUse => SlashCommand::SkillPick,
@@ -246,6 +258,16 @@ impl SlashCommandKind {
                     note: optional_value(note),
                 }
             }
+            SlashCommandKind::Answer => {
+                let (interaction_id, answer) = split_command(args);
+                if interaction_id.is_empty() || answer.trim().is_empty() {
+                    anyhow::bail!("slash command /answer requires an interaction id and an answer");
+                }
+                SlashCommand::Answer {
+                    interaction_id: interaction_id.to_owned(),
+                    answer: answer.trim().to_owned(),
+                }
+            }
             SlashCommandKind::SkillsList => SlashCommand::SkillsList,
             SlashCommandKind::SkillUse => parse_skill_use(args)?,
         })
@@ -267,6 +289,7 @@ impl SlashCommandKind {
             "interrupt" | "stop" | "cancel" => SlashCommandKind::Interrupt,
             "steer" => SlashCommandKind::Steer,
             "approve" => SlashCommandKind::Approve,
+            "answer" => SlashCommandKind::Answer,
             "reject" => SlashCommandKind::Reject,
             "skills" | "skills-list" => SlashCommandKind::SkillsList,
             "skill" => SlashCommandKind::SkillUse,
@@ -459,6 +482,14 @@ mod tests {
         );
         assert!(parse_slash_command("/approve").is_err());
         assert!(parse_slash_command("/reject").is_err());
+        assert_eq!(
+            parse_slash_command("/answer interaction_3 the glider").unwrap(),
+            Some(SlashCommand::Answer {
+                interaction_id: "interaction_3".to_owned(),
+                answer: "the glider".to_owned(),
+            })
+        );
+        assert!(parse_slash_command("/answer interaction_3").is_err());
     }
 
     #[test]

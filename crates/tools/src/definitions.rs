@@ -177,9 +177,15 @@ pub fn resolve(
                 .expect("blob tool identity matched")
                 .definition()?
         }
+        crate::agent_close::AGENT_CLOSE_TOOL_ID => crate::agent_close::definition(),
+        crate::agent_list::AGENT_LIST_TOOL_ID => crate::agent_list::definition(),
+        crate::agent_message::AGENT_MESSAGE_TOOL_ID => crate::agent_message::definition(),
+        crate::ask_user::ASK_USER_TOOL_ID => crate::ask_user::definition(),
         "code.execute" => crate::code::code_execute_tool_definition()?,
         "subagent.run" => subagent_tool_definition(SubagentToolKind::Run)?,
-        "subagent.spawn" => subagent_tool_definition(SubagentToolKind::Spawn)?,
+        crate::subagents::AGENT_DELEGATE_TOOL_ID => {
+            subagent_tool_definition(SubagentToolKind::Delegate)?
+        }
         harness::MCP_FIND_TOOLS_TOOL_ID => FunctionDefinition::new(
             "mcp_find_tools",
             format!(

@@ -1,6 +1,8 @@
+import { LightspeedTransportError, type SessionDraftItemView } from "@lightspeed-ai/sdk";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { SessionEventsPage, SessionRunView } from "@/api";
 import { emptyTranscript, type TranscriptState } from "./transcript";
+import { consumeFollow, withFollowDrafts } from "./follow";
 import { TranscriptWindow } from "./transcript-window";
 import { isTransientReadError } from "@/lib/read-errors";
 import { readResponseBody } from "@/lib/response-body";
@@ -20,10 +22,8 @@ export interface SessionTail {
 }
 
 const PAGE_LIMIT = 500;
-const WAIT_MS = 25_000;
 const REQUEST_GRACE_MS = 10_000;
-const FAST_EMPTY_MS = 1_500;
-const PACING_SLEEP_MS = 2_000;
+const ROTATE_SLEEP_MS = 250;
 const RETRY_SLEEP_MS = 3_000;
 
 type TailState = Omit<SessionTail, "loadOlder" | "reconcileRuns"> & { scope?: string };
@@ -33,7 +33,7 @@ const initialState = (): TailState => ({
 });
 
 /** The first history page fences the live cursor. Older-page requests and
- * forward long-polls then run independently, sharing only a synchronous merge.
+ * the session follow stream then run independently, sharing only a synchronous merge.
  * No event cap or jump-to-head can discard retained history.
  */
 export function useSessionTail(universeId: string, sessionId: string): SessionTail {
@@ -51,17 +51,20 @@ export function useSessionTail(universeId: string, sessionId: string): SessionTa
     let cursor = 0;
     let before: number | null = null;
     let live = false;
+    let drafts: readonly SessionDraftItemView[] = [];
+    const visible = () => withFollowDrafts(window.state, drafts);
     let loadingOlder = false;
     let historyRevision = 0;
     setTail({ ...initialState(), scope });
     const push = (patch: Partial<TailState>) => {
-      if (!signal.aborted) setTail((prev) => ({ ...prev, ...patch }));
+      if (signal.aborted) return;
+      setTail((prev) => ({ ...prev, ...patch }));
     };
     reconcileRef.current = (runs) => {
       if (signal.aborted || !live) return;
       const previous = window.state;
       window.reconcile(runs);
-      if (window.state !== previous) push({ transcript: window.state });
+      if (window.state !== previous) push({ transcript: visible() });
     };
 
     olderRef.current = () => {
@@ -81,7 +84,7 @@ export function useSessionTail(universeId: string, sessionId: string): SessionTa
             window.prepend(response.events ?? []);
             before = !response.complete ? response.nextCursor!.seq : null;
             loadingOlder = false;
-            push({ transcript: window.state, hasOlder: before !== null,
+            push({ transcript: visible(), hasOlder: before !== null,
               loadingOlder: false, historyError: null, historyRevision: ++historyRevision });
             return;
           } catch (error) {
@@ -107,46 +110,56 @@ export function useSessionTail(universeId: string, sessionId: string): SessionTa
           cursor = response.headCursor.seq;
           before = !response.complete ? response.nextCursor!.seq : null;
           live = true;
-          push({ transcript: window.state, phase: "live", error: null, hasOlder: before !== null });
+          push({ transcript: visible(), phase: "live", error: null, hasOlder: before !== null });
         } catch (error) {
           if (signal.aborted) return;
           push({ error: errorText(error), errorIsTransient: isTransientReadError(error) });
           await sleep(RETRY_SLEEP_MS, signal);
         }
       }
-      let recovering = false;
+      let failed = false;
       while (!signal.aborted && !window.state.closed) {
-        const startedAt = Date.now();
         try {
-          // A reconnect probes immediately. Waiting for another long-poll to
-          // finish would leave a recovered, idle session looking disconnected.
-          const waitMs = recovering ? 0 : WAIT_MS;
-          const response = await fetchEvents(universeId, sessionId, cursor, waitMs, signal);
-          if (signal.aborted) return;
-          const events = (response.events ?? []).filter((event) => event.cursor.seq > cursor);
-          if (events.length) {
-            if (events.some((event, index) => event.cursor.seq !== cursor + index + 1)) {
-              throw new Error("The session event stream is not contiguous");
-            }
-            window.append(events);
-            cursor = events.at(-1)!.cursor.seq;
-            push({ transcript: window.state, error: null });
-          } else {
-            push({ error: null });
-            if (waitMs > 0 && Date.now() - startedAt < FAST_EMPTY_MS) await sleep(PACING_SLEEP_MS, signal);
+          const request = new AbortController();
+          const timer = setTimeout(() => request.abort(new DOMException("Session follow timed out", "TimeoutError")), REQUEST_GRACE_MS);
+          let response: Response;
+          try {
+            response = await fetch(`${baseUrl(universeId, sessionId)}/follow?after=${cursor}`, {
+              credentials: "same-origin", headers: { accept: "text/event-stream" },
+              signal: AbortSignal.any([signal, request.signal]),
+            });
+          } finally { clearTimeout(timer); }
+          if (!response.ok || !response.body || !response.headers.get("content-type")?.startsWith("text/event-stream")) {
+            await response.body?.cancel();
+            throw new SessionReadHttpError(response.status, "session follow failed");
           }
-          recovering = false;
+          const readOne = (seq: number) => fetchOneEvent(universeId, sessionId, seq, signal);
+          // A connection starts without drafts; its first frame replaces those still shown.
+          await consumeFollow(response.body, cursor, readOne, (events, state) => {
+            if (signal.aborted) return false;
+            window.append(events);
+            cursor = state.cursor;
+            drafts = state.drafts;
+            failed = false;
+            push({ transcript: visible(), error: null });
+            return !window.state.closed;
+          });
+          if (signal.aborted || window.state.closed) break;
+          await sleep(ROTATE_SLEEP_MS, signal);
         } catch (error) {
           if (signal.aborted) return;
-          const retryImmediately = !recovering && isTransientReadError(error);
-          recovering = true;
-          // One dropped connection is recoverable without interrupting the
-          // transcript. Failed probes still report an outage and are paced.
-          if (!retryImmediately) {
-            push({ error: errorText(error), errorIsTransient: isTransientReadError(error) });
+          if (window.state.closed) break;
+          const transient = error instanceof LightspeedTransportError ? error.transient : isTransientReadError(error);
+          if (failed || !transient) {
+            push({ error: errorText(error), errorIsTransient: transient });
             await sleep(RETRY_SLEEP_MS, signal);
           }
+          failed = true;
         }
+      }
+      if (window.state.closed && drafts.length) {
+        drafts = [];
+        push({ transcript: visible(), error: null });
       }
     })();
     return () => {
@@ -185,19 +198,17 @@ export async function fetchHistory(universeId: string, sessionId: string, before
   return page;
 }
 
-async function fetchEvents(universeId: string, sessionId: string, after: number, waitMs: number, signal: AbortSignal): Promise<SessionEventsPage> {
-  // A probe needs at most one event to establish progress; do not make its
-  // shorter deadline depend on projecting a full catch-up page.
-  const params = new URLSearchParams({ limit: String(waitMs === 0 ? 1 : PAGE_LIMIT), after: String(after), waitMs: String(waitMs) });
+/** The one event after `after`, which was too large for a follow frame. */
+async function fetchOneEvent(universeId: string, sessionId: string, after: number, signal: AbortSignal): Promise<SessionEventsPage> {
+  const params = new URLSearchParams({ limit: "1", after: String(after) });
   const request = new AbortController();
   const cancel = () => request.abort(signal.reason);
   signal.addEventListener("abort", cancel, { once: true });
   if (signal.aborted) cancel();
-  // Bound stalled connections too, including a reconnect probe whose socket
-  // never returns a response. Leave room for auth, projection, and transport.
+  // Bound a stalled connection. Leave room for auth, projection, and transport.
   const timeout = setTimeout(() => request.abort(
     new DOMException("Session event request timed out", "TimeoutError"),
-  ), waitMs + REQUEST_GRACE_MS);
+  ), REQUEST_GRACE_MS);
   try {
     return await readPage(`${baseUrl(universeId, sessionId)}/events?${params}`, request.signal);
   } catch (error) {

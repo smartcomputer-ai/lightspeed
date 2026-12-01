@@ -43,7 +43,6 @@ import type {
   PollCursorSpec,
   PollCursorState,
   PollSource,
-  SessionSummaryView,
   ToolCallDisplayView,
   WebhookPreset,
   WebhookVerification,
@@ -243,13 +242,13 @@ export function agentRun(profileId: string, task: string, output: string): DemoT
   );
 }
 
-/// `agent_spawn`: a sub-agent started for a promise the run joins later.
-export function agentSpawn(profileId: string, task: string, promiseId: string): DemoToolCall {
+/// `agent_delegate`: a sub-agent started for a promise the run joins later.
+export function agentDelegate(profileId: string, task: string, promiseId: string): DemoToolCall {
   return tool(
-    "subagent.spawn",
-    "agent_spawn",
+    "subagent.delegate",
+    "agent_delegate",
     { agent: profileId, input: task },
-    { group: "agent", verb: "Spawn", target: profileId, detail: firstLine(task) },
+    { group: "agent", verb: "Delegate", target: profileId, detail: firstLine(task) },
     JSON.stringify({ promise: promiseId, agent: profileId }),
   );
 }
@@ -495,7 +494,7 @@ export function displayStatus(environment: Omit<Environment, "status">): Environ
   }
 }
 
-const DEMO_DAEMON = { version: "0.1.0", protocolVersion: 5 };
+const DEMO_DAEMON = { version: "0.1.0", protocolVersion: 6 };
 
 interface EnvironmentInit {
   environmentId: string;
@@ -1137,34 +1136,6 @@ export function subagentSession(store: DemoStore, universe: UniverseState, init:
     activeEnvironmentId: init.environmentId ?? null,
     createdAtMs: init.createdAtMs,
   });
-}
-
-/// The demo universe is one open workspace: every root is universe-visible
-/// and owned by the demo person.
-
-/// A session summary in the core wire shape (bot-state descendants).
-export function sessionSummaryOf(session: SessionRecord): SessionSummaryView {
-  const view = session.view;
-  return {
-    access: view.access,
-    activity: view.activity,
-    id: view.id,
-    displayName: view.displayName ?? null,
-    createdAtMs: view.createdAtMs,
-    updatedAtMs: view.updatedAtMs,
-    lifecycleStatus: view.lifecycleStatus === "closed" ? "closed" : "open",
-    retention: view.retention,
-    lifecycleControlled: view.lifecycleControlled,
-    origin: view.origin ?? null,
-  };
-}
-
-/// One descendant as the bot state's flat list carries it; profile and
-/// depth already travel on the session's own `origin`.
-export function lineageChild(session: SessionRecord, profileId: string, depth: number): SessionSummaryView {
-  void profileId;
-  void depth;
-  return sessionSummaryOf(session);
 }
 
 /// A session as the controller lists it; the label defaults to "Main" for

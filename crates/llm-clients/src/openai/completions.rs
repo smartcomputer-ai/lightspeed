@@ -3,20 +3,18 @@
 //! API reference:
 //! - <https://developers.openai.com/api/reference/resources/chat/subresources/completions>
 
+use crate::SseEvent;
 use crate::error::{ConfigurationError, DecodeError, LlmApiError, ProviderHttpError, StreamError};
 use crate::transport::http::{join_url, normalize_base_url};
+use crate::transport::sse::{ByteStream, SseByteStream, is_complete_json};
 use crate::transport::{
     ApiResponse, ApiStreamEvent, EndpointOverride, HeaderSnapshot, HttpClient, HttpClientConfig,
 };
-use crate::{SseEvent, SseParser};
-use bytes::Bytes;
-use futures_util::{Stream, StreamExt};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use reqwest::{Method, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, VecDeque};
-use std::pin::Pin;
+use std::collections::BTreeMap;
 
 pub const API_KIND: &str = "openai:completions";
 const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
@@ -173,11 +171,36 @@ impl Client {
 
     pub async fn create_with_transport(
         &self,
-        mut request: CreateCompletionRequest,
+        request: CreateCompletionRequest,
         auth: Option<crate::RequestAuth<'_>>,
         endpoint: Option<&EndpointOverride>,
     ) -> Result<ApiResponse<Completion>, LlmApiError> {
-        request.stream = Some(false);
+        let response = self.post_completion(request, auth, endpoint, false).await?;
+        let status = response.status();
+        let headers = HeaderSnapshot::from_headermap(response.headers());
+        let body = response
+            .text()
+            .await
+            .map_err(|err| self.http.transport_error(err))?;
+        parse_json_response(status, headers, body, "OpenAI completion")
+    }
+
+    async fn post_completion(
+        &self,
+        mut request: CreateCompletionRequest,
+        auth: Option<crate::RequestAuth<'_>>,
+        endpoint: Option<&EndpointOverride>,
+        stream: bool,
+    ) -> Result<reqwest::Response, LlmApiError> {
+        request.stream = Some(stream);
+        if stream && request.stream_options.is_none() {
+            // Usage arrives only when asked for, in a chunk after the last choice.
+            request.stream_options = Some(StreamOptions {
+                include_usage: Some(true),
+                include_obfuscation: None,
+                extra: BTreeMap::new(),
+            });
+        }
         let auth = self.transport_auth_header(auth, endpoint)?;
         let mut request_builder = self.http.request_with_endpoint(
             Method::POST,
@@ -188,35 +211,42 @@ impl Client {
         if let Some(auth) = auth {
             request_builder = request_builder.header(AUTHORIZATION, auth);
         }
-        let response = request_builder
+        request_builder
             .json(&request)
             .send()
             .await
-            .map_err(|err| self.http.transport_error(err))?;
+            .map_err(|err| self.http.transport_error(err))
+    }
 
+    /// Stream one completion. An error status, or a compatible endpoint that
+    /// answers with a complete JSON completion, comes back as
+    /// [`GenerationResponse::Complete`]; fold a stream with
+    /// [`CompletionAccumulator`].
+    pub async fn generate_stream(
+        &self,
+        request: CreateCompletionRequest,
+        auth: Option<crate::RequestAuth<'_>>,
+        endpoint: Option<&EndpointOverride>,
+    ) -> Result<GenerationResponse, LlmApiError> {
+        let response = self.post_completion(request, auth, endpoint, true).await?;
         let status = response.status();
         let headers = HeaderSnapshot::from_headermap(response.headers());
-        let body = response
-            .text()
-            .await
-            .map_err(|err| self.http.transport_error(err))?;
-        if !status.is_success() {
-            return Err(parse_provider_http_error(status, headers, body).into());
+        if is_complete_json(&response) {
+            let body = response
+                .text()
+                .await
+                .map_err(|err| self.http.transport_error(err))?;
+            return Ok(GenerationResponse::Complete(Box::new(parse_json_response(
+                status,
+                headers,
+                body,
+                "OpenAI completion",
+            )?)));
         }
-
-        let raw_json: Value = serde_json::from_str(&body).map_err(|err| {
-            DecodeError::with_raw(
-                format!("invalid OpenAI completions JSON: {err}"),
-                body.clone(),
-            )
-        })?;
-        let parsed: Completion = serde_json::from_value(raw_json.clone()).map_err(|err| {
-            DecodeError::with_raw(
-                format!("OpenAI completion did not match expected shape: {err}"),
-                raw_json.to_string(),
-            )
-        })?;
-        Ok(ApiResponse::new(parsed, raw_json, status, headers))
+        Ok(GenerationResponse::Streaming {
+            stream: Box::new(CompletionStream::new(Box::pin(response.bytes_stream()))),
+            accumulator: CompletionAccumulator::new(status.as_u16(), headers),
+        })
     }
 
     pub async fn list_models(&self) -> Result<ApiResponse<ModelList>, LlmApiError> {
@@ -260,26 +290,9 @@ impl Client {
 
     pub async fn stream(
         &self,
-        mut request: CreateCompletionRequest,
+        request: CreateCompletionRequest,
     ) -> Result<CompletionStream, LlmApiError> {
-        request.stream = Some(true);
-        if request.stream_options.is_none() {
-            request.stream_options = Some(StreamOptions {
-                include_usage: Some(true),
-                include_obfuscation: None,
-                extra: BTreeMap::new(),
-            });
-        }
-
-        let response = self
-            .http
-            .request(Method::POST, self.completions_url.clone())
-            .header(AUTHORIZATION, self.auth_header(None, None)?)
-            .json(&request)
-            .send()
-            .await
-            .map_err(|err| self.http.transport_error(err))?;
-
+        let response = self.post_completion(request, None, None, true).await?;
         let status = response.status();
         let headers = HeaderSnapshot::from_headermap(response.headers());
         if !status.is_success() {
@@ -719,73 +732,264 @@ pub struct CompletionDelta {
     #[serde(default)]
     pub content: Option<String>,
     #[serde(default)]
-    pub tool_calls: Option<Vec<CompletionToolCall>>,
+    pub tool_calls: Option<Vec<CompletionToolCallDelta>>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
 
-type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>;
+/// One streamed fragment of a tool call. Only a call's first fragment names
+/// its id, type and function; later ones carry its `index` and more argument
+/// text.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CompletionToolCallDelta {
+    #[serde(default)]
+    pub index: Option<u64>,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(rename = "type", default)]
+    pub r#type: Option<String>,
+    #[serde(default)]
+    pub function: Option<CompletionFunctionCall>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+pub enum GenerationResponse {
+    Complete(Box<ApiResponse<Completion>>),
+    Streaming {
+        stream: Box<CompletionStream>,
+        accumulator: CompletionAccumulator,
+    },
+}
 
 pub struct CompletionStream {
-    inner: ByteStream,
-    parser: SseParser,
-    pending: VecDeque<ApiStreamEvent<CompletionChunk>>,
-    done: bool,
+    inner: SseByteStream,
 }
 
 impl CompletionStream {
     fn new(inner: ByteStream) -> Self {
         Self {
-            inner,
-            parser: SseParser::new(),
-            pending: VecDeque::new(),
-            done: false,
+            inner: SseByteStream::new(inner, "OpenAI completions"),
         }
     }
 
     pub async fn next_chunk(
         &mut self,
     ) -> Result<Option<ApiStreamEvent<CompletionChunk>>, LlmApiError> {
-        loop {
-            if let Some(event) = self.pending.pop_front() {
-                return Ok(Some(event));
+        while let Some(event) = self.inner.next().await? {
+            if let Some(parsed) = parse_sse_event(event)? {
+                return Ok(Some(parsed));
             }
-            if self.done {
-                return Ok(None);
-            }
+        }
+        Ok(None)
+    }
+}
 
-            match self.inner.next().await {
-                Some(Ok(bytes)) => {
-                    let chunk = std::str::from_utf8(&bytes).map_err(|err| {
-                        StreamError::new(
-                            format!("OpenAI completions stream emitted invalid UTF-8: {err}"),
-                            false,
-                        )
-                    })?;
-                    for event in self.parser.push(chunk) {
-                        if let Some(parsed) = parse_sse_event(event)? {
-                            self.pending.push_back(parsed);
-                        }
+/// Fields of a streamed object that name it rather than carry content: kept
+/// from the first chunk that sends them instead of being concatenated.
+const IDENTITY_FIELDS: &[&str] = &["id", "type", "index", "role", "name", "format"];
+
+/// Assembles the native completion a non-streamed request would have
+/// returned, as raw JSON, from the chunks of one stream.
+///
+/// Chat Completions has no terminal response object. The stream is complete
+/// when it ends cleanly after every choice sent a `finish_reason`; a stream
+/// that ends earlier is a retryable [`StreamError`], the same disposition as a
+/// dropped non-streamed request. A chunk carrying an `error` fails the stream.
+#[derive(Debug)]
+pub struct CompletionAccumulator {
+    status: u16,
+    headers: HeaderSnapshot,
+    completion: serde_json::Map<String, Value>,
+    choices: BTreeMap<u64, serde_json::Map<String, Value>>,
+}
+
+impl CompletionAccumulator {
+    pub fn new(status: u16, headers: HeaderSnapshot) -> Self {
+        Self {
+            status,
+            headers,
+            completion: serde_json::Map::new(),
+            choices: BTreeMap::new(),
+        }
+    }
+
+    /// Fold one chunk.
+    pub fn push(&mut self, chunk: &ApiStreamEvent<CompletionChunk>) -> Result<(), LlmApiError> {
+        let Some(Value::Object(raw)) = &chunk.raw_json else {
+            return Ok(());
+        };
+        if let Some(error) = raw.get("error").filter(|error| !error.is_null()) {
+            return Err(stream_chunk_error(error).into());
+        }
+        for (key, value) in raw {
+            match key.as_str() {
+                "choices" => {
+                    for choice in value.as_array().into_iter().flatten() {
+                        self.push_choice(choice);
                     }
                 }
-                Some(Err(err)) => {
-                    return Err(StreamError::new(
-                        format!("OpenAI completions stream read failed: {err}"),
-                        true,
-                    )
-                    .into());
+                "object" => {}
+                _ if value.is_null() => {}
+                _ => {
+                    self.completion.insert(key.clone(), value.clone());
                 }
-                None => {
-                    self.done = true;
-                    if let Some(event) = std::mem::take(&mut self.parser).finish()
-                        && let Some(parsed) = parse_sse_event(event)?
-                    {
-                        self.pending.push_back(parsed);
+            }
+        }
+        Ok(())
+    }
+
+    fn push_choice(&mut self, choice: &Value) {
+        let Some(choice) = choice.as_object() else {
+            return;
+        };
+        let index = choice.get("index").and_then(Value::as_u64).unwrap_or(0);
+        let target = self.choices.entry(index).or_insert_with(|| {
+            let mut target = serde_json::Map::new();
+            target.insert("index".to_owned(), Value::from(index));
+            target.insert(
+                "message".to_owned(),
+                serde_json::json!({ "role": "assistant", "content": null }),
+            );
+            target
+        });
+        for (key, value) in choice {
+            match (key.as_str(), value) {
+                ("index", _) | (_, Value::Null) => {}
+                ("delta", Value::Object(delta)) => {
+                    if let Some(Value::Object(message)) = target.get_mut("message") {
+                        merge_delta(message, delta);
                     }
+                }
+                ("logprobs", Value::Object(logprobs)) => match target.get_mut("logprobs") {
+                    Some(Value::Object(existing)) => merge_delta(existing, logprobs),
+                    _ => {
+                        target.insert(key.clone(), value.clone());
+                    }
+                },
+                _ => {
+                    target.insert(key.clone(), value.clone());
                 }
             }
         }
     }
+
+    /// The assembled completion once the stream ended cleanly.
+    pub fn finish(mut self) -> Result<ApiResponse<Completion>, LlmApiError> {
+        if self.choices.is_empty()
+            || self
+                .choices
+                .values()
+                .any(|choice| choice.get("finish_reason").is_none_or(Value::is_null))
+        {
+            return Err(StreamError::new(
+                "OpenAI completions stream ended before every choice finished",
+                true,
+            )
+            .into());
+        }
+        let choices = std::mem::take(&mut self.choices)
+            .into_values()
+            .map(|mut choice| {
+                if let Some(Value::Array(calls)) = choice
+                    .get_mut("message")
+                    .and_then(|message| message.get_mut("tool_calls"))
+                {
+                    // `index` only orders streamed fragments; a complete
+                    // message's tool calls do not carry it. Every streamed
+                    // call is a function call, and a complete one says so
+                    // even when no fragment did.
+                    for call in calls.iter_mut().filter_map(Value::as_object_mut) {
+                        call.remove("index");
+                        call.entry("type")
+                            .or_insert_with(|| Value::from("function"));
+                    }
+                }
+                Value::Object(choice)
+            })
+            .collect();
+        self.completion
+            .insert("object".to_owned(), Value::from("chat.completion"));
+        self.completion
+            .insert("choices".to_owned(), Value::Array(choices));
+        let raw_json = Value::Object(self.completion);
+        let parsed = serde_json::from_value(raw_json.clone()).map_err(|err| {
+            DecodeError::with_raw(
+                format!("OpenAI streamed completion did not match expected shape: {err}"),
+                raw_json.to_string(),
+            )
+        })?;
+        Ok(ApiResponse {
+            parsed,
+            raw_json,
+            status: self.status,
+            headers: self.headers,
+        })
+    }
+}
+
+/// Merge a streamed delta object into what has arrived so far. Strings
+/// append, nested objects merge, and array elements that carry an `index`
+/// merge into the element with the same index (tool calls, OpenRouter's
+/// `reasoning_details`) while other elements append (annotations). Fields in
+/// [`IDENTITY_FIELDS`] keep their first value.
+fn merge_delta(
+    target: &mut serde_json::Map<String, Value>,
+    delta: &serde_json::Map<String, Value>,
+) {
+    for (key, value) in delta {
+        if value.is_null() {
+            continue;
+        }
+        let Some(existing) = target.get_mut(key).filter(|existing| !existing.is_null()) else {
+            target.insert(key.clone(), value.clone());
+            continue;
+        };
+        if IDENTITY_FIELDS.contains(&key.as_str()) {
+            continue;
+        }
+        match (existing, value) {
+            (Value::String(existing), Value::String(fragment)) => {
+                existing.push_str(fragment);
+            }
+            (Value::Object(existing), Value::Object(fragment)) => {
+                merge_delta(existing, fragment);
+            }
+            (Value::Array(existing), Value::Array(items)) => {
+                for item in items {
+                    let slot =
+                        item.get("index")
+                            .filter(|index| !index.is_null())
+                            .and_then(|index| {
+                                existing
+                                    .iter_mut()
+                                    .find(|candidate| candidate.get("index") == Some(index))
+                            });
+                    match (slot, item) {
+                        (Some(Value::Object(slot)), Value::Object(item)) => merge_delta(slot, item),
+                        _ => existing.push(item.clone()),
+                    }
+                }
+            }
+            (existing, _) => *existing = value.clone(),
+        }
+    }
+}
+
+/// A chunk-level `error`, as OpenRouter sends after the response started.
+/// Its code names the HTTP status the failure would have had, or the error
+/// itself, so a rate limit or server failure stays retryable as it would be
+/// before streaming.
+fn stream_chunk_error(error: &Value) -> StreamError {
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("OpenAI completions stream failed without a message");
+    let retryable = ["code", "type"]
+        .iter()
+        .filter_map(|field| error.get(*field))
+        .any(super::is_transient_error_code);
+    StreamError::new(message, retryable)
 }
 
 pub fn parse_sse_event(
@@ -800,6 +1004,11 @@ pub fn parse_sse_event(
             sse.data.clone(),
         )
     })?;
+    // An error chunk need not have a chunk's shape; it fails the stream with
+    // its own disposition.
+    if let Some(error) = raw_json.get("error").filter(|error| !error.is_null()) {
+        return Err(stream_chunk_error(error).into());
+    }
     let parsed: CompletionChunk = serde_json::from_value(raw_json.clone()).map_err(|err| {
         DecodeError::with_raw(
             format!("OpenAI completions stream chunk has unexpected shape: {err}"),
@@ -869,6 +1078,119 @@ fn parse_provider_http_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn accumulate(frames: &[Value]) -> Result<ApiResponse<Completion>, LlmApiError> {
+        let mut accumulator = CompletionAccumulator::new(200, HeaderSnapshot::default());
+        for frame in frames {
+            let chunk = parse_sse_event(SseEvent {
+                data: frame.to_string(),
+                ..SseEvent::default()
+            })?
+            .expect("chunk");
+            accumulator.push(&chunk)?;
+        }
+        accumulator.finish()
+    }
+
+    #[test]
+    fn stream_assembles_the_completion_a_non_streamed_request_returns() {
+        let chunk = |choices: Value| {
+            serde_json::json!({"id": "c1", "object": "chat.completion.chunk", "created": 7,
+                "model": "m", "choices": choices})
+        };
+        let completion = accumulate(&[
+            chunk(
+                serde_json::json!([{"index": 0, "delta": {"role": "assistant", "content": "",
+                "reasoning_content": "Thi"}}]),
+            ),
+            chunk(
+                serde_json::json!([{"index": 0, "delta": {"reasoning_content": "nk",
+                "reasoning_details": [{"type": "reasoning.text", "index": 0, "text": "a"}]}}]),
+            ),
+            chunk(serde_json::json!([{"index": 0, "delta": {"content": "Hé",
+                "reasoning_details": [{"type": "reasoning.text", "index": 0, "text": "b",
+                    "signature": "sig"}]}}])),
+            chunk(
+                serde_json::json!([{"index": 0, "delta": {"content": "llo", "tool_calls": [
+                    {"index": 0, "id": "call_1", "type": "function",
+                        "function": {"name": "lookup", "arguments": "{\"q\":"}}
+                ]}}]),
+            ),
+            chunk(serde_json::json!([{"index": 0, "delta": {"tool_calls": [
+                {"index": 0, "function": {"arguments": "1}"}}
+            ]}, "finish_reason": "tool_calls"}])),
+            serde_json::json!({"id": "c1", "object": "chat.completion.chunk", "choices": [],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8}}),
+        ])
+        .unwrap();
+        assert_eq!(
+            completion.raw_json,
+            serde_json::json!({
+                "id": "c1", "object": "chat.completion", "created": 7, "model": "m",
+                "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+                    "role": "assistant", "content": "Héllo", "reasoning_content": "Think",
+                    "reasoning_details": [
+                        {"type": "reasoning.text", "index": 0, "text": "ab", "signature": "sig"}
+                    ],
+                    "tool_calls": [{"id": "call_1", "type": "function",
+                        "function": {"name": "lookup", "arguments": "{\"q\":1}"}}]
+                }}],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8}
+            })
+        );
+        let call = completion.parsed.tool_calls().next().expect("tool call");
+        assert_eq!((call.name, call.arguments), ("lookup", "{\"q\":1}"));
+    }
+
+    #[test]
+    fn a_stream_that_ends_before_its_finish_reason_is_retryable() {
+        let error = accumulate(&[serde_json::json!({"id": "c1", "choices": [
+            {"index": 0, "delta": {"content": "partial"}}
+        ]})])
+        .unwrap_err();
+        assert!(error.retryable());
+    }
+
+    #[test]
+    fn chunk_errors_keep_the_disposition_of_their_status_code() {
+        let failed = |code: Value| {
+            accumulate(&[
+                serde_json::json!({"id": "c1", "error": {"code": code, "message": "x"},
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "error"}]}),
+            ])
+            .unwrap_err()
+        };
+        assert!(failed(serde_json::json!(502)).retryable());
+        assert!(!failed(serde_json::json!(400)).retryable());
+        // OpenRouter names a provider disconnect with a string code.
+        assert!(failed(serde_json::json!("server_error")).retryable());
+        assert!(!failed(serde_json::json!("invalid_request_error")).retryable());
+    }
+
+    #[test]
+    fn an_error_chunk_without_a_chunk_shape_keeps_its_disposition() {
+        let failed = |frame: Value| accumulate(&[frame]).unwrap_err();
+        let error = failed(serde_json::json!({"error": {"code": 503, "message": "busy"}}));
+        assert!(matches!(&error, LlmApiError::Stream(stream) if stream.message == "busy"));
+        assert!(error.retryable());
+        assert!(!failed(serde_json::json!({"error": {"code": 400, "message": "bad"}})).retryable());
+    }
+
+    #[test]
+    fn a_streamed_tool_call_is_a_function_call_even_when_no_fragment_says_so() {
+        let completion = accumulate(&[
+            serde_json::json!({"id": "c1", "choices": [{"index": 0, "delta": {"tool_calls": [
+                {"index": 0, "id": "call_1", "function": {"name": "lookup", "arguments": "{}"}}
+            ]}, "finish_reason": "tool_calls"}]}),
+        ])
+        .unwrap();
+        assert_eq!(
+            completion.raw_json["choices"][0]["message"]["tool_calls"][0]["type"],
+            "function"
+        );
+        let call = completion.parsed.tool_calls().next().expect("tool call");
+        assert_eq!((call.name, call.arguments), ("lookup", "{}"));
+    }
     use crate::RequestAuth;
     use serde_json::json;
 

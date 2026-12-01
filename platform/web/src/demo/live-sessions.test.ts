@@ -24,6 +24,50 @@ beforeEach(() => {
 });
 afterEach(() => vi.useRealTimers());
 
+it("discovers an environment agent, starts it, and retains its reply on reopen", async () => {
+  const store = createDemoStore();
+  const universe = store.universeByHandle("software-factory")!;
+  const environment = [...universe.environments.values()].find((item) => item.status === "ready")!;
+  const app = createDemoRouter(store);
+  const base = `/api/ui/universes/${universe.universe.id}`;
+  const post = (path: string, body: unknown) => app.request(base + path, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  });
+  const catalog = await app.request(`${base}/environments/${environment.environmentId}/agents`);
+  expect(await catalog.json()).toEqual({ agents: [{ agentId: "echo", displayName: "Echo agent", driver: "acp" }] });
+  const engine = { type: "external", environmentId: environment.environmentId, agentId: "echo", cwd: "/work" };
+  expect((await post("/sessions", { engine: { ...engine, agentId: "missing" } })).status).toBe(400);
+  const started = await post("/sessions", { engine });
+  expect(started.status).toBe(200);
+  const session = await started.json();
+  const config = { type: "external", options: {} };
+  expect(session).toMatchObject({ engine: "external", externalAgentId: "echo", externalCwd: "/work", config, activeEnvironmentId: environment.environmentId });
+  const listed = await (await app.request(base + "/sessions")).json();
+  expect(listed.sessions).toContainEqual(expect.objectContaining({
+    id: session.id, engine: "external", externalAgentId: "echo",
+  }));
+  const path = `/sessions/${session.id}`;
+  expect(await (await app.request(base + path)).json()).toMatchObject({
+    engine: "external", externalAgentId: "echo", activeEnvironmentId: environment.environmentId,
+  });
+  expect(await (await post(path + "/config/options", {})).json()).toEqual({ config, configRevision: 0, options: [], requiresConfirmation: false });
+  const sent = await post(path + "/messages", { text: "canary", submissionId: "first" });
+  expect(sent.status).toBe(200);
+  const { run } = await sent.json();
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(await (await app.request(base + path + "/runs/" + run.id)).json()).toMatchObject({ status: "completed", outputText: "canary" });
+  const history = await (await app.request(base + path + "/events")).json();
+  expect(history.events).toEqual(expect.arrayContaining([
+    expect.objectContaining({ kind: expect.objectContaining({ type: "externalSessionOpened", agentId: "echo" }) }),
+    expect.objectContaining({ kind: { type: "externalEntriesCommitted", entries: [expect.objectContaining({
+      kind: { type: "message", role: "user" }, text: "canary", source: { type: "runInput", runId: run.id, inputIndex: 0 },
+    })] } }),
+    expect.objectContaining({ kind: { type: "externalEntriesCommitted", entries: [expect.objectContaining({
+      kind: { type: "message", role: "assistant" }, text: "canary", source: { type: "externalAgent", runId: run.id },
+    })] } }),
+  ]));
+});
+
 const reasoning = (session: SessionRecord) =>
   session.activeContext.entries.filter((entry) => entry.kind.type === "reasoningState").length;
 
@@ -33,14 +77,18 @@ it("opens with the release waiting on its Production deploy, which an approval l
   const run = activeRun(release)!;
   expect(release.view.activity).toBe("waiting");
   expect(run.status).toBe("parked");
-  expect(run.pendingApprovals).toHaveLength(1);
-  const subject = run.pendingApprovals![0]!.subject;
+  expect(run.pendingInteractions).toHaveLength(1);
+  // The session lists what its runs wait on: that is what the page shows.
+  expect(release.view.pendingInteractions).toEqual(run.pendingInteractions);
+  const subject = run.pendingInteractions![0]!.subject;
   expect(subject).toMatchObject({ kind: "mcpToolCall", serverId: "octopus", toolName: "deploy_release" });
   // The server it waits on is one that asks before every call.
   expect(universe.mcpServers.get("octopus")?.approval).toBe("always");
 
-  const approvalId = run.pendingApprovals![0]!.approvalId;
-  expect((await call("POST", `/${release.view.id}/runs/${run.id}/approvals`, { decisions: [{ approvalId, decision: "approve" }] })).status).toBe(200);
+  const interactionId = run.pendingInteractions![0]!.interactionId;
+  const response = await call("POST", `/${release.view.id}/interactions/respond`, { responses: [{ interactionId, action: "accept" }] });
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({ results: [{ interactionId, status: "responded" }] });
   await vi.advanceTimersByTimeAsync(10_000);
   expect(run.status).toBe("completed");
   expect(release.view.activity).toBe("idle");
@@ -50,8 +98,8 @@ it("holds the release when the deploy is rejected", async () => {
   const { universe, call } = boot();
   const release = universe.sessions.get("session-release-v2-14-1")!;
   const run = activeRun(release)!;
-  const approvalId = run.pendingApprovals![0]!.approvalId;
-  await call("POST", `/${release.view.id}/runs/${run.id}/approvals`, { decisions: [{ approvalId, decision: "reject" }] });
+  const interactionId = run.pendingInteractions![0]!.interactionId;
+  await call("POST", `/${release.view.id}/interactions/respond`, { responses: [{ interactionId, action: "decline" }] });
   await vi.advanceTimersByTimeAsync(10_000);
   expect(run.status).toBe("completed");
   expect(release.activeContext.entries.at(-1)?.text).toContain("Held.");
@@ -60,7 +108,7 @@ it("holds the release when the deploy is rejected", async () => {
 it("waits only on servers that ask for approval", () => {
   const { universe } = boot();
   for (const session of universe.sessions.values()) {
-    for (const approval of activeRun(session)?.pendingApprovals ?? []) {
+    for (const approval of session.view.pendingInteractions ?? []) {
       if (approval.subject.kind !== "mcpToolCall") continue;
       expect(universe.mcpServers.get(approval.subject.serverId)?.approval, session.view.id).toBe("always");
     }

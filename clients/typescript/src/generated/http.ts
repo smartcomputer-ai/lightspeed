@@ -513,7 +513,7 @@ export const HTTP_OPERATIONS = {
       "action": "createSession",
       "kind": "universe"
     },
-    "description": "Creates a session, unshared unless access says universe, with optional config, profile and immutable integration. Explicit values override profile metadata and retention; the default environment attachment becomes active. Retrying an id returns it and restarts a stopped execution from its log, unless integrated. Failed setup closes a server-allocated id.",
+    "description": "Defaults to Lightspeed. Set engine to use an advertised agent. Sessions start unshared by default. For Lightspeed, explicit metadata and retention override profile values, and the default environment becomes active. Retrying an ID returns the session and restarts it if stopped and without an integration. Failed Lightspeed setup closes a server-allocated ID.",
     "events": null,
     "group": "session",
     "method": "POST",
@@ -1033,12 +1033,140 @@ export const HTTP_OPERATIONS = {
       }
     }
   },
+  "session/config/options": {
+    "access": {
+      "action": "configureSession",
+      "kind": "universe"
+    },
+    "description": "Returns the harness's current settings and this session's saved overrides. May wake the selected external agent. Requires an open external session.",
+    "events": null,
+    "group": "session",
+    "method": "POST",
+    "parameters": [
+      {
+        "in": "path",
+        "name": "universe",
+        "required": true,
+        "schema": {
+          "description": "Universe UUID or active handle.",
+          "type": "string"
+        }
+      },
+      {
+        "in": "path",
+        "name": "sessionId",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      }
+    ],
+    "params": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/SessionConfigOptionsParams"
+      },
+      "type": "SessionConfigOptionsParams"
+    },
+    "path": "/api/v1/universes/{universe}/sessions/{sessionId}/config/options",
+    "pathFields": [
+      {
+        "field": "sessionId",
+        "parameter": "sessionId"
+      }
+    ],
+    "queryFields": [],
+    "result": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/SessionConfigOptionsResponse"
+      },
+      "type": "SessionConfigOptionsResponse"
+    },
+    "role": "operator",
+    "scope": "universe",
+    "success": "ok",
+    "summary": "Discover external session settings",
+    "target": "sessionId",
+    "transfer": "json",
+    "operationId": "session/config/options",
+    "responses": {
+      "200": {
+        "contentTypes": [
+          "application/json"
+        ]
+      },
+      "400": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "401": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "403": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "404": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "405": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "409": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "410": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "413": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "415": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "422": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "500": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "503": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "504": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      }
+    }
+  },
   "session/config/put": {
     "access": {
       "action": "configureSession",
       "kind": "universe"
     },
-    "description": "Replaces the complete sparse config while the session is idle. Use the current config revision for safe read-modify-write; omitted features are revoked, an omitted model preserves the current model, and an identical document is a no-op. A newly attached MCP server must be usable; a held one that has gone away only drops out of later runs.",
+    "description": "Replaces the idle session's config. Pass expectedConfigRevision to guard edits. Identical writes preserve the revision. For a Lightspeed session, omitting the model keeps the current model. Any omitted features are revoked, and new MCP attachments must be usable. Removing an external option releases its override. The agent may keep its current value.",
     "events": null,
     "group": "session",
     "method": "PUT",
@@ -2028,6 +2156,163 @@ export const HTTP_OPERATIONS = {
       "200": {
         "contentTypes": [
           "application/json"
+        ]
+      },
+      "400": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "401": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "403": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "404": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "405": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "409": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "410": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "413": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "415": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "422": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "500": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "503": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "504": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      }
+    }
+  },
+  "session/events/follow": {
+    "access": {
+      "action": "read",
+      "kind": "universe"
+    },
+    "description": "Requires Accept: text/event-stream. Apply durable events and then draft changes before rendering. A frame that commits an item removes its draft. On disconnect, reconnect after the last applied sequence and rebuild drafts from the new stream. Streams rotate after 15 minutes.",
+    "events": {
+      "events": {
+        "session/follow/read": {
+          "$ref": "#/schemas/SessionFollowRead"
+        },
+        "session/follow/update": {
+          "$ref": "#/schemas/SessionFollowUpdate"
+        }
+      },
+      "resumable": true,
+      "terminalEvent": "session/follow/end",
+      "terminalSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+      }
+    },
+    "group": "session",
+    "method": "GET",
+    "parameters": [
+      {
+        "in": "path",
+        "name": "universe",
+        "required": true,
+        "schema": {
+          "description": "Universe UUID or active handle.",
+          "type": "string"
+        }
+      },
+      {
+        "in": "path",
+        "name": "sessionId",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      },
+      {
+        "explode": true,
+        "in": "query",
+        "name": "after",
+        "required": false,
+        "schema": {
+          "description": "Last durable sequence applied. Omission starts at the beginning of history.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "style": "form",
+        "x-lightspeed-encoding": "scalar"
+      }
+    ],
+    "params": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/SessionFollowParams"
+      },
+      "type": "SessionFollowParams"
+    },
+    "path": "/api/v1/universes/{universe}/sessions/{sessionId}/follow",
+    "pathFields": [
+      {
+        "field": "sessionId",
+        "parameter": "sessionId"
+      }
+    ],
+    "queryFields": [
+      "after"
+    ],
+    "role": "viewer",
+    "scope": "universe",
+    "success": "ok",
+    "summary": "Follow one session transcript",
+    "target": "sessionId",
+    "transfer": "sse",
+    "operationId": "session/events/follow",
+    "responses": {
+      "200": {
+        "contentTypes": [
+          "text/event-stream"
         ]
       },
       "400": {
@@ -3399,12 +3684,12 @@ export const HTTP_OPERATIONS = {
       }
     }
   },
-  "session/runs/approvals/decide": {
+  "session/interactions/respond": {
     "access": {
       "action": "controlSession",
       "kind": "universe"
     },
-    "description": "Approves or rejects pending MCP tool calls on the named active run. Valid decisions apply independently; the run resumes only after every pending approval has a decision. A decision whose wait runs out reports status pending and can still apply.",
+    "description": "Accepts or declines open approvals and questions, with values for a question's fields. Responses apply independently; the first valid one settles an interaction. An accepted non-blocking answer steers the active run or starts one, named by deliveredTo. A response whose wait runs out reports pending and can still apply.",
     "events": null,
     "group": "session",
     "method": "POST",
@@ -3425,47 +3710,35 @@ export const HTTP_OPERATIONS = {
         "schema": {
           "type": "string"
         }
-      },
-      {
-        "in": "path",
-        "name": "runId",
-        "required": true,
-        "schema": {
-          "type": "string"
-        }
       }
     ],
     "params": {
       "schema": {
-        "$ref": "api.schema.json#/definitions/RunApprovalsDecideParams"
+        "$ref": "api.schema.json#/definitions/InteractionsRespondParams"
       },
-      "type": "RunApprovalsDecideParams"
+      "type": "InteractionsRespondParams"
     },
-    "path": "/api/v1/universes/{universe}/sessions/{sessionId}/runs/{runId}/approvals/decide",
+    "path": "/api/v1/universes/{universe}/sessions/{sessionId}/interactions/respond",
     "pathFields": [
       {
         "field": "sessionId",
         "parameter": "sessionId"
-      },
-      {
-        "field": "runId",
-        "parameter": "runId"
       }
     ],
     "queryFields": [],
     "result": {
       "schema": {
-        "$ref": "api.schema.json#/definitions/RunApprovalsDecideResponse"
+        "$ref": "api.schema.json#/definitions/InteractionsRespondResponse"
       },
-      "type": "RunApprovalsDecideResponse"
+      "type": "InteractionsRespondResponse"
     },
     "role": "contributor",
     "scope": "universe",
     "success": "ok",
-    "summary": "Decide pending run approvals",
+    "summary": "Respond to session interactions",
     "target": "sessionId",
     "transfer": "json",
-    "operationId": "session/runs/approvals/decide",
+    "operationId": "session/interactions/respond",
     "responses": {
       "200": {
         "contentTypes": [
@@ -3544,7 +3817,7 @@ export const HTTP_OPERATIONS = {
       "action": "controlSession",
       "kind": "universe"
     },
-    "description": "Injects input into the named active run; the model sees it at the next turn boundary without interrupting the in-flight turn. A parked run holds it without waking. Rejected for queued, cancelling, or finished runs. Supply submissionId so a retry lands once; a wait that runs out fails with operationPending and the steering can still land.",
+    "description": "A Lightspeed run receives steering at its next turn boundary. A parked run holds the instruction until it resumes. An external agent that supports steering can receive text during its active prompt. Queued, cancelling, and finished runs reject steering. Retry with the same submissionId. On operationPending, the instruction may still arrive.",
     "events": null,
     "group": "session",
     "method": "POST",
@@ -4770,6 +5043,134 @@ export const HTTP_OPERATIONS = {
     "target": null,
     "transfer": "json",
     "operationId": "environments/read",
+    "responses": {
+      "200": {
+        "contentTypes": [
+          "application/json"
+        ]
+      },
+      "400": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "401": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "403": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "404": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "405": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "409": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "410": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "413": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "415": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "422": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "500": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "503": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "504": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      }
+    }
+  },
+  "environments/agents/list": {
+    "access": {
+      "action": "useResource",
+      "kind": "universe"
+    },
+    "description": "Reads the configured agents advertised by the live environment daemon. An environment without configured agents returns an empty list. A powered-down environment can wake on this handshake.",
+    "events": null,
+    "group": "environments",
+    "method": "GET",
+    "parameters": [
+      {
+        "in": "path",
+        "name": "universe",
+        "required": true,
+        "schema": {
+          "description": "Universe UUID or active handle.",
+          "type": "string"
+        }
+      },
+      {
+        "in": "path",
+        "name": "environmentId",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      }
+    ],
+    "params": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/EnvironmentAgentListParams"
+      },
+      "type": "EnvironmentAgentListParams"
+    },
+    "path": "/api/v1/universes/{universe}/environments/{environmentId}/agents",
+    "pathFields": [
+      {
+        "field": "environmentId",
+        "parameter": "environmentId"
+      }
+    ],
+    "queryFields": [],
+    "result": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/EnvironmentAgentListResponse"
+      },
+      "type": "EnvironmentAgentListResponse"
+    },
+    "role": "contributor",
+    "scope": "universe",
+    "success": "ok",
+    "summary": "List environment agents",
+    "target": null,
+    "transfer": "json",
+    "operationId": "environments/agents/list",
     "responses": {
       "200": {
         "contentTypes": [

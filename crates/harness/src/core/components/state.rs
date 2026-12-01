@@ -12,7 +12,7 @@ use crate::{
 /// replay would have set differently: a new field filled from events already in the log,
 /// a changed reduction, or a removed field something still needs. A field only new event
 /// kinds can fill does not need it, because replay would leave it empty too.
-pub const SESSION_CHECKPOINT_FORMAT_VERSION: u32 = 2;
+pub const SESSION_CHECKPOINT_FORMAT_VERSION: u32 = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -31,6 +31,10 @@ pub struct CoreAgentState {
     pub workflow_tools: WorkflowToolState,
     #[serde(default)]
     pub code_tools: crate::CodeToolState,
+    /// Open non-blocking interactions. They outlive the run that raised them;
+    /// blocking ones belong to their run.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub interactions: std::collections::BTreeMap<crate::InteractionId, crate::InteractionRecord>,
 }
 
 impl CoreAgentState {
@@ -46,6 +50,7 @@ impl CoreAgentState {
             promises: PromiseComponentState::default(),
             workflow_tools: WorkflowToolState::default(),
             code_tools: crate::CodeToolState::default(),
+            interactions: std::collections::BTreeMap::new(),
         }
     }
 }

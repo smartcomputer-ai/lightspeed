@@ -4,6 +4,8 @@ mod cancellation;
 mod code_execution;
 mod emission_signal;
 mod environment_job;
+pub(crate) mod external;
+pub use external::ExternalSessionWorkflow;
 mod session;
 mod subagent_execution;
 mod transcriptions;
@@ -18,7 +20,8 @@ pub use code_execution::CodeExecutionWorkflow;
 pub use environment_job::EnvironmentJobWorkflow;
 pub use session::{AgentSessionWorkflow, run_terminal_emissions};
 pub use subagent_execution::{
-    SubagentExecutionWorkflow, subagent_child_session_id, subagent_submission_id,
+    SUBAGENT_SESSION_ID_PREFIX, SubagentExecutionWorkflow, subagent_child_session_id,
+    subagent_submission_id,
 };
 
 pub use transcriptions::{

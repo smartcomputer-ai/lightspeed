@@ -23,9 +23,13 @@ pub use session::{
     AdvanceSessionCheckpoint, AppendSessionEvents, AppendSessionEventsResult, CreateClonedSession,
     CreateForkedSession, CreateSession, DeleteClosedSessions, DeleteClosedSessionsResult,
     InMemorySessionStore, ListSessions, ReadRunRecordEntries, ReadSessionEventRange,
-    ReadSessionEvents, RetentionRootCursor, SessionActivity, SessionCheckpoint,
+    ReadSessionEvents, RetentionRootCursor, SessionActivity, SessionCheckpoint, SessionEngine,
     SessionLifecycleStatus, SessionListCursor, SessionListPage, SessionOrigin, SessionOriginKind,
     SessionOriginLimit, SessionPage, SessionRecord, SessionStore, SessionStoreError,
-    apply_lifecycle_projection, check_origin_limits, is_terminal_run_entry, largest_safe_fork_seq,
-    largest_safe_fork_seq_from_state, lifecycle_at_fork, metadata_matches, validate_fork_point,
+    SubagentOriginAgent, accepted_submission, apply_lifecycle_projection, check_origin_limits,
+    is_terminal_run_entry, largest_safe_fork_seq, largest_safe_fork_seq_from_state,
+    lifecycle_at_fork, metadata_matches, validate_fork_point,
 };
+
+mod drafts;
+pub use drafts::*;

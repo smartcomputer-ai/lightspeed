@@ -506,6 +506,7 @@ fn data_initialize(protocol_version: u32) -> InitializeResponse {
         limits: DataLimits {
             max_concurrent_requests: MIN_CONCURRENT_REQUESTS,
             max_wait_ms: 60_000,
+            server: None,
             process: ProcessLimits {
                 max_read_bytes: 1 << 20,
                 max_retained_output_bytes: 1 << 20,

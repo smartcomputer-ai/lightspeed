@@ -113,19 +113,13 @@ pub(crate) fn spawn_driver_task(
 ) {
     tokio::spawn(async move {
         let mut following = !driver.is_quiescent();
+        let mut live = crate::chat::driver::InteractiveFollow::default();
         let mut last_activity = Instant::now();
         loop {
-            let command = if following {
-                match command_rx.try_recv() {
-                    Ok(command) => Some(command),
-                    Err(mpsc::error::TryRecvError::Empty) => None,
-                    Err(mpsc::error::TryRecvError::Disconnected) => break,
-                }
-            } else {
-                let Some(command) = command_rx.recv().await else {
-                    break;
-                };
-                Some(command)
+            let command = match command_rx.try_recv() {
+                Ok(command) => Some(command),
+                Err(mpsc::error::TryRecvError::Empty) => None,
+                Err(mpsc::error::TryRecvError::Disconnected) => break,
             };
             if let Some(command) = command {
                 let should_follow = should_follow_after(&command);
@@ -143,28 +137,29 @@ pub(crate) fn spawn_driver_task(
                 }
                 last_activity = Instant::now();
             }
-            if following {
-                match driver
-                    .follow_once(Some(500), &mut |event| app_event_tx.chat(event))
-                    .await
-                {
-                    Ok(progress) => {
-                        following = !progress.quiescent;
-                        if progress.activity {
-                            last_activity = Instant::now();
-                        } else if !driver.pending_run_in_flight()
-                            && last_activity.elapsed() >= Duration::from_secs(300)
-                        {
-                            following = false;
-                            app_event_tx.chat(driver_error(anyhow::anyhow!(
-                                "timed out waiting for session activity; use /refresh to retry"
-                            )));
-                        }
-                    }
-                    Err(error) => {
+            match live
+                .step(&mut driver, following, &mut |event| {
+                    app_event_tx.chat(event)
+                })
+                .await
+            {
+                Ok(progress) => {
+                    following = !progress.quiescent;
+                    if progress.activity {
+                        last_activity = Instant::now();
+                    } else if following
+                        && !driver.pending_run_in_flight()
+                        && last_activity.elapsed() >= Duration::from_secs(300)
+                    {
                         following = false;
-                        app_event_tx.chat(driver_error(error));
+                        app_event_tx.chat(driver_error(anyhow::anyhow!(
+                            "timed out waiting for session activity; use /refresh to retry"
+                        )));
                     }
+                }
+                Err(error) => {
+                    following = false;
+                    app_event_tx.chat(driver_error(error));
                 }
             }
         }
@@ -177,7 +172,7 @@ fn should_follow_after(command: &ChatCommand) -> bool {
         ChatCommand::SubmitUserMessage { .. }
             | ChatCommand::SteerRun { .. }
             | ChatCommand::InterruptRun { .. }
-            | ChatCommand::DecideApproval { .. }
+            | ChatCommand::RespondInteraction { .. }
             | ChatCommand::ResumeSession
     )
 }
@@ -494,16 +489,29 @@ impl ChatTuiApp {
                 }
             }
             SlashCommand::Approve { approval_id } => {
-                self.send_chat_command(ChatCommand::DecideApproval {
-                    approval_id,
-                    decision: api::ApprovalDecisionKind::Approve,
+                self.send_chat_command(ChatCommand::RespondInteraction {
+                    interaction_id: approval_id,
+                    answer: None,
+                    action: api::InteractionAction::Accept,
+                    note: None,
+                });
+            }
+            SlashCommand::Answer {
+                interaction_id,
+                answer,
+            } => {
+                self.send_chat_command(ChatCommand::RespondInteraction {
+                    interaction_id,
+                    action: api::InteractionAction::Accept,
+                    answer: Some(answer),
                     note: None,
                 });
             }
             SlashCommand::Reject { approval_id, note } => {
-                self.send_chat_command(ChatCommand::DecideApproval {
-                    approval_id,
-                    decision: api::ApprovalDecisionKind::Reject,
+                self.send_chat_command(ChatCommand::RespondInteraction {
+                    interaction_id: approval_id,
+                    answer: None,
+                    action: api::InteractionAction::Decline,
                     note,
                 });
             }
@@ -629,8 +637,8 @@ fn status_allows_run_control(status: &str) -> bool {
             | "running tools"
             | "tools complete"
             | "tool result received"
-            | "waiting for approval"
-            | "approval resolved"
+            | "waiting for a response"
+            | "interaction settled"
             | "steering accepted"
             | "cancelling"
             | "paused"
@@ -1285,6 +1293,7 @@ mod tests {
             ChatEvent::TranscriptDelta(ChatDelta::ReplaceTurns {
                 session_id: options.session_id.clone(),
                 turns: vec![ChatTurn {
+                    steps: vec![],
                     turn_id: "p3a-shell".into(),
                     user: Some(ChatMessageView {
                         id: "p3a-user".into(),

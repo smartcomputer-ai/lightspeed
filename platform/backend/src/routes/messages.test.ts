@@ -159,3 +159,24 @@ it("rejects contributor model and reasoning overrides before reaching the runtim
   }
   expect(f.fetch).not.toHaveBeenCalled();
 });
+
+it("forwards interaction responses with their values to the session", async () => {
+  const f = fixture();
+  const responses = [
+    { interactionId: "interaction_3", action: "accept", values: { answer: "Glider", tags: ["a", "b"], count: 2, confirm: true } },
+    { interactionId: "interaction_4", action: "decline", note: "Not now" },
+  ];
+  expect((await f.call("/sessions/s1/interactions/respond", { responses })).status).toBe(200);
+  expect(f.requests).toEqual([{ method: "session/interactions/respond", params: { sessionId: "s1", responses } }]);
+});
+
+it.each([
+  ["an approval-era id", { responses: [{ interactionId: "approval_1", action: "accept" }] }],
+  ["an unknown action", { responses: [{ interactionId: "interaction_1", action: "approve" }] }],
+  ["a nested value", { responses: [{ interactionId: "interaction_1", action: "accept", values: { answer: { a: 1 } } }] }],
+  ["no responses", { responses: [] }],
+])("rejects interaction responses with %s before reaching the runtime", async (_name, body) => {
+  const f = fixture();
+  expect((await f.call("/sessions/s1/interactions/respond", body)).status).toBe(400);
+  expect(f.fetch).not.toHaveBeenCalled();
+});

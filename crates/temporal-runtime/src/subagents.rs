@@ -2,9 +2,8 @@
 //! `SubagentExecutionWorkflow`. Prepare validates the pinned grant, reserves
 //! the root-scoped tree slot by creating the child session row, creates the
 //! child from the pinned profile, and starts its run with a notify intent
-//! back to the execution; resolve builds the result envelope and closes the
-//! child; close force-closes a cancelled child and discards one that never
-//! opened.
+//! back to the execution. Each assignment has its own reply. Reusable child
+//! sessions retain their conversation after the assignment ends.
 
 use std::sync::Arc;
 
@@ -17,8 +16,8 @@ use harness::{
     BlobRef, PromiseResolution, RunStatus, RunTerminalNotifyIntent, SessionId, SubmissionId,
     media::MediaDescriptor,
     storage::{
-        BlobGraphStore, BlobStore, CreateSession, SessionOrigin, SessionOriginKind,
-        SessionOriginLimit, SessionStore, SessionStoreError,
+        BlobGraphStore, BlobStore, CreateSession, SessionEngine, SessionOrigin, SessionOriginKind,
+        SessionOriginLimit, SessionStore, SessionStoreError, SubagentOriginAgent,
     },
 };
 use temporal_workflow::{
@@ -30,7 +29,7 @@ use tools::{
     attachments::{Attachment, linked_attachments},
     concurrency::{AwaitArgs, AwaitModeArg},
     subagents::{
-        AgentCallArgs, SubagentExecutionContextV1, SubagentResultEnvelope, SubagentResultStatus,
+        AgentCallArgs, SubagentExecutionContext, SubagentResultEnvelope, SubagentResultStatus,
         SubagentToolKind,
     },
 };
@@ -43,12 +42,32 @@ const MAX_SUBAGENT_OUTPUT_BYTES: usize = 512 * 1024;
 /// trait so the service can be exercised against a counting fake.
 #[async_trait]
 pub trait SubagentChildRuntime: Send + Sync {
+    async fn send_message(
+        &self,
+        request: &harness::ToolInvocationCallRequest,
+        to: &str,
+        text: &str,
+    ) -> Result<tools::agent_message::AgentMessageOutput, AgentApiError>;
+
     async fn read_profile(&self, profile_id: ProfileId) -> Result<AgentProfile, AgentApiError>;
 
     async fn start_session(
         &self,
         session_id: &SessionId,
         profile: ProfileSource,
+    ) -> Result<(), AgentApiError>;
+
+    async fn start_external_session(
+        &self,
+        session_id: &SessionId,
+        target: &harness::SubagentExternalConfig,
+        working_directory: Option<&str>,
+    ) -> Result<(), AgentApiError>;
+
+    async fn cancel_submission(
+        &self,
+        session_id: &SessionId,
+        submission_id: &SubmissionId,
     ) -> Result<(), AgentApiError>;
 
     async fn start_run(
@@ -98,6 +117,15 @@ impl AgentApiSubagentRuntime {
 
 #[async_trait]
 impl SubagentChildRuntime for AgentApiSubagentRuntime {
+    async fn send_message(
+        &self,
+        request: &harness::ToolInvocationCallRequest,
+        to: &str,
+        text: &str,
+    ) -> Result<tools::agent_message::AgentMessageOutput, AgentApiError> {
+        self.api.send_agent_message(request, to, text).await
+    }
+
     async fn read_profile(&self, profile_id: ProfileId) -> Result<AgentProfile, AgentApiError> {
         use profiles::ProfileStore as _;
         self.api
@@ -116,6 +144,35 @@ impl SubagentChildRuntime for AgentApiSubagentRuntime {
         crate::gateway::service::authorization::with_controller_authority(authority, async {
             self.api
                 .start_session_for_subagent(session_id, profile)
+                .await
+        })
+        .await
+    }
+
+    async fn start_external_session(
+        &self,
+        session_id: &SessionId,
+        target: &harness::SubagentExternalConfig,
+        working_directory: Option<&str>,
+    ) -> Result<(), AgentApiError> {
+        let authority = self.api.delegated_session_authority(session_id).await?;
+        crate::gateway::service::authorization::with_controller_authority(authority, async {
+            self.api
+                .start_external_session_for_subagent(session_id, target, working_directory)
+                .await
+        })
+        .await
+    }
+
+    async fn cancel_submission(
+        &self,
+        session_id: &SessionId,
+        submission_id: &SubmissionId,
+    ) -> Result<(), AgentApiError> {
+        let authority = self.api.delegated_session_authority(session_id).await?;
+        crate::gateway::service::authorization::with_controller_authority(authority, async {
+            self.api
+                .cancel_subagent_submission(session_id, submission_id)
                 .await
         })
         .await
@@ -204,7 +261,7 @@ pub struct SubagentService {
     sessions: Arc<dyn SessionStore>,
     blobs: Arc<dyn BlobStore>,
     blob_graph: Option<Arc<dyn BlobGraphStore>>,
-    runtime: Arc<dyn SubagentChildRuntime>,
+    pub(crate) runtime: Arc<dyn SubagentChildRuntime>,
     wait: SubagentWaitPolicy,
 }
 
@@ -282,23 +339,38 @@ impl SubagentService {
         let context_ref = invocation.execution_context_ref.as_ref().ok_or_else(|| {
             AgentApiError::invalid_request("subagent invocation is missing its execution context")
         })?;
-        let context: SubagentExecutionContextV1 = self.read_json(context_ref).await?;
-        if context.parent_session_id != invocation.session_id.as_str() {
+        let context: SubagentExecutionContext = self.read_json(context_ref).await?;
+        if context.parent_session_id != invocation.session_id.as_str()
+            || context.parent_run_id != invocation.run_id.as_u64()
+        {
             return Err(AgentApiError::rejected(
                 "delegation parent does not match admitted invocation",
             ));
         }
-        if context.version != SubagentExecutionContextV1::VERSION {
+        if context.version != SubagentExecutionContext::VERSION {
             return Err(AgentApiError::invalid_request(format!(
                 "unsupported subagent execution context version {}",
                 context.version
             )));
         }
-        if context.agent_profile_id != args.agent {
+        if args.child_session_id != context.child_session_id
+            || args
+                .agent
+                .as_ref()
+                .is_some_and(|name| context.external.is_some() || name != &context.agent_profile_id)
+            || args
+                .environment_agent
+                .as_ref()
+                .is_some_and(|target| context.external.as_ref() != Some(target))
+            || context
+                .external
+                .as_ref()
+                .is_some_and(|target| target.agent_id != context.agent_profile_id)
+        {
             return self
                 .rejected(format!(
-                    "agent {} does not match the admitted agent {}",
-                    args.agent, context.agent_profile_id
+                    "target does not match the admitted agent {}",
+                    context.agent_profile_id
                 ))
                 .await;
         }
@@ -320,33 +392,88 @@ impl SubagentService {
             ),
             None => (parent_session_id.clone(), 1, context.grant_limits),
         };
-        let profile_id = match ProfileId::try_new(args.agent.clone()) {
-            Ok(profile_id) => profile_id,
-            Err(error) => {
+        let delegate = &context.agent_profile_id;
+        let existing = args.child_session_id.is_some();
+        let child_session_id = match args.child_session_id.as_ref() {
+            Some(id) => SessionId::try_new(id.clone())
+                .map_err(|e| AgentApiError::invalid_request(e.to_string()))?,
+            None => child_session_id(&start.execution_id),
+        };
+        let prior = self
+            .sessions
+            .load_session(&child_session_id)
+            .await
+            .map_err(api_projection::map_session_store_error)?;
+        let engine = if context.external.is_some() {
+            SessionEngine::External
+        } else {
+            SessionEngine::Core
+        };
+        if let Some(prior) = &prior {
+            let matches = prior.engine == engine
+                && prior.origin.as_ref().is_some_and(|origin| {
+                    origin.parent_session_id == parent_session_id
+                        && (existing || origin.invocation_id == invocation.invocation_id.as_str())
+                        && match (&origin.agent, &context.external) {
+                            (SubagentOriginAgent::Profile { profile_id, .. }, None) => {
+                                profile_id == delegate
+                            }
+                            (SubagentOriginAgent::External { external }, Some(requested)) => {
+                                external == requested
+                            }
+                            _ => false,
+                        }
+                });
+            if !matches {
                 return self
-                    .rejected(format!(
-                        "invalid agent profile id {:?}: {error}",
-                        args.agent
-                    ))
+                    .rejected(
+                        "child binding differs from the parent's current delegate grant".to_owned(),
+                    )
                     .await;
             }
-        };
-        let profile = match self.runtime.read_profile(profile_id.clone()).await {
-            Ok(profile) => profile,
-            Err(error) if is_not_found(&error) => {
-                return self
-                    .rejected(format!("agent profile does not exist: {profile_id}"))
-                    .await;
+        } else if existing {
+            return self
+                .rejected("child is not an owned delegate".to_owned())
+                .await;
+        }
+        // A retry can arrive after its child was opened and the source profile
+        // edited or deleted. The existing session already has its configuration.
+        let open_child = !existing && prior.as_ref().is_none_or(|record| record.head.is_none());
+        let profile = if open_child && context.external.is_none() {
+            let id = match ProfileId::try_new(delegate.clone()) {
+                Ok(id) => id,
+                Err(error) => {
+                    return self
+                        .rejected(format!("invalid profile id {delegate}: {error}"))
+                        .await;
+                }
+            };
+            match self.runtime.read_profile(id).await {
+                Ok(profile) => Some(profile),
+                Err(error) if is_not_found(&error) => {
+                    return self
+                        .rejected(format!("agent profile does not exist: {delegate}"))
+                        .await;
+                }
+                Err(error) => return Err(error),
             }
-            Err(error) => return Err(error),
+        } else {
+            None
         };
-        let child_session_id = child_session_id(&start.execution_id);
-        let display_name = args.label.clone().or_else(|| {
-            profile
-                .display_name
-                .clone()
-                .or_else(|| Some(profile_id.as_str().to_owned()))
-        });
+        let pin = if let Some(external) = &context.external {
+            SubagentOriginAgent::External {
+                external: external.clone(),
+            }
+        } else if let Some(profile) = &profile {
+            SubagentOriginAgent::Profile {
+                profile_id: delegate.clone(),
+                profile_revision: profile.revision,
+            }
+        } else if let Some(stored) = prior.and_then(|record| record.origin) {
+            stored.agent
+        } else {
+            return Err(AgentApiError::internal("missing child profile pin"));
+        };
         let origin = SessionOrigin {
             kind: SessionOriginKind::Subagent,
             parent_session_id: parent_session_id.clone(),
@@ -354,46 +481,56 @@ impl SubagentService {
             root_session_id,
             depth,
             invocation_id: invocation.invocation_id.as_str().to_owned(),
-            profile_id: profile_id.as_str().to_owned(),
-            profile_revision: profile.revision,
+            agent: pin,
             limits,
         };
+        let create = CreateSession {
+            session_id: child_session_id.clone(),
+            display_name: args
+                .label
+                .clone()
+                .or_else(|| profile.as_ref().and_then(|p| p.display_name.clone()))
+                .or_else(|| Some(delegate.clone())),
+            metadata: parent.metadata.clone(),
+            origin: Some(origin.clone()),
+            delete_after_close_ms: None,
+            created_at_ms: now_ms,
+        };
+        let submission_id = temporal_workflow::subagent_submission_id(&start.execution_id);
         match self
             .sessions
-            .create_session(CreateSession {
-                session_id: child_session_id.clone(),
-                display_name,
-                // Copied once at spawn so a filter on the parent's campaign
-                // catches its descendants; later puts do not propagate.
-                metadata: parent.metadata.clone(),
-                origin: Some(origin.clone()),
-                delete_after_close_ms: None,
-                created_at_ms: now_ms,
-            })
+            .reserve_subagent_assignment(
+                &start.execution_id,
+                &submission_id,
+                create,
+                engine,
+                existing,
+            )
             .await
         {
-            Ok(_) => {}
-            Err(SessionStoreError::SessionAlreadyExists { .. }) => {
-                // Retry of this execution: the row is ours iff it names this
-                // invocation; anything else is an identity collision.
-                let existing = self
-                    .sessions
-                    .load_session(&child_session_id)
-                    .await
-                    .map_err(api_projection::map_session_store_error)?;
-                let ours = existing.as_ref().is_some_and(|record| {
-                    record
-                        .origin
-                        .as_ref()
-                        .is_some_and(|existing| existing.invocation_id == origin.invocation_id)
-                });
-                if !ours {
+            Ok(record) => {
+                if !record.origin.as_ref().is_some_and(|stored| {
+                    stored.parent_session_id == parent_session_id
+                        && stored.agent == origin.agent
+                        && record.engine == engine
+                }) {
                     return self
-                        .rejected(format!(
-                            "subagent child session id collides with an unrelated session: {child_session_id}"
-                        ))
+                        .rejected(
+                            "child binding differs from the parent's current delegate grant"
+                                .to_owned(),
+                        )
                         .await;
                 }
+                if existing && record.head.is_none() {
+                    return Err(AgentApiError::operation_pending(
+                        "child session is still opening",
+                    ));
+                }
+            }
+            Err(SessionStoreError::SubagentAssignmentConflict { .. }) => {
+                return self
+                    .rejected(format!("assignment cannot target child {child_session_id}"))
+                    .await;
             }
             // A full tree refuses and tells the model what to do. Queueing could
             // deadlock a child waiting for a slot its own parent holds.
@@ -421,32 +558,46 @@ impl SubagentService {
         // applied (a missing binding, ...) is a rejected delegation the
         // parent must see, not an activity retry: a retried start finds the
         // child workflow already running and would skip the profile.
-        if let Err(error) = self
-            .runtime
-            .start_session(
-                &child_session_id,
-                ProfileSource::Inline {
-                    profile: Box::new(InlineAgentProfile {
-                        display_name: profile.display_name.clone(),
-                        description: profile.description.clone(),
-                        document: resolve_inherited_environment(
-                            profile.document.clone(),
-                            context.parent_active_environment_id.as_deref(),
-                        ),
-                    }),
-                },
-            )
-            .await
-        {
+        let opened = if !open_child {
+            Ok(())
+        } else if let Some(target) = &context.external {
+            self.runtime
+                .start_external_session(
+                    &child_session_id,
+                    target,
+                    context.external_working_directory.as_deref(),
+                )
+                .await
+        } else if let Some(profile) = profile {
+            self.runtime
+                .start_session(
+                    &child_session_id,
+                    ProfileSource::Inline {
+                        profile: Box::new(InlineAgentProfile {
+                            display_name: profile.display_name,
+                            description: profile.description,
+                            document: resolve_inherited_environment(
+                                profile.document,
+                                context.parent_active_environment_id.as_deref(),
+                            ),
+                        }),
+                    },
+                )
+                .await
+        } else {
+            return Err(AgentApiError::internal(
+                "new core child is missing its profile",
+            ));
+        };
+        if let Err(error) = opened {
             if is_caller_error(&error) {
                 self.close_best_effort(child_session_id.as_str()).await;
                 return self
-                    .rejected(format!("agent {profile_id} could not be started: {error}"))
+                    .rejected(format!("agent {delegate} could not be started: {error}"))
                     .await;
             }
             return Err(error);
         }
-        let submission_id = temporal_workflow::subagent_submission_id(&start.execution_id);
         // A brief the child refuses, such as one over its model's window, is the
         // same rejected delegation: no retry changes the answer.
         let run_id = match self
@@ -471,19 +622,36 @@ impl SubagentService {
         {
             Ok(run_id) => run_id,
             Err(error) if is_caller_error(&error) => {
-                self.close_best_effort(child_session_id.as_str()).await;
                 return self
-                    .rejected(format!("agent {profile_id} could not be started: {error}"))
+                    .rejected(format!("agent {delegate} could not be started: {error}"))
                     .await;
             }
             Err(error) => return Err(error),
         };
+        if self
+            .sessions
+            .subagent_assignment_child(&start.execution_id)
+            .await
+            .map_err(api_projection::map_session_store_error)?
+            .is_none()
+        {
+            // Cancellation can win after reservation but before start_run returns.
+            self.runtime
+                .cancel_submission(
+                    &child_session_id,
+                    &temporal_workflow::subagent_submission_id(&start.execution_id),
+                )
+                .await?;
+            return self
+                .rejected("assignment ended during run admission".to_owned())
+                .await;
+        }
         let run_id = parse_api_run_id(&run_id)?;
         Ok(SubagentPrepareActivityResult::Prepared {
             child: SubagentChildRef {
                 session_id: child_session_id.as_str().to_owned(),
                 run_id,
-                agent_profile_id: profile_id.as_str().to_owned(),
+                agent_profile_id: delegate.clone(),
             },
             run_timeout_ms: limits.run_timeout_ms,
             wait: self.wait,
@@ -558,8 +726,7 @@ impl SubagentService {
         Ok(linked_attachments(text, available))
     }
 
-    /// Step C: the envelope the parent sees, then the child is closed. A failed
-    /// close does not lose the answer already built.
+    /// Resolve the assignment's reply.
     pub async fn resolve(
         &self,
         child: SubagentChildRef,
@@ -652,7 +819,6 @@ impl SubagentService {
         )
         .await
         .map_err(|error| AgentApiError::internal(error.to_string()))?;
-        self.close_best_effort(&child.session_id).await;
         Ok(match status {
             SubagentResultStatus::Completed => PromiseResolution::Resolved {
                 payload_ref: Some(payload_ref),
@@ -663,6 +829,57 @@ impl SubagentService {
                 error_ref: Some(payload_ref),
             },
         })
+    }
+
+    pub async fn finish_assignment(
+        &self,
+        execution_id: &str,
+        parent_session_id: &SessionId,
+        cancel: bool,
+    ) -> Result<(), AgentApiError> {
+        let child = self
+            .sessions
+            .release_subagent_assignment(execution_id, parent_session_id)
+            .await
+            .map_err(api_projection::map_session_store_error)?;
+        if cancel && let Some(child) = child {
+            // A fresh prepare can fail before the workflow opens. Retire only
+            // that reservation; a follow-up never owns the child's lifecycle.
+            let Some(record) = self
+                .sessions
+                .load_session(&child)
+                .await
+                .map_err(api_projection::map_session_store_error)?
+            else {
+                return Ok(());
+            };
+            if child == child_session_id(execution_id) && record.head.is_none() {
+                return self.close(child.as_str()).await;
+            }
+            let cancelled = self
+                .runtime
+                .cancel_submission(
+                    &child,
+                    &temporal_workflow::subagent_submission_id(execution_id),
+                )
+                .await;
+            if let Err(error) = cancelled {
+                if matches!(
+                    error.kind,
+                    api::AgentApiErrorKind::NotFound | api::AgentApiErrorKind::Forbidden
+                ) && self
+                    .sessions
+                    .load_session(&child)
+                    .await
+                    .map_err(api_projection::map_session_store_error)?
+                    .is_none()
+                {
+                    return Ok(());
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     /// Ask whether the child's session workflow is still there to finish its run.
@@ -679,31 +896,12 @@ impl SubagentService {
         })
     }
 
-    /// Force-close the child; an already-closed or missing child is fine. A child
-    /// that never opened has no log to close, and force close discards its row, but
-    /// only once its execution has stopped: an execution still waiting for a worker
-    /// would otherwise create the row again, with no origin and nobody to close it.
-    pub async fn close(&self, session_id: &str) -> Result<(), AgentApiError> {
+    /// Retire the child. Force close may discard a reservation that never
+    /// opened. Its bootstrap can only append to an existing delegated row.
+    async fn close(&self, session_id: &str) -> Result<(), AgentApiError> {
         let session_id = SessionId::try_new(session_id.to_owned())
             .map_err(|error| AgentApiError::internal(format!("invalid child id: {error}")))?;
-        match self.runtime.close_session(&session_id, true).await {
-            Ok(()) => Ok(()),
-            Err(error) if is_not_found(&error) || is_already_closed(&error) => Ok(()),
-            // Delegated authority is refused for a row that is gone, as well as
-            // for one this execution may not touch.
-            Err(error) if matches!(error.kind, api::AgentApiErrorKind::Forbidden) => {
-                match self
-                    .sessions
-                    .load_session(&session_id)
-                    .await
-                    .map_err(api_projection::map_session_store_error)?
-                {
-                    Some(_) => Err(error),
-                    None => Ok(()),
-                }
-            }
-            Err(error) => Err(error),
-        }
+        close_child(self.sessions.as_ref(), self.runtime.as_ref(), &session_id).await
     }
 
     /// For a path whose own answer matters more than the cleanup. What stays open
@@ -757,6 +955,80 @@ impl SubagentService {
         };
         Ok(truncate_utf8(text, MAX_SUBAGENT_OUTPUT_BYTES))
     }
+}
+
+/// Force-close a child and, through the same close path as a parent's
+/// close, its own descendants. A child that is already gone or closed is
+/// closed.
+async fn close_child(
+    sessions: &dyn SessionStore,
+    runtime: &dyn SubagentChildRuntime,
+    session_id: &SessionId,
+) -> Result<(), AgentApiError> {
+    match runtime.close_session(session_id, true).await {
+        Ok(()) => Ok(()),
+        Err(error) if is_not_found(&error) || is_already_closed(&error) => Ok(()),
+        // Delegated authority is refused for a row that is gone, as well as
+        // for one this caller may not touch.
+        Err(error) if matches!(error.kind, api::AgentApiErrorKind::Forbidden) => {
+            match sessions
+                .load_session(session_id)
+                .await
+                .map_err(api_projection::map_session_store_error)?
+            {
+                Some(_) => Err(error),
+                None => Ok(()),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// What a parent's request to close one of its children came to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnedChildClose {
+    Closed,
+    /// The session is missing or is not a direct child of the caller.
+    NotOwnedChild,
+    /// An assignment on the child still holds its slot; closing would end
+    /// work the parent is still waiting for.
+    AssignmentOutstanding,
+}
+
+/// Close a direct child the parent no longer needs. The same ownership test
+/// as a follow-up assignment applies, except that an already closed child is
+/// closed again, which finishes a sweep of its descendants an earlier close
+/// left incomplete.
+pub async fn close_owned_child(
+    sessions: &dyn SessionStore,
+    runtime: &dyn SubagentChildRuntime,
+    parent_session_id: &SessionId,
+    child_session_id: &SessionId,
+) -> Result<OwnedChildClose, AgentApiError> {
+    let Some(child) = sessions
+        .load_session(child_session_id)
+        .await
+        .map_err(api_projection::map_session_store_error)?
+        .filter(|child| {
+            child
+                .origin
+                .as_ref()
+                .is_some_and(|origin| &origin.parent_session_id == parent_session_id)
+        })
+    else {
+        return Ok(OwnedChildClose::NotOwnedChild);
+    };
+    // A closed child's leftover slot no longer counts, so it never blocks.
+    if child.lifecycle_status != harness::storage::SessionLifecycleStatus::Closed
+        && sessions
+            .child_has_active_assignment(child_session_id)
+            .await
+            .map_err(api_projection::map_session_store_error)?
+    {
+        return Ok(OwnedChildClose::AssignmentOutstanding);
+    }
+    close_child(sessions, runtime, child_session_id).await?;
+    Ok(OwnedChildClose::Closed)
 }
 
 /// Generic `await` argument evaluation shared by the session tool runtime.
@@ -818,6 +1090,7 @@ fn is_caller_error(error: &AgentApiError) -> bool {
             | api::AgentApiErrorKind::Rejected
             | api::AgentApiErrorKind::Conflict
             | api::AgentApiErrorKind::Forbidden
+            | api::AgentApiErrorKind::SessionCapabilityUnavailable
             | api::AgentApiErrorKind::ModelDefaultUnset
             | api::AgentApiErrorKind::SessionExecutionStopped
     )
@@ -881,8 +1154,8 @@ mod tests {
         PromiseId, RunId, SessionId, SubagentLimits, ToolBatchId, ToolCallId, TurnId,
         WorkflowToolId, WorkflowToolInvocation, WorkflowToolInvocationId,
         storage::{
-            AppendSessionEvents, InMemoryBlobStore, InMemorySessionStore, SessionLifecycleStatus,
-            SessionOrigin, SessionOriginKind, SessionStore,
+            AppendSessionEvents, InMemoryBlobStore, InMemorySessionStore, SessionOrigin,
+            SessionOriginKind, SessionStore,
         },
     };
     use temporal_workflow::{SubagentChildRef, SubagentTerminal};
@@ -909,6 +1182,7 @@ mod tests {
         start_session_error: Mutex<Option<AgentApiError>>,
         start_run_error: Mutex<Option<AgentApiError>>,
         close_error: Mutex<Option<AgentApiError>>,
+        cancelled: Mutex<Vec<(SessionId, SubmissionId)>>,
         liveness_error: Mutex<Option<AgentApiError>>,
         stopped_reason: Mutex<Option<String>>,
         started_sessions: Mutex<Vec<(String, ProfileSource)>>,
@@ -944,6 +1218,15 @@ mod tests {
 
     #[async_trait]
     impl SubagentChildRuntime for FakeChildRuntime {
+        async fn send_message(
+            &self,
+            _request: &harness::ToolInvocationCallRequest,
+            _to: &str,
+            _text: &str,
+        ) -> Result<tools::agent_message::AgentMessageOutput, AgentApiError> {
+            panic!("assignment service does not deliver passive messages")
+        }
+
         async fn read_profile(&self, profile_id: ProfileId) -> Result<AgentProfile, AgentApiError> {
             self.profiles
                 .lock()
@@ -968,6 +1251,46 @@ mod tests {
             Ok(())
         }
 
+        async fn start_external_session(
+            &self,
+            session_id: &SessionId,
+            target: &harness::SubagentExternalConfig,
+            working_directory: Option<&str>,
+        ) -> Result<(), AgentApiError> {
+            if let Some(error) = self.start_session_error.lock().unwrap().clone() {
+                return Err(error);
+            }
+            let sessions = self.sessions.lock().unwrap().clone().unwrap();
+            sessions
+                .append(AppendSessionEvents {
+                    session_id: session_id.clone(),
+                    expected_head: None,
+                    events: vec![
+                        harness::external::ExternalEvent::Opened {
+                            environment_id: target.environment_id.clone(),
+                            agent_id: target.agent_id.clone(),
+                            cwd: working_directory.map(str::to_owned),
+                            driver: "acp".to_owned(),
+                        }
+                        .uncommitted(100)
+                        .unwrap(),
+                    ],
+                })
+                .await
+                .unwrap();
+            Ok(())
+        }
+        async fn cancel_submission(
+            &self,
+            session_id: &SessionId,
+            submission: &SubmissionId,
+        ) -> Result<(), AgentApiError> {
+            self.cancelled
+                .lock()
+                .unwrap()
+                .push((session_id.clone(), submission.clone()));
+            Ok(())
+        }
         async fn start_run(
             &self,
             session_id: &SessionId,
@@ -1080,7 +1403,9 @@ mod tests {
         let arguments_ref = blobs
             .put_bytes(
                 serde_json::to_vec(&AgentCallArgs {
-                    agent: agent.to_owned(),
+                    agent: Some(agent.to_owned()),
+                    environment_agent: None,
+                    child_session_id: None,
                     input: "review the change".to_owned(),
                     label: Some("reviewer: change".to_owned()),
                 })
@@ -1090,7 +1415,7 @@ mod tests {
             .expect("put arguments");
         let context_ref = blobs
             .put_bytes(
-                serde_json::to_vec(&SubagentExecutionContextV1::new(
+                serde_json::to_vec(&SubagentExecutionContext::new(
                     parent.to_owned(),
                     3,
                     admitted_agent.to_owned(),
@@ -1342,8 +1667,13 @@ mod tests {
         assert_eq!(origin.root_session_id.as_str(), "parent");
         assert_eq!(origin.parent_run_id, 3);
         assert_eq!(origin.depth, 1);
-        assert_eq!(origin.profile_id, "reviewer");
-        assert_eq!(origin.profile_revision, 4);
+        assert_eq!(
+            origin.agent,
+            SubagentOriginAgent::Profile {
+                profile_id: "reviewer".into(),
+                profile_revision: 4
+            }
+        );
         assert_eq!(origin.limits, limits);
         assert_eq!(
             origin.invocation_id,
@@ -1377,6 +1707,173 @@ mod tests {
             "the child's terminal must be addressed to the execution with the reply promise as token"
         );
         assert!(h.runtime.closed.lock().unwrap().is_empty());
+    }
+
+    /// Construct the pinned execution context that tool admission supplies for
+    /// a later assignment, with a fresh run and reply correlation.
+    async fn reusable_start(
+        h: &Harness,
+        execution: &str,
+        child: Option<&str>,
+        external_agent: Option<(&str, &str)>,
+    ) -> WorkflowToolStartArgs {
+        let mut start = start_args(
+            &h.blobs,
+            execution,
+            "parent",
+            "reviewer",
+            "reviewer",
+            SubagentLimits::default(),
+        )
+        .await;
+        let context_ref = start.invocation.execution_context_ref.as_ref().unwrap();
+        let mut context: SubagentExecutionContext = h.service.read_json(context_ref).await.unwrap();
+        context.external =
+            external_agent.map(
+                |(environment_id, agent_id)| harness::SubagentExternalConfig {
+                    environment_id: environment_id.to_owned(),
+                    agent_id: agent_id.to_owned(),
+                },
+            );
+        if let Some(external) = &context.external {
+            context.agent_profile_id.clone_from(&external.agent_id);
+        }
+        let mut args: AgentCallArgs = h
+            .service
+            .read_json(&start.invocation.arguments_ref)
+            .await
+            .unwrap();
+        if let Some(id) = child {
+            start.invocation.run_id = RunId::new(4);
+            context.parent_run_id = 4;
+            context.child_session_id = Some(id.to_owned());
+            args.agent = None;
+            args.child_session_id = Some(id.to_owned());
+            args.input = "recheck the fix".into();
+            args.label = None;
+        } else if let Some(external) = &context.external {
+            args.agent = None;
+            args.environment_agent = Some(external.clone());
+        }
+        start.invocation.arguments_ref = h
+            .blobs
+            .put_bytes(serde_json::to_vec(&args).unwrap())
+            .await
+            .unwrap();
+        start.invocation.execution_context_ref = Some(
+            h.blobs
+                .put_bytes(serde_json::to_vec(&context).unwrap())
+                .await
+                .unwrap(),
+        );
+        start
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_later_assignment_reuses_the_child_and_cancels_only_its_submission() {
+        let h = harness(FakeChildRuntime::with_profile("reviewer", 1)).await;
+        let start = reusable_start(&h, "wte:a", None, None).await;
+        let (first, _) = prepared(h.service.prepare(start, 100).await.unwrap());
+        append_lifecycle(&h.sessions, &first.session_id, vec![opened_event()]).await;
+        h.service
+            .resolve(
+                first.clone(),
+                SubagentTerminal::Run {
+                    status: RunStatus::Completed,
+                    output: None,
+                    failure_message_ref: None,
+                },
+            )
+            .await
+            .unwrap();
+        let parent = SessionId::new("parent");
+        h.service
+            .finish_assignment("wte:a", &parent, false)
+            .await
+            .unwrap();
+
+        let next = reusable_start(&h, "wte:b", Some(&first.session_id), None).await;
+        let (second, _) = prepared(h.service.prepare(next, 200).await.unwrap());
+        assert_eq!(first.session_id, second.session_id);
+        assert_eq!(h.runtime.started_sessions.lock().unwrap().len(), 1);
+        let runs = h.runtime.started_runs.lock().unwrap().clone();
+        assert_eq!(runs.len(), 2);
+        assert_ne!(runs[0].2, runs[1].2);
+        assert_ne!(runs[0].3, runs[1].3);
+        h.service
+            .finish_assignment("wte:b", &parent, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            *h.runtime.cancelled.lock().unwrap(),
+            [(SessionId::new(second.session_id), runs[1].2.clone())]
+        );
+        assert!(h.runtime.closed.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_retry_after_native_open_uses_the_pinned_session_and_submission() {
+        let h = harness(FakeChildRuntime::with_profile("reviewer", 1)).await;
+        let start = reusable_start(&h, "wte:a", None, None).await;
+        let (first, _) = prepared(h.service.prepare(start.clone(), 100).await.unwrap());
+        append_lifecycle(&h.sessions, &first.session_id, vec![opened_event()]).await;
+        h.runtime.profiles.lock().unwrap().clear();
+        let (retried, _) = prepared(h.service.prepare(start, 101).await.unwrap());
+        assert_eq!(first, retried);
+        assert_eq!(h.runtime.started_sessions.lock().unwrap().len(), 1);
+        let runs = h.runtime.started_runs.lock().unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0], runs[1]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_external_followup_requires_the_original_agent_binding() {
+        let h = harness(Arc::new(FakeChildRuntime::default())).await;
+        let start = reusable_start(&h, "wte:a", None, Some(("local", "codex"))).await;
+        let (child, _) = prepared(h.service.prepare(start, 100).await.unwrap());
+        let first = reusable_start(
+            &h,
+            "wte:b",
+            Some(&child.session_id),
+            Some(("local", "codex")),
+        )
+        .await;
+        let (resumed, _) = prepared(h.service.prepare(first, 200).await.unwrap());
+        assert_eq!(resumed.session_id, child.session_id);
+        for binding in [("local", "claude"), ("other", "codex")] {
+            let remapped =
+                reusable_start(&h, "wte:c", Some(&child.session_id), Some(binding)).await;
+            assert!(matches!(
+                h.service.prepare(remapped, 300).await.unwrap(),
+                SubagentPrepareActivityResult::Rejected { .. }
+            ));
+        }
+        assert_eq!(h.runtime.started_runs.lock().unwrap().len(), 2);
+        assert!(h.runtime.closed.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_external_open_discards_its_reservation_and_fences_late_prepare() {
+        let h = harness(Arc::new(FakeChildRuntime::default())).await;
+        *h.runtime.start_session_error.lock().unwrap() =
+            Some(AgentApiError::internal("transport unavailable"));
+        let start = reusable_start(&h, "wte:a", None, Some(("local", "codex"))).await;
+        assert!(h.service.prepare(start.clone(), 100).await.is_err());
+        h.service
+            .finish_assignment("wte:a", &SessionId::new("parent"), true)
+            .await
+            .unwrap();
+        assert!(
+            h.sessions
+                .load_session(&child_session_id("wte:a"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            h.service.prepare(start, 120).await.unwrap(),
+            SubagentPrepareActivityResult::Rejected { .. }
+        ));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1538,8 +2035,10 @@ mod tests {
                     root_session_id: SessionId::new("root"),
                     depth: 1,
                     invocation_id: format!("wti:sha256:{}", "c".repeat(64)),
-                    profile_id: "planner".to_owned(),
-                    profile_revision: 1,
+                    agent: harness::storage::SubagentOriginAgent::Profile {
+                        profile_id: "planner".to_owned(),
+                        profile_revision: 1,
+                    },
                     limits: parent_limits,
                 }),
                 delete_after_close_ms: None,
@@ -1648,7 +2147,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn prepare_turns_a_refused_brief_into_a_rejection_and_closes_the_child() {
+    async fn prepare_turns_a_refused_brief_into_a_rejection_and_keeps_the_child() {
         let runtime = FakeChildRuntime::with_profile("reviewer", 1);
         *runtime.start_run_error.lock().unwrap() = Some(AgentApiError::invalid_request(
             "a text input of about 64000 tokens cannot fit this model's window of 32000 tokens",
@@ -1667,13 +2166,13 @@ mod tests {
         let result = h.service.prepare(start, 100).await.expect("prepare");
         let message = rejection_message(&h.blobs, result).await;
         assert!(message.contains("window of 32000 tokens"), "{message}");
-        assert_eq!(
+        assert!(h.runtime.closed.lock().unwrap().is_empty());
+        assert!(
             h.sessions
                 .load_session(&child_session_id("wte:a"))
                 .await
-                .unwrap(),
-            None,
-            "the child no run will ever use holds no delegation slot"
+                .unwrap()
+                .is_some()
         );
     }
 
@@ -1800,7 +2299,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn resolve_maps_a_completed_run_to_a_resolved_envelope_and_closes_the_child() {
+    async fn resolve_maps_a_completed_run_to_a_resolved_envelope() {
         let runtime = Arc::new(FakeChildRuntime::default());
         let h = harness(runtime).await;
         let output = h
@@ -1829,10 +2328,7 @@ mod tests {
         assert_eq!(envelope.run_id.as_deref(), Some("run_5"));
         assert_eq!(envelope.output.as_deref(), Some("looks good"));
         assert_eq!(envelope.error, None);
-        assert_eq!(
-            h.runtime.closed.lock().unwrap().clone(),
-            vec![("agent_child".to_owned(), true)]
-        );
+        assert!(h.runtime.closed.lock().unwrap().is_empty());
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2154,11 +2650,7 @@ mod tests {
                 .contains("deadline")
         );
         assert_eq!(envelope.output, None);
-        assert_eq!(
-            h.runtime.closed.lock().unwrap().len(),
-            4,
-            "every terminal closes the child"
-        );
+        assert!(h.runtime.closed.lock().unwrap().is_empty());
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2210,28 +2702,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn resolve_keeps_the_built_answer_when_the_close_fails() {
-        let runtime = FakeChildRuntime::with_profile("reviewer", 1);
-        *runtime.close_error.lock().unwrap() = Some(AgentApiError::internal("store down"));
-        let h = harness(runtime).await;
-        let child = SubagentChildRef {
-            session_id: "agent_child".to_owned(),
-            run_id: 1,
-            agent_profile_id: "reviewer".to_owned(),
-        };
-        let resolution = h
-            .service
-            .resolve(child, SubagentTerminal::Deadline)
-            .await
-            .expect("the close is best effort");
-        assert!(matches!(
-            resolution,
-            PromiseResolution::Failed { error_ref: Some(_) }
-        ));
-        assert_eq!(h.runtime.closed.lock().unwrap().len(), 1);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
     async fn prepare_rejects_a_child_id_held_by_an_unrelated_session() {
         let runtime = FakeChildRuntime::with_profile("reviewer", 1);
         let h = harness(runtime).await;
@@ -2257,7 +2727,7 @@ mod tests {
         .await;
         let result = h.service.prepare(start, 100).await.expect("prepare");
         let message = rejection_message(&h.blobs, result).await;
-        assert!(message.contains("collides"), "{message}");
+        assert!(message.contains("child binding differs"), "{message}");
         assert!(
             h.sessions
                 .load_session(&child_session_id("wte:a"))
@@ -2283,6 +2753,81 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn a_parent_closes_only_its_own_idle_children() {
+        let h = harness(FakeChildRuntime::with_profile("reviewer", 1)).await;
+        let start = reusable_start(&h, "wte:a", None, None).await;
+        let (child, _) = prepared(h.service.prepare(start, 100).await.unwrap());
+        append_lifecycle(&h.sessions, &child.session_id, vec![opened_event()]).await;
+        let parent = SessionId::new("parent");
+        let child_id = SessionId::new(child.session_id.clone());
+        let close = |caller: &SessionId, target: &SessionId| {
+            let (caller, target) = (caller.clone(), target.clone());
+            let (sessions, runtime) = (h.sessions.clone(), h.runtime.clone());
+            async move {
+                close_owned_child(sessions.as_ref(), runtime.as_ref(), &caller, &target)
+                    .await
+                    .expect("close outcome")
+            }
+        };
+
+        assert_eq!(
+            close(&parent, &child_id).await,
+            OwnedChildClose::AssignmentOutstanding
+        );
+        assert_eq!(
+            close(&child_id, &parent).await,
+            OwnedChildClose::NotOwnedChild,
+            "a child cannot close its parent"
+        );
+        assert_eq!(
+            close(&parent, &SessionId::new("agent_missing")).await,
+            OwnedChildClose::NotOwnedChild
+        );
+        assert!(h.runtime.closed.lock().unwrap().is_empty());
+
+        h.service
+            .finish_assignment("wte:a", &parent, false)
+            .await
+            .unwrap();
+        assert_eq!(close(&parent, &child_id).await, OwnedChildClose::Closed);
+        assert_eq!(
+            *h.runtime.closed.lock().unwrap(),
+            [(child.session_id.clone(), true)],
+            "the parent's close path force-closes the child and its descendants"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn closing_an_already_closed_child_succeeds_despite_a_leftover_slot() {
+        let h = harness(FakeChildRuntime::with_profile("reviewer", 1)).await;
+        let start = reusable_start(&h, "wte:a", None, None).await;
+        let (child, _) = prepared(h.service.prepare(start, 100).await.unwrap());
+        // The execution was terminated with its workflow and never released.
+        append_lifecycle(
+            &h.sessions,
+            &child.session_id,
+            vec![
+                opened_event(),
+                harness::CoreAgentEvent::Lifecycle(harness::CoreAgentLifecycleEvent::Closed),
+            ],
+        )
+        .await;
+        *h.runtime.close_error.lock().unwrap() =
+            Some(AgentApiError::rejected("session is already closed"));
+        assert_eq!(
+            close_owned_child(
+                h.sessions.as_ref(),
+                h.runtime.as_ref(),
+                &SessionId::new("parent"),
+                &SessionId::new(child.session_id.clone()),
+            )
+            .await
+            .expect("close outcome"),
+            OwnedChildClose::Closed
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn child_session_ids_are_stable_and_distinct_per_execution() {
         assert_eq!(child_session_id("wte:a"), child_session_id("wte:a"));
         assert_ne!(child_session_id("wte:a"), child_session_id("wte:b"));
@@ -2293,10 +2838,8 @@ mod tests {
         );
     }
 
-    /// The in-memory store counts a closed child as no longer open; the
-    /// service's reservation goes through the same store rule.
     #[tokio::test(flavor = "current_thread")]
-    async fn prepare_reserves_a_concurrency_slot_freed_by_a_closed_child() {
+    async fn finishing_an_assignment_frees_a_slot_while_its_child_stays_open() {
         let runtime = FakeChildRuntime::with_profile("reviewer", 1);
         let h = harness(runtime).await;
         let limits = SubagentLimits {
@@ -2316,30 +2859,16 @@ mod tests {
         .await;
         assert!(message.contains("maxConcurrent"), "{message}");
 
-        // Close the first child in the store (the fake runtime does not).
-        let closed = harness::CoreAgentCodec
-            .encode_uncommitted(&harness::UncommittedCoreAgentEvent {
-                observed_at_ms: 150,
-                joins: harness::CoreAgentJoins::default(),
-                event: harness::CoreAgentEvent::Lifecycle(harness::CoreAgentLifecycleEvent::Closed),
-            })
-            .expect("encode close");
-        h.sessions
-            .append(AppendSessionEvents {
-                session_id: SessionId::new(&child.session_id),
-                expected_head: None,
-                events: vec![closed],
-            })
+        h.service
+            .finish_assignment("wte:a", &SessionId::new("parent"), false)
             .await
-            .expect("close child");
-        assert_eq!(
+            .expect("release assignment");
+        assert!(
             h.sessions
-                .load_session(&SessionId::new(&child.session_id))
+                .load_session(&SessionId::new(child.session_id))
                 .await
-                .expect("load")
-                .expect("child")
-                .lifecycle_status,
-            SessionLifecycleStatus::Closed
+                .unwrap()
+                .is_some()
         );
         assert!(matches!(
             h.service.prepare(second, 102).await.expect("third prepare"),

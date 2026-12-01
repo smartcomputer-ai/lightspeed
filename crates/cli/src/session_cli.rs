@@ -28,7 +28,7 @@ enum SessionCommand {
     Read(crate::session_resources::ReadArgs),
     /// Read or replace session configuration.
     Config(crate::session_resources::ConfigArgs),
-    /// Start a session, optionally from a named profile and with metadata.
+    /// Start a session with a profile or an agent advertised by an environment.
     Start(StartArgs),
     /// List sessions, newest activity first, optionally filtered by metadata.
     List(ListArgs),
@@ -91,11 +91,41 @@ struct StartArgs {
     #[arg(long)]
     profile: Option<String>,
     #[command(flatten)]
+    launch: AgentLaunchArgs,
+    #[command(flatten)]
     metadata: MetadataPairs,
     /// Soft-delete this retention tree after the root closes (for example 30m,
     /// 24h, or 7d).
     #[arg(long = "delete-after", value_parser = parse_duration_ms)]
     delete_after_close_ms: Option<u64>,
+}
+
+#[derive(Args, Debug, Clone, Default)]
+pub(crate) struct AgentLaunchArgs {
+    /// Environment hosting the agent. List its agents with `lightspeed env agents <ENV>`.
+    #[arg(long = "env", value_name = "ENV", requires = "agent")]
+    environment_id: Option<String>,
+    /// ID of the installed agent advertised by the environment.
+    #[arg(
+        long,
+        value_name = "AGENT",
+        requires = "environment_id",
+        conflicts_with = "profile"
+    )]
+    agent: Option<String>,
+    /// Absolute working directory on the agent's environment. Defaults to the environment's cwd.
+    #[arg(long, requires = "agent", value_name = "PATH")]
+    cwd: Option<String>,
+}
+
+impl AgentLaunchArgs {
+    pub(crate) fn into_engine(self) -> Option<api::SessionEngineInput> {
+        Some(api::SessionEngineInput::External {
+            environment_id: self.environment_id?,
+            agent_id: self.agent?,
+            cwd: self.cwd,
+        })
+    }
 }
 
 #[derive(Args, Debug, Clone)]
@@ -265,6 +295,7 @@ async fn start(args: StartArgs) -> Result<()> {
         .map_err(|error| anyhow::anyhow!("invalid profile id: {error}"))?;
     let response = HttpAgentApi::from_active()
         .start_session(api::SessionStartParams {
+            engine: args.launch.into_engine(),
             session_id: args.session_id,
             display_name: args.display_name,
             metadata: args.metadata.map(),
@@ -835,6 +866,7 @@ mod tests {
     #[test]
     fn session_line_shows_metadata_or_dash() {
         let mut session = api::SessionSummaryView {
+            engine: api::SessionEngine::Core,
             revision: 0,
             details: Default::default(),
             id: "s1".to_owned(),

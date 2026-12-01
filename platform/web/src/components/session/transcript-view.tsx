@@ -1,6 +1,5 @@
 import { useContext, useId, useLayoutEffect, useRef, useState } from "react";
-import { ApprovalIcon, ApproveIcon, BotEventIcon, CancelIcon, InboxIcon, LoadingIcon, RejectIcon, ShowLessIcon, ShowMoreIcon, WarningIcon } from "@/icons";
-import type { PendingApprovalView } from "@lightspeed-ai/sdk";
+import { BotEventIcon, CancelIcon, InboxIcon, LoadingIcon, ShowLessIcon, ShowMoreIcon, WarningIcon } from "@/icons";
 import { Bubble, BubbleContent } from "@/components/ui/bubble";
 import { Button } from "@/components/ui/button";
 import { Marker, MarkerContent, MarkerIcon } from "@/components/ui/marker";
@@ -12,9 +11,11 @@ import { ReasoningTrace, ToolGroupTrace } from "@/components/session/tool-trace"
 import { TranscriptLinksContext } from "@/components/session/transcript-links";
 import { type TranscriptEntry, type TranscriptMedia } from "@/lib/sessions/transcript";
 import { MediaStrip } from "@/components/session/media";
+import { QuestionRow } from "@/components/session/interaction-cards";
 import { cn } from "@/lib/utils";
 import { TranscriptEntrance } from "./transcript-motion";
 import { ReplyCopyMenu } from "./reply-copy-menu";
+import { revealSlot, useTextReveal } from "./text-reveal";
 
 /// Full-width transcript rows without avatars. User inputs use muted bands;
 /// assistant output is plain rendered text, with compact tool and lifecycle markers.
@@ -31,25 +32,31 @@ export function TranscriptEntryView({
   copyable?: boolean;
 }) {
   switch (entry.kind) {
+    case "agent-note":
+      return <UserBand text={entry.text} senderSessionId={entry.senderSessionId} />;
     case "message":
-      return <TranscriptEntrance motionKey={entry.key} immediate={entry.local}>{entry.role === "user" ? (
-        <UserBand
-          text={entry.text}
-          origin={entry.origin}
-          steering={entry.steering === true}
-          media={entry.media}
-        />
+      return entry.role === "user" ? (
+        <TranscriptEntrance motionKey={entry.key} immediate={entry.local}>
+          <UserBand
+            text={entry.text}
+            origin={entry.origin}
+            steering={entry.steering === true}
+            media={entry.media}
+          />
+        </TranscriptEntrance>
       ) : (
         <AssistantMessage entry={entry} copyable={copyable} />
-      )}</TranscriptEntrance>;
+      );
     case "system":
       return <SystemChips entries={[entry]} />;
     case "reasoning":
-      return <ReasoningTrace text={entry.text} />;
+      return <Reasoning entry={entry} />;
     case "tool-group":
       return <ToolGroupTrace group={entry} loadFullText={loadFullText} />;
     case "run-summary":
       return <RunOutcomeLine summary={entry} showStatistics={showRunStatistics} />;
+    case "question":
+      return <QuestionRow entry={entry} />;
     case "marker":
       return entry.tone === "error" ? (
         <Marker className="text-destructive" role="alert">
@@ -67,36 +74,50 @@ export function TranscriptEntryView({
   }
 }
 
+/// Assistant text. While it streams it is written out at a steady pace with
+/// its newest words fading in, and the committed message that replaces a
+/// draft carries on from the same word without a second entrance.
 function AssistantMessage({ entry, copyable }: {
   entry: Extract<TranscriptEntry, { kind: "message" }>;
   copyable: boolean;
 }) {
   const contentRef = useRef<HTMLDivElement>(null);
+  const reveal = useTextReveal(entry.key, entry.text, revealSlot(entry.runId, "assistant"));
+  const written = reveal.text.length === entry.text.length;
   return (
-    <Message>
-      <MessageContent className={copyable ? "pr-12" : undefined}>
-        <Bubble variant="ghost" className="max-w-full">
-          <BubbleContent>
-            <div ref={contentRef}>
-              <MarkdownContent>{entry.text}</MarkdownContent>
-              {entry.citations?.length ? (
-                <div className="mt-3 flex flex-wrap gap-2 border-t pt-3 pb-1 text-xs text-muted-foreground">
-                  <span className="font-medium">Sources</span>{" "}
-                  {entry.citations.map((citation, index) => (
-                    <a key={`${citation.url}:${index}`} href={citation.url} target="_blank" rel="noreferrer"
-                      title={citation.citedText ?? undefined} className="text-primary underline underline-offset-4">
-                      {citation.title || citationHost(citation.url)}{" "}
-                    </a>
-                  ))}
-                </div>
-              ) : null}
-            </div>
-          </BubbleContent>
-        </Bubble>
-      </MessageContent>
-      {copyable && <ReplyCopyMenu contentRef={contentRef} text={entry.text} citations={entry.citations} />}
-    </Message>
+    <TranscriptEntrance motionKey={entry.key} immediate={entry.local || reveal.writing}>
+      <Message>
+        <MessageContent className={copyable ? "pr-12" : undefined}>
+          <Bubble variant="ghost" className="max-w-full">
+            <BubbleContent>
+              <div ref={contentRef}>
+                <MarkdownContent freshFrom={reveal.freshFrom}>{reveal.text}</MarkdownContent>
+                {written && entry.citations?.length ? (
+                  <div className="mt-3 flex flex-wrap gap-2 border-t pt-3 pb-1 text-xs text-muted-foreground">
+                    <span className="font-medium">Sources</span>{" "}
+                    {entry.citations.map((citation, index) => (
+                      <a key={`${citation.url}:${index}`} href={citation.url} target="_blank" rel="noreferrer"
+                        title={citation.citedText ?? undefined} className="text-primary underline underline-offset-4">
+                        {citation.title || citationHost(citation.url)}{" "}
+                      </a>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            </BubbleContent>
+          </Bubble>
+        </MessageContent>
+        {copyable && <ReplyCopyMenu contentRef={contentRef} text={entry.text} citations={entry.citations} />}
+      </Message>
+    </TranscriptEntrance>
   );
+}
+
+/// Thinking is written at the same pace as a reply, without the fade: it is
+/// secondary text, usually read through its one-line title.
+function Reasoning({ entry }: { entry: Extract<TranscriptEntry, { kind: "reasoning" }> }) {
+  const reveal = useTextReveal(entry.key, entry.text, revealSlot(entry.runId, "reasoning"));
+  return <ReasoningTrace text={reveal.text} title={entry.text} />;
 }
 
 /// Context entries that are not conversation: instructions and catalog
@@ -168,6 +189,7 @@ const COLLAPSED_TEXT_HEIGHT = 160;
 export function UserBand({
   text,
   origin,
+  senderSessionId,
   steering = false,
   media,
 }: {
@@ -175,6 +197,7 @@ export function UserBand({
   /// Application-supplied origin of the input; `event` marks a delivered bot
   /// event, which gets a sender header instead of a plain band.
   origin?: string;
+  senderSessionId?: string;
   /// A message injected into a running run rather than its initial input.
   steering?: boolean;
   /// Images and documents sent with the input.
@@ -185,6 +208,7 @@ export function UserBand({
   const [overflowing, setOverflowing] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const links = useContext(TranscriptLinksContext);
+  const senderHref = senderSessionId && links.sessionHref?.(senderSessionId);
   const event = origin === "event" ? parseEventPrompt(text) : null;
   const body = event ? event.body : text;
 
@@ -207,6 +231,13 @@ export function UserBand({
       <MessageContent>
         <Bubble variant="muted" className="w-full max-w-full">
           <BubbleContent className="w-full">
+            {senderSessionId && (
+              <div className="mb-1.5 text-xs text-muted-foreground [overflow-wrap:anywhere]">
+                Message from {senderHref
+                  ? <a href={senderHref} className="underline underline-offset-2">{senderSessionId}</a>
+                  : senderSessionId}
+              </div>
+            )}
             {event && (
               <div className="mb-1.5 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
                 <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
@@ -371,81 +402,6 @@ export function QueuedRunsBar({
         ))}
         </ul>
       </div>
-    </div>
-  );
-}
-
-export function ApprovalCards({
-  approvals,
-  deciding,
-  error,
-  onDecide,
-}: {
-  approvals: PendingApprovalView[];
-  deciding: { approvalId: string; decision: "approve" | "reject" } | null;
-  error: { approvalId: string; message: string } | null;
-  onDecide?: (approvalId: string, decision: "approve" | "reject") => void;
-}) {
-  if (approvals.length === 0) return null;
-  return (
-    <div className="flex flex-col gap-3" aria-label="Pending approvals">
-      {approvals.map((approval) => {
-        const subject = approval.subject;
-        const busy = deciding?.approvalId === approval.approvalId;
-        return (
-          <section
-            key={approval.approvalId}
-            className="rounded-lg border border-amber-500/35 bg-amber-500/5 p-4"
-          >
-            <div className="flex items-start gap-3">
-              <ApprovalIcon className="mt-0.5 size-4 shrink-0 text-amber-600" />
-              <div className="min-w-0 flex-1">
-                <p className="text-sm font-medium">Approve MCP tool call?</p>
-                <p className="mt-1 text-xs text-muted-foreground">
-                  <span className="font-medium text-foreground">{subject.toolName}</span>
-                  {` on ${subject.serverLabel}`}
-                </p>
-                <pre className="mt-3 max-h-48 overflow-auto whitespace-pre-wrap break-all rounded-md bg-muted/70 p-3 font-mono text-xs">
-                  {subject.argumentsPreview}
-                </pre>
-                {onDecide ? <div className="mt-3 flex items-center gap-2">
-                  <Button
-                    size="sm"
-                    disabled={deciding !== null}
-                    onClick={() => onDecide(approval.approvalId, "approve")}
-                  >
-                    {busy && deciding?.decision === "approve" ? (
-                      <LoadingIcon className="animate-spin" />
-                    ) : (
-                      <ApproveIcon />
-                    )}
-                    Approve
-                  </Button>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    disabled={deciding !== null}
-                    onClick={() => onDecide(approval.approvalId, "reject")}
-                  >
-                    {busy && deciding?.decision === "reject" ? (
-                      <LoadingIcon className="animate-spin" />
-                    ) : (
-                      <RejectIcon />
-                    )}
-                    Reject
-                  </Button>
-                  <span className="ml-auto font-mono text-[10px] text-muted-foreground">
-                    {approval.approvalId}
-                  </span>
-                </div> : <p className="mt-3 text-xs text-muted-foreground">Waiting for the session controller to decide.</p>}
-                {error?.approvalId === approval.approvalId && (
-                  <p className="mt-2 text-xs text-destructive">{error.message}</p>
-                )}
-              </div>
-            </div>
-          </section>
-        );
-      })}
     </div>
   );
 }

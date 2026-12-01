@@ -292,11 +292,12 @@ async fn run_control_api(
         }
     };
     api.start_session(SessionStartParams {
+        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
         display_name: None,
-        config: Some(config),
+        config: Some(config.into()),
         profile: None,
         delete_after_close_ms: None,
         integration: None,
@@ -581,11 +582,12 @@ async fn run_oversized_text_live_client(
         compaction: None,
     });
     api.start_session(SessionStartParams {
+        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
         display_name: None,
-        config: Some(config),
+        config: Some(config.into()),
         profile: None,
         delete_after_close_ms: None,
         integration: None,
@@ -964,11 +966,12 @@ async fn run_parallel_tool_batch_live_client(
         .await?
         .workspace;
     api.start_session(SessionStartParams {
+        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
         display_name: None,
-        config: Some(run_control_session_config(&model, &workspace.workspace_id)),
+        config: Some(run_control_session_config(&model, &workspace.workspace_id).into()),
         profile: None,
         delete_after_close_ms: None,
         integration: None,
@@ -1085,6 +1088,7 @@ async fn run_transient_llm_retry_live_client(
         .build();
 
     api.start_session(SessionStartParams {
+        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
@@ -1181,11 +1185,12 @@ async fn run_harness_refusal_live_client(
     let refused_session = SessionId::new(format!("{session_id}-dangling"));
     let refused = api
         .start_session(SessionStartParams {
+            engine: None,
             access: None,
             metadata: Default::default(),
             session_id: Some(refused_session.as_str().to_owned()),
             display_name: None,
-            config: Some(dangling.clone()),
+            config: Some(dangling.clone().into()),
             profile: None,
             delete_after_close_ms: None,
             integration: None,
@@ -1197,6 +1202,7 @@ async fn run_harness_refusal_live_client(
     terminate_live_session(&client, &refused_session, "refusal live test cleanup").await;
 
     api.start_session(SessionStartParams {
+        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
@@ -1217,7 +1223,7 @@ async fn run_harness_refusal_live_client(
         .put_session_config(api::SessionConfigPutParams {
             session_id: session_id.as_str().to_owned(),
             expected_config_revision: None,
-            config: dangling,
+            config: dangling.into(),
         })
         .await
         .expect_err("config put refuses a dangling tool choice");
@@ -1279,6 +1285,7 @@ async fn run_llm_retry_exhaustion_live_client(
         .build();
 
     api.start_session(SessionStartParams {
+        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
@@ -1389,24 +1396,28 @@ async fn run_unbounded_hosted_run_live_client(
         .build();
 
     api.start_session(SessionStartParams {
+        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
         display_name: None,
-        config: Some(SessionConfig {
-            model: Some(model_to_api(&model)),
-            features: Some(api::FeaturesConfig {
-                vfs: Some(api::VfsFeature {
-                    working_directory: None,
-                    version: api::CURRENT_FEATURE_VERSION,
-                    workspaces: Vec::new(),
-                    prompts: None,
-                    skills: None,
+        config: Some(
+            SessionConfig {
+                model: Some(model_to_api(&model)),
+                features: Some(api::FeaturesConfig {
+                    vfs: Some(api::VfsFeature {
+                        working_directory: None,
+                        version: api::CURRENT_FEATURE_VERSION,
+                        workspaces: Vec::new(),
+                        prompts: None,
+                        skills: None,
+                    }),
+                    ..api::FeaturesConfig::default()
                 }),
-                ..api::FeaturesConfig::default()
-            }),
-            ..SessionConfig::default()
-        }),
+                ..SessionConfig::default()
+            }
+            .into(),
+        ),
         profile: None,
         delete_after_close_ms: None,
         integration: None,

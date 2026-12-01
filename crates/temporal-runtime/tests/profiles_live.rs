@@ -126,6 +126,7 @@ async fn run_declared_environment_default_live_client(
     })
     .await?;
     api.start_session(SessionStartParams {
+        engine: None,
         access: None,
         session_id: Some(session_id.to_string()),
         display_name: None,
@@ -250,20 +251,21 @@ async fn run_default_environment_put_live_client(
         }),
         ..Default::default()
     };
-    let start = |session_id: Option<String>, config| SessionStartParams {
+    let start = |session_id: Option<String>, config: api::SessionConfig| SessionStartParams {
+        engine: None,
         access: None,
         session_id,
         display_name: None,
         metadata: Default::default(),
-        config: Some(config),
+        config: Some(config.into()),
         delete_after_close_ms: None,
         profile: None,
         integration: None,
     };
-    let put = |config| api::SessionConfigPutParams {
+    let put = |config: api::SessionConfig| api::SessionConfigPutParams {
         session_id: session_id.to_string(),
         expected_config_revision: None,
-        config,
+        config: config.into(),
     };
     let active = async || -> anyhow::Result<Option<String>> {
         Ok(read_session_view(&api, &session_id)
@@ -486,6 +488,7 @@ async fn run_profile_environment_selection_live_client(
     .await?;
     let start = || {
         api.start_session(SessionStartParams {
+            engine: None,
             access: None,
             session_id: Some(session_id.to_string()),
             display_name: None,
@@ -610,6 +613,7 @@ async fn run_profiles_live_client(
                     config: Some(SessionConfig {
                         features: Some(api::FeaturesConfig {
                             mcp: Some(api::McpFeature {
+                                environment: None,
                                 version: api::CURRENT_FEATURE_VERSION,
                                 servers: vec![api::McpServerAttachment {
                                     server_id: server_id.clone(),
@@ -669,14 +673,18 @@ async fn run_profiles_live_client(
     );
 
     api.start_session(SessionStartParams {
+        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
         display_name: None,
-        config: Some(SessionConfig {
-            model: Some(model_to_api(&model)),
-            ..SessionConfig::default()
-        }),
+        config: Some(
+            SessionConfig {
+                model: Some(model_to_api(&model)),
+                ..SessionConfig::default()
+            }
+            .into(),
+        ),
         delete_after_close_ms: None,
         profile: Some(ProfileSource::Named {
             profile_id: profile_id.clone(),
@@ -685,7 +693,11 @@ async fn run_profiles_live_client(
     })
     .await?;
     let session = read_session_view(&api, &session_id).await?;
-    let config = session.config.as_ref().expect("session config");
+    let config = session
+        .config
+        .as_ref()
+        .and_then(api::SessionConfigDocument::as_core)
+        .expect("native session config");
     let features = config.features.as_ref().expect("session features");
     assert!(features.timers.is_some());
     assert!(features.web.is_none());

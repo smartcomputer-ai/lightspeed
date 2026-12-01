@@ -17,8 +17,9 @@ use api::{
     EnvironmentCredentialListParams, EnvironmentCredentialListResponse,
     EnvironmentCredentialUnbindParams, EnvironmentCredentialUnbindResponse, EnvironmentListParams,
     EnvironmentListResponse, EnvironmentPowerPutParams, EnvironmentPowerPutResponse,
-    EnvironmentReadParams, EnvironmentReadResponse, METHOD_BLOBS_HAS, METHOD_BLOBS_PUT,
-    METHOD_BLOBS_READ, METHOD_CREDENTIALS_CLIENTS_CREATE, METHOD_CREDENTIALS_CLIENTS_DELETE,
+    EnvironmentReadParams, EnvironmentReadResponse, InteractionsRespondParams,
+    InteractionsRespondResponse, METHOD_BLOBS_HAS, METHOD_BLOBS_PUT, METHOD_BLOBS_READ,
+    METHOD_CREDENTIALS_CLIENTS_CREATE, METHOD_CREDENTIALS_CLIENTS_DELETE,
     METHOD_CREDENTIALS_CLIENTS_LIST, METHOD_CREDENTIALS_CLIENTS_READ,
     METHOD_CREDENTIALS_FLOWS_READ, METHOD_CREDENTIALS_FLOWS_START,
     METHOD_CREDENTIALS_GITHUB_INSTALLATIONS_GRANT, METHOD_CREDENTIALS_GITHUB_INSTALLATIONS_LIST,
@@ -32,8 +33,8 @@ use api::{
     METHOD_MCP_SERVERS_DELETE, METHOD_MCP_SERVERS_LIST, METHOD_MCP_SERVERS_PUT,
     METHOD_MCP_SERVERS_READ, METHOD_MODELS_LIST, METHOD_PROFILES_DELETE, METHOD_PROFILES_LIST,
     METHOD_PROFILES_PUT, METHOD_PROFILES_READ, METHOD_SESSION_CONFIG_PUT,
-    METHOD_SESSION_EVENTS_READ, METHOD_SESSION_LIST, METHOD_SESSION_PROFILES_APPLY,
-    METHOD_SESSION_READ, METHOD_SESSION_RUNS_APPROVALS_DECIDE, METHOD_SESSION_RUNS_CANCEL,
+    METHOD_SESSION_EVENTS_READ, METHOD_SESSION_INTERACTIONS_RESPOND, METHOD_SESSION_LIST,
+    METHOD_SESSION_PROFILES_APPLY, METHOD_SESSION_READ, METHOD_SESSION_RUNS_CANCEL,
     METHOD_SESSION_RUNS_READ, METHOD_SESSION_RUNS_START, METHOD_SESSION_RUNS_STEER,
     METHOD_SESSION_SKILLS_LIST, METHOD_SESSION_START, METHOD_VFS_SNAPSHOTS_COMMIT,
     METHOD_VFS_SNAPSHOTS_READ, METHOD_VFS_WORKSPACES_CREATE, METHOD_VFS_WORKSPACES_DELETE,
@@ -42,17 +43,16 @@ use api::{
     McpServerPutParams, McpServerPutResponse, McpServerReadParams, McpServerReadResponse,
     ModelListParams, ModelListResponse, ProfileApplyParams, ProfileApplyResponse,
     ProfileDeleteParams, ProfileDeleteResponse, ProfileListParams, ProfileListResponse,
-    ProfilePutParams, ProfilePutResponse, ProfileReadParams, ProfileReadResponse,
-    RunApprovalsDecideParams, RunApprovalsDecideResponse, RunCancelParams, RunCancelResponse,
-    RunReadParams, RunReadResponse, RunStartParams, RunStartResponse, RunSteerParams,
-    RunSteerResponse, SessionConfigPutParams, SessionConfigPutResponse, SessionEventsReadParams,
-    SessionEventsReadResponse, SessionListParams, SessionListResponse, SessionReadParams,
-    SessionReadResponse, SessionStartParams, SessionStartResponse, SkillListParams,
-    SkillListResponse, VfsSnapshotCommitParams, VfsSnapshotCommitResponse, VfsSnapshotReadParams,
-    VfsSnapshotReadResponse, VfsWorkspaceCreateParams, VfsWorkspaceCreateResponse,
-    VfsWorkspaceDeleteParams, VfsWorkspaceDeleteResponse, VfsWorkspaceListParams,
-    VfsWorkspaceListResponse, VfsWorkspaceReadParams, VfsWorkspaceReadResponse,
-    VfsWorkspaceUpdateParams, VfsWorkspaceUpdateResponse,
+    ProfilePutParams, ProfilePutResponse, ProfileReadParams, ProfileReadResponse, RunCancelParams,
+    RunCancelResponse, RunReadParams, RunReadResponse, RunStartParams, RunStartResponse,
+    RunSteerParams, RunSteerResponse, SessionConfigPutParams, SessionConfigPutResponse,
+    SessionEventsReadParams, SessionEventsReadResponse, SessionListParams, SessionListResponse,
+    SessionReadParams, SessionReadResponse, SessionStartParams, SessionStartResponse,
+    SkillListParams, SkillListResponse, VfsSnapshotCommitParams, VfsSnapshotCommitResponse,
+    VfsSnapshotReadParams, VfsSnapshotReadResponse, VfsWorkspaceCreateParams,
+    VfsWorkspaceCreateResponse, VfsWorkspaceDeleteParams, VfsWorkspaceDeleteResponse,
+    VfsWorkspaceListParams, VfsWorkspaceListResponse, VfsWorkspaceReadParams,
+    VfsWorkspaceReadResponse, VfsWorkspaceUpdateParams, VfsWorkspaceUpdateResponse,
 };
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -91,6 +91,7 @@ impl HttpAgentApi {
             Ok(outcome) => Ok(outcome),
             Err(error)
                 if matches!(error.kind, AgentApiErrorKind::Conflict)
+                    && params.engine.is_none()
                     && params.session_id.is_some() =>
             {
                 self.read_session(SessionReadParams {
@@ -118,6 +119,14 @@ impl HttpAgentApi {
         params: SessionStartParams,
     ) -> Result<SessionStartResponse, AgentApiError> {
         self.request(METHOD_SESSION_START, params).await
+    }
+
+    pub(crate) async fn list_environment_agents(
+        &self,
+        params: api::EnvironmentAgentListParams,
+    ) -> Result<api::EnvironmentAgentListResponse, AgentApiError> {
+        self.request(api::METHOD_ENVIRONMENTS_AGENTS_LIST, params)
+            .await
     }
 
     pub(crate) async fn read_profile(
@@ -241,11 +250,11 @@ impl HttpAgentApi {
         self.request(METHOD_SESSION_RUNS_CANCEL, params).await
     }
 
-    pub(crate) async fn decide_run_approvals(
+    pub(crate) async fn respond_interactions(
         &self,
-        params: RunApprovalsDecideParams,
-    ) -> Result<RunApprovalsDecideResponse, AgentApiError> {
-        self.request(METHOD_SESSION_RUNS_APPROVALS_DECIDE, params)
+        params: InteractionsRespondParams,
+    ) -> Result<InteractionsRespondResponse, AgentApiError> {
+        self.request(METHOD_SESSION_INTERACTIONS_RESPOND, params)
             .await
     }
 
@@ -707,6 +716,28 @@ impl HttpAgentApi {
             .map_err(|_| AgentApiError::internal("invalid API response").into())
     }
 
+    pub(crate) async fn open_follow(
+        &self,
+        session_id: &str,
+        after: u64,
+    ) -> anyhow::Result<reqwest::Response> {
+        let response = self
+            .send(
+                api::METHOD_SESSION_EVENTS_FOLLOW,
+                serde_json::json!({"sessionId":session_id,"after":after}),
+            )
+            .await?;
+        anyhow::ensure!(
+            response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.starts_with("text/event-stream")),
+            "expected a session event stream"
+        );
+        Ok(response)
+    }
+
     async fn send(
         &self,
         operation: &str,
@@ -739,6 +770,9 @@ impl HttpAgentApi {
                 format!("{base}{suffix}"),
             )
             .headers(headers);
+        if parts.transfer == api::HttpTransfer::Sse {
+            request = request.header(reqwest::header::ACCEPT, "text/event-stream");
+        }
         if let Some(body) = parts.body {
             request = request.json(&body);
         }

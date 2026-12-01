@@ -200,8 +200,9 @@ operation without adding organization ownership.
 | initialize | `initialize` |
 | Sessions | `startSession`, `readSession`, `listSessions`, `renameSession`, `shareSession`, `restartSession`, `closeSession`, `deleteSession` |
 | session/metadata | `putSessionMetadata` |
-| session/config | `putSessionConfig` |
-| session/runs | `listRuns`, `readRun`, `cancelRun`, `decideApprovals`, `startRun`, `steerRun` |
+| session/config | `getSessionConfigOptions`, `putSessionConfig` |
+| session/interactions | `respondInteractions` |
+| session/runs | `listRuns`, `readRun`, `cancelRun`, `startRun`, `steerRun` |
 | session/context | `appendContext`, `compactContext`, `removeContext`, `replaceContext` |
 | session/profiles | `applyProfile` |
 | session/skills | `listSessionSkills` |
@@ -210,6 +211,7 @@ operation without adding organization ownership.
 | models | `listModels`, `readModelDefaults`, `putModelDefaults` |
 | Environments | `createEnvironment`, `readEnvironment`, `listEnvironments`, `closeEnvironment`, `updateEnvironment` |
 | environments/templates | `listEnvironmentTemplates`, `readEnvironmentTemplate` |
+| environments/agents | `listEnvironmentAgents` |
 | vfs | `createWorkspace`, `readWorkspace`, `listWorkspaces`, `deleteWorkspace`, `readWorkspaceFile`, `commitSnapshot`, `readSnapshot`, `updateWorkspace` |
 | mcp | `readMcpServer`, `listMcpServers`, `putMcpServer`, `discoverMcpServerAuth`, `discoverMcpServerTools`, `deleteMcpServer` |
 | Bots | `readBot`, `listBots`, `createBot`, `putBot`, `closeBot`, `deleteBot` |
@@ -239,7 +241,7 @@ operation without adding organization ownership.
 | deployment/environment-provider-bindings | `listDeploymentEnvironmentProviderBindings` |
 | deployment/environment-providers | `putEnvironmentProvider`, `listEnvironmentProviders`, `readEnvironmentProvider`, `deleteEnvironmentProvider`, `putUniverseEnvironmentProviderBinding`, `deleteUniverseEnvironmentProviderBinding` |
 | universe | `watch` |
-| session/events | `readEvents` |
+| session/events | `readEvents`, `followSession` |
 
 Native Platform helpers use `client.platform` and typed parameter objects:
 
@@ -253,7 +255,8 @@ Native Platform helpers use `client.platform` and typed parameter objects:
 | universes | `adoptUniverse`, `createUniverse`, `readPlatformUniverse`, `updateUniverse`, `listUniverseGrants`, `putUniverseGrant`, `removeUniverseGrant`, `readUniverseAccessPolicy`, `putUniverseAccessPolicy` |
 
 Additional conveniences include `awaitRun`, `readBlobText`, `putBlob`,
-`openWatch`, and `openDownload`. They compose operations or expose their streams:
+`openWatch`, `openFollowSession`, and `openDownload`. They compose operations or
+expose their streams:
 
 - `startRun` accepts plain text, input items, or a full `RunStartSource`; its options
   include `notifyOnTerminal`. `steerRun` accepts plain text or input items. Both
@@ -285,10 +288,38 @@ view `readRun` returns.
 - Reads are repeated through network failures and stalled connections for about 30
   seconds before the wait rejects.
 
+## Follow a session live
+
+Use `followSession` to render a live transcript. Each update gives you new
+committed events and the current drafts, which contain text the run is still
+producing. Render them together so a finished item replaces its draft in the same
+update.
+
+```ts
+import type { SessionEventView } from "@lightspeed-ai/sdk";
+
+const transcript: SessionEventView[] = [];
+
+for await (const { events, state } of client.followSession(sessionId)) {
+  transcript.push(...events);
+  render(transcript, state.drafts);
+}
+```
+
+The SDK reconnects after the stream ends or a transient failure, resuming from the
+last applied event and rebuilding drafts from the new stream. To resume later,
+save `state.cursor` after processing an update and pass it as `after` when you
+reopen the stream. Use `reconnect: false` to limit the loop to one connection, or
+pass an abort `signal` to stop following.
+
+To consume the response from `openFollowSession` yourself, use
+`readSessionFollowStream` and `applySessionFollowUpdate`. See
+[Read the HTTP stream](https://ls.bot/docs/integrating-and-extending/api-and-typescript/#read-the-http-stream).
+
 ## Inspect a run
 
-`readRun` returns a run's messages and tool calls as separate lists. `runTimeline` merges
-them into one list in the order they happened, with each tool call joined to its result:
+Pass a run from `readRun` to `runTimeline` to see its messages and tool calls in
+order, with each tool call joined to its result.
 
 ```ts
 import { runTimeline } from "@lightspeed-ai/sdk";
@@ -299,14 +330,17 @@ for (const item of runTimeline(run)) {
   if (item.type === "message") {
     console.log(item.role, item.entry.text);
   } else if (item.type === "tool") {
-    console.log(item.name, item.call?.status, item.call?.durationMs);
-    // Output here is a bounded preview. The whole of it is a blob.
+    const detail = item.call ?? item.step;
+    console.log(item.name, detail?.status, detail?.durationMs);
     if (item.call?.outputPreviewTruncated && item.call.outputRef) {
       console.log(await client.readBlobText(item.call.outputRef));
     }
   }
 }
 ```
+
+Use `call` for tools Lightspeed schedules and `step` for provider-hosted or external
+tools. For an external agent's tool output, read the `text` of the `resultEntry`.
 
 `readBlobText` rejects with a `TypeError` if the blob is not UTF-8. `readBlobBytes`
 returns the raw bytes. Both work in a browser.
@@ -374,8 +408,9 @@ Platform adds its organization and role policies around these shared routes.
 | `LightspeedTransportError` | The request failed or the response was unusable. `status` and `body` are set when there was a response, `cause` keeps the underlying failure, and `transient` says the same request may succeed later. |
 | The signal's reason | You aborted, or your timeout passed. Check `error.name` for `AbortError` or `TimeoutError`. |
 
-Only `awaitRun` retries, and only its own reads. After a transport failure on a mutation, the request may
-still have landed, so repeat it with the same IDs rather than new ones.
+`awaitRun` retries reads. `watch` and `followSession` reconnect their streams.
+After a transport failure on a mutation, the request may still have landed. Retry
+with the same IDs.
 
 ## Write workflow code
 

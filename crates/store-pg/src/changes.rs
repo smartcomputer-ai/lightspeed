@@ -22,6 +22,7 @@ const MAX_PAYLOAD: usize = 7_500;
 pub enum ChangeKind {
     Universe,
     Session,
+    SessionDraft,
     Bot,
     Environment,
     Workspace,

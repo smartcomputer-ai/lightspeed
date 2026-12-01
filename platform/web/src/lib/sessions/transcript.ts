@@ -1,4 +1,4 @@
-import type { LlmUsageView, ToolItemStatus } from "@lightspeed-ai/sdk";
+import type { Attribution, InteractionValue, InteractionView, LlmUsageView, ToolItemStatus } from "@lightspeed-ai/sdk";
 import type { SessionEvent, SessionItem, SessionRunView, ToolCallDisplay, ToolAttachmentView } from "@/api";
 
 /// Folded chat model for a session. The event log is the source of truth;
@@ -25,10 +25,14 @@ export interface TranscriptMedia {
 }
 
 export type TranscriptEntry =
+  | { kind: "agent-note"; key: string; senderSessionId: string; text: string }
   | {
       kind: "message";
       key: string;
       role: "user" | "assistant";
+      /// An external agent's message. It is the run's reply only when the run's
+      /// recorded output names it.
+      external?: true;
       origin?: string;
       text: string;
       /// Images and documents sent with the input, in order.
@@ -59,14 +63,40 @@ export type TranscriptEntry =
   | { kind: "reasoning"; key: string; text: string; runId?: string; turnId?: string; providerKind?: string }
   | TranscriptToolGroup
   | TranscriptRunSummary
+  | TranscriptQuestion
   | { kind: "marker"; key: string; text: string; tone: "muted" | "error"; pending?: boolean };
+
+/// A request for input a run raised, at the point it was raised: the
+/// question as its arguments, the response as its result. Approvals keep
+/// their card at the foot of the transcript and never become entries.
+export interface TranscriptQuestion {
+  kind: "question";
+  /// `interaction-<interactionId>`.
+  key: string;
+  runId: string;
+  interaction: InteractionView;
+  /// The native `ask_user` call that raised it; the row stands in for it.
+  toolCallId?: string;
+  status: TranscriptQuestionStatus;
+  values?: Record<string, InteractionValue>;
+  note?: string;
+  respondedBy?: Attribution;
+  /// When the response or the expiry was observed.
+  settledAtMs?: number;
+}
+
+export type TranscriptQuestionStatus = "open" | "answered" | "dismissed" | "expired";
+
+export function questionKey(interactionId: string): string {
+  return `interaction-${interactionId}`;
+}
 
 export interface TranscriptRunSummary {
   kind: "run-summary";
   key: string;
   runId: string;
   status: "completed" | "failed" | "cancelled";
-  /// null means the completed run explicitly has no output; undefined means unknown.
+  /// null means the completion carries no CAS output reference; undefined means unknown.
   outputContentRef?: string | null;
   error?: string;
   /// The engine's classification of a failed run, e.g. `requestRejected`.
@@ -95,7 +125,8 @@ export function runFailureText(summary: Pick<TranscriptRunSummary, "error" | "fa
 export interface TranscriptToolCall {
   callId: string;
   toolId?: string | null;
-  /// The original name returned by the model, preserved across model changes.
+  /// An external agent ran the call. Its name is the agent's own title for it.
+  external?: true;
   toolName: string;
   status: ToolItemStatus;
   argumentsJson?: string | null;
@@ -172,8 +203,8 @@ export interface TranscriptState {
   activeRun: ActiveRun | null;
   /// Runs accepted behind the active run, in start order.
   queuedRuns: QueuedRun[];
-  /// Bumped on run and compaction lifecycle changes so the page can refresh
-  /// the authoritative session view (queued runs, outcomes, compaction status).
+  /// Bumped when run state, compaction, or the external agent's capabilities
+  /// change so the page can refresh the authoritative session view.
   runRevision: number;
   closed: boolean;
   /// One standalone operation, whose marker evolves from queued to finished.
@@ -307,9 +338,31 @@ export function applyEvents(
         // Retain its event position without inventing a model tool call or
         // transcript entry for work owned by the parked outer invocation.
         break;
+      case "externalEntriesCommitted":
       case "contextEntriesApplied":
       case "contextKeyPrefixReplaced":
         applyItems(next, kind.entries);
+        break;
+      case "externalAgentMessageAccepted":
+        applyItems(next, [kind.entry]);
+        break;
+      case "externalAgentDiagnostic": {
+        const diagnostic = kind.diagnostic;
+        if (diagnostic.type === "commandDispatched" && diagnostic.agentMessageWarning) {
+          next.entries.push({ kind: "marker", key: `evt-${event.cursor.seq}`, text: diagnostic.agentMessageWarning, tone: "muted" });
+        }
+        // The agent's capabilities decide which controls the session offers.
+        if (["instanceStarted", "instanceStopped", "instanceLost", "capabilitiesNegotiated"].includes(diagnostic.type)) {
+          next.runRevision += 1;
+        }
+        break;
+      }
+      case "externalConversationLost":
+        next.entries.push({
+          kind: "marker", key: `evt-${event.cursor.seq}`, tone: "error",
+          text: `The agent's conversation is lost, so this session cannot run again: ${kind.reason}`,
+        });
+        next.runRevision += 1;
         break;
       case "runAccepted":
         if (kind.submissionId) {
@@ -333,19 +386,46 @@ export function applyEvents(
         }
         next.runRevision += 1;
         break;
-      case "approvalRequested":
+      case "interactionRequested":
+        // Only a blocking interaction holds its run; a question that does
+        // not block leaves the run's label alone.
+        if (kind.interaction.blocking && next.activeRun?.runId === String(kind.runId)
+          && next.activeRun.label !== APPROVAL_REQUIRED) {
+          setRunLabel(next, interactionWaitLabel([kind.interaction]));
+        }
+        if (kind.interaction.kind === "input") {
+          const key = questionKey(kind.interaction.interactionId);
+          if (!next.entries.some((entry) => entry.key === key)) {
+            next.entries.push({
+              kind: "question", key, runId: String(kind.runId), interaction: kind.interaction, status: "open",
+              ...(event.joins.toolCallId ? { toolCallId: event.joins.toolCallId } : {}),
+            });
+          }
+        }
         next.runRevision += 1;
         break;
-      case "approvalRunParked":
-        setRunLabel(next, "approval required");
+      case "interactionRunParked":
+        if (next.activeRun?.label !== APPROVAL_REQUIRED && next.activeRun?.label !== INPUT_REQUIRED) {
+          setRunLabel(next, APPROVAL_REQUIRED);
+        }
         next.runRevision += 1;
         break;
-      case "approvalRunUnparked":
+      case "interactionRunUnparked":
         setRunLabel(next, "working");
         next.runRevision += 1;
         break;
-      case "approvalDecided":
-      case "approvalCancelled":
+      case "interactionResponded":
+        settleQuestion(next, kind.interactionId, {
+          status: kind.action === "accept" ? "answered" : "dismissed",
+          ...(kind.values ? { values: kind.values } : {}),
+          ...(kind.note ? { note: kind.note } : {}),
+          ...(kind.respondedBy ? { respondedBy: kind.respondedBy } : {}),
+          settledAtMs: event.observedAtMs,
+        });
+        next.runRevision += 1;
+        break;
+      case "interactionExpired":
+        settleQuestion(next, kind.interactionId, { status: "expired", settledAtMs: event.observedAtMs });
         next.runRevision += 1;
         break;
       case "turnStarted":
@@ -544,6 +624,30 @@ function setCompactionMarker(state: TranscriptState, key: string, text: string, 
   else state.entries[index] = marker;
 }
 
+const APPROVAL_REQUIRED = "approval required";
+const INPUT_REQUIRED = "input required";
+
+/// The label of a run held by blocking interactions: an approval outranks
+/// a request for input.
+function interactionWaitLabel(interactions: readonly InteractionView[]): string {
+  return interactions.some((interaction) => interaction.kind === "approval") ? APPROVAL_REQUIRED : INPUT_REQUIRED;
+}
+
+/// Settles a question row, which may predate the loaded window.
+function settleQuestion(
+  state: TranscriptState,
+  interactionId: string,
+  settled: Pick<TranscriptQuestion, "status" | "values" | "note" | "respondedBy" | "settledAtMs">,
+) {
+  const key = questionKey(interactionId);
+  for (let index = state.entries.length - 1; index >= 0; index -= 1) {
+    const entry = state.entries[index]!;
+    if (entry.key !== key) continue;
+    if (entry.kind === "question") state.entries[index] = { ...entry, ...settled };
+    return;
+  }
+}
+
 function setRunLabel(state: TranscriptState, label: string) {
   if (state.activeRun && !state.activeRun.cancelling) {
     state.activeRun = { ...state.activeRun, label };
@@ -626,8 +730,10 @@ export function reconcileRuns(
     }
     if (run.startedAtMs != null) next.unstartedRuns.delete(runId);
     const phase = next.runPhases.get(runId);
-    // Parking covers tool promises and timers as well as human approvals.
-    const parkedLabel = run.pendingApprovals?.length ? "approval required" : "waiting for tools";
+    // Parking covers tool promises and timers as well as blocking
+    // interactions; a non-blocking question never holds its run.
+    const holding = (run.pendingInteractions ?? []).filter((interaction) => interaction.blocking);
+    const parkedLabel = holding.length ? interactionWaitLabel(holding) : "waiting for tools";
     switch (run.status) {
       case "completed":
       case "failed":
@@ -725,6 +831,15 @@ function applyItems(state: TranscriptState, items: SessionItem[]) {
       lastToolResultCallId = null;
     }
     if (kind.type === "message" && kind.role === "user" && item.text && source?.type !== "tool") {
+      if (source?.type === "contextEdit" && item.key?.startsWith("runtime.agent_message.") && item.origin?.startsWith("agent:")) {
+        const senderSessionId = item.origin.slice("agent:".length);
+        const newline = item.text.indexOf("\n");
+        const hasHeader = newline >= 0 && item.text.startsWith(`Message from agent ${senderSessionId} (run `);
+        state.entries.push({ kind: "agent-note", key: item.id, senderSessionId, text: hasHeader ? item.text.slice(newline + 1) : item.text });
+        openInputEntry = null;
+        openInputKey = null;
+        continue;
+      }
       const key = inputBandKey(item);
       if (key !== openInputKey) openInputEntry = null;
       openInputKey = key;
@@ -745,25 +860,29 @@ function applyItems(state: TranscriptState, items: SessionItem[]) {
     }
 
     if (kind.type === "toolCall") {
+      // An external agent's call carries its arguments as the entry's text.
+      const external = source?.type === "externalAgent";
+      const argumentsJson = item.display?.arguments ?? (external ? item.text : undefined);
       const existing = state.toolCallByCallId.get(kind.callId);
       if (existing) {
         updateToolCall(state, kind.callId, (call) => ({
           ...call,
           toolName: item.display?.toolName ?? kind.name,
           continuation: false,
-          argumentsJson: item.display?.arguments ?? call.argumentsJson,
+          argumentsJson: argumentsJson ?? call.argumentsJson,
           display: item.display?.summary ?? call.display,
         }));
         continue;
       }
       if (generatedToolGroup === null) {
-        generatedToolGroup = createToolGroup(state, item.id, "requested", runId);
+        generatedToolGroup = createToolGroup(state, item.id, item.display?.status ?? "requested", runId);
       }
       appendToolCall(state, generatedToolGroup, {
         callId: kind.callId,
+        ...(external ? { external: true } : {}),
         toolName: item.display?.toolName ?? kind.name,
         status: item.display?.status ?? "requested",
-        argumentsJson: item.display?.arguments,
+        argumentsJson,
         display: item.display?.summary,
         isError: false,
       });
@@ -799,6 +918,7 @@ function applyNonToolCallItem(
             : {}),
           ...(runId ? { runId } : {}),
           ...(source?.type === "steering" ? { steering: true, steeringId: source.steeringId } : {}),
+          ...(source?.type === "externalAgent" ? { external: true } : {}),
         });
       }
       break;
@@ -878,13 +998,17 @@ function applyNonToolCallItem(
       );
       updateToolCall(state, kind.callId, (call) => ({
         ...call,
+        ...(source?.type === "externalAgent" ? { external: true } : {}),
         toolName: item.display?.toolName ?? call.toolName,
         status: item.display?.status ?? (isError ? "failed" : "succeeded"),
         output: item.display?.output ?? item.text,
-        outputContentRef: item.content.blobRef,
+        // A result with no output keeps only the agent's native record.
+        outputContentRef: item.text == null ? undefined : item.content.blobRef,
         outputTruncated: item.textTruncated === true,
         error: item.display?.error ?? (isError ? item.display?.output ?? item.text : null),
         isError,
+        display: item.display?.summary ?? call.display,
+        ...(item.display?.durationMs != null ? { durationMs: item.display.durationMs } : {}),
       }));
       syncToolGroupStatusForCall(state, kind.callId);
       break;

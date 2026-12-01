@@ -16,7 +16,7 @@ export function capabilitySummary(config: Record<string, unknown> | undefined): 
   const labels = Object.keys(features).map((key) => {
     const value = features[key] as Record<string, unknown> | undefined;
     if (key === "mcp" && Array.isArray(value?.servers)) return `MCP servers (${value.servers.length})`;
-    if (key === "subagents" && Array.isArray(value?.agents)) return `Sub-agents (${value.agents.length})`;
+    if (key === "subagents" && !value?.allowEnvironmentAgents && Array.isArray(value?.agents)) return `Sub-agents (${value.agents.length})`;
     return FEATURE_LABELS[key] ?? key;
   });
   const model = (config?.model as { model?: string } | undefined)?.model;

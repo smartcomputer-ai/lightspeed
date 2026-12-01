@@ -39,7 +39,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
     "method": "session/start",
     "group": "session",
     "summary": "Start a session",
-    "description": "Creates a session, unshared unless access says universe, with optional config, profile and immutable integration. Explicit values override profile metadata and retention; the default environment attachment becomes active. Retrying an id returns it and restarts a stopped execution from its log, unless integrated. Failed setup closes a server-allocated id.",
+    "description": "Defaults to Lightspeed. Set engine to use an advertised agent. Sessions start unshared by default. For Lightspeed, explicit metadata and retention override profile values, and the default environment becomes active. Retrying an ID returns the session and restarts it if stopped and without an integration. Failed Lightspeed setup closes a server-allocated ID.",
     "paramsType": "SessionStartParams",
     "resultType": "SessionStartResponse",
     "inputSchema": {
@@ -62,12 +62,13 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
         "config": {
           "anyOf": [
             {
-              "$ref": "#/definitions/SessionConfig"
+              "$ref": "#/definitions/SessionConfigDocument"
             },
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Must match the selected engine. External overrides are stored at creation\nand applied when the harness conversation runs."
         },
         "deleteAfterCloseMs": {
           "description": "Root-owned automatic soft deletion measured from close. Absent inherits a\nprofile default, explicit null keeps the tree, and a duration overrides\nthe profile.",
@@ -85,6 +86,17 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
             "string",
             "null"
           ]
+        },
+        "engine": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SessionEngineInput"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Immutable engine selection. A new session defaults to the Lightspeed core.\nA named retry may omit the engine to observe the existing session."
         },
         "metadata": {
           "additionalProperties": {
@@ -364,6 +376,42 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           ],
           "type": "object"
         },
+        "EnvironmentMcpConfig": {
+          "additionalProperties": {
+            "not": {}
+          },
+          "description": "How a session uses the MCP servers its active environment advertises:\nthe stdio servers an operator installed on the machine. They are not in\nthe universe catalog, so exposure and approval are set here for all of\nthem.\n\nLightspeed always runs these servers on the environment and calls them\nitself, so they work with every model provider. A server's process is\nshared by the session's calls and keeps its state, such as an open browser\npage, until it has been unused for a while. The next call then starts a\nnew process and tells the model that the earlier state is gone.\n\nThe servers belong to the active environment and need `exec` access to it.\nTheir tools are named `<server>__<tool>`.",
+          "properties": {
+            "approval": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/RemoteMcpApprovalPolicy"
+                }
+              ],
+              "default": "never"
+            },
+            "exposure": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/RemoteMcpExposure"
+                }
+              ],
+              "default": "search",
+              "description": "`search`, the default, lets the model find tools on demand and starts\na server only when one is used. `inject` puts every tool into each\nrequest, which starts the servers when a turn begins."
+            },
+            "servers": {
+              "description": "Non-empty subset of the advertised server names offered to this\nsession; absent offers every advertised server.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
         "EnvironmentPromptsConfig": {
           "additionalProperties": {
             "not": {}
@@ -452,6 +500,44 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
             }
           },
           "type": "object"
+        },
+        "ExternalOptionValue": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "ExternalSessionConfig": {
+          "additionalProperties": {
+            "not": {}
+          },
+          "properties": {
+            "options": {
+              "additionalProperties": {
+                "$ref": "#/definitions/ExternalOptionValue"
+              },
+              "description": "Explicit overrides. Omitted IDs follow the harness's settings.",
+              "type": "object"
+            },
+            "type": {
+              "$ref": "#/definitions/ExternalSessionConfigKind"
+            }
+          },
+          "required": [
+            "type",
+            "options"
+          ],
+          "type": "object"
+        },
+        "ExternalSessionConfigKind": {
+          "enum": [
+            "external"
+          ],
+          "type": "string"
         },
         "FeaturesConfig": {
           "additionalProperties": {
@@ -663,6 +749,17 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           },
           "description": "Grants remote MCP tools by declaring attached servers from the universe MCP\ncatalog. Server ids must be unique; an empty list grants no MCP tools.",
           "properties": {
+            "environment": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/EnvironmentMcpConfig"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Offers the MCP servers installed on the session's active environment.\nAbsent offers none. Requires the `environments` feature."
+            },
             "servers": {
               "default": [],
               "items": {
@@ -827,6 +924,20 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
             }
           ]
         },
+        "RemoteMcpApprovalPolicy": {
+          "enum": [
+            "never",
+            "always"
+          ],
+          "type": "string"
+        },
+        "RemoteMcpExposure": {
+          "enum": [
+            "inject",
+            "search"
+          ],
+          "type": "string"
+        },
         "SessionConfig": {
           "additionalProperties": {
             "not": {}
@@ -887,6 +998,67 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           },
           "type": "object"
         },
+        "SessionConfigDocument": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ExternalSessionConfig"
+            },
+            {
+              "$ref": "#/definitions/SessionConfig"
+            }
+          ],
+          "description": "A session's configuration. The Lightspeed engine uses its existing sparse\ndocument. An external engine stores selected values by the harness's option ID."
+        },
+        "SessionEngineInput": {
+          "description": "The external launch is owned and advertised by the selected environment.",
+          "oneOf": [
+            {
+              "additionalProperties": {
+                "not": {}
+              },
+              "properties": {
+                "type": {
+                  "const": "core",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": {
+                "not": {}
+              },
+              "properties": {
+                "agentId": {
+                  "type": "string"
+                },
+                "cwd": {
+                  "description": "Absolute path in the environment. Omit to use envd's working directory.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "environmentId": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "external",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "environmentId",
+                "agentId"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "SubagentAgentRef": {
           "additionalProperties": {
             "not": {}
@@ -905,18 +1077,23 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           "additionalProperties": {
             "not": {}
           },
-          "description": "Grants sub-agent delegation: `agent_run` (joined, result inline) and\n`agent_spawn` (promise, joined with `await`) over the listed agent\nprofiles. Limits are root-scoped and attenuating: every descendant of a\nroot session counts against the root, and a nested grant can narrow but\nnever widen the limits pinned on its origin.",
+          "description": "Grants `agent_run` and `agent_delegate` over the listed profiles and\nenvironment agents. Every outstanding assignment counts against the root\nsession's concurrency limit. Nested grants can further narrow the limits.",
           "properties": {
             "agents": {
-              "description": "The agent menu. Every id must name an existing profile; the model\npicks by id and reads descriptions from the sub-agent catalog.",
+              "default": [],
+              "description": "Native delegates available by profile ID.",
               "items": {
                 "$ref": "#/definitions/SubagentAgentRef"
               },
               "type": "array"
             },
+            "allowEnvironmentAgents": {
+              "description": "Allow delegation to agents advertised by attached environments with exec or jobs access.",
+              "type": "boolean"
+            },
             "maxConcurrent": {
               "default": 8,
-              "description": "Open sessions under the root at any time, excluding the root.",
+              "description": "Maximum outstanding assignments across the delegation tree.",
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
@@ -944,9 +1121,6 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
               "type": "integer"
             }
           },
-          "required": [
-            "agents"
-          ],
           "type": "object"
         },
         "TimersFeature": {
@@ -1337,19 +1511,43 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
     }
   },
   {
+    "name": "lightspeed_session_config_options",
+    "method": "session/config/options",
+    "group": "session",
+    "summary": "Discover external session settings",
+    "description": "Returns the harness's current settings and this session's saved overrides. May wake the selected external agent. Requires an open external session.",
+    "paramsType": "SessionConfigOptionsParams",
+    "resultType": "SessionConfigOptionsResponse",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "additionalProperties": {
+        "not": {}
+      },
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "type": "object"
+    }
+  },
+  {
     "name": "lightspeed_session_config_put",
     "method": "session/config/put",
     "group": "session",
     "summary": "Replace session configuration",
-    "description": "Replaces the complete sparse config while the session is idle. Use the current config revision for safe read-modify-write; omitted features are revoked, an omitted model preserves the current model, and an identical document is a no-op. A newly attached MCP server must be usable; a held one that has gone away only drops out of later runs.",
+    "description": "Replaces the idle session's config. Pass expectedConfigRevision to guard edits. Identical writes preserve the revision. For a Lightspeed session, omitting the model keeps the current model. Any omitted features are revoked, and new MCP attachments must be usable. Removing an external option releases its override. The agent may keep its current value.",
     "paramsType": "SessionConfigPutParams",
     "resultType": "SessionConfigPutResponse",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
-      "description": "Replace the session config with a complete document. Anything omitted\nfrom the document reverts to defaults; an absent feature is revoked.\nRequires an idle session; putting an identical document is a no-op that\nleaves the revision untouched.",
+      "description": "Replace the configuration of an idle session. For core sessions, an\nabsent feature is revoked and an omitted model preserves the current model.\nFor external sessions, removing an option releases the override. The harness\ndetermines its effective value and can retain its current setting.\nPutting an identical document leaves the revision untouched.",
       "properties": {
         "config": {
-          "$ref": "#/definitions/SessionConfig"
+          "$ref": "#/definitions/SessionConfigDocument"
         },
         "expectedConfigRevision": {
           "description": "Checked against the session's current config revision when present;\nabsent replaces unconditionally.",
@@ -1603,6 +1801,42 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           ],
           "type": "object"
         },
+        "EnvironmentMcpConfig": {
+          "additionalProperties": {
+            "not": {}
+          },
+          "description": "How a session uses the MCP servers its active environment advertises:\nthe stdio servers an operator installed on the machine. They are not in\nthe universe catalog, so exposure and approval are set here for all of\nthem.\n\nLightspeed always runs these servers on the environment and calls them\nitself, so they work with every model provider. A server's process is\nshared by the session's calls and keeps its state, such as an open browser\npage, until it has been unused for a while. The next call then starts a\nnew process and tells the model that the earlier state is gone.\n\nThe servers belong to the active environment and need `exec` access to it.\nTheir tools are named `<server>__<tool>`.",
+          "properties": {
+            "approval": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/RemoteMcpApprovalPolicy"
+                }
+              ],
+              "default": "never"
+            },
+            "exposure": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/RemoteMcpExposure"
+                }
+              ],
+              "default": "search",
+              "description": "`search`, the default, lets the model find tools on demand and starts\na server only when one is used. `inject` puts every tool into each\nrequest, which starts the servers when a turn begins."
+            },
+            "servers": {
+              "description": "Non-empty subset of the advertised server names offered to this\nsession; absent offers every advertised server.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
         "EnvironmentPromptsConfig": {
           "additionalProperties": {
             "not": {}
@@ -1691,6 +1925,44 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
             }
           },
           "type": "object"
+        },
+        "ExternalOptionValue": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
+        },
+        "ExternalSessionConfig": {
+          "additionalProperties": {
+            "not": {}
+          },
+          "properties": {
+            "options": {
+              "additionalProperties": {
+                "$ref": "#/definitions/ExternalOptionValue"
+              },
+              "description": "Explicit overrides. Omitted IDs follow the harness's settings.",
+              "type": "object"
+            },
+            "type": {
+              "$ref": "#/definitions/ExternalSessionConfigKind"
+            }
+          },
+          "required": [
+            "type",
+            "options"
+          ],
+          "type": "object"
+        },
+        "ExternalSessionConfigKind": {
+          "enum": [
+            "external"
+          ],
+          "type": "string"
         },
         "FeaturesConfig": {
           "additionalProperties": {
@@ -1847,6 +2119,17 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           },
           "description": "Grants remote MCP tools by declaring attached servers from the universe MCP\ncatalog. Server ids must be unique; an empty list grants no MCP tools.",
           "properties": {
+            "environment": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/EnvironmentMcpConfig"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Offers the MCP servers installed on the session's active environment.\nAbsent offers none. Requires the `environments` feature."
+            },
             "servers": {
               "default": [],
               "items": {
@@ -1919,6 +2202,20 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
         "ProfileId": {
           "type": "string"
         },
+        "RemoteMcpApprovalPolicy": {
+          "enum": [
+            "never",
+            "always"
+          ],
+          "type": "string"
+        },
+        "RemoteMcpExposure": {
+          "enum": [
+            "inject",
+            "search"
+          ],
+          "type": "string"
+        },
         "SessionConfig": {
           "additionalProperties": {
             "not": {}
@@ -1979,6 +2276,17 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           },
           "type": "object"
         },
+        "SessionConfigDocument": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ExternalSessionConfig"
+            },
+            {
+              "$ref": "#/definitions/SessionConfig"
+            }
+          ],
+          "description": "A session's configuration. The Lightspeed engine uses its existing sparse\ndocument. An external engine stores selected values by the harness's option ID."
+        },
         "SubagentAgentRef": {
           "additionalProperties": {
             "not": {}
@@ -1997,18 +2305,23 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           "additionalProperties": {
             "not": {}
           },
-          "description": "Grants sub-agent delegation: `agent_run` (joined, result inline) and\n`agent_spawn` (promise, joined with `await`) over the listed agent\nprofiles. Limits are root-scoped and attenuating: every descendant of a\nroot session counts against the root, and a nested grant can narrow but\nnever widen the limits pinned on its origin.",
+          "description": "Grants `agent_run` and `agent_delegate` over the listed profiles and\nenvironment agents. Every outstanding assignment counts against the root\nsession's concurrency limit. Nested grants can further narrow the limits.",
           "properties": {
             "agents": {
-              "description": "The agent menu. Every id must name an existing profile; the model\npicks by id and reads descriptions from the sub-agent catalog.",
+              "default": [],
+              "description": "Native delegates available by profile ID.",
               "items": {
                 "$ref": "#/definitions/SubagentAgentRef"
               },
               "type": "array"
             },
+            "allowEnvironmentAgents": {
+              "description": "Allow delegation to agents advertised by attached environments with exec or jobs access.",
+              "type": "boolean"
+            },
             "maxConcurrent": {
               "default": 8,
-              "description": "Open sessions under the root at any time, excluding the root.",
+              "description": "Maximum outstanding assignments across the delegation tree.",
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
@@ -2036,9 +2349,6 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
               "type": "integer"
             }
           },
-          "required": [
-            "agents"
-          ],
           "type": "object"
         },
         "TimersFeature": {
@@ -2735,7 +3045,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
               "type": "object"
             },
             {
-              "description": "A client-owned catalog document: what the model may pick from (a\ndirectory, a roster, a menu), rendered by the client as text. Accepted\nonly by `session/context/append` under a client key; run input rejects\nit. A changed catalog supersedes the earlier version instead of\nreplacing it, so the earlier version stays rendered and the provider\nprefix cache holds; superseded versions are dropped at the next\ncontext rewrite or beyond a per-key cap.",
+              "description": "A client-owned catalog document: what the model may pick from (a\ndirectory, a roster, a menu), rendered by the client as text. Accepted\nonly by `session/context/append` under a client key; run input rejects\nit. Each changed version appends to the model's history. Earlier\nversions keep their positions until compaction covers them.",
               "properties": {
                 "text": {
                   "description": "The catalog body, plain text or Markdown.",
@@ -2943,7 +3253,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
               "type": "object"
             },
             {
-              "description": "A client-owned catalog document: what the model may pick from (a\ndirectory, a roster, a menu), rendered by the client as text. Accepted\nonly by `session/context/append` under a client key; run input rejects\nit. A changed catalog supersedes the earlier version instead of\nreplacing it, so the earlier version stays rendered and the provider\nprefix cache holds; superseded versions are dropped at the next\ncontext rewrite or beyond a per-key cap.",
+              "description": "A client-owned catalog document: what the model may pick from (a\ndirectory, a roster, a menu), rendered by the client as text. Accepted\nonly by `session/context/append` under a client key; run input rejects\nit. Each changed version appends to the model's history. Earlier\nversions keep their positions until compaction covers them.",
               "properties": {
                 "text": {
                   "description": "The catalog body, plain text or Markdown.",
@@ -3204,7 +3514,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
               "type": "object"
             },
             {
-              "description": "A client-owned catalog document: what the model may pick from (a\ndirectory, a roster, a menu), rendered by the client as text. Accepted\nonly by `session/context/append` under a client key; run input rejects\nit. A changed catalog supersedes the earlier version instead of\nreplacing it, so the earlier version stays rendered and the provider\nprefix cache holds; superseded versions are dropped at the next\ncontext rewrite or beyond a per-key cap.",
+              "description": "A client-owned catalog document: what the model may pick from (a\ndirectory, a roster, a menu), rendered by the client as text. Accepted\nonly by `session/context/append` under a client key; run input rejects\nit. Each changed version appends to the model's history. Earlier\nversions keep their positions until compaction covers them.",
               "properties": {
                 "text": {
                   "description": "The catalog body, plain text or Markdown.",
@@ -3497,24 +3807,21 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
     }
   },
   {
-    "name": "lightspeed_session_runs_approvals_decide",
-    "method": "session/runs/approvals/decide",
+    "name": "lightspeed_session_interactions_respond",
+    "method": "session/interactions/respond",
     "group": "session",
-    "summary": "Decide pending run approvals",
-    "description": "Approves or rejects pending MCP tool calls on the named active run. Valid decisions apply independently; the run resumes only after every pending approval has a decision. A decision whose wait runs out reports status pending and can still apply.",
-    "paramsType": "RunApprovalsDecideParams",
-    "resultType": "RunApprovalsDecideResponse",
+    "summary": "Respond to session interactions",
+    "description": "Accepts or declines open approvals and questions, with values for a question's fields. Responses apply independently; the first valid one settles an interaction. An accepted non-blocking answer steers the active run or starts one, named by deliveredTo. A response whose wait runs out reports pending and can still apply.",
+    "paramsType": "InteractionsRespondParams",
+    "resultType": "InteractionsRespondResponse",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "properties": {
-        "decisions": {
+        "responses": {
           "items": {
-            "$ref": "#/definitions/ApprovalDecisionInput"
+            "$ref": "#/definitions/InteractionResponseInput"
           },
           "type": "array"
-        },
-        "runId": {
-          "type": "string"
         },
         "sessionId": {
           "type": "string"
@@ -3522,38 +3829,71 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
       },
       "required": [
         "sessionId",
-        "runId",
-        "decisions"
+        "responses"
       ],
       "type": "object",
       "definitions": {
-        "ApprovalDecisionInput": {
-          "properties": {
-            "approvalId": {
+        "InteractionAction": {
+          "oneOf": [
+            {
+              "const": "accept",
+              "description": "Approve, or answer with `values`.",
               "type": "string"
             },
-            "decision": {
-              "$ref": "#/definitions/ApprovalDecisionKind"
+            {
+              "const": "decline",
+              "description": "Reject, or dismiss the question.",
+              "type": "string"
+            }
+          ]
+        },
+        "InteractionResponseInput": {
+          "properties": {
+            "action": {
+              "$ref": "#/definitions/InteractionAction"
+            },
+            "interactionId": {
+              "type": "string"
             },
             "note": {
               "type": [
                 "string",
                 "null"
               ]
+            },
+            "values": {
+              "additionalProperties": {
+                "$ref": "#/definitions/InteractionValue"
+              },
+              "description": "Answers keyed by field id. Required with `accept` for each required\nfield; a decline carries none.",
+              "type": "object"
             }
           },
           "required": [
-            "approvalId",
-            "decision"
+            "interactionId",
+            "action"
           ],
           "type": "object"
         },
-        "ApprovalDecisionKind": {
-          "enum": [
-            "approve",
-            "reject"
+        "InteractionValue": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
           ],
-          "type": "string"
+          "description": "One value of a response: a string, number, boolean, or list of strings,\nas the field's input type requires."
         }
       }
     }
@@ -3563,14 +3903,14 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
     "method": "session/runs/steer",
     "group": "session",
     "summary": "Steer the active run",
-    "description": "Injects input into the named active run; the model sees it at the next turn boundary without interrupting the in-flight turn. A parked run holds it without waking. Rejected for queued, cancelling, or finished runs. Supply submissionId so a retry lands once; a wait that runs out fails with operationPending and the steering can still land.",
+    "description": "A Lightspeed run receives steering at its next turn boundary. A parked run holds the instruction until it resumes. An external agent that supports steering can receive text during its active prompt. Queued, cancelling, and finished runs reject steering. Retry with the same submissionId. On operationPending, the instruction may still arrive.",
     "paramsType": "RunSteerParams",
     "resultType": "RunSteerResponse",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "properties": {
         "items": {
-          "description": "Steering input, same vocabulary as run input. Delivered to the model\nat the next turn boundary of the run; it does not interrupt the\nin-flight turn or wake a parked run. If the run fails before that\nboundary, the input still enters context and the next run sees it as\nhistory. Cancelling the run drops it.",
+          "description": "Steering input, same vocabulary as run input. Delivered to the model\nat the next turn boundary of the run; it does not interrupt the\nin-flight turn or wake a parked run. If the run fails before that\nboundary, the input still enters context and the next run sees it as\nhistory. Cancelling the run drops it. External agents that advertise\nsteering accept user text and acknowledge injection into the active prompt.",
           "items": {
             "$ref": "#/definitions/InputItem"
           },
@@ -3699,7 +4039,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
               "type": "object"
             },
             {
-              "description": "A client-owned catalog document: what the model may pick from (a\ndirectory, a roster, a menu), rendered by the client as text. Accepted\nonly by `session/context/append` under a client key; run input rejects\nit. A changed catalog supersedes the earlier version instead of\nreplacing it, so the earlier version stays rendered and the provider\nprefix cache holds; superseded versions are dropped at the next\ncontext rewrite or beyond a per-key cap.",
+              "description": "A client-owned catalog document: what the model may pick from (a\ndirectory, a roster, a menu), rendered by the client as text. Accepted\nonly by `session/context/append` under a client key; run input rejects\nit. Each changed version appends to the model's history. Earlier\nversions keep their positions until compaction covers them.",
               "properties": {
                 "text": {
                   "description": "The catalog body, plain text or Markdown.",
@@ -4028,6 +4368,42 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           ],
           "type": "object"
         },
+        "EnvironmentMcpConfig": {
+          "additionalProperties": {
+            "not": {}
+          },
+          "description": "How a session uses the MCP servers its active environment advertises:\nthe stdio servers an operator installed on the machine. They are not in\nthe universe catalog, so exposure and approval are set here for all of\nthem.\n\nLightspeed always runs these servers on the environment and calls them\nitself, so they work with every model provider. A server's process is\nshared by the session's calls and keeps its state, such as an open browser\npage, until it has been unused for a while. The next call then starts a\nnew process and tells the model that the earlier state is gone.\n\nThe servers belong to the active environment and need `exec` access to it.\nTheir tools are named `<server>__<tool>`.",
+          "properties": {
+            "approval": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/RemoteMcpApprovalPolicy"
+                }
+              ],
+              "default": "never"
+            },
+            "exposure": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/RemoteMcpExposure"
+                }
+              ],
+              "default": "search",
+              "description": "`search`, the default, lets the model find tools on demand and starts\na server only when one is used. `inject` puts every tool into each\nrequest, which starts the servers when a turn begins."
+            },
+            "servers": {
+              "description": "Non-empty subset of the advertised server names offered to this\nsession; absent offers every advertised server.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
         "EnvironmentPromptsConfig": {
           "additionalProperties": {
             "not": {}
@@ -4327,6 +4703,17 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           },
           "description": "Grants remote MCP tools by declaring attached servers from the universe MCP\ncatalog. Server ids must be unique; an empty list grants no MCP tools.",
           "properties": {
+            "environment": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/EnvironmentMcpConfig"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Offers the MCP servers installed on the session's active environment.\nAbsent offers none. Requires the `environments` feature."
+            },
             "servers": {
               "default": [],
               "items": {
@@ -4491,6 +4878,20 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
             }
           ]
         },
+        "RemoteMcpApprovalPolicy": {
+          "enum": [
+            "never",
+            "always"
+          ],
+          "type": "string"
+        },
+        "RemoteMcpExposure": {
+          "enum": [
+            "inject",
+            "search"
+          ],
+          "type": "string"
+        },
         "SessionConfig": {
           "additionalProperties": {
             "not": {}
@@ -4569,18 +4970,23 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           "additionalProperties": {
             "not": {}
           },
-          "description": "Grants sub-agent delegation: `agent_run` (joined, result inline) and\n`agent_spawn` (promise, joined with `await`) over the listed agent\nprofiles. Limits are root-scoped and attenuating: every descendant of a\nroot session counts against the root, and a nested grant can narrow but\nnever widen the limits pinned on its origin.",
+          "description": "Grants `agent_run` and `agent_delegate` over the listed profiles and\nenvironment agents. Every outstanding assignment counts against the root\nsession's concurrency limit. Nested grants can further narrow the limits.",
           "properties": {
             "agents": {
-              "description": "The agent menu. Every id must name an existing profile; the model\npicks by id and reads descriptions from the sub-agent catalog.",
+              "default": [],
+              "description": "Native delegates available by profile ID.",
               "items": {
                 "$ref": "#/definitions/SubagentAgentRef"
               },
               "type": "array"
             },
+            "allowEnvironmentAgents": {
+              "description": "Allow delegation to agents advertised by attached environments with exec or jobs access.",
+              "type": "boolean"
+            },
             "maxConcurrent": {
               "default": 8,
-              "description": "Open sessions under the root at any time, excluding the root.",
+              "description": "Maximum outstanding assignments across the delegation tree.",
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
@@ -4608,9 +5014,6 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
               "type": "integer"
             }
           },
-          "required": [
-            "agents"
-          ],
           "type": "object"
         },
         "TimersFeature": {
@@ -5153,6 +5556,27 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
     "description": "Returns one environment: its source, lifecycle state, derived display status, state message, close reason, daemon build, and the latest provider observation.",
     "paramsType": "EnvironmentReadParams",
     "resultType": "EnvironmentReadResponse",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "environmentId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "environmentId"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "lightspeed_environments_agents_list",
+    "method": "environments/agents/list",
+    "group": "environments",
+    "summary": "List environment agents",
+    "description": "Reads the configured agents advertised by the live environment daemon. An environment without configured agents returns an empty list. A powered-down environment can wake on this handshake.",
+    "paramsType": "EnvironmentAgentListParams",
+    "resultType": "EnvironmentAgentListResponse",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "properties": {
@@ -6098,6 +6522,42 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           ],
           "type": "object"
         },
+        "EnvironmentMcpConfig": {
+          "additionalProperties": {
+            "not": {}
+          },
+          "description": "How a session uses the MCP servers its active environment advertises:\nthe stdio servers an operator installed on the machine. They are not in\nthe universe catalog, so exposure and approval are set here for all of\nthem.\n\nLightspeed always runs these servers on the environment and calls them\nitself, so they work with every model provider. A server's process is\nshared by the session's calls and keeps its state, such as an open browser\npage, until it has been unused for a while. The next call then starts a\nnew process and tells the model that the earlier state is gone.\n\nThe servers belong to the active environment and need `exec` access to it.\nTheir tools are named `<server>__<tool>`.",
+          "properties": {
+            "approval": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/RemoteMcpApprovalPolicy"
+                }
+              ],
+              "default": "never"
+            },
+            "exposure": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/RemoteMcpExposure"
+                }
+              ],
+              "default": "search",
+              "description": "`search`, the default, lets the model find tools on demand and starts\na server only when one is used. `inject` puts every tool into each\nrequest, which starts the servers when a turn begins."
+            },
+            "servers": {
+              "description": "Non-empty subset of the advertised server names offered to this\nsession; absent offers every advertised server.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
         "EnvironmentPromptsConfig": {
           "additionalProperties": {
             "not": {}
@@ -6342,6 +6802,17 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           },
           "description": "Grants remote MCP tools by declaring attached servers from the universe MCP\ncatalog. Server ids must be unique; an empty list grants no MCP tools.",
           "properties": {
+            "environment": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/EnvironmentMcpConfig"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Offers the MCP servers installed on the session's active environment.\nAbsent offers none. Requires the `environments` feature."
+            },
             "servers": {
               "default": [],
               "items": {
@@ -6470,6 +6941,20 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           ],
           "type": "object"
         },
+        "RemoteMcpApprovalPolicy": {
+          "enum": [
+            "never",
+            "always"
+          ],
+          "type": "string"
+        },
+        "RemoteMcpExposure": {
+          "enum": [
+            "inject",
+            "search"
+          ],
+          "type": "string"
+        },
         "SessionConfig": {
           "additionalProperties": {
             "not": {}
@@ -6548,18 +7033,23 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           "additionalProperties": {
             "not": {}
           },
-          "description": "Grants sub-agent delegation: `agent_run` (joined, result inline) and\n`agent_spawn` (promise, joined with `await`) over the listed agent\nprofiles. Limits are root-scoped and attenuating: every descendant of a\nroot session counts against the root, and a nested grant can narrow but\nnever widen the limits pinned on its origin.",
+          "description": "Grants `agent_run` and `agent_delegate` over the listed profiles and\nenvironment agents. Every outstanding assignment counts against the root\nsession's concurrency limit. Nested grants can further narrow the limits.",
           "properties": {
             "agents": {
-              "description": "The agent menu. Every id must name an existing profile; the model\npicks by id and reads descriptions from the sub-agent catalog.",
+              "default": [],
+              "description": "Native delegates available by profile ID.",
               "items": {
                 "$ref": "#/definitions/SubagentAgentRef"
               },
               "type": "array"
             },
+            "allowEnvironmentAgents": {
+              "description": "Allow delegation to agents advertised by attached environments with exec or jobs access.",
+              "type": "boolean"
+            },
             "maxConcurrent": {
               "default": 8,
-              "description": "Open sessions under the root at any time, excluding the root.",
+              "description": "Maximum outstanding assignments across the delegation tree.",
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
@@ -6587,9 +7077,6 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
               "type": "integer"
             }
           },
-          "required": [
-            "agents"
-          ],
           "type": "object"
         },
         "TimersFeature": {
@@ -7220,6 +7707,42 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           ],
           "type": "object"
         },
+        "EnvironmentMcpConfig": {
+          "additionalProperties": {
+            "not": {}
+          },
+          "description": "How a session uses the MCP servers its active environment advertises:\nthe stdio servers an operator installed on the machine. They are not in\nthe universe catalog, so exposure and approval are set here for all of\nthem.\n\nLightspeed always runs these servers on the environment and calls them\nitself, so they work with every model provider. A server's process is\nshared by the session's calls and keeps its state, such as an open browser\npage, until it has been unused for a while. The next call then starts a\nnew process and tells the model that the earlier state is gone.\n\nThe servers belong to the active environment and need `exec` access to it.\nTheir tools are named `<server>__<tool>`.",
+          "properties": {
+            "approval": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/RemoteMcpApprovalPolicy"
+                }
+              ],
+              "default": "never"
+            },
+            "exposure": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/RemoteMcpExposure"
+                }
+              ],
+              "default": "search",
+              "description": "`search`, the default, lets the model find tools on demand and starts\na server only when one is used. `inject` puts every tool into each\nrequest, which starts the servers when a turn begins."
+            },
+            "servers": {
+              "description": "Non-empty subset of the advertised server names offered to this\nsession; absent offers every advertised server.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
         "EnvironmentPromptsConfig": {
           "additionalProperties": {
             "not": {}
@@ -7464,6 +7987,17 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           },
           "description": "Grants remote MCP tools by declaring attached servers from the universe MCP\ncatalog. Server ids must be unique; an empty list grants no MCP tools.",
           "properties": {
+            "environment": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/EnvironmentMcpConfig"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Offers the MCP servers installed on the session's active environment.\nAbsent offers none. Requires the `environments` feature."
+            },
             "servers": {
               "default": [],
               "items": {
@@ -7592,6 +8126,20 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           ],
           "type": "object"
         },
+        "RemoteMcpApprovalPolicy": {
+          "enum": [
+            "never",
+            "always"
+          ],
+          "type": "string"
+        },
+        "RemoteMcpExposure": {
+          "enum": [
+            "inject",
+            "search"
+          ],
+          "type": "string"
+        },
         "SessionConfig": {
           "additionalProperties": {
             "not": {}
@@ -7670,18 +8218,23 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           "additionalProperties": {
             "not": {}
           },
-          "description": "Grants sub-agent delegation: `agent_run` (joined, result inline) and\n`agent_spawn` (promise, joined with `await`) over the listed agent\nprofiles. Limits are root-scoped and attenuating: every descendant of a\nroot session counts against the root, and a nested grant can narrow but\nnever widen the limits pinned on its origin.",
+          "description": "Grants `agent_run` and `agent_delegate` over the listed profiles and\nenvironment agents. Every outstanding assignment counts against the root\nsession's concurrency limit. Nested grants can further narrow the limits.",
           "properties": {
             "agents": {
-              "description": "The agent menu. Every id must name an existing profile; the model\npicks by id and reads descriptions from the sub-agent catalog.",
+              "default": [],
+              "description": "Native delegates available by profile ID.",
               "items": {
                 "$ref": "#/definitions/SubagentAgentRef"
               },
               "type": "array"
             },
+            "allowEnvironmentAgents": {
+              "description": "Allow delegation to agents advertised by attached environments with exec or jobs access.",
+              "type": "boolean"
+            },
             "maxConcurrent": {
               "default": 8,
-              "description": "Open sessions under the root at any time, excluding the root.",
+              "description": "Maximum outstanding assignments across the delegation tree.",
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
@@ -7709,9 +8262,6 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
               "type": "integer"
             }
           },
-          "required": [
-            "agents"
-          ],
           "type": "object"
         },
         "TimersFeature": {
@@ -8772,7 +9322,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           ]
         },
         "metadata": {
-          "description": "Non-secret, caller-defined metadata stored on the grant and returned\nby reads (for example which product a pasted subscription token\nbelongs to). Must be a JSON object; never put secret material here."
+          "description": "Non-secret, caller-defined metadata stored on the grant and returned\nby reads (for example which system a pasted token belongs to). Must\nbe a JSON object; never put secret material here."
         },
         "providerId": {
           "type": [

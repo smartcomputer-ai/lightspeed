@@ -1,7 +1,8 @@
 import { createElement } from "react";
 import { renderToStaticMarkup, renderToString } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import type { TranscriptToolCall, TranscriptToolGroup } from "@/lib/sessions/transcript";
+import type { SessionEvent, SessionItem } from "@/api";
+import { applyEvents, emptyTranscript, type TranscriptToolCall, type TranscriptToolGroup } from "@/lib/sessions/transcript";
 import {
   ToolGroupTrace,
   TranscriptLinksContext,
@@ -33,6 +34,42 @@ describe("tool trace names", () => {
 });
 
 describe("step rows", () => {
+  it("shows an external command's failed result with its activity and duration", () => {
+    const command = "cargo test --workspace --locked";
+    const committed = (seq: number, entry: Omit<SessionItem, "content" | "source">): SessionEvent => ({
+      sessionId: "session", cursor: { seq }, observedAtMs: seq, joins: { runId: "run" },
+      kind: { type: "externalEntriesCommitted", entries: [{
+        ...entry, content: { blobRef: `sha256:${entry.id}`, mime: "text/plain", providerKind: null },
+        source: { type: "externalAgent", runId: "run" },
+      }] },
+    });
+    const step = (status: "running" | "failed", durationMs?: number) => ({
+      summary: { group: "execute" as const, verb: "Run", target: command },
+      toolName: command, status, isError: status === "failed", ...(durationMs ? { durationMs } : {}),
+    });
+    const state = applyEvents(emptyTranscript(), [
+      committed(1, { id: "i-1-call", providerItemId: "c1", kind: { type: "toolCall", callId: "i-1-call", name: command },
+        text: '{"cwd":"/workspace"}', display: step("running") }),
+      committed(2, { id: "i-1-result", providerItemId: "c1", kind: { type: "toolResult", callId: "i-1-call", isError: true },
+        text: "exit 1", display: step("failed", 1200) }),
+    ]);
+    const entry = state.entries[0];
+    if (entry?.kind !== "tool-group") throw new Error("Expected a tool group");
+    const html = render(entry);
+    expect(text(html)).toBe(`Run ${command} failed · 1.2s`);
+    expect(html).toContain('data-icon-role="ExecuteToolIcon"');
+    expect(html).toContain("text-blue-700");
+    expect(html).toContain('class="text-amber-700 dark:text-amber-300">failed</span>');
+    expect(html).not.toContain("destructive");
+  });
+
+  it("shows an unclassified external title once without appending its working directory", () => {
+    const html = render(group([call({
+      external: true, toolName: "Inspect the workspace", argumentsJson: '{"cwd":"/workspace"}',
+    })]));
+    expect(text(html)).toBe("Inspect the workspace");
+  });
+
   it("gives code orchestration a distinct icon and color without showing the source", () => {
     const html = render(group([call({
       toolName: "code_execute", argumentsJson: '{"code":"text(secret)"}',

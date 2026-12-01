@@ -138,7 +138,7 @@ mod tests {
             entry_guard_attempted: false,
             active_turn_id: None,
             active_tool_batch_id: batch.map(harness::ToolBatchId::new),
-            approvals: Default::default(),
+            interactions: Default::default(),
             parked_tool_batch: None,
             tool_batches: Default::default(),
             completed_tool_batches: Default::default(),

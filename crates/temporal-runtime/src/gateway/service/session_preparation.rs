@@ -20,6 +20,11 @@ impl SessionPreparationService {
     ) -> ToolsetConfig {
         let features = &session_config.features;
         let mut config = ToolsetConfig::empty();
+        config.agent_message = features
+            .subagents
+            .as_ref()
+            .is_some_and(harness::SubagentsFeature::can_delegate);
+        config.agent_close = config.agent_message;
         config.environment_read = features.environments.is_some();
         config.environment_selection = features
             .environments
@@ -51,8 +56,8 @@ impl SessionPreparationService {
         if features.timers.is_some() {
             config.concurrency = tools::concurrency::ConcurrencyToolsetConfig::timer();
         } else if features.subagents.is_some() {
-            // `agent_spawn` returns promises the model joins with the base
-            // concurrency tools. Sleep stays behind the timers grant.
+            // An existing assignment's promise remains controllable after the
+            // last delegate is disabled. Sleep stays behind the timers grant.
             config.concurrency = tools::concurrency::ConcurrencyToolsetConfig::enabled();
         }
         if include_environment_tools && let Some(environment) = &features.environments {
@@ -162,7 +167,7 @@ impl SessionPreparationService {
         Ok(declarations)
     }
 
-    pub(crate) async fn core_subagent_workflow_tool_declarations(
+    async fn core_subagent_workflow_tool_declarations(
         &self,
     ) -> Result<Vec<WorkflowToolDeclaration>, AgentApiError> {
         let recipe_bytes = serde_json::to_vec(&temporal_workflow::WorkflowToolRecipeV1 {
@@ -201,7 +206,7 @@ impl SessionPreparationService {
                 },
             ),
             (
-                tools::subagents::SubagentToolKind::Spawn,
+                tools::subagents::SubagentToolKind::Delegate,
                 WorkflowToolCompletion::Promises {
                     reply_schema_ref: Some(reply_schema_ref.clone()),
                     deadline_after_ms: None,
@@ -213,10 +218,7 @@ impl SessionPreparationService {
         let mut declarations = Vec::with_capacity(definitions.len());
         for (kind, completion) in definitions {
             let tool = tools::definitions::register(
-                match kind {
-                    tools::subagents::SubagentToolKind::Run => "subagent.run",
-                    tools::subagents::SubagentToolKind::Spawn => "subagent.spawn",
-                },
+                kind.builtin_tool_id(),
                 Default::default(),
                 harness::ToolParallelism::ParallelSafe,
                 Default::default(),
@@ -296,6 +298,7 @@ impl SessionPreparationService {
 
     pub(crate) async fn prepare_toolset(
         &self,
+        session_id: &SessionId,
         source: SessionToolsetSource,
     ) -> Result<SessionToolsetPreparation, AgentApiError> {
         let session_config = &source.config;
@@ -305,7 +308,11 @@ impl SessionPreparationService {
             .as_ref()
             .and_then(|environments| environments.tool_access())
             .is_some_and(|access| access.allows_jobs());
-        let subagents = session_config.features.subagents.is_some();
+        let subagents = session_config
+            .features
+            .subagents
+            .as_ref()
+            .is_some_and(harness::SubagentsFeature::can_delegate);
         let code_mode = session_config.features.code_mode.is_some();
         let mut declarations = Vec::new();
         if jobs {
@@ -336,12 +343,20 @@ impl SessionPreparationService {
         let mut validation_state = harness::CoreAgentState::new();
         validation_state.workflow_tools.bindings = source.bindings.clone();
         validate_code_deadline_for_existing_bindings(&validation_state, &session_config.features)?;
+        // A recorded system binding is visible only while the feature set
+        // declares it, even after its tool is retired.
+        let mut bindings = source.bindings.clone();
+        bindings.retain(|id, _| {
+            !source.system_binding_ids.contains(id)
+                || declarations
+                    .iter()
+                    .any(|declaration| declaration.definition.workflow_tool_id == *id)
+        });
         declarations.retain(|declaration| {
             !source
                 .bindings
                 .contains_key(&declaration.definition.workflow_tool_id)
         });
-        let mut bindings = source.bindings.clone();
         for declaration in &declarations {
             let binding = harness::WorkflowToolBinding::admit(
                 self.store.config().universe_id,
@@ -367,6 +382,25 @@ impl SessionPreparationService {
             session_config.features.environments.is_some(),
             jobs,
         );
+        let record = self
+            .store
+            .load_session(session_id)
+            .await
+            .map_err(map_session_store_error)?;
+        // A native child can report to its parent without its own delegation grant.
+        if !config.agent_message {
+            config.agent_message = record.as_ref().is_some_and(|record| {
+                record.engine == harness::storage::SessionEngine::Core && record.origin.is_some()
+            });
+        }
+        // Questions need someone to answer them. A child reports to its parent
+        // with agent_message, and a lifecycle controller such as a bot does not
+        // answer questions.
+        config.ask_user = record.as_ref().is_some_and(|record| {
+            record.engine == harness::storage::SessionEngine::Core
+                && record.origin.is_none()
+                && !record.lifecycle_controlled
+        });
         enable_concurrency_for_workflow_tools(&mut config, materialized.iter().copied());
         let mut toolset = register_toolset(&config)
             .map_err(|e| AgentApiError::internal(format!("build session tools: {e}")))?;
@@ -548,7 +582,9 @@ impl SessionPreparationService {
                 Some(environment_id)
             }
         };
-        let toolset = self.prepare_toolset(request.source).await?;
+        let toolset = self
+            .prepare_toolset(&request.session_id, request.source)
+            .await?;
         Ok(temporal_workflow::SessionProfilePreparation {
             toolset,
             instructions,

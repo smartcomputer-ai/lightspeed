@@ -53,15 +53,15 @@ function setup(role: string, stored: Record<string, boolean>) {
 
 it("works out what is on from defaults and switches", () => {
   // Nothing stored: every feature is off.
-  expect(effectiveFeatures({})).toEqual({ bots: false });
-  expect(effectiveFeatures(null)).toEqual({ bots: false });
-  expect(effectiveFeatures({ bots: true })).toEqual({ bots: true });
+  expect(effectiveFeatures({})).toEqual({ bots: false, externalSessions: false });
+  expect(effectiveFeatures(null)).toEqual({ bots: false, externalSessions: false });
+  expect(effectiveFeatures({ bots: true })).toEqual({ bots: true, externalSessions: false });
 });
 
 it("skips a stored entry it cannot read without touching the others", () => {
-  expect(effectiveFeatures({ nonsense: true })).toEqual({ bots: false });
-  expect(effectiveFeatures({ bots: true, nonsense: true })).toEqual({ bots: true });
-  expect(effectiveFeatures("on")).toEqual({ bots: false });
+  expect(effectiveFeatures({ nonsense: true })).toEqual({ bots: false, externalSessions: false });
+  expect(effectiveFeatures({ bots: true, nonsense: true })).toEqual({ bots: true, externalSessions: false });
+  expect(effectiveFeatures("on")).toEqual({ bots: false, externalSessions: false });
   expect(mergeFeatureOverrides({ nonsense: true }, { bots: true })).toEqual({ bots: true });
 });
 
@@ -73,14 +73,14 @@ it("stores only switches away from their default", () => {
 it("names the feature a runtime method belongs to", () => {
   expect(featureOfMethod("bots/list")).toBe("bots");
   expect(featureOfMethod("bots/triggers/put")).toBe("bots");
-  for (const method of ["session/start", "profiles/list", "bots", "robots/list"]) {
+  for (const method of ["session/start", "environments/agents/list", "profiles/list", "bots", "robots/list"]) {
     expect(featureOfMethod(method), method).toBeNull();
   }
 });
 
 it("shows a universe that stored nothing with every feature off", async () => {
   const response = await setup("viewer", {}).request();
-  expect(await response.json()).toMatchObject({ features: { bots: false } });
+  expect(await response.json()).toMatchObject({ features: { bots: false, externalSessions: false } });
 });
 
 it("shows every member what is on, not what is stored", async () => {
@@ -94,12 +94,12 @@ it.each(["viewer", "contributor", "operator"])("keeps switching features with ad
   expect(sets).toEqual([]);
 });
 
-it("lets an admin switch a feature on, merged into what was stored", async () => {
-  const { request, sets } = setup("owner", {});
-  const response = await request("PATCH", { features: { bots: true } });
+it("lets an Owner enable external sessions independently of bots", async () => {
+  const { request, sets } = setup("owner", { bots: true });
+  const response = await request("PATCH", { features: { externalSessions: true } });
   expect(response.status).toBe(200);
-  expect(sets).toEqual([{ features: { bots: true } }]);
-  expect(await response.json()).toMatchObject({ features: { bots: true } });
+  expect(sets).toEqual([{ features: { bots: true, externalSessions: true } }]);
+  expect(await response.json()).toMatchObject({ features: { bots: true, externalSessions: true } });
 });
 
 it("stores nothing for a switch an admin turns back off", async () => {

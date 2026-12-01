@@ -1034,7 +1034,7 @@ async fn a_refused_begin_and_an_abort_leave_no_created_directories() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_receipt_names_its_staging_until_removal_is_confirmed() {
-    use super::journal::{self, Record, StageRecord};
+    use super::journal::{self, Journal, Record, StageRecord};
 
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
@@ -1054,28 +1054,28 @@ async fn a_receipt_names_its_staging_until_removal_is_confirmed() {
     // there and the receipt names it.
     let stage = ".lightspeed-transfer-0123456789abcdef0123456789abcdef";
     std::fs::create_dir_all(root.join(stage).join("tree/replaced")).unwrap();
-    let journal = root.join(".state/transfers");
-    journal::write(
-        &journal,
-        &id("done"),
-        &Record {
-            format: journal::JournalFormat::native(),
-            params: BeginTransferParams {
-                operation_id: id("done"),
-                selection,
-                limits: limits(),
+    let journal = Journal::open(&root.join(".state")).unwrap();
+    journal
+        .write(
+            &id("done"),
+            &Record {
+                format: journal::JournalFormat::native(),
+                params: BeginTransferParams {
+                    operation_id: id("done"),
+                    selection,
+                    limits: limits(),
+                },
+                status: status.clone(),
+                stage: Some(StageRecord::new(&[], stage)),
+                spool: None,
+                committing: false,
             },
-            status: status.clone(),
-            stage: Some(StageRecord::new(&[], stage)),
-            spool: None,
-            committing: false,
-        },
-    )
-    .unwrap();
+        )
+        .unwrap();
 
     let fs = filesystem(&root, true);
     assert!(!root.join(stage).exists(), "recovery removes the stage");
-    let record = journal::read(&journal, &id("done")).unwrap().unwrap();
+    let record = journal.read(&id("done")).unwrap().unwrap();
     assert!(record.stage.is_none());
     let answered = fs
         .transfer_get_status(&context(), operation("done"))
@@ -1086,7 +1086,7 @@ async fn a_receipt_names_its_staging_until_removal_is_confirmed() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn restart_during_commit_preserves_the_destination_and_reports_uncertainty() {
-    use super::journal;
+    use super::journal::Journal;
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     {
@@ -1105,13 +1105,11 @@ async fn restart_during_commit_preserves_the_destination_and_reports_uncertainty
             .await
             .unwrap();
     }
-    let directory = root.join(".state/transfers");
-    let mut record = journal::read(&directory, &id("committing"))
-        .unwrap()
-        .unwrap();
+    let journal = Journal::open(&root.join(".state")).unwrap();
+    let mut record = journal.read(&id("committing")).unwrap().unwrap();
     record.status.phase = TransferPhase::Ready;
     record.committing = true;
-    journal::write(&directory, &id("committing"), &record).unwrap();
+    journal.write(&id("committing"), &record).unwrap();
     std::fs::write(root.join("out"), b"already published").unwrap();
     let fs = filesystem(&root, true);
     let status = fs
@@ -1126,4 +1124,50 @@ async fn restart_during_commit_preserves_the_destination_and_reports_uncertainty
         std::fs::read(root.join("out")).unwrap(),
         b"already published"
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn records_this_daemon_cannot_interpret_are_quarantined_and_free_their_id() {
+    use super::journal::{Journal, JournalFormat};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let selection = TransferSelection::Materialize {
+        destination: path(&root, "out"),
+        on_existing: TransferOnExisting::Replace,
+    };
+    {
+        let fs = filesystem(&root, true);
+        begin(&fs, "foreign", selection.clone()).await.unwrap();
+        fs.transfer_abort(&context(), operation("foreign"))
+            .await
+            .unwrap();
+    }
+    let journal = Journal::open(&root.join(".state")).unwrap();
+    let mut record = journal.read(&id("foreign")).unwrap().unwrap();
+    record.format = if cfg!(windows) {
+        JournalFormat::PosixBytes
+    } else {
+        JournalFormat::WindowsUtf16Le
+    };
+    // A stage the foreign record names must survive recovery untouched.
+    let stage = ".lightspeed-transfer-0123456789abcdef0123456789abcdef";
+    std::fs::create_dir(root.join(stage)).unwrap();
+    record.stage = Some(super::journal::StageRecord::new(&[], stage));
+    journal.write(&id("foreign"), &record).unwrap();
+    // A quarantined record past its retention goes with the next quarantine.
+    crate::state_db::connect(&root.join(".state"), crate::state_db::Durability::Buffered)
+        .unwrap()
+        .execute(
+            "INSERT INTO transfer_quarantine(id, record, reason, quarantined_ms)
+             VALUES ('ancient', '{}', 'test', 0)",
+            [],
+        )
+        .unwrap();
+
+    let fs = filesystem(&root, true);
+    assert!(root.join(stage).exists());
+    assert!(journal.read(&id("foreign")).unwrap().is_none());
+    assert_eq!(journal.quarantined(), ["foreign"]);
+    let status = begin(&fs, "foreign", selection).await.unwrap();
+    assert_eq!(status.phase, TransferPhase::Inventory);
 }

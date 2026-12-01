@@ -108,8 +108,8 @@ pub struct CredentialGrantImportParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_ms: Option<i64>,
     /// Non-secret, caller-defined metadata stored on the grant and returned
-    /// by reads (for example which product a pasted subscription token
-    /// belongs to). Must be a JSON object; never put secret material here.
+    /// by reads (for example which system a pasted token belongs to). Must
+    /// be a JSON object; never put secret material here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<serde_json::Value>,
 }

@@ -56,7 +56,6 @@ const universeReads = [
   "models/defaults",
   "bots",
   "integrations/github",
-  "integrations/subscriptions",
 ];
 
 describe("demo router", () => {
@@ -131,15 +130,15 @@ describe("demo router", () => {
     expect(created.status).toBe(201);
     expect(created.json).toMatchObject({ icon: "orbit", iconColor: "default" });
   });
-  it("keeps bots on in the seeded universes while a new universe starts with bots off", async () => {
+  it("defaults external session creation off in both seeded and new universes", async () => {
     const { store, call } = await boot();
     const seeded = (await call("GET", "/api/ui/universes")).json as Universe[];
     expect(seeded).toHaveLength(3);
     for (const universe of seeded) {
-      expect(universe.features, universe.handle).toEqual({ bots: true });
+      expect(universe.features, universe.handle).toEqual({ bots: true, externalSessions: false });
     }
     const created = (await call("POST", "/api/ui/universes", { name: "New universe" })).json as Universe;
-    expect(created.features).toEqual({ bots: false });
+    expect(created.features).toEqual({ bots: false, externalSessions: false });
     // A switch is stored only while it differs from the default, as on the Platform.
     const path = `/api/ui/universes/${SOFTWARE_FACTORY_UNIVERSE_ID}`;
     expect(store.universe(SOFTWARE_FACTORY_UNIVERSE_ID)!.featureOverrides).toEqual({ bots: true });

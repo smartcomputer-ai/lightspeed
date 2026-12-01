@@ -691,7 +691,8 @@ impl EvalRuntime {
         } else {
             bail!("eval run {run_id} has no reducer metadata");
         };
-        self.project_run(session_id, projection).await
+        self.project_run(session_id, &outcome.state, projection)
+            .await
     }
 
     async fn drive(
@@ -746,6 +747,7 @@ impl EvalRuntime {
     async fn project_run(
         &self,
         session_id: &SessionId,
+        state: &harness::CoreAgentState,
         projection: EvalRunProjection<'_>,
     ) -> Result<api::RunView> {
         let entries = read_all_session_entries(self.sessions.as_ref(), session_id)
@@ -753,6 +755,7 @@ impl EvalRuntime {
             .map_err(api_error)?;
         CoreAgentProjector::new(self.blobs.as_ref())
             .project_run_with_metadata(ProjectRun {
+                state,
                 entries: &entries,
                 run_id: projection.run_id,
                 status: api_projection::core_run_status_to_api_status(projection.status),

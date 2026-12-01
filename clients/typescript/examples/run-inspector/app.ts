@@ -144,24 +144,39 @@ function renderRun(sessionId: string, run: RunView): void {
       })),
     );
   }
-  for (const approval of run.pendingApprovals ?? []) {
-    const decide = (decision: "approve" | "reject") => async () => {
-      await client.decideApprovals(sessionId, run.id, {
-        decisions: [{ approvalId: approval.approvalId, decision }],
+  for (const interaction of run.pendingInteractions ?? []) {
+    const respond = (action: "accept" | "decline") => async () => {
+      await client.respondInteractions(sessionId, {
+        responses: [{ interactionId: interaction.interactionId, action }],
       });
     };
+    const subject = interaction.subject;
+    const [title, detail] = subject.kind === "mcpToolCall"
+      ? [`${subject.serverLabel} / ${subject.toolName}`, subject.argumentsPreview]
+      : subject.kind === "externalAgent"
+        ? [subject.title, subject.options.join(" / ")]
+        : [subject.message, (interaction.fields ?? []).map((field) => field.title ?? field.id).join(", ")];
+    // Answering a question takes values for its fields; this page only
+    // decides approvals and dismisses questions.
+    const actions = interaction.kind === "approval"
+      ? [button("Approve", respond("accept")), button("Reject", respond("decline"))]
+      : [button("Dismiss", respond("decline"))];
     parts.push(
       h("div", { class: "item" },
-        h("strong", { text: `Approval needed: ${approval.subject.serverLabel} / ${approval.subject.toolName}` }),
-        h("pre", { text: approval.subject.argumentsPreview }),
-        h("div", { class: "actions" }, button("Approve", decide("approve")), button("Reject", decide("reject"))),
+        h("strong", { text: `${interaction.kind === "approval" ? "Approval needed" : "Question"}: ${title}` }),
+        h("pre", { text: detail }),
+        h("div", { class: "actions" }, ...actions),
       ),
     );
   }
   if (run.earlierEventsOmitted) {
     parts.push(h("p", { text: "This run is very long, so its middle turns are not shown." }));
   }
-  for (const item of runTimeline(run)) parts.push(timelineItem(item));
+  const timeline = runTimeline(run);
+  for (const item of timeline) parts.push(timelineItem(item));
+  if (run.outputText && !timeline.some((item) => item.type === "message" && item.role === "assistant")) {
+    parts.push(h("div", { class: "item" }, h("strong", { text: "assistant" }), h("pre", { text: run.outputText })));
+  }
   runEl.replaceChildren(...parts);
 }
 
@@ -185,16 +200,21 @@ function timelineItem(item: RunTimelineItem): Node {
 }
 
 function toolItem(tool: RunTimelineTool): Node {
-  const { call } = tool;
-  const failed = call?.isError || call?.status === "failed";
+  // A call Lightspeed scheduled reports through `call`; any other, such as an
+  // external agent's, through its step and the text of its entries.
+  const { call, step } = tool;
+  const status = call?.status ?? step?.status ?? "unknown";
+  const durationMs = call?.durationMs ?? step?.durationMs;
+  const failed = call?.isError || step?.isError || status === "failed";
   const box = h("div", { class: "item" },
     h("strong", {
-      text: `${tool.name} · ${call?.status ?? "unknown"}${call?.durationMs != null ? ` · ${call.durationMs} ms` : ""}`,
+      text: `${tool.name} · ${status}${durationMs != null ? ` · ${durationMs} ms` : ""}`,
       ...(failed ? { class: "failed" } : {}),
     }),
-    h("pre", { text: call?.arguments ?? "" }),
+    h("pre", { text: call?.arguments ?? tool.callEntry?.text ?? "" }),
   );
-  if (call?.output) box.append(h("pre", { text: call.output }));
+  const output = call?.output ?? tool.resultEntry?.text;
+  if (output) box.append(h("pre", { text: output }));
   // A tool's output in the run is a bounded preview; the whole of it is a blob.
   const outputRef = call?.outputRef;
   if (call?.outputPreviewTruncated && outputRef) {

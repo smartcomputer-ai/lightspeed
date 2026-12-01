@@ -44,7 +44,7 @@ function bot(partial: Partial<BotListItem>): BotListItem {
 describe("rosterLine", () => {
   it("shows a run someone started by chatting as work, and an approval as waiting", () => {
     expect(rosterLine(bot({ activity: "working" }))).toEqual({ text: "Working", tone: "live" });
-    expect(rosterLine(bot({ activity: "waiting", pendingCount: 2 }))).toEqual({ text: "Waiting for approval", tone: "waiting" });
+    expect(rosterLine(bot({ activity: "waiting", pendingCount: 2 }))).toEqual({ text: "Waiting for a response", tone: "waiting" });
   });
   it("says what the bot is doing from the event log alone", () => {
     expect(rosterLine(bot({}))).toEqual({ text: "Waiting for its first event", tone: "idle" });
@@ -119,6 +119,7 @@ describe("wizard helpers", () => {
         features: { web: {}, mcp: { servers: [{ serverId: "a" }, { serverId: "b" }] }, subagents: { agents: [{ profileId: "r" }] } },
       }),
     ).toEqual(["claude-opus-5", "Web", "MCP servers (2)", "Sub-agents (1)"]);
+    expect(capabilitySummary({ features: { subagents: { agents: [], allowEnvironmentAgents: true } } })).toEqual(["Sub-agents"]);
   });
   it("builds the complete profile owned by a new bot", () => {
     expect(botOwnedProfileDocument({
@@ -194,7 +195,7 @@ describe("threadLine", () => {
   const base = { activity: "idle" as const, active: undefined, recent: undefined, preview: undefined, kind: "Thread" };
 
   it("says what waits on a thread, then what it is working on", () => {
-    expect(threadLine({ ...base, activity: "waiting", active: { seqs: [8] } })).toEqual({ line: "Waiting for approval", tone: "waiting", failed: false });
+    expect(threadLine({ ...base, activity: "waiting", active: { seqs: [8] } })).toEqual({ line: "Waiting for a response", tone: "waiting", failed: false });
     expect(threadLine({ ...base, active: { seqs: [7, 9] } })).toEqual({ line: "Working on #9", tone: "live", failed: false });
     expect(threadLine({ ...base, activity: "working" })).toEqual({ line: "Working", tone: "live", failed: false });
   });

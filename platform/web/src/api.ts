@@ -2,12 +2,15 @@ import type { FeatureStates, OrganizationAction, UniverseAction, UniverseRole, U
 export type { ToolAttachmentView, ModelConfig, ModelDefaults, ModelDefaultsPutParams } from "@lightspeed-ai/sdk";
 import type {
   SessionSummaryView as WireSessionSummary,
+  SessionView as WireSessionView,
   Attribution,
   ResourceAccessSummary,
   SessionActivity,
   SessionExecutionFailureView,
   ContextEntryView,
   ContextCompactionView,
+  InteractionView,
+  InteractionsRespondResponse,
   RunSummaryView,
   RunStatus,
   EnvironmentCredentialSourceView,
@@ -315,12 +318,6 @@ export interface GitHubInstallation {
   permissions?: Record<string, unknown>;
 }
 
-/// Result of the Platform subscription import: the grant plus how to bind it.
-export interface SubscriptionImportResult {
-  grant: SecretGrant;
-  shape: "token" | "codexTokenSet";
-}
-
 export interface GitHubIntegration {
   apps: GitHubApp[];
   /// Installation grants (`gitHubApp` kind); `metadata.installation_id` links
@@ -425,8 +422,7 @@ export type EnvironmentCredential = EnvironmentCredentialView;
 export type EnvironmentRegistrationKey = EnvironmentRegistrationKeyView;
 export type EnvironmentRegistrationKeyCreated = EnvironmentRegistrationKeyCreateResponse;
 
-/// Sub-agent lineage: who delegated the session, under which root,
-/// at what depth, from which pinned profile revision. Provenance only.
+/// Sub-agent lineage includes the parent, root, depth and pinned delegate.
 export interface SessionOrigin {
   kind: "subagent";
   parentSessionId: string;
@@ -434,8 +430,12 @@ export interface SessionOrigin {
   rootSessionId: string;
   depth: number;
   invocationId: string;
-  agent: { profileId: string; revision: number };
+  agent: NonNullable<WireSessionSummary["origin"]>["agent"];
   limits: { maxDepth: number; maxConcurrent: number; runTimeoutMs?: number };
+}
+
+export function subagentName(agent: SessionOrigin["agent"]): string {
+  return "external" in agent ? `${agent.external.agentId} on ${agent.external.environmentId}` : agent.profileId;
 }
 
 export type SessionSummary = WireSessionSummary;
@@ -466,8 +466,13 @@ export interface DeclaredWorkflowTool {
 }
 
 export interface SessionView {
+  engine?: WireSessionView["engine"];
+  externalAgentId?: WireSessionView["externalAgentId"];
+  externalCwd?: WireSessionView["externalCwd"];
+  supportsSteering?: boolean;
   access: ResourceAccessSummary;
-  /// What the session is doing now: idle, working, or waiting for approval.
+  /// What the session is doing now: idle, working, or waiting on a blocking
+  /// interaction.
   activity: SessionActivity;
   id: string;
   displayName?: string | null;
@@ -490,6 +495,9 @@ export interface SessionView {
   /// state; the event tail is the live, incremental transcript view.
   runs?: SessionRunView[];
   activeRun?: SessionRunView | null;
+  /// Every open interaction of the session, oldest first, including
+  /// non-blocking questions whose run has ended.
+  pendingInteractions?: InteractionView[];
 }
 
 export type SessionRunView = RunSummaryView;
@@ -544,14 +552,9 @@ export interface SessionRunCancelled {
   run: { id: string; status: SessionRunStatus; startedAtMs?: number | null };
 }
 
-export interface SessionRunApprovalsDecided {
-  results: Array<{
-    approvalId: string;
-    status: "decided" | "failed" | "pending";
-    failure?: { kind: string; message: string };
-  }>;
-  run: SessionRunView;
-}
+/// POST …/interactions/respond — one result per response, in order. A
+/// non-blocking answer names the run it reached in `deliveredTo`.
+export type SessionInteractionsResponded = InteractionsRespondResponse;
 
 /// Engine workspace view, straight from `vfs/workspaces/list`.
 export interface WorkspaceRow {

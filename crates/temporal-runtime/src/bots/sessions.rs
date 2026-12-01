@@ -82,6 +82,7 @@ pub(crate) fn activity_error(context: &str, error: AgentApiError) -> ActivityErr
             | AgentApiErrorKind::Gone
             | AgentApiErrorKind::Forbidden
             | AgentApiErrorKind::SessionExecutionStopped
+            | AgentApiErrorKind::ConversationLost
     ) {
         non_retryable(message)
     } else {
@@ -205,10 +206,11 @@ fn start_run_failure(error: AgentApiError) -> Result<BotStartRunResult, Activity
         | AgentApiErrorKind::Gone
         | AgentApiErrorKind::Forbidden
         | AgentApiErrorKind::Unauthenticated
+        | AgentApiErrorKind::SessionCapabilityUnavailable
         | AgentApiErrorKind::ModelDefaultUnset
         | AgentApiErrorKind::AudioBlobTooLarge
         | AgentApiErrorKind::ResponseTooLarge => Ok(BotStartRunResult::Refused { message }),
-        AgentApiErrorKind::SessionExecutionStopped => {
+        AgentApiErrorKind::SessionExecutionStopped | AgentApiErrorKind::ConversationLost => {
             Ok(BotStartRunResult::SessionDead { message })
         }
         AgentApiErrorKind::Rejected
@@ -347,6 +349,7 @@ fn pinned_provider_route(session: &SessionView) -> Option<(&str, &str)> {
     session
         .config
         .as_ref()?
+        .as_core()?
         .model
         .as_ref()
         .map(|model| (model.provider_id.as_str(), model.api_kind.as_str()))
@@ -415,6 +418,7 @@ fn bot_session_start_params(
     tools: Vec<WorkflowToolDeclarationInput>,
 ) -> SessionStartParams {
     SessionStartParams {
+        engine: None,
         access: None,
         session_id: Some(request.session_id.clone()),
         display_name: request.display_name.clone(),
@@ -960,6 +964,10 @@ mod tests {
             .find(|run| matches!(run.status, RunStatus::Running | RunStatus::Parked))
             .cloned();
         SessionView {
+            engine: api::SessionEngine::Core,
+            external_agent_id: None,
+            external_cwd: None,
+            supports_steering: true,
             execution_failure: None,
             access: api::ResourceAccessSummary {
                 visibility: api::Visibility::Universe,
@@ -983,6 +991,7 @@ mod tests {
             },
             runs,
             active_run,
+            pending_interactions: Vec::new(),
             active_context: Default::default(),
             active_tools: Default::default(),
             active_environment_id: None,
@@ -1004,7 +1013,7 @@ mod tests {
                 preview_truncated: false,
             },
             usage: None,
-            pending_approvals: Vec::new(),
+            pending_interactions: Vec::new(),
             failure: None,
         }
     }
@@ -1449,14 +1458,17 @@ mod tests {
     fn pinned_provider_route_comes_from_the_session_config() {
         let mut session = session_view(SessionLifecycleStatus::Open, Vec::new());
         assert_eq!(pinned_provider_route(&session), None);
-        session.config = Some(api::SessionConfig {
-            model: Some(api::ModelConfig {
-                provider_id: "anthropic".to_owned(),
-                api_kind: "anthropic:messages".to_owned(),
-                model: "claude-opus-5".to_owned(),
-            }),
-            ..Default::default()
-        });
+        session.config = Some(
+            api::SessionConfig {
+                model: Some(api::ModelConfig {
+                    provider_id: "anthropic".to_owned(),
+                    api_kind: "anthropic:messages".to_owned(),
+                    model: "claude-opus-5".to_owned(),
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
         assert_eq!(
             pinned_provider_route(&session),
             Some(("anthropic", "anthropic:messages"))

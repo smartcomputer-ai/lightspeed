@@ -3,6 +3,19 @@ use super::*;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionView {
+    #[serde(default)]
+    pub engine: SessionEngine,
+    /// Environment-defined agent ID selected when an external session opened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_agent_id: Option<String>,
+    /// Working directory an external session's agent was launched in. Absent
+    /// when the launch left it to the environment daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_cwd: Option<String>,
+    /// Whether this engine can inject user input into its active run. External
+    /// sessions acquire this capability when the current agent negotiates it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_steering: bool,
     pub id: SessionId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
@@ -19,7 +32,7 @@ pub struct SessionView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_failure: Option<SessionExecutionFailureView>,
     /// What the session is doing now: idle, working on a run, or waiting for
-    /// an approval. Lists carry the same value.
+    /// a response to a blocking interaction. Lists carry the same value.
     pub activity: SessionActivity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed_at_ms: Option<u64>,
@@ -30,11 +43,11 @@ pub struct SessionView {
     /// True only when the session's integration names a lifecycle controller.
     pub lifecycle_controlled: bool,
     pub config_revision: u64,
-    /// The stored sparse config document, exactly as last put (model and
-    /// feature versions materialized at admission). Effective tool reality
-    /// is visible via `active_tools`.
+    /// The stored sparse config document. Core sessions materialize the model
+    /// and feature versions at admission. External sessions carry only explicit
+    /// overrides. Discover their effective values with `session/config/options`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub config: Option<SessionConfig>,
+    pub config: Option<SessionConfigDocument>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
     #[serde(default)]
@@ -44,6 +57,11 @@ pub struct SessionView {
     /// surfaces (steering, status) must read it from here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_run: Option<RunSummaryView>,
+    /// Every open interaction of the session, oldest first: the blocking ones
+    /// holding the active run and the non-blocking ones still awaiting an
+    /// answer. Answer them with `session/interactions/respond`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_interactions: Vec<InteractionView>,
     pub active_context: ContextView,
     #[serde(default)]
     pub active_tools: ActiveToolsView,
@@ -77,8 +95,10 @@ pub struct RunSummaryView {
     /// session's log has none; `session/runs/read` still totals it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<LlmUsageView>,
+    /// Open interactions this run raised. A blocking one holds the run; a
+    /// non-blocking one may stay open after the run ends.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pending_approvals: Vec<PendingApprovalView>,
+    pub pending_interactions: Vec<InteractionView>,
     /// Why a failed run failed. The message is cut to a preview here, and
     /// `session/runs/read` has all of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -231,8 +251,10 @@ pub struct RunView {
     /// (`cachedInputTokens / inputTokens`) is the prompt-cache hit rate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<LlmUsageView>,
+    /// Open interactions this run raised. A blocking one holds the run; a
+    /// non-blocking one may stay open after the run ends.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pending_approvals: Vec<PendingApprovalView>,
+    pub pending_interactions: Vec<InteractionView>,
     /// Why a failed run failed, with its whole message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<RunFailureView>,
@@ -243,12 +265,35 @@ pub struct RunView {
     pub earlier_events_omitted: bool,
 }
 
+/// A request a run raised for a response from outside the run. An approval
+/// asks for a decision that grants authority; an input request asks for
+/// information. A blocking interaction holds its run and expires with it. A
+/// non-blocking one stays open after its run ends; an accepted response then
+/// reaches the session as input. Anyone allowed to control the session can
+/// respond, whether a person, a program or another agent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct PendingApprovalView {
-    pub approval_id: String,
+pub struct InteractionView {
+    pub interaction_id: String,
+    /// The run that raised it.
+    pub run_id: RunId,
+    pub kind: InteractionKind,
+    pub blocking: bool,
     pub requested_at_ms: u64,
-    pub subject: ApprovalSubjectView,
+    pub subject: InteractionSubjectView,
+    /// What an accepted response supplies, keyed by field id in `values`.
+    /// Empty for a plain decision.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<InteractionFieldView>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum InteractionKind {
+    /// A decision that grants authority to act.
+    Approval,
+    /// Information the run asked for.
+    Input,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -257,7 +302,10 @@ pub struct PendingApprovalView {
     rename_all = "camelCase",
     rename_all_fields = "camelCase"
 )]
-pub enum ApprovalSubjectView {
+pub enum InteractionSubjectView {
+    /// A permission requested by the environment's external harness.
+    ExternalAgent { title: String, options: Vec<String> },
+
     McpToolCall {
         server_id: String,
         server_label: String,
@@ -265,6 +313,75 @@ pub enum ApprovalSubjectView {
         arguments_ref: String,
         arguments_preview: String,
     },
+
+    /// A question from the agent. Its fields say what an answer supplies.
+    Question { message: String },
+}
+
+/// One value an accepted response supplies.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct InteractionFieldView {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub required: bool,
+    pub input: InteractionFieldInputView,
+}
+
+/// The value a field takes: text is a string, a number a JSON number, a
+/// boolean a JSON boolean, and a choice the chosen option's value, or a list
+/// of values when `multiple` is set.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum InteractionFieldInputView {
+    Text {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_length: Option<u32>,
+    },
+    Number {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        integer: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        minimum: Option<serde_json::Number>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        maximum: Option<serde_json::Number>,
+    },
+    Boolean,
+    Choice {
+        options: Vec<InteractionChoiceView>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        multiple: bool,
+        /// A value outside the options is accepted as the responder's own answer.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        allow_other: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct InteractionChoiceView {
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// One value of a response: a string, number, boolean, or list of strings,
+/// as the field's input type requires.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum InteractionValue {
+    Boolean(bool),
+    Number(serde_json::Number),
+    Text(String),
+    List(Vec<String>),
 }
 
 /// Provider-reported token usage for generations and compactions, or their sum. Every
@@ -428,6 +545,9 @@ pub enum ToolCallDisplayGroup {
     Other,
 }
 
+/// The tool step of a context entry whose tool Lightspeed did not schedule: a
+/// provider-hosted tool, or a tool an external agent ran. Scheduled tools report
+/// through tool batches instead.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderContextDisplayView {
@@ -436,12 +556,18 @@ pub struct ProviderContextDisplayView {
     pub status: ToolItemStatus,
     #[serde(default)]
     pub is_error: bool,
+    /// Absent on an external agent's tool call, whose entry `text` holds them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arguments: Option<String>,
+    /// Absent on an external agent's tool result, whose entry `text` holds it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Elapsed milliseconds of the call, when the tool's host reported or
+    /// observed them. Present only on a finished call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
 }
 
 /// A source the assistant cited, in the same shape for every provider. The
@@ -522,10 +648,8 @@ pub enum InputItem {
     /// A client-owned catalog document: what the model may pick from (a
     /// directory, a roster, a menu), rendered by the client as text. Accepted
     /// only by `session/context/append` under a client key; run input rejects
-    /// it. A changed catalog supersedes the earlier version instead of
-    /// replacing it, so the earlier version stays rendered and the provider
-    /// prefix cache holds; superseded versions are dropped at the next
-    /// context rewrite or beyond a per-key cap.
+    /// it. Each changed version appends to the model's history. Earlier
+    /// versions keep their positions until compaction covers them.
     Catalog {
         /// Short name shown as the catalog's heading, e.g. "Bot directory".
         /// Cannot contain NUL.
@@ -628,6 +752,8 @@ pub struct ContextEntryView {
     /// Other values are allowed; omission means unknown. Not an authorization identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+    /// Unique within the session. An external agent's entry carries its
+    /// transcript item id, which the item's live draft also uses.
     pub id: ItemId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
@@ -636,7 +762,8 @@ pub struct ContextEntryView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    /// Immutable artifact recording this entry's origin or construction.
+    /// Immutable artifact recording this entry's origin or construction. For
+    /// an external agent's entry, the agent's native record of the item.
     pub provenance_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     /// Native item identity derived from the payload, when present.
@@ -649,6 +776,9 @@ pub struct ContextEntryView {
     /// its original content through `blobs/read`. Messages and reasoning are full.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub text_truncated: bool,
+    /// Tool step of a provider-hosted tool entry, or of an external agent's tool
+    /// call or result. Absent for tools Lightspeed scheduled, whose status is in
+    /// their tool batch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<ProviderContextDisplayView>,
     /// Sources this assistant message cites, derived from its own native
@@ -693,9 +823,9 @@ pub enum ContextEntrySourceView {
         run_id: RunId,
         turn_id: String,
     },
-    ApprovalDecision {
+    InteractionResponse {
         run_id: RunId,
-        approval_id: String,
+        interaction_id: String,
     },
     Tool {
         run_id: RunId,
@@ -709,6 +839,11 @@ pub enum ContextEntrySourceView {
     },
     Runtime {
         label: String,
+    },
+    /// Produced by an external session's agent during the run: a message,
+    /// reasoning, a tool call or a tool result. External runs have no turns.
+    ExternalAgent {
+        run_id: RunId,
     },
 }
 

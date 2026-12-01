@@ -6,7 +6,6 @@ import {
   type SecretProvider,
   type SecretsInventory,
 } from "@/api";
-import { subscriptionBinding } from "@/lib/subscriptions";
 
 /// Shared helpers for choosing an environment credential source from the
 /// universe secrets inventory (Environments → Assign credential, and profile
@@ -16,7 +15,6 @@ import { subscriptionBinding } from "@/lib/subscriptions";
 export interface EnvironmentCredentialOption {
   value: string;
   label: string;
-  suggestedEnvName?: string;
 }
 
 /// A process in the environment receives the plain value, so only a
@@ -51,29 +49,17 @@ export function environmentCredentialOptions(
   return [
     ...secrets.grants
       .filter(isBindableGrant)
-      .map((grant) => {
-        const subscription = subscriptionBinding(grant);
-        if (subscription) {
-          return {
-            value: `grant:${grant.grantId}`,
-            label: `${accessGrantName(grant)} · ${subscription.label}`,
-            suggestedEnvName: subscription.envName,
-          };
-        }
-        return {
-          value: `grant:${grant.grantId}`,
-          label: grant.providerId === "environment-secret"
-            ? `${accessGrantName(grant)} · Environment secret`
-            : `${accessGrantName(grant)} · Access credential`,
-          suggestedEnvName: undefined as string | undefined,
-        };
-      }),
+      .map((grant) => ({
+        value: `grant:${grant.grantId}`,
+        label: grant.providerId === "environment-secret"
+          ? `${accessGrantName(grant)} · Environment secret`
+          : `${accessGrantName(grant)} · Access credential`,
+      })),
     ...secrets.providers
       .filter(isBindableProvider)
       .map((provider) => ({
         value: `provider:${provider.credentialId}`,
         label: `${modelProviderName(provider)} · Model provider API key`,
-        suggestedEnvName: undefined as string | undefined,
       })),
   ];
 }

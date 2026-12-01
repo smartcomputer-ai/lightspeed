@@ -76,6 +76,11 @@
           "type": "string"
         },
         {
+          "const": "sessionCapabilityUnavailable",
+          "description": "The session engine does not support the requested control or input.",
+          "type": "string"
+        },
+        {
           "const": "sessionBootstrapFailed",
           "description": "The session's agent workflow exists but failed during bootstrap\n(rehydration) and cannot serve runs. Distinct from `NotFound` (no\nworkflow) so clients/bridges treat it as a session recovery problem\nrather than an ordinary \"answer this message\" failure.",
           "type": "string"
@@ -83,6 +88,11 @@
         {
           "const": "sessionExecutionStopped",
           "description": "The session is open and its history is intact, but its workflow execution\nhas stopped, so nothing can serve it. Nothing restarts it behind the caller:\n`session/restart`, or a retried `session/start` with its id, brings it back.",
+          "type": "string"
+        },
+        {
+          "const": "conversationLost",
+          "description": "An external session's agent can no longer load its recorded\nconversation, so the session cannot run again. It stays readable and\nclosable; a new session starts a new conversation.",
           "type": "string"
         },
         {
@@ -485,148 +495,6 @@
         "updatedAtMs"
       ],
       "type": "object"
-    },
-    "ApprovalDecisionFailure": {
-      "properties": {
-        "kind": {
-          "$ref": "#/definitions/ApprovalDecisionFailureKind"
-        },
-        "message": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "kind",
-        "message"
-      ],
-      "type": "object"
-    },
-    "ApprovalDecisionFailureKind": {
-      "oneOf": [
-        {
-          "enum": [
-            "invalidId",
-            "unknown",
-            "foreignRun",
-            "alreadyDecided",
-            "cancelled",
-            "duplicate",
-            "invalidNote",
-            "rejected"
-          ],
-          "type": "string"
-        },
-        {
-          "const": "internal",
-          "description": "The decision's outcome could not be read, and the session may be failing.",
-          "type": "string"
-        }
-      ]
-    },
-    "ApprovalDecisionInput": {
-      "properties": {
-        "approvalId": {
-          "type": "string"
-        },
-        "decision": {
-          "$ref": "#/definitions/ApprovalDecisionKind"
-        },
-        "note": {
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "approvalId",
-        "decision"
-      ],
-      "type": "object"
-    },
-    "ApprovalDecisionKind": {
-      "enum": [
-        "approve",
-        "reject"
-      ],
-      "type": "string"
-    },
-    "ApprovalDecisionResult": {
-      "properties": {
-        "approvalId": {
-          "type": "string"
-        },
-        "failure": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/ApprovalDecisionFailure"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "status": {
-          "$ref": "#/definitions/ApprovalDecisionStatus"
-        }
-      },
-      "required": [
-        "approvalId",
-        "status"
-      ],
-      "type": "object"
-    },
-    "ApprovalDecisionStatus": {
-      "oneOf": [
-        {
-          "enum": [
-            "decided",
-            "failed"
-          ],
-          "type": "string"
-        },
-        {
-          "const": "pending",
-          "description": "The wait for this decision expired while the session may still be holding it.\nIt can still apply, or lose to another decision. Read the run to learn which.",
-          "type": "string"
-        }
-      ]
-    },
-    "ApprovalSubjectView": {
-      "oneOf": [
-        {
-          "properties": {
-            "argumentsPreview": {
-              "type": "string"
-            },
-            "argumentsRef": {
-              "type": "string"
-            },
-            "kind": {
-              "const": "mcpToolCall",
-              "type": "string"
-            },
-            "serverId": {
-              "type": "string"
-            },
-            "serverLabel": {
-              "type": "string"
-            },
-            "toolName": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind",
-            "serverId",
-            "serverLabel",
-            "toolName",
-            "argumentsRef",
-            "argumentsPreview"
-          ],
-          "type": "object"
-        }
-      ]
     },
     "AttachmentSourceView": {
       "description": "Descriptive source, independent of the attachment's immutable content identity.",
@@ -3993,21 +3861,21 @@
         },
         {
           "properties": {
-            "approvalId": {
+            "interactionId": {
               "type": "string"
             },
             "runId": {
               "type": "string"
             },
             "type": {
-              "const": "approvalDecision",
+              "const": "interactionResponse",
               "type": "string"
             }
           },
           "required": [
             "type",
             "runId",
-            "approvalId"
+            "interactionId"
           ],
           "type": "object"
         },
@@ -4072,6 +3940,23 @@
             "label"
           ],
           "type": "object"
+        },
+        {
+          "description": "Produced by an external session's agent during the run: a message,\nreasoning, a tool call or a tool result. External runs have no turns.",
+          "properties": {
+            "runId": {
+              "type": "string"
+            },
+            "type": {
+              "const": "externalAgent",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "runId"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -4096,9 +3981,11 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Tool step of a provider-hosted tool entry, or of an external agent's tool\ncall or result. Absent for tools Lightspeed scheduled, whose status is in\ntheir tool batch."
         },
         "id": {
+          "description": "Unique within the session. An external agent's entry carries its\ntranscript item id, which the item's live draft also uses.",
           "type": "string"
         },
         "key": {
@@ -4124,7 +4011,7 @@
           ]
         },
         "provenanceRef": {
-          "description": "Immutable artifact recording this entry's origin or construction.",
+          "description": "Immutable artifact recording this entry's origin or construction. For\nan external agent's entry, the agent's native record of the item.",
           "type": [
             "string",
             "null"
@@ -4823,7 +4710,7 @@
           ]
         },
         "metadata": {
-          "description": "Non-secret, caller-defined metadata stored on the grant and returned\nby reads (for example which product a pasted subscription token\nbelongs to). Must be a JSON object; never put secret material here."
+          "description": "Non-secret, caller-defined metadata stored on the grant and returned\nby reads (for example which system a pasted token belongs to). Must\nbe a JSON object; never put secret material here."
         },
         "providerId": {
           "type": [
@@ -6331,6 +6218,62 @@
       ],
       "type": "string"
     },
+    "EnvironmentAgentListParams": {
+      "properties": {
+        "environmentId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "environmentId"
+      ],
+      "type": "object"
+    },
+    "EnvironmentAgentListResponse": {
+      "properties": {
+        "agents": {
+          "description": "The agents advertised by the environment's current daemon.",
+          "items": {
+            "$ref": "#/definitions/EnvironmentAgentView"
+          },
+          "type": "array"
+        },
+        "mcpServers": {
+          "default": [],
+          "description": "The MCP servers installed on the environment, as its current daemon\nadvertises them. A session offers them to its model through the\n`environment` setting of its `mcp` feature.",
+          "items": {
+            "$ref": "#/definitions/EnvironmentMcpServerView"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "agents"
+      ],
+      "type": "object"
+    },
+    "EnvironmentAgentView": {
+      "description": "A configured agent available for external sessions on this environment.",
+      "properties": {
+        "agentId": {
+          "description": "Environment-local identity accepted by external session creation.",
+          "type": "string"
+        },
+        "displayName": {
+          "type": "string"
+        },
+        "driver": {
+          "description": "Protocol driver advertised by the daemon, for example `acp`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "agentId",
+        "displayName",
+        "driver"
+      ],
+      "type": "object"
+    },
     "EnvironmentAttachment": {
       "additionalProperties": false,
       "description": "One environment the session may use. Exactly one of `environmentId` and\n`inherit` identifies the machine. `inherit` is valid only in a profile\ndocument applied to a sub-agent: it resolves to the delegating parent's\nactive environment at spawn and is stored on the child as a concrete id.\nIf the parent's environment is also listed explicitly, the explicit\nattachment wins; if the parent has none, the inherit attachment is dropped.",
@@ -7031,6 +6974,57 @@
           ]
         }
       },
+      "type": "object"
+    },
+    "EnvironmentMcpConfig": {
+      "additionalProperties": false,
+      "description": "How a session uses the MCP servers its active environment advertises:\nthe stdio servers an operator installed on the machine. They are not in\nthe universe catalog, so exposure and approval are set here for all of\nthem.\n\nLightspeed always runs these servers on the environment and calls them\nitself, so they work with every model provider. A server's process is\nshared by the session's calls and keeps its state, such as an open browser\npage, until it has been unused for a while. The next call then starts a\nnew process and tells the model that the earlier state is gone.\n\nThe servers belong to the active environment and need `exec` access to it.\nTheir tools are named `<server>__<tool>`.",
+      "properties": {
+        "approval": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/RemoteMcpApprovalPolicy"
+            }
+          ],
+          "default": "never"
+        },
+        "exposure": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/RemoteMcpExposure"
+            }
+          ],
+          "default": "search",
+          "description": "`search`, the default, lets the model find tools on demand and starts\na server only when one is used. `inject` puts every tool into each\nrequest, which starts the servers when a turn begins."
+        },
+        "servers": {
+          "description": "Non-empty subset of the advertised server names offered to this\nsession; absent offers every advertised server.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "EnvironmentMcpServerView": {
+      "description": "An MCP server installed on this environment.",
+      "properties": {
+        "displayName": {
+          "type": "string"
+        },
+        "name": {
+          "description": "Environment-local name. A session's tools of this server are named\n`<name>__<tool>`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "displayName"
+      ],
       "type": "object"
     },
     "EnvironmentObservedTargetView": {
@@ -8354,6 +8348,178 @@
       },
       "type": "object"
     },
+    "ExternalAgentDiagnosticView": {
+      "description": "What the supervisor observed about an external session's agent process.\nDiagnostic only: the transcript and the run lifecycle never depend on it.",
+      "oneOf": [
+        {
+          "properties": {
+            "type": {
+              "const": "instanceStarted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "const": "instanceStopped",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The instance ended without being asked to stop.",
+          "properties": {
+            "reason": {
+              "type": "string"
+            },
+            "type": {
+              "const": "instanceLost",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "loadSession": {
+              "type": "boolean"
+            },
+            "supportsSteering": {
+              "type": "boolean"
+            },
+            "type": {
+              "const": "capabilitiesNegotiated",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "loadSession",
+            "supportsSteering"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The instance opened a new agent conversation or restored the recorded one.",
+          "properties": {
+            "conversationId": {
+              "type": "string"
+            },
+            "restored": {
+              "type": "boolean"
+            },
+            "type": {
+              "const": "conversationBound",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "conversationId",
+            "restored"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A command was written to the agent.",
+          "properties": {
+            "agentMessageWarning": {
+              "description": "Passive agent notes omitted from this prompt due to its delivery limits.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "operationId": {
+              "type": "string"
+            },
+            "type": {
+              "const": "commandDispatched",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "operationId"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Agent output between these journal positions was lost; open items were\ncommitted as they stood.",
+          "properties": {
+            "from": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "through": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": {
+              "const": "journalGap",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "from",
+            "through"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ExternalOptionValue": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "boolean"
+        }
+      ]
+    },
+    "ExternalSessionConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "options": {
+          "additionalProperties": {
+            "$ref": "#/definitions/ExternalOptionValue"
+          },
+          "description": "Explicit overrides. Omitted IDs follow the harness's settings.",
+          "type": "object"
+        },
+        "type": {
+          "$ref": "#/definitions/ExternalSessionConfigKind"
+        }
+      },
+      "required": [
+        "type",
+        "options"
+      ],
+      "type": "object"
+    },
+    "ExternalSessionConfigKind": {
+      "enum": [
+        "external"
+      ],
+      "type": "string"
+    },
     "FeaturesConfig": {
       "additionalProperties": false,
       "description": "Capability grants. An absent feature is not granted; `{}` grants it with\ndefaults. Every block carries a behavior `version` that pins semantics.",
@@ -8744,7 +8910,7 @@
           "type": "object"
         },
         {
-          "description": "A client-owned catalog document: what the model may pick from (a\ndirectory, a roster, a menu), rendered by the client as text. Accepted\nonly by `session/context/append` under a client key; run input rejects\nit. A changed catalog supersedes the earlier version instead of\nreplacing it, so the earlier version stays rendered and the provider\nprefix cache holds; superseded versions are dropped at the next\ncontext rewrite or beyond a per-key cap.",
+          "description": "A client-owned catalog document: what the model may pick from (a\ndirectory, a roster, a menu), rendered by the client as text. Accepted\nonly by `session/context/append` under a client key; run input rejects\nit. Each changed version appends to the model's history. Earlier\nversions keep their positions until compaction covers them.",
           "properties": {
             "text": {
               "description": "The catalog body, plain text or Markdown.",
@@ -8767,6 +8933,468 @@
           "type": "object"
         }
       ]
+    },
+    "InteractionAction": {
+      "oneOf": [
+        {
+          "const": "accept",
+          "description": "Approve, or answer with `values`.",
+          "type": "string"
+        },
+        {
+          "const": "decline",
+          "description": "Reject, or dismiss the question.",
+          "type": "string"
+        }
+      ]
+    },
+    "InteractionChoiceView": {
+      "properties": {
+        "label": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "value"
+      ],
+      "type": "object"
+    },
+    "InteractionFieldInputView": {
+      "description": "The value a field takes: text is a string, a number a JSON number, a\nboolean a JSON boolean, and a choice the chosen option's value, or a list\nof values when `multiple` is set.",
+      "oneOf": [
+        {
+          "properties": {
+            "maxLength": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "integer": {
+              "type": "boolean"
+            },
+            "maximum": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "minimum": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "number",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "const": "boolean",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "allowOther": {
+              "description": "A value outside the options is accepted as the responder's own answer.",
+              "type": "boolean"
+            },
+            "multiple": {
+              "type": "boolean"
+            },
+            "options": {
+              "items": {
+                "$ref": "#/definitions/InteractionChoiceView"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "choice",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "options"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "InteractionFieldView": {
+      "description": "One value an accepted response supplies.",
+      "properties": {
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "input": {
+          "$ref": "#/definitions/InteractionFieldInputView"
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "input"
+      ],
+      "type": "object"
+    },
+    "InteractionKind": {
+      "oneOf": [
+        {
+          "const": "approval",
+          "description": "A decision that grants authority to act.",
+          "type": "string"
+        },
+        {
+          "const": "input",
+          "description": "Information the run asked for.",
+          "type": "string"
+        }
+      ]
+    },
+    "InteractionResponseFailure": {
+      "properties": {
+        "kind": {
+          "$ref": "#/definitions/InteractionResponseFailureKind"
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "message"
+      ],
+      "type": "object"
+    },
+    "InteractionResponseFailureKind": {
+      "oneOf": [
+        {
+          "enum": [
+            "invalidId",
+            "unknown",
+            "duplicate",
+            "invalidNote",
+            "rejected"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "alreadySettled",
+          "description": "Another response settled it first.",
+          "type": "string"
+        },
+        {
+          "const": "expired",
+          "description": "It ended without a response, as when its run ended.",
+          "type": "string"
+        },
+        {
+          "const": "invalidValues",
+          "description": "The values do not answer the requested fields.",
+          "type": "string"
+        },
+        {
+          "const": "internal",
+          "description": "The response's outcome could not be read, and the session may be failing.",
+          "type": "string"
+        }
+      ]
+    },
+    "InteractionResponseInput": {
+      "properties": {
+        "action": {
+          "$ref": "#/definitions/InteractionAction"
+        },
+        "interactionId": {
+          "type": "string"
+        },
+        "note": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "values": {
+          "additionalProperties": {
+            "$ref": "#/definitions/InteractionValue"
+          },
+          "description": "Answers keyed by field id. Required with `accept` for each required\nfield; a decline carries none.",
+          "type": "object"
+        }
+      },
+      "required": [
+        "interactionId",
+        "action"
+      ],
+      "type": "object"
+    },
+    "InteractionResponseResult": {
+      "properties": {
+        "deliveredTo": {
+          "description": "The run that received a non-blocking response as input: the active run\nit steered, or the run it started.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "failure": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/InteractionResponseFailure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "interactionId": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/definitions/InteractionResponseStatus"
+        }
+      },
+      "required": [
+        "interactionId",
+        "status"
+      ],
+      "type": "object"
+    },
+    "InteractionResponseStatus": {
+      "oneOf": [
+        {
+          "enum": [
+            "responded",
+            "failed"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "pending",
+          "description": "The wait for this response expired while the session may still be holding it.\nIt can still apply, or lose to another response. Read the session to learn which.",
+          "type": "string"
+        }
+      ]
+    },
+    "InteractionSubjectView": {
+      "oneOf": [
+        {
+          "description": "A permission requested by the environment's external harness.",
+          "properties": {
+            "kind": {
+              "const": "externalAgent",
+              "type": "string"
+            },
+            "options": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "title": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "title",
+            "options"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "argumentsPreview": {
+              "type": "string"
+            },
+            "argumentsRef": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "mcpToolCall",
+              "type": "string"
+            },
+            "serverId": {
+              "type": "string"
+            },
+            "serverLabel": {
+              "type": "string"
+            },
+            "toolName": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "serverId",
+            "serverLabel",
+            "toolName",
+            "argumentsRef",
+            "argumentsPreview"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A question from the agent. Its fields say what an answer supplies.",
+          "properties": {
+            "kind": {
+              "const": "question",
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "message"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "InteractionValue": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "number"
+        },
+        {
+          "type": "string"
+        },
+        {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      ],
+      "description": "One value of a response: a string, number, boolean, or list of strings,\nas the field's input type requires."
+    },
+    "InteractionView": {
+      "description": "A request a run raised for a response from outside the run. An approval\nasks for a decision that grants authority; an input request asks for\ninformation. A blocking interaction holds its run and expires with it. A\nnon-blocking one stays open after its run ends; an accepted response then\nreaches the session as input. Anyone allowed to control the session can\nrespond, whether a person, a program or another agent.",
+      "properties": {
+        "blocking": {
+          "type": "boolean"
+        },
+        "fields": {
+          "description": "What an accepted response supplies, keyed by field id in `values`.\nEmpty for a plain decision.",
+          "items": {
+            "$ref": "#/definitions/InteractionFieldView"
+          },
+          "type": "array"
+        },
+        "interactionId": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/definitions/InteractionKind"
+        },
+        "requestedAtMs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "runId": {
+          "description": "The run that raised it.",
+          "type": "string"
+        },
+        "subject": {
+          "$ref": "#/definitions/InteractionSubjectView"
+        }
+      },
+      "required": [
+        "interactionId",
+        "runId",
+        "kind",
+        "blocking",
+        "requestedAtMs",
+        "subject"
+      ],
+      "type": "object"
+    },
+    "InteractionsRespondParams": {
+      "properties": {
+        "responses": {
+          "items": {
+            "$ref": "#/definitions/InteractionResponseInput"
+          },
+          "type": "array"
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId",
+        "responses"
+      ],
+      "type": "object"
+    },
+    "InteractionsRespondResponse": {
+      "properties": {
+        "results": {
+          "items": {
+            "$ref": "#/definitions/InteractionResponseResult"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "results"
+      ],
+      "type": "object"
     },
     "LimitsConfig": {
       "additionalProperties": false,
@@ -8877,6 +9505,17 @@
       "additionalProperties": false,
       "description": "Grants remote MCP tools by declaring attached servers from the universe MCP\ncatalog. Server ids must be unique; an empty list grants no MCP tools.",
       "properties": {
+        "environment": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/EnvironmentMcpConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Offers the MCP servers installed on the session's active environment.\nAbsent offers none. Requires the `environments` feature."
+        },
         "servers": {
           "default": [],
           "items": {
@@ -10115,27 +10754,6 @@
       ],
       "type": "object"
     },
-    "PendingApprovalView": {
-      "properties": {
-        "approvalId": {
-          "type": "string"
-        },
-        "requestedAtMs": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "subject": {
-          "$ref": "#/definitions/ApprovalSubjectView"
-        }
-      },
-      "required": [
-        "approvalId",
-        "requestedAtMs",
-        "subject"
-      ],
-      "type": "object"
-    },
     "PollCursorSpec": {
       "description": "Dedupe discipline of a poll: an id set for unordered feeds, a watermark\nfor ordered ones.",
       "oneOf": [
@@ -10627,10 +11245,21 @@
       "type": "string"
     },
     "ProviderContextDisplayView": {
+      "description": "The tool step of a context entry whose tool Lightspeed did not schedule: a\nprovider-hosted tool, or a tool an external agent ran. Scheduled tools report\nthrough tool batches instead.",
       "properties": {
         "arguments": {
+          "description": "Absent on an external agent's tool call, whose entry `text` holds them.",
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "durationMs": {
+          "description": "Elapsed milliseconds of the call, when the tool's host reported or\nobserved them. Present only on a finished call.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
             "null"
           ]
         },
@@ -10645,6 +11274,7 @@
           "type": "boolean"
         },
         "output": {
+          "description": "Absent on an external agent's tool result, whose entry `text` holds it.",
           "type": [
             "string",
             "null"
@@ -10791,46 +11421,6 @@
         }
       ]
     },
-    "RunApprovalsDecideParams": {
-      "properties": {
-        "decisions": {
-          "items": {
-            "$ref": "#/definitions/ApprovalDecisionInput"
-          },
-          "type": "array"
-        },
-        "runId": {
-          "type": "string"
-        },
-        "sessionId": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "sessionId",
-        "runId",
-        "decisions"
-      ],
-      "type": "object"
-    },
-    "RunApprovalsDecideResponse": {
-      "properties": {
-        "results": {
-          "items": {
-            "$ref": "#/definitions/ApprovalDecisionResult"
-          },
-          "type": "array"
-        },
-        "run": {
-          "$ref": "#/definitions/RunSummaryView"
-        }
-      },
-      "required": [
-        "results",
-        "run"
-      ],
-      "type": "object"
-    },
     "RunCancelParams": {
       "properties": {
         "runId": {
@@ -10860,6 +11450,11 @@
     "RunFailureKindView": {
       "description": "Why a run failed, as the harness classified it.",
       "oneOf": [
+        {
+          "const": "agentInterrupted",
+          "description": "The harness or message stream was interrupted. A pending prompt can have an unknown outcome.",
+          "type": "string"
+        },
         {
           "const": "contextFailure",
           "description": "The context no longer fits the model, or holds too many entries to keep\nrunning, and compaction did not bring it down. `message` says what to do.",
@@ -10893,6 +11488,11 @@
         {
           "const": "internal",
           "description": "The harness refused a step of this run because of what the session holds.\n`message` is the refusal's own text. The session stays usable, and open\ntool calls were answered as cancelled.",
+          "type": "string"
+        },
+        {
+          "const": "conversationLost",
+          "description": "An external session's agent conversation can no longer be loaded, so\nthe session cannot continue it. Runs already accepted fail this way;\nnew runs are refused with the error kind `conversationLost`. The\nsession stays readable and closable.",
           "type": "string"
         }
       ]
@@ -11135,7 +11735,7 @@
     "RunSteerParams": {
       "properties": {
         "items": {
-          "description": "Steering input, same vocabulary as run input. Delivered to the model\nat the next turn boundary of the run; it does not interrupt the\nin-flight turn or wake a parked run. If the run fails before that\nboundary, the input still enters context and the next run sees it as\nhistory. Cancelling the run drops it.",
+          "description": "Steering input, same vocabulary as run input. Delivered to the model\nat the next turn boundary of the run; it does not interrupt the\nin-flight turn or wake a parked run. If the run fails before that\nboundary, the input still enters context and the next run sees it as\nhistory. Cancelling the run drops it. External agents that advertise\nsteering accept user text and acknowledge injection into the active prompt.",
           "items": {
             "$ref": "#/definitions/InputItem"
           },
@@ -11240,9 +11840,10 @@
         "id": {
           "type": "string"
         },
-        "pendingApprovals": {
+        "pendingInteractions": {
+          "description": "Open interactions this run raised. A blocking one holds the run; a\nnon-blocking one may stay open after the run ends.",
           "items": {
-            "$ref": "#/definitions/PendingApprovalView"
+            "$ref": "#/definitions/InteractionView"
           },
           "type": "array"
         },
@@ -11346,9 +11947,10 @@
             "null"
           ]
         },
-        "pendingApprovals": {
+        "pendingInteractions": {
+          "description": "Open interactions this run raised. A blocking one holds the run; a\nnon-blocking one may stay open after the run ends.",
           "items": {
-            "$ref": "#/definitions/PendingApprovalView"
+            "$ref": "#/definitions/InteractionView"
           },
           "type": "array"
         },
@@ -11468,7 +12070,7 @@
         },
         {
           "const": "waiting",
-          "description": "The active run is parked on approvals: it needs a person.",
+          "description": "The active run is parked on blocking interactions: it needs a response.",
           "type": "string"
         }
       ]
@@ -11584,11 +12186,168 @@
       },
       "type": "object"
     },
-    "SessionConfigPutParams": {
-      "description": "Replace the session config with a complete document. Anything omitted\nfrom the document reverts to defaults; an absent feature is revoked.\nRequires an idle session; putting an identical document is a no-op that\nleaves the revision untouched.",
+    "SessionConfigChoice": {
+      "properties": {
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "value",
+        "name"
+      ],
+      "type": "object"
+    },
+    "SessionConfigDocument": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ExternalSessionConfig"
+        },
+        {
+          "$ref": "#/definitions/SessionConfig"
+        }
+      ],
+      "description": "A session's configuration. The Lightspeed engine uses its existing sparse\ndocument. An external engine stores selected values by the harness's option ID."
+    },
+    "SessionConfigOption": {
+      "oneOf": [
+        {
+          "properties": {
+            "category": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "currentValue": {
+              "type": "string"
+            },
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "options": {
+              "items": {
+                "$ref": "#/definitions/SessionConfigSelectEntry"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "select",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "name",
+            "currentValue",
+            "options"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "category": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "currentValue": {
+              "type": "boolean"
+            },
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "type": {
+              "const": "boolean",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "name",
+            "currentValue"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "SessionConfigOptionsParams": {
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "SessionConfigOptionsResponse": {
       "properties": {
         "config": {
-          "$ref": "#/definitions/SessionConfig"
+          "$ref": "#/definitions/ExternalSessionConfig"
+        },
+        "configRevision": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "options": {
+          "description": "Settings advertised by this harness session, in its preferred order.",
+          "items": {
+            "$ref": "#/definitions/SessionConfigOption"
+          },
+          "type": "array"
+        },
+        "requiresConfirmation": {
+          "default": false,
+          "description": "A previous write may have changed the harness before it failed. Save\nthe desired configuration successfully before starting another run.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "configRevision",
+        "config",
+        "options"
+      ],
+      "type": "object"
+    },
+    "SessionConfigPutParams": {
+      "description": "Replace the configuration of an idle session. For core sessions, an\nabsent feature is revoked and an omitted model preserves the current model.\nFor external sessions, removing an option releases the override. The harness\ndetermines its effective value and can retain its current setting.\nPutting an identical document leaves the revision untouched.",
+      "properties": {
+        "config": {
+          "$ref": "#/definitions/SessionConfigDocument"
         },
         "expectedConfigRevision": {
           "description": "Checked against the session's current config revision when present;\nabsent replaces unconditionally.",
@@ -11619,6 +12378,35 @@
         "session"
       ],
       "type": "object"
+    },
+    "SessionConfigSelectEntry": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/SessionConfigChoice"
+        },
+        {
+          "properties": {
+            "group": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "options": {
+              "items": {
+                "$ref": "#/definitions/SessionConfigChoice"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "group",
+            "name",
+            "options"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "SessionDeleteParams": {
       "properties": {
@@ -11659,6 +12447,199 @@
         "deletedSessionCount"
       ],
       "type": "object"
+    },
+    "SessionDraftChange": {
+      "oneOf": [
+        {
+          "description": "Add an item at the end of the live list, or replace an existing item's text in place.",
+          "properties": {
+            "item": {
+              "$ref": "#/definitions/SessionDraftItemView"
+            },
+            "type": {
+              "const": "put",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "item"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Extend an existing item's text.",
+          "properties": {
+            "generation": {
+              "description": "Provider attempt or environment agent instance owning the item.",
+              "type": "string"
+            },
+            "itemId": {
+              "type": "string"
+            },
+            "runId": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "turnId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "append",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "runId",
+            "itemId",
+            "generation",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Identity of one live item within a follow connection.",
+          "properties": {
+            "generation": {
+              "description": "Provider attempt or environment agent instance owning the item.",
+              "type": "string"
+            },
+            "itemId": {
+              "type": "string"
+            },
+            "runId": {
+              "type": "string"
+            },
+            "turnId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "remove",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "runId",
+            "itemId",
+            "generation"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "SessionDraftItemView": {
+      "description": "A live item: text a run is still producing, shown until a committed event replaces it.",
+      "properties": {
+        "callId": {
+          "description": "For a tool draft, the `callId` of the committed tool call whose output it shows.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "generation": {
+          "description": "Provider attempt or environment agent instance owning the item.",
+          "type": "string"
+        },
+        "itemId": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/definitions/SessionDraftKind"
+        },
+        "runId": {
+          "type": "string"
+        },
+        "text": {
+          "description": "The item's text from its first byte. Appends may still extend it.",
+          "type": "string"
+        },
+        "turnId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "runId",
+        "itemId",
+        "generation",
+        "kind",
+        "text"
+      ],
+      "type": "object"
+    },
+    "SessionDraftKind": {
+      "enum": [
+        "assistant",
+        "reasoning",
+        "tool"
+      ],
+      "type": "string"
+    },
+    "SessionEngine": {
+      "enum": [
+        "core",
+        "external"
+      ],
+      "type": "string"
+    },
+    "SessionEngineInput": {
+      "description": "The external launch is owned and advertised by the selected environment.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "core",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "agentId": {
+              "type": "string"
+            },
+            "cwd": {
+              "description": "Absolute path in the environment. Omit to use envd's working directory.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "environmentId": {
+              "type": "string"
+            },
+            "type": {
+              "const": "external",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "environmentId",
+            "agentId"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "SessionEnvironmentActivateParams": {
       "properties": {
@@ -11717,6 +12698,112 @@
     },
     "SessionEventKindView": {
       "oneOf": [
+        {
+          "description": "A passive agent note recorded for a future prompt in this external session.",
+          "properties": {
+            "entry": {
+              "$ref": "#/definitions/ContextEntryView"
+            },
+            "type": {
+              "const": "externalAgentMessageAccepted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "entry"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Conversation content of an external session, in the entry shapes native\nsessions use: the run's input and accepted steering as user messages, and\nthe agent's messages, reasoning, tool calls and tool results, each coalesced\nand final. Entry sources tie every entry to its run. A tool call or result\ncarries its status, activity display and duration in `display`. External\nruns have no turns or tool batches, so no `toolBatch*` or `toolCall*`\nevents accompany these entries.",
+          "properties": {
+            "entries": {
+              "items": {
+                "$ref": "#/definitions/ContextEntryView"
+              },
+              "type": "array"
+            },
+            "type": {
+              "const": "externalEntriesCommitted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "entries"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A supervised harness started a session on an environment.",
+          "properties": {
+            "agentId": {
+              "type": "string"
+            },
+            "cwd": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "driver": {
+              "type": "string"
+            },
+            "environmentId": {
+              "type": "string"
+            },
+            "type": {
+              "const": "externalSessionOpened",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "environmentId",
+            "agentId",
+            "driver"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Supervision of the agent process that serves this external session.",
+          "properties": {
+            "diagnostic": {
+              "$ref": "#/definitions/ExternalAgentDiagnosticView"
+            },
+            "instanceId": {
+              "type": "string"
+            },
+            "type": {
+              "const": "externalAgentDiagnostic",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "instanceId",
+            "diagnostic"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The external agent's conversation can no longer be loaded, so the\nsession cannot continue it. Final: runs already accepted fail with\n`conversationLost`, and new runs are refused with the error kind\n`conversationLost`. The session stays readable and closable.",
+          "properties": {
+            "reason": {
+              "type": "string"
+            },
+            "type": {
+              "const": "externalConversationLost",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "reason"
+          ],
+          "type": "object"
+        },
         {
           "properties": {
             "model": {
@@ -12120,36 +13207,34 @@
           "type": "object"
         },
         {
+          "description": "The run raised an interaction. `interaction` is as it appears in\n`pendingInteractions`.",
           "properties": {
-            "approvalId": {
-              "type": "string"
+            "interaction": {
+              "$ref": "#/definitions/InteractionView"
             },
             "runId": {
               "type": "string"
             },
-            "subject": {
-              "$ref": "#/definitions/ApprovalSubjectView"
-            },
             "type": {
-              "const": "approvalRequested",
+              "const": "interactionRequested",
               "type": "string"
             }
           },
           "required": [
             "type",
             "runId",
-            "approvalId",
-            "subject"
+            "interaction"
           ],
           "type": "object"
         },
         {
+          "description": "The run waits on its blocking interactions.",
           "properties": {
             "runId": {
               "type": "string"
             },
             "type": {
-              "const": "approvalRunParked",
+              "const": "interactionRunParked",
               "type": "string"
             }
           },
@@ -12160,13 +13245,13 @@
           "type": "object"
         },
         {
-          "description": "No approval remains and no batch holds the run parked, so it is working\nagain even if no other event follows for a while.",
+          "description": "No blocking interaction remains and no batch holds the run parked, so it\nis working again even if no other event follows for a while.",
           "properties": {
             "runId": {
               "type": "string"
             },
             "type": {
-              "const": "approvalRunUnparked",
+              "const": "interactionRunUnparked",
               "type": "string"
             }
           },
@@ -12177,11 +13262,21 @@
           "type": "object"
         },
         {
+          "description": "`run_id` is the run that raised the interaction, which for a\nnon-blocking interaction may have ended.",
           "properties": {
-            "approvalId": {
+            "action": {
+              "$ref": "#/definitions/InteractionAction"
+            },
+            "interactionId": {
               "type": "string"
             },
-            "decidedBy": {
+            "note": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "respondedBy": {
               "anyOf": [
                 {
                   "$ref": "#/definitions/Attribution"
@@ -12191,48 +13286,46 @@
                 }
               ]
             },
-            "decision": {
-              "$ref": "#/definitions/ApprovalDecisionKind"
-            },
-            "note": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
             "runId": {
               "type": "string"
             },
             "type": {
-              "const": "approvalDecided",
+              "const": "interactionResponded",
               "type": "string"
+            },
+            "values": {
+              "additionalProperties": {
+                "$ref": "#/definitions/InteractionValue"
+              },
+              "type": "object"
             }
           },
           "required": [
             "type",
             "runId",
-            "approvalId",
-            "decision"
+            "interactionId",
+            "action"
           ],
           "type": "object"
         },
         {
+          "description": "The interaction ended without a response, as when its run ended.",
           "properties": {
-            "approvalId": {
+            "interactionId": {
               "type": "string"
             },
             "runId": {
               "type": "string"
             },
             "type": {
-              "const": "approvalCancelled",
+              "const": "interactionExpired",
               "type": "string"
             }
           },
           "required": [
             "type",
             "runId",
-            "approvalId"
+            "interactionId"
           ],
           "type": "object"
         },
@@ -13282,6 +14375,117 @@
         }
       ]
     },
+    "SessionFollowNotification": {
+      "oneOf": [
+        {
+          "properties": {
+            "method": {
+              "const": "session/follow/update",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/definitions/SessionFollowUpdate"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Read the event using session/events/read with this after cursor and limit 1, then\napply it and the draft changes as one update through `after + 1`.",
+          "properties": {
+            "method": {
+              "const": "session/follow/read",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/definitions/SessionFollowRead"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "SessionFollowParams": {
+      "additionalProperties": false,
+      "properties": {
+        "after": {
+          "description": "Last durable sequence applied. Omission starts at the beginning of history.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "type": "object"
+    },
+    "SessionFollowRead": {
+      "description": "An update whose single durable event, the one after `after`, exceeds the frame limit.",
+      "properties": {
+        "after": {
+          "$ref": "#/definitions/EventCursor"
+        },
+        "drafts": {
+          "description": "Applied after the event, in order.",
+          "items": {
+            "$ref": "#/definitions/SessionDraftChange"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "after",
+        "drafts"
+      ],
+      "type": "object"
+    },
+    "SessionFollowUpdate": {
+      "description": "One applicable follow frame.",
+      "properties": {
+        "drafts": {
+          "description": "Applied after the events, in order.",
+          "items": {
+            "$ref": "#/definitions/SessionDraftChange"
+          },
+          "type": "array"
+        },
+        "events": {
+          "description": "Consecutive durable events after the previous frame, possibly none.",
+          "items": {
+            "$ref": "#/definitions/SessionEventView"
+          },
+          "type": "array"
+        },
+        "through": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/EventCursor"
+            }
+          ],
+          "description": "Durable cursor after this frame."
+        }
+      },
+      "required": [
+        "events",
+        "through",
+        "drafts"
+      ],
+      "type": "object"
+    },
     "SessionIntegrationInput": {
       "additionalProperties": false,
       "properties": {
@@ -14323,12 +15527,13 @@
         "config": {
           "anyOf": [
             {
-              "$ref": "#/definitions/SessionConfig"
+              "$ref": "#/definitions/SessionConfigDocument"
             },
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "Must match the selected engine. External overrides are stored at creation\nand applied when the harness conversation runs."
         },
         "deleteAfterCloseMs": {
           "description": "Root-owned automatic soft deletion measured from close. Absent inherits a\nprofile default, explicit null keeps the tree, and a duration overrides\nthe profile.",
@@ -14346,6 +15551,17 @@
             "string",
             "null"
           ]
+        },
+        "engine": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SessionEngineInput"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Immutable engine selection. A new session defaults to the Lightspeed core.\nA named retry may omit the engine to observe the existing session."
         },
         "integration": {
           "anyOf": [
@@ -14419,7 +15635,7 @@
               "$ref": "#/definitions/SessionActivity"
             }
           ],
-          "description": "What the session is doing now: idle, working on a run, or waiting for\nan approval."
+          "description": "What the session is doing now: idle, working on a run, or waiting for\na response to a blocking interaction."
         },
         "activityPhase": {
           "description": "Open vocabulary: awaiting while a run is parked on promises. Approval waiting remains in activity.",
@@ -14469,6 +15685,14 @@
             "null"
           ]
         },
+        "engine": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/SessionEngine"
+            }
+          ],
+          "default": "core"
+        },
         "executionFailure": {
           "anyOf": [
             {
@@ -14479,6 +15703,13 @@
             }
           ],
           "description": "Last observed stopped workflow execution, cleared on recovery."
+        },
+        "externalAgentId": {
+          "description": "Environment-defined agent ID selected when an external session opened.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "id": {
           "type": "string"
@@ -14629,7 +15860,7 @@
               "$ref": "#/definitions/SessionActivity"
             }
           ],
-          "description": "What the session is doing now: idle, working on a run, or waiting for\nan approval. Lists carry the same value."
+          "description": "What the session is doing now: idle, working on a run, or waiting for\na response to a blocking interaction. Lists carry the same value."
         },
         "closedAtMs": {
           "format": "uint64",
@@ -14642,13 +15873,13 @@
         "config": {
           "anyOf": [
             {
-              "$ref": "#/definitions/SessionConfig"
+              "$ref": "#/definitions/SessionConfigDocument"
             },
             {
               "type": "null"
             }
           ],
-          "description": "The stored sparse config document, exactly as last put (model and\nfeature versions materialized at admission). Effective tool reality\nis visible via `active_tools`."
+          "description": "The stored sparse config document. Core sessions materialize the model\nand feature versions at admission. External sessions carry only explicit\noverrides. Discover their effective values with `session/config/options`."
         },
         "configRevision": {
           "format": "uint64",
@@ -14666,6 +15897,14 @@
             "null"
           ]
         },
+        "engine": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/SessionEngine"
+            }
+          ],
+          "default": "core"
+        },
         "executionFailure": {
           "anyOf": [
             {
@@ -14676,6 +15915,20 @@
             }
           ],
           "description": "Set by `session/read` when the session is still open but its workflow\nexecution has stopped. Nothing is running and the rest of the view is\nthe stored log, so `activity` can still say what it last did. Lists do not check\nthe execution, so a list and a read of the same session can differ."
+        },
+        "externalAgentId": {
+          "description": "Environment-defined agent ID selected when an external session opened.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "externalCwd": {
+          "description": "Working directory an external session's agent was launched in. Absent\nwhen the launch left it to the environment daemon.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "id": {
           "type": "string"
@@ -14721,6 +15974,13 @@
           ],
           "description": "Sub-agent lineage; absent for root sessions."
         },
+        "pendingInteractions": {
+          "description": "Every open interaction of the session, oldest first: the blocking ones\nholding the active run and the non-blocking ones still awaiting an\nanswer. Answer them with `session/interactions/respond`.",
+          "items": {
+            "$ref": "#/definitions/InteractionView"
+          },
+          "type": "array"
+        },
         "retention": {
           "$ref": "#/definitions/SessionRetentionView"
         },
@@ -14730,6 +15990,10 @@
             "$ref": "#/definitions/RunSummaryView"
           },
           "type": "array"
+        },
+        "supportsSteering": {
+          "description": "Whether this engine can inject user input into its active run. External\nsessions acquire this capability when the current agent negotiates it.",
+          "type": "boolean"
         },
         "updatedAtMs": {
           "format": "uint64",
@@ -14907,22 +16171,37 @@
       "type": "object"
     },
     "SubagentAgentPin": {
-      "description": "The profile a sub-agent was spawned from, pinned at its revision.",
-      "properties": {
-        "profileId": {
-          "$ref": "#/definitions/ProfileId"
+      "anyOf": [
+        {
+          "properties": {
+            "profileId": {
+              "$ref": "#/definitions/ProfileId"
+            },
+            "revision": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "profileId",
+            "revision"
+          ],
+          "type": "object"
         },
-        "revision": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
+        {
+          "properties": {
+            "external": {
+              "$ref": "#/definitions/SubagentEnvironmentAgent"
+            }
+          },
+          "required": [
+            "external"
+          ],
+          "type": "object"
         }
-      },
-      "required": [
-        "profileId",
-        "revision"
       ],
-      "type": "object"
+      "description": "The delegate selected when the child was created. Native children pin a\nprofile revision. External children pin the named environment agent."
     },
     "SubagentAgentRef": {
       "additionalProperties": false,
@@ -14933,6 +16212,23 @@
       },
       "required": [
         "profileId"
+      ],
+      "type": "object"
+    },
+    "SubagentEnvironmentAgent": {
+      "additionalProperties": false,
+      "description": "Identifies an advertised agent on its environment.",
+      "properties": {
+        "agentId": {
+          "type": "string"
+        },
+        "environmentId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "environmentId",
+        "agentId"
       ],
       "type": "object"
     },
@@ -14966,18 +16262,23 @@
     },
     "SubagentsFeature": {
       "additionalProperties": false,
-      "description": "Grants sub-agent delegation: `agent_run` (joined, result inline) and\n`agent_spawn` (promise, joined with `await`) over the listed agent\nprofiles. Limits are root-scoped and attenuating: every descendant of a\nroot session counts against the root, and a nested grant can narrow but\nnever widen the limits pinned on its origin.",
+      "description": "Grants `agent_run` and `agent_delegate` over the listed profiles and\nenvironment agents. Every outstanding assignment counts against the root\nsession's concurrency limit. Nested grants can further narrow the limits.",
       "properties": {
         "agents": {
-          "description": "The agent menu. Every id must name an existing profile; the model\npicks by id and reads descriptions from the sub-agent catalog.",
+          "default": [],
+          "description": "Native delegates available by profile ID.",
           "items": {
             "$ref": "#/definitions/SubagentAgentRef"
           },
           "type": "array"
         },
+        "allowEnvironmentAgents": {
+          "description": "Allow delegation to agents advertised by attached environments with exec or jobs access.",
+          "type": "boolean"
+        },
         "maxConcurrent": {
           "default": 8,
-          "description": "Open sessions under the root at any time, excluding the root.",
+          "description": "Maximum outstanding assignments across the delegation tree.",
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
@@ -15005,9 +16306,6 @@
           "type": "integer"
         }
       },
-      "required": [
-        "agents"
-      ],
       "type": "object"
     },
     "TimersFeature": {

@@ -19,7 +19,10 @@ keep the same identity:
 
 Give each daemon its own state directory and keep it outside the working
 directory. If two daemons share one identity, the newer connection replaces
-the older. Keep state directories out of shared images and volumes.
+the older. Keep state directories out of shared images and volumes. Put the
+directory on a local disk, not a network file share: the daemon keeps a
+SQLite database there, and a second daemon started on the same directory
+refuses to start.
 
 File tools protect the daemon state and registration key file. Other readable
 secrets are accessible inside the daemon's filesystem root, including the
@@ -114,6 +117,20 @@ rolling out an image with the new daemon instead. When the workload image
 should not contain the daemon, or its root filesystem is read-only, copy the
 binary from an init container into an `emptyDir`, as the Deployment example
 below does.
+
+To offer [installed agents](../using-lightspeed/sessions-and-runs.md#run-an-installed-agent-on-an-environment),
+install each agent in the image or on the VM, configure its credentials, and
+add its launch definition to the `agentServers` section of `servers.json` in
+the daemon's state directory. MCP servers that should run on the environment
+go in the `mcpServers` section of the same file, in the standard MCP stdio
+definition. Restart the daemon to apply changes. This ends running server
+processes, so a session can continue only if its agent can load the saved
+conversation in a new process, and an MCP server starts again without the
+state its process held. Each session runs its own process of an MCP server, so
+a definition must be safe to run several times at once. See
+[Configured servers](../reference/environment-protocol.md#configured-servers)
+and
+[State of an MCP server per session](../reference/environment-protocol.md#state-of-an-mcp-server-per-session).
 
 ## Run a StatefulSet with persistent identities
 

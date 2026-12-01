@@ -23,21 +23,14 @@ a [profile](profiles-and-instructions.md) or session setup.
 5. Open a profile and select one of those models under **Model configuration
    → Model**. Save the profile and create a new session from it.
 
-![Add model provider dialog offering OpenAI and Anthropic API keys, an OpenAI-compatible provider, Claude Code subscription, and Codex ChatGPT subscription.](../images/model-providers.png)
+![Add model provider dialog offering OpenAI and Anthropic API keys and an OpenAI-compatible provider.](../images/model-providers.png)
 
-*The demo's provider catalogue separates connections for session models from
-subscriptions used by coding agents inside environments.*
+*The demo's provider catalogue lists the connections session models can use.*
 
 Run a small task to verify that generation works. Then test one capability the
 profile actually needs, such as reading a workspace file. Model discovery
 confirms that a model is selectable; it does not prove that every tool,
 generation setting, or media input works with that model.
-
-The **Claude Code (subscription)** and **Codex (ChatGPT subscription)**
-options on the same page supply credentials to coding agents running inside
-execution environments. Lightspeed's own session model calls use the API-key
-connections above. See [Environment credentials](../environments/credentials.md)
-to use a subscription inside a machine.
 
 ## Connect an OpenAI-compatible provider
 
@@ -238,5 +231,4 @@ Verify the input types used by your actual tasks.
 | A compatible service is unreachable | Test reachability from the gateway and session-worker network, and check the base URL and API path. |
 | A request rejects tools or generation parameters | Reduce the setup to the supported capabilities and leave optional parameters unset. Discovery alone does not establish feature compatibility. Some current Anthropic models refuse a forced tool choice. |
 | The provider refuses a request after a model switch | The run failed with the provider's message and the session is still open. Switch back to the earlier model, or start a new session on the new one. |
-| A subscription login did not enable session inference | Configure the model provider separately; coding-agent subscription integrations serve tools inside environments. |
 | Updating a profile did not change the current session | Start a new session or update the idle session's setup explicitly. See [Profiles and instructions](profiles-and-instructions.md). |

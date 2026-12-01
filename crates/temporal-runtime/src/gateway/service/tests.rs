@@ -3562,6 +3562,40 @@ fn only_the_timers_grant_installs_sleep() {
     }
 }
 
+#[test]
+fn a_root_can_list_and_message_native_or_external_delegates() {
+    let mut config = session_config_for_toolset();
+    let visible = |config: &harness::SessionConfig| {
+        GatewayAgentApi::session_toolset_config(config, false, false).agent_message
+    };
+    assert!(!visible(&config));
+    config.features.subagents = Some(harness::SubagentsFeature::default());
+    assert!(!visible(&config));
+    config
+        .features
+        .subagents
+        .as_mut()
+        .unwrap()
+        .allow_environment_agents = true;
+    assert!(visible(&config));
+    config
+        .features
+        .subagents
+        .as_mut()
+        .unwrap()
+        .allow_environment_agents = false;
+    config
+        .features
+        .subagents
+        .as_mut()
+        .unwrap()
+        .agents
+        .push(harness::SubagentAgentConfig {
+            profile_id: "writer".into(),
+        });
+    assert!(visible(&config));
+}
+
 fn session_config_for_toolset() -> harness::SessionConfig {
     harness_session_config_from_api(api::SessionConfig::default(), openai_model()).unwrap()
 }

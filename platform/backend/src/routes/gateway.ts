@@ -1,5 +1,6 @@
 import { deploymentClient, universeClient, GateRefusal } from "../runtime-client.js";
 import { Hono } from "hono";
+import { proxyRuntimeResponse } from "../runtime-http.js";
 import { z } from "zod";
 import { bodyLimit } from "hono/body-limit";
 import {
@@ -26,13 +27,14 @@ import {
   type McpServerView,
   type ModelListParams,
   type ProfileSource,
-  type SessionConfig,
+  type SessionConfigPutParams,
 } from "@lightspeed-ai/sdk";
 import { schema } from "@lightspeed-ai/platform-db";
 import {
   MAX_ATTACHMENT_BYTES,
   MAX_DICTATION_AUDIO_BYTES,
   attachmentUploadSchema,
+  externalSessionEngineSchema,
   chosenKeyIdSchema,
   keyIdConflictMessage,
   messageInputItems,
@@ -60,12 +62,6 @@ import {
 } from "@lightspeed-ai/platform-shared";
 import type { AppContext, ApiVariables } from "../context.js";
 import { parseBody, withApiErrors } from "../http.js";
-import {
-  conflictingAnthropicEnv,
-  isSubscriptionGrant,
-  parseSubscriptionCredential,
-  SubscriptionCredentialError,
-} from "../subscriptions.js";
 import { universeForRequest } from "./universes.js";
 import {
   asManifest,
@@ -105,22 +101,23 @@ const profileSourceSchema = z.discriminatedUnion("kind", [
   }),
 ]);
 
-/// Session-create body for the web chat's "New session". The web models
-/// every setup as a profile source: named while untouched, inline once the
-/// user authors or customizes it.
 /// Descriptive session metadata. Lightspeed enforces the byte bounds and
 /// the reserved prefix; the schema only keeps the shape honest.
 const metadataSchema = z.record(z.string().min(1).max(64), z.string().min(1).max(256));
 
-export const sessionCreateSchema = z.object({
+const sessionCreateFields = z.strictObject({
   displayName: z.string().trim().min(1).max(200).optional(),
   metadata: metadataSchema.optional(),
   deleteAfterCloseMs: z.number().int().positive().nullable().optional(),
-  profile: profileSourceSchema,
   /// A session starts unshared; an operator may start prepared team work
   /// shared with the universe.
   access: z.object({ visibility: z.enum(["universe", "restricted"]) }).strict().optional(),
-}).strict();
+});
+
+export const sessionCreateSchema = z.union([
+  sessionCreateFields.extend({ profile: profileSourceSchema }),
+  sessionCreateFields.extend({ engine: externalSessionEngineSchema }),
+]);
 
 /// Put replaces the whole map; an empty map clears it.
 const sessionMetadataPutSchema = z.object({
@@ -304,18 +301,6 @@ const modelKeyPutSchema = z
     "a model provider requires a credential or endpoint",
   );
 
-/// Coding-agent subscription credential paste: parsed and normalised
-/// here (vendor knowledge stays in Platform), then imported into the engine as
-/// an ordinary bearer grant with metadata. Encrypted on receipt, never read
-/// back. The grant is retrievable: its only use is to be bound into the
-/// environment that runs the coding agent.
-const subscriptionImportSchema = z.object({
-  provider: z.enum(["anthropic", "openAi"]),
-  credential: z.string().min(1),
-  displayName: z.string().trim().min(1).max(200).optional(),
-});
-
-
 /// Secret values are accepted only on these write-only creation paths. The
 /// engine encrypts them before persistence and all read routes return metadata
 /// and stable handles only.
@@ -408,12 +393,19 @@ export function environmentSecretGrantParams(
 /// One text message = one run. `submissionId` is client-minted so a
 /// retried POST (network flake) returns the original run instead of
 /// starting a duplicate.
-const sessionApprovalDecideSchema = z.object({
-  decisions: z
+const interactionValueSchema = z.union([
+  z.string(), z.number(), z.boolean(), z.array(z.string()),
+]);
+
+/// Responses to a session's open interactions (approvals and questions).
+/// The engine validates `values` against each interaction's fields.
+const sessionInteractionsRespondSchema = z.object({
+  responses: z
     .array(
       z.object({
-        approvalId: z.string().regex(/^approval_[1-9][0-9]*$/),
-        decision: z.enum(["approve", "reject"]),
+        interactionId: z.string().regex(/^interaction_[1-9][0-9]*$/),
+        action: z.enum(["accept", "decline"]),
+        values: z.record(z.string(), interactionValueSchema).optional(),
         note: z.string().trim().min(1).max(2_000).optional(),
       }),
     )
@@ -643,6 +635,23 @@ export function gatewayRoutes(ctx: AppContext) {
     });
   });
 
+  app.get("/:id/sessions/:sessionId/follow", async (c) => {
+    const access = await universeForRequest(ctx, c, c.req.param("id"));
+    if (!access) return c.json({ error: "not found" }, 404);
+    const raw = c.req.queries("after");
+    const after = raw ? Number(raw[0]) : undefined;
+    if (raw && (raw.length !== 1 || !/^\d+$/.test(raw[0]!) || !Number.isSafeInteger(after))) {
+      return c.json({ error: "Invalid event cursor" }, 400);
+    }
+    return withApiErrors(c, async () => {
+      const client = universeClient(ctx.env, access.universe, access.caller);
+      return proxyRuntimeResponse(c.req.raw.signal, true, signal => client.openFollowSession({
+        sessionId: c.req.param("sessionId"),
+        ...(after === undefined ? {} : { after }),
+      }, { signal }));
+    });
+  });
+
   /// Event-log page for the transcript. `after` is the numeric cursor seq
   /// from the previous page; `waitMs` long-polls at the engine (clamped
   /// to 30s) so the web tail follows live sessions without spinning.
@@ -706,7 +715,7 @@ export function gatewayRoutes(ctx: AppContext) {
         ...(input.deleteAfterCloseMs !== undefined
           ? { deleteAfterCloseMs: input.deleteAfterCloseMs }
           : {}),
-        profile: input.profile as ProfileSource,
+        ...("engine" in input ? { engine: input.engine } : { profile: input.profile as ProfileSource }),
         ...(input.access ? { access: input.access } : {}),
       });
       const current = await client.call("session/read", {
@@ -779,6 +788,17 @@ export function gatewayRoutes(ctx: AppContext) {
     });
   });
 
+  // The agent may start to answer this request. Only discover options when
+  // someone opens the picker.
+  app.post("/:id/sessions/:sessionId/config/options", async (c) => {
+    const access = await universeForRequest(ctx, c, c.req.param("id"));
+    if (!access) return c.json({ error: "not found" }, 404);
+    return withApiErrors(c, async () => {
+      const client = universeClient(ctx.env, access.universe, access.caller);
+      return c.json(await client.call("session/config/options", { sessionId: c.req.param("sessionId") }));
+    });
+  });
+
   /// Session config is a sparse whole document with optimistic concurrency.
   app.put("/:id/sessions/:sessionId/config", async (c) => {
     const access = await universeForRequest(ctx, c, c.req.param("id"));
@@ -793,7 +813,7 @@ export function gatewayRoutes(ctx: AppContext) {
       const client = universeClient(ctx.env, access.universe, access.caller);
       const response = await client.call("session/config/put", {
         sessionId: c.req.param("sessionId"),
-        config: body.data.config as SessionConfig,
+        config: body.data.config as SessionConfigPutParams["config"],
         expectedConfigRevision: body.data.expectedConfigRevision,
       });
       const current = await client.call("session/read", {
@@ -998,21 +1018,20 @@ export function gatewayRoutes(ctx: AppContext) {
     });
   });
 
-  app.post("/:id/sessions/:sessionId/runs/:runId/approvals", async (c) => {
+  app.post("/:id/sessions/:sessionId/interactions/respond", async (c) => {
     const access = await universeForRequest(ctx, c, c.req.param("id"));
     if (!access) {
       return c.json({ error: "not found" }, 404);
     }
-    const body = await parseBody(c, sessionApprovalDecideSchema);
+    const body = await parseBody(c, sessionInteractionsRespondSchema);
     if (!body.ok) {
       return body.response;
     }
     return withApiErrors(c, async () => {
       const client = universeClient(ctx.env, access.universe, access.caller);
-      const response = await client.call("session/runs/approvals/decide", {
+      const response = await client.call("session/interactions/respond", {
         sessionId: c.req.param("sessionId"),
-        runId: c.req.param("runId"),
-        decisions: body.data.decisions,
+        responses: body.data.responses,
       });
       return c.json(response);
     });
@@ -1284,70 +1303,6 @@ export function gatewayRoutes(ctx: AppContext) {
       }
       const response = await client.call("credentials/providers/create", params);
       return c.json(modelProviderCredentialView(response.provider), 201);
-    });
-  });
-
-  /// Coding-agent subscription credentials (Claude Code / Codex): grant
-  /// metadata only, never token material.
-  app.get("/:id/integrations/subscriptions", async (c) => {
-    const access = await universeForRequest(ctx, c, c.req.param("id"));
-    if (!access) {
-      return c.json({ error: "not found" }, 404);
-    }
-    return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
-      const response = await client.call("credentials/grants/list", {});
-      return c.json(
-        (response.grants ?? []).filter((grant) => isSubscriptionGrant(grant)),
-      );
-    });
-  });
-
-  app.post("/:id/integrations/subscriptions", async (c) => {
-    const access = await universeForRequest(ctx, c, c.req.param("id"));
-    if (!access) {
-      return c.json({ error: "not found" }, 404);
-    }
-    const body = await parseBody(c, subscriptionImportSchema);
-    if (!body.ok) {
-      return body.response;
-    }
-    let parsed;
-    try {
-      parsed = parseSubscriptionCredential(body.data.provider, body.data.credential, Date.now());
-    } catch (error) {
-      if (error instanceof SubscriptionCredentialError) {
-        return c.json({ error: error.message }, 400);
-      }
-      throw error;
-    }
-    return withApiErrors(c, async () => {
-      const params: CredentialGrantImportParams = {
-        providerId: parsed.providerId,
-        exposure: "retrievable",
-        token: parsed.secret,
-        displayName: body.data.displayName,
-        subjectHint: parsed.subjectHint,
-        expiresAtMs: parsed.expiresAtMs,
-        metadata: parsed.metadata,
-      };
-      const client = universeClient(ctx.env, access.universe, access.caller);
-      const response = await client.call("credentials/grants/import", params);
-      return c.json({ grant: response.grant, shape: parsed.shape }, 201);
-    });
-  });
-
-  app.delete("/:id/integrations/subscriptions/:grantId", async (c) => {
-    const access = await universeForRequest(ctx, c, c.req.param("id"));
-    if (!access) {
-      return c.json({ error: "not found" }, 404);
-    }
-    return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
-      const response = await client.call("credentials/grants/revoke", {
-        grantId: c.req.param("grantId"),
-      });
-      return c.json(response.grant);
     });
   });
 
@@ -2076,21 +2031,6 @@ export function gatewayRoutes(ctx: AppContext) {
     }
     return withApiErrors(c, async () => {
       const client = universeClient(ctx.env, access.universe, access.caller);
-      const existing = await client.call("environments/credentials/list", {
-        environmentId: c.req.param("environmentId"),
-      });
-      const conflict = conflictingAnthropicEnv(
-        body.data.envName,
-        (existing.credentials ?? []).map((credential) => credential.envName),
-      );
-      if (conflict) {
-        return c.json(
-          {
-            error: `${body.data.envName} cannot be bound alongside ${conflict}: Claude Code prefers the API key and would ignore the subscription token; unbind one first`,
-          },
-          409,
-        );
-      }
       const response = await client.call("environments/credentials/bind", {
         environmentId: c.req.param("environmentId"),
         envName: body.data.envName,
@@ -2112,6 +2052,18 @@ export function gatewayRoutes(ctx: AppContext) {
         envName: c.req.param("envName"),
       });
       return c.json(response.credential);
+    });
+  });
+
+  app.get("/:id/environments/:environmentId/agents", async (c) => {
+    const access = await universeForRequest(ctx, c, c.req.param("id"));
+    if (!access) return c.json({ error: "not found" }, 404);
+    return withApiErrors(c, async () => {
+      const client = universeClient(ctx.env, access.universe, access.caller);
+      const response = await client.call("environments/agents/list", {
+        environmentId: c.req.param("environmentId"),
+      });
+      return c.json(response);
     });
   });
 

@@ -39,21 +39,19 @@ use environment_protocol::{
     ids::{DaemonInstanceId, ProcessId},
     limits::MAX_PAGE_CHUNKS,
 };
-use serde::{Deserialize, Serialize};
+use rusqlite::Connection;
 
 #[cfg(any(not(windows), test))]
 use crate::process_group;
 use crate::{
     dispatch::{Reply, RequestContext},
     exec::{
-        AfterExit, ExecOptions, Execution, OutputSink, PreparedCommand,
-        log::OutputLog,
-        outcome::describe_exit,
-        spawn_record::{SpawnRecord, write_json_atomic},
-        validate_command,
+        AfterExit, ExecOptions, Execution, OutputSink, PreparedCommand, log::OutputLog,
+        outcome::describe_exit, spawn_record::SpawnRecord, validate_command,
     },
     filesystem::Confinement,
     process_group::Group,
+    state_db::{self, Durability},
 };
 
 /// How long a tombstone answers `notFound {expired}`.
@@ -68,7 +66,7 @@ pub struct ProcessConfig {
     pub cwd: PathBuf,
     /// Resolves every `cwd`.
     pub confinement: Arc<Confinement>,
-    /// Spawn records live in `<state_dir>/processes`.
+    /// Holds the record database, where spawn records live.
     pub state_dir: PathBuf,
     /// Daemon variables no child inherits.
     pub scrubbed_env: Vec<String>,
@@ -90,13 +88,13 @@ struct ManagerInner {
     #[cfg(windows)]
     closing: std::sync::atomic::AtomicBool,
     config: ProcessConfig,
-    records_dir: PathBuf,
+    records: SpawnRecords,
     table: Mutex<Table>,
     /// Groups no live entry owns any more that still had members when last
     /// looked at: groups of evicted entries and groups adopted from an
     /// earlier daemon instance. Each remembers its spawn record, deleted
     /// once the group is empty.
-    leftover_groups: Mutex<BTreeMap<u64, (Group, PathBuf)>>,
+    leftover_groups: Mutex<BTreeMap<u64, (Group, ProcessId)>>,
 }
 
 #[derive(Default)]
@@ -118,7 +116,6 @@ enum Slot {
 
 struct Entry {
     execution: Execution<ProcessOutput>,
-    record_path: PathBuf,
     /// When a reply returning the settled exit with nothing left unread was
     /// written.
     fully_read_at: Mutex<Option<Instant>>,
@@ -138,12 +135,58 @@ impl OutputSink for ProcessOutput {
     }
 }
 
-/// The file of one spawn record.
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct StoredSpawn {
-    process_id: ProcessId,
-    spawn: SpawnRecord,
+/// The spawn records of live processes and of leftover groups, in the
+/// daemon's record database. A record is advisory: failing to write one
+/// costs a restart the chance to adopt its group, never the process.
+struct SpawnRecords {
+    connection: Mutex<Connection>,
+}
+
+impl SpawnRecords {
+    fn open(state_dir: &std::path::Path) -> anyhow::Result<Self> {
+        std::fs::create_dir_all(state_dir)?;
+        Ok(Self {
+            connection: Mutex::new(state_db::connect(state_dir, Durability::Buffered)?),
+        })
+    }
+
+    /// Every record as its id and encoded spawn.
+    fn all(&self) -> rusqlite::Result<Vec<(String, String)>> {
+        let connection = lock(&self.connection);
+        let mut statement = connection.prepare("SELECT id, spawn FROM processes")?;
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect()
+    }
+
+    fn write(&self, process_id: &ProcessId, spawn: &SpawnRecord) {
+        let written = serde_json::to_string(spawn)
+            .map_err(|error| error.to_string())
+            .and_then(|spawn| {
+                lock(&self.connection)
+                    .execute(
+                        "INSERT INTO processes(id, spawn) VALUES (?1, ?2)
+                         ON CONFLICT(id) DO UPDATE SET spawn = excluded.spawn",
+                        rusqlite::params![process_id.as_str(), spawn],
+                    )
+                    .map_err(|error| error.to_string())
+            });
+        if let Err(error) = written {
+            eprintln!(
+                "lightspeed-envd: could not persist the spawn record of {process_id}: {error}"
+            );
+        }
+    }
+
+    fn remove(&self, process_id: &str) {
+        if let Err(error) =
+            lock(&self.connection).execute("DELETE FROM processes WHERE id = ?1", [process_id])
+        {
+            eprintln!(
+                "lightspeed-envd: could not remove the spawn record of {process_id}: {error}"
+            );
+        }
+    }
 }
 
 impl ProcessManager {
@@ -151,8 +194,7 @@ impl ProcessManager {
     /// this boot that still run are adopted as leftovers, and their ids
     /// answer `notFound {daemonRestarted}`; every other record is deleted.
     pub fn new(config: ProcessConfig) -> anyhow::Result<Self> {
-        let records_dir = config.state_dir.join("processes");
-        std::fs::create_dir_all(&records_dir)?;
+        let records = SpawnRecords::open(&config.state_dir)?;
         #[cfg(not(windows))]
         let boot = process_group::boot_id();
         let mut table = Table::default();
@@ -160,38 +202,33 @@ impl ProcessManager {
         let mut leftover_groups = BTreeMap::new();
         #[cfg(windows)]
         let leftover_groups = BTreeMap::new();
-        for entry in std::fs::read_dir(&records_dir)? {
-            let path = entry?.path();
-            let stored = std::fs::read(&path)
+        for (id, stored) in records.all()? {
+            let decoded = ProcessId::new(id.as_str())
                 .ok()
-                .and_then(|bytes| serde_json::from_slice::<StoredSpawn>(&bytes).ok());
-            let Some(stored) = stored else {
-                eprintln!(
-                    "lightspeed-envd: removing unreadable spawn record {}",
-                    path.display()
-                );
-                let _ = std::fs::remove_file(&path);
+                .zip(serde_json::from_str::<SpawnRecord>(&stored).ok());
+            let Some((process_id, spawn)) = decoded else {
+                eprintln!("lightspeed-envd: removing unreadable spawn record {id}");
+                records.remove(&id);
                 continue;
             };
             #[cfg(windows)]
             {
-                table.slots.insert(stored.process_id, Slot::Restarted);
-                let _ = std::fs::remove_file(&path);
+                let _ = spawn;
+                table.slots.insert(process_id, Slot::Restarted);
+                records.remove(&id);
             }
             #[cfg(not(windows))]
             {
-                if !stored.spawn.same_boot(boot.as_deref()) {
-                    let _ = std::fs::remove_file(&path);
+                if !spawn.same_boot(boot.as_deref()) {
+                    records.remove(&id);
                     continue;
                 }
-                table.slots.insert(stored.process_id, Slot::Restarted);
-                if stored.spawn.group_survives() {
-                    leftover_groups.insert(
-                        stored.spawn.group().ownership_key(),
-                        (stored.spawn.group(), path),
-                    );
+                table.slots.insert(process_id.clone(), Slot::Restarted);
+                if spawn.group_survives() {
+                    leftover_groups
+                        .insert(spawn.group().ownership_key(), (spawn.group(), process_id));
                 } else {
-                    let _ = std::fs::remove_file(&path);
+                    records.remove(&id);
                 }
             }
         }
@@ -200,7 +237,7 @@ impl ProcessManager {
                 #[cfg(windows)]
                 closing: std::sync::atomic::AtomicBool::new(false),
                 config,
-                records_dir,
+                records,
                 table: Mutex::new(table),
                 leftover_groups: Mutex::new(leftover_groups),
             }),
@@ -241,10 +278,10 @@ impl ProcessManager {
                 .count()
         };
         let mut groups = lock(&self.inner.leftover_groups);
-        groups.retain(|_, (group, record)| {
+        groups.retain(|_, (group, process_id)| {
             let alive = group.alive();
             if !alive {
-                let _ = std::fs::remove_file(record);
+                self.inner.records.remove(process_id.as_str());
             }
             alive
         });
@@ -315,28 +352,17 @@ impl ProcessManager {
             }
         };
         let pid = execution.pid();
-        let record_path = self
-            .inner
-            .records_dir
-            .join(format!("{}.json", process_id.as_str()));
         let entry = Arc::new(Entry {
             execution: execution.clone(),
-            record_path: record_path.clone(),
             fully_read_at: Mutex::new(None),
         });
         self.table()
             .slots
             .insert(process_id.clone(), Slot::Live(entry));
-        let stored = StoredSpawn {
-            process_id,
-            spawn: SpawnRecord::new(execution.group(), &config.instance_id),
-        };
-        if let Err(error) = write_json_atomic(&record_path, &stored) {
-            eprintln!(
-                "lightspeed-envd: could not persist the spawn record of {}: {error}",
-                stored.process_id
-            );
-        }
+        self.inner.records.write(
+            &process_id,
+            &SpawnRecord::new(execution.group(), &config.instance_id),
+        );
         execution.start_input();
         #[cfg(windows)]
         if self
@@ -616,9 +642,9 @@ impl ProcessManager {
             let group = entry.execution.group();
             if entry.execution.group_alive() {
                 lock(&self.inner.leftover_groups)
-                    .insert(group.ownership_key(), (group, entry.record_path.clone()));
+                    .insert(group.ownership_key(), (group, process_id.clone()));
             } else {
-                let _ = std::fs::remove_file(&entry.record_path);
+                self.inner.records.remove(process_id.as_str());
             }
             table
                 .slots
@@ -1461,10 +1487,8 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(restarted.leftover_group_count(), 0);
-        let records = std::fs::read_dir(fixture.state_dir.join("processes"))
-            .unwrap()
-            .count();
-        assert_eq!(records, 0, "records of dead groups are deleted");
+        let records = restarted.inner.records.all().unwrap();
+        assert!(records.is_empty(), "records of dead groups are deleted");
     }
 
     #[cfg(windows)]

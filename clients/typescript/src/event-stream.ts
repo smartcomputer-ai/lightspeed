@@ -5,7 +5,7 @@ export interface ServerSentEvent { event: string; data: string }
 /** Decode named SSE data fields, including chunked UTF-8, CRLF and multiline data.
  * Cancelling iteration cancels the response body and releases its connection.
  */
-export async function* readEventStream(body: ReadableStream<Uint8Array>, idleTimeoutMs = 45_000): AsyncGenerator<ServerSentEvent> {
+export async function* readEventStream(body: ReadableStream<Uint8Array>, idleTimeoutMs = 45_000, maxEventSize = 2 * 1024 * 1024): AsyncGenerator<ServerSentEvent> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let pending = "";
@@ -19,7 +19,7 @@ export async function* readEventStream(body: ReadableStream<Uint8Array>, idleTim
       const { done, value } = await Promise.race([
         reader.read(),
         new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new LightspeedTransportError(
-          "Watch connection stopped responding", { cause: new Error("heartbeat timeout") },
+          "Event stream stopped responding", { cause: new Error("heartbeat timeout") },
         )), idleTimeoutMs); }),
       ]).finally(() => clearTimeout(timer));
       if (done) return;
@@ -46,13 +46,13 @@ export async function* readEventStream(body: ReadableStream<Uint8Array>, idleTim
           const field = line === "data" ? "" : line.slice(5).replace(/^ /, "");
           data.push(field); size += field.length;
         }
-        if (size > 2 * 1024 * 1024) throw new LightspeedTransportError("Watch event exceeded its size limit");
+        if (size > maxEventSize) throw new LightspeedTransportError("Event stream frame exceeded its size limit");
       }
-      if (pending.length + size > 2 * 1024 * 1024) throw new LightspeedTransportError("Watch event exceeded its size limit");
+      if (pending.length + size > maxEventSize) throw new LightspeedTransportError("Event stream frame exceeded its size limit");
     }
   } catch (error) {
     if (error instanceof LightspeedTransportError) throw error;
-    throw new LightspeedTransportError("Watch stream interrupted", { cause: error });
+    throw new LightspeedTransportError("Event stream interrupted", { cause: error });
   } finally {
     await reader.cancel().catch(() => {});
     reader.releaseLock();

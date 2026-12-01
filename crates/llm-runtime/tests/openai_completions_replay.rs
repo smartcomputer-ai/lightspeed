@@ -33,8 +33,11 @@ fn entry(
     }
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn harness_completion_history_reconstructs_one_message_and_preserves_request_prefixes() {
+async fn start_run(
+    blobs: &InMemoryBlobStore,
+    model: ModelSelection,
+    history: Vec<ContextEntry>,
+) -> (harness::CoreAgentDrive, harness::LlmGenerationRequest) {
     fn commit(drive: &mut harness::CoreAgentDrive, action: harness::CoreAgentAction) {
         let harness::CoreAgentAction::AppendEvents {
             expected_head,
@@ -62,20 +65,15 @@ async fn harness_completion_history_reconstructs_one_message_and_preserves_reque
             .expect("commit events");
     }
 
-    let blobs = InMemoryBlobStore::new();
     let mut drive = harness::CoreAgentDrive::from_replayed(
-        SessionId::new("completion-replay"),
+        SessionId::new("provider-replay"),
         harness::CoreAgentState::new(),
     );
     let action = drive
         .admit_command(
             harness::CoreAgentCommand::OpenSession {
                 config: harness::SessionConfig {
-                    model: ModelSelection {
-                        api_kind: ProviderApiKind::OpenAiCompletions,
-                        provider_id: "openai".to_owned(),
-                        model: "gpt-5.1".to_owned(),
-                    },
+                    model,
                     generation: Default::default(),
                     limits: Default::default(),
                     context: harness::ContextConfig {
@@ -89,6 +87,16 @@ async fn harness_completion_history_reconstructs_one_message_and_preserves_reque
         )
         .expect("open session");
     commit(&mut drive, action);
+    if let Some(last) = history.last() {
+        // Restore a settled first run in stored order, before the next run plans its request.
+        let mut state = drive.state().clone();
+        state.context.revision = 1;
+        state.id_cursors.last_context_entry_id = last.entry_id.as_u64();
+        state.id_cursors.last_run_id = 1;
+        state.id_cursors.last_turn_id = 1;
+        state.context.entries = history;
+        drive = harness::CoreAgentDrive::from_replayed(SessionId::new("provider-replay"), state);
+    }
     let action = drive
         .admit_command(
             harness::CoreAgentCommand::RequestRun(harness::RunRequestCommand {
@@ -126,7 +134,22 @@ async fn harness_completion_history_reconstructs_one_message_and_preserves_reque
             action => commit(&mut drive, action),
         }
     }
-    let generation = generation.expect("generation request");
+    (drive, generation.expect("generation request"))
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn harness_completion_history_reconstructs_one_message_and_preserves_request_prefixes() {
+    let blobs = InMemoryBlobStore::new();
+    let (drive, generation) = start_run(
+        &blobs,
+        ModelSelection {
+            api_kind: ProviderApiKind::OpenAiCompletions,
+            provider_id: "openai".into(),
+            model: "gpt-5.1".into(),
+        },
+        vec![],
+    )
+    .await;
     let initial = materialize_create_request(&blobs, &generation.request)
         .await
         .expect("initial request");
@@ -284,6 +307,146 @@ async fn harness_completion_history_reconstructs_one_message_and_preserves_reque
                 serde_json::to_value(replay.messages).unwrap(),
                 json!([expected.clone(), expected.clone()])
             );
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_note_recorded_during_a_tool_call_follows_its_result_on_every_provider_wire() {
+    use llm_runtime::{anthropic_messages, openai_responses};
+    const NOTE: &str = "Message from agent child (run 1):\nCheck the index.";
+    let blobs = InMemoryBlobStore::new();
+    for (api_kind, provider_id, model, native_kind, native_call) in [
+        (
+            ProviderApiKind::OpenAiCompletions,
+            "openai",
+            "gpt-5.1",
+            llm_runtime::openai_completions::OPENAI_COMPLETIONS_TOOL_CALL_PROVIDER_KIND,
+            json!({"type":"function","id":"call_1","function":{"name":"agent_run","arguments":"{}"}}),
+        ),
+        (
+            ProviderApiKind::OpenAiResponses,
+            "openai",
+            "gpt-5.1",
+            "openai.responses.function_call",
+            json!({"type":"function_call", "call_id":"call_1","name":"agent_run","arguments":"{}"}),
+        ),
+        (
+            ProviderApiKind::AnthropicMessages,
+            "anthropic",
+            "claude-sonnet-4-6",
+            "anthropic.messages.tool_use",
+            json!({"type":"tool_use","id":"call_1","name":"agent_run","input":{}}),
+        ),
+    ] {
+        let call_id = ToolCallId::new("call_1");
+        let mut call = entry(
+            2,
+            ContextEntryKind::ToolCall {
+                call_id: call_id.clone(),
+                name: harness::ToolName::new("agent_run"),
+            },
+            ContextEntrySource::AssistantOutput {
+                run_id: RunId::new(1),
+                turn_id: TurnId::new(1),
+            },
+            llm_runtime::blob_io::put_json(&blobs, &native_call)
+                .await
+                .unwrap(),
+        );
+        call.content.media_type = Some("application/json".into());
+        call.content.provider_kind = Some(native_kind.into());
+        let user_message = ContextEntryKind::Message {
+            role: ContextMessageRole::User,
+        };
+        let mut note = entry(
+            3,
+            user_message.clone(),
+            ContextEntrySource::ContextEdit,
+            blobs.insert_text(NOTE).await,
+        );
+        note.key = Some(harness::ContextEntryKey::new("runtime.agent_message.test"));
+        note.origin = Some("agent:child".into());
+        let history = vec![
+            entry(
+                1,
+                user_message,
+                ContextEntrySource::RunInput {
+                    run_id: RunId::new(1),
+                    input_index: 0,
+                },
+                blobs.insert_text("Ask a reviewer").await,
+            ),
+            call,
+            note,
+            entry(
+                4,
+                ContextEntryKind::ToolResult {
+                    call_id,
+                    is_error: false,
+                },
+                ContextEntrySource::Tool {
+                    run_id: RunId::new(1),
+                    turn_id: TurnId::new(1),
+                    batch_id: Some(harness::ToolBatchId::new(1)),
+                },
+                blobs.insert_text("Review complete").await,
+            ),
+        ];
+        let (_, generation) = start_run(
+            &blobs,
+            ModelSelection {
+                api_kind: api_kind.clone(),
+                provider_id: provider_id.into(),
+                model: model.into(),
+            },
+            history,
+        )
+        .await;
+        let request = &generation.request;
+        assert_eq!(
+            request
+                .context
+                .entries
+                .iter()
+                .map(|e| e.entry_id.as_u64())
+                .take(4)
+                .collect::<Vec<_>>(),
+            [1, 2, 4, 3]
+        );
+        match api_kind {
+            ProviderApiKind::OpenAiCompletions => {
+                let wire = serde_json::to_value(
+                    materialize_create_request(&blobs, request).await.unwrap(),
+                )
+                .unwrap();
+                assert_eq!(wire["messages"][1]["tool_calls"][0]["id"], "call_1");
+                assert_eq!(wire["messages"][2]["tool_call_id"], "call_1");
+                assert_eq!(wire["messages"][3]["content"][0]["text"], NOTE);
+            }
+            ProviderApiKind::OpenAiResponses => {
+                let wire = serde_json::to_value(
+                    openai_responses::materialize_create_request(&blobs, request)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(wire["input"][1]["call_id"], "call_1");
+                assert_eq!(wire["input"][2]["type"], "function_call_output");
+                assert_eq!(wire["input"][2]["call_id"], "call_1");
+                assert_eq!(wire["input"][3]["content"][0]["text"], NOTE);
+            }
+            ProviderApiKind::AnthropicMessages => {
+                let wire = serde_json::to_value(
+                    anthropic_messages::materialize_create_request(&blobs, request)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(wire["messages"][1]["content"][0]["id"], "call_1");
+                assert_eq!(wire["messages"][2]["content"][0]["tool_use_id"], "call_1");
+                assert_eq!(wire["messages"][2]["content"][1]["text"], NOTE);
+            }
         }
     }
 }

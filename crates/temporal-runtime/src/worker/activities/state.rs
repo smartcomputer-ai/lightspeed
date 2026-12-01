@@ -25,6 +25,7 @@ use vfs::VfsWorkspaceStore;
 use crate::worker::mcp::{
     McpPrivateNetworkPolicy, RuntimeMcpExecutor, RuntimeMcpInventoryResolver,
 };
+use crate::worker::mcp_environment::{EnvironmentMcp, GatewayDialer};
 use crate::{
     config::pg_store_from_env,
     credential_injection::EnvironmentCredentialResolver,
@@ -42,6 +43,7 @@ use crate::universe::DeploymentClients;
 
 #[derive(Clone)]
 pub struct StorageActivityDeps {
+    pub(super) drafts: Option<Arc<dyn harness::storage::SessionDraftStore>>,
     pub(super) sessions: Arc<dyn SessionStore>,
     pub(super) blobs: Arc<dyn BlobStore>,
     pub(super) blob_graph: Option<Arc<dyn BlobGraphStore>>,
@@ -69,6 +71,7 @@ pub struct ToolActivityDeps {
 
 #[derive(Clone)]
 pub struct RuntimeProjectionActivityDeps {
+    pub(super) sessions: Arc<dyn SessionStore>,
     pub(super) environment_resolver: Option<crate::environments::resolver::EnvironmentResolver>,
     pub(super) environment_gateway: Option<EnvironmentGatewayClientConfig>,
     pub(super) blobs: Arc<dyn BlobStore>,
@@ -142,6 +145,7 @@ impl ActivityState {
     ) -> Self {
         Self {
             storage: StorageActivityDeps {
+                drafts: None,
                 sessions,
                 blobs: blobs.clone(),
                 blob_graph: None,
@@ -187,6 +191,7 @@ impl ActivityState {
         workspace_store: Arc<dyn VfsWorkspaceStore>,
     ) -> Self {
         self.runtime_projection = Some(RuntimeProjectionActivityDeps {
+            sessions: self.storage.sessions.clone(),
             environment_resolver: None,
             environment_gateway: None,
             blobs: self.storage.blobs.clone(),
@@ -215,6 +220,9 @@ impl ActivityState {
     }
 
     pub fn with_subagent_runtime(mut self, runtime: Arc<dyn SubagentChildRuntime>) -> Self {
+        if let Some(hosted) = &mut self.tools.hosted {
+            Arc::make_mut(hosted).subagent_runtime = Some(runtime.clone());
+        }
         self.subagents = Some(SubagentActivityDeps {
             service: SubagentService::new(
                 self.storage.sessions.clone(),
@@ -264,6 +272,7 @@ impl ActivityState {
         let mut state = Self::new(sessions, blobs, llm, tools);
         state.preparation_store = Some(store.clone());
         state.storage.blob_graph = Some(blob_graph.clone());
+        state.storage.drafts = Some(store.clone());
         state.tools.blob_graph = Some(blob_graph.clone());
         let mut state = state
             .with_runtime_projection_deps(workspace_store)
@@ -286,7 +295,10 @@ impl ActivityState {
 
     /// Register the hosted runtime so per-call activities can distinguish a
     /// not-ready environment and wait for readiness.
-    pub fn with_hosted_tools(mut self, hosted: Arc<SessionTools>) -> Self {
+    pub fn with_hosted_tools(mut self, mut hosted: Arc<SessionTools>) -> Self {
+        if let Some(subagents) = &self.subagents {
+            Arc::make_mut(&mut hosted).subagent_runtime = Some(subagents.service.runtime.clone());
+        }
         self.tools.hosted = Some(hosted);
         self
     }
@@ -354,7 +366,13 @@ impl ActivityState {
         let provider_keys = stored_provider_key_resolver(store.clone(), broker);
         let transcriber = default_audio_transcriber(provider_keys.clone())?;
         let transcoder = default_audio_transcoder_from_env()?;
-        let llm = default_llm_runtime(blobs, Some(secrets), Some(provider_keys), Some(inventory))?;
+        let llm = default_llm_runtime(
+            store.clone(),
+            blobs,
+            Some(secrets),
+            Some(provider_keys),
+            Some(inventory),
+        )?;
         let hosted = Arc::new(SessionTools::from_pg_store(store.clone()));
         let tools: Arc<dyn CoreAgentTools> = hosted.clone();
         let mut state = Self::from_pg_store(store, llm, tools)
@@ -389,24 +407,40 @@ impl ActivityState {
             mcp_servers.clone(),
         ));
         let private_networks = McpPrivateNetworkPolicy::from_env().map_err(anyhow::Error::msg)?;
-        let runtime_inventory = Arc::new(RuntimeMcpInventoryResolver::new(
-            mcp_servers.clone(),
-            secrets.clone(),
-            private_networks.clone(),
-        ));
+        // The MCP servers installed on environments are reached over the same
+        // worker route as every other environment activity.
+        let environment_servers = Arc::new(EnvironmentMcp::new(Arc::new(GatewayDialer {
+            resolver: crate::environments::resolver::EnvironmentResolver::from_pg_store(
+                store.clone(),
+            ),
+            gateway: gateway.clone(),
+            universe_id: store.config().universe_id,
+        })));
+        let runtime_inventory = Arc::new(
+            RuntimeMcpInventoryResolver::new(
+                mcp_servers.clone(),
+                secrets.clone(),
+                private_networks.clone(),
+            )
+            .with_environment_servers(environment_servers.clone()),
+        );
         let inventory: Arc<dyn McpInventoryResolver> = runtime_inventory.clone();
-        let runtime_mcp = Arc::new(RuntimeMcpExecutor::new(
-            mcp_servers,
-            secrets.clone(),
-            runtime_inventory,
-            private_networks,
-        ));
+        let runtime_mcp = Arc::new(
+            RuntimeMcpExecutor::new(
+                mcp_servers,
+                secrets.clone(),
+                runtime_inventory,
+                private_networks,
+            )
+            .with_environment_servers(environment_servers),
+        );
         let provider_keys = stored_provider_key_resolver(store.clone(), broker);
         let transcriber: Arc<dyn AudioTranscriber> = Arc::new(OpenAiAudioTranscriber::new(
             clients.openai_audio.clone(),
             provider_keys.clone(),
         ));
         let llm = llm_runtime_with_clients(
+            store.clone(),
             blobs,
             Some(secrets),
             Some(provider_keys),
@@ -534,6 +568,7 @@ fn registry_token_broker_with_clients(
 /// alone. When neither exists, requests fail with a typed error before
 /// provider I/O.
 fn default_llm_runtime(
+    drafts: Arc<dyn harness::storage::SessionDraftStore>,
     blobs: Arc<dyn BlobStore>,
     secrets: Option<Arc<dyn SecretResolver>>,
     provider_keys: Option<Arc<dyn ModelProviderResolver>>,
@@ -546,6 +581,7 @@ fn default_llm_runtime(
     let anthropic = Arc::new(am::Client::new(am::Config::from_env_allow_missing_key())?);
     let debug_dumps = crate::config::llm_debug_dumps_from_env()?;
     Ok(llm_runtime_with_clients(
+        drafts,
         blobs,
         secrets,
         provider_keys,
@@ -560,6 +596,7 @@ fn default_llm_runtime(
 
 #[allow(clippy::too_many_arguments)]
 fn llm_runtime_with_clients(
+    drafts: Arc<dyn harness::storage::SessionDraftStore>,
     blobs: Arc<dyn BlobStore>,
     secrets: Option<Arc<dyn SecretResolver>>,
     provider_keys: Option<Arc<dyn ModelProviderResolver>>,
@@ -615,7 +652,9 @@ fn llm_runtime_with_clients(
     registry.insert_generation_adapter(ProviderApiKind::AnthropicMessages, adapter.clone());
     registry.insert_compaction_adapter(ProviderApiKind::AnthropicMessages, adapter);
 
-    Arc::new(LlmRuntime::new(registry))
+    // Every adapter streams; the runtime previews each attempt to the
+    // session's drafts while it does.
+    Arc::new(LlmRuntime::new(registry).with_draft_store(drafts))
 }
 
 fn default_audio_transcriber(

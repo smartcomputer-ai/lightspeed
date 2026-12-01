@@ -72,6 +72,14 @@ export const PROFILE_CONFIG_REFERENCE = `// Every field is optional — omit any
     },
     // Grants remote MCP tools by declaring attached servers from the universe MCP catalog. Server ids must be unique; an empty list grants no MCP tools.
     "mcp": {
+      // Offers the MCP servers installed on the session's active environment. Absent offers none. Requires the \`environments\` feature.
+      "environment": {
+        "approval": "…",
+        // \`search\`, the default, lets the model find tools on demand and starts a server only when one is used. \`inject\` puts every tool into each request, which starts the servers when a turn begins.
+        "exposure": "…",
+        // Non-empty subset of the advertised server names offered to this session; absent offers every advertised server.
+        "servers": ["string"],
+      },
       "servers": [{
         // (required when this object is present)
         "serverId": "string",
@@ -80,15 +88,16 @@ export const PROFILE_CONFIG_REFERENCE = `// Every field is optional — omit any
       }],
       "version": 0,
     },
-    // Grants sub-agent delegation: \`agent_run\` (joined, result inline) and \`agent_spawn\` (promise, joined with \`await\`) over the listed agent profiles. Limits are root-scoped and attenuating: every descendant of a root session counts against the root, and a nested grant can narrow but never widen the limits pinned on its origin.
+    // Grants \`agent_run\` and \`agent_delegate\` over the listed profiles and environment agents. Every outstanding assignment counts against the root session's concurrency limit. Nested grants can further narrow the limits.
     "subagents": {
-      // The agent menu. Every id must name an existing profile; the model picks by id and reads descriptions from the sub-agent catalog.
-      // (required when this object is present)
+      // Native delegates available by profile ID.
       "agents": [{
         // (required when this object is present)
         "profileId": "string",
       }],
-      // Open sessions under the root at any time, excluding the root.
+      // Allow delegation to agents advertised by attached environments with exec or jobs access.
+      "allowEnvironmentAgents": true | false,
+      // Maximum outstanding assignments across the delegation tree.
       "maxConcurrent": 0,
       // A child at depth \`d\` may spawn only while \`d + 1 <= maxDepth\`.
       "maxDepth": 0,

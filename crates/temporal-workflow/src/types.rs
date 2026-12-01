@@ -46,8 +46,7 @@ pub struct AgentSessionArgs {
     pub continue_as_new_history_threshold: Option<u32>,
     #[serde(default)]
     pub close_on_terminal: bool,
-    /// One-shot unattended child sessions cannot expose approval UI. They
-    /// append explicit rejection continuations instead of parking forever.
+    /// Unattended sessions can reject approvals automatically and continue their run.
     #[serde(default)]
     pub auto_reject_approvals: bool,
     /// This execution takes over an open session whose last execution stopped. The
@@ -216,7 +215,7 @@ pub fn command_rejection_to_api_error(rejection: &CommandRejection) -> api::Agen
     use harness::CommandRejectionKind as Kind;
     let kind = match rejection.kind {
         Kind::Invalid | Kind::ProviderCompatibility => api::AgentApiErrorKind::InvalidRequest,
-        Kind::RevisionConflict | Kind::Conflict | Kind::ApprovalAlreadyTerminal => {
+        Kind::RevisionConflict | Kind::Conflict | Kind::InteractionAlreadySettled => {
             api::AgentApiErrorKind::Conflict
         }
         Kind::Internal => api::AgentApiErrorKind::Internal,
@@ -577,9 +576,11 @@ pub struct SubagentResolveActivityRequest {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SubagentCloseActivityRequest {
+pub struct SubagentFinishAssignmentRequest {
     pub universe_id: Uuid,
-    pub session_id: String,
+    pub parent_session_id: SessionId,
+    pub execution_id: String,
+    pub cancel: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -792,7 +793,9 @@ pub enum ToolInvokeCallActivityResult {
     EnvironmentNotReady { environment_id: String },
     /// The runtime MCP call must receive a single-use run-owned decision
     /// before the worker performs any MCP wire I/O.
-    NeedsApproval { subject: harness::ApprovalSubject },
+    NeedsApproval {
+        subject: harness::InteractionSubject,
+    },
 }
 
 /// Wait for the session's active environment to become reachable.

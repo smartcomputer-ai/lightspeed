@@ -100,9 +100,12 @@ pub(crate) enum ChatCommand {
     InterruptRun {
         reason: Option<String>,
     },
-    DecideApproval {
-        approval_id: String,
-        decision: api::ApprovalDecisionKind,
+    /// Approve, reject, answer or dismiss an open interaction. `answer` fills
+    /// a question's single field.
+    RespondInteraction {
+        interaction_id: String,
+        action: api::InteractionAction,
+        answer: Option<String>,
         note: Option<String>,
     },
     PauseSession,
@@ -137,11 +140,15 @@ pub(crate) enum ChatEvent {
         session_id: String,
     },
     TranscriptDelta(ChatDelta),
+    /// Every live draft of the followed session, in display order.
+    LiveDrafts {
+        items: Vec<api::SessionDraftItemView>,
+    },
     RunChanged(ChatRunView),
     ApprovalsPending {
         session_id: String,
         run_id: String,
-        approvals: Vec<api::PendingApprovalView>,
+        approvals: Vec<api::InteractionView>,
     },
     ToolChainsChanged {
         session_id: String,
@@ -165,6 +172,59 @@ pub(crate) struct ChatConnectionInfo {
     pub session_id: String,
     pub journal_next_from: Option<u64>,
     pub settings: ChatSettingsView,
+}
+
+pub(crate) fn approval_subject_text(subject: &api::InteractionSubjectView) -> String {
+    match subject {
+        api::InteractionSubjectView::McpToolCall {
+            server_label,
+            tool_name,
+            arguments_preview,
+            ..
+        } => format!("{tool_name} on {server_label}\n{arguments_preview}"),
+        api::InteractionSubjectView::ExternalAgent { title, options } => {
+            if options.is_empty() {
+                title.clone()
+            } else {
+                format!("{title}\n{}", options.join(" / "))
+            }
+        }
+        api::InteractionSubjectView::Question { message } => message.clone(),
+    }
+}
+
+/// How to answer an open interaction from the chat: a question lists its
+/// options and takes `/answer`; anything else takes `/approve` or `/reject`.
+pub(crate) fn interaction_prompt(interaction: &api::InteractionView) -> String {
+    let id = &interaction.interaction_id;
+    let subject = approval_subject_text(&interaction.subject);
+    match interaction.kind {
+        api::InteractionKind::Approval => {
+            format!("approval required: {subject}\n/approve {id}  or  /reject {id} [note]")
+        }
+        api::InteractionKind::Input => {
+            let options = interaction
+                .fields
+                .iter()
+                .filter_map(|field| match &field.input {
+                    api::InteractionFieldInputView::Choice { options, .. } => Some(
+                        options
+                            .iter()
+                            .map(|option| option.label.clone().unwrap_or(option.value.clone()))
+                            .collect::<Vec<_>>()
+                            .join(" / "),
+                    ),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let mut text = format!("question: {subject}");
+            for line in options {
+                text.push_str(&format!("\noptions: {line}"));
+            }
+            text.push_str(&format!("\n/answer {id} <answer>  or  /reject {id}"));
+            text
+        }
+    }
 }
 
 /// Which picker a `models/list` request feeds.
@@ -245,12 +305,26 @@ pub(crate) enum ChatDelta {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ChatTurn {
     pub turn_id: String,
+    /// An external agent's run in commit order: its messages, reasoning and
+    /// tool steps. When present they render in place of the reply.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<ChatTurnStep>,
     pub user: Option<ChatMessageView>,
     #[serde(default)]
     pub assistant_reasoning: Option<ChatReasoningView>,
     pub assistant: Option<ChatMessageView>,
     pub run: Option<ChatRunView>,
     pub tool_chains: Vec<ChatToolChainView>,
+}
+
+/// One step of a turn whose engine reports its conversation as it commits.
+/// A tool step holds one call, with its result once that commits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum ChatTurnStep {
+    Message(ChatMessageView),
+    Reasoning(ChatReasoningView),
+    Tools(ChatToolChainView),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

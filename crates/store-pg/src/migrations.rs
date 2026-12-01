@@ -46,7 +46,14 @@ const LIGHTSPEED_TABLES: &[&str] = &[
     "mcp_servers",
     "runtime_instances",
     "session_checkpoints",
+    "session_draft_attempts",
+    "session_draft_blocks",
+    "session_draft_items",
     "session_events",
+    "session_external_import_blocks",
+    "session_external_import_items",
+    "session_external_imports",
+    "session_subagent_delegations",
     "session_summary",
     "sessions",
     "universe_model_defaults",
@@ -99,9 +106,24 @@ pub const MIGRATIONS: &[EmbeddedMigration] = &[
         name: "bots",
         sql: BOTS_SCHEMA_SQL,
     },
+    EmbeddedMigration {
+        version: 8,
+        name: "external_sessions",
+        sql: include_str!("../migrations/008_external_sessions.sql"),
+    },
+    EmbeddedMigration {
+        version: 9,
+        name: "session_drafts",
+        sql: include_str!("../migrations/009_session_drafts.sql"),
+    },
+    EmbeddedMigration {
+        version: 10,
+        name: "session_subagent_delegations",
+        sql: include_str!("../migrations/010_session_subagent_delegations.sql"),
+    },
 ];
 
-pub const REQUIRED_SCHEMA_REVISION: i64 = 7;
+pub const REQUIRED_SCHEMA_REVISION: i64 = 10;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SchemaStatus {

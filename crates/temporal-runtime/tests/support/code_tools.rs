@@ -484,7 +484,7 @@ where
                         ..Default::default()
                     }),
                     ..Default::default()
-                },
+                }.into(),
             })
             .await?;
             let run_id = api

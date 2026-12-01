@@ -33,15 +33,15 @@ export const RunSectionView = memo(function RunSectionView({
   // counts under the preference it was made under.
   const [override, setOverride] = useState<{ open: boolean; collapse: boolean } | null>(null);
   const open = override?.collapse === collapseCompletedRuns ? override.open : !collapseCompletedRuns;
-  const immediate = section.work.some(entry => entry.kind === "message" && entry.local);
+  const immediate = section.input?.local || section.work.some(entry => entry.kind === "message" && entry.local);
 
   return (
     <div className="flex min-w-0 flex-col gap-3">
       {section.input && <TranscriptEntryView entry={section.input} />}
-      {section.live ? (
+      {section.live || section.starting ? (
         <TranscriptEntrance motionKey={`activity:${section.key}`} immediate={immediate} className="flex min-w-0 flex-col gap-0.5 rounded-lg border border-amber-500/25 bg-card px-1 py-1">
           <WorkList entries={section.work} loadFullText={loadFullText} />
-          <RunStatusRow run={activeRun} />
+          <RunStatusRow run={section.live ? activeRun : null} starting={section.starting} />
         </TranscriptEntrance>
       ) : section.work.length > 0 ? (
         <TranscriptEntrance motionKey={`activity:${section.key}`} immediate={immediate} className="min-w-0 rounded-lg border bg-card">
@@ -61,6 +61,7 @@ export const RunSectionView = memo(function RunSectionView({
       ) : section.summary ? (
         <RunOutcomeLine summary={section.summary} showStatistics={showRunStatistics} />
       ) : null}
+      {section.questions?.map((question) => <TranscriptEntryView key={question.key} entry={question} />)}
       {section.reply && <TranscriptEntryView entry={section.reply} loadFullText={loadFullText} copyable />}
     </div>
   );
@@ -166,7 +167,7 @@ export function WorkList({
     }
     flush();
     rows.push(
-      <div key={entry.key} className={cn("min-w-0", entry.kind === "message" && "px-2 py-1")}>
+      <div key={entry.key} className={cn("min-w-0", entry.kind === "message" && "px-2 py-1", entry.kind === "question" && "py-0.5")}>
         <TranscriptEntryView entry={entry} loadFullText={loadFullText} />
       </div>,
     );
@@ -177,13 +178,13 @@ export function WorkList({
 
 /// Where the eye rests while a run is live: the TUI's status vocabulary
 /// (planning / thinking / running tools / …) with the time elapsed.
-export function RunStatusRow({ run }: { run: ActiveRun | null }) {
+export function RunStatusRow({ run, starting }: { run: ActiveRun | null; starting?: boolean }) {
   const elapsed = useElapsed(run?.startedAtMs, run !== null);
-  if (!run) return null;
+  if (!run && !starting) return null;
   return (
     <div role="status" className="flex items-center gap-2 px-2 py-1 text-[13px] text-muted-foreground">
       <LoadingIcon className="size-3.5 shrink-0 motion-safe:animate-spin" aria-hidden="true" />
-      <span>{run.label}…</span>
+      <span>{run?.label ?? "starting"}…</span>
       {elapsed !== undefined && <span className="ml-auto text-xs tabular-nums">{formatDuration(elapsed)}</span>}
     </div>
   );

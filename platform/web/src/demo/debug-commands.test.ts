@@ -1,8 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createDemoStore } from "./fixtures";
 import { SOFTWARE_FACTORY_UNIVERSE_ID } from "./fixtures/software-factory";
-import { decideApprovals, startRun } from "./engine";
+import { respondInteractions, startRun } from "./engine";
 import { debugTurn } from "./debug-commands";
+import { foldQuestions } from "@/lib/sessions/questions";
+import { sectionsByRun, type RunSection } from "@/lib/sessions/run-sections";
+import { applyEvents, emptyTranscript } from "@/lib/sessions/transcript";
 import { sessionSummary, type DemoStore, type SessionRecord, type UniverseState } from "./store";
 
 /// Each command through a real demo store: a message is sent, time passes,
@@ -63,22 +66,71 @@ describe("demo debug commands", () => {
     expect(session.activeContext.entries.slice(before).map((entry) => entry.kind.type)).toEqual(["reasoningState", "message"]);
   });
 
-  it.each([["approve", "Approved"], ["reject", "Rejected"]] as const)("parks on an approval and goes on once it is decided (%s)", (decision, answer) => {
+  it.each([["accept", "Approved"], ["decline", "Rejected"]] as const)("parks on an approval and goes on once it is decided (%s)", (action, answer) => {
     const run = send("debug: approval");
     vi.advanceTimersByTime(5_000);
     expect(run.status).toBe("parked");
     expect(session.view.activity).toBe("waiting");
-    const [pending] = run.pendingApprovals!;
-    expect(pending!.subject.toolName).toBe("create_issue");
+    const [pending] = run.pendingInteractions!;
+    expect(pending).toMatchObject({ kind: "approval", blocking: true, subject: { kind: "mcpToolCall", toolName: "create_issue" } });
+    expect(session.view.pendingInteractions).toEqual([pending]);
     // A message sent meanwhile waits behind the parked run.
     const queued = send("Anything else?");
     expect(queued.status).toBe("queued");
 
-    decideApprovals(session, run, [{ approvalId: pending!.approvalId, decision }]);
+    expect(respondInteractions(store, universe, session, [{ interactionId: pending!.interactionId, action }]))
+      .toEqual([{ interactionId: pending!.interactionId, status: "responded" }]);
     expect(run.status).toBe("running");
+    expect(session.view.pendingInteractions).toEqual([]);
     vi.advanceTimersByTime(5_000);
     expect(run.status).toBe("completed");
     expect(session.activeContext.entries.some((entry) => entry.text?.startsWith(answer))).toBe(true);
+  });
+
+  it("leaves a question open after its run ends, and its answer starts a run", () => {
+    const run = send("debug: question");
+    vi.advanceTimersByTime(5_000);
+    expect(run.status).toBe("completed");
+    expect(session.view.activity).toBe("idle");
+    const [question] = session.view.pendingInteractions!;
+    expect(question).toMatchObject({ kind: "input", blocking: false, runId: run.id, subject: { kind: "question" } });
+    expect(question!.interactionId).toMatch(/^interaction_[1-9][0-9]*$/);
+    // As Codex asks: the agent's message states the question and its
+    // options, then the form follows; the transcript shows it once.
+    const requestedAt = session.events.findIndex((event) => event.kind.type === "interactionRequested");
+    const statedAt = session.events.findIndex((event) => event.kind.type === "contextEntriesApplied"
+      && event.kind.entries.some((entry) => entry.source?.type === "externalAgent" && entry.text?.startsWith(`${question!.fields![0]!.title}\n\n- Glider`)));
+    expect(statedAt).toBeGreaterThanOrEqual(0);
+    expect(statedAt).toBeLessThan(requestedAt);
+    const shown = sectionsByRun(applyEvents(emptyTranscript(), session.events).entries, null);
+    const asked = shown.find((section): section is RunSection => section.kind === "run" && section.runId === run.id)!;
+    expect(asked.questions?.map((entry) => entry.status)).toEqual(["open"]);
+    expect(asked.work.concat(asked.reply ?? []).some((entry) => entry.kind === "message" && entry.role === "assistant" && entry.text.includes("- Glider"))).toBe(false);
+
+    const [result] = respondInteractions(store, universe, session, [{ interactionId: question!.interactionId, action: "accept", values: { answer: "Glider" } }]);
+    expect(result).toMatchObject({ status: "responded", deliveredTo: expect.any(String) });
+    expect(session.view.pendingInteractions).toEqual([]);
+    vi.advanceTimersByTime(5_000);
+    expect(lastReply()).toBe("Testing the Glider pattern next.");
+    // The answer input names its question; the row shows the answer instead.
+    const answered = session.runs.get(result!.status === "responded" ? result!.deliveredTo! : "")!;
+    expect(answered.source).toMatchObject({ items: [{ type: "text", origin: `interaction:${question!.interactionId}` }] });
+    const after = applyEvents(emptyTranscript(), session.events).entries;
+    expect(after.find((entry) => entry.kind === "question")).toMatchObject({ status: "answered", values: { answer: "Glider" } });
+    expect(foldQuestions(after).some((entry) => entry.kind === "message" && entry.origin?.startsWith("interaction:"))).toBe(false);
+    expect(respondInteractions(store, universe, session, [{ interactionId: question!.interactionId, action: "accept" }]))
+      .toMatchObject([{ status: "failed", failure: { kind: "unknown" } }]);
+  });
+
+  it("dismisses a question without starting a run", () => {
+    send("debug: question");
+    vi.advanceTimersByTime(5_000);
+    const runs = session.runs.size;
+    const [question] = session.view.pendingInteractions!;
+    expect(respondInteractions(store, universe, session, [{ interactionId: question!.interactionId, action: "decline" }]))
+      .toEqual([{ interactionId: question!.interactionId, status: "responded" }]);
+    expect(session.runs.size).toBe(runs);
+    expect(session.view.pendingInteractions).toEqual([]);
   });
 
   it.each([["failed", "failed"], ["timed out", "timedOut"], ["terminated", "terminated"], ["missing", "missing"]] as const)(

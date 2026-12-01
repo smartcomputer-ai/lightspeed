@@ -47,7 +47,7 @@ string_id!(ToolCallId, validate_general_string_id);
 string_id!(ToolId, validate_tool_name);
 string_id!(ToolName, validate_tool_name);
 string_id!(WorkflowToolId, validate_general_string_id);
-string_id!(ApprovalId, validate_approval_id);
+string_id!(InteractionId, validate_interaction_id);
 string_id!(
     WorkflowToolInvocationId,
     validate_workflow_tool_invocation_id
@@ -78,17 +78,17 @@ pub struct IdCursors {
     #[serde(default)]
     pub last_promise_id: u64,
     #[serde(default)]
-    pub last_approval_id: u64,
+    pub last_interaction_id: u64,
 }
 
-fn validate_approval_id(kind: &'static str, value: &str) -> Result<(), StringIdError> {
-    const PREFIX: &str = "approval_";
+fn validate_interaction_id(kind: &'static str, value: &str) -> Result<(), StringIdError> {
+    const PREFIX: &str = "interaction_";
     let Some(suffix) = value.strip_prefix(PREFIX) else {
         return Err(StringIdError::InvalidCharacter {
             kind,
             index: 0,
             ch: value.chars().next().unwrap_or('?'),
-            allowed: "'approval_' followed by a positive decimal integer",
+            allowed: "'interaction_' followed by a positive decimal integer",
         });
     };
     let valid = !suffix.is_empty()
@@ -100,7 +100,7 @@ fn validate_approval_id(kind: &'static str, value: &str) -> Result<(), StringIdE
             kind,
             index: PREFIX.len(),
             ch: suffix.chars().next().unwrap_or('?'),
-            allowed: "'approval_' followed by a positive decimal integer",
+            allowed: "'interaction_' followed by a positive decimal integer",
         });
     }
     Ok(())

@@ -133,6 +133,71 @@ async fn envd_passes_the_data_conformance_suite() {
     }
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn daemon_without_server_support_refuses_all_server_methods() {
+    use environment_protocol::{
+        bytes::ByteChunk,
+        data::{
+            idle::GetIdleParams,
+            server::{
+                ReadServerParams, SendServerParams, ServerMessage, StartServerParams,
+                StopServerParams,
+            },
+        },
+        error::{Capability, ErrorData},
+        ids::{ServerDriverId, ServerInstanceId, ServerName, ServerOperationId},
+    };
+
+    let daemon = Daemon::start().await;
+    let client = &daemon.client;
+    assert!(client.initialize_response().capabilities.server.is_none());
+    let instance_id = ServerInstanceId::new("instance-1").unwrap();
+    let errors = [
+        client
+            .start_server(&StartServerParams::named(
+                ServerDriverId::new("acp").unwrap(),
+                ServerName::new("opencode").unwrap(),
+                instance_id.clone(),
+                Some(daemon.path("")),
+            ))
+            .await
+            .unwrap_err(),
+        client
+            .send_server(&SendServerParams {
+                instance_id: instance_id.clone(),
+                operation_id: ServerOperationId::new("op-1").unwrap(),
+                data: ServerMessage::new(ByteChunk::new(b"{}")).unwrap(),
+            })
+            .await
+            .unwrap_err(),
+        client
+            .read_server(&ReadServerParams {
+                instance_id: instance_id.clone(),
+                after: 0,
+                ack: None,
+                max_entries: 1,
+                wait_ms: 0,
+                stderr_tail_bytes: 0,
+            })
+            .await
+            .unwrap_err(),
+        client
+            .stop_server(&StopServerParams { instance_id })
+            .await
+            .unwrap_err(),
+    ];
+    for error in errors {
+        assert_eq!(
+            error.protocol_error().expect("typed error").data,
+            ErrorData::CapabilityUnavailable {
+                capability: Capability::Server
+            },
+        );
+    }
+    let idle = client.get_idle(&GetIdleParams {}).await.expect("idle");
+    assert_eq!(idle.running_server_count, 0);
+}
+
 /// The actual model adapters edit, build and test in a native Windows cwd.
 /// This requires the Rust toolchain and MSVC build environment, like the suite.
 #[cfg(windows)]
@@ -153,7 +218,7 @@ async fn model_tools_with_powershell_seven_and_git_bash() {
 async fn windows_model_task(required: &[environment_protocol::data::platform::ShellKind]) {
     use environment_protocol::data::{
         job::{JobReadEntry, JobReadRequest, JobStatus, ReadJobsParams},
-        platform::ShellKind,
+        platform::{OperatingSystem, ShellKind},
     };
     use harness::storage::InMemoryBlobStore;
     use serde_json::json;
@@ -168,6 +233,15 @@ async fn windows_model_task(required: &[environment_protocol::data::platform::Sh
     initialized
         .validate_platform()
         .expect("consistent discovery");
+    assert_eq!(initialized.platform.os, OperatingSystem::Windows);
+    assert!(
+        initialized
+            .capabilities
+            .filesystem
+            .as_ref()
+            .unwrap()
+            .transfer
+    );
     for kind in required {
         assert!(
             initialized
@@ -200,10 +274,6 @@ async fn windows_model_task(required: &[environment_protocol::data::platform::Sh
             .any(|shell| shell.kind == ShellKind::Bash)
     );
     let cwd = wire_path(&project);
-    let facts = tools::environment::platform::describe("native-windows", initialized, &cwd);
-    assert!(facts.contains("Operating system: Windows"));
-    assert!(facts.contains(&cwd.to_native()));
-    assert!(!facts.contains("transfers are unavailable"));
     let (_, ctx) = RemoteEnvironmentConnection::new(daemon.client.clone())
         .with_cwd(tools::fs::FsPath::from_environment(cwd.clone()))
         .into_contexts(Arc::new(InMemoryBlobStore::new()));

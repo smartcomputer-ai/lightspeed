@@ -11,8 +11,84 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 use thiserror::Error;
 
+/// The immutable event domain of a session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionEngine {
+    #[default]
+    Core,
+    External,
+}
+
+impl SessionEngine {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Core => "core",
+            Self::External => "external",
+        }
+    }
+
+    pub fn validate_event(self, entry: &UncommittedStoredEvent) -> Result<(), SessionStoreError> {
+        let is_external = entry.event.kind.starts_with(crate::external::kind::PREFIX);
+        if is_external != (self == Self::External) {
+            return Err(SessionStoreError::DataRejected {
+                message: format!(
+                    "session engine {} cannot accept {}",
+                    self.as_str(),
+                    entry.event.kind
+                ),
+            });
+        }
+        if is_external {
+            let event = crate::external::ExternalCodec
+                .decode_event(&entry.event)
+                .map_err(|error| SessionStoreError::DataRejected {
+                    message: error.to_string(),
+                })?;
+            if event.run_id().map(|run| run.to_string()).as_ref() != entry.joins.get("run_id") {
+                return Err(SessionStoreError::DataRejected {
+                    message: "external event and run join disagree".into(),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Admission and cancellation share an assignment claim keyed by child and
+/// submission ID. Both engines publish the accepted submission before starting work.
+pub fn accepted_submission(
+    event: &crate::StoredEvent,
+) -> Result<Option<crate::SubmissionId>, SessionStoreError> {
+    let invalid = |message: String| SessionStoreError::DataRejected { message };
+    match event.kind.as_str() {
+        event_kind::RUN_ACCEPTED => {
+            let CoreAgentEvent::Run(crate::RunEvent::Accepted(run)) = CoreAgentCodec
+                .decode_event(event)
+                .map_err(|e| invalid(e.to_string()))?
+            else {
+                return Err(invalid("invalid accepted core run".into()));
+            };
+            Ok(run.submission_id)
+        }
+        crate::external::kind::RUN_ACCEPTED => {
+            let crate::external::ExternalEvent::RunAccepted { submission_id, .. } =
+                crate::external::ExternalCodec
+                    .decode_event(event)
+                    .map_err(|e| invalid(e.to_string()))?
+            else {
+                return Err(invalid("invalid accepted external run".into()));
+            };
+            Ok(submission_id)
+        }
+        _ => Ok(None),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionRecord {
+    #[serde(default)]
+    pub engine: SessionEngine,
     #[serde(default)]
     pub revision: u64,
     #[serde(default)]
@@ -72,6 +148,41 @@ pub struct SessionRecord {
     pub updated_at_ms: u64,
 }
 
+impl SessionRecord {
+    /// The immutable lineage and engine must match on follow-up and replay.
+    pub fn accepts_subagent_assignment(
+        &self,
+        origin: &SessionOrigin,
+        engine: SessionEngine,
+    ) -> bool {
+        self.engine == engine
+            && self.lifecycle_status != SessionLifecycleStatus::Closed
+            && self.origin.as_ref().is_some_and(|owner| {
+                owner.parent_session_id == origin.parent_session_id
+                    && owner.root_session_id == origin.root_session_id
+            })
+    }
+
+    pub fn ensure_core_fork_history(&self) -> Result<(), SessionStoreError> {
+        if self.engine == SessionEngine::External {
+            return Err(SessionStoreError::ExternalSessionCannotBranch {
+                session_id: self.session_id.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn ensure_branchable(&self) -> Result<(), SessionStoreError> {
+        self.ensure_core_fork_history()?;
+        if self.lifecycle_controlled {
+            return Err(SessionStoreError::LifecycleControlledSessionCannotBranch {
+                session_id: self.session_id.clone(),
+            });
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionOrigin {
     pub kind: SessionOriginKind,
@@ -83,11 +194,47 @@ pub struct SessionOrigin {
     /// Absolute depth from the root (a root's direct child is depth 1).
     pub depth: u32,
     pub invocation_id: String,
-    pub profile_id: String,
-    pub profile_revision: u64,
+    #[serde(flatten)]
+    pub agent: SubagentOriginAgent,
     /// Effective limits pinned at spawn: the parent's grant attenuated by
     /// the parent's own origin limits.
     pub limits: SubagentLimits,
+}
+
+/// Native children retain the serialized profile pin used by existing rows.
+/// External delegates pin the environment and its advertised agent ID.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SubagentOriginAgent {
+    Profile {
+        profile_id: String,
+        profile_revision: u64,
+    },
+    External {
+        external: crate::SubagentExternalConfig,
+    },
+}
+
+impl SubagentOriginAgent {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Profile { profile_id, .. } => profile_id,
+            Self::External { external } => &external.agent_id,
+        }
+    }
+
+    pub fn permitted_by(
+        &self,
+        policy: &crate::SubagentsFeature,
+        environments: Option<&crate::EnvironmentsFeature>,
+    ) -> bool {
+        match self {
+            Self::Profile { profile_id, .. } => policy.agent_allowed(profile_id),
+            Self::External { external } => {
+                policy.environment_agent_allowed(&external.environment_id, environments)
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,14 +260,11 @@ impl std::fmt::Display for SessionOriginLimit {
     }
 }
 
-/// Shared reservation rule for every session store: the child row is the
-/// reservation, so this runs inside the store's creation transaction with
-/// the root row locked. `open_descendants` counts the root's descendants that
-/// have not closed, excluding the root itself. There is deliberately no lifetime
-/// count, so a long-running tree can keep delegating as children finish.
+/// Check lineage depth for all children. When reserving an assignment, also
+/// check the number of outstanding assignments under the same root lock.
 pub fn check_origin_limits(
     origin: &SessionOrigin,
-    open_descendants: u64,
+    active_assignments: Option<u64>,
 ) -> Result<(), SessionStoreError> {
     let exceeded = |limit, max: u64, actual: u64| SessionStoreError::OriginLimitExceeded {
         root_session_id: origin.root_session_id.clone(),
@@ -135,11 +279,13 @@ pub fn check_origin_limits(
             u64::from(origin.depth),
         ));
     }
-    if open_descendants >= u64::from(origin.limits.max_concurrent) {
+    if let Some(active_assignments) = active_assignments
+        && active_assignments >= u64::from(origin.limits.max_concurrent)
+    {
         return Err(exceeded(
             SessionOriginLimit::MaxConcurrent,
             u64::from(origin.limits.max_concurrent),
-            open_descendants,
+            active_assignments,
         ));
     }
     Ok(())
@@ -432,6 +578,12 @@ pub enum SessionStoreError {
         lifecycle_status: SessionLifecycleStatus,
     },
 
+    #[error("subagent assignment is no longer available for session {session_id}")]
+    SubagentAssignmentConflict { session_id: SessionId },
+
+    #[error("external session cannot be cloned or forked: {session_id}")]
+    ExternalSessionCannotBranch { session_id: SessionId },
+
     #[error("lifecycle-controlled session cannot be cloned or forked: {session_id}")]
     LifecycleControlledSessionCannotBranch { session_id: SessionId },
 
@@ -459,7 +611,12 @@ impl SessionStoreError {
     /// The data itself is what the store refused. Nothing was written, and no
     /// retry of the same data can succeed.
     pub fn is_data_rejection(&self) -> bool {
-        matches!(self, Self::MissingBlobs { .. } | Self::DataRejected { .. })
+        matches!(
+            self,
+            Self::MissingBlobs { .. }
+                | Self::DataRejected { .. }
+                | Self::SubagentAssignmentConflict { .. }
+        )
     }
 }
 
@@ -468,12 +625,68 @@ pub trait SessionStore: Send + Sync {
     async fn create_session(
         &self,
         request: CreateSession,
+    ) -> Result<SessionRecord, SessionStoreError> {
+        self.create_session_with_engine(request, SessionEngine::Core)
+            .await
+    }
+    async fn create_session_with_engine(
+        &self,
+        request: CreateSession,
+        engine: SessionEngine,
     ) -> Result<SessionRecord, SessionStoreError>;
+
+    /// Reserve an assignment under the tree's concurrency limit, atomically with
+    /// creating its child when `existing` is false. Replay keeps the same slot.
+    async fn reserve_subagent_assignment(
+        &self,
+        execution_id: &str,
+        submission_id: &crate::SubmissionId,
+        child: CreateSession,
+        engine: SessionEngine,
+        existing: bool,
+    ) -> Result<SessionRecord, SessionStoreError>;
+
+    /// Return the child of an active assignment for cancellation and recovery.
+    async fn subagent_assignment_child(
+        &self,
+        execution_id: &str,
+    ) -> Result<Option<SessionId>, SessionStoreError>;
+
+    /// Whether any assignment on this child still holds its slot.
+    async fn child_has_active_assignment(
+        &self,
+        child_session_id: &SessionId,
+    ) -> Result<bool, SessionStoreError>;
+
+    /// Fence late reservations, including one that has not yet reached storage.
+    /// Return the original child on retries so cleanup can resume after a crash.
+    async fn release_subagent_assignment(
+        &self,
+        execution_id: &str,
+        parent_session_id: &SessionId,
+    ) -> Result<Option<SessionId>, SessionStoreError>;
 
     async fn load_session(
         &self,
         session_id: &SessionId,
     ) -> Result<Option<SessionRecord>, SessionStoreError>;
+
+    /// Stable ordering for traversing an ownership tree while its sessions
+    /// are being closed. Updating a child cannot move it across the cursor.
+    async fn list_direct_child_ids(
+        &self,
+        parent: &SessionId,
+        after: Option<&SessionId>,
+        limit: usize,
+    ) -> Result<Vec<SessionId>, SessionStoreError>;
+
+    /// Open, owned children in session ID order. Activity changes never move a directory cursor.
+    async fn list_open_children(
+        &self,
+        parent: &SessionId,
+        after: Option<&SessionId>,
+        limit: usize,
+    ) -> Result<Vec<SessionRecord>, SessionStoreError>;
 
     /// Page session records for this store's scope, most recently updated
     /// first with session id as the tie-break, both descending.
@@ -618,6 +831,53 @@ pub trait SessionStore: Send + Sync {
         request: ReadRunRecordEntries,
     ) -> Result<Vec<StoredSessionEntry>, SessionStoreError>;
 
+    /// Pending external notes in log order up to the prompt dispatch fence.
+    async fn read_external_agent_messages(
+        &self,
+        mut request: ReadSessionEventRange,
+    ) -> Result<Vec<StoredSessionEntry>, SessionStoreError> {
+        if request.limit == 0 {
+            return Err(SessionStoreError::InvalidLimit { limit: 0 });
+        }
+        let limit = request.limit;
+        let mut notes = Vec::new();
+        while notes.len() < limit {
+            let page = self.read_range(request.clone()).await?;
+            notes.extend(
+                page.entries
+                    .into_iter()
+                    .filter(|entry| {
+                        entry.event.kind == crate::external::kind::AGENT_MESSAGE_ACCEPTED
+                    })
+                    .take(limit - notes.len()),
+            );
+            if page.complete {
+                break;
+            }
+            let Some(next) = page.next_after else { break };
+            request.after = next;
+        }
+        Ok(notes)
+    }
+
+    /// Look up the original external run admission for a caller's submission.
+    async fn external_run_submission(
+        &self,
+        session_id: &SessionId,
+        submission_id: &crate::SubmissionId,
+    ) -> Result<Option<StoredSessionEntry>, SessionStoreError> {
+        self.external_submission_event(session_id, submission_id, None)
+            .await
+    }
+
+    /// The original run admission, or a confirmed steering on the named run.
+    async fn external_submission_event(
+        &self,
+        session_id: &SessionId,
+        submission_id: &crate::SubmissionId,
+        steer_run: Option<RunId>,
+    ) -> Result<Option<StoredSessionEntry>, SessionStoreError>;
+
     async fn load_checkpoint(
         &self,
         session_id: &SessionId,
@@ -644,9 +904,17 @@ pub struct InMemorySessionStore {
 
 #[derive(Default)]
 struct InMemorySessionStoreInner {
+    assignments: BTreeMap<String, AssignmentReservation>,
     records: BTreeMap<SessionId, SessionRecord>,
     entries: BTreeMap<SessionId, Vec<StoredSessionEntry>>,
     checkpoints: BTreeMap<SessionId, SessionCheckpoint>,
+}
+
+struct AssignmentReservation {
+    submission_id: Option<crate::SubmissionId>,
+    parent: SessionId,
+    child: Option<SessionId>,
+    released: bool,
 }
 
 impl InMemorySessionStore {
@@ -660,20 +928,23 @@ impl InMemorySessionStore {
     }
 }
 
-#[async_trait]
-impl SessionStore for InMemorySessionStore {
-    async fn create_session(
-        &self,
+impl InMemorySessionStoreInner {
+    fn retire_assignment_claims(&mut self, session_id: &SessionId) {
+        self.assignments.retain(|_, slot| {
+            if slot.child.as_ref() == Some(session_id) {
+                slot.child = None;
+                slot.released = true;
+            }
+            &slot.parent != session_id
+        });
+    }
+
+    fn create_record(
+        &mut self,
         request: CreateSession,
+        engine: SessionEngine,
+        active_assignments: Option<u64>,
     ) -> Result<SessionRecord, SessionStoreError> {
-        let mut inner = self.inner.write().map_err(|_| SessionStoreError::Store {
-            message: "session store write lock poisoned".into(),
-        })?;
-        if inner.records.contains_key(&request.session_id) {
-            return Err(SessionStoreError::SessionAlreadyExists {
-                session_id: request.session_id,
-            });
-        }
         if request.delete_after_close_ms == Some(0) {
             return Err(SessionStoreError::InvalidRetention {
                 message: "deleteAfterCloseMs must be positive".to_owned(),
@@ -687,26 +958,36 @@ impl SessionStore for InMemorySessionStore {
                 });
             }
             for session_id in [&origin.parent_session_id, &origin.root_session_id] {
-                if !inner.records.contains_key(session_id) {
-                    return Err(SessionStoreError::SessionNotFound {
+                let owner = self.records.get(session_id).ok_or_else(|| {
+                    SessionStoreError::SessionNotFound {
                         session_id: session_id.clone(),
+                    }
+                })?;
+                if owner.lifecycle_status == SessionLifecycleStatus::Closed {
+                    return Err(SessionStoreError::SubagentAssignmentConflict {
+                        session_id: request.session_id.clone(),
                     });
                 }
             }
-            check_origin_limits(
-                origin,
-                in_memory_open_descendants(&inner, &origin.root_session_id),
-            )?;
+        }
+        if self.records.contains_key(&request.session_id) {
+            return Err(SessionStoreError::SessionAlreadyExists {
+                session_id: request.session_id,
+            });
+        }
+        if let Some(origin) = &request.origin {
+            check_origin_limits(origin, active_assignments)?;
         }
         let retention_root_session_id = request
             .origin
             .as_ref()
-            .and_then(|origin| inner.records.get(&origin.parent_session_id))
+            .and_then(|origin| self.records.get(&origin.parent_session_id))
             .map_or_else(
                 || request.session_id.clone(),
                 |parent| parent.retention_root_session_id.clone(),
             );
         let record = SessionRecord {
+            engine,
             revision: 1,
             summary: Default::default(),
             session_id: request.session_id.clone(),
@@ -727,11 +1008,155 @@ impl SessionStore for InMemorySessionStore {
             created_at_ms: request.created_at_ms,
             updated_at_ms: request.created_at_ms,
         };
-        inner.entries.insert(record.session_id.clone(), Vec::new());
-        inner
-            .records
+        self.entries.insert(record.session_id.clone(), Vec::new());
+        self.records
             .insert(record.session_id.clone(), record.clone());
         Ok(record)
+    }
+}
+
+#[async_trait]
+impl SessionStore for InMemorySessionStore {
+    async fn create_session_with_engine(
+        &self,
+        request: CreateSession,
+        engine: SessionEngine,
+    ) -> Result<SessionRecord, SessionStoreError> {
+        self.inner
+            .write()
+            .map_err(|_| SessionStoreError::Store {
+                message: "session store write lock poisoned".into(),
+            })?
+            .create_record(request, engine, None)
+    }
+
+    async fn reserve_subagent_assignment(
+        &self,
+        execution_id: &str,
+        submission_id: &crate::SubmissionId,
+        child: CreateSession,
+        engine: SessionEngine,
+        existing: bool,
+    ) -> Result<SessionRecord, SessionStoreError> {
+        let mut inner = self.inner.write().map_err(|_| SessionStoreError::Store {
+            message: "session store write lock poisoned".into(),
+        })?;
+        let denied = || SessionStoreError::SubagentAssignmentConflict {
+            session_id: child.session_id.clone(),
+        };
+        let origin = child.origin.as_ref().ok_or_else(denied)?;
+        let parent = origin.parent_session_id.clone();
+        for id in [&parent, &origin.root_session_id] {
+            if inner
+                .records
+                .get(id)
+                .is_none_or(|record| record.lifecycle_status == SessionLifecycleStatus::Closed)
+            {
+                return Err(denied());
+            }
+        }
+        if let Some(prior) = inner.assignments.get(execution_id) {
+            if prior.released
+                || prior.submission_id.as_ref() != Some(submission_id)
+                || prior.parent != parent
+                || prior.child.as_ref() != Some(&child.session_id)
+            {
+                return Err(denied());
+            }
+            return inner
+                .records
+                .get(&child.session_id)
+                .filter(|record| record.accepts_subagent_assignment(origin, engine))
+                .cloned()
+                .ok_or_else(denied);
+        }
+        if inner.assignments.values().any(|prior| {
+            prior.child.as_ref() == Some(&child.session_id)
+                && prior.submission_id.as_ref() == Some(submission_id)
+        }) {
+            return Err(denied());
+        }
+        let active = Some(in_memory_active_assignments(
+            &inner,
+            &origin.root_session_id,
+        ));
+        let record = if existing {
+            let record = inner
+                .records
+                .get(&child.session_id)
+                .filter(|record| record.accepts_subagent_assignment(origin, engine))
+                .ok_or_else(denied)?;
+            check_origin_limits(origin, active)?;
+            record.clone()
+        } else {
+            inner.create_record(child, engine, active)?
+        };
+        inner.assignments.insert(
+            execution_id.to_owned(),
+            AssignmentReservation {
+                submission_id: Some(submission_id.clone()),
+                parent,
+                child: Some(record.session_id.clone()),
+                released: false,
+            },
+        );
+        Ok(record)
+    }
+
+    async fn subagent_assignment_child(
+        &self,
+        execution_id: &str,
+    ) -> Result<Option<SessionId>, SessionStoreError> {
+        let inner = self.inner.read().map_err(|_| SessionStoreError::Store {
+            message: "session store read lock poisoned".into(),
+        })?;
+        Ok(inner
+            .assignments
+            .get(execution_id)
+            .filter(|slot| !slot.released)
+            .and_then(|slot| slot.child.clone()))
+    }
+
+    async fn child_has_active_assignment(
+        &self,
+        child_session_id: &SessionId,
+    ) -> Result<bool, SessionStoreError> {
+        let inner = self.inner.read().map_err(|_| SessionStoreError::Store {
+            message: "session store read lock poisoned".into(),
+        })?;
+        Ok(inner
+            .assignments
+            .values()
+            .any(|slot| !slot.released && slot.child.as_ref() == Some(child_session_id)))
+    }
+
+    async fn release_subagent_assignment(
+        &self,
+        execution_id: &str,
+        parent_session_id: &SessionId,
+    ) -> Result<Option<SessionId>, SessionStoreError> {
+        let mut inner = self.inner.write().map_err(|_| SessionStoreError::Store {
+            message: "session store write lock poisoned".into(),
+        })?;
+        if !inner.records.contains_key(parent_session_id) {
+            return Ok(None);
+        }
+        let slot = inner
+            .assignments
+            .entry(execution_id.to_owned())
+            .or_insert_with(|| AssignmentReservation {
+                submission_id: None,
+                parent: parent_session_id.clone(),
+                child: None,
+                released: true,
+            });
+        if &slot.parent != parent_session_id {
+            return Err(SessionStoreError::SubagentAssignmentConflict {
+                session_id: parent_session_id.clone(),
+            });
+        }
+        slot.released = true;
+        Ok(slot.child.clone())
     }
 
     async fn load_session(
@@ -742,6 +1167,61 @@ impl SessionStore for InMemorySessionStore {
             message: "session store read lock poisoned".into(),
         })?;
         Ok(inner.records.get(session_id).cloned())
+    }
+
+    async fn list_direct_child_ids(
+        &self,
+        parent: &SessionId,
+        after: Option<&SessionId>,
+        limit: usize,
+    ) -> Result<Vec<SessionId>, SessionStoreError> {
+        if limit == 0 {
+            return Err(SessionStoreError::InvalidLimit { limit });
+        }
+        let inner = self.inner.read().map_err(|_| SessionStoreError::Store {
+            message: "session store read lock poisoned".into(),
+        })?;
+        Ok(inner
+            .records
+            .iter()
+            .filter(|(id, record)| {
+                after.is_none_or(|cursor| *id > cursor)
+                    && record
+                        .origin
+                        .as_ref()
+                        .is_some_and(|origin| &origin.parent_session_id == parent)
+            })
+            .take(limit)
+            .map(|(id, _)| id.clone())
+            .collect())
+    }
+
+    async fn list_open_children(
+        &self,
+        parent: &SessionId,
+        after: Option<&SessionId>,
+        limit: usize,
+    ) -> Result<Vec<SessionRecord>, SessionStoreError> {
+        if limit == 0 {
+            return Err(SessionStoreError::InvalidLimit { limit });
+        }
+        let inner = self.inner.read().map_err(|_| SessionStoreError::Store {
+            message: "session store read lock poisoned".into(),
+        })?;
+        Ok(inner
+            .records
+            .values()
+            .filter(|record| {
+                record.lifecycle_status == SessionLifecycleStatus::Open
+                    && after.is_none_or(|cursor| &record.session_id > cursor)
+                    && record
+                        .origin
+                        .as_ref()
+                        .is_some_and(|origin| &origin.parent_session_id == parent)
+            })
+            .take(limit)
+            .cloned()
+            .collect())
     }
 
     async fn list_sessions(
@@ -957,6 +1437,7 @@ impl SessionStore for InMemorySessionStore {
         });
         let discarded = unopened && !has_children;
         if discarded {
+            inner.retire_assignment_claims(session_id);
             inner.records.remove(session_id);
             inner.entries.remove(session_id);
             inner.checkpoints.remove(session_id);
@@ -1025,6 +1506,7 @@ impl SessionStore for InMemorySessionStore {
             }
         }
         for session_id in &deleted_session_ids {
+            inner.retire_assignment_claims(session_id);
             inner.records.remove(session_id);
             inner.entries.remove(session_id);
             inner.checkpoints.remove(session_id);
@@ -1057,11 +1539,7 @@ impl SessionStore for InMemorySessionStore {
             .ok_or_else(|| SessionStoreError::SessionNotFound {
                 session_id: request.source_session_id.clone(),
             })?;
-        if source.lifecycle_controlled {
-            return Err(SessionStoreError::LifecycleControlledSessionCannotBranch {
-                session_id: request.source_session_id,
-            });
-        }
+        source.ensure_branchable()?;
         if inner.records.contains_key(&request.session_id) {
             return Err(SessionStoreError::SessionAlreadyExists {
                 session_id: request.session_id,
@@ -1069,6 +1547,7 @@ impl SessionStore for InMemorySessionStore {
         }
 
         let mut record = SessionRecord {
+            engine: SessionEngine::Core,
             revision: 1,
             summary: Default::default(),
             metadata: Default::default(),
@@ -1090,6 +1569,7 @@ impl SessionStore for InMemorySessionStore {
             updated_at_ms: request.created_at_ms,
         };
         for event in &request.opening_events {
+            record.engine.validate_event(event)?;
             super::blob_roots::check_typed_walk_sees_every_ref(&event.event)?;
         }
         let committed =
@@ -1114,11 +1594,7 @@ impl SessionStore for InMemorySessionStore {
             .ok_or_else(|| SessionStoreError::SessionNotFound {
                 session_id: request.source_session_id.clone(),
             })?;
-        if source.lifecycle_controlled {
-            return Err(SessionStoreError::LifecycleControlledSessionCannotBranch {
-                session_id: request.source_session_id,
-            });
-        }
+        source.ensure_branchable()?;
         if inner.records.contains_key(&request.session_id) {
             return Err(SessionStoreError::SessionAlreadyExists {
                 session_id: request.session_id,
@@ -1138,6 +1614,7 @@ impl SessionStore for InMemorySessionStore {
             request.source_seq.as_u64(),
         )?;
         let mut record = SessionRecord {
+            engine: SessionEngine::Core,
             revision: 1,
             summary: Default::default(),
             metadata: Default::default(),
@@ -1176,6 +1653,13 @@ impl SessionStore for InMemorySessionStore {
         let inner = self.inner.read().map_err(|_| SessionStoreError::Store {
             message: "session store read lock poisoned".into(),
         })?;
+        inner
+            .records
+            .get(session_id)
+            .ok_or_else(|| SessionStoreError::SessionNotFound {
+                session_id: session_id.clone(),
+            })?
+            .ensure_core_fork_history()?;
         let entries = effective_entries(&inner, session_id)?;
         Ok(largest_safe_fork_seq(
             &entries,
@@ -1219,14 +1703,12 @@ impl SessionStore for InMemorySessionStore {
         let mut inner = self.inner.write().map_err(|_| SessionStoreError::Store {
             message: "session store write lock poisoned".into(),
         })?;
-        let actual_head = inner
-            .records
-            .get(&request.session_id)
-            .ok_or_else(|| SessionStoreError::SessionNotFound {
+        let stored = inner.records.get(&request.session_id).ok_or_else(|| {
+            SessionStoreError::SessionNotFound {
                 session_id: request.session_id.clone(),
-            })?
-            .head
-            .clone();
+            }
+        })?;
+        let actual_head = stored.head.clone();
         if request.expected_head != actual_head {
             return Err(SessionStoreError::ExpectedHeadMismatch {
                 session_id: request.session_id,
@@ -1235,6 +1717,19 @@ impl SessionStore for InMemorySessionStore {
             });
         }
         for event in &request.events {
+            stored.engine.validate_event(event)?;
+            if stored.origin.is_some()
+                && let Some(id) = accepted_submission(&event.event)?
+                && inner.assignments.values().any(|claim| {
+                    claim.child.as_ref() == Some(&stored.session_id)
+                        && claim.submission_id.as_ref() == Some(&id)
+                        && claim.released
+                })
+            {
+                return Err(SessionStoreError::SubagentAssignmentConflict {
+                    session_id: stored.session_id.clone(),
+                });
+            }
             super::blob_roots::check_typed_walk_sees_every_ref(&event.event)?;
         }
 
@@ -1306,7 +1801,8 @@ impl SessionStore for InMemorySessionStore {
         let run_ids = request.run_ids();
         let mut entries = effective_entries(&inner, &request.session_id)?;
         entries.retain(|entry| {
-            event_kind::RUN_RECORD_KINDS.contains(&entry.event.kind.as_str())
+            (event_kind::RUN_RECORD_KINDS.contains(&entry.event.kind.as_str())
+                || crate::external::kind::RUN_RECORD_KINDS.contains(&entry.event.kind.as_str()))
                 && entry
                     .joins
                     .get("run_id")
@@ -1314,6 +1810,44 @@ impl SessionStore for InMemorySessionStore {
                     .is_some_and(|run_id| run_ids.contains(&run_id))
         });
         Ok(entries)
+    }
+
+    async fn external_submission_event(
+        &self,
+        session_id: &SessionId,
+        submission_id: &crate::SubmissionId,
+        steer_run: Option<RunId>,
+    ) -> Result<Option<StoredSessionEntry>, SessionStoreError> {
+        let inner = self.inner.read().map_err(|_| SessionStoreError::Store {
+            message: "session store read lock poisoned".into(),
+        })?;
+        let entries =
+            inner
+                .entries
+                .get(session_id)
+                .ok_or_else(|| SessionStoreError::SessionNotFound {
+                    session_id: session_id.clone(),
+                })?;
+        Ok(entries
+            .iter()
+            .find(|entry| {
+                let matches = match steer_run {
+                    Some(run) => {
+                        entry.event.kind == crate::external::kind::STEERING_ACCEPTED
+                            && entry.event.payload.get("run_id").and_then(|id| id.as_u64())
+                                == Some(run.as_u64())
+                    }
+                    None => entry.event.kind == crate::external::kind::RUN_ACCEPTED,
+                };
+                matches
+                    && entry
+                        .event
+                        .payload
+                        .get("submission_id")
+                        .and_then(|id| id.as_str())
+                        == Some(submission_id.as_str())
+            })
+            .cloned())
     }
 
     async fn load_checkpoint(
@@ -1375,19 +1909,23 @@ impl SessionStore for InMemorySessionStore {
     }
 }
 
-fn in_memory_open_descendants(
+fn in_memory_active_assignments(
     inner: &InMemorySessionStoreInner,
     root_session_id: &SessionId,
 ) -> u64 {
     inner
-        .records
+        .assignments
         .values()
-        .filter(|record| {
-            record
+        .filter(|slot| !slot.released)
+        .filter_map(|slot| inner.records.get(slot.child.as_ref()?))
+        // A closed child runs nothing, so a slot its execution never released
+        // (one terminated with its workflow) heals when the child closes.
+        .filter(|child| child.lifecycle_status != SessionLifecycleStatus::Closed)
+        .filter(|child| {
+            child
                 .origin
                 .as_ref()
                 .is_some_and(|origin| &origin.root_session_id == root_session_id)
-                && record.lifecycle_status != SessionLifecycleStatus::Closed
         })
         .count() as u64
 }
@@ -1508,6 +2046,10 @@ pub fn is_terminal_run_entry(entry: &StoredSessionEntry) -> bool {
     matches!(
         entry.event.kind.as_str(),
         event_kind::RUN_COMPLETED
+            | crate::external::kind::RUN_COMPLETED
+            | crate::external::kind::RUN_FAILED
+            | crate::external::kind::RUN_CANCELLED
+            | crate::external::kind::RUN_INTERRUPTED
             | event_kind::RUN_FAILED
             | event_kind::RUN_CANCELLED
             | event_kind::RUN_FORCE_CANCELLED
@@ -1547,10 +2089,10 @@ fn commit_uncommitted_events(
 
 pub fn apply_lifecycle_projection(record: &mut SessionRecord, entry: &StoredSessionEntry) {
     match entry.event.kind.as_str() {
-        event_kind::LIFECYCLE_OPENED => {
+        event_kind::LIFECYCLE_OPENED | crate::external::kind::OPENED => {
             record.lifecycle_status = SessionLifecycleStatus::Open;
         }
-        event_kind::LIFECYCLE_CLOSED => {
+        event_kind::LIFECYCLE_CLOSED | crate::external::kind::CLOSED => {
             record.lifecycle_status = SessionLifecycleStatus::Closed;
             record.closed_at_seq = Some(entry.position.seq);
             record.closed_at_ms = Some(entry.observed_at_ms);
@@ -1561,8 +2103,8 @@ pub fn apply_lifecycle_projection(record: &mut SessionRecord, entry: &StoredSess
         // is parked on approvals, working again once it leaves that park, idle
         // once it ends. A park that also held a batch ends when the batch unparks.
         event_kind::RUN_STARTED => record.activity = SessionActivity::Working,
-        event_kind::APPROVAL_RUN_PARKED => record.activity = SessionActivity::Waiting,
-        event_kind::APPROVAL_RUN_UNPARKED
+        event_kind::INTERACTION_RUN_PARKED => record.activity = SessionActivity::Waiting,
+        event_kind::INTERACTION_RUN_UNPARKED
         | event_kind::TURN_STARTED
         | event_kind::TURN_GENERATION_REQUESTED
         | event_kind::TOOL_CALL_STARTED
@@ -1762,7 +2304,7 @@ mod tests {
     /// A real event of the kind a projection branches on. Stores decode what they
     /// append, so a fixture cannot stand in with an empty payload.
     fn event_of_kind(kind: &str) -> CoreAgentEvent {
-        use crate::{ApprovalEvent, CoreAgentLifecycleEvent, RunEvent, RunId};
+        use crate::{CoreAgentLifecycleEvent, InteractionEvent, RunEvent, RunId};
         let run_id = RunId::new(1);
         match kind {
             event_kind::LIFECYCLE_OPENED => {
@@ -1800,34 +2342,41 @@ mod tests {
             }
             event_kind::RUN_STARTED => CoreAgentEvent::Run(RunEvent::Started { run_id }),
             event_kind::RUN_CANCELLED => CoreAgentEvent::Run(RunEvent::Cancelled { run_id }),
-            event_kind::APPROVAL_REQUESTED => CoreAgentEvent::Approval(ApprovalEvent::Requested {
-                approval: crate::ApprovalRequested {
-                    approval_id: crate::ApprovalId::new("approval_1"),
+            event_kind::INTERACTION_REQUESTED => {
+                CoreAgentEvent::Interaction(InteractionEvent::Requested {
+                    interaction: crate::InteractionRequest {
+                        interaction_id: crate::InteractionId::new("interaction_1"),
+                        run_id,
+                        kind: crate::InteractionKind::Approval,
+                        fields: Vec::new(),
+                        subject: crate::InteractionSubject::McpToolCall {
+                            server_id: "server".to_owned(),
+                            server_label: "server".to_owned(),
+                            tool_name: "tool".to_owned(),
+                            arguments_ref: crate::BlobRef::from_bytes(b"{}"),
+                        },
+                        continuation: crate::InteractionContinuation::ProviderMcp {
+                            provider_request_id: "request".to_owned(),
+                        },
+                    },
+                })
+            }
+            event_kind::INTERACTION_RUN_PARKED => {
+                CoreAgentEvent::Interaction(InteractionEvent::RunParked { run_id })
+            }
+            event_kind::INTERACTION_RUN_UNPARKED => {
+                CoreAgentEvent::Interaction(InteractionEvent::RunUnparked { run_id })
+            }
+            event_kind::INTERACTION_RESPONDED => {
+                CoreAgentEvent::Interaction(InteractionEvent::Responded {
+                    interaction_id: crate::InteractionId::new("interaction_1"),
                     run_id,
-                    subject: crate::ApprovalSubject::McpToolCall {
-                        server_id: "server".to_owned(),
-                        server_label: "server".to_owned(),
-                        tool_name: "tool".to_owned(),
-                        arguments_ref: crate::BlobRef::from_bytes(b"{}"),
-                    },
-                    continuation: crate::ApprovalContinuation::ProviderMcp {
-                        provider_request_id: "request".to_owned(),
-                    },
-                },
-            }),
-            event_kind::APPROVAL_RUN_PARKED => {
-                CoreAgentEvent::Approval(ApprovalEvent::RunParked { run_id })
+                    action: crate::InteractionAction::Accept,
+                    values: Default::default(),
+                    note: None,
+                    responded_by: None,
+                })
             }
-            event_kind::APPROVAL_RUN_UNPARKED => {
-                CoreAgentEvent::Approval(ApprovalEvent::RunUnparked { run_id })
-            }
-            event_kind::APPROVAL_DECIDED => CoreAgentEvent::Approval(ApprovalEvent::Decided {
-                approval_id: crate::ApprovalId::new("approval_1"),
-                run_id,
-                decision: crate::ApprovalDecision::Approved,
-                note: None,
-                decided_by: None,
-            }),
             other => panic!("no fixture for event kind {other}"),
         }
     }
@@ -2163,10 +2712,45 @@ mod tests {
             root_session_id: SessionId::new(root),
             depth,
             invocation_id: format!("wti:sha256:{}", "a".repeat(64)),
-            profile_id: "reviewer".to_owned(),
-            profile_revision: 1,
+            agent: SubagentOriginAgent::Profile {
+                profile_id: "reviewer".to_owned(),
+                profile_revision: 1,
+            },
             limits,
         }
+    }
+
+    #[test]
+    fn existing_profile_origin_json_retains_its_wire_shape() {
+        let limits = SubagentLimits::default();
+        let stored = serde_json::json!({
+            "kind": "subagent", "parent_session_id": "parent", "parent_run_id": 1,
+            "root_session_id": "root", "depth": 2, "invocation_id": "invocation",
+            "profile_id": "reviewer", "profile_revision": 3, "limits": limits
+        });
+        let origin: SessionOrigin = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(
+            origin.agent,
+            SubagentOriginAgent::Profile {
+                profile_id: "reviewer".into(),
+                profile_revision: 3
+            }
+        );
+        assert_eq!(serde_json::to_value(origin).unwrap(), stored);
+    }
+
+    #[test]
+    fn stored_named_external_child_keeps_its_environment_binding() {
+        let binding = serde_json::json!({"environment_id": "dev", "agent_id": "codex"});
+        let mut stored = binding.clone();
+        stored["name"] = serde_json::json!("reviewer");
+        let origin: SubagentOriginAgent =
+            serde_json::from_value(serde_json::json!({"external": stored})).unwrap();
+        assert_eq!(origin.name(), "codex");
+        assert_eq!(
+            serde_json::to_value(origin).unwrap(),
+            serde_json::json!({"external": binding})
+        );
     }
 
     async fn create_delegated(
@@ -2198,101 +2782,343 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn in_memory_session_store_reserves_delegated_sessions_against_root_limits() {
+    async fn both_engines_reject_a_late_admission_after_assignment_release() {
         let store = InMemorySessionStore::new();
-        store
-            .create_session(CreateSession {
-                metadata: Default::default(),
-                session_id: SessionId::new("root"),
-                display_name: None,
-                origin: None,
-                delete_after_close_ms: None,
-                created_at_ms: 1,
-            })
-            .await
-            .expect("create root");
-        let limits = SubagentLimits {
-            max_depth: 2,
-            max_concurrent: 2,
-            run_timeout_ms: Some(1_000),
+        let root = SessionId::new("parent");
+        let parent = CreateSession {
+            session_id: root.clone(),
+            display_name: None,
+            metadata: Default::default(),
+            origin: None,
+            delete_after_close_ms: None,
+            created_at_ms: 1,
         };
+        store.create_session(parent.clone()).await.unwrap();
+        for engine in [SessionEngine::Core, SessionEngine::External] {
+            let child_id = SessionId::new(engine.as_str());
+            let child = CreateSession {
+                session_id: child_id.clone(),
+                origin: Some(subagent_origin(
+                    root.as_str(),
+                    root.as_str(),
+                    1,
+                    SubagentLimits::default(),
+                )),
+                ..parent.clone()
+            };
+            let id = crate::SubmissionId::new("assignment");
+            store
+                .reserve_subagent_assignment(engine.as_str(), &id, child, engine, false)
+                .await
+                .unwrap();
+            store
+                .release_subagent_assignment(engine.as_str(), &root)
+                .await
+                .unwrap();
+            let acceptance = |id| {
+                let source = crate::RunSource::Input { input: vec![] };
+                match engine {
+                    SessionEngine::Core => encoded_event(
+                        2,
+                        Default::default(),
+                        CoreAgentEvent::Run(crate::RunEvent::Accepted(crate::AcceptedRunEvent {
+                            run_id: crate::RunId::new(1),
+                            submission_id: Some(id),
+                            source,
+                            run_config: Default::default(),
+                            input_limit_tokens: None,
+                            config_revision: 0,
+                            notify_on_terminal: Vec::new(),
+                            requested_by: None,
+                        })),
+                    ),
+                    SessionEngine::External => crate::external::ExternalEvent::RunAccepted {
+                        run_id: 1,
+                        submission_id: Some(id),
+                        source,
+                        notify_on_terminal: vec![],
+                        requested_by: None,
+                    }
+                    .uncommitted(2)
+                    .unwrap(),
+                }
+            };
+            let append = |id| {
+                store.append(AppendSessionEvents {
+                    session_id: child_id.clone(),
+                    expected_head: None,
+                    events: vec![acceptance(id)],
+                })
+            };
+            let error = append(id).await.expect_err("assignment was released");
+            assert!(matches!(
+                error,
+                SessionStoreError::SubagentAssignmentConflict { .. }
+            ));
+            assert!(error.is_data_rejection());
+            append(crate::SubmissionId::new("user-run"))
+                .await
+                .expect("ordinary child admission remains available");
+        }
+    }
 
-        create_delegated(
-            &store,
-            "child-a",
-            subagent_origin("root", "root", 1, limits),
-        )
-        .await
-        .expect("first child");
-        create_delegated(
-            &store,
-            "child-b",
-            subagent_origin("root", "root", 1, limits),
-        )
-        .await
-        .expect("second child");
-        // Two open descendants: the concurrency limit refuses a third even
-        // though the lifetime limit still has room.
-        let concurrent = create_delegated(
-            &store,
-            "child-c",
-            subagent_origin("root", "root", 1, limits),
-        )
-        .await
-        .expect_err("third open child");
+    #[tokio::test(flavor = "current_thread")]
+    async fn assignment_retry_reuses_slot_and_release_fences_late_claims() {
+        let store = InMemorySessionStore::new();
+        let root = SessionId::new("root");
+        let mut child = CreateSession {
+            session_id: root.clone(),
+            display_name: None,
+            metadata: Default::default(),
+            origin: None,
+            delete_after_close_ms: None,
+            created_at_ms: 1,
+        };
+        store
+            .create_session(child.clone())
+            .await
+            .expect("create parent");
+        child.session_id = SessionId::new("reviewer");
+        child.origin = Some(subagent_origin(
+            "root",
+            "root",
+            1,
+            SubagentLimits {
+                max_concurrent: 1,
+                ..Default::default()
+            },
+        ));
+        for _ in 0..2 {
+            store
+                .reserve_subagent_assignment(
+                    "first",
+                    &crate::SubmissionId::new("first"),
+                    child.clone(),
+                    SessionEngine::Core,
+                    false,
+                )
+                .await
+                .expect("idempotent creation");
+        }
+        assert!(matches!(
+            store
+                .reserve_subagent_assignment(
+                    "second",
+                    &crate::SubmissionId::new("second"),
+                    child.clone(),
+                    SessionEngine::Core,
+                    true
+                )
+                .await,
+            Err(SessionStoreError::OriginLimitExceeded {
+                limit: SessionOriginLimit::MaxConcurrent,
+                ..
+            })
+        ));
+        for _ in 0..2 {
+            assert_eq!(
+                store
+                    .release_subagent_assignment("first", &root)
+                    .await
+                    .unwrap(),
+                Some(child.session_id.clone())
+            );
+        }
+        assert!(matches!(
+            store
+                .reserve_subagent_assignment(
+                    "first",
+                    &crate::SubmissionId::new("first"),
+                    child.clone(),
+                    SessionEngine::Core,
+                    false
+                )
+                .await,
+            Err(SessionStoreError::SubagentAssignmentConflict { .. })
+        ));
         assert_eq!(
-            concurrent,
+            store
+                .release_subagent_assignment("cancelled-before-prepare", &root)
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(matches!(
+            store
+                .reserve_subagent_assignment(
+                    "cancelled-before-prepare",
+                    &crate::SubmissionId::new("cancelled-before-prepare"),
+                    child.clone(),
+                    SessionEngine::Core,
+                    true
+                )
+                .await,
+            Err(SessionStoreError::SubagentAssignmentConflict { .. })
+        ));
+        store
+            .reserve_subagent_assignment(
+                "second",
+                &crate::SubmissionId::new("second"),
+                child.clone(),
+                SessionEngine::Core,
+                true,
+            )
+            .await
+            .expect("follow up");
+        assert_eq!(
+            store.subagent_assignment_child("second").await.unwrap(),
+            Some(child.session_id.clone())
+        );
+
+        close_session(&store, root.as_str()).await;
+        assert!(matches!(
+            store.create_session(child.clone()).await,
+            Err(SessionStoreError::SubagentAssignmentConflict { .. })
+        ));
+        assert!(matches!(
+            store
+                .reserve_subagent_assignment(
+                    "second",
+                    &crate::SubmissionId::new("second"),
+                    child.clone(),
+                    SessionEngine::Core,
+                    true
+                )
+                .await,
+            Err(SessionStoreError::SubagentAssignmentConflict { .. })
+        ));
+        let grandchild = subagent_origin(
+            child.session_id.as_str(),
+            root.as_str(),
+            2,
+            SubagentLimits::default(),
+        );
+        assert!(matches!(
+            create_delegated(&store, "new-grandchild", grandchild).await,
+            Err(SessionStoreError::SubagentAssignmentConflict { .. })
+        ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn active_assignments_share_capacity_across_the_entire_tree() {
+        let store = InMemorySessionStore::new();
+        let root = SessionId::new("root");
+        let spec = CreateSession {
+            session_id: root.clone(),
+            display_name: None,
+            metadata: Default::default(),
+            origin: None,
+            delete_after_close_ms: None,
+            created_at_ms: 1,
+        };
+        store.create_session(spec.clone()).await.unwrap();
+        let limits = SubagentLimits {
+            max_concurrent: 2,
+            ..Default::default()
+        };
+        let child = |id: &str, parent: &str, depth| CreateSession {
+            session_id: SessionId::new(id),
+            origin: Some(subagent_origin(parent, "root", depth, limits)),
+            ..spec.clone()
+        };
+        let assign = async |id: &str, spec: CreateSession, existing| {
+            store
+                .reserve_subagent_assignment(
+                    id,
+                    &crate::SubmissionId::new(id),
+                    spec,
+                    SessionEngine::Core,
+                    existing,
+                )
+                .await
+        };
+        assign("review", child("reviewer", "root", 1), false)
+            .await
+            .unwrap();
+        assign("research", child("researcher", "reviewer", 2), false)
+            .await
+            .unwrap();
+
+        let idle = child("editor", "root", 1);
+        store
+            .create_session(idle.clone())
+            .await
+            .expect("creating an idle child needs no slot");
+        let err = assign("edit", idle.clone(), true)
+            .await
+            .expect_err("the two active assignments fill the tree");
+        assert_eq!(
+            err,
             SessionStoreError::OriginLimitExceeded {
-                root_session_id: SessionId::new("root"),
+                root_session_id: root.clone(),
                 limit: SessionOriginLimit::MaxConcurrent,
                 max: 2,
                 actual: 2,
             }
         );
+        store
+            .release_subagent_assignment("research", &SessionId::new("reviewer"))
+            .await
+            .unwrap();
+        assign("edit", idle, true)
+            .await
+            .expect("released assignment frees capacity while the child stays open");
+    }
 
-        // Closing one frees its slot.
-        close_session(&store, "child-a").await;
-        create_delegated(
-            &store,
-            "child-c",
-            subagent_origin("child-b", "root", 2, limits),
-        )
-        .await
-        .expect("grandchild after a close");
-        let full_again = create_delegated(
-            &store,
-            "child-d",
-            subagent_origin("root", "root", 1, limits),
-        )
-        .await
-        .expect_err("two open again");
-        assert_eq!(
-            full_again,
-            SessionStoreError::OriginLimitExceeded {
-                root_session_id: SessionId::new("root"),
-                limit: SessionOriginLimit::MaxConcurrent,
-                max: 2,
-                actual: 2,
-            }
-        );
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_closed_child_frees_a_slot_its_assignment_never_released() {
+        let store = InMemorySessionStore::new();
+        let root = SessionId::new("root");
+        let spec = CreateSession {
+            session_id: root.clone(),
+            display_name: None,
+            metadata: Default::default(),
+            origin: None,
+            delete_after_close_ms: None,
+            created_at_ms: 1,
+        };
+        store.create_session(spec.clone()).await.unwrap();
+        let limits = SubagentLimits {
+            max_concurrent: 1,
+            ..Default::default()
+        };
+        let child = |id: &str| CreateSession {
+            session_id: SessionId::new(id),
+            origin: Some(subagent_origin("root", "root", 1, limits)),
+            ..spec.clone()
+        };
+        let assign = async |id: &str, spec: CreateSession| {
+            store
+                .reserve_subagent_assignment(
+                    id,
+                    &crate::SubmissionId::new(id),
+                    spec,
+                    SessionEngine::Core,
+                    false,
+                )
+                .await
+        };
+        assign("orphaned", child("orphan")).await.unwrap();
         assert!(
             store
-                .load_session(&SessionId::new("child-d"))
+                .child_has_active_assignment(&SessionId::new("orphan"))
                 .await
-                .expect("load")
-                .is_none(),
-            "a refused reservation leaves no row"
+                .unwrap()
         );
-
-        // Finished children never count, however many a tree has had.
-        close_session(&store, "child-c").await;
-        create_delegated(
-            &store,
-            "child-d",
-            subagent_origin("root", "root", 1, limits),
-        )
-        .await
-        .expect("a slot is free, whatever the lifetime total");
+        assert!(matches!(
+            assign("next", child("next")).await,
+            Err(SessionStoreError::OriginLimitExceeded { .. })
+        ));
+        close_session(&store, "orphan").await;
+        assign("next", child("next"))
+            .await
+            .expect("the closed child's unreleased slot no longer counts");
+        assert!(
+            !store
+                .child_has_active_assignment(&SessionId::new("root"))
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2335,7 +3161,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn retrying_a_delegated_create_at_capacity_hears_that_the_row_exists() {
+    async fn creating_an_existing_child_reports_its_identity() {
         let store = InMemorySessionStore::new();
         store
             .create_session(CreateSession {
@@ -2348,13 +3174,10 @@ mod tests {
             })
             .await
             .expect("root");
-        let limits = SubagentLimits {
-            max_concurrent: 1,
-            ..SubagentLimits::default()
-        };
+        let limits = SubagentLimits::default();
         create_delegated(&store, "child", subagent_origin("root", "root", 1, limits))
             .await
-            .expect("takes the last slot");
+            .expect("create child");
         assert_eq!(
             create_delegated(&store, "child", subagent_origin("root", "root", 1, limits)).await,
             Err(SessionStoreError::SessionAlreadyExists {
@@ -2383,7 +3206,7 @@ mod tests {
         };
         create_delegated(&store, "child", subagent_origin("root", "root", 1, limits))
             .await
-            .expect("reservation");
+            .expect("create unopened session");
         assert!(
             store
                 .discard_unopened_session(&SessionId::new("child"))
@@ -2397,10 +3220,10 @@ mod tests {
                 .expect("load"),
             None
         );
-        // The slot is free again, and a missing row is not an error.
+        // A missing row is already discarded.
         create_delegated(&store, "next", subagent_origin("root", "root", 1, limits))
             .await
-            .expect("slot freed");
+            .expect("create another child");
         assert!(
             !store
                 .discard_unopened_session(&SessionId::new("child"))
@@ -2773,8 +3596,10 @@ mod tests {
                             root_session_id: SessionId::new(parent),
                             depth: 1,
                             invocation_id: format!("call-{id}"),
-                            profile_id: "child".into(),
-                            profile_revision: 1,
+                            agent: SubagentOriginAgent::Profile {
+                                profile_id: "child".into(),
+                                profile_revision: 1,
+                            },
                             limits: SubagentLimits::default(),
                         }),
                         delete_after_close_ms: None,
@@ -2959,14 +3784,14 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn encoded_events_drive_activity_and_run_boundaries() {
         use crate::{
-            ApprovalEvent, RunEvent, RunFailure, RunFailureKind, RunId, ToolEvent, TurnEvent,
+            InteractionEvent, RunEvent, RunFailure, RunFailureKind, RunId, ToolEvent, TurnEvent,
         };
 
         let run_id = RunId::new(1);
         let turn_id = crate::TurnId::new(1);
         let batch_id = crate::ToolBatchId::new(1);
         let started = || CoreAgentEvent::Run(RunEvent::Started { run_id });
-        let parked = || CoreAgentEvent::Approval(ApprovalEvent::RunParked { run_id });
+        let parked = || CoreAgentEvent::Interaction(InteractionEvent::RunParked { run_id });
 
         let store = InMemorySessionStore::new();
         let session = SessionId::new("session");
@@ -3002,7 +3827,7 @@ mod tests {
 
         assert_eq!(append(started()).await.1, SessionActivity::Working);
         for resuming in [
-            CoreAgentEvent::Approval(ApprovalEvent::RunUnparked { run_id }),
+            CoreAgentEvent::Interaction(InteractionEvent::RunUnparked { run_id }),
             CoreAgentEvent::Turn(TurnEvent::Started { turn_id, run_id }),
             CoreAgentEvent::Turn(TurnEvent::GenerationRequested { turn_id, run_id }),
             CoreAgentEvent::Tool(ToolEvent::CallStarted {
@@ -3154,14 +3979,14 @@ mod tests {
             &store,
             &session,
             &[
-                event_kind::APPROVAL_REQUESTED,
-                event_kind::APPROVAL_REQUESTED,
-                event_kind::APPROVAL_RUN_PARKED,
+                event_kind::INTERACTION_REQUESTED,
+                event_kind::INTERACTION_REQUESTED,
+                event_kind::INTERACTION_RUN_PARKED,
             ],
         )
         .await;
         assert_eq!(activity(record), SessionActivity::Waiting);
-        let record = step(&store, &session, &[event_kind::APPROVAL_DECIDED]).await;
+        let record = step(&store, &session, &[event_kind::INTERACTION_RESPONDED]).await;
         assert_eq!(
             activity(record),
             SessionActivity::Waiting,
@@ -3171,8 +3996,8 @@ mod tests {
             &store,
             &session,
             &[
-                event_kind::APPROVAL_DECIDED,
-                event_kind::APPROVAL_RUN_UNPARKED,
+                event_kind::INTERACTION_RESPONDED,
+                event_kind::INTERACTION_RUN_UNPARKED,
             ],
         )
         .await;
@@ -3327,6 +4152,20 @@ mod tests {
             })
             .await
             .expect("create retained root");
+        let child = create_delegated(
+            &store,
+            "retention-child",
+            subagent_origin(
+                "retention-root",
+                "retention-root",
+                1,
+                SubagentLimits::default(),
+            ),
+        )
+        .await
+        .expect("create delegated child");
+        assert_eq!(child.retention_root_session_id, root);
+
         store
             .append(AppendSessionEvents {
                 session_id: root.clone(),
@@ -3349,19 +4188,6 @@ mod tests {
         assert_eq!(fork.closed_at_ms, Some(20));
         assert_eq!(fork.delete_after_close_ms, None);
 
-        let child = create_delegated(
-            &store,
-            "retention-child",
-            subagent_origin(
-                "retention-root",
-                "retention-root",
-                1,
-                SubagentLimits::default(),
-            ),
-        )
-        .await
-        .expect("create delegated child");
-        assert_eq!(child.retention_root_session_id, root);
         assert!(matches!(
             store
                 .set_session_retention(&child.session_id, Some(50))

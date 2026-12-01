@@ -1,10 +1,12 @@
 //! Temporal worker process support and activity implementations.
 
 mod activities;
+mod agent_directory;
 mod bots;
 mod code;
 mod fake;
 pub(crate) mod mcp;
+pub(crate) mod mcp_environment;
 mod reaper;
 mod secrets;
 mod session_content;
@@ -16,6 +18,7 @@ use temporalio_sdk::{Runtime, Worker, WorkerOptions, runtime::RuntimeOptions};
 
 use temporal_workflow::{BotControllerWorkflow, BotTriggerFireWorkflow};
 
+pub(crate) use activities::seal_open_items;
 pub use activities::{
     ActivityState, AudioActivityDeps, AudioTranscodeError, AudioTranscodeOutput,
     AudioTranscodeRequest, AudioTranscoder, AudioTranscriber, AudioTranscription,
@@ -40,7 +43,7 @@ pub use temporal_workflow::{
     ACTIVITY_ENVIRONMENT_JOB_START, ACTIVITY_LLM_GENERATE, ACTIVITY_MATERIALIZE_AWAIT_RESULT,
     ACTIVITY_PREPARE_JOINED_CONTEXT, ACTIVITY_PUT_BLOB, ACTIVITY_READ_BLOB,
     ACTIVITY_RUNTIME_PROJECTION_REFRESH, ACTIVITY_START_WORKFLOW_TOOL_EXECUTION,
-    ACTIVITY_SUBAGENT_CLOSE, ACTIVITY_SUBAGENT_LIVENESS, ACTIVITY_SUBAGENT_PREPARE,
+    ACTIVITY_SUBAGENT_FINISH_ASSIGNMENT, ACTIVITY_SUBAGENT_LIVENESS, ACTIVITY_SUBAGENT_PREPARE,
     ACTIVITY_SUBAGENT_RESOLVE, ACTIVITY_TOOL_INVOKE_BATCH, ACTIVITY_TOOL_INVOKE_CALL,
     ACTIVITY_TOOL_PREPARE_PROMISE_CONTROLS, ACTIVITY_VALIDATE_WORKFLOW_TOOL_REPLY,
     AgentSessionWorkflow, AppendEventsRequest, ContextCompactActivityRequest,
@@ -74,6 +77,7 @@ pub fn sessions_worker(
 ) -> anyhow::Result<Worker> {
     let worker_options = WorkerOptions::new(task_queue)
         .register_workflow::<AgentSessionWorkflow>()?
+        .register_workflow::<temporal_workflow::ExternalSessionWorkflow>()?
         .register_workflow::<temporal_workflow::TranscriptionWorkflow>()?
         .register_workflow::<EnvironmentJobWorkflow>()?
         .register_workflow::<SubagentExecutionWorkflow>()?

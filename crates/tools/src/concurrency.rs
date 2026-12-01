@@ -471,7 +471,7 @@ fn await_input_schema() -> Value {
                 "maxItems": MAX_AWAIT_PROMISES,
                 "items": {
                     "type": "string",
-                    "description": "Promise handle (promise_<n>) returned by a promise-creating tool such as agent_spawn, job_submit, or sleep."
+                    "description": "Promise handle (promise_<n>) returned by a promise-creating tool such as agent_delegate, job_submit, or sleep."
                 },
                 "description": "Promise ids to park on."
             },

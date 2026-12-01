@@ -17,9 +17,12 @@ use mcp::search::McpToolSearchQuery;
 use tokio::sync::Mutex;
 use url::Url;
 
-use crate::gateway::service::mcp_discovery::{
-    DiscoveredMcpInventory, HttpMcpToolDiscoverer, McpRequestAuth, McpToolCallRequest,
-    McpToolDiscoverer, resolve_mcp_request_headers,
+use crate::{
+    gateway::service::mcp_discovery::{
+        DiscoveredMcpInventory, HttpMcpToolDiscoverer, McpRequestAuth, McpToolCallRequest,
+        McpToolDiscoverer, resolve_mcp_request_headers,
+    },
+    worker::mcp_environment::EnvironmentMcp,
 };
 
 pub enum RuntimeMcpExecutionOutcome {
@@ -33,7 +36,7 @@ pub enum RuntimeMcpExecutionOutcome {
         media: Vec<RuntimeMcpMedia>,
     },
     NeedsApproval {
-        subject: harness::ApprovalSubject,
+        subject: harness::InteractionSubject,
     },
 }
 
@@ -66,6 +69,9 @@ pub struct RuntimeMcpExecutor {
     inventory: Arc<RuntimeMcpInventoryResolver>,
     transport: HttpMcpToolDiscoverer,
     private_networks: McpPrivateNetworkPolicy,
+    /// The servers installed on sessions' environments. Absent on a worker
+    /// that cannot reach environments.
+    environment_servers: Option<Arc<EnvironmentMcp>>,
 }
 
 /// Demand-driven inventory TTL for servers without a tool-list change signal.
@@ -161,6 +167,7 @@ pub struct RuntimeMcpInventoryResolver {
     ttl: Duration,
     list_changed_ttl: Duration,
     failure_ttl: Duration,
+    environment_servers: Option<Arc<EnvironmentMcp>>,
 }
 
 #[derive(Clone)]
@@ -186,7 +193,14 @@ impl RuntimeMcpInventoryResolver {
             ttl: MCP_INVENTORY_CACHE_TTL,
             list_changed_ttl: MCP_LIST_CHANGED_CACHE_TTL,
             failure_ttl: MCP_INVENTORY_FAILURE_TTL,
+            environment_servers: None,
         }
+    }
+
+    /// List the tools of the MCP servers installed on sessions' environments.
+    pub(crate) fn with_environment_servers(mut self, servers: Arc<EnvironmentMcp>) -> Self {
+        self.environment_servers = Some(servers);
+        self
     }
 
     #[cfg(test)]
@@ -206,6 +220,7 @@ impl RuntimeMcpInventoryResolver {
             ttl,
             list_changed_ttl,
             failure_ttl: list_changed_ttl,
+            environment_servers: None,
         }
     }
 
@@ -340,7 +355,14 @@ impl RuntimeMcpExecutor {
             inventory,
             transport: HttpMcpToolDiscoverer::new(),
             private_networks,
+            environment_servers: None,
         }
+    }
+
+    /// Reach the MCP servers installed on sessions' environments.
+    pub(crate) fn with_environment_servers(mut self, servers: Arc<EnvironmentMcp>) -> Self {
+        self.environment_servers = Some(servers);
+        self
     }
 
     pub async fn execute(
@@ -381,7 +403,8 @@ impl RuntimeMcpExecutor {
                 .as_ref()
                 .is_some_and(|id| id.as_str() == harness::MCP_FIND_TOOLS_TOOL_ID) =>
             {
-                self.find_tools(targets, arguments).await
+                self.find_tools(&request.session_id, targets, arguments)
+                    .await
             }
             harness::RemoteMcpCallRuntime::Search {
                 targets,
@@ -412,7 +435,8 @@ impl RuntimeMcpExecutor {
                     .iter()
                     .find(|target| target.server_id == server)
                     .ok_or_else(|| format!("unknown active search-exposure MCP server {server}"))?;
-                self.validate_search_call(target, tool, &inner).await?;
+                self.validate_search_call(&request.session_id, target, tool, &inner)
+                    .await?;
                 self.call(request, target, tool, inner, *approval_decision)
                     .await
             }
@@ -424,6 +448,7 @@ impl RuntimeMcpExecutor {
 
     async fn find_tools(
         &self,
+        session: &harness::SessionId,
         targets: &[harness::RemoteMcpCallTarget],
         arguments: serde_json::Value,
     ) -> Result<RuntimeMcpExecutionOutcome, String> {
@@ -481,7 +506,7 @@ impl RuntimeMcpExecutor {
             let spec = spec_from_target(target, harness::RemoteMcpExposure::Search);
             let inventory = self
                 .inventory
-                .list_tools_with_status(&spec)
+                .list_session_tools(session, &spec)
                 .await
                 .map_err(|error| error.to_string())?;
             let mut tools = Vec::with_capacity(names.len());
@@ -521,11 +546,17 @@ impl RuntimeMcpExecutor {
             .filter(|target| selected_server.is_none_or(|server| server == target.server_id))
         {
             let spec = spec_from_target(target, harness::RemoteMcpExposure::Search);
-            let listing = self
-                .inventory
-                .list_tools_with_status(&spec)
-                .await
-                .map_err(|error| error.to_string())?;
+            // An environment that is asleep, unreachable or not active offers
+            // nothing right now. That is a line in the answer, not a failed
+            // search: the catalog servers' tools are still worth returning.
+            let listing = match self.inventory.list_session_tools(session, &spec).await {
+                Ok(listing) => listing,
+                Err(error) if target.environment.is_some() => {
+                    warnings.push(format!("- {}: {}", target.server_id, error.message));
+                    continue;
+                }
+                Err(error) => return Err(error.to_string()),
+            };
             if let Some(reason) = listing.notice() {
                 warnings.push(format!("- {}: {reason}", target.server_id));
             }
@@ -576,6 +607,7 @@ impl RuntimeMcpExecutor {
 
     async fn validate_search_call(
         &self,
+        session: &harness::SessionId,
         target: &harness::RemoteMcpCallTarget,
         tool_name: &str,
         arguments: &serde_json::Map<String, serde_json::Value>,
@@ -589,6 +621,22 @@ impl RuntimeMcpExecutor {
                 "MCP tool {tool_name} is not allowed on {}",
                 target.server_id
             ));
+        }
+        if let Some(environment) = &target.environment {
+            let servers = self.environment_servers.as_ref().ok_or_else(|| {
+                "MCP servers on environments are not available on this worker".to_owned()
+            })?;
+            let tool = servers
+                .find_tool(session, environment, tool_name)
+                .await
+                .map_err(|error| error.message)?
+                .ok_or_else(|| {
+                    format!(
+                        "MCP server {} does not advertise tool {tool_name}",
+                        target.server_id
+                    )
+                })?;
+            return validate_mcp_arguments(tool_name, &tool, arguments);
         }
         let spec = spec_from_target(target, harness::RemoteMcpExposure::Search);
         let listing = self
@@ -626,7 +674,7 @@ impl RuntimeMcpExecutor {
             match approval_decision {
                 None => {
                     return Ok(RuntimeMcpExecutionOutcome::NeedsApproval {
-                        subject: harness::ApprovalSubject::McpToolCall {
+                        subject: harness::InteractionSubject::McpToolCall {
                             server_id: target.server_id.clone(),
                             server_label: target.server_label.clone(),
                             tool_name: tool_name.to_owned(),
@@ -652,6 +700,11 @@ impl RuntimeMcpExecutor {
                 Some(true) => {}
             }
         }
+        if let Some(environment) = &target.environment {
+            return self
+                .call_environment(request, environment, tool_name, arguments)
+                .await;
+        }
         let record = self.runtime_record(target).await?;
         let auth = record_auth(self.secrets.as_ref(), &record)
             .await
@@ -673,33 +726,51 @@ impl RuntimeMcpExecutor {
             )
             .await
             .map_err(|error| error.to_string())?;
-        let raw = serde_json::to_value(&result).map_err(|error| error.to_string())?;
-        let mut output = serde_json::json!({
-            "content": raw.get("content").cloned().unwrap_or_default(),
+        completed_tool_call(result, None)
+    }
+
+    /// Call a tool of an MCP server installed on the session's environment.
+    /// The server process is the session's own, so it holds the state earlier
+    /// calls left, until it has been idle long enough to be stopped.
+    async fn call_environment(
+        &self,
+        request: &harness::ToolInvocationCallRequest,
+        environment: &harness::RemoteMcpEnvironment,
+        tool_name: &str,
+        arguments: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<RuntimeMcpExecutionOutcome, String> {
+        let servers = self.environment_servers.as_ref().ok_or_else(|| {
+            "MCP servers on environments are not available on this worker".to_owned()
+        })?;
+        // The identity of this tool call. A repeat of the same call is
+        // answered from its first attempt instead of running again.
+        let call = format!(
+            "{}/{}/{}/{}/{}",
+            request.session_id,
+            request.run_id,
+            request.turn_id,
+            request.batch_id,
+            request.call.call_id
+        );
+        let called = servers
+            .call_tool(
+                &request.session_id,
+                environment,
+                tool_name,
+                arguments,
+                &call,
+            )
+            .await
+            .map_err(|error| error.message)?;
+        let note = called.restarted.then(|| {
+            format!(
+                "Note: MCP server {} was started again for this call, because its earlier \
+                 process had stopped. State that process held, such as open pages, \
+                 connections or transactions, is gone.",
+                called.server
+            )
         });
-        if let Some(structured) = result.structured_content {
-            output
-                .as_object_mut()
-                .expect("runtime MCP output object")
-                .insert("structuredContent".to_owned(), structured);
-        }
-        let mut assets = Vec::new();
-        // `content` assets come first so their indexes line up with the
-        // content blocks the visible text labels.
-        if let Some(content) = output.get_mut("content") {
-            extract_mcp_assets(content, &mut assets)?;
-        }
-        if let Some(structured) = output.get_mut("structuredContent") {
-            extract_mcp_assets(structured, &mut assets)?;
-        }
-        let (visible, media) = visible_mcp_result(&raw, &output, &assets);
-        Ok(RuntimeMcpExecutionOutcome::Completed {
-            output,
-            visible,
-            is_error: result.is_error.unwrap_or(false),
-            assets,
-            media,
-        })
+        completed_tool_call(called.result, note)
     }
 
     /// The record a runtime call runs against. Its errors become model-visible
@@ -721,7 +792,7 @@ impl RuntimeMcpExecutor {
     }
 }
 
-fn mcp_tool_annotations(annotations: mcp::McpToolAnnotations) -> serde_json::Value {
+pub(crate) fn mcp_tool_annotations(annotations: mcp::McpToolAnnotations) -> serde_json::Value {
     let mut value = serde_json::Map::new();
     for (name, hint) in [
         ("readOnlyHint", annotations.read_only_hint),
@@ -980,11 +1051,52 @@ pub fn attach_mcp_asset_refs(value: &mut serde_json::Value, refs: &[harness::Blo
     }
 }
 
+/// Turn a tool result into its stored output and its model-visible text. A
+/// `note` is put before the text: something the runtime has to tell the
+/// model about the call that the server did not say.
+fn completed_tool_call(
+    result: rmcp::model::CallToolResult,
+    note: Option<String>,
+) -> Result<RuntimeMcpExecutionOutcome, String> {
+    let raw = serde_json::to_value(&result).map_err(|error| error.to_string())?;
+    let mut output = serde_json::json!({
+        "content": raw.get("content").cloned().unwrap_or_default(),
+    });
+    if let Some(structured) = result.structured_content {
+        output
+            .as_object_mut()
+            .expect("runtime MCP output object")
+            .insert("structuredContent".to_owned(), structured);
+    }
+    let mut assets = Vec::new();
+    // `content` assets come first so their indexes line up with the
+    // content blocks the visible text labels.
+    if let Some(content) = output.get_mut("content") {
+        extract_mcp_assets(content, &mut assets)?;
+    }
+    if let Some(structured) = output.get_mut("structuredContent") {
+        extract_mcp_assets(structured, &mut assets)?;
+    }
+    let (visible, media) = visible_mcp_result(&raw, &output, &assets);
+    let visible = match note {
+        Some(note) => format!("{note}\n\n{visible}"),
+        None => visible,
+    };
+    Ok(RuntimeMcpExecutionOutcome::Completed {
+        output,
+        visible,
+        is_error: result.is_error.unwrap_or(false),
+        assets,
+        media,
+    })
+}
+
 fn spec_from_target(
     target: &harness::RemoteMcpCallTarget,
     exposure: harness::RemoteMcpExposure,
 ) -> RemoteMcpToolSpec {
     RemoteMcpToolSpec {
+        environment: target.environment.clone(),
         server_id: target.server_id.clone(),
         record_revision: target.record_revision,
         server_label: target.server_label.clone(),
@@ -1187,10 +1299,36 @@ impl McpInventoryResolver for RuntimeMcpInventoryResolver {
         Ok(self.list_tools_with_status(spec).await?.tools)
     }
 
+    async fn list_session_tools(
+        &self,
+        session: &harness::SessionId,
+        spec: &RemoteMcpToolSpec,
+    ) -> Result<McpListing, McpInventoryError> {
+        let Some(environment) = &spec.environment else {
+            return self.list_tools_with_status(spec).await;
+        };
+        let servers = self.environment_servers.as_ref().ok_or_else(|| {
+            McpInventoryError::new("MCP servers on environments are not available on this worker")
+        })?;
+        servers
+            .list_tools(session, environment)
+            .await
+            .map_err(|error| McpInventoryError {
+                message: error.message,
+                transient: error.transient,
+            })
+    }
+
     async fn list_tools_with_status(
         &self,
         spec: &RemoteMcpToolSpec,
     ) -> Result<McpListing, McpInventoryError> {
+        if spec.environment.is_some() {
+            // An environment server's process belongs to one session.
+            return Err(McpInventoryError::new(
+                "the MCP servers of an environment are listed for a session",
+            ));
+        }
         let key = (
             spec.server_id.clone(),
             spec.record_revision,
@@ -1340,6 +1478,7 @@ mod tests {
 
     fn spec(revision: u64) -> RemoteMcpToolSpec {
         RemoteMcpToolSpec {
+            environment: None,
             server_id: "test".to_owned(),
             record_revision: revision,
             server_label: "test".to_owned(),
@@ -1536,6 +1675,7 @@ mod tests {
             policy,
         );
         let target = harness::RemoteMcpCallTarget {
+            environment: None,
             server_id: "test".to_owned(),
             record_revision: 1,
             server_label: "test".to_owned(),
@@ -1913,6 +2053,7 @@ mod tests {
             inventory.private_networks.clone(),
         );
         let targets = ["test", "other"].map(|id| harness::RemoteMcpCallTarget {
+            environment: None,
             server_id: id.into(),
             server_label: id.into(),
             record_revision: 1,
@@ -1922,7 +2063,11 @@ mod tests {
         let RuntimeMcpExecutionOutcome::Completed {
             output, visible, ..
         } = runtime
-            .find_tools(&targets, serde_json::json!({}))
+            .find_tools(
+                &harness::SessionId::new("session"),
+                &targets,
+                serde_json::json!({}),
+            )
             .await
             .unwrap()
         else {

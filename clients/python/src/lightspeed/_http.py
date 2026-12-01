@@ -175,15 +175,15 @@ HTTP_OPERATIONS: dict[str, Any] = {'universe/watch': {'access': {'action': 'read
                 'target': None,
                 'transfer': 'json'},
  'session/start': {'access': {'action': 'createSession', 'kind': 'universe'},
-                   'description': 'Creates a session, unshared unless access '
-                                  'says universe, with optional config, '
-                                  'profile and immutable integration. Explicit '
-                                  'values override profile metadata and '
-                                  'retention; the default environment '
-                                  'attachment becomes active. Retrying an id '
-                                  'returns it and restarts a stopped execution '
-                                  'from its log, unless integrated. Failed '
-                                  'setup closes a server-allocated id.',
+                   'description': 'Defaults to Lightspeed. Set engine to use '
+                                  'an advertised agent. Sessions start '
+                                  'unshared by default. For Lightspeed, '
+                                  'explicit metadata and retention override '
+                                  'profile values, and the default environment '
+                                  'becomes active. Retrying an ID returns the '
+                                  'session and restarts it if stopped and '
+                                  'without an integration. Failed Lightspeed '
+                                  'setup closes a server-allocated ID.',
                    'events': None,
                    'group': 'session',
                    'method': 'POST',
@@ -433,18 +433,55 @@ HTTP_OPERATIONS: dict[str, Any] = {'universe/watch': {'access': {'action': 'read
                   'summary': 'List sessions',
                   'target': None,
                   'transfer': 'json'},
+ 'session/config/options': {'access': {'action': 'configureSession',
+                                       'kind': 'universe'},
+                            'description': "Returns the harness's current "
+                                           "settings and this session's saved "
+                                           'overrides. May wake the selected '
+                                           'external agent. Requires an open '
+                                           'external session.',
+                            'events': None,
+                            'group': 'session',
+                            'method': 'POST',
+                            'operationId': 'session/config/options',
+                            'parameters': [{'in': 'path',
+                                            'name': 'universe',
+                                            'required': True,
+                                            'schema': {'description': 'Universe '
+                                                                      'UUID or '
+                                                                      'active '
+                                                                      'handle.',
+                                                       'type': 'string'}},
+                                           {'in': 'path',
+                                            'name': 'sessionId',
+                                            'required': True,
+                                            'schema': {'type': 'string'}}],
+                            'params': {'schema': {'$ref': 'api.schema.json#/definitions/SessionConfigOptionsParams'},
+                                       'type': 'SessionConfigOptionsParams'},
+                            'path': '/api/v1/universes/{universe}/sessions/{sessionId}/config/options',
+                            'pathFields': [{'field': 'sessionId',
+                                            'parameter': 'sessionId'}],
+                            'queryFields': [],
+                            'result': {'schema': {'$ref': 'api.schema.json#/definitions/SessionConfigOptionsResponse'},
+                                       'type': 'SessionConfigOptionsResponse'},
+                            'role': 'operator',
+                            'scope': 'universe',
+                            'success': 'ok',
+                            'summary': 'Discover external session settings',
+                            'target': 'sessionId',
+                            'transfer': 'json'},
  'session/config/put': {'access': {'action': 'configureSession',
                                    'kind': 'universe'},
-                        'description': 'Replaces the complete sparse config '
-                                       'while the session is idle. Use the '
-                                       'current config revision for safe '
-                                       'read-modify-write; omitted features '
-                                       'are revoked, an omitted model '
-                                       'preserves the current model, and an '
-                                       'identical document is a no-op. A newly '
-                                       'attached MCP server must be usable; a '
-                                       'held one that has gone away only drops '
-                                       'out of later runs.',
+                        'description': "Replaces the idle session's config. "
+                                       'Pass expectedConfigRevision to guard '
+                                       'edits. Identical writes preserve the '
+                                       'revision. For a Lightspeed session, '
+                                       'omitting the model keeps the current '
+                                       'model. Any omitted features are '
+                                       'revoked, and new MCP attachments must '
+                                       'be usable. Removing an external option '
+                                       'releases its override. The agent may '
+                                       'keep its current value.',
                         'events': None,
                         'group': 'session',
                         'method': 'PUT',
@@ -786,6 +823,69 @@ HTTP_OPERATIONS: dict[str, Any] = {'universe/watch': {'access': {'action': 'read
                    'summary': 'Share a session with the universe',
                    'target': 'sessionId',
                    'transfer': 'json'},
+ 'session/events/follow': {'access': {'action': 'read', 'kind': 'universe'},
+                           'description': 'Requires Accept: text/event-stream. '
+                                          'Apply durable events and then draft '
+                                          'changes before rendering. A frame '
+                                          'that commits an item removes its '
+                                          'draft. On disconnect, reconnect '
+                                          'after the last applied sequence and '
+                                          'rebuild drafts from the new stream. '
+                                          'Streams rotate after 15 minutes.',
+                           'events': {'events': {'session/follow/read': {'$ref': '#/schemas/SessionFollowRead'},
+                                                 'session/follow/update': {'$ref': '#/schemas/SessionFollowUpdate'}},
+                                      'resumable': True,
+                                      'terminalEvent': 'session/follow/end',
+                                      'terminalSchema': {'additionalProperties': False,
+                                                         'properties': {},
+                                                         'type': 'object'}},
+                           'group': 'session',
+                           'method': 'GET',
+                           'operationId': 'session/events/follow',
+                           'parameters': [{'in': 'path',
+                                           'name': 'universe',
+                                           'required': True,
+                                           'schema': {'description': 'Universe '
+                                                                     'UUID or '
+                                                                     'active '
+                                                                     'handle.',
+                                                      'type': 'string'}},
+                                          {'in': 'path',
+                                           'name': 'sessionId',
+                                           'required': True,
+                                           'schema': {'type': 'string'}},
+                                          {'explode': True,
+                                           'in': 'query',
+                                           'name': 'after',
+                                           'required': False,
+                                           'schema': {'description': 'Last '
+                                                                     'durable '
+                                                                     'sequence '
+                                                                     'applied. '
+                                                                     'Omission '
+                                                                     'starts '
+                                                                     'at the '
+                                                                     'beginning '
+                                                                     'of '
+                                                                     'history.',
+                                                      'format': 'uint64',
+                                                      'minimum': 0,
+                                                      'type': ['integer',
+                                                               'null']},
+                                           'style': 'form',
+                                           'x-lightspeed-encoding': 'scalar'}],
+                           'params': {'schema': {'$ref': 'api.schema.json#/definitions/SessionFollowParams'},
+                                      'type': 'SessionFollowParams'},
+                           'path': '/api/v1/universes/{universe}/sessions/{sessionId}/follow',
+                           'pathFields': [{'field': 'sessionId',
+                                           'parameter': 'sessionId'}],
+                           'queryFields': ['after'],
+                           'role': 'viewer',
+                           'scope': 'universe',
+                           'success': 'ok',
+                           'summary': 'Follow one session transcript',
+                           'target': 'sessionId',
+                           'transfer': 'sse'},
  'session/events/read': {'access': {'action': 'read', 'kind': 'universe'},
                          'description': 'Returns chronological events. Forward '
                                         '(default) follows after and supports '
@@ -1289,67 +1389,64 @@ HTTP_OPERATIONS: dict[str, Any] = {'universe/watch': {'access': {'action': 'read
                          'summary': 'Cancel a run',
                          'target': 'sessionId',
                          'transfer': 'json'},
- 'session/runs/approvals/decide': {'access': {'action': 'controlSession',
-                                              'kind': 'universe'},
-                                   'description': 'Approves or rejects pending '
-                                                  'MCP tool calls on the named '
-                                                  'active run. Valid decisions '
-                                                  'apply independently; the '
-                                                  'run resumes only after '
-                                                  'every pending approval has '
-                                                  'a decision. A decision '
-                                                  'whose wait runs out reports '
-                                                  'status pending and can '
-                                                  'still apply.',
-                                   'events': None,
-                                   'group': 'session',
-                                   'method': 'POST',
-                                   'operationId': 'session/runs/approvals/decide',
-                                   'parameters': [{'in': 'path',
-                                                   'name': 'universe',
-                                                   'required': True,
-                                                   'schema': {'description': 'Universe '
-                                                                             'UUID '
-                                                                             'or '
-                                                                             'active '
-                                                                             'handle.',
-                                                              'type': 'string'}},
-                                                  {'in': 'path',
-                                                   'name': 'sessionId',
-                                                   'required': True,
-                                                   'schema': {'type': 'string'}},
-                                                  {'in': 'path',
-                                                   'name': 'runId',
-                                                   'required': True,
-                                                   'schema': {'type': 'string'}}],
-                                   'params': {'schema': {'$ref': 'api.schema.json#/definitions/RunApprovalsDecideParams'},
-                                              'type': 'RunApprovalsDecideParams'},
-                                   'path': '/api/v1/universes/{universe}/sessions/{sessionId}/runs/{runId}/approvals/decide',
-                                   'pathFields': [{'field': 'sessionId',
-                                                   'parameter': 'sessionId'},
-                                                  {'field': 'runId',
-                                                   'parameter': 'runId'}],
-                                   'queryFields': [],
-                                   'result': {'schema': {'$ref': 'api.schema.json#/definitions/RunApprovalsDecideResponse'},
-                                              'type': 'RunApprovalsDecideResponse'},
-                                   'role': 'contributor',
-                                   'scope': 'universe',
-                                   'success': 'ok',
-                                   'summary': 'Decide pending run approvals',
-                                   'target': 'sessionId',
-                                   'transfer': 'json'},
+ 'session/interactions/respond': {'access': {'action': 'controlSession',
+                                             'kind': 'universe'},
+                                  'description': 'Accepts or declines open '
+                                                 'approvals and questions, '
+                                                 "with values for a question's "
+                                                 'fields. Responses apply '
+                                                 'independently; the first '
+                                                 'valid one settles an '
+                                                 'interaction. An accepted '
+                                                 'non-blocking answer steers '
+                                                 'the active run or starts '
+                                                 'one, named by deliveredTo. A '
+                                                 'response whose wait runs out '
+                                                 'reports pending and can '
+                                                 'still apply.',
+                                  'events': None,
+                                  'group': 'session',
+                                  'method': 'POST',
+                                  'operationId': 'session/interactions/respond',
+                                  'parameters': [{'in': 'path',
+                                                  'name': 'universe',
+                                                  'required': True,
+                                                  'schema': {'description': 'Universe '
+                                                                            'UUID '
+                                                                            'or '
+                                                                            'active '
+                                                                            'handle.',
+                                                             'type': 'string'}},
+                                                 {'in': 'path',
+                                                  'name': 'sessionId',
+                                                  'required': True,
+                                                  'schema': {'type': 'string'}}],
+                                  'params': {'schema': {'$ref': 'api.schema.json#/definitions/InteractionsRespondParams'},
+                                             'type': 'InteractionsRespondParams'},
+                                  'path': '/api/v1/universes/{universe}/sessions/{sessionId}/interactions/respond',
+                                  'pathFields': [{'field': 'sessionId',
+                                                  'parameter': 'sessionId'}],
+                                  'queryFields': [],
+                                  'result': {'schema': {'$ref': 'api.schema.json#/definitions/InteractionsRespondResponse'},
+                                             'type': 'InteractionsRespondResponse'},
+                                  'role': 'contributor',
+                                  'scope': 'universe',
+                                  'success': 'ok',
+                                  'summary': 'Respond to session interactions',
+                                  'target': 'sessionId',
+                                  'transfer': 'json'},
  'session/runs/steer': {'access': {'action': 'controlSession',
                                    'kind': 'universe'},
-                        'description': 'Injects input into the named active '
-                                       'run; the model sees it at the next '
-                                       'turn boundary without interrupting the '
-                                       'in-flight turn. A parked run holds it '
-                                       'without waking. Rejected for queued, '
-                                       'cancelling, or finished runs. Supply '
-                                       'submissionId so a retry lands once; a '
-                                       'wait that runs out fails with '
-                                       'operationPending and the steering can '
-                                       'still land.',
+                        'description': 'A Lightspeed run receives steering at '
+                                       'its next turn boundary. A parked run '
+                                       'holds the instruction until it '
+                                       'resumes. An external agent that '
+                                       'supports steering can receive text '
+                                       'during its active prompt. Queued, '
+                                       'cancelling, and finished runs reject '
+                                       'steering. Retry with the same '
+                                       'submissionId. On operationPending, the '
+                                       'instruction may still arrive.',
                         'events': None,
                         'group': 'session',
                         'method': 'POST',
@@ -1767,6 +1864,46 @@ HTTP_OPERATIONS: dict[str, Any] = {'universe/watch': {'access': {'action': 'read
                        'summary': 'Read an environment',
                        'target': None,
                        'transfer': 'json'},
+ 'environments/agents/list': {'access': {'action': 'useResource',
+                                         'kind': 'universe'},
+                              'description': 'Reads the configured agents '
+                                             'advertised by the live '
+                                             'environment daemon. An '
+                                             'environment without configured '
+                                             'agents returns an empty list. A '
+                                             'powered-down environment can '
+                                             'wake on this handshake.',
+                              'events': None,
+                              'group': 'environments',
+                              'method': 'GET',
+                              'operationId': 'environments/agents/list',
+                              'parameters': [{'in': 'path',
+                                              'name': 'universe',
+                                              'required': True,
+                                              'schema': {'description': 'Universe '
+                                                                        'UUID '
+                                                                        'or '
+                                                                        'active '
+                                                                        'handle.',
+                                                         'type': 'string'}},
+                                             {'in': 'path',
+                                              'name': 'environmentId',
+                                              'required': True,
+                                              'schema': {'type': 'string'}}],
+                              'params': {'schema': {'$ref': 'api.schema.json#/definitions/EnvironmentAgentListParams'},
+                                         'type': 'EnvironmentAgentListParams'},
+                              'path': '/api/v1/universes/{universe}/environments/{environmentId}/agents',
+                              'pathFields': [{'field': 'environmentId',
+                                              'parameter': 'environmentId'}],
+                              'queryFields': [],
+                              'result': {'schema': {'$ref': 'api.schema.json#/definitions/EnvironmentAgentListResponse'},
+                                         'type': 'EnvironmentAgentListResponse'},
+                              'role': 'contributor',
+                              'scope': 'universe',
+                              'success': 'ok',
+                              'summary': 'List environment agents',
+                              'target': None,
+                              'transfer': 'json'},
  'environments/update': {'access': {'action': 'configureResource',
                                     'kind': 'universe'},
                          'description': 'Replaces the display name and caller '

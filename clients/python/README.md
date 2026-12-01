@@ -240,10 +240,10 @@ treat differently from an absent field, so pass it only when you mean it.
 | Runtime area | Named helpers |
 | --- | --- |
 | Connection | `initialize` |
-| Session | `start_session`, `read_session`, `list_sessions`, `rename_session`, `put_session_metadata`, `put_session_config`, `share_session`, `restart_session`, `close_session`, `delete_session`, `list_runs`, `read_run`, `cancel_run`, `decide_approvals`, `append_context`, `compact_context`, `apply_profile`, `list_session_skills`, `activate_environment`, `deactivate_environment`, `put_session_retention`, `remove_context`, `replace_context`, `start_run`, `steer_run`, `read_events` |
+| Session | `start_session`, `read_session`, `list_sessions`, `rename_session`, `put_session_metadata`, `get_session_config_options`, `put_session_config`, `share_session`, `restart_session`, `close_session`, `delete_session`, `list_runs`, `read_run`, `cancel_run`, `respond_interactions`, `append_context`, `compact_context`, `apply_profile`, `list_session_skills`, `activate_environment`, `deactivate_environment`, `put_session_retention`, `remove_context`, `replace_context`, `follow_session`, `start_run`, `steer_run`, `read_events` |
 | Profiles | `create_profile`, `read_profile`, `list_profiles`, `put_profile`, `delete_profile` |
 | Models | `list_models`, `read_model_defaults`, `put_model_defaults` |
-| Environments | `create_environment`, `read_environment`, `list_environments`, `close_environment`, `list_environment_templates`, `bind_environment_credential`, `list_environment_credentials`, `unbind_environment_credential`, `update_environment`, `create_external_environment`, `put_registered_environment`, `release_registered_environment`, `put_environment_ingress`, `put_environment_power`, `list_available_environment_providers`, `read_available_environment_provider`, `read_environment_template`, `create_environment_jobs`, `read_environment_jobs`, `cancel_environment_jobs`, `create_environment_registration_key`, `put_environment_registration_key`, `read_environment_registration_key`, `list_environment_registration_keys`, `update_environment_registration_key`, `rotate_environment_registration_key`, `revoke_environment_registration_key` |
+| Environments | `create_environment`, `read_environment`, `list_environment_agents`, `list_environments`, `close_environment`, `list_environment_templates`, `bind_environment_credential`, `list_environment_credentials`, `unbind_environment_credential`, `update_environment`, `create_external_environment`, `put_registered_environment`, `release_registered_environment`, `put_environment_ingress`, `put_environment_power`, `list_available_environment_providers`, `read_available_environment_provider`, `read_environment_template`, `create_environment_jobs`, `read_environment_jobs`, `cancel_environment_jobs`, `create_environment_registration_key`, `put_environment_registration_key`, `read_environment_registration_key`, `list_environment_registration_keys`, `update_environment_registration_key`, `rotate_environment_registration_key`, `revoke_environment_registration_key` |
 | Vfs | `create_workspace`, `read_workspace`, `list_workspaces`, `delete_workspace`, `read_workspace_file`, `commit_snapshot`, `read_snapshot`, `update_workspace` |
 | Mcp | `read_mcp_server`, `list_mcp_servers`, `put_mcp_server`, `discover_mcp_server_auth`, `discover_mcp_server_tools`, `delete_mcp_server` |
 | Bots | `read_bot`, `list_bots`, `list_bot_events`, `admit_bot_event`, `create_bot`, `put_bot`, `close_bot`, `delete_bot`, `read_bot_state`, `rotate_bot_session`, `put_bot_trigger`, `read_bot_trigger`, `list_bot_triggers`, `read_bot_trigger_secrets`, `delete_bot_trigger`, `replay_bot_event`, `read_bot_event`, `test_bot_filter` |
@@ -275,7 +275,7 @@ Some helpers preserve higher-level behavior:
   `read_blob_bytes` return bytes. Use `open_download` for a response stream that
   closes when its async context manager exits.
 - `watch` yields typed notifications from named SSE events and reconnects by default.
-  It never tries to decode the stream as a JSON response.
+  Use [`follow_session`](#follow-a-session-live) to render a live transcript.
 - `await_run` has no single method behind it. It follows events, checks run state,
   retries reads, and returns the finished run.
 - `put_blob` sends a JSON batch upload; `read_blob_text` and `read_blob_bytes` download raw bytes.
@@ -301,11 +301,35 @@ is the same view `read_run` returns.
 - To stop waiting, wrap the call in `asyncio.timeout` or cancel its task. Nothing is
   sent to the run.
 
+## Follow a session live
+
+Use `follow_session` to render a live transcript. Each update gives you new
+committed events and the current drafts, which contain text the run is still
+producing. Render them together so a finished item replaces its draft in the same
+update.
+
+```python
+transcript = []
+
+async for frame in client.follow_session(session_id):
+    transcript.extend(frame.events)
+    render(transcript, frame.state.drafts)
+```
+
+The SDK reconnects after the stream ends or a transient failure, resuming from the
+last applied event and rebuilding drafts from the new stream. To resume later,
+save `frame.state.cursor` after processing an update and pass it as `after` when
+you reopen the stream. Use `reconnect=False` to limit the iterator to one
+connection. Cancel the task or close the iterator to stop following.
+
+If you decode the stream yourself, use `apply_session_follow_update` to apply each
+update to a `SessionFollowState`. See
+[Read the HTTP stream](https://ls.bot/docs/integrating-and-extending/api-and-typescript/#read-the-http-stream).
+
 ## Inspect a run
 
-`read_run` returns a run's messages and tool calls as separate lists. `run_timeline`
-merges them into one list in the order they happened, with each tool call joined to its
-result:
+Pass a run from `read_run` to `run_timeline` to see its messages and tool calls in
+order, with each tool call joined to its result.
 
 ```python
 from lightspeed import run_timeline
@@ -315,14 +339,19 @@ run = (await client.read_run(session_id, run_id))["run"]
 for item in run_timeline(run):
     if item["type"] == "message":
         print(item["role"], item["entry"].get("text"))
-    elif item["type"] == "tool" and item["call"] is not None:
+    elif item["type"] == "tool":
         call = item["call"]
-        print(item["name"], call["status"], call.get("durationMs"))
-        # Output here is a bounded preview. The whole of it is a blob.
-        output_ref = call.get("outputRef")
-        if call.get("outputPreviewTruncated") and output_ref:
-            print(await client.read_blob_text(output_ref))
+        detail = call or item["step"]
+        if detail:
+            print(item["name"], detail["status"], detail.get("durationMs"))
+        if call and call.get("outputPreviewTruncated"):
+            output_ref = call.get("outputRef")
+            if output_ref:
+                print(await client.read_blob_text(output_ref))
 ```
+
+Use `call` for tools Lightspeed schedules and `step` for provider-hosted or external
+tools. For an external agent's tool output, read the `text` of the `resultEntry`.
 
 `read_blob_text` raises `UnicodeDecodeError` if the blob is not UTF-8. `read_blob_bytes`
 returns the raw bytes.
@@ -361,9 +390,9 @@ The package also exports what it knows about the API itself: `OPERATIONS` and
 | `LightspeedTransportError` | The request failed or the response was unusable. `status` and `body` are set when there was a response, `__cause__` keeps the underlying failure, and `transient` says the same request may succeed later. |
 | `TimeoutError`, `asyncio.CancelledError` | Your own `asyncio.timeout` passed, or you cancelled the task. |
 
-Only `await_run` retries, and only its own reads. After a transport failure on a
-mutation, the request may still have landed, so repeat it with the same IDs rather than
-new ones.
+`await_run` retries reads. `watch` and `follow_session` reconnect their streams.
+After a transport failure on a mutation, the request may still have landed. Retry
+with the same IDs.
 
 ## Write workflow code
 

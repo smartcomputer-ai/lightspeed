@@ -1,3 +1,7 @@
+#[path = "follow.rs"]
+mod follow;
+pub(crate) use follow::InteractiveFollow;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -21,28 +25,34 @@ use crate::api_client::{HttpAgentApi, api_error};
 use crate::chat::preview::compact_preview;
 use crate::chat::protocol::{
     ChatCommand, ChatConnectionInfo, ChatDelta, ChatDraftSettings, ChatErrorView, ChatEvent,
-    ChatMessageView, ChatProgressStatus, ChatRunStats, ChatRunView, ChatSessionLifecycle,
-    ChatSessionSummary, ChatSettingsView, ChatStatus, ChatToolCallDisplayView, ChatToolCallView,
-    ChatToolChainView, ChatToolDisplayGroup, ChatTurn, DEFAULT_CHAT_REASONING_EFFORT,
-    GATEWAY_WORLD_ID, ModelPickerPurpose, run_stats_summary, run_status, session_lifecycle,
-    session_lifecycle_text,
+    ChatMessageView, ChatProgressStatus, ChatReasoningView, ChatRunStats, ChatRunView,
+    ChatSessionLifecycle, ChatSessionSummary, ChatSettingsView, ChatStatus,
+    ChatToolCallDisplayView, ChatToolCallView, ChatToolChainView, ChatToolDisplayGroup, ChatTurn,
+    ChatTurnStep, DEFAULT_CHAT_REASONING_EFFORT, GATEWAY_WORLD_ID, ModelPickerPurpose,
+    run_stats_summary, run_status, session_lifecycle, session_lifecycle_text,
 };
 use crate::chat::session::{new_session_id, new_submission_id, validate_session_id};
 
 #[derive(Args, Debug, Clone)]
+#[command(group(clap::ArgGroup::new("core_chat_settings")
+    .args(["provider", "api_kind", "model", "effort", "max_tokens", "no_web_search",
+           "no_web_fetch", "bare", "profile_json", "upload", "workspace"])
+    .multiple(true).conflicts_with("agent")))]
 pub(crate) struct ChatArgs {
     /// Session ID to open or create through the configured Lightspeed API.
     #[arg(short = 's', long, conflicts_with_all = ["new", "resume", "list"])]
     session: Option<String>,
     /// List the 10 most recently updated root sessions no controller owns, then exit.
-    #[arg(long, conflicts_with_all = ["new", "resume", "message", "workspace_source", "workspace_path", "workspace_access", "profile", "profile_json", "provider", "api_kind", "model", "no_web_search", "no_web_fetch", "bare", "show_tool_details", "show_stats"])]
+    #[arg(long, conflicts_with_all = ["new", "resume", "message", "workspace_source", "workspace_path", "workspace_access", "profile", "profile_json", "provider", "api_kind", "model", "no_web_search", "no_web_fetch", "bare", "show_tool_details", "show_stats", "agent"])]
     list: bool,
     /// Continue the most recently updated root session no controller owns that is not closed.
-    #[arg(long, visible_alias = "continue", conflicts_with_all = ["new", "profile", "profile_json", "bare", "no_web_search", "no_web_fetch"])]
+    #[arg(long, visible_alias = "continue", conflicts_with_all = ["new", "profile", "profile_json", "bare", "no_web_search", "no_web_fetch", "agent"])]
     resume: bool,
     /// Start with a fresh session ID.
     #[arg(long)]
     new: bool,
+    #[command(flatten)]
+    launch: crate::session_cli::AgentLaunchArgs,
     /// Provider ID for the model adapter. With --api-kind and --model;
     /// omit all three for the deployment default.
     #[arg(long, requires_all = ["api_kind", "model"])]
@@ -53,11 +63,11 @@ pub(crate) struct ChatArgs {
     /// Model name.
     #[arg(long, requires_all = ["provider", "api_kind"])]
     model: Option<String>,
-    /// Reasoning effort: low, medium, high, or none.
-    #[arg(long, env = "LIGHTSPEED_CHAT_REASONING_EFFORT", default_value = "high")]
+    /// Core model reasoning effort: low, medium, high, or none. Defaults to LIGHTSPEED_CHAT_REASONING_EFFORT or high.
+    #[arg(long)]
     effort: Option<String>,
-    /// Max output token limit.
-    #[arg(long, env = "LIGHTSPEED_CHAT_MAX_TOKENS")]
+    /// Core model output token limit. Defaults to LIGHTSPEED_CHAT_MAX_TOKENS.
+    #[arg(long)]
     max_tokens: Option<u32>,
     /// Disable provider-hosted web search for this session.
     #[arg(long = "no-web-search")]
@@ -109,16 +119,25 @@ pub(crate) async fn handle(args: ChatArgs) -> Result<()> {
     if args.list {
         return super::recent::list(&HttpAgentApi::from_active(), args.json).await;
     }
-    let draft = draft_settings(&args)?;
+    let external_engine = args.launch.clone().into_engine();
+    let draft = if external_engine.is_some() {
+        ChatDraftSettings {
+            reasoning_effort: None,
+            max_tokens: None,
+            ..Default::default()
+        }
+    } else {
+        draft_settings(&args)?
+    };
     let profile = profile_source_from_args(args.profile.as_deref(), args.profile_json.as_deref())?;
     let session_id = if args.resume {
         super::recent::resume_id(&HttpAgentApi::from_active()).await?
     } else if args.new {
-        new_session_id()
+        new_session_id(external_engine.as_ref())
     } else if let Some(session_id) = args.session.as_ref() {
         validate_session_id(session_id)?
     } else {
-        new_session_id()
+        new_session_id(external_engine.as_ref())
     };
 
     let message = (!args.message.is_empty()).then(|| args.message.join(" "));
@@ -127,6 +146,7 @@ pub(crate) async fn handle(args: ChatArgs) -> Result<()> {
         draft_settings: draft,
         api: Arc::new(HttpAgentApi::from_active()),
         profile,
+        external_engine,
     };
     let (mut driver, mut initial_events) = if args.resume {
         ChatSessionDriver::open_with_mode(options, true).await?
@@ -229,6 +249,7 @@ pub(crate) struct ChatSessionDriverOptions {
     pub draft_settings: ChatDraftSettings,
     pub api: ChatAgentApi,
     pub profile: Option<ProfileSource>,
+    pub external_engine: Option<api::SessionEngineInput>,
 }
 
 pub(crate) struct ChatSessionDriver {
@@ -239,6 +260,8 @@ pub(crate) struct ChatSessionDriver {
     turns: Vec<ChatTurn>,
     active_tool_chains: Vec<ChatToolChainView>,
     observed_tool_chains: BTreeMap<String, Vec<ChatToolChainView>>,
+    /// An external run's agent entries as they commit, until its run detail is read.
+    agent_entries: BTreeMap<String, Vec<ContextEntryView>>,
     /// Run lifecycle facts keyed by run sequence, fed by the event tail and
     /// reconciled against `session/read`; `/steer`, `/interrupt`, and the
     /// model lock derive the active run from this, not the transcript.
@@ -248,6 +271,8 @@ pub(crate) struct ChatSessionDriver {
     finished_turns: BTreeMap<String, ChatTurn>,
     /// Stored model route; provider identity and API kind are immutable.
     session_model: Option<ModelConfig>,
+    engine: api::SessionEngine,
+    external_engine: Option<api::SessionEngineInput>,
     transcript_errors: BTreeMap<String, String>,
     /// Model calls and last prompt size per run id, from observed
     /// `turnGenerationCompleted` events; the run views do not carry them.
@@ -309,10 +334,14 @@ impl ChatSessionDriver {
         } else {
             let started = api
                 .open_or_start_session(SessionStartParams {
+                    engine: options.external_engine.clone(),
                     metadata: Default::default(),
                     session_id: Some(session_id.clone()),
                     display_name: None,
-                    config: Some(session_start_config(&options.draft_settings)),
+                    config: options
+                        .external_engine
+                        .is_none()
+                        .then(|| session_start_config(&options.draft_settings).into()),
                     profile: options.profile.clone(),
                     delete_after_close_ms: None,
                     access: None,
@@ -331,9 +360,12 @@ impl ChatSessionDriver {
             turns: Vec::new(),
             active_tool_chains: Vec::new(),
             observed_tool_chains: BTreeMap::new(),
+            agent_entries: BTreeMap::new(),
             run_states: BTreeMap::new(),
             finished_turns: BTreeMap::new(),
             session_model: None,
+            engine: api::SessionEngine::Core,
+            external_engine: options.external_engine,
             transcript_errors: BTreeMap::new(),
             generation_stats: BTreeMap::new(),
             observed_failures: BTreeSet::new(),
@@ -457,11 +489,15 @@ impl ChatSessionDriver {
             ChatCommand::NewSession => self.new_session().await,
             ChatCommand::SteerRun { text } => self.steer_active_run(text).await,
             ChatCommand::InterruptRun { .. } => self.cancel_active_run().await,
-            ChatCommand::DecideApproval {
-                approval_id,
-                decision,
+            ChatCommand::RespondInteraction {
+                interaction_id,
+                action,
+                answer,
                 note,
-            } => self.decide_approval(approval_id, decision, note).await,
+            } => {
+                self.respond_interaction(interaction_id, action, answer, note)
+                    .await
+            }
             ChatCommand::PauseSession | ChatCommand::ResumeSession => {
                 Ok(vec![ChatEvent::Error(ChatErrorView {
                     message: "pause/resume is not implemented for Lightspeed API sessions".into(),
@@ -573,7 +609,8 @@ impl ChatSessionDriver {
 
         let api = self.api.clone();
         let session_id = self.session_id.clone();
-        let config = run_start_config(&self.settings);
+        let config =
+            (self.engine == api::SessionEngine::Core).then(|| run_start_config(&self.settings));
         self.pending_run = Some(tokio::spawn(async move {
             api.start_run(RunStartParams {
                 notify_on_terminal: None,
@@ -586,7 +623,7 @@ impl ChatSessionDriver {
                     }],
                 },
                 submission_id: Some(new_submission_id()),
-                config: Some(config),
+                config,
             })
             .await
         }));
@@ -669,10 +706,11 @@ impl ChatSessionDriver {
         Ok(events)
     }
 
-    async fn decide_approval(
+    async fn respond_interaction(
         &mut self,
-        approval_id: String,
-        decision: api::ApprovalDecisionKind,
+        interaction_id: String,
+        action: api::InteractionAction,
+        answer: Option<String>,
         note: Option<String>,
     ) -> Result<Vec<ChatEvent>> {
         let session = self
@@ -684,23 +722,23 @@ impl ChatSessionDriver {
             .await
             .map_err(api_error)?
             .session;
-        let run = session
-            .runs
+        let interaction = session
+            .pending_interactions
             .iter()
-            .find(|run| {
-                run.pending_approvals
-                    .iter()
-                    .any(|approval| approval.approval_id == approval_id)
-            })
-            .ok_or_else(|| anyhow!("pending approval not found: {approval_id}"))?;
+            .find(|interaction| interaction.interaction_id == interaction_id)
+            .ok_or_else(|| anyhow!("open interaction not found: {interaction_id}"))?;
+        let values = match answer {
+            Some(answer) => answer_values(interaction, &answer)?,
+            None => Default::default(),
+        };
         let response = self
             .api
-            .decide_run_approvals(api::RunApprovalsDecideParams {
+            .respond_interactions(api::InteractionsRespondParams {
                 session_id: self.session_id.clone(),
-                run_id: run.id.clone(),
-                decisions: vec![api::ApprovalDecisionInput {
-                    approval_id: approval_id.clone(),
-                    decision,
+                responses: vec![api::InteractionResponseInput {
+                    interaction_id: interaction_id.clone(),
+                    action,
+                    values,
                     note,
                 }],
             })
@@ -709,10 +747,10 @@ impl ChatSessionDriver {
         let result = response
             .results
             .first()
-            .ok_or_else(|| anyhow!("approval decision returned no result"))?;
-        if result.status == api::ApprovalDecisionStatus::Failed {
+            .ok_or_else(|| anyhow!("the response returned no result"))?;
+        if result.status == api::InteractionResponseStatus::Failed {
             return Err(anyhow!(
-                "approval decision failed: {}",
+                "the response failed: {}",
                 result
                     .failure
                     .as_ref()
@@ -722,7 +760,7 @@ impl ChatSessionDriver {
         }
         let mut events = vec![self.notice_event(
             "approval",
-            approval_decision_notice(decision, result.status, &approval_id),
+            approval_decision_notice(action, result.status, &interaction_id),
         )];
         events.extend(self.drain_event_log().await?);
         Ok(events)
@@ -811,8 +849,9 @@ impl ChatSessionDriver {
     }
 
     async fn refresh(&mut self) -> Result<Vec<ChatEvent>> {
-        self.sync_event_cursor().await?;
-        self.refresh_snapshot().await
+        let mut events = self.sync_event_cursor().await?;
+        events.extend(self.refresh_snapshot().await?);
+        Ok(events)
     }
 
     async fn refresh_snapshot(&mut self) -> Result<Vec<ChatEvent>> {
@@ -871,15 +910,18 @@ impl ChatSessionDriver {
                 run_seq_from_id(&active_run.id),
             ));
         }
-        for run in session
-            .runs
-            .iter()
-            .filter(|run| !run.pending_approvals.is_empty())
-        {
+        let mut by_run = BTreeMap::<String, Vec<api::InteractionView>>::new();
+        for interaction in &session.pending_interactions {
+            by_run
+                .entry(interaction.run_id.clone())
+                .or_default()
+                .push(interaction.clone());
+        }
+        for (run_id, approvals) in by_run {
             events.push(ChatEvent::ApprovalsPending {
                 session_id: self.session_id.clone(),
-                run_id: run.id.clone(),
-                approvals: run.pending_approvals.clone(),
+                run_id,
+                approvals,
             });
         }
         events.push(ChatEvent::StatusChanged(ChatStatus {
@@ -914,6 +956,10 @@ impl ChatSessionDriver {
                 continue;
             }
             let mut turn = turn_from_summary(summary, &self.settings);
+            turn.steps = agent_steps(
+                &summary.id,
+                self.agent_entries.get(&summary.id).into_iter().flatten(),
+            );
             turn.tool_chains = self
                 .observed_tool_chains
                 .get(&summary.id)
@@ -1014,6 +1060,7 @@ impl ChatSessionDriver {
                 .map_err(api_error)?;
 
             for event in &page.events {
+                self.observe_agent_entries(event);
                 needs_snapshot |= event_needs_snapshot(&event.kind);
                 saw_activity = true;
                 for update in self.chat_events_from_session_event(event) {
@@ -1035,9 +1082,73 @@ impl ChatSessionDriver {
         Ok(saw_activity)
     }
 
+    /// Collect an external run's agent entries. Its input renders from the
+    /// run summary, so input entries are not kept.
+    fn observe_agent_entries(&mut self, event: &SessionEventView) {
+        if let SessionEventKindView::ExternalEntriesCommitted { entries } = &event.kind
+            && let Some(run) = &event.joins.run_id
+        {
+            self.agent_entries
+                .entry(run.clone())
+                .or_default()
+                .extend(entries.iter().filter(|e| is_agent_entry(e)).cloned());
+            self.finished_turns.remove(run);
+        }
+    }
+
     fn chat_events_from_session_event(&mut self, event: &SessionEventView) -> Vec<ChatEvent> {
         let mut events = Vec::new();
         match &event.kind {
+            SessionEventKindView::ExternalAgentMessageAccepted { .. }
+            | SessionEventKindView::ExternalAgentDiagnostic { .. } => {
+                events.extend(external_agent_notice(event));
+            }
+            SessionEventKindView::ExternalConversationLost { reason } => {
+                events.push(self.notice_event(
+                    "conversation-lost",
+                    format!(
+                        "the agent's conversation is lost, so this session cannot run again: {reason}"
+                    ),
+                ));
+            }
+            SessionEventKindView::ExternalEntriesCommitted { entries } => {
+                // A tool step stays the active tool cell until it is terminal,
+                // as a native tool batch does.
+                if let Some(run_id) = &event.joins.run_id
+                    && let Some((call_id, result)) =
+                        entries.iter().rev().find_map(|entry| match &entry.kind {
+                            ContextEntryKindView::ToolCall { call_id, .. } => {
+                                Some((call_id, false))
+                            }
+                            ContextEntryKindView::ToolResult { call_id, .. } => {
+                                Some((call_id, true))
+                            }
+                            _ => None,
+                        })
+                    && let Some(chain) =
+                        agent_steps(run_id, self.agent_entries.get(run_id).into_iter().flatten())
+                            .into_iter()
+                            .find_map(|step| match step {
+                                ChatTurnStep::Tools(chain)
+                                    if chain.id == agent_chain_id(run_id, call_id) =>
+                                {
+                                    Some(chain)
+                                }
+                                _ => None,
+                            })
+                {
+                    self.active_tool_chains = vec![chain.clone()];
+                    events.push(ChatEvent::ToolChainsChanged {
+                        session_id: event.session_id.clone(),
+                        chains: vec![chain],
+                    });
+                    events.push(self.status_event(if result {
+                        "tool result received"
+                    } else {
+                        "running tools"
+                    }));
+                }
+            }
             SessionEventKindView::RunAccepted { run_id, .. } => {
                 events.push(ChatEvent::RunChanged(self.run_view_from_status(
                     run_id,
@@ -1158,14 +1269,14 @@ impl ChatSessionDriver {
             SessionEventKindView::RunCancellationRequested { .. } => {
                 events.push(self.status_event("cancelling"));
             }
-            SessionEventKindView::ApprovalRequested { .. }
-            | SessionEventKindView::ApprovalRunParked { .. } => {
-                events.push(self.status_event("waiting for approval"));
+            SessionEventKindView::InteractionRequested { .. }
+            | SessionEventKindView::InteractionRunParked { .. } => {
+                events.push(self.status_event("waiting for a response"));
             }
-            SessionEventKindView::ApprovalDecided { .. }
-            | SessionEventKindView::ApprovalRunUnparked { .. }
-            | SessionEventKindView::ApprovalCancelled { .. } => {
-                events.push(self.status_event("approval resolved"));
+            SessionEventKindView::InteractionResponded { .. }
+            | SessionEventKindView::InteractionRunUnparked { .. }
+            | SessionEventKindView::InteractionExpired { .. } => {
+                events.push(self.status_event("interaction settled"));
             }
             SessionEventKindView::SessionOpened { .. }
             | SessionEventKindView::SessionConfigChanged { .. }
@@ -1192,6 +1303,7 @@ impl ChatSessionDriver {
             | SessionEventKindView::ToolBatchParked { .. }
             | SessionEventKindView::ToolBatchUnparked { .. }
             | SessionEventKindView::ActiveEnvironmentChanged { .. }
+            | SessionEventKindView::ExternalSessionOpened { .. }
             | SessionEventKindView::CodeToolProgress { .. } => {}
         }
         events
@@ -1303,7 +1415,8 @@ impl ChatSessionDriver {
         }
     }
 
-    async fn sync_event_cursor(&mut self) -> Result<()> {
+    async fn sync_event_cursor(&mut self) -> Result<Vec<ChatEvent>> {
+        let mut notices = Vec::new();
         loop {
             let page = self
                 .api
@@ -1317,9 +1430,26 @@ impl ChatSessionDriver {
                 })
                 .await
                 .map_err(api_error)?;
+            for event in &page.events {
+                self.observe_agent_entries(event);
+                notices.extend(external_agent_notice(event));
+                if let SessionEventKindView::ExternalSessionOpened {
+                    environment_id,
+                    agent_id,
+                    cwd,
+                    ..
+                } = &event.kind
+                {
+                    self.external_engine = Some(api::SessionEngineInput::External {
+                        environment_id: environment_id.clone(),
+                        agent_id: agent_id.clone(),
+                        cwd: cwd.clone(),
+                    });
+                }
+            }
             self.event_cursor = page.next_cursor.or(page.head_cursor);
             if page.complete {
-                return Ok(());
+                return Ok(notices);
             }
         }
     }
@@ -1331,7 +1461,19 @@ impl ChatSessionDriver {
                 action: Some("wait for the current run to finish first".into()),
             })]);
         }
-        let session_id = new_session_id();
+        let session_id = new_session_id(self.external_engine.as_ref());
+        self.api
+            .start_session(SessionStartParams {
+                engine: self.external_engine.clone(),
+                session_id: Some(session_id.clone()),
+                config: self
+                    .external_engine
+                    .is_none()
+                    .then(|| session_start_config(&self.settings).into()),
+                ..Default::default()
+            })
+            .await
+            .map_err(api_error)?;
         self.session_id = session_id.clone();
         self.event_cursor = None;
         self.turns.clear();
@@ -1342,20 +1484,8 @@ impl ChatSessionDriver {
         self.observed_failures.clear();
         self.active_tool_chains.clear();
         self.observed_tool_chains.clear();
+        self.agent_entries.clear();
         self.run_states.clear();
-        self.api
-            .start_session(SessionStartParams {
-                metadata: Default::default(),
-                session_id: Some(session_id.clone()),
-                display_name: None,
-                config: Some(session_start_config(&self.settings)),
-                profile: None,
-                delete_after_close_ms: None,
-                access: None,
-                integration: None,
-            })
-            .await
-            .map_err(api_error)?;
         let mut events = vec![ChatEvent::HistoryReset { session_id }];
         events.extend(self.refresh().await?);
         Ok(events)
@@ -1388,6 +1518,7 @@ impl ChatSessionDriver {
             }
         };
         self.settings.route_requested = false;
+        self.external_engine = None;
         self.session_id = session_id.clone();
         self.event_cursor = None;
         self.turns.clear();
@@ -1398,6 +1529,7 @@ impl ChatSessionDriver {
         self.observed_failures.clear();
         self.active_tool_chains.clear();
         self.observed_tool_chains.clear();
+        self.agent_entries.clear();
         self.run_states.clear();
         let mut events = vec![ChatEvent::HistoryReset { session_id }];
         events.extend(self.refresh().await?);
@@ -1552,9 +1684,11 @@ impl ChatSessionDriver {
     }
 
     fn sync_session_model(&mut self, session: &SessionView) -> Result<()> {
+        self.engine = session.engine;
         self.session_model = session
             .config
             .as_ref()
+            .and_then(api::SessionConfigDocument::as_core)
             .and_then(|config| config.model.clone());
         if self.settings.route_requested {
             self.validate_route(&self.settings.provider, &self.settings.api_kind)?;
@@ -1605,8 +1739,9 @@ impl ChatSessionDriver {
     }
 
     fn settings_view(&self) -> ChatSettingsView {
-        let run_editable = self.is_quiescent();
-        let model_editable = !self.model_locked();
+        let core = self.engine == api::SessionEngine::Core;
+        let run_editable = core && self.is_quiescent();
+        let model_editable = core && !self.model_locked();
         ChatSettingsView {
             provider: self.settings.provider.clone(),
             api_kind: self.settings.api_kind.clone(),
@@ -1643,6 +1778,7 @@ fn turn_from_summary(summary: &api::RunSummaryView, settings: &ChatDraftSettings
         _ => None,
     };
     ChatTurn {
+        steps: vec![],
         turn_id: summary.id.clone(),
         user: preview.clone().map(|content| ChatMessageView {
             id: format!("{}:input:0", summary.id),
@@ -1666,30 +1802,156 @@ fn apply_run_detail(turn: &mut ChatTurn, run: &api::RunView) {
     {
         user.content = text.clone();
     }
-    turn.assistant = run.entries.iter().rev().find_map(|entry| match entry.kind {
-        ContextEntryKindView::Message {
-            role: ContextMessageRoleView::Assistant,
-        } => Some(ChatMessageView {
-            id: entry.id.clone(),
-            role: "assistant".into(),
-            content: entry
-                .text
-                .clone()
-                .or_else(|| entry.preview.clone())
-                .unwrap_or_else(|| "[media]".to_owned()),
-            ref_: None,
-        }),
-        _ => None,
-    });
+    turn.assistant = run
+        .entries
+        .iter()
+        .rev()
+        .find_map(|entry| match entry.kind {
+            ContextEntryKindView::Message {
+                role: ContextMessageRoleView::Assistant,
+            } => Some(ChatMessageView {
+                id: entry.id.clone(),
+                role: "assistant".into(),
+                content: entry
+                    .text
+                    .clone()
+                    .or_else(|| entry.preview.clone())
+                    .unwrap_or_else(|| "[media]".to_owned()),
+                ref_: None,
+            }),
+            _ => None,
+        })
+        .or_else(|| {
+            run.output_text.as_ref().map(|text| ChatMessageView {
+                id: format!("{}:output", run.id),
+                role: "assistant".into(),
+                content: text.clone(),
+                ref_: None,
+            })
+        });
     turn.tool_chains = project_tool_chains(run);
+    if run.entries.iter().any(is_agent_entry) {
+        turn.steps = agent_steps(&run.id, &run.entries);
+    }
     if let Some(view) = turn.run.as_mut() {
         let stats = &mut view.stats;
         stats.usage = run.usage.clone().or(stats.usage.take());
         stats.duration_ms =
             run_duration_ms(run.started_at_ms, run.finished_at_ms).or(stats.duration_ms);
         // A long run's chains are only its latest ones, which is no count of its calls.
-        stats.tool_calls = (!run.earlier_events_omitted)
-            .then(|| turn.tool_chains.iter().map(|chain| chain.calls.len()).sum());
+        let step_chains = turn.steps.iter().filter_map(|step| match step {
+            ChatTurnStep::Tools(chain) => Some(chain),
+            _ => None,
+        });
+        stats.tool_calls = (!run.earlier_events_omitted).then(|| {
+            turn.tool_chains
+                .iter()
+                .chain(step_chains)
+                .map(|chain| chain.calls.len())
+                .sum()
+        });
+    }
+}
+
+/// Whether an entry is an external agent's own output, which external runs
+/// render step by step.
+fn is_agent_entry(entry: &ContextEntryView) -> bool {
+    matches!(
+        entry.source,
+        Some(api::ContextEntrySourceView::ExternalAgent { .. })
+    )
+}
+
+fn agent_chain_id(run_id: &str, call_id: &str) -> String {
+    format!("{run_id}:agent:{call_id}")
+}
+
+/// An external run's agent entries as turn steps, in commit order. A tool
+/// result joins its call's step; one without a visible call becomes its own.
+fn agent_steps<'a>(
+    run_id: &str,
+    entries: impl IntoIterator<Item = &'a ContextEntryView>,
+) -> Vec<ChatTurnStep> {
+    let mut steps = Vec::new();
+    for entry in entries.into_iter().filter(|entry| is_agent_entry(entry)) {
+        let content = || entry.text.clone().or_else(|| entry.preview.clone());
+        match (&entry.kind, &entry.display) {
+            (
+                ContextEntryKindView::Message {
+                    role: ContextMessageRoleView::Assistant,
+                },
+                _,
+            ) => steps.push(ChatTurnStep::Message(ChatMessageView {
+                id: entry.id.clone(),
+                role: "assistant".into(),
+                content: content().unwrap_or_default(),
+                ref_: None,
+            })),
+            (ContextEntryKindView::ReasoningState, _) => {
+                steps.push(ChatTurnStep::Reasoning(ChatReasoningView {
+                    id: entry.id.clone(),
+                    content: content().unwrap_or_default(),
+                    ref_: None,
+                    output_ref: None,
+                }))
+            }
+            (ContextEntryKindView::ToolCall { call_id, .. }, Some(display)) => {
+                let mut call = agent_tool_call(call_id, display);
+                call.arguments_preview = content().map(|text| preview(&text));
+                steps.push(ChatTurnStep::Tools(single_call_chain(
+                    agent_chain_id(run_id, call_id),
+                    call,
+                )));
+            }
+            (ContextEntryKindView::ToolResult { call_id, .. }, Some(display)) => {
+                let id = agent_chain_id(run_id, call_id);
+                let mut result = agent_tool_call(call_id, display);
+                result.result_preview = content().map(|text| preview(&text));
+                result.error = display.is_error.then(content).flatten();
+                let pending = steps.iter_mut().rev().find_map(|step| match step {
+                    ChatTurnStep::Tools(chain) if chain.id == id => Some(chain),
+                    _ => None,
+                });
+                match pending {
+                    Some(chain) => {
+                        let arguments = chain.calls[0].arguments_preview.take();
+                        result.arguments_preview = arguments;
+                        *chain = single_call_chain(id, result);
+                    }
+                    None => steps.push(ChatTurnStep::Tools(single_call_chain(id, result))),
+                }
+            }
+            _ => {}
+        }
+    }
+    steps
+}
+
+fn agent_tool_call(call_id: &str, display: &api::ProviderContextDisplayView) -> ChatToolCallView {
+    ChatToolCallView {
+        id: call_id.to_owned(),
+        tool_id: None,
+        tool_name: display.tool_name.clone(),
+        status: tool_status(display.status),
+        group_index: Some(1),
+        parallel_safe: None,
+        resource_key: None,
+        arguments_preview: None,
+        result_preview: None,
+        error: None,
+        display: Some(tool_display_from_api(&display.summary)),
+    }
+}
+
+fn single_call_chain(id: String, call: ChatToolCallView) -> ChatToolChainView {
+    let calls = vec![call];
+    ChatToolChainView {
+        id,
+        title: "tools 1 calls".to_owned(),
+        status: calls[0].status,
+        reasoning: None,
+        summary: tool_activity_summary(&calls).or_else(|| Some("tools".into())),
+        calls,
     }
 }
 
@@ -1700,6 +1962,16 @@ fn apply_run_failure(turn: &mut ChatTurn, run: &api::RunView) {
         return;
     };
     let reason = run_failure_message(failure.kind, &failure.message);
+    if !turn.steps.is_empty() {
+        // Steps render in place of the reply, so the reason is a step of its own.
+        turn.steps.push(ChatTurnStep::Message(ChatMessageView {
+            id: format!("{}:failure", run.id),
+            role: "assistant".into(),
+            content: reason,
+            ref_: None,
+        }));
+        return;
+    }
     match turn.assistant.as_mut() {
         Some(assistant) => {
             assistant.content.push_str("\n\n");
@@ -1795,10 +2067,38 @@ fn project_provider_tool_chain(
     }
 }
 
+fn external_agent_notice(event: &SessionEventView) -> Option<ChatEvent> {
+    let (text, reference) = match &event.kind {
+        SessionEventKindView::ExternalAgentMessageAccepted { entry } => (
+            entry.text.as_ref().or(entry.preview.as_ref())?,
+            Some(entry.content.blob_ref.clone()),
+        ),
+        SessionEventKindView::ExternalAgentDiagnostic {
+            diagnostic:
+                api::ExternalAgentDiagnosticView::CommandDispatched {
+                    agent_message_warning: Some(text),
+                    ..
+                },
+            ..
+        } => (text, None),
+        _ => return None,
+    };
+    Some(ChatEvent::TranscriptDelta(ChatDelta::AppendMessage {
+        session_id: event.session_id.clone(),
+        message: ChatMessageView {
+            id: format!("agent-note:{}", event.cursor.seq),
+            role: "system".into(),
+            content: text.clone(),
+            ref_: reference,
+        },
+    }))
+}
+
 fn event_needs_snapshot(kind: &SessionEventKindView) -> bool {
     matches!(
         kind,
-        SessionEventKindView::ContextEntriesApplied { .. }
+        SessionEventKindView::ExternalEntriesCommitted { .. }
+            | SessionEventKindView::ContextEntriesApplied { .. }
             | SessionEventKindView::ContextEntriesRemoved { .. }
             | SessionEventKindView::ContextEntriesReplaced { .. }
             | SessionEventKindView::ContextKeysRemoved { .. }
@@ -1807,28 +2107,93 @@ fn event_needs_snapshot(kind: &SessionEventKindView) -> bool {
             | SessionEventKindView::RunCompleted { .. }
             | SessionEventKindView::RunFailed { .. }
             | SessionEventKindView::RunCancelled { .. }
-            | SessionEventKindView::ApprovalRequested { .. }
-            | SessionEventKindView::ApprovalDecided { .. }
-            | SessionEventKindView::ApprovalCancelled { .. }
+            | SessionEventKindView::InteractionRequested { .. }
+            | SessionEventKindView::InteractionResponded { .. }
+            | SessionEventKindView::InteractionExpired { .. }
             | SessionEventKindView::ToolBatchCompleted { .. }
     )
 }
 
-fn approval_decision_label(decision: api::ApprovalDecisionKind) -> &'static str {
+fn approval_decision_label(decision: api::InteractionAction) -> &'static str {
     match decision {
-        api::ApprovalDecisionKind::Approve => "approved",
-        api::ApprovalDecisionKind::Reject => "rejected",
+        api::InteractionAction::Accept => "approved",
+        api::InteractionAction::Decline => "rejected",
     }
 }
 
+/// One line of chat input as the values of a question with a single field: a
+/// choice matches an option's value or label, several choices are separated by
+/// commas, and a question that accepts its own answer takes any text.
+fn answer_values(
+    interaction: &api::InteractionView,
+    answer: &str,
+) -> Result<std::collections::BTreeMap<String, api::InteractionValue>> {
+    let [field] = interaction.fields.as_slice() else {
+        return Err(anyhow!(
+            "this question has {} fields; answer it in the web app",
+            interaction.fields.len()
+        ));
+    };
+    let choose = |options: &[api::InteractionChoiceView], allow_other: bool, text: &str| {
+        options
+            .iter()
+            .find(|option| {
+                option.value.eq_ignore_ascii_case(text)
+                    || option
+                        .label
+                        .as_deref()
+                        .is_some_and(|label| label.eq_ignore_ascii_case(text))
+            })
+            .map(|option| option.value.clone())
+            .or_else(|| allow_other.then(|| text.to_owned()))
+            .ok_or_else(|| anyhow!("`{text}` is not one of the options"))
+    };
+    let value = match &field.input {
+        api::InteractionFieldInputView::Text { .. } => {
+            api::InteractionValue::Text(answer.to_owned())
+        }
+        api::InteractionFieldInputView::Boolean => match answer.to_ascii_lowercase().as_str() {
+            "yes" | "y" | "true" => api::InteractionValue::Boolean(true),
+            "no" | "n" | "false" => api::InteractionValue::Boolean(false),
+            _ => return Err(anyhow!("answer yes or no")),
+        },
+        api::InteractionFieldInputView::Number { .. } => api::InteractionValue::Number(
+            answer
+                .parse::<serde_json::Number>()
+                .map_err(|_| anyhow!("answer with a number"))?,
+        ),
+        api::InteractionFieldInputView::Choice {
+            options,
+            multiple: false,
+            allow_other,
+        } => api::InteractionValue::Text(choose(options, *allow_other, answer)?),
+        api::InteractionFieldInputView::Choice {
+            options,
+            multiple: true,
+            allow_other,
+        } => api::InteractionValue::List(
+            answer
+                .split(',')
+                .map(str::trim)
+                .filter(|choice| !choice.is_empty())
+                .map(|choice| choose(options, *allow_other, choice))
+                .collect::<Result<_>>()?,
+        ),
+    };
+    Ok(std::collections::BTreeMap::from([(
+        field.id.clone(),
+        value,
+    )]))
+}
+
 fn approval_decision_notice(
-    decision: api::ApprovalDecisionKind,
-    status: api::ApprovalDecisionStatus,
+    decision: api::InteractionAction,
+    status: api::InteractionResponseStatus,
     approval_id: &str,
 ) -> String {
     let label = approval_decision_label(decision);
     match status {
-        api::ApprovalDecisionStatus::Pending => {
+        api::InteractionResponseStatus::Pending => {
             format!("{label} {approval_id}, but the session is busy and has not applied it yet")
         }
         _ => format!("{label} {approval_id}"),
@@ -1935,11 +2300,13 @@ fn summary_from_session(session: &SessionView) -> ChatSessionSummary {
         provider: session
             .config
             .as_ref()
+            .and_then(api::SessionConfigDocument::as_core)
             .and_then(|config| config.model.as_ref())
             .map(|model| model.provider_id.clone()),
         model: session
             .config
             .as_ref()
+            .and_then(api::SessionConfigDocument::as_core)
             .and_then(|config| config.model.as_ref())
             .map(|model| model.model.clone()),
         active_run: session
@@ -2035,7 +2402,8 @@ fn session_view_lifecycle(session: &SessionView) -> ChatSessionLifecycle {
 }
 
 fn draft_settings(args: &ChatArgs) -> Result<ChatDraftSettings> {
-    let reasoning_effort = match args.effort.as_deref() {
+    let configured_effort = std::env::var("LIGHTSPEED_CHAT_REASONING_EFFORT").ok();
+    let reasoning_effort = match args.effort.as_deref().or(configured_effort.as_deref()) {
         Some(value) => crate::chat::protocol::parse_reasoning_effort(value)?,
         None => Some(DEFAULT_CHAT_REASONING_EFFORT),
     };
@@ -2046,7 +2414,14 @@ fn draft_settings(args: &ChatArgs) -> Result<ChatDraftSettings> {
         model: args.model.clone().unwrap_or_default(),
         route_requested: args.model.is_some(),
         reasoning_effort,
-        max_tokens: args.max_tokens,
+        max_tokens: match args.max_tokens {
+            Some(tokens) => Some(tokens),
+            None => std::env::var("LIGHTSPEED_CHAT_MAX_TOKENS")
+                .ok()
+                .map(|tokens| tokens.parse())
+                .transpose()
+                .context("invalid LIGHTSPEED_CHAT_MAX_TOKENS")?,
+        },
         web_search: args.no_web_search.then_some(false),
         web_fetch: args.no_web_fetch.then_some(false),
         bare: args.bare,
@@ -2187,7 +2562,8 @@ fn print_event(event: &ChatEvent, show_stats: bool) -> Result<()> {
                 }
             }
         }
-        ChatEvent::TranscriptDelta(ChatDelta::AppendMessage { .. }) => {}
+        ChatEvent::TranscriptDelta(ChatDelta::AppendMessage { .. })
+        | ChatEvent::LiveDrafts { .. } => {}
         ChatEvent::RunChanged(run) => {
             println!("run {} {}", run.id, progress_label(run.status));
         }
@@ -2195,21 +2571,13 @@ fn print_event(event: &ChatEvent, show_stats: bool) -> Result<()> {
             run_id, approvals, ..
         } => {
             for approval in approvals {
-                let api::ApprovalSubjectView::McpToolCall {
-                    server_label,
-                    tool_name,
-                    arguments_preview,
-                    ..
-                } = &approval.subject;
                 println!(
-                    "approval {} pending for run {}: {} on {}\n{}\n  /approve {}\n  /reject {} [note]",
-                    approval.approval_id,
+                    "approval {} pending for run {}: {}\n  /approve {}\n  /reject {} [note]",
+                    approval.interaction_id,
                     run_id,
-                    tool_name,
-                    server_label,
-                    arguments_preview,
-                    approval.approval_id,
-                    approval.approval_id
+                    super::protocol::approval_subject_text(&approval.subject),
+                    approval.interaction_id,
+                    approval.interaction_id
                 );
             }
         }
@@ -2277,6 +2645,9 @@ fn run_failure_message(kind: api::RunFailureKindView, message: &str) -> String {
         api::RunFailureKindView::ContentFiltered => {
             format!("The provider refused the response: {message}")
         }
+        api::RunFailureKindView::ConversationLost => {
+            format!("The agent's conversation is lost: {message}")
+        }
         _ => message.to_owned(),
     }
 }
@@ -2342,9 +2713,12 @@ mod tests {
             turns: Vec::new(),
             active_tool_chains: Vec::new(),
             observed_tool_chains: BTreeMap::new(),
+            agent_entries: BTreeMap::new(),
             run_states: BTreeMap::new(),
             finished_turns: BTreeMap::new(),
             session_model: None,
+            engine: api::SessionEngine::Core,
+            external_engine: None,
             transcript_errors: BTreeMap::new(),
             generation_stats: BTreeMap::new(),
             observed_failures: BTreeSet::new(),
@@ -2399,9 +2773,12 @@ mod tests {
                 assert_eq!(request["method"], method);
                 hook(&request);
                 let status = response["status"].as_u64().unwrap_or(200);
-                let body = serde_json::to_vec(&response).unwrap();
+                let (content_type, body) = match response["sse"].as_str() {
+                    Some(wire) => ("text/event-stream", wire.as_bytes().to_vec()),
+                    None => ("application/json", serde_json::to_vec(&response).unwrap()),
+                };
                 let headers = format!(
-                    "HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 {status} Response\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
                 stream
@@ -2557,6 +2934,7 @@ mod tests {
                     },
                 )),
                 profile: None,
+                external_engine: None,
                 draft_settings: ChatDraftSettings {
                     provider: provider.into(),
                     api_kind: kind.into(),
@@ -2570,6 +2948,48 @@ mod tests {
             assert_eq!(result.is_ok(), accepted, "{provider} / {kind}");
             server.await.unwrap();
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn new_chat_reuses_the_agent_and_cwd_of_a_reopened_external_session() {
+        use serde_json::json;
+        let mut session = session_fixture("fixture", "fixture", "fixture");
+        session.engine = api::SessionEngine::External;
+        session.config = None;
+        let session = json!({"session":session,"hasOlderRuns":false});
+        let opened = tool_event(SessionEventKindView::ExternalSessionOpened {
+            environment_id: "box".into(),
+            agent_id: "codex".into(),
+            driver: "acp".into(),
+            cwd: Some("/work".into()),
+        });
+        let (endpoint, server) = mock_api(vec![
+            ("session/read", session.clone()),
+            ("session/events/read", json!({"events":[opened],"complete":true})),
+            ("session/read", session.clone()),
+            ("session/start", json!({"session":{"id":"next","lifecycleStatus":"open","activity":"idle","configRevision":0,"contextRevision":0}})),
+            ("session/events/read", json!({"events":[],"complete":true})),
+            ("session/read", session),
+        ]).await;
+        let mut driver = driver_fixture(&endpoint, "fixture", "fixture", "fixture");
+        driver
+            .switch_session("session_target".into())
+            .await
+            .unwrap();
+        driver.new_session().await.unwrap();
+        let requests = server.await.unwrap();
+        let start = &requests[3]["params"];
+        assert!(
+            start["sessionId"]
+                .as_str()
+                .unwrap()
+                .starts_with("session_ext_")
+        );
+        assert_eq!(
+            start["engine"],
+            json!({"type":"external","environmentId":"box","agentId":"codex","cwd":"/work"})
+        );
+        assert!(start.get("config").is_none());
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2694,15 +3114,81 @@ mod tests {
     }
 
     #[test]
-    fn a_held_approval_decision_does_not_read_as_applied() {
-        let notice = |status| {
-            approval_decision_notice(api::ApprovalDecisionKind::Approve, status, "approval_1")
+    fn external_run_renders_its_agent_entries_as_steps_with_joined_tool_calls() {
+        let summary: api::RunSummaryView = serde_json::from_value(serde_json::json!({
+            "id": "run_1", "status": "completed", "acceptedAtMs": 0,
+            "source": {"type": "input", "preview": "hello"}
+        }))
+        .unwrap();
+        let agent = serde_json::json!({"type": "externalAgent", "runId": "run_1"});
+        let step = |status: &str| {
+            serde_json::json!({
+                "summary": {"group": "execute", "verb": "Run", "target": "ls"},
+                "toolName": "List files", "status": status
+            })
         };
+        let run: api::RunView = serde_json::from_value(serde_json::json!({
+            "id": "run_1", "status": "completed",
+            "source": {"type": "input", "items": [{"type": "text", "text": "hello"}]},
+            "entries": [
+                {"id": "item_2_0", "kind": {"type": "message", "role": "user"},
+                 "content": {"blobRef": "in"}, "text": "hello",
+                 "source": {"type": "runInput", "runId": "run_1", "inputIndex": 0}},
+                {"id": "i-3-text", "kind": {"type": "reasoningState"},
+                 "content": {"blobRef": "r"}, "text": "looking", "source": agent},
+                {"id": "i-4-call", "kind": {"type": "toolCall", "callId": "i-4-call", "name": "List files"},
+                 "content": {"blobRef": "a"}, "text": "{\"command\":\"ls\"}",
+                 "display": step("requested"), "source": agent},
+                {"id": "i-4-result", "kind": {"type": "toolResult", "callId": "i-4-call", "isError": false},
+                 "content": {"blobRef": "o"}, "text": "src", "display": step("succeeded"), "source": agent},
+                {"id": "i-6-text", "kind": {"type": "message", "role": "assistant"},
+                 "content": {"blobRef": "m"}, "text": "hello from the agent", "source": agent}
+            ],
+            "outputText": "hello from the agent"
+        }))
+        .unwrap();
+        let mut turn = turn_from_summary(&summary, &ChatDraftSettings::default());
+        apply_run_detail(&mut turn, &run);
+        assert_eq!(turn.assistant.unwrap().content, "hello from the agent");
+        let [
+            ChatTurnStep::Reasoning(reasoning),
+            ChatTurnStep::Tools(chain),
+            ChatTurnStep::Message(reply),
+        ] = turn.steps.as_slice()
+        else {
+            panic!(
+                "expected reasoning, one tool step and the reply: {:?}",
+                turn.steps
+            )
+        };
+        assert_eq!(reasoning.content, "looking");
+        assert_eq!(reply.content, "hello from the agent");
+        assert_eq!(chain.status, ChatProgressStatus::Succeeded);
+        let call = &chain.calls[0];
+        assert_eq!(call.tool_name, "List files");
+        assert!(call.arguments_preview.as_deref().unwrap().contains("ls"));
+        assert_eq!(call.result_preview.as_deref(), Some("src"));
+        assert_eq!(turn.run.unwrap().stats.tool_calls, Some(1));
         assert_eq!(
-            notice(api::ApprovalDecisionStatus::Decided),
+            super::super::protocol::approval_subject_text(
+                &api::InteractionSubjectView::ExternalAgent {
+                    title: "Read the repository?".into(),
+                    options: vec!["Allow once".into(), "Reject once".into()]
+                }
+            ),
+            "Read the repository?\nAllow once / Reject once"
+        );
+    }
+
+    #[test]
+    fn a_held_approval_decision_does_not_read_as_applied() {
+        let notice =
+            |status| approval_decision_notice(api::InteractionAction::Accept, status, "approval_1");
+        assert_eq!(
+            notice(api::InteractionResponseStatus::Responded),
             "approved approval_1"
         );
-        assert!(notice(api::ApprovalDecisionStatus::Pending).contains("has not applied it yet"));
+        assert!(notice(api::InteractionResponseStatus::Pending).contains("has not applied it yet"));
     }
 
     #[test]
@@ -2822,7 +3308,7 @@ mod tests {
                 }],
             }],
             usage: None,
-            pending_approvals: Vec::new(),
+            pending_interactions: Vec::new(),
             failure: None,
             earlier_events_omitted: false,
         };
@@ -2891,6 +3377,7 @@ mod tests {
                     arguments: Some(r#"{"data":"simba"}"#.into()),
                     output: Some("Echoing your input: simba".into()),
                     error: None,
+                    duration_ms: None,
                 }),
                 citations: Vec::new(),
                 source: None,
@@ -2899,7 +3386,7 @@ mod tests {
             }],
             tool_batches: Vec::new(),
             usage: None,
-            pending_approvals: Vec::new(),
+            pending_interactions: Vec::new(),
             failure: None,
             earlier_events_omitted: false,
         };
@@ -3159,6 +3646,7 @@ mod tests {
 
     fn chat_args_with_effort(effort: Option<&str>) -> ChatArgs {
         ChatArgs {
+            launch: Default::default(),
             session: None,
             list: false,
             resume: false,
@@ -3240,7 +3728,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn tui_follows_an_existing_run_and_handles_interrupt_between_event_pages() {
+    async fn tui_falls_back_to_polling_and_handles_interrupt_on_an_older_gateway() {
         use crate::chat::tui::{
             app::spawn_driver_task, app_event::UiEvent, app_event_sender::AppEventSender,
         };
@@ -3257,6 +3745,7 @@ mod tests {
         });
         let (endpoint, server) = mock_api_with_hook(
             vec![
+                ("session/events/follow",json!({"type":"about:blank","status":404,"title":"Not Found","kind":"notFound"})),
                 (
                     "session/events/read",
                     json!({"events":[first_event],"complete":true}),
@@ -3309,8 +3798,49 @@ mod tests {
         assert!(saw_tools);
         assert!(saw_interrupt_response);
         let requests = server.await.unwrap();
-        assert_eq!(requests[1]["params"]["runId"], "run_1");
+        assert_eq!(requests[2]["params"]["runId"], "run_1");
         drop(commands);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn interactive_chat_receives_follow_draft_suffixes_without_polling() {
+        let key = serde_json::json!({"runId":"run_1","generation":"instance","itemId":"reply"});
+        let mut item = key.clone();
+        item["kind"] = "assistant".into();
+        item["text"] = "a".into();
+        let mut append = key;
+        append["type"] = "append".into();
+        append["text"] = "b".into();
+        let put = serde_json::json!({"events":[],"through":{"seq":0},"drafts":[{"type":"put","item":item}]});
+        let grow = serde_json::json!({"events":[],"through":{"seq":0},"drafts":[append]});
+        let wire = format!(
+            "event: session/follow/update\ndata: {put}\n\nevent: session/follow/update\ndata: {grow}\n\n"
+        );
+        let (endpoint, server) = mock_api(vec![(
+            "session/events/follow",
+            serde_json::json!({"sse":wire}),
+        )])
+        .await;
+        let mut driver = driver_fixture(&endpoint, "openai", "openai:responses", "gpt-sol");
+        let mut connection = InteractiveFollow::default();
+        let mut received = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while received.len() < 2 {
+                connection
+                    .step(&mut driver, false, &mut |event| received.push(event))
+                    .await
+                    .unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(&received[0],ChatEvent::LiveDrafts{items} if items.len()==1 && items[0].text=="a")
+        );
+        assert!(
+            matches!(&received[1],ChatEvent::LiveDrafts{items} if items.len()==1 && items[0].text=="ab")
+        );
+        assert_eq!(server.await.unwrap().len(), 1);
     }
 
     fn live_call(id: &str) -> ToolCallEventView {
@@ -3332,6 +3862,36 @@ mod tests {
             joins: Default::default(),
             kind,
         }
+    }
+
+    #[test]
+    fn external_agent_notices_keep_their_event_identity_and_sender() {
+        let entry = serde_json::from_value(serde_json::json!({
+            "id": "item_7", "origin": "agent:reviewer",
+            "source": {"type":"contextEdit"}, "kind": {"type":"message", "role":"user"},
+            "content": {"blobRef":"note-ref"}, "text":"Message from agent reviewer (run 1):\nCheck the index."
+        }))
+        .unwrap();
+        let accepted = tool_event(SessionEventKindView::ExternalAgentMessageAccepted { entry });
+        let Some(ChatEvent::TranscriptDelta(ChatDelta::AppendMessage { message, .. })) =
+            external_agent_notice(&accepted)
+        else {
+            panic!("expected an attributed note");
+        };
+        assert_eq!(message.id, "agent-note:1");
+        assert!(message.content.contains("agent reviewer"));
+        assert_eq!(message.ref_.as_deref(), Some("note-ref"));
+        let dispatch = |warning| {
+            tool_event(SessionEventKindView::ExternalAgentDiagnostic {
+                instance_id: "reviewer".into(),
+                diagnostic: api::ExternalAgentDiagnosticView::CommandDispatched {
+                    operation_id: "prompt".into(),
+                    agent_message_warning: warning,
+                },
+            })
+        };
+        assert!(external_agent_notice(&dispatch(None)).is_none());
+        assert!(external_agent_notice(&dispatch(Some("Note deferred".into()))).is_some());
     }
 
     #[tokio::test(flavor = "current_thread")]

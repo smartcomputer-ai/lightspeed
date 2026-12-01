@@ -21,6 +21,9 @@ pub mod runtime;
 pub(crate) mod skills;
 pub(crate) mod sources;
 
+/// External sessions currently speak ACP to the environment agent.
+pub(crate) const ACP_DRIVER: &str = "acp";
+
 #[derive(Clone)]
 pub(crate) struct EnvironmentService {
     pub(crate) store: Arc<PgStore>,

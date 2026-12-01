@@ -1,4 +1,9 @@
 use std::sync::Arc;
+use temporal_workflow::{
+    ACTIVITY_EXTERNAL_SESSION_OPEN, ACTIVITY_EXTERNAL_SESSION_POSITION,
+    ACTIVITY_EXTERNAL_SESSION_PUMP, ACTIVITY_EXTERNAL_SESSION_SEAL,
+    ACTIVITY_EXTERNAL_SESSION_SUBMISSION_MATCHES, ACTIVITY_EXTERNAL_SESSION_TRANSPORT,
+};
 
 use harness::{
     BlobRef, ContextCompactionResult, LlmGenerationResult, PromiseSourceCheckResult,
@@ -19,7 +24,7 @@ use crate::worker::{
     ACTIVITY_ENVIRONMENT_JOB_START, ACTIVITY_LLM_GENERATE, ACTIVITY_MATERIALIZE_AWAIT_RESULT,
     ACTIVITY_PREPARE_JOINED_CONTEXT, ACTIVITY_PUT_BLOB, ACTIVITY_READ_BLOB,
     ACTIVITY_RUNTIME_PROJECTION_REFRESH, ACTIVITY_START_WORKFLOW_TOOL_EXECUTION,
-    ACTIVITY_SUBAGENT_CLOSE, ACTIVITY_SUBAGENT_LIVENESS, ACTIVITY_SUBAGENT_PREPARE,
+    ACTIVITY_SUBAGENT_FINISH_ASSIGNMENT, ACTIVITY_SUBAGENT_LIVENESS, ACTIVITY_SUBAGENT_PREPARE,
     ACTIVITY_SUBAGENT_RESOLVE, ACTIVITY_TOOL_INVOKE_BATCH, ACTIVITY_TOOL_INVOKE_CALL,
     ACTIVITY_TOOL_PREPARE_PROMISE_CONTROLS, ACTIVITY_VALIDATE_WORKFLOW_TOOL_REPLY,
     AppendEventsRequest, AwaitEnvironmentReadyActivityRequest, AwaitEnvironmentReadyActivityResult,
@@ -38,9 +43,11 @@ mod common;
 mod compaction;
 mod context_refresh;
 mod environment_jobs;
+mod external_session;
 mod llm;
 mod transcriptions;
 pub use context_refresh::subagent_catalog_snapshot;
+pub(crate) use external_session::import::seal_open_items;
 mod state;
 mod storage;
 mod subagents;
@@ -114,20 +121,26 @@ impl WorkerActivities {
     /// Resolve the universe of the invoking workflow from the activity
     /// context's workflow id and return that universe's activity state.
     async fn state_for(&self, ctx: &ActivityContext) -> Result<Arc<ActivityState>, ActivityError> {
+        let (universe_id, _) = Self::activity_session_identity(ctx)?;
+        self.state_for_universe(universe_id).await
+    }
+
+    fn activity_session_identity(
+        ctx: &ActivityContext,
+    ) -> Result<(uuid::Uuid, harness::SessionId), ActivityError> {
         let workflow_id = ctx.info().workflow_id.as_deref().ok_or_else(|| {
             ActivityError::application(ApplicationFailure::non_retryable(anyhow::anyhow!(
                 "activity task carries no workflow execution info"
             )))
         })?;
-        let Some((universe_id, _session_id)) = temporal_workflow::split_workflow_id(workflow_id)
-        else {
+        let Some(identity) = temporal_workflow::split_workflow_id(workflow_id) else {
             return Err(ActivityError::application(
                 ApplicationFailure::non_retryable(anyhow::anyhow!(
                     "workflow id is not universe-composed ({{universe_id}}/{{session_id}}): {workflow_id}"
                 )),
             ));
         };
-        self.state_for_universe(universe_id).await
+        Ok(identity)
     }
 
     async fn state_for_request(
@@ -306,8 +319,8 @@ mod tests {
             temporal_workflow::WorkflowActivities::subagent_resolve.name()
         );
         assert_eq!(
-            WorkerActivities::subagent_close.name(),
-            temporal_workflow::WorkflowActivities::subagent_close.name()
+            WorkerActivities::subagent_finish_assignment.name(),
+            temporal_workflow::WorkflowActivities::subagent_finish_assignment.name()
         );
         assert_eq!(
             WorkerActivities::subagent_liveness.name(),
@@ -480,6 +493,85 @@ mod tests {
 
 #[activities]
 impl WorkerActivities {
+    #[activity(name = temporal_workflow::ACTIVITY_EXTERNAL_SESSION_PROMPT_NOTES)]
+    pub async fn external_session_prompt_notes(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        request: temporal_workflow::ExternalPromptNotesRequest,
+    ) -> Result<temporal_workflow::ExternalPromptNotes, ActivityError> {
+        let state = self.state_for(&ctx).await?;
+        external_session::prompt_notes(&state, request).await
+    }
+
+    #[activity(name = temporal_workflow::ACTIVITY_EXTERNAL_SESSION_PREPARE_STEERING)]
+    pub async fn external_session_prepare_steering(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        request: temporal_workflow::ExternalSteeringRequest,
+    ) -> Result<temporal_workflow::ExternalSteeringPreparation, ActivityError> {
+        let state = self.state_for(&ctx).await?;
+        external_session::prepare_steering(&state, request).await
+    }
+
+    #[activity(name = ACTIVITY_EXTERNAL_SESSION_SUBMISSION_MATCHES)]
+    pub async fn external_session_submission_matches(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        request: temporal_workflow::ExternalSubmissionRequest,
+    ) -> Result<Option<bool>, ActivityError> {
+        let state = self.state_for(&ctx).await?;
+        external_session::submission_matches(&state, request).await
+    }
+
+    #[activity(name = ACTIVITY_EXTERNAL_SESSION_OPEN)]
+    pub async fn external_session_open(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        request: temporal_workflow::ExternalOpenRequest,
+    ) -> Result<temporal_workflow::ExternalOpenResult, ActivityError> {
+        let state = self
+            .state_for_request(&ctx, request.args.universe_id)
+            .await?;
+        external_session::open(&state, request).await
+    }
+    #[activity(name = ACTIVITY_EXTERNAL_SESSION_TRANSPORT)]
+    pub async fn external_session_transport(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        request: temporal_workflow::ExternalTransportRequest,
+    ) -> Result<(), ActivityError> {
+        let state = self.state_for(&ctx).await?;
+        external_session::transport(&state, request).await
+    }
+    #[activity(name = ACTIVITY_EXTERNAL_SESSION_PUMP)]
+    pub async fn external_session_pump(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        request: temporal_workflow::ExternalPumpRequest,
+    ) -> Result<temporal_workflow::ExternalPumpResult, ActivityError> {
+        let state = self.state_for(&ctx).await?;
+        external_session::import::pump(&ctx, &state, request).await
+    }
+
+    #[activity(name = ACTIVITY_EXTERNAL_SESSION_POSITION)]
+    pub async fn external_session_position(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        request: temporal_workflow::ExternalPositionRequest,
+    ) -> Result<temporal_workflow::ExternalPumpResult, ActivityError> {
+        let state = self.state_for(&ctx).await?;
+        external_session::import::position(&state, request).await
+    }
+
+    #[activity(name = ACTIVITY_EXTERNAL_SESSION_SEAL)]
+    pub async fn external_session_seal(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        request: temporal_workflow::ExternalSealRequest,
+    ) -> Result<temporal_workflow::ExternalSealResult, ActivityError> {
+        let state = self.state_for(&ctx).await?;
+        external_session::import::seal(&state, request).await
+    }
     #[activity(name = "WorkflowActivities::execute_transcription")]
     pub async fn execute_transcription(
         self: Arc<Self>,
@@ -651,14 +743,15 @@ impl WorkerActivities {
         Result<temporal_workflow::SessionToolsetPreparation, api::AgentApiError>,
         ActivityError,
     > {
-        let state = self.state_for(&ctx).await?;
+        let (universe_id, session_id) = Self::activity_session_identity(&ctx)?;
+        let state = self.state_for_universe(universe_id).await?;
         let service = preparation_service(&state, &ctx)?;
         if request.validate_configuration
             && let Err(error) = service.validate_configuration(&request.source.config).await
         {
             return preparation_activity_result(Err(error));
         }
-        let mut prepared = service.prepare_toolset(request.source).await;
+        let mut prepared = service.prepare_toolset(&session_id, request.source).await;
         if let (Ok(prepared), Some(model), Some(discovery)) = (
             prepared.as_mut(),
             request.input_capacity_model.as_ref(),
@@ -799,14 +892,14 @@ impl WorkerActivities {
         subagents::resolve(state.subagents(), request).await
     }
 
-    #[activity(name = ACTIVITY_SUBAGENT_CLOSE)]
-    pub async fn subagent_close(
+    #[activity(name = ACTIVITY_SUBAGENT_FINISH_ASSIGNMENT)]
+    pub async fn subagent_finish_assignment(
         self: Arc<Self>,
         ctx: ActivityContext,
-        request: temporal_workflow::SubagentCloseActivityRequest,
+        request: temporal_workflow::SubagentFinishAssignmentRequest,
     ) -> Result<(), ActivityError> {
         let state = self.state_for_request(&ctx, request.universe_id).await?;
-        subagents::close(state.subagents(), request).await
+        subagents::finish_assignment(state.subagents(), request).await
     }
 
     #[activity(name = ACTIVITY_SUBAGENT_LIVENESS)]

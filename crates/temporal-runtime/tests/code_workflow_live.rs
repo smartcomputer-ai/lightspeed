@@ -501,12 +501,13 @@ where
             tokio::pin!(worker_run);
             let body = Box::pin(async {
                 api.start_session(api::SessionStartParams {
+                    engine: None,
                     session_id: Some(session_id.to_string()), display_name: None, access: None,
                     metadata: Default::default(), profile: None, delete_after_close_ms: None,
                     config: Some(api::SessionConfig { features: Some(api::FeaturesConfig {
                         code_mode: Some(feature), timers: Some(api::TimersFeature { version: api::CURRENT_FEATURE_VERSION }),
                         ..Default::default()
-                    }), ..Default::default() }),
+                    }), ..Default::default() }.into()),
                     integration: None,
                 }).await?;
                 let run = start_text_run(&api, &session_id, "compose the granted tools using JavaScript").await?;

@@ -10,6 +10,9 @@ mod process_group;
 mod redaction;
 pub mod registration;
 pub mod server;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod servers;
+mod state_db;
 pub mod upgrade;
 #[cfg(windows)]
 mod windows_security;
@@ -74,9 +77,14 @@ struct RuntimeInner {
     filesystem: LocalFileSystem,
     processes: ProcessManager,
     jobs: JobManager,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    servers: Option<servers::ServerManager>,
     next_connection_id: AtomicU64,
-    activity: ActivityClock,
+    activity: Arc<ActivityClock>,
     shutdown: CancellationToken,
+    /// Declared last, so the claim on the state directory outlives the
+    /// managers' connections.
+    _state_owner: state_db::StateOwner,
 }
 
 /// Monotonic record of the last data-plane activity. Deliberately not a
@@ -129,9 +137,11 @@ impl DaemonRuntime {
     pub fn new(mut config: DaemonConfig) -> anyhow::Result<Self> {
         install_crypto_provider();
         config.state_dir = config::prepare_state_dir(&config.state_dir)?;
+        let state_owner = state_db::acquire(&config.state_dir)?;
         let default_cwd = environment_path(&config.cwd).context("cwd")?;
         let home_directory = home_directory(&config);
         let instance_id = mint_instance_id()?;
+        let activity = Arc::new(ActivityClock::new());
         let capabilities = data_capabilities(&config);
         let limits = data_limits();
         // File operations reach whatever the filesystem root holds, and
@@ -147,6 +157,40 @@ impl DaemonRuntime {
         let confinement = Arc::new(
             Confinement::protecting(config.fs_root.clone(), config.state_dir.clone(), protected)
                 .map_err(|error| anyhow::anyhow!("filesystem confinement: {error}"))?,
+        );
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let (servers, capabilities, limits) = {
+            let mut capabilities = capabilities;
+            let mut limits = limits;
+            let manager = match config::servers::ServerSettings::load(&config.state_dir)? {
+                Some(settings) => {
+                    let manager = servers::ServerManager::new(servers::ServerConfig {
+                        definitions: settings.definitions,
+                        cwd: config.cwd.clone(),
+                        state_dir: config.state_dir.clone(),
+                        confinement: confinement.clone(),
+                        scrubbed_env: config.scrubbed_env.clone(),
+                        instance_id: instance_id.clone(),
+                        limits: settings.limits.clone(),
+                        max_wait_ms: limits.max_wait_ms,
+                        activity: activity.clone(),
+                    })
+                    .context("server manager")?;
+                    capabilities.server = Some(settings.capabilities);
+                    limits.server = Some(settings.limits);
+                    Some(manager)
+                }
+                None => None,
+            };
+            (manager, capabilities, limits)
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        anyhow::ensure!(
+            !config
+                .state_dir
+                .join(config::servers::FILE_NAME)
+                .try_exists()?,
+            "configured server supervision requires Linux or macOS"
         );
         let filesystem = LocalFileSystem::new(FilesystemConfig {
             confinement: confinement.clone(),
@@ -190,9 +234,12 @@ impl DaemonRuntime {
                 filesystem,
                 processes,
                 jobs,
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                servers,
                 next_connection_id: AtomicU64::new(1),
-                activity: ActivityClock::new(),
+                activity,
                 shutdown: CancellationToken::new(),
+                _state_owner: state_owner,
             }),
         })
     }
@@ -212,9 +259,19 @@ impl DaemonRuntime {
     pub async fn idle_report(&self) -> GetIdleResponse {
         let running_process_count = self.inner.processes.running_count().await;
         let running_job_count = self.inner.jobs.running_count().await;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let running_server_count = self
+            .inner
+            .servers
+            .as_ref()
+            .map_or(0, servers::ServerManager::running_count);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let running_server_count = 0;
         let leftover_process_group_count = self.inner.processes.leftover_group_count();
-        let working =
-            running_process_count > 0 || running_job_count > 0 || leftover_process_group_count > 0;
+        let working = running_process_count > 0
+            || running_job_count > 0
+            || running_server_count > 0
+            || leftover_process_group_count > 0;
         if working {
             self.inner.activity.touch();
         }
@@ -227,6 +284,7 @@ impl DaemonRuntime {
             idle_for_ms,
             running_process_count,
             running_job_count,
+            running_server_count,
             leftover_process_group_count,
         }
     }
@@ -307,6 +365,24 @@ impl DaemonRuntime {
     pub fn jobs(&self) -> &JobManager {
         &self.inner.jobs
     }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn servers(&self) -> Result<&servers::ServerManager, ProtocolError> {
+        self.inner.servers.as_ref().ok_or_else(|| {
+            ProtocolError::capability_unavailable(
+                Capability::Server,
+                "no server catalog is configured",
+            )
+        })
+    }
+
+    /// Stop every supervised server gracefully before the daemon exits.
+    pub(crate) async fn shutdown_servers(&self) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(manager) = &self.inner.servers {
+            manager.shutdown_and_wait().await;
+        }
+    }
 }
 
 /// Unix portable-pty and the native Windows ConPTY backend.
@@ -341,6 +417,7 @@ fn data_capabilities(config: &DaemonConfig) -> DataCapabilities {
             termination,
         }),
         job: Some(JobCapabilities { tree, termination }),
+        server: None,
     }
 }
 
@@ -355,6 +432,7 @@ pub fn data_limits() -> DataLimits {
     DataLimits {
         max_concurrent_requests: 32,
         max_wait_ms: 1_800_000,
+        server: None,
         process: ProcessLimits {
             max_read_bytes: 4 * MIB,
             max_retained_output_bytes: MIB,
@@ -418,6 +496,7 @@ fn capability_name(capability: Capability) -> &'static str {
         Capability::Process => "the process family",
         Capability::ProcessPty => "process PTYs",
         Capability::Job => "the job family",
+        Capability::Server => "the server family",
         Capability::Power => "power control",
         Capability::Ingress => "ingress",
     }

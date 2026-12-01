@@ -25,6 +25,13 @@ const ENVIRONMENT_TOOL_NAMES = new Set(Object.values(ENVIRONMENT_TOOLS).flat());
 /// tool failures. The run's own failure outcome is independent of this rule.
 export function isEmphasizedToolFailure(call: TranscriptToolCall): boolean {
   if (!isFailedToolCall(call)) return false;
+  if (call.external) {
+    // External titles are free-form. Use the harness's projected operation
+    // for file and shell failures, even when a command has a custom title.
+    const display = call.display;
+    return !(display?.group === "execute" || display?.group === "edit"
+      || (display?.group === "explore" && display.verb !== "Fetch"));
+  }
   return call.toolId
     ? !ENVIRONMENT_TOOL_IDS.has(call.toolId)
     : !ENVIRONMENT_TOOL_NAMES.has(call.toolName);

@@ -44,7 +44,7 @@ Requires Accept: text/event-stream. Emits list rows after a short batching windo
 - Access: `{"action":"read","kind":"universe"}`
 - Group: `none`
 - Role: `viewer`
-- Events: named SSE events with params-only JSON data; `watch/end` ends the stream. Reconnect and refetch; no replay cursor is promised.
+- Events: named SSE events with params-only JSON data; `watch/end` ends the stream.
 
 ### `vfs/workspaces/files/read`
 
@@ -66,13 +66,13 @@ Reads bytes at a path in the current workspace head.
 
 **Start a session**
 
-Creates a session, unshared unless access says universe, with optional config, profile and immutable integration. Explicit values override profile metadata and retention; the default environment attachment becomes active. Retrying an id returns it and restarts a stopped execution from its log, unless integrated. Failed setup closes a server-allocated id.
+Defaults to Lightspeed. Set engine to use an advertised agent. Sessions start unshared by default. For Lightspeed, explicit metadata and retention override profile values, and the default environment becomes active. Retrying an ID returns the session and restarts it if stopped and without an integration. Failed Lightspeed setup closes a server-allocated ID.
 
 - HTTP: `POST /api/v1/universes/{universe}/sessions`
 - Success: `200`
 - Transfer: `json`
 - Query: none
-- Request body: JSON object: `access`, `config`, `deleteAfterCloseMs`, `displayName`, `integration`, `metadata`, `profile`, `sessionId`
+- Request body: JSON object: `access`, `config`, `deleteAfterCloseMs`, `displayName`, `engine`, `integration`, `metadata`, `profile`, `sessionId`
 - Access: `{"action":"createSession","kind":"universe"}`
 - Group: `session`
 - Role: `contributor`
@@ -108,11 +108,27 @@ Returns a cursor-paginated summary list ordered by most recent update, optionall
 - Group: `session`
 - Role: `viewer`
 
+### `session/config/options`
+
+**Discover external session settings**
+
+Returns the harness's current settings and this session's saved overrides. May wake the selected external agent. Requires an open external session.
+
+- HTTP: `POST /api/v1/universes/{universe}/sessions/{sessionId}/config/options`
+- Success: `200`
+- Transfer: `json`
+- Query: none
+- Path input fields: `sessionId` → `sessionId`
+- Request body: empty JSON object or no body
+- Access: `{"action":"configureSession","kind":"universe"}`
+- Group: `session`
+- Role: `operator`
+
 ### `session/config/put`
 
 **Replace session configuration**
 
-Replaces the complete sparse config while the session is idle. Use the current config revision for safe read-modify-write; omitted features are revoked, an omitted model preserves the current model, and an identical document is a no-op. A newly attached MCP server must be usable; a held one that has gone away only drops out of later runs.
+Replaces the idle session's config. Pass expectedConfigRevision to guard edits. Identical writes preserve the revision. For a Lightspeed session, omitting the model keeps the current model. Any omitted features are revoked, and new MCP attachments must be usable. Removing an external option releases its override. The agent may keep its current value.
 
 - HTTP: `PUT /api/v1/universes/{universe}/sessions/{sessionId}/config`
 - Success: `200`
@@ -235,6 +251,23 @@ Moves an unshared root session to universe visibility, one way; its delegated ch
 - Access: `{"action":"shareSession","kind":"universe"}`
 - Group: `session`
 - Role: `contributor`
+
+### `session/events/follow`
+
+**Follow one session transcript**
+
+Requires Accept: text/event-stream. Apply durable events and then draft changes before rendering. A frame that commits an item removes its draft. On disconnect, reconnect after the last applied sequence and rebuild drafts from the new stream. Streams rotate after 15 minutes.
+
+- HTTP: `GET /api/v1/universes/{universe}/sessions/{sessionId}/follow`
+- Success: `200`
+- Transfer: `sse`
+- Query: `after`
+- Path input fields: `sessionId` → `sessionId`
+- Request body: none
+- Access: `{"action":"read","kind":"universe"}`
+- Group: `session`
+- Role: `viewer`
+- Events: named SSE events with params-only JSON data; `session/follow/end` ends the stream.
 
 ### `session/events/read`
 
@@ -380,18 +413,18 @@ Requests cancellation of the named queued or active run and returns its summary;
 - Group: `session`
 - Role: `contributor`
 
-### `session/runs/approvals/decide`
+### `session/interactions/respond`
 
-**Decide pending run approvals**
+**Respond to session interactions**
 
-Approves or rejects pending MCP tool calls on the named active run. Valid decisions apply independently; the run resumes only after every pending approval has a decision. A decision whose wait runs out reports status pending and can still apply.
+Accepts or declines open approvals and questions, with values for a question's fields. Responses apply independently; the first valid one settles an interaction. An accepted non-blocking answer steers the active run or starts one, named by deliveredTo. A response whose wait runs out reports pending and can still apply.
 
-- HTTP: `POST /api/v1/universes/{universe}/sessions/{sessionId}/runs/{runId}/approvals/decide`
+- HTTP: `POST /api/v1/universes/{universe}/sessions/{sessionId}/interactions/respond`
 - Success: `200`
 - Transfer: `json`
 - Query: none
-- Path input fields: `sessionId` → `sessionId`, `runId` → `runId`
-- Request body: JSON object: `decisions`
+- Path input fields: `sessionId` → `sessionId`
+- Request body: JSON object: `responses`
 - Access: `{"action":"controlSession","kind":"universe"}`
 - Group: `session`
 - Role: `contributor`
@@ -400,7 +433,7 @@ Approves or rejects pending MCP tool calls on the named active run. Valid decisi
 
 **Steer the active run**
 
-Injects input into the named active run; the model sees it at the next turn boundary without interrupting the in-flight turn. A parked run holds it without waking. Rejected for queued, cancelling, or finished runs. Supply submissionId so a retry lands once; a wait that runs out fails with operationPending and the steering can still land.
+A Lightspeed run receives steering at its next turn boundary. A parked run holds the instruction until it resumes. An external agent that supports steering can receive text during its active prompt. Queued, cancelling, and finished runs reject steering. Retry with the same submissionId. On operationPending, the instruction may still arrive.
 
 - HTTP: `POST /api/v1/universes/{universe}/sessions/{sessionId}/runs/{runId}/steer`
 - Success: `200`
@@ -554,6 +587,22 @@ Returns one environment: its source, lifecycle state, derived display status, st
 - Access: `{"action":"read","kind":"universe"}`
 - Group: `environments`
 - Role: `viewer`
+
+### `environments/agents/list`
+
+**List environment agents**
+
+Reads the configured agents advertised by the live environment daemon. An environment without configured agents returns an empty list. A powered-down environment can wake on this handshake.
+
+- HTTP: `GET /api/v1/universes/{universe}/environments/{environmentId}/agents`
+- Success: `200`
+- Transfer: `json`
+- Query: none
+- Path input fields: `environmentId` → `environmentId`
+- Request body: none
+- Access: `{"action":"useResource","kind":"universe"}`
+- Group: `environments`
+- Role: `contributor`
 
 ### `environments/update`
 

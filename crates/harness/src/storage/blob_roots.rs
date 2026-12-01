@@ -32,6 +32,12 @@ pub fn event_blob_roots(event: &StoredEvent) -> Result<BTreeSet<BlobRef>, Sessio
     let rejected = |error: String| SessionStoreError::DataRejected {
         message: format!("session event {}: {error}", event.kind),
     };
+    if event.kind.starts_with(crate::external::kind::PREFIX) {
+        let decoded = crate::external::ExternalCodec
+            .decode_event(event)
+            .map_err(|error| rejected(error.to_string()))?;
+        return typed_blob_refs(&decoded).map_err(rejected);
+    }
     let decoded = CoreAgentCodec
         .decode_event(event)
         .map_err(|error| rejected(error.to_string()))?;
@@ -60,7 +66,13 @@ pub(super) fn check_typed_walk_sees_every_ref(
         let free_text = FREE_TEXT_PATHS
             .iter()
             .any(|free_text| path.ends_with(free_text));
-        if !free_text && !typed.contains(&blob_ref) {
+        // External textual fields (including harness-supplied IDs or diagnostic
+        // messages) are opaque. Accepted input uses the same typed source as core.
+        let external_text = event.kind.starts_with(crate::external::kind::PREFIX)
+            && path
+                .first()
+                .is_some_and(|key| !matches!(*key, "source" | "output_ref"));
+        if !free_text && !external_text && !typed.contains(&blob_ref) {
             missed.push(format!("{} = {blob_ref}", path.join(".")));
         }
     });

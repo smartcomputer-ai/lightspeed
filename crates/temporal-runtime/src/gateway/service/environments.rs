@@ -57,6 +57,36 @@ impl GatewayAgentApi {
     }
 }
 
+pub(super) fn advertised_agents(
+    capability: Option<environment_protocol::data::server::ServerCapabilities>,
+) -> EnvironmentAgentListResponse {
+    // The environment's agents are its `acp` servers. Its MCP servers are
+    // not agents: a session offers them through its MCP configuration.
+    let mut agents = Vec::new();
+    let mut mcp_servers = Vec::new();
+    for server in capability
+        .into_iter()
+        .flat_map(|capability| capability.servers)
+    {
+        match server.driver.as_str() {
+            crate::environments::ACP_DRIVER => agents.push(EnvironmentAgentView {
+                agent_id: server.name.into_string(),
+                display_name: server.display_name.into_string(),
+                driver: server.driver.into_string(),
+            }),
+            "mcp" => mcp_servers.push(api::EnvironmentMcpServerView {
+                name: server.name.into_string(),
+                display_name: server.display_name.into_string(),
+            }),
+            _ => {}
+        }
+    }
+    EnvironmentAgentListResponse {
+        agents,
+        mcp_servers,
+    }
+}
+
 /// One API mapping for resolver failures everywhere the gateway resolves an
 /// environment on a caller's behalf. `NotReady` and `Unreachable` are typed
 /// `environmentNotReady` so a wait is distinguishable from rejection: the
@@ -103,6 +133,39 @@ mod tests {
 
     use super::map_environment_resolve_error;
     use crate::environments::resolver::EnvironmentResolveError;
+
+    #[test]
+    fn disabled_agent_capability_is_an_empty_catalog() {
+        let nothing = super::advertised_agents(None);
+        assert!(nothing.agents.is_empty() && nothing.mcp_servers.is_empty());
+    }
+
+    #[test]
+    fn servers_are_listed_as_agents_or_mcp_servers_by_their_driver() {
+        let capability = serde_json::from_value(serde_json::json!({
+            "servers": [
+                {"driver": "acp", "name": "codex", "displayName": "Codex"},
+                {"driver": "mcp", "name": "browser", "displayName": "Browser"},
+                // The same name under another driver is another server.
+                {"driver": "mcp", "name": "codex", "displayName": "codex"},
+                {"driver": "other", "name": "unknown", "displayName": "Unknown"},
+            ],
+            "tree": "posixProcessGroup",
+            "termination": "gracefulThenKill",
+        }))
+        .expect("server capabilities");
+        let listed = super::advertised_agents(Some(capability));
+        assert_eq!(
+            serde_json::to_value(listed).unwrap(),
+            serde_json::json!({
+                "agents": [{"agentId": "codex", "displayName": "Codex", "driver": "acp"}],
+                "mcpServers": [
+                    {"name": "browser", "displayName": "Browser"},
+                    {"name": "codex", "displayName": "codex"},
+                ],
+            })
+        );
+    }
 
     #[test]
     fn an_unreachable_environment_is_not_ready_and_a_failed_one_is_rejected() {

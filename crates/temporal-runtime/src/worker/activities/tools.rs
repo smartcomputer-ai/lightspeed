@@ -83,8 +83,11 @@ pub(super) async fn prepare_code_tool_scope(
     };
     for tool in resolved {
         if let tools::callable::ResolvedToolKind::RemoteMcp(spec) = &tool.kind {
+            // A script cannot call the MCP servers of an environment: their
+            // tools are listed for a session, which a code scope does not name.
             if spec.execution == harness::RemoteMcpExecution::Runtime
                 && spec.exposure == harness::RemoteMcpExposure::Inject
+                && spec.environment.is_none()
             {
                 let executor = deps.runtime_mcp.as_ref().ok_or_else(|| {
                     activity_error(anyhow::anyhow!("runtime MCP inventory is unavailable"))
@@ -127,7 +130,7 @@ enum RuntimeMcpCallOutcome {
     /// The call must receive a single-use run-owned decision before the
     /// worker performs any MCP wire I/O.
     NeedsApproval {
-        subject: harness::ApprovalSubject,
+        subject: harness::InteractionSubject,
     },
 }
 
@@ -310,10 +313,10 @@ async fn store_runtime_mcp_result(
 
 /// Execute one call of an admitted tool batch under its class operation
 /// deadline. Tool-level failures and an elapsed operation deadline return an
-/// ordinary terminal failed result; only blob-store failures fail the
-/// activity. A call whose active environment is still provisioning does not
-/// run and reports `EnvironmentNotReady` so the workflow can wait outside
-/// this deadline.
+/// ordinary terminal failed result. Explicitly transient errors on retry-safe
+/// calls and unacknowledged agent messages can retry the same activity.
+/// A provisioning environment reports `EnvironmentNotReady` so the workflow
+/// can wait outside this deadline.
 pub(super) async fn invoke_call(
     deps: &ToolActivityDeps,
     request: crate::worker::ToolInvokeCallActivityRequest,
@@ -353,6 +356,22 @@ pub(super) async fn invoke_call(
         }
         Ok(Ok(ToolCallExecution::EnvironmentNotReady { environment_id, .. })) => {
             Ok(ToolInvokeCallActivityResult::EnvironmentNotReady { environment_id })
+        }
+        Ok(Err(error @ harness::CoreAgentIoError::Retryable { .. }))
+            if request.execution.retry_safe =>
+        {
+            Err(activity_error(error))
+        }
+        // After sending a message a timeout can mean its acknowledgement was lost.
+        // The recipient deduplicates retries by the original tool invocation.
+        Err(elapsed)
+            if request
+                .call
+                .tool_id
+                .as_ref()
+                .is_some_and(|id| id.as_str() == ::tools::agent_message::AGENT_MESSAGE_TOOL_ID) =>
+        {
+            Err(activity_error(elapsed))
         }
         Ok(Err(error)) => {
             super::common::failed_tool_call_result(deps.blobs.as_ref(), &request, error.to_string())
@@ -627,6 +646,7 @@ mod tests {
     enum RuntimeScript {
         Complete,
         Fail,
+        Retryable,
     }
 
     /// Tool runtime double: records every batch it receives and completes or
@@ -648,6 +668,10 @@ mod tests {
                 .expect("recording lock")
                 .push(request.clone());
             match self.script {
+                RuntimeScript::Retryable => Err(CoreAgentIoError::Retryable {
+                    message: "acknowledgement pending".into(),
+                    retry_after: None,
+                }),
                 RuntimeScript::Fail => Err(CoreAgentIoError::Failed {
                     message: "scripted runtime failure".to_owned(),
                 }),
@@ -721,6 +745,7 @@ mod tests {
             promise_control: None,
             remote_mcp: Some(RemoteMcpCallRuntime::Injected {
                 target: RemoteMcpCallTarget {
+                    environment: None,
                     server_id: "echo".to_owned(),
                     record_revision: 1,
                     server_label: "echo".to_owned(),
@@ -892,6 +917,7 @@ mod tests {
                     execution: Default::default(),
                     parallelism: harness::ToolParallelism::ParallelSafe,
                     kind: harness::ToolKind::RemoteMcp(harness::RemoteMcpToolSpec {
+                        environment: None,
                         server_id: "echo".into(),
                         server_label: "echo".into(),
                         record_revision: 1,
@@ -1051,17 +1077,23 @@ mod tests {
         let blobs: Arc<dyn BlobStore> = Arc::new(InMemoryBlobStore::new());
         let (deps, _) = deps(RuntimeScript::Complete, blobs, None);
         let request = temporal_workflow::CodeToolPrepareScopeActivityRequest {
-            tools: ["env.read_file", "web.search", "mcp.find_tools", "mcp.call"]
-                .into_iter()
-                .map(|id| {
-                    tools::definitions::register(
-                        id,
-                        Default::default(),
-                        harness::ToolParallelism::ParallelSafe,
-                        Default::default(),
-                    )
-                })
-                .collect(),
+            tools: [
+                "env.read_file",
+                ::tools::agent_message::AGENT_MESSAGE_TOOL_ID,
+                "web.search",
+                "mcp.find_tools",
+                "mcp.call",
+            ]
+            .into_iter()
+            .map(|id| {
+                tools::definitions::register(
+                    id,
+                    Default::default(),
+                    harness::ToolParallelism::ParallelSafe,
+                    Default::default(),
+                )
+            })
+            .collect(),
             model: harness::ModelSelection {
                 api_kind: harness::ProviderApiKind::AnthropicMessages,
                 provider_id: "anthropic".to_owned(),
@@ -1082,7 +1114,12 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            std::collections::BTreeSet::from(["Read", "mcp_find_tools", "mcp_call"])
+            std::collections::BTreeSet::from([
+                "Read",
+                "agent_message",
+                "mcp_find_tools",
+                "mcp_call"
+            ])
         );
     }
 
@@ -1166,6 +1203,33 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn only_retry_safe_calls_retry_a_transient_delivery_error() {
+        let blobs = Arc::new(InMemoryBlobStore::new());
+        let (deps, _) = deps(RuntimeScript::Retryable, blobs, None);
+        for retry_safe in [true, false] {
+            let request = batch(vec![runtime_call("call_msg", "agent_message")])
+                .request
+                .call_request(
+                    0,
+                    ToolExecutionSpec::new(ToolExecutionClass::RemoteInteractive, retry_safe),
+                )
+                .unwrap();
+            let result = invoke_call(
+                &deps,
+                crate::worker::ToolInvokeCallActivityRequest { request },
+            )
+            .await;
+            if retry_safe {
+                assert!(result.is_err());
+            } else {
+                assert!(
+                    matches!(result, Ok(ToolInvokeCallActivityResult::Completed { result }) if result.status == ToolCallStatus::Failed)
+                );
+            }
+        }
+    }
+
     async fn invoke_runtime_call(
         deps: &ToolActivityDeps,
         blobs: &dyn BlobStore,
@@ -1201,11 +1265,14 @@ mod tests {
         let ToolInvokeCallActivityResult::NeedsApproval { subject } = outcome else {
             panic!("expected an approval outcome, got {outcome:?}");
         };
-        let harness::ApprovalSubject::McpToolCall {
+        let harness::InteractionSubject::McpToolCall {
             server_id,
             tool_name,
             ..
-        } = subject;
+        } = subject
+        else {
+            panic!("expected an MCP tool call subject");
+        };
         assert_eq!(server_id, "echo");
         assert_eq!(tool_name, ECHO_REMOTE);
         assert!(received_call_ids(&tools).is_empty());

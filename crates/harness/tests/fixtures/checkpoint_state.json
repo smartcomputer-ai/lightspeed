@@ -1,5 +1,5 @@
 {
-  "format_version": 2,
+  "format_version": 3,
   "state": {
     "code_tools": {
       "scopes": {
@@ -356,8 +356,8 @@
           "preview": "entry",
           "provenance_ref": "sha256:96d815328a42cb4ef89d5e0b7a1df6be43b484832c83a7b4596d8402c7c0b12b",
           "source": {
-            "approval_decision": {
-              "approval_id": "approval_1",
+            "interaction_response": {
+              "interaction_id": "interaction_1",
               "run_id": 9
             }
           },
@@ -386,13 +386,81 @@
       "active_environment_id": "env"
     },
     "id_cursors": {
-      "last_approval_id": 4,
       "last_context_entry_id": 8,
+      "last_interaction_id": 5,
       "last_promise_id": 2,
       "last_run_id": 10,
       "last_steering_id": 2,
       "last_tool_batch_id": 7,
       "last_turn_id": 16
+    },
+    "interactions": {
+      "interaction_5": {
+        "request": {
+          "continuation": {
+            "kind": "input"
+          },
+          "fields": [
+            {
+              "description": "pattern description",
+              "id": "pattern",
+              "input": {
+                "allow_other": true,
+                "multiple": true,
+                "options": [
+                  {
+                    "label": "Glider",
+                    "value": "glider"
+                  }
+                ],
+                "type": "choice"
+              },
+              "required": true,
+              "title": "pattern title"
+            },
+            {
+              "description": "note description",
+              "id": "note",
+              "input": {
+                "max_length": 200,
+                "type": "text"
+              },
+              "required": true,
+              "title": "note title"
+            },
+            {
+              "description": "steps description",
+              "id": "steps",
+              "input": {
+                "integer": true,
+                "maximum": 100,
+                "minimum": 1,
+                "type": "number"
+              },
+              "required": true,
+              "title": "steps title"
+            },
+            {
+              "description": "wrap description",
+              "id": "wrap",
+              "input": {
+                "type": "boolean"
+              },
+              "required": true,
+              "title": "wrap title"
+            }
+          ],
+          "interaction_id": "interaction_5",
+          "kind": "input",
+          "run_id": 9,
+          "subject": {
+            "kind": "question",
+            "message": "Which pattern?"
+          }
+        },
+        "requested_at_ms": 1200,
+        "status": "open"
+      }
     },
     "lifecycle": {
       "config": {
@@ -460,6 +528,7 @@
                 "profile_id": "researcher"
               }
             ],
+            "allow_environment_agents": true,
             "max_concurrent": 3,
             "max_depth": 2,
             "run_timeout_ms": 60000,
@@ -585,105 +654,6 @@
         "accepted_at_ms": 1000,
         "active_tool_batch_id": 7,
         "active_turn_id": 16,
-        "approvals": {
-          "approval_1": {
-            "decided_by": {
-              "kind": "local"
-            },
-            "note": "looks fine",
-            "request": {
-              "approval_id": "approval_1",
-              "continuation": {
-                "kind": "provider_mcp",
-                "provider_request_id": "mcpr_1"
-              },
-              "run_id": 9,
-              "subject": {
-                "arguments_ref": "sha256:728d66eef4defaf3c16f23093f0c92a914e3e42da490882ef2096a281fb46260",
-                "kind": "mcp_tool_call",
-                "server_id": "server",
-                "server_label": "Server",
-                "tool_name": "search"
-              }
-            },
-            "requested_at_ms": 1000,
-            "status": "approved"
-          },
-          "approval_2": {
-            "decided_by": {
-              "id": "actor",
-              "kind": "actor"
-            },
-            "note": "looks fine",
-            "request": {
-              "approval_id": "approval_2",
-              "continuation": {
-                "batch_id": 7,
-                "call_id": "call_pending",
-                "kind": "runtime_mcp"
-              },
-              "run_id": 9,
-              "subject": {
-                "arguments_ref": "sha256:728d66eef4defaf3c16f23093f0c92a914e3e42da490882ef2096a281fb46260",
-                "kind": "mcp_tool_call",
-                "server_id": "server",
-                "server_label": "Server",
-                "tool_name": "search"
-              }
-            },
-            "requested_at_ms": 1000,
-            "status": "approved"
-          },
-          "approval_3": {
-            "decided_by": {
-              "kind": "token",
-              "name": "ci-bot"
-            },
-            "note": "looks fine",
-            "request": {
-              "approval_id": "approval_3",
-              "continuation": {
-                "kind": "provider_mcp",
-                "provider_request_id": "mcpr_1"
-              },
-              "run_id": 9,
-              "subject": {
-                "arguments_ref": "sha256:728d66eef4defaf3c16f23093f0c92a914e3e42da490882ef2096a281fb46260",
-                "kind": "mcp_tool_call",
-                "server_id": "server",
-                "server_label": "Server",
-                "tool_name": "search"
-              }
-            },
-            "requested_at_ms": 1000,
-            "status": "approved"
-          },
-          "approval_4": {
-            "decided_by": {
-              "cause": "closed",
-              "component": "reaper",
-              "kind": "internal"
-            },
-            "note": "looks fine",
-            "request": {
-              "approval_id": "approval_4",
-              "continuation": {
-                "kind": "provider_mcp",
-                "provider_request_id": "mcpr_1"
-              },
-              "run_id": 9,
-              "subject": {
-                "arguments_ref": "sha256:728d66eef4defaf3c16f23093f0c92a914e3e42da490882ef2096a281fb46260",
-                "kind": "mcp_tool_call",
-                "server_id": "server",
-                "server_label": "Server",
-                "tool_name": "search"
-              }
-            },
-            "requested_at_ms": 1000,
-            "status": "approved"
-          }
-        },
         "completed_tool_batches": {
           "6": {
             "batch_id": 6,
@@ -772,6 +742,109 @@
           1
         ],
         "input_limit_tokens": 200000,
+        "interactions": {
+          "interaction_1": {
+            "note": "looks fine",
+            "request": {
+              "continuation": {
+                "kind": "provider_mcp",
+                "provider_request_id": "mcpr_1"
+              },
+              "interaction_id": "interaction_1",
+              "kind": "approval",
+              "run_id": 9,
+              "subject": {
+                "arguments_ref": "sha256:728d66eef4defaf3c16f23093f0c92a914e3e42da490882ef2096a281fb46260",
+                "kind": "mcp_tool_call",
+                "server_id": "server",
+                "server_label": "Server",
+                "tool_name": "search"
+              }
+            },
+            "requested_at_ms": 1000,
+            "responded_by": {
+              "kind": "local"
+            },
+            "status": "accepted"
+          },
+          "interaction_2": {
+            "note": "looks fine",
+            "request": {
+              "continuation": {
+                "batch_id": 7,
+                "call_id": "call_pending",
+                "kind": "runtime_mcp"
+              },
+              "interaction_id": "interaction_2",
+              "kind": "approval",
+              "run_id": 9,
+              "subject": {
+                "arguments_ref": "sha256:728d66eef4defaf3c16f23093f0c92a914e3e42da490882ef2096a281fb46260",
+                "kind": "mcp_tool_call",
+                "server_id": "server",
+                "server_label": "Server",
+                "tool_name": "search"
+              }
+            },
+            "requested_at_ms": 1000,
+            "responded_by": {
+              "id": "actor",
+              "kind": "actor"
+            },
+            "status": "accepted"
+          },
+          "interaction_3": {
+            "note": "looks fine",
+            "request": {
+              "continuation": {
+                "kind": "provider_mcp",
+                "provider_request_id": "mcpr_1"
+              },
+              "interaction_id": "interaction_3",
+              "kind": "approval",
+              "run_id": 9,
+              "subject": {
+                "arguments_ref": "sha256:728d66eef4defaf3c16f23093f0c92a914e3e42da490882ef2096a281fb46260",
+                "kind": "mcp_tool_call",
+                "server_id": "server",
+                "server_label": "Server",
+                "tool_name": "search"
+              }
+            },
+            "requested_at_ms": 1000,
+            "responded_by": {
+              "kind": "token",
+              "name": "ci-bot"
+            },
+            "status": "accepted"
+          },
+          "interaction_4": {
+            "note": "looks fine",
+            "request": {
+              "continuation": {
+                "kind": "provider_mcp",
+                "provider_request_id": "mcpr_1"
+              },
+              "interaction_id": "interaction_4",
+              "kind": "approval",
+              "run_id": 9,
+              "subject": {
+                "arguments_ref": "sha256:728d66eef4defaf3c16f23093f0c92a914e3e42da490882ef2096a281fb46260",
+                "kind": "mcp_tool_call",
+                "server_id": "server",
+                "server_label": "Server",
+                "tool_name": "search"
+              }
+            },
+            "requested_at_ms": 1000,
+            "responded_by": {
+              "cause": "closed",
+              "component": "reaper",
+              "kind": "internal"
+            },
+            "status": "accepted"
+          }
+        },
         "notify_on_terminal": [
           {
             "holder_workflow_id": "holder",

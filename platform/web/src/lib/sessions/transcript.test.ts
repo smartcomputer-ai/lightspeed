@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { SessionEvent, SessionItem } from "@/api";
+import type { ToolItemStatus } from "@lightspeed-ai/sdk";
 import {
   applyEvents,
   emptyTranscript,
@@ -43,6 +44,154 @@ const event = <T extends EventKind["type"]>(
   } as unknown as Extract<EventKind, { type: T }>,
 });
 
+/// An external agent's entry in the shape the projection commits it.
+const agentEntry = (
+  id: string,
+  kind: SessionItem["kind"],
+  extra: Omit<Partial<SessionItem>, "id" | "kind"> = {},
+  runId = "run-1",
+): SessionItem => ({
+  id, kind, content: { blobRef: `sha256:${id}`, mime: "text/plain", providerKind: null },
+  source: { type: "externalAgent", runId }, ...extra,
+});
+const committed = (seq: number, entries: SessionItem[], runId = "run-1"): SessionEvent => ({
+  ...event(seq, { type: "externalEntriesCommitted", entries }), joins: { runId },
+});
+const toolStep = (status: ToolItemStatus, durationMs?: number) => ({
+  summary: { group: "explore" as const, verb: "Read", target: "README.md" },
+  toolName: "Read file", status, isError: status === "failed", ...(durationMs !== undefined ? { durationMs } : {}),
+});
+
+it("shows an external agent note delivery warning once without adding a message for ordinary dispatch", () => {
+  const warning = "One agent note is waiting for a prompt with more room.";
+  const dispatched = (seq: number, agentMessageWarning?: string) => event(seq, {
+    type: "externalAgentDiagnostic", instanceId: "instance-1",
+    diagnostic: { type: "commandDispatched", operationId: "prompt", ...(agentMessageWarning ? { agentMessageWarning } : {}) },
+  });
+  const deferred = dispatched(2, warning);
+  const state = applyEvents(emptyTranscript(), [dispatched(1), deferred, deferred]);
+  expect(state.entries).toEqual([{ kind: "marker", key: "evt-2", text: warning, tone: "muted" }]);
+});
+
+it("marks a lost external conversation and refreshes the session", () => {
+  const state = applyEvents(emptyTranscript(), [event(4, { type: "externalConversationLost", reason: "the environment was reset" })]);
+  expect(state.entries).toMatchObject([{ kind: "marker", tone: "error", text: expect.stringContaining("the environment was reset") }]);
+  expect(state.runRevision).toBe(1);
+});
+
+it("renders committed external steering once in the targeted run when reopening history", () => {
+  const steer = {
+    ...event(2, { type: "runSteeringAccepted", runId: "run-1", steeringId: "s1", input: [] }),
+    joins: { runId: "run-1", submissionId: "submit-1" },
+  };
+  const input = committed(3, [agentEntry("item_3_0", { type: "message", role: "user" }, {
+    text: "Focus on tests", source: { type: "steering", runId: "run-1", steeringId: "s1", inputIndex: 0 },
+  })]);
+  const state = applyEvents(emptyTranscript(), [steer, input, steer, input]);
+  expect(state.steeringBySubmission.get("submit-1")).toBe("s1");
+  expect(state.entries).toMatchObject([{ kind: "message", role: "user", runId: "run-1",
+    text: "Focus on tests", steering: true, steeringId: "s1" }]);
+});
+
+it.each([undefined, 0, 37])("folds external entries with the shared entry and tool paths (duration %s)", (durationMs) => {
+  const longReply = "After ".repeat(1200);
+  const result = applyEvents(emptyTranscript(), [
+    committed(1, [agentEntry("i-1-text", { type: "message", role: "assistant" }, { text: "Before" })]),
+    committed(2, [agentEntry("i-2-text", { type: "reasoningState" }, { text: "Checking" })]),
+    committed(3, [agentEntry("i-3-call", { type: "toolCall", callId: "i-3-call", name: "Read file" }, {
+      text: "{}", display: toolStep("requested"),
+    })]),
+    committed(4, [agentEntry("i-3-result", { type: "toolResult", callId: "i-3-call", isError: false }, {
+      text: "done", display: toolStep("succeeded", durationMs),
+    })]),
+    committed(5, [agentEntry("i-5-text", { type: "message", role: "assistant" }, { text: longReply })]),
+    event(6, { type: "runCompleted", runId: "run-1", output: { blobRef: "sha256:i-5-text", mime: "text/plain", providerKind: null } }),
+  ]);
+  expect(result.entries).toMatchObject([
+    { kind: "message", key: "i-1-text", text: "Before", external: true, runId: "run-1" },
+    { kind: "reasoning", key: "i-2-text", text: "Checking" },
+    { kind: "tool-group", key: "i-3-call", calls: [{
+      callId: "i-3-call", external: true, toolName: "Read file", status: "succeeded", argumentsJson: "{}", output: "done",
+      display: { verb: "Read", target: "README.md" }, ...(durationMs !== undefined ? { durationMs } : {}),
+    }] },
+    { kind: "message", key: "i-5-text", text: longReply },
+    { kind: "run-summary", outputContentRef: "sha256:i-5-text" },
+  ]);
+});
+
+describe("external assistant replies", () => {
+  const runId = "run-1";
+  const assistant = (seq: number, text: string) => committed(seq, [agentEntry(`i-${seq}-text`, { type: "message", role: "assistant" }, { text })]);
+  const output = (seq: number) => ({ blobRef: `sha256:i-${seq}-text`, mime: "text/plain", providerKind: null });
+  const done = event(5, { type: "runCompleted", runId, output: output(4) });
+  const tool = committed(3, [agentEntry("i-3-call", { type: "toolCall", callId: "i-3-call", name: "Read file" }, {
+    display: toolStep("running"),
+  })]);
+  const sections = (window: TranscriptWindow) => sectionsByRun(window.state.entries, window.state.activeRun);
+
+  it("applies each committed entry once across overlapping event pages", () => {
+    const first = assistant(2, "Hello");
+    const state = applyEvents(emptyTranscript(), [first]);
+    const next = applyEvents(state, [first, assistant(3, "again")]);
+    expect(next.entries).toMatchObject([{ key: "i-2-text", text: "Hello" }, { key: "i-3-text", text: "again" }]);
+    expect(state.entries).toHaveLength(1);
+  });
+
+  it("keeps interim messages in activity and selects the recorded output on completion, reload, and history prepend", () => {
+    const start = event(1, { type: "runStarted", runId });
+    const first = assistant(2, "Looking");
+    const last = assistant(4, "Answer from the agent");
+    const window = new TranscriptWindow();
+    window.append([start, first, tool]);
+    expect((sections(window)[0] as RunSection).reply).toBeUndefined();
+    window.append([tool, last, done]);
+    const expected = [{ live: false, work: [{ text: "Looking" }, { kind: "tool-group" }], reply: { text: "Answer from the agent" } }];
+    expect(sections(window)).toMatchObject(expected);
+    const recent = new TranscriptWindow();
+    recent.append([done]);
+    expect((sections(recent)[0] as RunSection).reply).toBeUndefined();
+    recent.prepend([last, done]);
+    expect(sections(recent)).toMatchObject([{ reply: { text: "Answer from the agent" } }]);
+    recent.prepend([start, first, tool, last]);
+    expect(sections(recent)).toMatchObject(expected);
+    const reopened = new TranscriptWindow();
+    reopened.append([start, first, tool, last, done]);
+    expect(sections(reopened)).toEqual(sections(window));
+  });
+
+  const unfinished = { kind: "message", role: "assistant", text: "Working…" };
+  it.each([
+    ["trailing work", [tool, event(5, { type: "runCompleted", runId })], [unfinished, { kind: "tool-group", key: "i-3-call" }]],
+    ["failure", [event(3, { type: "runFailed", runId, kind: "agentInterrupted", message: "Lost process" })], [unfinished]],
+    ["cancellation", [event(3, { type: "runCancelled", runId })], [unfinished]],
+  ] as const)("keeps an unfinished assistant message in activity after %s", (_reason, tail, work) => {
+    const window = new TranscriptWindow();
+    window.append([event(1, { type: "runStarted", runId }), assistant(2, "Working…"), ...tail]);
+    const section = sections(window)[0] as RunSection;
+    expect(section.reply).toBeUndefined();
+    expect(section.work).toMatchObject(work);
+  });
+});
+
+it("shows an external prompt from its committed input and keeps queued prompts out of history", () => {
+  const accepted = event(1, { type: "runAccepted", runId: "run-1", source: { type: "input", entries: [{
+    kind: { type: "message", role: "user" }, preview: "Check the build", content: { blobRef: "sha256:input" },
+  }] } });
+  const input = committed(3, [agentEntry("item_3_0", { type: "message", role: "user" }, {
+    text: "Check the build", content: { blobRef: "sha256:input", mime: "text/plain", providerKind: null },
+    source: { type: "runInput", runId: "run-1", inputIndex: 0 },
+  })]);
+  const window = new TranscriptWindow();
+  window.append([event(2, { type: "runStarted", runId: "run-1" }), input]);
+  window.prepend([accepted]);
+  expect(window.state.entries).toEqual([expect.objectContaining({
+    kind: "message", role: "user", runId: "run-1", text: "Check the build",
+  })]);
+  const queued = new TranscriptWindow();
+  queued.append([accepted, event(2, { type: "runCancelled", runId: "run-1" })]);
+  expect(queued.state.entries).toEqual([]);
+});
+
 const item = (
   id: string,
   kind: SessionItem["kind"],
@@ -60,13 +209,26 @@ const runView = (
   source: { type: "input", preview: text || null, previewTruncated: false },
 });
 
-const pendingApproval: NonNullable<SessionRunView["pendingApprovals"]>[number] = {
-  approvalId: "approval_1",
+const pendingApproval: NonNullable<SessionRunView["pendingInteractions"]>[number] = {
+  interactionId: "interaction_1",
+  runId: "run_1",
+  kind: "approval",
+  blocking: true,
   requestedAtMs: 3,
   subject: {
     kind: "mcpToolCall", serverId: "mail", serverLabel: "Mail", toolName: "send",
     argumentsRef: "sha256:args", argumentsPreview: "{}",
   },
+};
+
+const pendingQuestion: NonNullable<SessionRunView["pendingInteractions"]>[number] = {
+  interactionId: "interaction_2",
+  runId: "run_1",
+  kind: "input",
+  blocking: false,
+  requestedAtMs: 4,
+  subject: { kind: "question", message: "Which pattern?" },
+  fields: [{ id: "answer", input: { type: "choice", options: [{ value: "Glider" }], allowOther: true } }],
 };
 
 describe("transcript history windows", () => {
@@ -786,13 +948,8 @@ describe("session transcript run control", () => {
     let state = applyEvents(emptyTranscript(), [
       event(1, { type: "runAccepted", runId: "run_1" }),
       event(2, { type: "runStarted", runId: "run_1" }),
-      event(3, {
-        type: "approvalRequested",
-        runId: "run_1",
-        approvalId: "approval_1",
-        subject: pendingApproval.subject,
-      }),
-      event(4, { type: "approvalRunParked", runId: "run_1" }),
+      event(3, { type: "interactionRequested", runId: "run_1", interaction: pendingApproval }),
+      event(4, { type: "interactionRunParked", runId: "run_1" }),
     ]);
     expect(state.activeRun).toMatchObject({
       runId: "run_1",
@@ -801,26 +958,50 @@ describe("session transcript run control", () => {
     });
     expect(runInProgress(state)).toBe(true);
 
-    state = reconcileRuns(state, [{ ...runView("run_1", "parked"), pendingApprovals: [pendingApproval] }]);
+    state = reconcileRuns(state, [{ ...runView("run_1", "parked"), pendingInteractions: [pendingApproval] }]);
     expect(state.activeRun?.label).toBe("approval required");
 
     state = applyEvents(state, [
       event(5, {
-        type: "approvalDecided",
+        type: "interactionResponded",
         runId: "run_1",
-        approvalId: "approval_1",
-        decision: "approve",
+        interactionId: "interaction_1",
+        action: "accept",
       }),
     ]);
     expect(state.activeRun).not.toBeNull();
     expect(state.runRevision).toBeGreaterThan(2);
   });
 
+  it("labels a run held by a blocking form as waiting for input", () => {
+    const form = { ...pendingQuestion, blocking: true };
+    let state = applyEvents(emptyTranscript(), [
+      event(1, { type: "runStarted", runId: "run_1" }),
+      event(2, { type: "interactionRequested", runId: "run_1", interaction: form }),
+      event(3, { type: "interactionRunParked", runId: "run_1" }),
+    ]);
+    expect(state.activeRun?.label).toBe("input required");
+    state = reconcileRuns(emptyTranscript(), [{ ...runView("run_1", "parked"), pendingInteractions: [form, pendingApproval] }]);
+    expect(state.activeRun?.label).toBe("approval required");
+  });
+
+  it("leaves the run label alone for a question that does not block", () => {
+    const state = applyEvents(emptyTranscript(), [
+      event(1, { type: "runStarted", runId: "run_1" }),
+      event(2, { type: "turnStarted", runId: "run_1", turnId: "t1" }),
+      event(3, { type: "interactionRequested", runId: "run_1", interaction: pendingQuestion }),
+    ]);
+    expect(state.activeRun?.label).toBe("planning");
+    expect(state.runRevision).toBeGreaterThan(0);
+    const snapshot = reconcileRuns(emptyTranscript(), [{ ...runView("run_1", "parked"), pendingInteractions: [pendingQuestion] }]);
+    expect(snapshot.activeRun?.label).toBe("waiting for tools");
+  });
+
   it.each([
-    { name: "missing", pendingApprovals: undefined },
-    { name: "empty", pendingApprovals: [] },
-  ])("restores parked tool waits with $name approvals", ({ pendingApprovals }) => {
-    const run = { ...runView("run_1", "parked"), pendingApprovals };
+    { name: "missing", pendingInteractions: undefined },
+    { name: "empty", pendingInteractions: [] },
+  ])("restores parked tool waits with $name interactions", ({ pendingInteractions }) => {
+    const run = { ...runView("run_1", "parked"), pendingInteractions };
     const queued = applyEvents(emptyTranscript(), [event(1, { type: "runAccepted", runId: "run_1" })]);
     const running = applyEvents(emptyTranscript(), [event(1, { type: "runStarted", runId: "run_1" })]);
     for (const previous of [emptyTranscript(), queued, running]) {
@@ -850,8 +1031,8 @@ describe("session transcript run control", () => {
     expect(state.entries[0]).toMatchObject({ kind: "tool-group", status: "running" });
   });
 
-  it("uses pending approvals to distinguish approval waits from tool waits in snapshots", () => {
-    const run = { ...runView("run_1", "parked"), pendingApprovals: [pendingApproval] };
+  it("uses pending interactions to distinguish approval waits from tool waits in snapshots", () => {
+    const run = { ...runView("run_1", "parked"), pendingInteractions: [pendingApproval] };
     let state = reconcileRuns(emptyTranscript(), [run]);
     expect(state.activeRun?.label).toBe("approval required");
 
@@ -889,6 +1070,30 @@ describe("session transcript run control", () => {
         { handle: mediaHandleFor(notes), blobRef: notes, mime: "text/markdown", kind: "document", name: "notes.md" },
       ],
     }]);
+  });
+
+  it("groups passive agent notes in the current run and shows idle notes on their own", () => {
+    const note = (id: string) => item(id, { type: "message", role: "user" }, {
+      key: `runtime.agent_message.${id}`,
+      origin: "agent:child",
+      source: { type: "contextEdit" },
+      text: "Message from agent child (run review):\nFound an index.\nDetails follow.",
+    });
+    const input = item("input", { type: "message", role: "user" }, {
+      origin: "agent:child", text: "Review the change", source: { type: "runInput", runId: "r", inputIndex: 0 },
+    });
+    const state = applyEvents(emptyTranscript(), [
+      event(1, { type: "contextEntriesApplied", entries: [note("idle"), input, note("busy")] }),
+    ]);
+    expect(sectionsByRun(state.entries, { runId: "r", label: "working", cancelling: false })).toMatchObject([
+      { kind: "entry", entry: { kind: "agent-note", senderSessionId: "child", text: "Found an index.\nDetails follow." } },
+      { kind: "run", runId: "r", input: { key: "input", role: "user" }, live: true,
+        work: [{ kind: "agent-note", key: "busy", senderSessionId: "child" }] },
+    ]);
+
+    const accepted = event(1, { type: "externalAgentMessageAccepted", entry: note("idle") });
+    const external = applyEvents(emptyTranscript(), [accepted, accepted]);
+    expect(external.entries).toEqual([state.entries[0]]);
   });
 
   it("folds steering messages as tagged user entries on their run", () => {

@@ -2,6 +2,7 @@ import Markdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { ComponentProps } from "react";
 import { useMediaUrl } from "@/components/session/media";
+import { rehypeStreamWords } from "@/components/session/stream-words";
 import { TranscriptLinksContext } from "@/components/session/transcript-links";
 import { createContext, useContext, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -122,9 +123,13 @@ function AttachmentContent({ source, href, showImage = false, children, ...rest 
 
 export function MarkdownContent({
   className,
+  freshFrom,
   children,
 }: {
   className?: string;
+  /// While the text is being written: the source offset from which words
+  /// are new and fade in. Leave it out for settled text.
+  freshFrom?: number | null;
   children: string;
 }) {
   return (
@@ -151,7 +156,12 @@ export function MarkdownContent({
         className,
       )}
     >
-      <Markdown remarkPlugins={[remarkGfm]} urlTransform={urlTransform} components={{ img: MarkdownImage, a: MarkdownAnchor }}>
+      <Markdown
+        remarkPlugins={[remarkGfm]}
+        rehypePlugins={freshFrom == null ? undefined : [[rehypeStreamWords, { from: freshFrom }]]}
+        urlTransform={urlTransform}
+        components={{ img: MarkdownImage, a: MarkdownAnchor }}
+      >
         {children}
       </Markdown>
     </div>

@@ -234,6 +234,7 @@ The important source boundaries follow the same model:
 | Deterministic state and decisions | [Harness](../../../crates/harness/README.md) |
 | Durable orchestration and effect execution | [Workflow code](../../../crates/temporal-workflow/src/lib.rs) and [runtime composition](../../../crates/temporal-runtime/src/main.rs) |
 | Provider-native requests and results | [LLM runtime](../../../crates/llm-runtime/src/lib.rs) and [provider clients](../../../crates/llm-clients/README.md) |
+| External agents in environments | [ACP client](../../../crates/acp/src/lib.rs) and [external session workflow](../../../crates/temporal-workflow/src/workflows/external/mod.rs) |
 | Persistent records and payloads | [PostgreSQL store](../../../crates/store-pg/src/lib.rs) and [VFS](../../../crates/vfs/src/lib.rs) |
 | Client contracts and display projections | [API crate](../../../crates/api/src/lib.rs) and [API projections](../../../crates/api-projection/src/lib.rs) |
 | People, web UI, and chat transports | [Platform guide](../../../platform/README.md) |

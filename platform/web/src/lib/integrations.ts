@@ -1,8 +1,7 @@
 import type { SecretGrant } from "@/api";
 
-/// Pure helpers for GitHub Apps and coding-agent subscriptions (the
-/// Platform's `/integrations` routes). Kept free of React so components and
-/// tests can share them.
+/// Pure helpers for GitHub Apps (the Platform's `/integrations` routes). Kept
+/// free of React so components and tests can share them.
 
 /// The grant for one installation, preferring a live one when a revoked and
 /// an active grant both exist (a re-grant after revocation).
@@ -47,13 +46,4 @@ export function validateGitHubAppForm(input: { appId: string; privateKey: string
     return "the private key must be a PEM file (it starts with -----BEGIN … PRIVATE KEY-----)";
   }
   return null;
-}
-
-export function formatExpiry(expiresAtMs: number | null | undefined, nowMs = Date.now()): string {
-  if (!expiresAtMs) return "—";
-  const days = Math.floor((expiresAtMs - nowMs) / 86_400_000);
-  if (days < 0) return "expired";
-  if (days === 0) return "today";
-  if (days < 45) return `in ${days} d`;
-  return new Date(expiresAtMs).toISOString().slice(0, 10);
 }

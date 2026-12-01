@@ -1392,6 +1392,9 @@ mod tests {
                 }
             }
         }
+        if capabilities.get("agent").is_none() {
+            response["limits"].as_object_mut().unwrap().remove("agent");
+        }
         response["capabilities"] = capabilities;
         response["defaultCwd"] = json!("/workspace");
         serde_json::from_value(response).unwrap()

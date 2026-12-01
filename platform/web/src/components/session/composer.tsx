@@ -17,6 +17,7 @@ import { SETTINGS, settings, useSetting } from "@/lib/settings";
 import { cn } from "@/lib/utils";
 import { AttachmentStrip } from "./composer-attachments";
 import { ModelPicker } from "./composer-model-picker";
+import { ExternalComposerModelPicker } from "./external-composer-model-picker";
 import { VoiceControl } from "./composer-voice";
 
 /// How a message sent while a run is in progress is delivered.
@@ -51,8 +52,10 @@ export function SessionComposer({
   dictation,
   attachments: attachmentOptions,
   model,
+  externalSettings,
   runActive,
   canSteer,
+  steeringUnavailableReason,
   canStop = false,
   stopping = false,
   disabled = false,
@@ -69,6 +72,7 @@ export function SessionComposer({
   /// Enables images and documents. `apiKind` is the session's agent API,
   /// which decides some size limits.
   attachments?: { universeId: string; apiKind?: string };
+  externalSettings?: { universeId: string; sessionId: string; idle: boolean; onOpenSettings: () => void };
   /// Enables the model pill for the session's configured route.
   model?: {
     config: unknown;
@@ -83,6 +87,8 @@ export function SessionComposer({
   /// The active run accepts steering (it is running or parked, not
   /// cancelling and not merely queued).
   canSteer: boolean;
+  /** The session engine does not support steering. */
+  steeringUnavailableReason?: string;
   /** Stopping is independent of permission to send or steer messages. */
   canStop?: boolean;
   /// A cancel is in flight for the active run.
@@ -182,6 +188,11 @@ export function SessionComposer({
 
   const submit = (steer: boolean) => {
     if (disabled) return;
+    if (steer && runActive && !canSteer && (hasContent || voiceCanSubmit)) {
+      setPendingSubmit(null);
+      setNotice(`${steeringUnavailableReason ?? "There is no run to steer right now."} Press Enter to queue the message instead.`);
+      return;
+    }
     // An explicit send includes the transcript, even before it is ready.
     if (voiceCanSubmit) {
       setPendingSubmit({ mode: steer ? "steer" : "send", waitingForTranscript: true });
@@ -199,11 +210,6 @@ export function SessionComposer({
       return;
     }
     const mode: ComposerMode | null = !runActive ? null : steer ? "steer" : "queue";
-    if (mode === "steer" && !canSteer) {
-      setPendingSubmit(null);
-      setNotice(`There is no run to steer right now. Press Enter to queue the message instead.`);
-      return;
-    }
     voice.cancel();
     setPendingSubmit(null);
     setNotice(undefined);
@@ -290,6 +296,7 @@ export function SessionComposer({
         : "Enter queues a follow-up…"
       : "Message the agent…";
   const sendLabel = runActive ? "Queue message" : "Send message";
+  const showSendMenu = runActive && !steeringUnavailableReason;
   const sendTitle = voiceCanSubmit
     ? "Send when transcription finishes"
     : pendingSubmit
@@ -302,7 +309,7 @@ export function SessionComposer({
     notice ? { key: "notice", tone: "warn" as const, text: notice, dismiss: () => setNotice(undefined) } : null,
     files.notice ? { key: "files", tone: "warn" as const, text: files.notice, dismiss: files.dismissNotice } : null,
   ].filter((value) => value !== null);
-  const showToolbar = !disabled || (runActive && canStop);
+  const showToolbar = !disabled || (runActive && canStop) || Boolean(externalSettings);
 
   return (
     <div className="shrink-0 pt-1 pb-3 md:pb-4">
@@ -385,6 +392,7 @@ export function SessionComposer({
                     changeChoice({});
                   }} />
               )}
+              {externalSettings && <ExternalComposerModelPicker {...externalSettings} />}
               <div className="min-w-2 flex-1" />
               {dictation && !disabled && (
                 <VoiceControl voice={{ ...voice, cancel: cancelVoice }} unavailableReason={dictation.disabledReason} settingsHref={dictation.settingsHref}
@@ -402,10 +410,10 @@ export function SessionComposer({
                   <Button type="button" size="icon-sm" onClick={() => submit(false)}
                     disabled={!hasContent && !voiceCanSubmit}
                     aria-label={sendLabel} title={sendTitle}
-                    className={cn(runActive && "rounded-r-none")}>
+                    className={cn(showSendMenu && "rounded-r-none")}>
                     {pendingSubmit ? <LoadingIcon className="animate-spin" /> : <SubmitIcon />}
                   </Button>
-                  {runActive && (
+                  {showSendMenu && (
                     <DropdownMenu>
                       <DropdownMenuTrigger render={
                         <Button type="button" size="icon-sm" aria-label="Queue or steer" disabled={!hasContent && !voiceCanSubmit}

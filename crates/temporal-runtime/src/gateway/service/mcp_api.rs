@@ -183,6 +183,7 @@ pub(super) fn mcp_tool_from_config_attachment(
             false,
         ),
         kind: harness::ToolKind::RemoteMcp(harness::RemoteMcpToolSpec {
+            environment: None,
             server_id: record.server_id.as_str().to_owned(),
             record_revision: record.revision,
             server_label: record.default_server_label.clone(),
@@ -192,6 +193,39 @@ pub(super) fn mcp_tool_from_config_attachment(
             exposure: harness_exposure(record.exposure),
             approval: harness_approval(api_approval(record.approval)),
             defer_loading: record.defer_loading,
+        }),
+        parallelism: harness::ToolParallelism::ParallelSafe,
+    })
+}
+
+/// The one tool spec that stands for the MCP servers of the session's active
+/// environment. Nothing is resolved here: which environment is active, which
+/// servers it advertises and whether the session may run them are decided
+/// when a request is built or a call is dispatched, so preparing a toolset
+/// never wakes an environment.
+fn environment_mcp_tool(
+    environment: &harness::EnvironmentMcpConfig,
+) -> Result<harness::ToolSpec, AgentApiError> {
+    Ok(harness::ToolSpec {
+        id: default_mcp_tool_id(harness::ENVIRONMENT_MCP_SERVER_ID)?,
+        execution: harness::ToolExecutionSpec::new(
+            harness::ToolExecutionClass::RemoteInteractive,
+            false,
+        ),
+        kind: harness::ToolKind::RemoteMcp(harness::RemoteMcpToolSpec {
+            server_id: harness::ENVIRONMENT_MCP_SERVER_ID.to_owned(),
+            record_revision: 1,
+            server_label: harness::ENVIRONMENT_MCP_SERVER_ID.to_owned(),
+            description_ref: None,
+            allowed_tools: None,
+            execution: harness::RemoteMcpExecution::Runtime,
+            exposure: environment.exposure,
+            approval: environment.approval.clone(),
+            defer_loading: None,
+            environment: Some(harness::RemoteMcpEnvironment {
+                servers: environment.servers.clone(),
+                active: None,
+            }),
         }),
         parallelism: harness::ToolParallelism::ParallelSafe,
     })
@@ -333,6 +367,29 @@ impl super::session_preparation::SessionPreparationService {
                     "MCP server tool names collide after normalization: {}",
                     record.server_id
                 )));
+            }
+        }
+        if let Some(environment) = &mcp.environment {
+            let tool = environment_mcp_tool(environment)?;
+            if mcp
+                .servers
+                .iter()
+                .any(|attachment| attachment.server_id == harness::ENVIRONMENT_MCP_SERVER_ID)
+                || tools.insert(tool.id.clone(), tool).is_some()
+            {
+                return Err(AgentApiError::invalid_request(format!(
+                    "an attached MCP server is named like the environment's servers ({}); \
+                     rename its label or detach it to use environment MCP servers",
+                    harness::ENVIRONMENT_MCP_SERVER_ID
+                )));
+            }
+            if environment.exposure == harness::RemoteMcpExposure::Search {
+                search_descriptions.push(format!(
+                    "{}: MCP servers installed on the active environment; a tool is named \
+                     <server>{}<tool>, and a server keeps its state between calls",
+                    harness::ENVIRONMENT_MCP_SERVER_ID,
+                    harness::ENVIRONMENT_MCP_TOOL_SEPARATOR
+                ));
             }
         }
         if !search_descriptions.is_empty() {
@@ -585,6 +642,38 @@ fn api_status(value: mcp::McpServerStatus) -> api::McpServerStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The spec holds only what the session configured. Which environment is
+    /// active is decided when a request or call is made.
+    #[test]
+    fn environment_servers_become_one_unbound_runtime_spec() {
+        let setting = harness::EnvironmentMcpConfig {
+            exposure: harness::RemoteMcpExposure::Inject,
+            approval: harness::RemoteMcpApprovalPolicy::Always,
+            servers: Some(vec!["browser".to_owned()]),
+        };
+        let tool = environment_mcp_tool(&setting).expect("a tool spec");
+        assert_eq!(tool.id.as_str(), "mcp_environment");
+        let harness::ToolKind::RemoteMcp(spec) = &tool.kind else {
+            panic!("environment servers are MCP tools")
+        };
+        spec.validate().expect("a valid spec");
+        assert_eq!(spec.server_id, harness::ENVIRONMENT_MCP_SERVER_ID);
+        assert_eq!(spec.execution, harness::RemoteMcpExecution::Runtime);
+        assert_eq!(spec.exposure, harness::RemoteMcpExposure::Inject);
+        assert_eq!(spec.approval, harness::RemoteMcpApprovalPolicy::Always);
+        assert_eq!(
+            spec.environment,
+            Some(harness::RemoteMcpEnvironment {
+                servers: Some(vec!["browser".to_owned()]),
+                active: None,
+            })
+        );
+        assert!(
+            !tool.execution.retry_safe,
+            "a call may change the server's state"
+        );
+    }
 
     /// The refusal becomes the notice in session context, so the URL must stay out.
     #[test]

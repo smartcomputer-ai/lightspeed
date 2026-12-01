@@ -4,11 +4,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::components::context::{EntryGuard, entry_guard};
 use crate::{
-    ActiveToolBatch, ApprovalId, ApprovalRecord, ApprovalStatus, AwaitOutcome, BlobRef,
-    CompletedToolBatch, ContextEntryId, ContextEntryInput, CoreAgentEvent, CoreAgentEventProposal,
-    CoreAgentJoins, CoreAgentState, CoreAgentStatus, DomainError, EventSeq, LlmFinish, LlmUsage,
-    PlanningError, PromiseId, RunConfig, RunId, SteeringId, SubmissionId, ToolBatchId, ToolCallId,
-    TurnId, TurnOutcome, TurnState, TurnStatus,
+    ActiveToolBatch, AwaitOutcome, BlobRef, CompletedToolBatch, ContextEntryId, ContextEntryInput,
+    CoreAgentEvent, CoreAgentEventProposal, CoreAgentJoins, CoreAgentState, CoreAgentStatus,
+    DomainError, EventSeq, InteractionId, InteractionRecord, InteractionStatus, LlmFinish,
+    LlmUsage, PlanningError, PromiseId, RunConfig, RunId, SteeringId, SubmissionId, ToolBatchId,
+    ToolCallId, TurnId, TurnOutcome, TurnState, TurnStatus,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,11 +126,11 @@ pub struct ActiveRun {
     pub entry_guard_attempted: bool,
     pub active_turn_id: Option<TurnId>,
     pub active_tool_batch_id: Option<ToolBatchId>,
-    /// Single-use approval records owned by this run. A decided one leaves
+    /// Single-use blocking interactions owned by this run. A settled one leaves
     /// materialized state at the next turn or batch boundary, and the rest with the
     /// active run; their immutable audit trail remains in the session event log.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub approvals: BTreeMap<ApprovalId, ApprovalRecord>,
+    pub interactions: BTreeMap<InteractionId, InteractionRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parked_tool_batch: Option<ParkedToolBatch>,
     pub tool_batches: BTreeMap<ToolBatchId, ActiveToolBatch>,
@@ -147,10 +147,10 @@ pub struct ContextRecoveryState {
 }
 
 impl ActiveRun {
-    pub fn pending_approvals(&self) -> impl Iterator<Item = &ApprovalRecord> {
-        self.approvals
+    pub fn open_interactions(&self) -> impl Iterator<Item = &InteractionRecord> {
+        self.interactions
             .values()
-            .filter(|record| record.status == ApprovalStatus::Pending)
+            .filter(|record| record.status == InteractionStatus::Open)
     }
 
     /// The retained steering batch accepted under this submission id.
@@ -925,7 +925,7 @@ pub(crate) fn apply_event(
                 entry_guard_attempted: false,
                 active_turn_id: None,
                 active_tool_batch_id: None,
-                approvals: BTreeMap::new(),
+                interactions: BTreeMap::new(),
                 parked_tool_batch: None,
                 tool_batches: BTreeMap::new(),
                 completed_tool_batches: BTreeMap::new(),
@@ -1100,7 +1100,7 @@ pub(crate) fn prune_settled_run_records(run: &mut ActiveRun) {
     });
     completed_tool_batches.retain(|_, batch| turns.contains_key(&batch.turn_id));
 
-    crate::core::components::approval::prune_terminal_approvals(run);
+    crate::core::components::interaction::prune_settled_interactions(run);
 
     let mut droppable = run
         .steering

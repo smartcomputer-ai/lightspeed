@@ -33,6 +33,7 @@ impl PreparationCandidate {
         // commit requires no second append and refresh sees the proposed sources.
         for invalidation in [
             drive::invalid_environment_prompt_command,
+            drive::retired_environment_platform_catalog_command,
             drive::invalid_environment_catalog_command,
             drive::invalid_environment_attachment_catalog_command,
             drive::invalid_vfs_skill_catalog_command,
@@ -540,9 +541,28 @@ mod tests {
                 2,
             )
             .unwrap();
+        let platform_key = ContextEntryKey::new(drive::RETIRED_ENVIRONMENT_PLATFORM_CATALOG_KEY);
+        initial
+            .push_command(
+                CoreAgentCommand::UpsertContext {
+                    expected_revision: None,
+                    key: platform_key.clone(),
+                    entry: ContextEntryInput {
+                        kind: ContextEntryKind::Catalog {
+                            title: "Active environment".into(),
+                        },
+                        ..instructions("old machine platform")
+                    },
+                },
+                2,
+            )
+            .unwrap();
         let batch = initial.finish(&live).unwrap();
         commit(&mut live, batch);
+        assert!(harness::current_context_entry(live.state(), &platform_key).is_some());
         let mut candidate = PreparationCandidate::new(&live);
+        candidate.push(old_catalog.clone(), 3).unwrap();
+        assert!(harness::current_context_entry(candidate.state(), &platform_key).is_none());
         candidate
             .push(
                 CoreAgentCommand::SetActiveEnvironment {
@@ -558,8 +578,9 @@ mod tests {
         );
         assert!(drive::invalid_environment_prompt_command(candidate.state()).is_none());
         let batch = candidate.finish(&live).unwrap();
-        assert_eq!(batch.events.len(), 2);
+        assert_eq!(batch.events.len(), 3);
         commit(&mut live, batch);
+        assert!(harness::current_context_entry(live.state(), &platform_key).is_none());
         assert!(drive::invalid_environment_prompt_command(live.state()).is_none());
         assert!(harness::current_context_entry(live.state(), &catalog_key).is_some());
         let mut candidate = PreparationCandidate::new(&live);

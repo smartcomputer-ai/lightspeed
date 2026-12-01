@@ -411,6 +411,12 @@ async fn prepare_operation(
             )
             .await?;
         }
+        SessionOperation::ConfigureExternal { .. } | SessionOperation::DiscoverExternalOptions => {
+            return Err(AgentApiError::new(
+                api::AgentApiErrorKind::SessionCapabilityUnavailable,
+                "session uses the Lightspeed engine",
+            ));
+        }
         SessionOperation::RefreshContext => {}
     }
     let request = admissions::runtime_projection_request(drive.session_id(), candidate.state());

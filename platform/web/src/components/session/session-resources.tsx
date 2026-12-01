@@ -167,16 +167,16 @@ export function sessionResourceItems({ resources, handle, universeId, onConfigur
       </MetaDetails>,
     ),
     agents && chip(
-      { key: "agents", icon: ProfileIcon, label: plural(agents.profiles.length, "profile"), muted: agents.profiles.length === 0, title: "Sub-agent profiles" },
+      { key: "agents", icon: ProfileIcon, label: agents.allowEnvironmentAgents ? "Sub-agents" : plural(agents.profiles.length, "sub-agent"), muted: !agents.allowEnvironmentAgents && agents.profiles.length === 0, title: "Sub-agents" },
       <MetaDetails>
-        <MetaDetailsHeading title="Sub-agent profiles" description="Profiles the agent may run as sub-agents." />
-        {agents.profiles.length === 0
-          ? <MetaDetailsEmpty>No profiles are listed.</MetaDetailsEmpty>
-          : (
-            <SubAgentProfileRows universeId={universeId} handle={handle} profileIds={agents.profiles} />
-          )}
+        <MetaDetailsHeading title="Sub-agents" description="Delegates available to this session." />
+        {!agents.allowEnvironmentAgents && agents.profiles.length === 0 && <MetaDetailsEmpty>No sub-agents are listed.</MetaDetailsEmpty>}
+        {agents.profiles.length > 0 && <SubAgentProfileRows universeId={universeId} handle={handle} profileIds={agents.profiles} />}
+        {agents.allowEnvironmentAgents && (
+          <MetaDetailsNote>Agents advertised by attached environments with exec or jobs access are allowed.</MetaDetailsNote>
+        )}
         {(agents.maxDepth !== undefined || agents.maxConcurrent !== undefined) && (
-          <MetaDetailsNote>{[agents.maxDepth !== undefined && `Up to ${agents.maxDepth} levels deep`, agents.maxConcurrent !== undefined && `${agents.maxConcurrent} open at once`].filter(Boolean).join(" · ")}.</MetaDetailsNote>
+          <MetaDetailsNote>{[agents.maxDepth !== undefined && `Up to ${agents.maxDepth} levels deep`, agents.maxConcurrent !== undefined && `${agents.maxConcurrent} outstanding assignments`].filter(Boolean).join(" · ")}.</MetaDetailsNote>
         )}
         {footer()}
       </MetaDetails>,

@@ -69,8 +69,10 @@ with that ID cannot start a second one.
 The accepted request joins the session's queue. When the active slot is
 available, the planner starts that run and assembles the next model turn from
 the recorded configuration and context references. The generation activity
-loads the content, resolves credentials, builds the provider request, and
-performs the network call.
+loads the content, resolves credentials, and requests a streamed response.
+Clients following the session can show a preview of the reply and any reasoning
+the provider reports as it streams. Lightspeed commits the complete response and
+replaces the preview with the finished result.
 
 Suppose the model asks for two file reads. The adapter stores the provider
 payload and returns the decision facts the core needs: the generation outcome,
@@ -115,7 +117,9 @@ A run fails with a kind and the real message: `contextFailure`, `modelFailure`,
 does not take the conversation with it. This also covers a refusal by the harness
 and an event the store rejects. Those are bugs rather than user errors, so they fail
 that run as `internal`, carry the refusal's text and log at error level, and the
-workflow keeps running.
+workflow keeps running. An [external agent that loses its conversation](../using-lightspeed/sessions-and-runs.md#keep-the-agents-conversation)
+leaves a readable transcript, and continuing with that agent requires a new
+session.
 
 A failing run closes any tool group it left open, so the next request is well formed,
 and steering the run had not delivered reaches the next run. Only a requested
@@ -271,9 +275,15 @@ Provider generation and compaction retry transient failures within a bound, of 1
 attempts in 21 minutes, then fail the run with the real message rather than wait on
 an endless model call. A connection failure, a timeout, or a response body cut off
 partway counts as transient on every provider client, as does a recoverable store
-failure in the adapter. The provider may already have served a request that is sent
-again, so a retry can bill a second generation and can run a provider-hosted MCP call
-twice.
+failure in the adapter. If a stream ends before the response is complete,
+Lightspeed discards the partial response and retries the whole attempt. The
+provider may already have served a request that is sent again, so a retry can
+bill a second generation and can run a provider-hosted MCP call twice.
+
+Preview updates give way to durable session writes. If a preview update fails
+or falls behind the stream, Lightspeed stops publishing the preview for that
+attempt and continues collecting the provider response. A fresh attempt
+replaces the previous preview.
 
 Deterministic replay and external exactly-once execution are different claims.
 If a remote service performed an operation but its response was lost, the

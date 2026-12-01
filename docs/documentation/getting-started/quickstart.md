@@ -111,10 +111,6 @@ In your universe, open **Models → Add provider**. Choose
 and choose **Save key**. Wait for a model list to appear under **Available
 models**, then choose **Done**.
 
-Use an API-key integration for this walkthrough. The Codex and Claude Code
-subscription integrations serve those coding agents inside execution
-environments; they do not supply model inference for a Lightspeed session.
-
 If model discovery reports an error, resolve it here before creating the
 session. A saved key needs access to the model you will select.
 

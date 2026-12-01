@@ -7,6 +7,7 @@ import {
   type ClientOperationResult,
   type OperationParams,
   type OperationResult,
+  type SessionFollowParams,
   type UniverseWatchParams,
   type WatchKind,
 } from "@lightspeed-ai/sdk";
@@ -118,12 +119,17 @@ export class UniverseClient extends LightspeedClient {
     return super.openWatch(this.authorizeWatch(params), options);
   }
 
+  override async openFollowSession(params: SessionFollowParams, options: CallOptions = {}): Promise<Response> {
+    await this.authorizeOperation("session/events/follow", { sessionId: params.sessionId }, options);
+    return super.openFollowSession(params, options);
+  }
+
   private can(action: UniverseAction): boolean {
     return this.caller.actions.has(action);
   }
 
   needsPolicyBody(operation: string): boolean {
-    return (operation === "session/start" && !(this.can("setSessionRetention") && this.can("configureSession")))
+    return (operation === "session/start" && !(this.can("setSessionRetention") && this.can("configureSession") && this.can("useResource")))
       || (operation === "session/runs/start" && !this.can("configureSession"));
   }
 
@@ -145,6 +151,9 @@ export class UniverseClient extends LightspeedClient {
     const off = feature && featureOff(this.features, feature);
     if (off) throw off;
     if (!this.can(required)) throw new GateRefusal(403, `universe permission required: ${required}`);
+    if (method === "session/start" && (params as OperationParams<"session/start">).engine?.type === "external" && !this.can("useResource")) {
+      throw new GateRefusal(403, "universe permission required for an environment agent: useResource");
+    }
     if (!this.can("configureSession")) {
       if (method === "session/start") requirePreparedSession(params as unknown as OperationParams<"session/start">);
       if (method === "session/runs/start" && (params as unknown as OperationParams<"session/runs/start">).config != null) {
@@ -173,7 +182,7 @@ export class UniverseClient extends LightspeedClient {
       params = { ...params, deleteAfterCloseMs: null };
     }
     if (!privileged && SESSION_TARGET_OPERATIONS.has(method)) {
-      await this.requireSession(method, (params as { sessionId?: string }).sessionId);
+      await this.requireSession(method, (params as { sessionId?: string }).sessionId, options);
     }
     if (!privileged && method === "session/list") {
       params = { ...params, visibleTo: this.caller.actorId };
@@ -181,14 +190,14 @@ export class UniverseClient extends LightspeedClient {
     return { params };
   }
 
-  private async requireSession(method: string, sessionId: string | undefined): Promise<void> {
+  private async requireSession(method: string, sessionId: string | undefined, options: CallOptions): Promise<void> {
     if (!sessionId) {
       if (CREATION_OPERATIONS.has(method)) return;
       throw new GateRefusal(404, "session not found");
     }
     let access;
     try {
-      access = (await super.call("session/read", { sessionId, runLimit: 1 })).session.access;
+      access = (await super.call("session/read", { sessionId, runLimit: 1 }, options)).session.access;
     } catch (error) {
       if (error instanceof LightspeedApiError && error.kind === "notFound" && CREATION_OPERATIONS.has(method)) return;
       throw error;

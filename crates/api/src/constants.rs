@@ -14,6 +14,7 @@ pub const METHOD_INITIALIZE: &str = "initialize";
 pub const METHOD_SESSION_START: &str = "session/start";
 pub const METHOD_SESSION_READ: &str = "session/read";
 pub const METHOD_SESSION_LIST: &str = "session/list";
+pub const METHOD_SESSION_CONFIG_OPTIONS: &str = "session/config/options";
 pub const METHOD_SESSION_CONFIG_PUT: &str = "session/config/put";
 pub const METHOD_SESSION_RENAME: &str = "session/rename";
 pub const METHOD_SESSION_METADATA_PUT: &str = "session/metadata/put";
@@ -25,6 +26,7 @@ pub const METHOD_SESSION_SHARE: &str = "session/share";
 
 // ── Sessions: facets (event log, tools, context, runs) ─────────────────────
 
+pub const METHOD_SESSION_EVENTS_FOLLOW: &str = "session/events/follow";
 pub const METHOD_SESSION_EVENTS_READ: &str = "session/events/read";
 pub const METHOD_SESSION_CONTEXT_APPEND: &str = "session/context/append";
 pub const METHOD_SESSION_CONTEXT_REMOVE: &str = "session/context/remove";
@@ -34,7 +36,7 @@ pub const METHOD_SESSION_RUNS_START: &str = "session/runs/start";
 pub const METHOD_SESSION_RUNS_LIST: &str = "session/runs/list";
 pub const METHOD_SESSION_RUNS_READ: &str = "session/runs/read";
 pub const METHOD_SESSION_RUNS_CANCEL: &str = "session/runs/cancel";
-pub const METHOD_SESSION_RUNS_APPROVALS_DECIDE: &str = "session/runs/approvals/decide";
+pub const METHOD_SESSION_INTERACTIONS_RESPOND: &str = "session/interactions/respond";
 pub const METHOD_SESSION_RUNS_STEER: &str = "session/runs/steer";
 
 // ── Sessions: prompt and skill state ────────────────────────────────────────
@@ -95,6 +97,7 @@ pub const METHOD_MCP_SERVERS_DELETE: &str = "mcp/servers/delete";
 
 pub const METHOD_ENVIRONMENTS_CREATE: &str = "environments/create";
 pub const METHOD_ENVIRONMENTS_READ: &str = "environments/read";
+pub const METHOD_ENVIRONMENTS_AGENTS_LIST: &str = "environments/agents/list";
 pub const METHOD_ENVIRONMENTS_UPDATE: &str = "environments/update";
 pub const METHOD_ENVIRONMENTS_LIST: &str = "environments/list";
 pub const METHOD_ENVIRONMENTS_CLOSE: &str = "environments/close";

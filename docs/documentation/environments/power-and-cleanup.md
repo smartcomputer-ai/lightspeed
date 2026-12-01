@@ -53,7 +53,9 @@ model conversation and VFS work do not need the machine to wake.
 **Stop** retains the disk but ends execution. On the next use, the VM boots
 again and starts its daemon. Job records can survive on the disk, but
 unfinished daemon jobs become interrupted; stopping a VM does not preserve
-an ordinary process for later continuation.
+an ordinary process for later continuation. This also ends installed agent
+processes. To resume a conversation after the VM starts, the agent must be
+able to reload it.
 
 Manual power controls do not check for running work. Pausing can freeze
 active work, and stopping can terminate it. Inspect running tasks before
@@ -142,13 +144,18 @@ policy, pass `idle` to `environments/create`:
 There is no way to change the policy of an existing machine. Create a
 replacement, or use the power buttons for a one-off change.
 
-Idle time comes from daemon activity, not time since the last chat message.
-Filesystem, process, and job operations reset it. Running processes, running
-jobs, and services a command started and left running keep the machine
-awake. Initialization, idle polling, and the prompt and skill discovery that
-runs before each agent run do not count as use, so a chat-only session does
-not hold an idle machine awake. A provider also never powers a machine down
-while a connection to its daemon is open.
+The daemon's idle clock resets when it performs work such as writing a file or
+starting a job. Running processes, jobs, and services a command left running
+keep the machine awake. The clock keeps running during initialization, idle
+polling, and discovery of prompts and skills. A provider waits for open data
+connections to close before powering the machine down.
+
+An installed agent keeps the machine awake between messages while its process
+is running. Lightspeed stops the process after the session has been idle long
+enough, so the provider's idle policy can apply. See
+[Keep the agent's conversation](../using-lightspeed/sessions-and-runs.md#keep-the-agents-conversation)
+for when Lightspeed stops the process and whether the next run can continue
+the conversation.
 
 The provider checks periodically, so a threshold is not an exact wall-clock
 deadline. The included Incus provider checks every minute by default and
@@ -249,7 +256,7 @@ deployments are in [Run registered daemons](registered-daemons.md).
 
 | Symptom | What to check |
 | --- | --- |
-| The VM never pauses | Check the idle policy in its details, running processes and jobs, services a command left running, and calls from other sessions. |
+| The VM never pauses | Check the idle policy in its details, running processes and jobs, installed agents still running for a session, services a command left running, and calls from other sessions. |
 | An application goes offline despite receiving traffic | App traffic does not reset daemon idle time or wake the VM. Review the template's idle policy. |
 | A VM paused by hand is running again | A tool call or another session used it, and the provider woke it. |
 | An environment disappears while a session uses it | Inspect its close reason: an idle close by the provider, an explicit close, its session closing, or the registration key's policy. |

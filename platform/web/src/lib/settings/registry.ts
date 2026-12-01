@@ -1,5 +1,6 @@
 import { sessionSteerSchema, type MessageAttachment } from "@lightspeed-ai/platform-shared";
 import type { AttachmentKind } from "@lightspeed-ai/platform-shared";
+import { z } from "zod";
 import type { RunChoice } from "@/lib/composer-model";
 import {
   DEFAULT_SESSION_LIST_PREFERENCES,
@@ -85,6 +86,13 @@ const EMPTY_RUN_CHOICE: RunChoice = Object.freeze({});
 const EMPTY_LIST: readonly never[] = Object.freeze([]);
 const EMPTY_FILTER: Record<string, string> = Object.freeze({}) as Record<string, string>;
 const EMPTY_DESIGN: DesignOverrides = Object.freeze({ shared: {}, light: {}, dark: {} });
+
+const environmentAgentInventory = z.object({
+  checkedAtMs: z.number().int().min(0).max(8_640_000_000_000_000),
+  agents: z.array(z.object({ agentId: z.string(), displayName: z.string(), driver: z.string() })),
+  // Absent from an inventory saved before environments listed their MCP servers.
+  mcpServers: z.array(z.object({ name: z.string(), displayName: z.string() })).default([]),
+});
 
 /// Drafts and the choices kept beside them, for sessions since deleted too:
 /// dropped after a month without use.
@@ -182,6 +190,14 @@ export const SETTINGS = {
   /// The dragged width of every page's list column, so it holds from page to
   /// page; null keeps the default.
   listWidth: layoutWidth("listWidth"),
+  /// The last inventory of agents and MCP servers this user checked for this
+  /// environment instance.
+  environmentAgentInventory: defineSettingFamily("environmentAgentInventory", (userId: string, universeId: string, environmentInstance: string) => ({
+    persistence: "device" as const,
+    key: `lightspeed:environment-agents:${JSON.stringify([userId, universeId, environmentInstance])}`,
+    defaultValue: null as z.infer<typeof environmentAgentInventory> | null,
+    parse: (stored: unknown) => environmentAgentInventory.safeParse(stored).data,
+  })),
   /// A composer's unsent text, by draft key (see `sessionDraftKey` in
   /// lib/sessions/draft.ts).
   composerDraft: defineSettingFamily("composerDraft", (draftKey: string) => ({

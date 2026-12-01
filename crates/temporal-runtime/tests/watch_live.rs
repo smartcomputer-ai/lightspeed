@@ -8,8 +8,12 @@ use environments::{
     EnvironmentStore,
 };
 use harness::{
-    SessionId,
-    storage::{BlobStore, CreateSession, SessionStore},
+    CoreAgentCodec, CoreAgentEvent, CoreAgentJoins, RunId, SessionId, TurnEvent, TurnId,
+    UncommittedCoreAgentEvent,
+    storage::{
+        AppendSessionEvents, BlobStore, CreateSession, DraftBlock, DraftItemKind, DraftSource,
+        SessionDraftStore, SessionStore,
+    },
 };
 use serde_json::{Value, json};
 use store_pg::{
@@ -26,30 +30,38 @@ use vfs::{
 
 struct Watch {
     response: reqwest::Response,
-    pending: String,
+    pending: Vec<u8>,
 }
 impl Watch {
     async fn open(url: &str, universe: Uuid, params: Value) -> anyhow::Result<Self> {
-        let parts = api::http_request("universe/watch", Some(&universe.to_string()), params)?;
+        let mut watch = Self::connect(url, universe, "universe/watch", params).await?;
+        assert_eq!(watch.next().await?["method"], "watch/reset");
+        Ok(watch)
+    }
+    async fn connect(
+        url: &str,
+        universe: Uuid,
+        method: &str,
+        params: Value,
+    ) -> anyhow::Result<Self> {
+        let parts = api::http_request(method, Some(&universe.to_string()), params)?;
         let response = reqwest::Client::new()
             .get(format!("{url}{}", parts.path))
             .header("accept", "text/event-stream")
             .send()
-            .await?;
+            .await?
+            .error_for_status()?;
         anyhow::ensure!(response.headers()["content-type"] == "text/event-stream");
-        let mut watch = Self {
+        Ok(Self {
             response,
-            pending: String::new(),
-        };
-        assert_eq!(watch.next().await?["method"], "watch/reset");
-        Ok(watch)
+            pending: Vec::new(),
+        })
     }
     async fn next(&mut self) -> anyhow::Result<Value> {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                while let Some(end) = self.pending.find("\n\n") {
-                    let frame = self.pending[..end].to_owned();
-                    self.pending.drain(..end + 2);
+                while let Some(end) = self.pending.windows(2).position(|pair| pair == b"\n\n") {
+                    let frame = String::from_utf8(self.pending.drain(..end + 2).collect())?;
                     if let Some(data) = frame.lines().find_map(|line| line.strip_prefix("data: ")) {
                         let event = frame
                             .lines()
@@ -65,7 +77,7 @@ impl Watch {
                     .chunk()
                     .await?
                     .ok_or_else(|| anyhow::anyhow!("watch ended"))?;
-                self.pending.push_str(std::str::from_utf8(&chunk)?);
+                self.pending.extend_from_slice(&chunk);
             }
         })
         .await?
@@ -159,6 +171,7 @@ async fn committed_rows_reach_http_watch_across_connections() -> anyhow::Result<
             .json()
             .await?;
         assert_eq!(refused["kind"], "invalidRequest");
+        session_follow(&endpoint, universe, &writer).await?;
         let mut workspaces =
             Watch::open(&endpoint, universe, json!({"kinds":["workspace"]})).await?;
         let snapshot = writer.put_bytes(b"manifest one".to_vec()).await?;
@@ -247,8 +260,10 @@ async fn committed_rows_reach_http_watch_across_connections() -> anyhow::Result<
                     root_session_id: SessionId::new("private"),
                     depth: 1,
                     invocation_id: "tool-call".into(),
-                    profile_id: "profile".into(),
-                    profile_revision: 1,
+                    agent: harness::storage::SubagentOriginAgent::Profile {
+                        profile_id: "profile".into(),
+                        profile_revision: 1,
+                    },
                     limits: harness::SubagentLimits::default(),
                 }),
                 delete_after_close_ms: None,
@@ -370,4 +385,151 @@ async fn committed_rows_reach_http_watch_across_connections() -> anyhow::Result<
     writer_pool.close().await;
     reader_pool.close().await;
     outcome
+}
+
+async fn session_follow(endpoint: &str, universe: Uuid, writer: &PgStore) -> anyhow::Result<()> {
+    let session_id = SessionId::new("followed");
+    writer
+        .create_session(CreateSession {
+            session_id: session_id.clone(),
+            display_name: None,
+            metadata: Default::default(),
+            origin: None,
+            delete_after_close_ms: None,
+            created_at_ms: 0,
+        })
+        .await?;
+    let run_id = RunId::new(1);
+    let turn_id = TurnId::new(2);
+    let stored = |event| {
+        CoreAgentCodec.encode_uncommitted(&UncommittedCoreAgentEvent {
+            observed_at_ms: 1,
+            joins: CoreAgentJoins {
+                run_id: Some(run_id),
+                turn_id: Some(turn_id),
+                ..Default::default()
+            },
+            event: CoreAgentEvent::Turn(event),
+        })
+    };
+    writer
+        .append(AppendSessionEvents {
+            session_id: session_id.clone(),
+            expected_head: None,
+            events: vec![stored(TurnEvent::Started { run_id, turn_id })?],
+        })
+        .await?;
+    let source = DraftSource::Native {
+        run_id: 1,
+        turn_id: 2,
+        attempt: 1,
+    };
+    let block = |offset, text: &str| DraftBlock {
+        item_id: "answer".into(),
+        kind: DraftItemKind::Assistant,
+        offset,
+        text: text.into(),
+    };
+    writer
+        .append_draft(&session_id, &source, block(0, "first"))
+        .await?;
+
+    writer
+        .append_draft(
+            &session_id,
+            &source,
+            DraftBlock {
+                item_id: "private-wire".into(),
+                kind: DraftItemKind::Native,
+                offset: 0,
+                text: "fixture".into(),
+            },
+        )
+        .await?;
+    assert!(
+        writer
+            .read_visible_draft_range(&session_id, &source, "private-wire", 0, 7)
+            .await?
+            .is_none()
+    );
+
+    let open = |after| {
+        Watch::connect(
+            endpoint,
+            universe,
+            "session/events/follow",
+            json!({"sessionId":"followed","after":after}),
+        )
+    };
+    let mut follow = open(0).await?;
+    // The first frame carries the catch-up events and the drafts that hold at their cursor.
+    let first = follow.method("session/follow/update").await?;
+    assert_eq!(first["events"][0]["cursor"]["seq"], 1);
+    assert_eq!(first["through"]["seq"], 1);
+    let put = &first["drafts"][0];
+    assert_eq!(first["drafts"].as_array().unwrap().len(), 1);
+    assert_eq!(put["type"], "put");
+    assert_eq!(put["item"]["text"], "first");
+    let joins = &first["events"][0]["joins"];
+    assert_eq!(joins["runId"], "run_1");
+    assert_eq!(joins["turnId"], "turn_2");
+    assert_eq!(put["item"]["runId"], joins["runId"]);
+    assert_eq!(put["item"]["turnId"], joins["turnId"]);
+
+    writer
+        .append_draft(&session_id, &source, block(5, " second"))
+        .await?;
+    let grown = follow.method("session/follow/update").await?;
+    assert_eq!(grown["events"], json!([]));
+    assert_eq!(grown["through"]["seq"], 1);
+    assert_eq!(grown["drafts"][0]["type"], "append");
+    assert_eq!(grown["drafts"][0]["text"], " second");
+
+    drop(follow);
+    // A reconnect in the middle of a long message must receive the whole prefix even when a
+    // chunk falls inside a multibyte UTF-8 scalar, without a frame containing the whole draft.
+    let suffix = "猫".repeat(80_000);
+    writer
+        .append_draft(&session_id, &source, block(12, &suffix))
+        .await?;
+    let expected = format!("first second{suffix}");
+    let mut follow = open(1).await?;
+    let restored = follow.method("session/follow/update").await?;
+    assert_eq!(restored["events"], json!([]));
+    let put = &restored["drafts"][0];
+    assert_eq!(put["type"], "put");
+    let mut text = put["item"]["text"].as_str().unwrap().to_owned();
+    assert!(text.starts_with("first second"));
+    assert!(text.len() <= 64 * 1024);
+    while text.len() < expected.len() {
+        let update = follow.method("session/follow/update").await?;
+        assert_eq!(update["through"]["seq"], 1);
+        let change = &update["drafts"][0];
+        assert_eq!(change["type"], "append");
+        let suffix = change["text"].as_str().unwrap();
+        assert!(!suffix.is_empty() && suffix.len() <= 64 * 1024);
+        text.push_str(suffix);
+    }
+    assert_eq!(text, expected);
+    let head = writer.load_session(&session_id).await?.unwrap().head;
+    writer
+        .append(AppendSessionEvents {
+            session_id: session_id.clone(),
+            expected_head: head,
+            events: vec![stored(TurnEvent::Cancelled { run_id, turn_id })?],
+        })
+        .await?;
+    // The commit and the removal of the draft it replaces arrive in one frame.
+    let committed = follow.method("session/follow/update").await?;
+    assert_eq!(committed["through"]["seq"], 2);
+    assert_eq!(committed["events"][0]["cursor"]["seq"], 2);
+    assert_eq!(committed["drafts"][0]["type"], "remove");
+    assert_eq!(committed["drafts"][0]["itemId"], "answer");
+    assert!(
+        writer
+            .read_visible_draft_range(&session_id, &source, "answer", 0, 5)
+            .await?
+            .is_none()
+    );
+    Ok(())
 }

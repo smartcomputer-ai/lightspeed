@@ -231,6 +231,26 @@ pub async fn handle_request(
         JobStart::NAME => answer::<JobStart, _, _>(params, |p| jobs.start(ctx, p)).await,
         JobRead::NAME => answer::<JobRead, _, _>(params, |p| jobs.read(ctx, p)).await,
         JobCancel::NAME => answer::<JobCancel, _, _>(params, |p| jobs.cancel(ctx, p)).await,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        manifest::ServerStart::NAME => {
+            let servers = runtime.servers()?;
+            answer::<manifest::ServerStart, _, _>(params, |p| servers.start(ctx, p)).await
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        manifest::ServerSend::NAME => {
+            let servers = runtime.servers()?;
+            answer::<manifest::ServerSend, _, _>(params, |p| servers.send(ctx, p)).await
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        manifest::ServerRead::NAME => {
+            let servers = runtime.servers()?;
+            answer::<manifest::ServerRead, _, _>(params, |p| servers.read(ctx, p)).await
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        manifest::ServerStop::NAME => {
+            let servers = runtime.servers()?;
+            answer::<manifest::ServerStop, _, _>(params, |p| servers.stop(ctx, p)).await
+        }
         _ => Err(ProtocolError::method_not_found(method)),
     }
 }
@@ -285,6 +305,7 @@ pub(crate) fn has_capability(
             .as_ref()
             .is_some_and(|process| process.pty),
         Capability::Job => capabilities.job.is_some(),
+        Capability::Server => capabilities.server.is_some(),
         Capability::Power | Capability::Ingress => false,
     }
 }

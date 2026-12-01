@@ -92,6 +92,28 @@ describe("runTimeline", () => {
     expect(timeline[1]).toMatchObject({ name: "unknown", callEntry: null, resultEntry: { id: "2" } });
   });
 
+  it("takes the step of a call Lightspeed did not schedule from its result", () => {
+    const step = {
+      summary: { group: "execute" as const, verb: "Run" },
+      toolName: "Run tests",
+      status: "running" as const,
+    };
+    const final = { ...step, status: "failed" as const, isError: true, durationMs: 40 };
+    const timeline = runTimeline(
+      run({
+        entries: [
+          { ...entry("i-1-call", { type: "toolCall", callId: "i-1-call", name: "Run tests" }), display: step },
+          { ...entry("i-1-result", { type: "toolResult", callId: "i-1-call", isError: true }), display: final },
+          { ...entry("i-9-result", { type: "toolResult", callId: "i-9-call", isError: false }), display: step },
+        ],
+      }),
+    );
+    expect(timeline).toMatchObject([
+      { callId: "i-1-call", name: "Run tests", call: null, step: final },
+      { callId: "i-9-call", name: "Run tests", callEntry: null, step },
+    ]);
+  });
+
   it("classifies reasoning and keeps other entries visible", () => {
     const view = run({
       entries: [

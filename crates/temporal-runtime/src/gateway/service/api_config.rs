@@ -315,6 +315,7 @@ fn features_from_api(
                         profile_id: agent.profile_id.as_str().to_owned(),
                     })
                     .collect(),
+                allow_environment_agents: subagents.allow_environment_agents,
                 limits: harness::SubagentLimits {
                     max_depth: subagents.max_depth,
                     max_concurrent: subagents.max_concurrent,
@@ -374,6 +375,23 @@ fn features_from_api(
                     tools: attachment.tools,
                 })
                 .collect(),
+            environment: mcp
+                .environment
+                .map(|environment| harness::EnvironmentMcpConfig {
+                    exposure: match environment.exposure {
+                        api::RemoteMcpExposure::Inject => harness::RemoteMcpExposure::Inject,
+                        api::RemoteMcpExposure::Search => harness::RemoteMcpExposure::Search,
+                    },
+                    approval: match environment.approval {
+                        api::RemoteMcpApprovalPolicy::Always => {
+                            harness::RemoteMcpApprovalPolicy::Always
+                        }
+                        api::RemoteMcpApprovalPolicy::Never => {
+                            harness::RemoteMcpApprovalPolicy::Never
+                        }
+                    },
+                    servers: environment.servers,
+                }),
         }),
     })
 }

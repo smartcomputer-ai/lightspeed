@@ -21,7 +21,7 @@ pub(super) async fn generate(
     let request = request.request;
     let session_id = request.session_id.clone();
     let started = std::time::Instant::now();
-    match deps.llm.generate(request.clone()).await {
+    match deps.llm.generate_attempt(request.clone(), attempt).await {
         Ok(mut result) => {
             result.facts.duration_ms = Some(elapsed_ms(started));
             if let Some(usage) = result.facts.usage.as_ref() {

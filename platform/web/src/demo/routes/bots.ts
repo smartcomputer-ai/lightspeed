@@ -38,8 +38,7 @@ import {
   steerRun,
   demoAccess,
 } from "../engine";
-import type { BotRecord, DemoStore, SessionRecord, StoredBotTrigger, UniverseState } from "../store";
-import { sessionSummaryOf } from "../fixtures/builders";
+import { basicSessionSummary, type BotRecord, type DemoStore, type SessionRecord, type StoredBotTrigger, type UniverseState } from "../store";
 import { foldActivity } from "@/components/activity-dot";
 import { badRequest, conflict, intQuery, notFound, readBody, universeFor } from "./common";
 
@@ -130,10 +129,10 @@ function botSessionsOf(universe: UniverseState, record: BotRecord): SessionSumma
   const own = (record.state?.sessions ?? [])
     .map((session) => universe.sessions.get(session.sessionId))
     .filter((session): session is SessionRecord => session !== undefined)
-    .map(sessionSummaryOf);
+    .map(basicSessionSummary);
   const descendants = record.descendants.map((child) => {
     const live = universe.sessions.get(child.id);
-    return live ? sessionSummaryOf(live) : child;
+    return live ? basicSessionSummary(live) : child;
   });
   return [...own, ...descendants];
 }

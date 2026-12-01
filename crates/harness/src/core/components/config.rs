@@ -403,17 +403,18 @@ impl CodeModeFeature {
     }
 }
 
-/// Grants sub-agent delegation: `agent_run` (joined) and `agent_spawn`
-/// (promise) over the allowlisted agent profiles, bounded by root-scoped,
-/// attenuating limits.
+/// Grants joined and promise-based delegation to named profiles and
+/// environment agents. Descendants inherit the root's work limits.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubagentsFeature {
     #[serde(default = "default_feature_version")]
     pub version: u32,
-    /// The agent menu: profiles the model may run. Ids must name existing
-    /// profiles at admission; the list is the authority.
+    /// Native profiles the parent may delegate to.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agents: Vec<SubagentAgentConfig>,
+    /// Allow delegation to advertised agents on attachments that grant execution.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_environment_agents: bool,
     #[serde(flatten)]
     pub limits: SubagentLimits,
 }
@@ -423,22 +424,43 @@ impl Default for SubagentsFeature {
         Self {
             version: CURRENT_FEATURE_VERSION,
             agents: Vec::new(),
+            allow_environment_agents: false,
             limits: SubagentLimits::default(),
         }
     }
 }
 
 impl SubagentsFeature {
-    pub fn agent_allowed(&self, profile_id: &str) -> bool {
-        self.agents
-            .iter()
-            .any(|agent| agent.profile_id == profile_id)
+    pub fn can_delegate(&self) -> bool {
+        !self.agents.is_empty() || self.allow_environment_agents
+    }
+
+    pub fn agent_allowed(&self, name: &str) -> bool {
+        self.agents.iter().any(|agent| agent.profile_id == name)
+    }
+
+    pub fn environment_agent_allowed(
+        &self,
+        environment_id: &str,
+        environments: Option<&EnvironmentsFeature>,
+    ) -> bool {
+        self.allow_environment_agents
+            && environments
+                .and_then(|feature| feature.attachment(environment_id))
+                .is_some_and(|attachment| attachment.access.allows_exec())
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubagentAgentConfig {
     pub profile_id: String,
+}
+
+/// Identifies an advertised agent on its environment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentExternalConfig {
+    pub environment_id: String,
+    pub agent_id: String,
 }
 
 /// Root-scoped sub-agent limits. Every descendant of a root session counts
@@ -449,7 +471,7 @@ pub struct SubagentLimits {
     /// A child at depth `d` may spawn only while `d + 1 <= max_depth`.
     #[serde(default = "default_subagent_max_depth")]
     pub max_depth: u32,
-    /// Open sessions under the root, excluding the root itself.
+    /// Outstanding assignments across the entire delegation tree.
     #[serde(default = "default_subagent_max_concurrent")]
     pub max_concurrent: u32,
     /// Per-child run deadline. `None` means a child's run has no time limit.
@@ -659,6 +681,10 @@ pub struct McpFeature {
     /// Attached servers have unique ids. An empty list grants no MCP tools.
     #[serde(default)]
     pub servers: Vec<McpServerAttachment>,
+    /// Offers the MCP servers installed on the session's active environment.
+    /// Absent offers none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<EnvironmentMcpConfig>,
 }
 
 impl Default for McpFeature {
@@ -666,8 +692,46 @@ impl Default for McpFeature {
         Self {
             version: CURRENT_FEATURE_VERSION,
             servers: Vec::new(),
+            environment: None,
         }
     }
+}
+
+/// How a session uses the MCP servers its active environment advertises.
+/// They have no catalog record, so exposure and approval are set here for all
+/// of them. They run on the environment and are always called by the runtime,
+/// never by a model provider. Using them needs `exec` access to the
+/// environment: a server runs code with the environment's credentials.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvironmentMcpConfig {
+    #[serde(default = "search_exposure")]
+    pub exposure: crate::RemoteMcpExposure,
+    #[serde(default = "never_approve")]
+    pub approval: crate::RemoteMcpApprovalPolicy,
+    /// Non-empty subset of the advertised server names offered to this
+    /// session; absent offers every advertised server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub servers: Option<Vec<String>>,
+}
+
+impl Default for EnvironmentMcpConfig {
+    fn default() -> Self {
+        Self {
+            exposure: search_exposure(),
+            approval: never_approve(),
+            servers: None,
+        }
+    }
+}
+
+/// Search needs no tool list until the model asks for one, so the environment
+/// is not woken and no server is started just to build a request.
+fn search_exposure() -> crate::RemoteMcpExposure {
+    crate::RemoteMcpExposure::Search
+}
+
+fn never_approve() -> crate::RemoteMcpApprovalPolicy {
+    crate::RemoteMcpApprovalPolicy::Never
 }
 
 /// A selected universe MCP server. Its catalog record owns connection,
@@ -896,16 +960,16 @@ fn validate_features(
     if let Some(mcp) = &features.mcp {
         validate_feature_version("mcp", mcp.version)?;
         validate_mcp_feature(mcp)?;
+        if mcp.environment.is_some() && features.environments.is_none() {
+            return Err(DomainError::InvariantViolation(
+                "mcp environment servers require the environments feature".to_owned(),
+            ));
+        }
     }
     Ok(())
 }
 
 fn validate_subagents_feature(subagents: &SubagentsFeature) -> Result<(), DomainError> {
-    if subagents.agents.is_empty() {
-        return Err(DomainError::InvariantViolation(
-            "subagents feature must list at least one agent profile".to_owned(),
-        ));
-    }
     let mut seen = std::collections::BTreeSet::new();
     for agent in &subagents.agents {
         if agent.profile_id.trim().is_empty() {
@@ -1167,6 +1231,30 @@ fn validate_mcp_feature(mcp: &McpFeature) -> Result<(), DomainError> {
             }
         }
     }
+    if let Some(servers) = mcp
+        .environment
+        .as_ref()
+        .and_then(|environment| environment.servers.as_ref())
+    {
+        if servers.is_empty() {
+            return Err(DomainError::InvariantViolation(
+                "mcp environment servers subset must be non-empty; omit it to offer every advertised server".to_owned(),
+            ));
+        }
+        let mut names = std::collections::BTreeSet::new();
+        for server in servers {
+            if server.trim().is_empty() {
+                return Err(DomainError::InvariantViolation(
+                    "mcp environment servers subset contains an empty server name".to_owned(),
+                ));
+            }
+            if !names.insert(server.as_str()) {
+                return Err(DomainError::InvariantViolation(format!(
+                    "mcp environment servers subset lists {server} twice"
+                )));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1385,10 +1473,7 @@ mod tests {
             };
             let events = [
                 CoreAgentEvent::Lifecycle(CoreAgentLifecycleEvent::Opened { config: original }),
-                CoreAgentEvent::Context(ContextEvent::EntriesApplied {
-                    base_revision: 0,
-                    entries: vec![native],
-                }),
+                CoreAgentEvent::Context(ContextEvent::entries_applied(0, vec![native])),
             ];
             let entry = |seq, event| CoreAgentEntry {
                 position: SessionPosition {
@@ -1857,6 +1942,43 @@ mod tests {
     }
 
     #[test]
+    fn environment_delegation_can_be_enabled_without_a_native_profile() {
+        let mut policy = SubagentsFeature::default();
+        validate_subagents_feature(&policy).expect("a grant with no enabled targets is inert");
+        assert!(!policy.can_delegate());
+        policy.allow_environment_agents = true;
+        assert!(policy.can_delegate());
+        validate_subagents_feature(&policy).expect("an environment-only grant is valid");
+        assert!(!policy.environment_agent_allowed("dev", None));
+        let mut environments = EnvironmentsFeature {
+            environments: vec![EnvironmentAttachment {
+                environment_id: "dev".into(),
+                default: false,
+                access: EnvironmentAccess::Read,
+                working_directory: None,
+            }],
+            ..Default::default()
+        };
+        for access in [
+            EnvironmentAccess::Read,
+            EnvironmentAccess::Edit,
+            EnvironmentAccess::Exec,
+            EnvironmentAccess::Jobs,
+        ] {
+            environments.environments[0].access = access;
+            assert_eq!(
+                policy.environment_agent_allowed("dev", Some(&environments)),
+                access.allows_exec()
+            );
+            assert!(!policy.environment_agent_allowed("other", Some(&environments)));
+        }
+        policy.allow_environment_agents = false;
+        validate_subagents_feature(&policy).expect("the switch can be turned off independently");
+        assert!(!policy.can_delegate());
+        assert!(!policy.environment_agent_allowed("dev", Some(&environments)));
+    }
+
+    #[test]
     fn subagent_run_timeout_is_unset_by_default_unbounded_when_set_and_never_zero() {
         assert_eq!(SubagentLimits::default().run_timeout_ms, None);
 
@@ -2163,6 +2285,43 @@ mod tests {
         narrowed
             .validate()
             .expect("a non-empty unique subset is valid");
+    }
+
+    #[test]
+    fn mcp_environment_servers_need_the_environments_feature_and_a_sound_subset() {
+        let with = |environment: EnvironmentMcpConfig, environments: bool| {
+            let mut config = config(ProviderApiKind::OpenAiResponses, None);
+            config.features.environments = environments.then(EnvironmentsFeature::default);
+            config.features.mcp = Some(McpFeature {
+                environment: Some(environment),
+                ..Default::default()
+            });
+            config.validate()
+        };
+        with(EnvironmentMcpConfig::default(), true).expect("defaults are valid");
+        assert!(
+            with(EnvironmentMcpConfig::default(), false).is_err(),
+            "the servers belong to an attached environment"
+        );
+        for servers in [
+            vec![],
+            vec!["".to_owned()],
+            vec!["browser".to_owned(), "browser".to_owned()],
+        ] {
+            let subset = EnvironmentMcpConfig {
+                servers: Some(servers.clone()),
+                ..Default::default()
+            };
+            assert!(with(subset, true).is_err(), "{servers:?}");
+        }
+        let default = EnvironmentMcpConfig::default();
+        assert_eq!(default.exposure, crate::RemoteMcpExposure::Search);
+        assert_eq!(default.approval, crate::RemoteMcpApprovalPolicy::Never);
+        assert_eq!(
+            serde_json::from_value::<EnvironmentMcpConfig>(serde_json::json!({})).unwrap(),
+            default,
+            "an empty setting takes the defaults"
+        );
     }
 
     #[test]

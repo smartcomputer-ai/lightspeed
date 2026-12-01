@@ -67,8 +67,10 @@ async fn create(store: &PgStore, id: &str, parent: Option<&str>) {
                 root_session_id: SessionId::new(parent),
                 depth: 1,
                 invocation_id: format!("call-{id}"),
-                profile_id: "child".into(),
-                profile_revision: 1,
+                agent: harness::storage::SubagentOriginAgent::Profile {
+                    profile_id: "child".into(),
+                    profile_revision: 1,
+                },
                 limits: SubagentLimits::default(),
             }),
             delete_after_close_ms: None,
@@ -351,15 +353,15 @@ async fn exercise(pool: &sqlx::PgPool) {
     );
     assert_eq!(
         append(&[
-            harness::event_kind::APPROVAL_REQUESTED,
-            harness::event_kind::APPROVAL_RUN_PARKED
+            harness::event_kind::INTERACTION_REQUESTED,
+            harness::event_kind::INTERACTION_RUN_PARKED
         ])
         .await,
         SessionActivity::Waiting
     );
     assert_eq!(
         append(&[
-            harness::event_kind::APPROVAL_DECIDED,
+            harness::event_kind::INTERACTION_RESPONDED,
             harness::event_kind::RUN_COMPLETED
         ])
         .await,
@@ -396,7 +398,7 @@ async fn exercise(pool: &sqlx::PgPool) {
 }
 
 fn activity_event(kind: &str) -> CoreAgentEvent {
-    use harness::{ApprovalEvent, RunEvent, RunId, event_kind};
+    use harness::{InteractionEvent, RunEvent, RunId, event_kind};
     let run_id = RunId::new(1);
     match kind {
         event_kind::RUN_STARTED => CoreAgentEvent::Run(RunEvent::Started { run_id }),
@@ -404,31 +406,38 @@ fn activity_event(kind: &str) -> CoreAgentEvent {
             run_id,
             output: None,
         }),
-        event_kind::APPROVAL_REQUESTED => CoreAgentEvent::Approval(ApprovalEvent::Requested {
-            approval: harness::ApprovalRequested {
-                approval_id: harness::ApprovalId::new("approval_1"),
-                run_id,
-                subject: harness::ApprovalSubject::McpToolCall {
-                    server_id: "server".to_owned(),
-                    server_label: "server".to_owned(),
-                    tool_name: "tool".to_owned(),
-                    arguments_ref: harness::BlobRef::from_bytes(b"{}"),
+        event_kind::INTERACTION_REQUESTED => {
+            CoreAgentEvent::Interaction(InteractionEvent::Requested {
+                interaction: harness::InteractionRequest {
+                    interaction_id: harness::InteractionId::new("interaction_1"),
+                    run_id,
+                    kind: harness::InteractionKind::Approval,
+                    fields: Vec::new(),
+                    subject: harness::InteractionSubject::McpToolCall {
+                        server_id: "server".to_owned(),
+                        server_label: "server".to_owned(),
+                        tool_name: "tool".to_owned(),
+                        arguments_ref: harness::BlobRef::from_bytes(b"{}"),
+                    },
+                    continuation: harness::InteractionContinuation::ProviderMcp {
+                        provider_request_id: "request".to_owned(),
+                    },
                 },
-                continuation: harness::ApprovalContinuation::ProviderMcp {
-                    provider_request_id: "request".to_owned(),
-                },
-            },
-        }),
-        event_kind::APPROVAL_RUN_PARKED => {
-            CoreAgentEvent::Approval(ApprovalEvent::RunParked { run_id })
+            })
         }
-        event_kind::APPROVAL_DECIDED => CoreAgentEvent::Approval(ApprovalEvent::Decided {
-            approval_id: harness::ApprovalId::new("approval_1"),
-            run_id,
-            decision: harness::ApprovalDecision::Approved,
-            note: None,
-            decided_by: None,
-        }),
+        event_kind::INTERACTION_RUN_PARKED => {
+            CoreAgentEvent::Interaction(InteractionEvent::RunParked { run_id })
+        }
+        event_kind::INTERACTION_RESPONDED => {
+            CoreAgentEvent::Interaction(InteractionEvent::Responded {
+                interaction_id: harness::InteractionId::new("interaction_1"),
+                run_id,
+                action: harness::InteractionAction::Accept,
+                values: Default::default(),
+                note: None,
+                responded_by: None,
+            })
+        }
         other => panic!("no fixture for event kind {other}"),
     }
 }

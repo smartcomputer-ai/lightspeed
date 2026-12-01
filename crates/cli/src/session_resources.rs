@@ -34,7 +34,7 @@ pub(crate) struct ConfigArgs {
 }
 #[derive(Subcommand, Debug, Clone)]
 enum ConfigCommand {
-    /// Read the effective session configuration (use --json for a reusable document).
+    /// Read the saved session configuration (use --json for a reusable document).
     Read(ReadArgs),
     /// Replace configuration from a SessionConfig JSON file, with revision checking.
     Put {
@@ -60,7 +60,7 @@ pub(crate) async fn config(args: ConfigArgs) -> Result<()> {
             expected_revision,
             json,
         } => {
-            let config: api::SessionConfig = serde_json::from_slice(
+            let config: api::SessionConfigDocument = serde_json::from_slice(
                 &std::fs::read(&file).with_context(|| format!("read {}", file.display()))?,
             )
             .context("invalid SessionConfig document")?;

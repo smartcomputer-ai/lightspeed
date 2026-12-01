@@ -1,4 +1,5 @@
-import type { ActiveRun, TranscriptEntry, TranscriptRunSummary } from "./transcript";
+import type { ActiveRun, TranscriptEntry, TranscriptQuestion, TranscriptRunSummary } from "./transcript";
+import { foldQuestions } from "./questions";
 import { isEmphasizedToolFailure } from "./tool-failures";
 
 /// One level of structure over the flat transcript: the entries a run
@@ -19,9 +20,15 @@ export interface RunSection {
   work: TranscriptEntry[];
   /// The recorded output of a finished run, shown outside the fold.
   reply?: TranscriptMessage;
+  /// Questions a finished run asked, shown outside the fold above the
+  /// reply: open ones stay answerable, settled ones show their answer. A
+  /// live run keeps them in its work, where they were asked.
+  questions?: TranscriptQuestion[];
   summary?: TranscriptRunSummary;
   /// The engine is still executing this run.
   live: boolean;
+  /// A local send is waiting for its first live or terminal update.
+  starting?: boolean;
 }
 
 export type TranscriptSystemEntry = Extract<TranscriptEntry, { kind: "system" }>;
@@ -38,23 +45,30 @@ export type TranscriptSection =
 /// reports an active run that has produced nothing yet, an empty live
 /// section stands in for it so the status row has a home.
 export function sectionsByRun(
-  entries: TranscriptEntry[],
+  transcript: TranscriptEntry[],
   activeRun: ActiveRun | null,
 ): TranscriptSection[] {
+  const entries = foldQuestions(transcript);
   const sections: TranscriptSection[] = [];
   let open: RunSection | null = null;
 
   const close = (section: RunSection) => {
+    const questions = section.work.filter((entry): entry is TranscriptQuestion => entry.kind === "question");
+    if (questions.length) {
+      section.questions = questions;
+      section.work = section.work.filter((entry) => entry.kind !== "question");
+    }
     const outputRef = section.summary?.outputContentRef;
     for (let index = section.work.length - 1; index >= 0; index -= 1) {
       const entry = section.work[index]!;
-      // A loaded completion is authoritative, including an explicit empty
-      // output. Never substitute an interim note when its output isn't loaded.
-      const matches = outputRef !== undefined
-        ? outputRef !== null && entry.kind === "message"
-          && entry.contentRef === outputRef && entry.runId === section.runId
-        : index === section.work.length - 1;
-      if (matches && entry.kind === "message" && entry.role === "assistant") {
+      if (entry.kind !== "message" || entry.role !== "assistant") continue;
+      // A completion identifies its output by CAS reference. Without one, a
+      // native run's last message is its reply; an external agent's message
+      // is a reply only when the run recorded it as output.
+      let matches: boolean;
+      if (outputRef != null) matches = entry.runId === section.runId && entry.contentRef === outputRef;
+      else matches = !entry.external && outputRef === undefined && index === section.work.length - 1;
+      if (matches) {
         section.reply = entry;
         section.work = section.work.filter((_, i) => i !== index);
         break;
@@ -103,7 +117,17 @@ export function sectionsByRun(
       }
       continue;
     }
-    if (entry.kind === "marker" && !open) {
+    if (entry.kind === "question" && !open) {
+      // Asked by a run that has already ended in this window: it joins
+      // that run, never a second section with the same run.
+      const owner = [...sections].reverse().find((section): section is RunSection =>
+        section.kind === "run" && section.runId === entry.runId);
+      if (owner) {
+        owner.questions = [...(owner.questions ?? []), entry];
+        continue;
+      }
+    }
+    if ((entry.kind === "marker" || entry.kind === "agent-note") && !open) {
       sections.push({ kind: "entry", key: entry.key, entry });
       continue;
     }
@@ -131,8 +155,10 @@ export function sectionsByRun(
 /// identity, so a finished run compares equal and can skip rendering.
 export function sameRunSection(a: RunSection, b: RunSection): boolean {
   return a === b || (
-    a.key === b.key && a.runId === b.runId && a.live === b.live
+    a.key === b.key && a.runId === b.runId && a.live === b.live && a.starting === b.starting
     && a.input === b.input && a.reply === b.reply && a.summary === b.summary
+    && (a.questions?.length ?? 0) === (b.questions?.length ?? 0)
+    && (a.questions ?? []).every((entry, index) => entry === b.questions?.[index])
     && a.work.length === b.work.length && a.work.every((entry, index) => entry === b.work[index])
   );
 }

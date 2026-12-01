@@ -2,6 +2,7 @@ import { normalizeEndpoint } from "./endpoint.js";
 import type { ClientConnectionResponse, ClientOperationId, ClientOperationParams, ClientOperationResult } from "./operations.js";
 import { PlatformHelpers } from "./generated/platform-helpers.js";
 import { PLATFORM_OPERATIONS, type PlatformOperationId, type PlatformOperationParams } from "./generated/platform.js";
+import { applySessionFollowUpdate, readSessionFollowStream, sessionFollowState, type SessionFollowFrame } from "./session-follow.js";
 import { readEventStream } from "./event-stream.js";
 import type { AgentNotification, UniverseWatchParams } from "./generated/types.js";
 import type {
@@ -157,20 +158,29 @@ export class LightspeedClient extends LightspeedHelpers {
 
   /** Open one authenticated watch. Useful to proxy its body; cancel it on disconnect. */
   async openWatch(params: UniverseWatchParams = {}, options: CallOptions = {}): Promise<Response> {
+    return this.openStream("universe/watch", params, options);
+  }
+
+  /** Open one session transcript stream, including pending drafts. */
+  openFollowSession(params: OperationParams<"session/events/follow">, options: CallOptions = {}): Promise<Response> {
+    return this.openStream("session/events/follow", params, options);
+  }
+
+  private async openStream<M extends "universe/watch" | "session/events/follow">(method: M, params: OperationParams<M>, options: CallOptions): Promise<Response> {
     const admission = new AbortController();
     const timer = setTimeout(() => admission.abort(), 15_000);
     let response: Response;
     try {
-      response = await this.request("universe/watch", params, {
+      response = await this.request(method, params, {
         ...options,
         signal: options.signal ? AbortSignal.any([options.signal, admission.signal]) : admission.signal,
       });
     } finally { clearTimeout(timer); }
     if (!response.headers.get("content-type")?.startsWith("text/event-stream")) {
       await response.body?.cancel();
-      throw new LightspeedTransportError("Watch response was not an event stream");
+      throw new LightspeedTransportError("Response was not an event stream");
     }
-    if (!response.body) throw new LightspeedTransportError("Watch response has no body");
+    if (!response.body) throw new LightspeedTransportError("Event stream response has no body");
     return response;
   }
 
@@ -202,6 +212,36 @@ export class LightspeedClient extends LightspeedHelpers {
     }
   }
 
+  /**
+   * Follow committed events and live drafts. Each frame carries the events it committed
+   * and the state after it. A reconnect resumes after the last applied event and starts
+   * again with no drafts.
+   */
+  async *followSession(sessionId: string, options: WatchOptions & { after?: number } = {}): AsyncGenerator<SessionFollowFrame> {
+    let state = sessionFollowState(options.after ?? 0);
+    let attempts = 0;
+    while (!options.signal?.aborted) {
+      try {
+        state = sessionFollowState(state.cursor);
+        const response = await this.openFollowSession({ sessionId, after: state.cursor }, options);
+        const readOne = (seq: number) => this.readEvents(sessionId, { ...callOptions(options), after: {seq}, limit: 1 });
+        for await (const update of readSessionFollowStream(response.body!, readOne)) {
+          state = applySessionFollowUpdate(state, update);
+          attempts = 0;
+          yield { events: update.events, state };
+        }
+      } catch (error) {
+        if (options.signal?.aborted) return;
+        const retryable = error instanceof LightspeedTransportError ? error.transient :
+          error instanceof LightspeedApiError && (error.status >= 500 || error.status === 408 || error.status === 429);
+        if (!retryable || options.reconnect === false) throw error;
+      }
+      if (options.reconnect === false) return;
+      try { await sleep(Math.min(30_000, 1_000 * 2 ** Math.min(attempts++, 5)), options.signal); }
+      catch (error) { if (options.signal?.aborted) return; throw error; }
+    }
+  }
+
   async call<M extends ClientOperationId>(
     operation: M,
     params: ClientOperationParams<M>,
@@ -212,7 +252,7 @@ export class LightspeedClient extends LightspeedHelpers {
     }
     const runtimeOperation = operation as OperationId;
     if (!Object.hasOwn(OPERATION_INFO, runtimeOperation)) throw new TypeError(`Unknown operation: ${operation}`);
-    if (OPERATION_INFO[runtimeOperation].streaming) throw new LightspeedTransportError("Use watch() for universe/watch");
+    if (OPERATION_INFO[runtimeOperation].streaming) throw new LightspeedTransportError(runtimeOperation === "universe/watch" ? "Use watch() for universe/watch" : "Use followSession() for session/events/follow");
     const response = await this.request(runtimeOperation, params as OperationParams<OperationId>, options);
     if (HTTP_OPERATIONS[runtimeOperation].transfer === "binaryDownload") {
       try { return new Uint8Array(await response.arrayBuffer()) as ClientOperationResult<M>; }

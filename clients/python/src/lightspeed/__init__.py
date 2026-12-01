@@ -11,6 +11,7 @@ from ._connection_types import ClientConnectionResponse, PlatformConnectionRespo
 from ._generated import CLIENT_HELPERS, MANUAL_CLIENT_HELPERS, OPERATION_INFO, OPERATIONS, NOTIFICATIONS
 from .client import TERMINAL_STATUSES, AsyncLightspeedClient, AwaitRunResult, generate_submission_id
 from .errors import LightspeedApiError, LightspeedTransportError
+from .follow import SessionFollowFrame, SessionFollowState, apply_session_follow_update, same_session_draft
 from .timeline import RunTimelineItem, run_timeline
 
 __all__ = [
@@ -27,9 +28,13 @@ __all__ = [
     "OPERATION_INFO",
     "NOTIFICATIONS",
     "RunTimelineItem",
+    "SessionFollowFrame",
+    "SessionFollowState",
     "TERMINAL_STATUSES",
+    "apply_session_follow_update",
     "generate_submission_id",
     "run_timeline",
+    "same_session_draft",
     "types",
     "platform_types",
     "PLATFORM_OPERATIONS",

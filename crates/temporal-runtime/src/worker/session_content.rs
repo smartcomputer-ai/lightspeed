@@ -259,6 +259,7 @@ mod tests {
         ));
         let mut events = vec![
             stored(CoreAgentEvent::Context(ContextEvent::EntriesApplied {
+                retain_catalog_history: false,
                 base_revision: 0,
                 entries: vec![context_entry(&image, 1)],
             })),

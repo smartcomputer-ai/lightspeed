@@ -3,6 +3,7 @@ import { DeleteSessionDialog } from "@/components/session/delete-session-dialog"
 import { useSessionCompaction } from "@/lib/sessions/compaction";
 import { useDictationAvailability } from "@/lib/use-dictation";
 import { ShareSessionDialog, useCanShareSession, useSessionOwner } from "@/components/session/sharing";
+import { EnvironmentAgentForm, type EnvironmentAgentSelection } from "@/components/session/environment-agent-form";
 import { SessionDot } from "@/components/activity-dot";
 import { SessionActionsMenu } from "@/components/session/session-actions-menu";
 import { requestRowMenu } from "@/lib/row-menu";
@@ -15,7 +16,7 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
-import { AddIcon, BotIcon, ConfigureIcon, DeleteIcon, FilterIcon, LoadingIcon, RemoveIcon, SelectModeIcon, SessionCloseIcon, SessionIcon } from "@/icons";
+import { AddIcon, BotIcon, ConfigureIcon, DeleteIcon, FilterIcon, LoadingIcon, QuestionIcon, RemoveIcon, SelectModeIcon, SessionCloseIcon, SessionIcon } from "@/icons";
 import {
   api,
   botLabel,
@@ -26,7 +27,7 @@ import {
   type ProfileSummary,
   type SessionListPage,
   type SessionRunAccepted,
-  type SessionRunApprovalsDecided,
+  type SessionInteractionsResponded,
   SessionRunCancelled,
   SessionRunSteered,
   SessionRunView,
@@ -35,6 +36,7 @@ import {
   type SessionView,
 } from "@/api";
 import { Button } from "@/components/ui/button";
+import { ButtonGroup } from "@/components/ui/button-group";
 import { Badge } from "@/components/ui/badge";
 import { Checkbox } from "@/components/ui/checkbox";
 import { DropdownMenuItem } from "@/components/ui/dropdown-menu";
@@ -96,13 +98,22 @@ import { findFileReference, filesByHandle } from "@/lib/file-references";
 import { appHref, blobHref } from "@/lib/blob-view";
 import { Switch } from "@/components/ui/switch";
 import {
-  ApprovalCards,
   QueuedRunsBar,
   SystemChips,
   TranscriptEntryView,
   type QueuedRunItem,
 } from "@/components/session/transcript-view";
 import { RunSectionView } from "@/components/session/run-section";
+import {
+  InteractionCards,
+  InteractionResponseContext,
+  type InteractionResponder,
+  type InteractionResponding,
+  type InteractionValues,
+  type LocalInteractionResponse,
+} from "@/components/session/interaction-cards";
+import { questionKey } from "@/lib/sessions/transcript";
+import type { TranscriptSection } from "@/lib/sessions/run-sections";
 import { TranscriptMotionProvider } from "@/components/session/transcript-motion";
 import { TranscriptLinksContext, type TranscriptLinks } from "@/components/session/tool-trace";
 import { projectSubmissions, submissionReducer, type LocalSubmission } from "@/lib/sessions/submissions";
@@ -119,10 +130,11 @@ import {
   type TranscriptMedia,
 } from "@/lib/sessions/transcript";
 import type { SentAttachment } from "@/lib/composer-attachments";
-import type { RunView } from "@lightspeed-ai/sdk";
+import type { InteractionAction, InteractionView, RunView } from "@lightspeed-ai/sdk";
 import { postUntilAccepted } from "@/lib/sessions/held-request";
 import { queuedMessage, queuedRecoverySubmissionId, readQueuedRecovery, steeringWasNotSubmitted, storeQueuedRecovery, type QueuedMessageRecovery } from "@/lib/sessions/queued-message";
 import { useSessionConfigEditorOptions } from "@/lib/sessions/editor-options";
+import { externalAgentSettingsIdle } from "@/lib/sessions/external-agent-settings";
 import { controlledSessionBotId, controlledSessionOwnerLabel } from "@/lib/sessions/lifecycle-controller";
 import {
   resourceFeatureDisableReasons,
@@ -993,7 +1005,7 @@ function SessionListItem({
       // A sub-agent row is marked by its indent and ↳; its lineage is the
       // title's tooltip.
       titleHint={origin
-        ? `Sub-agent of ${origin.parentSessionId} (depth ${origin.depth}, profile ${origin.agent.profileId} rev ${origin.agent.revision})`
+        ? `Sub-agent of ${origin.parentSessionId} (depth ${origin.depth}, ${"external" in origin.agent ? `agent ${origin.agent.external.agentId} on ${origin.agent.external.environmentId}` : `profile ${origin.agent.profileId} rev ${origin.agent.revision}`})`
         : displayName ? undefined : session.id}
       marks={sessionMetaItems({
         session,
@@ -1031,10 +1043,16 @@ function NewSessionDialog({
   onClosed?: () => void;
   search: string;
 }) {
-  const canSetRetention = useActionPermissions(universeId).can("setSessionRetention");
+  const permissions = useActionPermissions(universeId);
+  const canSetRetention = permissions.can("setSessionRetention");
+  const canConfigure = permissions.can("configureSession");
+  const externalSessionsEnabled = useFeature("externalSessions");
+  const canStartAgent = externalSessionsEnabled && canConfigure
+    && permissions.can("createSession") && permissions.can("useResource");
+  const [engine, setEngine] = useState<"core" | "external">("core");
+  const external = canStartAgent && engine === "external";
   const [displayName, setDisplayName] = useState("");
   const [profileId, setProfileId] = useState("");
-  const canConfigure = useActionPermissions(universeId).can("configureSession");
   const [step, setStep] = useState<"basics" | "setup">("basics");
   const [inlineProfile, setInlineProfile] = useState<InlineProfile | null>(null);
   const [configError, setConfigError] = useState<string | null>(null);
@@ -1046,16 +1064,16 @@ function NewSessionDialog({
   const profiles = useQuery({
     queryKey: ["profiles", universeId],
     queryFn: () => api<ProfileSummary[]>("GET", `/api/ui/universes/${universeId}/profiles`),
-    enabled: open,
+    enabled: open && !external,
   });
   const selectedProfile = useQuery({
     queryKey: ["profile", universeId, profileId],
     queryFn: () =>
       api<ProfileDocument>("GET", `/api/ui/universes/${universeId}/profiles/${profileId}`),
-    enabled: open && Boolean(profileId),
+    enabled: open && !external && Boolean(profileId),
   });
   const editorOptions = useSessionConfigEditorOptions(universeId, open && step === "setup");
-  const defaults = useModelDefaults(universeId, open);
+  const defaults = useModelDefaults(universeId, open && !external);
   const creationProfile = profileForCreate(profileId, canConfigure ? inlineProfile : null, selectedProfile.data);
   const effectiveModel = resolveCreationModel(
     creationProfile.kind === "inline" ? modelFromConfig(creationProfile.profile.config) : null,
@@ -1086,16 +1104,17 @@ function NewSessionDialog({
   }, [open]);
 
   const create = useMutation({
-    mutationFn: () =>
+    mutationFn: (selection?: EnvironmentAgentSelection) =>
       api<SessionView>("POST", `/api/ui/universes/${universeId}/sessions`, {
         ...(displayName.trim() ? { displayName: displayName.trim() } : {}),
-        profile: creationProfile,
+        ...(selection ? { engine: selection } : { profile: creationProfile }),
       }),
     onSuccess: async (session) => {
       await queryClient.invalidateQueries({ queryKey: ["sessions", universeId] });
       const target = session.id;
       setDisplayName("");
       setProfileId("");
+      setEngine("core");
       setStep("basics");
       setInlineProfile(null);
       setConfigError(null);
@@ -1122,10 +1141,10 @@ function NewSessionDialog({
   });
 
   /// Creates the session and sends the dialog off to warp meanwhile.
-  const launch = () => {
+  const launch = (selection?: EnvironmentAgentSelection) => {
     warpStarted.current = performance.now();
     setWarp(true);
-    create.mutate();
+    create.mutate(selection);
   };
 
   const submit = (event: FormEvent) => {
@@ -1146,6 +1165,7 @@ function NewSessionDialog({
     if (!next && !create.isPending) {
       setDisplayName("");
       setProfileId("");
+      setEngine("core");
       setStep("basics");
       setInlineProfile(null);
       setConfigError(null);
@@ -1171,6 +1191,19 @@ function NewSessionDialog({
     ? setupResourceFeatureError(inlineProfile)
     : null;
 
+  const nameField = (
+    <Field>
+      <FieldLabel htmlFor="new-session-name">Name</FieldLabel>
+      <Input
+        id="new-session-name"
+        value={displayName}
+        onChange={(e) => setDisplayName(e.target.value)}
+        placeholder="Scratch chat"
+        autoFocus
+      />
+    </Field>
+  );
+
   return (
     <Dialog open={open} onOpenChange={changeOpen} onOpenChangeComplete={(next) => { if (!next) onClosed?.(); }}>
       <DialogContent
@@ -1178,83 +1211,94 @@ function NewSessionDialog({
         warp={warp}
         className={step === "setup"
           ? "h-[min(92dvh,900px)] grid-rows-[auto_minmax(0,1fr)_auto] gap-0 p-0 sm:max-w-4xl"
-          : undefined}
+          : "max-h-[92dvh] overflow-y-auto"}
       >
         {step === "basics" ? (
           <>
             <DialogHeader>
               <DialogTitle>New session</DialogTitle>
               <DialogDescription>
-                {canConfigure ? "Start from a named profile or customize an inline setup for this session." : "Start with the universe defaults or choose an existing profile."}
+                {external ? "Choose an installed agent to run in an environment."
+                  : canConfigure ? "Start from a named profile or customize an inline setup for this session."
+                  : "Start with the universe defaults or choose an existing profile."}
               </DialogDescription>
             </DialogHeader>
-            <form onSubmit={submit} className="grid gap-4">
-              <Field>
-                <FieldLabel htmlFor="new-session-name">Name</FieldLabel>
-                <Input
-                  id="new-session-name"
-                  value={displayName}
-                  onChange={(e) => setDisplayName(e.target.value)}
-                  placeholder="Scratch chat"
-                  autoFocus
-                />
-              </Field>
-              <Field>
-                <FieldLabel>Profile</FieldLabel>
-                <Select
-                  value={profileId}
-                  onValueChange={(value) => {
-                    setProfileId(value as string);
-                    setInlineProfile(null);
-                    setConfigError(null);
-                    setRetentionError(null);
-                    setError(null);
-                  }}
+            {canStartAgent && (
+              <ButtonGroup aria-label="Session engine">
+                {(["core", "external"] as const).map((value) => (
+                  <Button key={value} type="button" size="sm"
+                    aria-pressed={engine === value} disabled={create.isPending}
+                    onClick={() => { setEngine(value); setError(null); }}>
+                    {value === "core" ? "Lightspeed" : "External Agent"}
+                  </Button>
+                ))}
+              </ButtonGroup>
+            )}
+            {external ? (
+              <EnvironmentAgentForm universeId={universeId} error={error} pending={create.isPending}
+                onCancel={() => changeOpen(false)} onLaunch={launch}>
+                {nameField}
+              </EnvironmentAgentForm>
+            ) : (
+              <form onSubmit={submit} className="grid gap-4">
+                {nameField}
+                <Field>
+                  <FieldLabel>Profile</FieldLabel>
+                  <Select
+                    value={profileId}
+                    onValueChange={(value) => {
+                      setProfileId(value as string);
+                      setInlineProfile(null);
+                      setConfigError(null);
+                      setRetentionError(null);
+                      setError(null);
+                    }}
+                  >
+                    <SelectTrigger className="w-full">
+                      <SelectValue>
+                        {(value: string) =>
+                          value
+                            ? (profiles.data?.find((p) => p.profileId === value)?.displayName ?? value)
+                            : "No profile (universe default)"
+                        }
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="">No profile (universe default)</SelectItem>
+                      {(profiles.data ?? []).map((profile) => (
+                        <SelectItem key={profile.profileId} value={profile.profileId}>
+                          {profile.displayName ?? profile.profileId}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </Field>
+                {modelSummary}
+                {canConfigure && <Button
+                  type="button"
+                  variant="outline"
+                  disabled={Boolean(profileId) && selectedProfile.isLoading}
+                  onClick={customize}
                 >
-                  <SelectTrigger className="w-full">
-                    <SelectValue>
-                      {(value: string) =>
-                        value
-                          ? (profiles.data?.find((p) => p.profileId === value)?.displayName ?? value)
-                          : "No profile (universe default)"
-                      }
-                    </SelectValue>
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="">No profile (universe default)</SelectItem>
-                    {(profiles.data ?? []).map((profile) => (
-                      <SelectItem key={profile.profileId} value={profile.profileId}>
-                        {profile.displayName ?? profile.profileId}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </Field>
-              {modelSummary}
-              {canConfigure && <Button
-                type="button"
-                variant="outline"
-                disabled={Boolean(profileId) && selectedProfile.isLoading}
-                onClick={customize}
-              >
-                {inlineProfile ? "Edit customized setup" : "Customize setup…"}
-              </Button>}
-              <p className="text-xs text-muted-foreground">
-                A new session is private: you and the universe Owners see it until you share it.
-              </p>
-              {selectedProfile.error && (
-                <p className="text-sm text-destructive">{selectedProfile.error.message}</p>
-              )}
-              {error && <p className="text-sm text-destructive">{error}</p>}
-              <DialogFooter>
-                <Button type="button" variant="outline" onClick={() => changeOpen(false)}>
-                  Cancel
-                </Button>
-                <Button type="submit" disabled={create.isPending || modelPending || modelMissing || (creationProfile.kind === "named" && Boolean(selectedProfile.error))}>
-                  {create.isPending ? "Creating…" : "Create"}
-                </Button>
-              </DialogFooter>
-            </form>
+                  {inlineProfile ? "Edit customized setup" : "Customize setup…"}
+                </Button>}
+                <p className="text-xs text-muted-foreground">
+                  A new session is private: you and the universe Owners see it until you share it.
+                </p>
+                {selectedProfile.error && (
+                  <p className="text-sm text-destructive">{selectedProfile.error.message}</p>
+                )}
+                {error && <p className="text-sm text-destructive">{error}</p>}
+                <DialogFooter>
+                  <Button type="button" variant="outline" onClick={() => changeOpen(false)}>
+                    Cancel
+                  </Button>
+                  <Button type="submit" disabled={create.isPending || modelPending || modelMissing || (creationProfile.kind === "named" && Boolean(selectedProfile.error))}>
+                    {create.isPending ? "Creating…" : "Create"}
+                  </Button>
+                </DialogFooter>
+              </form>
+            )}
           </>
         ) : (
           <>
@@ -1298,7 +1342,7 @@ function NewSessionDialog({
                 <Button
                   type="button"
                   disabled={create.isPending || modelPending || modelMissing || Boolean(configError || retentionError || resourceFeatureError)}
-                  onClick={launch}
+                  onClick={() => launch()}
                 >
                   {create.isPending ? "Creating…" : "Create session"}
                 </Button>
@@ -1461,10 +1505,8 @@ export function SessionDetail({
   sessionHref?: (sessionId: string) => string;
 }) {
   const dictation = useDictationAvailability(universeId);
-  const modelDiscovery = useModelDiscovery(universeId);
   const queryClient = useQueryClient();
   const navigate = useNavigate();
-  const tail = useSessionTail(universeId, sessionId);
   const session = useQuery({
     queryKey: ["session", universeId, sessionId],
     queryFn: () =>
@@ -1474,6 +1516,7 @@ export function SessionDetail({
       ),
     refetchInterval: (query) => sessionMayBeRunning(query.state.data) ? SESSION_LIVENESS_REFRESH_MS : false,
   });
+  const tail = useSessionTail(universeId, sessionId);
   const title = session.data?.displayName ?? sessionId.slice(0, 24);
   // Embedded, the surrounding page names what is open.
   useDocumentTitle(embedded ? [] : [title]);
@@ -1508,19 +1551,24 @@ export function SessionDetail({
   const mayClose = useSessionClosePermission(universeId);
   const mayDelete = useSessionDeletePermission(universeId);
   const canControl = permissions.can("controlSession");
-  const canConfigure = permissions.can("configureSession");
+  const coreSession = session.data?.engine !== "external";
+  const coreConfigAvailable = Boolean(session.data) && coreSession;
+  const modelDiscovery = useModelDiscovery(universeId, coreConfigAvailable);
+  const canViewSettings = Boolean(session.data) && permissions.can("read");
+  const canConfigure = canViewSettings && permissions.can("configureSession");
+  const canConfigureCore = coreSession && canConfigure;
   const canStop = permissions.can("stopSession");
   const canClose = mayClose(session.data?.access);
   const canDelete = mayDelete(session.data?.access);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [decidingApproval, setDecidingApproval] = useState<{
-    approvalId: string;
-    decision: "approve" | "reject";
-  } | null>(null);
-  const [approvalError, setApprovalError] = useState<{
-    approvalId: string;
+  const [responding, setResponding] = useState<InteractionResponding | null>(null);
+  const [interactionError, setInteractionError] = useState<{
+    interactionId: string;
     message: string;
   } | null>(null);
+  // Responses sent from here, shown on their question rows until the
+  // response events arrive.
+  const [respondedLocally, setRespondedLocally] = useState<ReadonlyMap<string, LocalInteractionResponse>>(() => new Map());
 
   const { showRunStatistics, collapseCompletedRuns, showSessionResources } = useUserPreferences();
   const resources = useSessionResources(
@@ -1547,8 +1595,9 @@ export function SessionDetail({
   const reconcileRuns = tail.reconcileRuns;
   const sessionRuns = session.data?.runs;
   const sessionActiveRun = session.data?.activeRun;
-  const approvalRun = sessionActiveRun?.pendingApprovals?.length
-    ? sessionActiveRun : sessionRuns?.find((run) => (run.pendingApprovals?.length ?? 0) > 0);
+  // Every open interaction of the session, including questions that stay
+  // open after the run that asked them has ended.
+  const pendingInteractions = session.data?.pendingInteractions ?? [];
   useEffect(() => {
     if (tail.phase === "live") {
       reconcileRuns([...(sessionRuns ?? []), ...(sessionActiveRun ? [sessionActiveRun] : [])]);
@@ -1596,7 +1645,8 @@ export function SessionDetail({
     null;
   const runActive = runInProgress(tail.transcript) || resolvedPending.length > 0;
   const stopping = stoppingRunId !== null && steerTargetRunId === stoppingRunId;
-  const canSteer = canControl && steerTargetRunId !== null && !(activeRun?.cancelling ?? false) && !stopping;
+  const supportsSteering = coreSession || session.data?.supportsSteering === true;
+  const canSteer = supportsSteering && canControl && steerTargetRunId !== null && !(activeRun?.cancelling ?? false) && !stopping;
   const queuedItems: QueuedRunItem[] = [
     ...submissionView.queuedRuns.map((run) => {
       const sent = resolvedPending.find((message) => message.runId === run.runId);
@@ -1656,8 +1706,9 @@ export function SessionDetail({
       : { bot: false, label: managerLabel },
     lineage,
     lineageHref: sessionHref ?? ((target: string) => `/u/${handle}/sessions/${target}`),
+    onOpenAgentSettings: !coreSession && canViewSettings ? () => setSettingsOpen(true) : undefined,
     resources: resourcesShown
-      ? sessionResourceItems({ resources, handle, universeId, onConfigure: !embedded && canConfigure ? () => setSettingsOpen(true) : undefined })
+      ? sessionResourceItems({ resources, handle, universeId, onConfigure: !embedded && canConfigureCore ? () => setSettingsOpen(true) : undefined })
       : [],
   }) : [];
   const showStrip = SHOW_META_STRIP && meta.length > 0 && (resourcesShown || hasLineage(lineage));
@@ -1738,7 +1789,7 @@ export function SessionDetail({
             text,
             submissionId,
             ...(message.attachments.length ? { attachments: message.attachments.map(wireAttachment) } : {}),
-            ...(canConfigure && message.options ? { options: message.options } : {}),
+            ...(canConfigureCore && message.options ? { options: message.options } : {}),
           },
         ),
         () => currentScope.current === submissionScope,
@@ -1799,7 +1850,7 @@ export function SessionDetail({
   /// The composer's model choice becomes the session default. Config
   /// replacement needs an idle session and the revision last read.
   const saveModelDefault = async (config: Record<string, unknown>) => {
-    if (!canConfigure) return;
+    if (!canConfigureCore) return;
     const current = session.data;
     if (!current) return;
     const updated = await api<SessionView>(
@@ -1976,47 +2027,86 @@ export function SessionDetail({
     queueActions.current.delete(id);
   };
 
-  const decideApproval = async (
-    approvalId: string,
-    decision: "approve" | "reject",
+  const respondToInteraction = async (
+    interactionId: string,
+    action: InteractionAction,
+    values?: InteractionValues,
   ) => {
-    if (!canControl || !approvalRun) return;
-    setApprovalError(null);
-    setDecidingApproval({ approvalId, decision });
+    if (!canControl) return;
+    setInteractionError(null);
+    setResponding({ interactionId, action });
     try {
-      const response = await api<SessionRunApprovalsDecided>(
+      const response = await api<SessionInteractionsResponded>(
         "POST",
-        `/api/ui/universes/${universeId}/sessions/${sessionId}/runs/${approvalRun.id}/approvals`,
-        { decisions: [{ approvalId, decision }] },
+        `/api/ui/universes/${universeId}/sessions/${sessionId}/interactions/respond`,
+        { responses: [{ interactionId, action, ...(values ? { values } : {}) }] },
       );
       const result = response.results[0];
       if (!result || result.status === "failed") {
-        throw new Error(result?.failure?.message ?? "The approval decision was not accepted");
+        throw new Error(result?.failure?.message ?? "The response was not accepted");
       }
       if (result.status === "pending") {
-        setApprovalError({ approvalId, message: "The session is busy, so this decision has not applied yet. It can still apply." });
+        setInteractionError({ interactionId, message: "The session is busy, so this response has not applied yet. It can still apply." });
+      } else {
+        setRespondedLocally((current) => new Map(current).set(interactionId, {
+          action, ...(values ? { values } : {}), atMs: Date.now(),
+        }));
+        // Settled: drop the card now rather than after the refetch.
+        const settled = (list?: InteractionView[]) => list?.filter((item) => item.interactionId !== interactionId);
+        queryClient.setQueryData<SessionView>(
+          ["session", universeId, sessionId],
+          (current) => current
+            ? {
+                ...current,
+                pendingInteractions: settled(current.pendingInteractions),
+                runs: current.runs?.map((run) => ({ ...run, pendingInteractions: settled(run.pendingInteractions) })),
+                activeRun: current.activeRun
+                  ? { ...current.activeRun, pendingInteractions: settled(current.activeRun.pendingInteractions) }
+                  : current.activeRun,
+              }
+            : current,
+        );
       }
-      queryClient.setQueryData<SessionView>(
-        ["session", universeId, sessionId],
-        (current) => current
-          ? {
-              ...current,
-              runs: current.runs?.map((run) =>
-                run.id === response.run.id ? response.run : run,
-              ),
-            }
-          : current,
-      );
-      await session.refetch();
     } catch (error) {
-      setApprovalError({
-        approvalId,
+      setInteractionError({
+        interactionId,
         message: error instanceof Error ? error.message : String(error),
       });
     } finally {
-      setDecidingApproval(null);
+      setResponding(null);
+      // A settled, expired or answered-elsewhere interaction leaves the list.
+      void session.refetch();
     }
   };
+
+  const respondRef = useRef(respondToInteraction);
+  respondRef.current = respondToInteraction;
+  const onRespond = useCallback(
+    (interactionId: string, action: InteractionAction, values?: InteractionValues) =>
+      void respondRef.current(interactionId, action, values),
+    [],
+  );
+  const responder = useMemo<InteractionResponder>(() => ({
+    ...(canControl ? { onRespond } : {}),
+    responding,
+    error: interactionError,
+    responded: respondedLocally,
+  }), [canControl, onRespond, responding, interactionError, respondedLocally]);
+  // Questions are rows in the transcript where they were asked. The foot
+  // keeps approvals, and questions asked before the loaded history.
+  const questionsInTranscript = useMemo(
+    () => new Set(entries.flatMap((entry) => entry.kind === "question" ? [entry.key] : [])),
+    [entries],
+  );
+  const tailInteractions = pendingInteractions.filter((interaction) =>
+    interaction.kind === "approval" || !questionsInTranscript.has(questionKey(interaction.interactionId)));
+  const openQuestions = pendingInteractions.filter((interaction) =>
+    interaction.kind === "input" && !respondedLocally.has(interaction.interactionId));
+  const firstOpenQuestion = openQuestions[0];
+  const openQuestionTarget = firstOpenQuestion ? {
+    interactionId: firstOpenQuestion.interactionId,
+    messageId: sectionHolding(displaySections, questionKey(firstOpenQuestion.interactionId)) ?? "interactions",
+  } : null;
 
   const closeSession = useMutation({
     meta: { blocking: true },
@@ -2071,14 +2161,14 @@ export function SessionDetail({
 
   return (
     <>
-      <ProviderReadinessBanner universeId={universeId} handle={handle} model={modelFromConfig(session.data?.config)} enabled={Boolean(session.data)} />
+      <ProviderReadinessBanner universeId={universeId} handle={handle} model={modelFromConfig(session.data?.config)} enabled={coreConfigAvailable} />
       {session.data?.executionFailure && (
         <div role="alert" className="flex items-center gap-3 border-b bg-destructive/10 px-4 py-2 text-sm text-destructive">
           <span className="min-w-0 flex-1">
             {EXECUTION_FAILURE_TEXT[session.data.executionFailure]} Its history is intact, but nothing is running and new messages will fail.
             {restartSession.error && ` Restart failed: ${restartSession.error.message}`}
           </span>
-          {canConfigure && (
+          {canConfigureCore && (
             <Button
               size="sm"
               variant="outline"
@@ -2129,8 +2219,8 @@ export function SessionDetail({
               sessionId={sessionId}
               metadata={session.data?.metadata}
               open={owningBotHref ? { label: "Open in bot", href: owningBotHref, icon: <BotIcon /> } : undefined}
-              onSettings={permissions.can("read") ? () => setSettingsOpen(true) : undefined}
-              onCompact={canControl && session.data && !closed ? compaction.compact : undefined}
+              onSettings={canViewSettings ? () => setSettingsOpen(true) : undefined}
+              onCompact={coreSession && canControl && session.data && !closed ? compaction.compact : undefined}
               compactionLabel={compaction.label}
               onShare={canShare ? () => setShareOpen(true) : undefined}
               lifecycle={((!controlled || permissions.can("administer")) && canClose && !closed) || (canDelete && closed) ? (
@@ -2230,6 +2320,7 @@ export function SessionDetail({
         </div>
       )}
       <TranscriptLinksContext.Provider value={transcriptLinks}>
+      <InteractionResponseContext.Provider value={responder}>
       <MessageScrollerProvider key={`${universeId}/${sessionId}`} autoScroll defaultScrollPosition="end">
         <TranscriptMotionProvider sections={displaySections} ready={tail.phase === "live"} historyRevision={tail.historyRevision}>
         <MessageScroller className="min-h-0 flex-1">
@@ -2282,15 +2373,9 @@ export function SessionDetail({
                   }} />
                 </MessageScrollerItem>
               )}
-              {approvalRun && (
-                <MessageScrollerItem messageId={`approvals-${approvalRun.id}`}>
-                  <ApprovalCards
-                    approvals={approvalRun.pendingApprovals ?? []}
-                    deciding={decidingApproval}
-                    error={approvalError}
-                    onDecide={canControl ? (approvalId, decision) =>
-                      void decideApproval(approvalId, decision) : undefined}
-                  />
+              {tailInteractions.length > 0 && (
+                <MessageScrollerItem messageId="interactions">
+                  <InteractionCards interactions={tailInteractions} />
                 </MessageScrollerItem>
               )}
               {tail.error && entries.length > 0 && (
@@ -2300,6 +2385,7 @@ export function SessionDetail({
           </MessageScrollerViewport>
           <MessageScrollerButton />
         </MessageScroller>
+        <OpenQuestionsPill count={openQuestions.length} target={openQuestionTarget} />
         <SessionScrollFollower
           followRequest={followRequest}
           ready={tail.phase === "live"}
@@ -2310,12 +2396,13 @@ export function SessionDetail({
         />
         </TranscriptMotionProvider>
       </MessageScrollerProvider>
+      </InteractionResponseContext.Provider>
       </TranscriptLinksContext.Provider>
       {!closed && (
         <QueuedRunsBar
           items={queuedItems}
           onCancel={canStop ? (runId) => void cancelQueued(runId) : undefined}
-          onSteer={canControl && canStop && (!controlledGate || directInput) ? (runId) => void steerQueued(runId) : undefined}
+          onSteer={supportsSteering && canControl && canStop && (!controlledGate || directInput) ? (runId) => void steerQueued(runId) : undefined}
           canSteer={canSteer && steeringQueued === null}
         />
       )}
@@ -2344,6 +2431,7 @@ export function SessionDetail({
         draftKey={sessionDraftKey(universeId, sessionId)}
         runActive={runActive}
         canSteer={canSteer}
+        steeringUnavailableReason={supportsSteering ? undefined : "This agent hasn’t advertised support for steering an active run."}
         stopping={stopping}
         canStop={canStop && !closed}
         disabled={!canControl || closed || (controlledGate && !directInput)}
@@ -2373,11 +2461,15 @@ export function SessionDetail({
             </span>
           </div>
         ) : undefined}
-        attachments={{ universeId, apiKind: modelFromConfig(session.data?.config)?.apiKind }}
-        model={canConfigure && session.data?.config ? {
+        attachments={coreSession ? { universeId, apiKind: modelFromConfig(session.data?.config)?.apiKind } : undefined}
+        externalSettings={session.data?.engine === "external" && !closed && canConfigure ? {
+          universeId, sessionId, idle: externalAgentSettingsIdle(session.data, runActive),
+          onOpenSettings: () => setSettingsOpen(true),
+        } : undefined}
+        model={canConfigureCore && session.data?.config ? {
           config: session.data.config,
           models: modelDiscovery.data?.models,
-          canSaveDefault: canConfigure && !closed,
+          canSaveDefault: !closed,
           onSaveDefault: saveModelDefault,
         } : undefined}
         error={sendError}
@@ -2385,7 +2477,7 @@ export function SessionDetail({
         onSend={(message, mode) => void send(message, mode)}
         onStop={() => void stop()}
       />
-      {!embedded && permissions.can("read") && (
+      {canViewSettings && (!embedded || !coreSession) && (
         <SessionSettingsDialog
           universeId={universeId}
           sessionId={sessionId}
@@ -2443,6 +2535,39 @@ function queuedRunText(
   }
   const sent = pending.find((message) => message.runId === runId);
   return sent?.text || attachmentSummary(sent?.media) || "(queued message)";
+}
+
+/// The section a transcript entry is drawn in, for scrolling to it.
+function sectionHolding(sections: TranscriptSection[], key: string): string | undefined {
+  return sections.find((section) => section.kind === "run"
+    ? section.work.some((entry) => entry.key === key) || section.questions?.some((entry) => entry.key === key)
+    : section.kind === "entry" && section.entry.key === key)?.key;
+}
+
+/// Above the composer while questions wait for an answer: takes the reader
+/// to the first one, wherever it was asked.
+function OpenQuestionsPill({ count, target }: {
+  count: number;
+  target: { interactionId: string; messageId: string } | null;
+}) {
+  const { scrollToMessage } = useMessageScroller();
+  if (count === 0 || !target) return null;
+  const show = () => {
+    // Leaves bottom-following first, so the transcript stays where it lands.
+    scrollToMessage(target.messageId, { align: "nearest", behavior: "instant" });
+    requestAnimationFrame(() => {
+      document.querySelector(`[data-question-row="${CSS.escape(target.interactionId)}"]`)
+        ?.scrollIntoView?.({ block: "center", behavior: "smooth" });
+    });
+  };
+  return (
+    <div className="flex shrink-0 justify-center px-4 pt-1.5">
+      <Button variant="outline" size="xs" className="rounded-full" onClick={show}>
+        <QuestionIcon />
+        {count === 1 ? "1 open question" : `${count} open questions`}
+      </Button>
+    </div>
+  );
 }
 
 function SessionScrollFollower({

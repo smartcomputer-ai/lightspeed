@@ -3,7 +3,7 @@ import { renderToString } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import type { SessionEvent } from "@/api";
 import { applyEvents, emptyTranscript } from "@/lib/sessions/transcript";
-import { ApprovalCards, QueuedRunsBar, TranscriptEntryView } from "./transcript-view";
+import { QueuedRunsBar, TranscriptEntryView } from "./transcript-view";
 
 describe("TranscriptEntryView", () => {
   it.each(["openai.responses.compaction", "anthropic.messages.compaction"])("renders %s as a marker without exposing or loading its contents", (providerKind) => {
@@ -103,17 +103,6 @@ describe("TranscriptEntryView", () => {
 });
 
 
-it("preserves pending approval details without offering decisions to readers", () => {
-  const html = renderToString(createElement(ApprovalCards, {
-    approvals: [{ approvalId: "approval", requestedAtMs: 0, subject: {
-      kind: "mcpToolCall", argumentsPreview: '{"query":"report"}', argumentsRef: "blob",
-      serverId: "server", serverLabel: "Finance", toolName: "read_report",
-    } }], deciding: null, error: null,
-  }));
-  expect(html).toContain("read_report");
-  expect(html).toContain("Waiting for the session controller to decide.");
-  expect(html).not.toContain("<button");
-});
 it("preserves the queued message list without cancellation controls for readers", () => {
   const html = renderToString(createElement(QueuedRunsBar, {
     items: [{ key: "queued", runId: "run", text: "Queued work", cancelling: false }],

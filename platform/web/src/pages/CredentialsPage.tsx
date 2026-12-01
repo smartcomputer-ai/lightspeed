@@ -68,7 +68,6 @@ import {
   GitHubAppForm,
   GitHubAppStatusBadge,
 } from "@/components/credentials/github-app";
-import { isSubscriptionGrant } from "@/lib/subscriptions";
 import { useActiveUniverse } from "@/lib/universes";
 
 type SecretKind = "token" | "environment";
@@ -78,13 +77,10 @@ type SecretKind = "token" | "environment";
 const REUSABLE_CREDENTIAL_KINDS = new Set(["staticToken", "gitHubApp", "customOAuth"]);
 
 /// A credential made for exactly one thing lives on that thing's page: model
-/// keys and subscription logins on Models, and MCP server logins on MCP servers.
-/// Credential pickers elsewhere still offer every grant.
-export function isReusableCredential(
-  grant: Pick<SecretGrant, "providerKind" | "providerId" | "metadata">,
-): boolean {
-  return REUSABLE_CREDENTIAL_KINDS.has(grant.providerKind)
-    && !isSubscriptionGrant(grant);
+/// keys on Models, and MCP server logins on MCP servers. Credential pickers
+/// elsewhere still offer every grant.
+export function isReusableCredential(grant: Pick<SecretGrant, "providerKind">): boolean {
+  return REUSABLE_CREDENTIAL_KINDS.has(grant.providerKind);
 }
 
 export function CredentialsPage() {
@@ -171,7 +167,7 @@ function CredentialList({ universeId, handle }: { universeId: string; handle: st
         }
       />
       <p className="mb-4 text-sm text-muted-foreground">
-        Model keys and subscription logins are managed on{" "}
+        Model keys are managed on{" "}
         <Link to={`/u/${handle}/models`} className="underline underline-offset-2">Models</Link>, MCP
         server logins on{" "}
         <Link to={`/u/${handle}/mcp-servers`} className="underline underline-offset-2">MCP servers</Link>.

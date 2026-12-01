@@ -339,8 +339,12 @@ impl<T: SessionLifecycleIo> SessionLifecycle<'_, T> {
 }
 
 impl GatewayAgentApi {
-    fn allocate_session_id(&self) -> SessionId {
-        SessionId::new(format!("session_{}", uuid::Uuid::new_v4().simple()))
+    fn allocate_session_id(engine: Option<&SessionEngineInput>) -> SessionId {
+        let prefix = match engine {
+            Some(SessionEngineInput::External { .. }) => "session_ext_",
+            _ => "session_",
+        };
+        SessionId::new(format!("{prefix}{}", uuid::Uuid::new_v4().simple()))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -374,8 +378,7 @@ impl GatewayAgentApi {
 
     /// Sub-agent child creation: the child's store row already
     /// exists with its origin (the execution's reservation); this opens its
-    /// workflow with the pinned profile applied. The execution closes the
-    /// child, so `close_on_terminal` stays off.
+    /// workflow with the pinned profile applied.
     pub(crate) async fn start_session_for_subagent(
         &self,
         session_id: &SessionId,
@@ -383,6 +386,7 @@ impl GatewayAgentApi {
     ) -> Result<(), AgentApiError> {
         self.start_session_internal(
             SessionStartParams {
+                engine: None,
                 metadata: Default::default(),
                 session_id: Some(session_id.as_str().to_owned()),
                 display_name: None,
@@ -403,6 +407,139 @@ impl GatewayAgentApi {
         Ok(())
     }
 
+    /// Open the external workflow for an already-reserved delegated child. An
+    /// empty reservation is not a public retry of an already-opened session.
+    pub(crate) async fn start_external_session_for_subagent(
+        &self,
+        session_id: &SessionId,
+        target: &harness::SubagentExternalConfig,
+        working_directory: Option<&str>,
+    ) -> Result<(), AgentApiError> {
+        self.authorize_method(METHOD_SESSION_START, None).await?;
+        self.authorize_method(
+            METHOD_SESSION_CONFIG_PUT,
+            Some(ResourceRef::Session(session_id.to_string())),
+        )
+        .await?;
+        let record = self.load_session_record(session_id).await?;
+        let origin = record
+            .origin
+            .as_ref()
+            .ok_or_else(|| AgentApiError::conflict("missing external child reservation"))?;
+        let same_target = matches!(
+            &origin.agent,
+            harness::storage::SubagentOriginAgent::External { external } if external == target
+        );
+        if record.engine != harness::storage::SessionEngine::External || !same_target {
+            return Err(AgentApiError::conflict(
+                "mismatched external child reservation",
+            ));
+        }
+        if record.head.is_some() {
+            self.retry_external_session(
+                &record,
+                Some(&SessionEngineInput::External {
+                    environment_id: target.environment_id.clone(),
+                    agent_id: target.agent_id.clone(),
+                    cwd: working_directory.map(str::to_owned),
+                }),
+                None,
+                StoppedExecution::Report,
+            )
+            .await?;
+        } else {
+            self.require_current_delegation_grant(origin).await?;
+            let environment = harness::EnvironmentId::try_new(target.environment_id.clone())
+                .map_err(|e| AgentApiError::invalid_request(e.to_string()))?;
+            let mut args = temporal_workflow::ExternalSessionArgs::new(
+                self.universe_id(),
+                session_id.clone(),
+                environment,
+                target.agent_id.clone(),
+                working_directory.map(str::to_owned),
+            );
+            args.parent_session_id = Some(origin.parent_session_id.clone());
+            self.create_external_session(args, None, StoppedExecution::Report)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Cancellation is scoped to one assignment, even when the same child
+    /// is already running a newer one. Preparation may have lost its reply
+    /// after submission, so recover the admitted run from the stable key.
+    pub(crate) async fn cancel_subagent_submission(
+        &self,
+        session_id: &SessionId,
+        submission: &SubmissionId,
+    ) -> Result<(), AgentApiError> {
+        let record = self.load_session_record(session_id).await?;
+        if record.lifecycle_status != harness::storage::SessionLifecycleStatus::Open {
+            return Ok(());
+        }
+        let run_id = if record.engine == harness::storage::SessionEngine::External {
+            match self
+                .store
+                .external_run_submission(session_id, submission)
+                .await
+                .map_err(map_session_store_error)?
+            {
+                None => None,
+                Some(entry) => {
+                    let event = harness::external::ExternalCodec
+                        .decode_event(&entry.event)
+                        .map_err(|e| AgentApiError::internal(e.to_string()))?;
+                    let harness::external::ExternalEvent::RunAccepted { run_id, .. } = event else {
+                        return Err(AgentApiError::internal(
+                            "external submission has no accepted run",
+                        ));
+                    };
+                    Some(RunId::new(run_id))
+                }
+            }
+        } else {
+            let loaded = self.load_core_state(record).await?;
+            let runs = &loaded.state.runs;
+            runs.active
+                .as_ref()
+                .filter(|run| run.submission_id.as_ref() == Some(submission))
+                .map(|run| run.run_id)
+                .or_else(|| {
+                    runs.queued
+                        .iter()
+                        .find(|run| run.submission_id.as_ref() == Some(submission))
+                        .map(|run| run.run_id)
+                })
+        };
+        let Some(run_id) = run_id else {
+            return Ok(());
+        };
+        match self
+            .cancel_run(RunCancelParams {
+                session_id: session_id.to_string(),
+                run_id: api_run_id(run_id),
+            })
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(error) if error.kind == AgentApiErrorKind::Rejected => {
+                let status = self
+                    .project_run_summary_by_id(session_id, run_id)
+                    .await?
+                    .status;
+                if matches!(
+                    status,
+                    api::RunStatus::Completed | api::RunStatus::Failed | api::RunStatus::Cancelled
+                ) {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Trusted in-process workflow-plugin entry point. The main API exposes
     /// the same immutable target and completion vocabulary through wire DTOs.
     pub async fn start_integrated_session_for_workflow_with_profile(
@@ -414,6 +551,7 @@ impl GatewayAgentApi {
     ) -> Result<(), AgentApiError> {
         self.start_session_internal(
             SessionStartParams {
+                engine: None,
                 metadata: Default::default(),
                 session_id: Some(session_id.as_str().to_owned()),
                 display_name: None,
@@ -462,6 +600,7 @@ impl GatewayAgentApi {
     ) -> Result<SessionStartResponse, AgentApiError> {
         self.authorize_method(METHOD_SESSION_START, None).await?;
         let SessionStartParams {
+            engine,
             session_id,
             display_name,
             metadata,
@@ -494,11 +633,11 @@ impl GatewayAgentApi {
                     AgentApiError::invalid_request(format!("invalid session id: {error}"))
                 })?
             }
-            None => self.allocate_session_id(),
+            None => Self::allocate_session_id(engine.as_ref()),
         };
         // Bot sessions and delegated children are the runtime's to create.
         if self.current_controller().is_none()
-            && ["bot:v1:", "agent_"]
+            && ["bot:v1:", temporal_workflow::SUBAGENT_SESSION_ID_PREFIX]
                 .iter()
                 .any(|prefix| session_id.as_str().starts_with(prefix))
         {
@@ -540,6 +679,77 @@ impl GatewayAgentApi {
                 "session not found: {session_id}"
             )));
         }
+        if client_supplied_id
+            && let Some(record) = self
+                .store
+                .load_session(&session_id)
+                .await
+                .map_err(map_session_store_error)?
+        {
+            if record.engine == harness::storage::SessionEngine::External {
+                if matches!(config, Some(SessionConfigDocument::Core(_))) {
+                    return Err(external::config_engine_mismatch());
+                }
+                if admitted.is_some() {
+                    return Err(AgentApiError::conflict(
+                        "external session has no lifecycle integration",
+                    ));
+                }
+                return self
+                    .retry_external_session(&record, engine.as_ref(), visibility, stopped_execution)
+                    .await;
+            }
+            if matches!(engine, Some(SessionEngineInput::External { .. })) {
+                return Err(AgentApiError::conflict(
+                    "session already uses the core engine",
+                ));
+            }
+        }
+        if let Some(SessionEngineInput::External {
+            environment_id,
+            agent_id,
+            cwd,
+        }) = engine
+        {
+            if profile.is_some() || admitted.is_some() || close_on_terminal || auto_reject_approvals
+            {
+                return Err(AgentApiError::new(
+                    AgentApiErrorKind::SessionCapabilityUnavailable,
+                    "external sessions do not support Lightspeed profiles or lifecycle integrations",
+                ));
+            }
+            let delete_after_close_ms = delete_after_close_ms.flatten();
+            validate_delete_after_close_ms(delete_after_close_ms)?;
+            let target = harness::EnvironmentId::try_new(environment_id)
+                .map_err(|e| AgentApiError::invalid_request(e.to_string()))?;
+            let mut args = temporal_workflow::ExternalSessionArgs::new(
+                self.universe_id(),
+                session_id,
+                target,
+                agent_id,
+                cwd,
+            );
+            args.options = match config {
+                Some(SessionConfigDocument::External(config)) => external::parse_config(config)?,
+                Some(SessionConfigDocument::Core(_)) => {
+                    return Err(external::config_engine_mismatch());
+                }
+                None => BTreeMap::new(),
+            };
+            args.display_name = display_name;
+            args.metadata = metadata;
+            args.delete_after_close_ms = delete_after_close_ms;
+            return self
+                .create_external_session(args, visibility, stopped_execution)
+                .await;
+        }
+        let config = config
+            .map(|document| {
+                document
+                    .into_core()
+                    .ok_or_else(external::config_engine_mismatch)
+            })
+            .transpose()?;
         // Recover the original intent before resolving a mutable named profile.
         if client_supplied_id
             && let Some(loaded) = lifecycle
@@ -869,6 +1079,24 @@ mod tests {
     use super::*;
     use std::{collections::VecDeque, sync::Mutex};
 
+    #[test]
+    fn allocated_session_ids_distinguish_external_sessions() {
+        let external = SessionEngineInput::External {
+            environment_id: "devbox".into(),
+            agent_id: "codex".into(),
+            cwd: None,
+        };
+        for (engine, prefix) in [
+            (None, "session_"),
+            (Some(&SessionEngineInput::Core), "session_"),
+            (Some(&external), "session_ext_"),
+        ] {
+            let session_id = GatewayAgentApi::allocate_session_id(engine);
+            let suffix = session_id.as_str().strip_prefix(prefix).unwrap();
+            uuid::Uuid::parse_str(suffix).expect("a UUID follows the session prefix");
+        }
+    }
+
     enum Step {
         Load(Result<Box<LoadedSession>, AgentApiError>),
         Running(Result<bool, AgentApiError>),
@@ -994,6 +1222,7 @@ mod tests {
         Box::new(LoadedSession {
             state,
             record: harness::storage::SessionRecord {
+                engine: Default::default(),
                 revision: 1,
                 summary: Default::default(),
                 session_id: session_id.clone(),

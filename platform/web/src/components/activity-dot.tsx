@@ -13,14 +13,14 @@ export function activityTone(activity: SessionActivity | undefined, closed = fal
 
 /** A word for an active session; idle needs none. */
 export function activityLabel(activity: SessionActivity | undefined): string | null {
-  if (activity === "waiting") return "Waiting for approval";
+  if (activity === "waiting") return "Waiting for a response";
   if (activity === "working") return "Working";
   return null;
 }
 
 /** What an active session is doing, for the dot's tooltip. */
 function activityHint(activity: SessionActivity | undefined): string | null {
-  if (activity === "waiting") return "Waiting for approval: a run is paused until someone decides on a tool call";
+  if (activity === "waiting") return "Waiting for a response: a run is paused until someone answers an approval or a question";
   if (activity === "working") return "Working: a run is in progress";
   return null;
 }

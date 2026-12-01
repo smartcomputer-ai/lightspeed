@@ -46,8 +46,10 @@ export type AgentApiErrorKind =
   | "unauthenticated"
   | "forbidden"
   | "modelDefaultUnset"
+  | "sessionCapabilityUnavailable"
   | "sessionBootstrapFailed"
   | "sessionExecutionStopped"
+  | "conversationLost"
   | "environmentNotReady"
   | "responseTooLarge"
   | "operationPending";
@@ -130,6 +132,7 @@ export type Attribution =
  * a closed session is idle.
  */
 export type SessionActivity = "idle" | "working" | "waiting";
+export type SessionEngine = "core" | "external";
 /**
  * How an open session's workflow execution stopped. A session that closed
  * normally never reports one.
@@ -140,16 +143,30 @@ export type ContextMessageRoleView = "user" | "assistant";
  * Why a run failed, as the harness classified it.
  */
 export type RunFailureKindView =
+  | "agentInterrupted"
   | "contextFailure"
   | "modelFailure"
   | "requestRejected"
   | "outputTruncated"
   | "contentFiltered"
   | "limitExceeded"
-  | "internal";
+  | "internal"
+  | "conversationLost";
 export type RunStatus =
   "queued" | "running" | "parked" | "cancelling" | "completed" | "failed" | "cancelled";
 export type SessionLifecycleStatus = "new" | "open" | "closed";
+/**
+ * The delegate selected when the child was created. Native children pin a
+ * profile revision. External children pin the named environment agent.
+ */
+export type SubagentAgentPin =
+  | {
+      profileId: ProfileId;
+      revision: number;
+    }
+  | {
+      external: SubagentEnvironmentAgent;
+    };
 export type ProfileId = string;
 export type SessionOriginKind = "subagent";
 export type BotId = string;
@@ -295,6 +312,7 @@ export type CompactionPolicy =
  * read-only files with commands is deliberately not expressible.
  */
 export type EnvironmentAccess = "read" | "edit" | "exec" | "jobs";
+export type RemoteMcpExposure = "inject" | "search";
 /**
  * Per-attachment VFS access; `edit` implies `read`.
  */
@@ -326,28 +344,6 @@ export type ProfileInstructions =
       blobRef: string;
       type: "textRef";
     };
-export type ApprovalDecisionFailureKind =
-  | (
-      | "invalidId"
-      | "unknown"
-      | "foreignRun"
-      | "alreadyDecided"
-      | "cancelled"
-      | "duplicate"
-      | "invalidNote"
-      | "rejected"
-    )
-  | "internal";
-export type ApprovalDecisionKind = "approve" | "reject";
-export type ApprovalDecisionStatus = ("decided" | "failed") | "pending";
-export type ApprovalSubjectView = {
-  argumentsPreview: string;
-  argumentsRef: string;
-  kind: "mcpToolCall";
-  serverId: string;
-  serverLabel: string;
-  toolName: string;
-};
 export type BotControllerStatus =
   | "initializing"
   | "degraded"
@@ -721,9 +717,9 @@ export type ContextEntrySourceView =
       type: "assistantOutput";
     }
   | {
-      approvalId: string;
+      interactionId: string;
       runId: string;
-      type: "approvalDecision";
+      type: "interactionResponse";
     }
   | {
       batchId?: string | null;
@@ -739,6 +735,10 @@ export type ContextEntrySourceView =
   | {
       label: string;
       type: "runtime";
+    }
+  | {
+      runId: string;
+      type: "externalAgent";
     };
 export type ToolItemStatus =
   "requested" | "running" | "succeeded" | "failed" | "cancelled" | "unavailable";
@@ -891,10 +891,110 @@ export type EnvironmentRegistrationKeyStatusView = "active" | "revoked" | "expir
  */
 export type EnvironmentRegistrationSecretView = string;
 /**
+ * What the supervisor observed about an external session's agent process.
+ * Diagnostic only: the transcript and the run lifecycle never depend on it.
+ */
+export type ExternalAgentDiagnosticView =
+  | {
+      type: "instanceStarted";
+    }
+  | {
+      type: "instanceStopped";
+    }
+  | {
+      reason: string;
+      type: "instanceLost";
+    }
+  | {
+      loadSession: boolean;
+      supportsSteering: boolean;
+      type: "capabilitiesNegotiated";
+    }
+  | {
+      conversationId: string;
+      restored: boolean;
+      type: "conversationBound";
+    }
+  | {
+      /**
+       * Passive agent notes omitted from this prompt due to its delivery limits.
+       */
+      agentMessageWarning?: string | null;
+      operationId: string;
+      type: "commandDispatched";
+    }
+  | {
+      from: number;
+      through: number;
+      type: "journalGap";
+    };
+export type ExternalOptionValue = string | boolean;
+export type ExternalSessionConfigKind = "external";
+/**
  * A universe's model selection for a particular use. Protocol and purpose
  * are separate: several purposes may use the same provider API.
  */
 export type ModelDefaultSlot = "agentRun" | "speechToText";
+export type InteractionAction = "accept" | "decline";
+/**
+ * The value a field takes: text is a string, a number a JSON number, a
+ * boolean a JSON boolean, and a choice the chosen option's value, or a list
+ * of values when `multiple` is set.
+ */
+export type InteractionFieldInputView =
+  | {
+      maxLength?: number | null;
+      type: "text";
+    }
+  | {
+      integer?: boolean;
+      maximum?: number | null;
+      minimum?: number | null;
+      type: "number";
+    }
+  | {
+      type: "boolean";
+    }
+  | {
+      /**
+       * A value outside the options is accepted as the responder's own answer.
+       */
+      allowOther?: boolean;
+      multiple?: boolean;
+      options: InteractionChoiceView[];
+      type: "choice";
+    };
+export type InteractionKind = "approval" | "input";
+export type InteractionResponseFailureKind =
+  | ("invalidId" | "unknown" | "duplicate" | "invalidNote" | "rejected")
+  | "alreadySettled"
+  | "expired"
+  | "invalidValues"
+  | "internal";
+/**
+ * One value of a response: a string, number, boolean, or list of strings,
+ * as the field's input type requires.
+ */
+export type InteractionValue = boolean | number | string | string[];
+export type InteractionResponseStatus = ("responded" | "failed") | "pending";
+export type InteractionSubjectView =
+  | {
+      kind: "externalAgent";
+      options: string[];
+      title: string;
+    }
+  | {
+      argumentsPreview: string;
+      argumentsRef: string;
+      kind: "mcpToolCall";
+      serverId: string;
+      serverLabel: string;
+      toolName: string;
+    }
+  | {
+      kind: "question";
+      message: string;
+    };
 export type McpServerAuthPolicy =
   | {
       type: "none";
@@ -935,7 +1035,6 @@ export type McpServerCredential = {
  * can run again with its side effects, and the transcript shows at most one run.
  */
 export type RemoteMcpExecution = "provider" | "runtime";
-export type RemoteMcpExposure = "inject" | "search";
 export type McpServerStatus = "active" | "needsAuthConfig" | "unverified" | "disabled";
 /**
  * The result of one live MCP `tools/list` exchange. Operational connection
@@ -1052,6 +1151,11 @@ export type RunSummarySourceView = {
   type: "input";
 };
 /**
+ * A session's configuration. The Lightspeed engine uses its existing sparse
+ * document. An external engine stores selected values by the harness's option ID.
+ */
+export type SessionConfigDocument = ExternalSessionConfig | SessionConfig;
+/**
  * Completion contract for one workflow-tool invocation. Joined tools park
  * the original call on one runtime-owned reply; Promises exposes handles for
  * model-controlled concurrency.
@@ -1143,8 +1247,100 @@ export type RunStartSource = {
   items: InputItem[];
   type: "input";
 };
+export type SessionConfigOption =
+  | {
+      category?: string | null;
+      currentValue: string;
+      description?: string | null;
+      id: string;
+      name: string;
+      options: SessionConfigSelectEntry[];
+      type: "select";
+    }
+  | {
+      category?: string | null;
+      currentValue: boolean;
+      description?: string | null;
+      id: string;
+      name: string;
+      type: "boolean";
+    };
+export type SessionConfigSelectEntry =
+  | SessionConfigChoice
+  | {
+      group: string;
+      name: string;
+      options: SessionConfigChoice[];
+    };
+export type SessionDraftChange =
+  | {
+      item: SessionDraftItemView;
+      type: "put";
+    }
+  | {
+      /**
+       * Provider attempt or environment agent instance owning the item.
+       */
+      generation: string;
+      itemId: string;
+      runId: string;
+      text: string;
+      turnId?: string | null;
+      type: "append";
+    }
+  | {
+      /**
+       * Provider attempt or environment agent instance owning the item.
+       */
+      generation: string;
+      itemId: string;
+      runId: string;
+      turnId?: string | null;
+      type: "remove";
+    };
+export type SessionDraftKind = "assistant" | "reasoning" | "tool";
+/**
+ * The external launch is owned and advertised by the selected environment.
+ */
+export type SessionEngineInput =
+  | {
+      type: "core";
+    }
+  | {
+      agentId: string;
+      /**
+       * Absolute path in the environment. Omit to use envd's working directory.
+       */
+      cwd?: string | null;
+      environmentId: string;
+      type: "external";
+    };
 export type SessionEventDirection = "forward" | "backward";
 export type SessionEventKindView =
+  | {
+      entry: ContextEntryView;
+      type: "externalAgentMessageAccepted";
+    }
+  | {
+      entries: ContextEntryView[];
+      type: "externalEntriesCommitted";
+    }
+  | {
+      agentId: string;
+      cwd?: string | null;
+      driver: string;
+      environmentId: string;
+      type: "externalSessionOpened";
+    }
+  | {
+      diagnostic: ExternalAgentDiagnosticView;
+      instanceId: string;
+      type: "externalAgentDiagnostic";
+    }
+  | {
+      reason: string;
+      type: "externalConversationLost";
+    }
   | {
       model?: ModelConfig | null;
       type: "sessionOpened";
@@ -1256,31 +1452,33 @@ export type SessionEventKindView =
       type: "runCancellationRequested";
     }
   | {
-      approvalId: string;
+      interaction: InteractionView;
       runId: string;
-      subject: ApprovalSubjectView;
-      type: "approvalRequested";
+      type: "interactionRequested";
     }
   | {
       runId: string;
-      type: "approvalRunParked";
+      type: "interactionRunParked";
     }
   | {
       runId: string;
-      type: "approvalRunUnparked";
+      type: "interactionRunUnparked";
     }
   | {
-      approvalId: string;
-      decidedBy?: Attribution | null;
-      decision: ApprovalDecisionKind;
+      action: InteractionAction;
+      interactionId: string;
       note?: string | null;
+      respondedBy?: Attribution | null;
       runId: string;
-      type: "approvalDecided";
+      type: "interactionResponded";
+      values?: {
+        [k: string]: InteractionValue;
+      };
     }
   | {
-      approvalId: string;
+      interactionId: string;
       runId: string;
-      type: "approvalCancelled";
+      type: "interactionExpired";
     }
   | {
       output?: ContentRefView | null;
@@ -1489,6 +1687,15 @@ export type SessionEventKindView =
  * How a generation ended.
  */
 export type TurnGenerationStatus = ("succeeded" | "failed" | "cancelled") | "rejected";
+export type SessionFollowNotification =
+  | {
+      method: "session/follow/update";
+      params: SessionFollowUpdate;
+    }
+  | {
+      method: "session/follow/read";
+      params: SessionFollowRead;
+    };
 export type SkillCatalogAvailability = "available" | "stale" | "unavailable";
 export type SkillCatalogSource =
   | {
@@ -1546,7 +1753,7 @@ export interface SessionSummaryView {
   activeEnvironmentId?: string | null;
   /**
    * What the session is doing now: idle, working on a run, or waiting for
-   * an approval.
+   * a response to a blocking interaction.
    */
   activity: SessionActivity;
   /**
@@ -1564,10 +1771,15 @@ export interface SessionSummaryView {
   closedAtMs?: number | null;
   createdAtMs: number;
   displayName?: string | null;
+  engine?: SessionEngine & string;
   /**
    * Last observed stopped workflow execution, cleared on recovery.
    */
   executionFailure?: SessionExecutionFailureView | null;
+  /**
+   * Environment-defined agent ID selected when an external session opened.
+   */
+  externalAgentId?: string | null;
   id: string;
   /**
    * Observation time when the preview message entered the event log.
@@ -1660,11 +1872,11 @@ export interface SessionOriginView {
   rootSessionId: string;
 }
 /**
- * The profile a sub-agent was spawned from, pinned at its revision.
+ * Identifies an advertised agent on its environment.
  */
-export interface SubagentAgentPin {
-  profileId: ProfileId;
-  revision: number;
+export interface SubagentEnvironmentAgent {
+  agentId: string;
+  environmentId: string;
 }
 export interface SubagentLimitsView {
   maxConcurrent: number;
@@ -2161,8 +2373,42 @@ export interface EnvironmentSkillsConfig {
  * catalog. Server ids must be unique; an empty list grants no MCP tools.
  */
 export interface McpFeature {
+  /**
+   * Offers the MCP servers installed on the session's active environment.
+   * Absent offers none. Requires the `environments` feature.
+   */
+  environment?: EnvironmentMcpConfig | null;
   servers?: McpServerAttachment[];
   version?: number;
+}
+/**
+ * How a session uses the MCP servers its active environment advertises:
+ * the stdio servers an operator installed on the machine. They are not in
+ * the universe catalog, so exposure and approval are set here for all of
+ * them.
+ *
+ * Lightspeed always runs these servers on the environment and calls them
+ * itself, so they work with every model provider. A server's process is
+ * shared by the session's calls and keeps its state, such as an open browser
+ * page, until it has been unused for a while. The next call then starts a
+ * new process and tells the model that the earlier state is gone.
+ *
+ * The servers belong to the active environment and need `exec` access to it.
+ * Their tools are named `<server>__<tool>`.
+ */
+export interface EnvironmentMcpConfig {
+  approval?: RemoteMcpApprovalPolicy & string;
+  /**
+   * `search`, the default, lets the model find tools on demand and starts
+   * a server only when one is used. `inject` puts every tool into each
+   * request, which starts the servers when a turn begins.
+   */
+  exposure?: RemoteMcpExposure & string;
+  /**
+   * Non-empty subset of the advertised server names offered to this
+   * session; absent offers every advertised server.
+   */
+  servers?: string[] | null;
 }
 /**
  * A selected universe MCP server. Its catalog record owns connection,
@@ -2183,20 +2429,21 @@ export interface McpServerAttachment {
   tools?: string[] | null;
 }
 /**
- * Grants sub-agent delegation: `agent_run` (joined, result inline) and
- * `agent_spawn` (promise, joined with `await`) over the listed agent
- * profiles. Limits are root-scoped and attenuating: every descendant of a
- * root session counts against the root, and a nested grant can narrow but
- * never widen the limits pinned on its origin.
+ * Grants `agent_run` and `agent_delegate` over the listed profiles and
+ * environment agents. Every outstanding assignment counts against the root
+ * session's concurrency limit. Nested grants can further narrow the limits.
  */
 export interface SubagentsFeature {
   /**
-   * The agent menu. Every id must name an existing profile; the model
-   * picks by id and reads descriptions from the sub-agent catalog.
+   * Native delegates available by profile ID.
    */
-  agents: SubagentAgentRef[];
+  agents?: SubagentAgentRef[];
   /**
-   * Open sessions under the root at any time, excluding the root.
+   * Allow delegation to agents advertised by attached environments with exec or jobs access.
+   */
+  allowEnvironmentAgents?: boolean;
+  /**
+   * Maximum outstanding assignments across the delegation tree.
    */
   maxConcurrent?: number;
   /**
@@ -2369,20 +2616,6 @@ export interface AgentProfileSummary {
   profileId: ProfileId;
   revision: number;
   updatedAtMs: number;
-}
-export interface ApprovalDecisionFailure {
-  kind: ApprovalDecisionFailureKind;
-  message: string;
-}
-export interface ApprovalDecisionInput {
-  approvalId: string;
-  decision: ApprovalDecisionKind;
-  note?: string | null;
-}
-export interface ApprovalDecisionResult {
-  approvalId: string;
-  failure?: ApprovalDecisionFailure | null;
-  status: ApprovalDecisionStatus;
 }
 /**
  * Descriptive source, independent of the attachment's immutable content identity.
@@ -3162,7 +3395,16 @@ export interface ContextEntryView {
    */
   citations?: CitationView[];
   content: ContentRefView;
+  /**
+   * Tool step of a provider-hosted tool entry, or of an external agent's tool
+   * call or result. Absent for tools Lightspeed scheduled, whose status is in
+   * their tool batch.
+   */
   display?: ProviderContextDisplayView | null;
+  /**
+   * Unique within the session. An external agent's entry carries its
+   * transcript item id, which the item's live draft also uses.
+   */
   id: string;
   key?: string | null;
   kind: ContextEntryKindView;
@@ -3174,7 +3416,8 @@ export interface ContextEntryView {
   origin?: string | null;
   preview?: string | null;
   /**
-   * Immutable artifact recording this entry's origin or construction.
+   * Immutable artifact recording this entry's origin or construction. For
+   * an external agent's entry, the agent's native record of the item.
    */
   provenanceRef?: string | null;
   /**
@@ -3207,10 +3450,26 @@ export interface ContextEntryView {
   textTruncated?: boolean;
   tokenEstimate?: TokenEstimateView | null;
 }
+/**
+ * The tool step of a context entry whose tool Lightspeed did not schedule: a
+ * provider-hosted tool, or a tool an external agent ran. Scheduled tools report
+ * through tool batches instead.
+ */
 export interface ProviderContextDisplayView {
+  /**
+   * Absent on an external agent's tool call, whose entry `text` holds them.
+   */
   arguments?: string | null;
+  /**
+   * Elapsed milliseconds of the call, when the tool's host reported or
+   * observed them. Present only on a finished call.
+   */
+  durationMs?: number | null;
   error?: string | null;
   isError?: boolean;
+  /**
+   * Absent on an external agent's tool result, whose entry `text` holds it.
+   */
   output?: string | null;
   status: ToolItemStatus;
   summary: ToolCallDisplayView;
@@ -3430,8 +3689,8 @@ export interface CredentialGrantImportParams {
   grantId?: string | null;
   /**
    * Non-secret, caller-defined metadata stored on the grant and returned
-   * by reads (for example which product a pasted subscription token
-   * belongs to). Must be a JSON object; never put secret material here.
+   * by reads (for example which system a pasted token belongs to). Must
+   * be a JSON object; never put secret material here.
    */
   metadata?: {
     [k: string]: unknown;
@@ -3948,6 +4207,46 @@ export interface DeploymentUniverseReadParams {
 }
 export interface DeploymentUniverseReadResponse {
   universe: DeploymentUniverseView;
+}
+export interface EnvironmentAgentListParams {
+  environmentId: string;
+}
+export interface EnvironmentAgentListResponse {
+  /**
+   * The agents advertised by the environment's current daemon.
+   */
+  agents: EnvironmentAgentView[];
+  /**
+   * The MCP servers installed on the environment, as its current daemon
+   * advertises them. A session offers them to its model through the
+   * `environment` setting of its `mcp` feature.
+   */
+  mcpServers?: EnvironmentMcpServerView[];
+}
+/**
+ * A configured agent available for external sessions on this environment.
+ */
+export interface EnvironmentAgentView {
+  /**
+   * Environment-local identity accepted by external session creation.
+   */
+  agentId: string;
+  displayName: string;
+  /**
+   * Protocol driver advertised by the daemon, for example `acp`.
+   */
+  driver: string;
+}
+/**
+ * An MCP server installed on this environment.
+ */
+export interface EnvironmentMcpServerView {
+  displayName: string;
+  /**
+   * Environment-local name. A session's tools of this server are named
+   * `<name>__<tool>`.
+   */
+  name: string;
 }
 export interface EnvironmentCloseParams {
   environmentId: string;
@@ -4615,6 +4914,15 @@ export interface EventJoinsView {
   toolCallId?: string | null;
   turnId?: string | null;
 }
+export interface ExternalSessionConfig {
+  /**
+   * Explicit overrides. Omitted IDs follow the harness's settings.
+   */
+  options: {
+    [k: string]: ExternalOptionValue;
+  };
+  type: ExternalSessionConfigKind;
+}
 /**
  * Stable public HTTP error body. Service error details are retained as typed
  * extensions; the runtime redacts internal failures before constructing it.
@@ -4648,6 +4956,77 @@ export interface InlineAgentProfile {
    * change retention.
    */
   retention?: ProfileSessionRetention | null;
+}
+export interface InteractionChoiceView {
+  label?: string | null;
+  value: string;
+}
+/**
+ * One value an accepted response supplies.
+ */
+export interface InteractionFieldView {
+  description?: string | null;
+  id: string;
+  input: InteractionFieldInputView;
+  required?: boolean;
+  title?: string | null;
+}
+export interface InteractionResponseFailure {
+  kind: InteractionResponseFailureKind;
+  message: string;
+}
+export interface InteractionResponseInput {
+  action: InteractionAction;
+  interactionId: string;
+  note?: string | null;
+  /**
+   * Answers keyed by field id. Required with `accept` for each required
+   * field; a decline carries none.
+   */
+  values?: {
+    [k: string]: InteractionValue;
+  };
+}
+export interface InteractionResponseResult {
+  /**
+   * The run that received a non-blocking response as input: the active run
+   * it steered, or the run it started.
+   */
+  deliveredTo?: string | null;
+  failure?: InteractionResponseFailure | null;
+  interactionId: string;
+  status: InteractionResponseStatus;
+}
+/**
+ * A request a run raised for a response from outside the run. An approval
+ * asks for a decision that grants authority; an input request asks for
+ * information. A blocking interaction holds its run and expires with it. A
+ * non-blocking one stays open after its run ends; an accepted response then
+ * reaches the session as input. Anyone allowed to control the session can
+ * respond, whether a person, a program or another agent.
+ */
+export interface InteractionView {
+  blocking: boolean;
+  /**
+   * What an accepted response supplies, keyed by field id in `values`.
+   * Empty for a plain decision.
+   */
+  fields?: InteractionFieldView[];
+  interactionId: string;
+  kind: InteractionKind;
+  requestedAtMs: number;
+  /**
+   * The run that raised it.
+   */
+  runId: string;
+  subject: InteractionSubjectView;
+}
+export interface InteractionsRespondParams {
+  responses: InteractionResponseInput[];
+  sessionId: string;
+}
+export interface InteractionsRespondResponse {
+  results: InteractionResponseResult[];
 }
 export interface McpAdvertisedToolView {
   annotations?: McpToolAnnotationsView | null;
@@ -4888,11 +5267,6 @@ export interface ModelProviderDiscoveryView {
   fetchedAtMs?: number | null;
   providerId: string;
 }
-export interface PendingApprovalView {
-  approvalId: string;
-  requestedAtMs: number;
-  subject: ApprovalSubjectView;
-}
 export interface ProfileApplyParams {
   expectedConfigRevision?: number | null;
   expectedToolsRevision?: number | null;
@@ -4928,19 +5302,20 @@ export interface SessionView {
   activeTools?: ActiveToolsView;
   /**
    * What the session is doing now: idle, working on a run, or waiting for
-   * an approval. Lists carry the same value.
+   * a response to a blocking interaction. Lists carry the same value.
    */
   activity: SessionActivity;
   closedAtMs?: number | null;
   /**
-   * The stored sparse config document, exactly as last put (model and
-   * feature versions materialized at admission). Effective tool reality
-   * is visible via `active_tools`.
+   * The stored sparse config document. Core sessions materialize the model
+   * and feature versions at admission. External sessions carry only explicit
+   * overrides. Discover their effective values with `session/config/options`.
    */
-  config?: SessionConfig | null;
+  config?: SessionConfigDocument | null;
   configRevision: number;
   createdAtMs: number;
   displayName?: string | null;
+  engine?: SessionEngine & string;
   /**
    * Set by `session/read` when the session is still open but its workflow
    * execution has stopped. Nothing is running and the rest of the view is
@@ -4948,6 +5323,15 @@ export interface SessionView {
    * the execution, so a list and a read of the same session can differ.
    */
   executionFailure?: SessionExecutionFailureView | null;
+  /**
+   * Environment-defined agent ID selected when an external session opened.
+   */
+  externalAgentId?: string | null;
+  /**
+   * Working directory an external session's agent was launched in. Absent
+   * when the launch left it to the environment daemon.
+   */
+  externalCwd?: string | null;
   id: string;
   /**
    * Immutable workflow integration. A lifecycle controller indicates external
@@ -4973,8 +5357,19 @@ export interface SessionView {
    * Sub-agent lineage; absent for root sessions.
    */
   origin?: SessionOriginView | null;
+  /**
+   * Every open interaction of the session, oldest first: the blocking ones
+   * holding the active run and the non-blocking ones still awaiting an
+   * answer. Answer them with `session/interactions/respond`.
+   */
+  pendingInteractions?: InteractionView[];
   retention: SessionRetentionView;
   runs?: RunSummaryView[];
+  /**
+   * Whether this engine can inject user input into its active run. External
+   * sessions acquire this capability when the current agent negotiates it.
+   */
+  supportsSteering?: boolean;
   updatedAtMs: number;
 }
 /**
@@ -4991,7 +5386,11 @@ export interface RunSummaryView {
   failure?: RunFailureView | null;
   finishedAtMs?: number | null;
   id: string;
-  pendingApprovals?: PendingApprovalView[];
+  /**
+   * Open interactions this run raised. A blocking one holds the run; a
+   * non-blocking one may stay open after the run ends.
+   */
+  pendingInteractions?: InteractionView[];
   source: RunSummarySourceView;
   startedAtMs?: number | null;
   status: RunStatus;
@@ -5086,15 +5485,6 @@ export interface ProfileReadParams {
 export interface ProfileReadResponse {
   profile: AgentProfile;
 }
-export interface RunApprovalsDecideParams {
-  decisions: ApprovalDecisionInput[];
-  runId: string;
-  sessionId: string;
-}
-export interface RunApprovalsDecideResponse {
-  results: ApprovalDecisionResult[];
-  run: RunSummaryView;
-}
 export interface RunCancelParams {
   runId: string;
   sessionId: string;
@@ -5162,7 +5552,11 @@ export interface RunView {
    * or runs without a terminal output. Native metadata stays in the blob.
    */
   outputText?: string | null;
-  pendingApprovals?: PendingApprovalView[];
+  /**
+   * Open interactions this run raised. A blocking one holds the run; a
+   * non-blocking one may stay open after the run ends.
+   */
+  pendingInteractions?: InteractionView[];
   source: RunViewSource;
   /**
    * When the run left the queue and began executing, derived from the
@@ -5327,7 +5721,8 @@ export interface RunSteerParams {
    * at the next turn boundary of the run; it does not interrupt the
    * in-flight turn or wake a parked run. If the run fails before that
    * boundary, the input still enters context and the next run sees it as
-   * history. Cancelling the run drops it.
+   * history. Cancelling the run drops it. External agents that advertise
+   * steering accept user text and acknowledge injection into the active prompt.
    */
   items: InputItem[];
   /**
@@ -5365,14 +5760,36 @@ export interface SessionCloseParams {
 export interface SessionCloseResponse {
   session: SessionMutationView;
 }
+export interface SessionConfigChoice {
+  description?: string | null;
+  name: string;
+  value: string;
+}
+export interface SessionConfigOptionsParams {
+  sessionId: string;
+}
+export interface SessionConfigOptionsResponse {
+  config: ExternalSessionConfig;
+  configRevision: number;
+  /**
+   * Settings advertised by this harness session, in its preferred order.
+   */
+  options: SessionConfigOption[];
+  /**
+   * A previous write may have changed the harness before it failed. Save
+   * the desired configuration successfully before starting another run.
+   */
+  requiresConfirmation?: boolean;
+}
 /**
- * Replace the session config with a complete document. Anything omitted
- * from the document reverts to defaults; an absent feature is revoked.
- * Requires an idle session; putting an identical document is a no-op that
- * leaves the revision untouched.
+ * Replace the configuration of an idle session. For core sessions, an
+ * absent feature is revoked and an omitted model preserves the current model.
+ * For external sessions, removing an option releases the override. The harness
+ * determines its effective value and can retain its current setting.
+ * Putting an identical document leaves the revision untouched.
  */
 export interface SessionConfigPutParams {
-  config: SessionConfig;
+  config: SessionConfigDocument;
   /**
    * Checked against the session's current config revision when present;
    * absent replaces unconditionally.
@@ -5404,6 +5821,27 @@ export interface SessionDeleteParams {
 export interface SessionDeleteResponse {
   deletedSessionCount: number;
   session: SessionSummaryView;
+}
+/**
+ * A live item: text a run is still producing, shown until a committed event replaces it.
+ */
+export interface SessionDraftItemView {
+  /**
+   * For a tool draft, the `callId` of the committed tool call whose output it shows.
+   */
+  callId?: string | null;
+  /**
+   * Provider attempt or environment agent instance owning the item.
+   */
+  generation: string;
+  itemId: string;
+  kind: SessionDraftKind;
+  runId: string;
+  /**
+   * The item's text from its first byte. Appends may still extend it.
+   */
+  text: string;
+  turnId?: string | null;
 }
 export interface SessionEnvironmentActivateParams {
   environmentId: string;
@@ -5481,6 +5919,40 @@ export interface SessionEventsReadResponse {
    * continuation to advance a forward live cursor.
    */
   nextCursor?: EventCursor | null;
+}
+/**
+ * One applicable follow frame.
+ */
+export interface SessionFollowUpdate {
+  /**
+   * Applied after the events, in order.
+   */
+  drafts: SessionDraftChange[];
+  /**
+   * Consecutive durable events after the previous frame, possibly none.
+   */
+  events: SessionEventView[];
+  /**
+   * Durable cursor after this frame.
+   */
+  through: EventCursor;
+}
+/**
+ * An update whose single durable event, the one after `after`, exceeds the frame limit.
+ */
+export interface SessionFollowRead {
+  after: EventCursor;
+  /**
+   * Applied after the event, in order.
+   */
+  drafts: SessionDraftChange[];
+}
+export interface SessionFollowParams {
+  /**
+   * Last durable sequence applied. Omission starts at the beginning of history.
+   */
+  after?: number | null;
+  sessionId: string;
 }
 /**
  * Filters for `session/list`. An unknown field is refused, so a misspelled
@@ -5613,7 +6085,11 @@ export interface SessionStartParams {
    * means unshared until `session/share`; a retry keeps the original.
    */
   access?: AccessInput | null;
-  config?: SessionConfig | null;
+  /**
+   * Must match the selected engine. External overrides are stored at creation
+   * and applied when the harness conversation runs.
+   */
+  config?: SessionConfigDocument | null;
   /**
    * Root-owned automatic soft deletion measured from close. Absent inherits a
    * profile default, explicit null keeps the tree, and a duration overrides
@@ -5624,6 +6100,11 @@ export interface SessionStartParams {
    * Cannot contain NUL.
    */
   displayName?: string | null;
+  /**
+   * Immutable engine selection. A new session defaults to the Lightspeed core.
+   * A named retry may omit the engine to observe the existing session.
+   */
+  engine?: SessionEngineInput | null;
   /**
    * Immutable lifecycle controller and workflow tools connecting this session
    * to outside workflows, admitted only when it is first created, with bound

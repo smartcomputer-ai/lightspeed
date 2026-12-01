@@ -11,6 +11,7 @@ export const OPERATIONS = [
   "session/start",
   "session/read",
   "session/list",
+  "session/config/options",
   "session/config/put",
   "session/rename",
   "session/metadata/put",
@@ -19,6 +20,7 @@ export const OPERATIONS = [
   "session/close",
   "session/delete",
   "session/share",
+  "session/events/follow",
   "session/events/read",
   "session/context/append",
   "session/context/remove",
@@ -28,7 +30,7 @@ export const OPERATIONS = [
   "session/runs/list",
   "session/runs/read",
   "session/runs/cancel",
-  "session/runs/approvals/decide",
+  "session/interactions/respond",
   "session/runs/steer",
   "session/skills/list",
   "session/profiles/apply",
@@ -39,6 +41,7 @@ export const OPERATIONS = [
   "environments/credentials/unbind",
   "environments/create",
   "environments/read",
+  "environments/agents/list",
   "environments/update",
   "environments/list",
   "environments/close",
@@ -176,7 +179,7 @@ export const OPERATION_INFO = {
     notifications: [],
     access: {"action":"createSession","kind":"universe"},
     summary: "Start a session",
-    description: "Creates a session, unshared unless access says universe, with optional config, profile and immutable integration. Explicit values override profile metadata and retention; the default environment attachment becomes active. Retrying an id returns it and restarts a stopped execution from its log, unless integrated. Failed setup closes a server-allocated id.",
+    description: "Defaults to Lightspeed. Set engine to use an advertised agent. Sessions start unshared by default. For Lightspeed, explicit metadata and retention override profile values, and the default environment becomes active. Retrying an ID returns the session and restarts it if stopped and without an integration. Failed Lightspeed setup closes a server-allocated ID.",
   },
   "session/read": {
     scope: "universe",
@@ -194,13 +197,21 @@ export const OPERATION_INFO = {
     summary: "List sessions",
     description: "Returns a cursor-paginated summary list ordered by most recent update, optionally narrowed by filters such as visibleTo, which keeps sessions whose root is shared with the universe or was created by that actor. An unknown parameter is refused. Pages may shift while sessions are changing.",
   },
+  "session/config/options": {
+    scope: "universe",
+    streaming: false,
+    notifications: [],
+    access: {"action":"configureSession","kind":"universe"},
+    summary: "Discover external session settings",
+    description: "Returns the harness's current settings and this session's saved overrides. May wake the selected external agent. Requires an open external session.",
+  },
   "session/config/put": {
     scope: "universe",
     streaming: false,
     notifications: [],
     access: {"action":"configureSession","kind":"universe"},
     summary: "Replace session configuration",
-    description: "Replaces the complete sparse config while the session is idle. Use the current config revision for safe read-modify-write; omitted features are revoked, an omitted model preserves the current model, and an identical document is a no-op. A newly attached MCP server must be usable; a held one that has gone away only drops out of later runs.",
+    description: "Replaces the idle session's config. Pass expectedConfigRevision to guard edits. Identical writes preserve the revision. For a Lightspeed session, omitting the model keeps the current model. Any omitted features are revoked, and new MCP attachments must be usable. Removing an external option releases its override. The agent may keep its current value.",
   },
   "session/rename": {
     scope: "universe",
@@ -257,6 +268,14 @@ export const OPERATION_INFO = {
     access: {"action":"shareSession","kind":"universe"},
     summary: "Share a session with the universe",
     description: "Moves an unshared root session to universe visibility, one way; its delegated children follow it. Refused on a bot's session, a delegated child, and a session already shared. Core applies it for any caller of the method; who may share is the caller's gate's decision.",
+  },
+  "session/events/follow": {
+    scope: "universe",
+    streaming: true,
+    notifications: ["session/follow/read","session/follow/update"],
+    access: {"action":"read","kind":"universe"},
+    summary: "Follow one session transcript",
+    description: "Requires Accept: text/event-stream. Apply durable events and then draft changes before rendering. A frame that commits an item removes its draft. On disconnect, reconnect after the last applied sequence and rebuild drafts from the new stream. Streams rotate after 15 minutes.",
   },
   "session/events/read": {
     scope: "universe",
@@ -330,13 +349,13 @@ export const OPERATION_INFO = {
     summary: "Cancel a run",
     description: "Requests cancellation of the named queued or active run and returns its summary; observe session events for terminal completion. In-flight model and tool activity is aborted; no grace turn runs.",
   },
-  "session/runs/approvals/decide": {
+  "session/interactions/respond": {
     scope: "universe",
     streaming: false,
     notifications: [],
     access: {"action":"controlSession","kind":"universe"},
-    summary: "Decide pending run approvals",
-    description: "Approves or rejects pending MCP tool calls on the named active run. Valid decisions apply independently; the run resumes only after every pending approval has a decision. A decision whose wait runs out reports status pending and can still apply.",
+    summary: "Respond to session interactions",
+    description: "Accepts or declines open approvals and questions, with values for a question's fields. Responses apply independently; the first valid one settles an interaction. An accepted non-blocking answer steers the active run or starts one, named by deliveredTo. A response whose wait runs out reports pending and can still apply.",
   },
   "session/runs/steer": {
     scope: "universe",
@@ -344,7 +363,7 @@ export const OPERATION_INFO = {
     notifications: [],
     access: {"action":"controlSession","kind":"universe"},
     summary: "Steer the active run",
-    description: "Injects input into the named active run; the model sees it at the next turn boundary without interrupting the in-flight turn. A parked run holds it without waking. Rejected for queued, cancelling, or finished runs. Supply submissionId so a retry lands once; a wait that runs out fails with operationPending and the steering can still land.",
+    description: "A Lightspeed run receives steering at its next turn boundary. A parked run holds the instruction until it resumes. An external agent that supports steering can receive text during its active prompt. Queued, cancelling, and finished runs reject steering. Retry with the same submissionId. On operationPending, the instruction may still arrive.",
   },
   "session/skills/list": {
     scope: "universe",
@@ -417,6 +436,14 @@ export const OPERATION_INFO = {
     access: {"action":"read","kind":"universe"},
     summary: "Read an environment",
     description: "Returns one environment: its source, lifecycle state, derived display status, state message, close reason, daemon build, and the latest provider observation.",
+  },
+  "environments/agents/list": {
+    scope: "universe",
+    streaming: false,
+    notifications: [],
+    access: {"action":"useResource","kind":"universe"},
+    summary: "List environment agents",
+    description: "Reads the configured agents advertised by the live environment daemon. An environment without configured agents returns an empty list. A powered-down environment can wake on this handshake.",
   },
   "environments/update": {
     scope: "universe",
@@ -1262,6 +1289,8 @@ export const NOTIFICATIONS = [
   "watch/reset",
   "workspaces/changed",
   "workspaces/removed",
+  "session/follow/read",
+  "session/follow/update",
 ] as const;
 
 export type OperationId = (typeof OPERATIONS)[number];
@@ -1298,7 +1327,7 @@ export interface OperationMap {
   /**
    * Start a session
    *
-   * Creates a session, unshared unless access says universe, with optional config, profile and immutable integration. Explicit values override profile metadata and retention; the default environment attachment becomes active. Retrying an id returns it and restarts a stopped execution from its log, unless integrated. Failed setup closes a server-allocated id.
+   * Defaults to Lightspeed. Set engine to use an advertised agent. Sessions start unshared by default. For Lightspeed, explicit metadata and retention override profile values, and the default environment becomes active. Retrying an ID returns the session and restarts it if stopped and without an integration. Failed Lightspeed setup closes a server-allocated ID.
    */
   "session/start": {
     params: Api.SessionStartParams;
@@ -1323,9 +1352,18 @@ export interface OperationMap {
     result: Api.SessionListResponse;
   };
   /**
+   * Discover external session settings
+   *
+   * Returns the harness's current settings and this session's saved overrides. May wake the selected external agent. Requires an open external session.
+   */
+  "session/config/options": {
+    params: Api.SessionConfigOptionsParams;
+    result: Api.SessionConfigOptionsResponse;
+  };
+  /**
    * Replace session configuration
    *
-   * Replaces the complete sparse config while the session is idle. Use the current config revision for safe read-modify-write; omitted features are revoked, an omitted model preserves the current model, and an identical document is a no-op. A newly attached MCP server must be usable; a held one that has gone away only drops out of later runs.
+   * Replaces the idle session's config. Pass expectedConfigRevision to guard edits. Identical writes preserve the revision. For a Lightspeed session, omitting the model keeps the current model. Any omitted features are revoked, and new MCP attachments must be usable. Removing an external option releases its override. The agent may keep its current value.
    */
   "session/config/put": {
     params: Api.SessionConfigPutParams;
@@ -1393,6 +1431,15 @@ export interface OperationMap {
   "session/share": {
     params: Api.SessionShareParams;
     result: Api.SessionShareResponse;
+  };
+  /**
+   * Follow one session transcript
+   *
+   * Requires Accept: text/event-stream. Apply durable events and then draft changes before rendering. A frame that commits an item removes its draft. On disconnect, reconnect after the last applied sequence and rebuild drafts from the new stream. Streams rotate after 15 minutes.
+   */
+  "session/events/follow": {
+    params: Api.SessionFollowParams;
+    result: never;
   };
   /**
    * Read the session event stream
@@ -1476,18 +1523,18 @@ export interface OperationMap {
     result: Api.RunCancelResponse;
   };
   /**
-   * Decide pending run approvals
+   * Respond to session interactions
    *
-   * Approves or rejects pending MCP tool calls on the named active run. Valid decisions apply independently; the run resumes only after every pending approval has a decision. A decision whose wait runs out reports status pending and can still apply.
+   * Accepts or declines open approvals and questions, with values for a question's fields. Responses apply independently; the first valid one settles an interaction. An accepted non-blocking answer steers the active run or starts one, named by deliveredTo. A response whose wait runs out reports pending and can still apply.
    */
-  "session/runs/approvals/decide": {
-    params: Api.RunApprovalsDecideParams;
-    result: Api.RunApprovalsDecideResponse;
+  "session/interactions/respond": {
+    params: Api.InteractionsRespondParams;
+    result: Api.InteractionsRespondResponse;
   };
   /**
    * Steer the active run
    *
-   * Injects input into the named active run; the model sees it at the next turn boundary without interrupting the in-flight turn. A parked run holds it without waking. Rejected for queued, cancelling, or finished runs. Supply submissionId so a retry lands once; a wait that runs out fails with operationPending and the steering can still land.
+   * A Lightspeed run receives steering at its next turn boundary. A parked run holds the instruction until it resumes. An external agent that supports steering can receive text during its active prompt. Queued, cancelling, and finished runs reject steering. Retry with the same submissionId. On operationPending, the instruction may still arrive.
    */
   "session/runs/steer": {
     params: Api.RunSteerParams;
@@ -1573,6 +1620,15 @@ export interface OperationMap {
   "environments/read": {
     params: Api.EnvironmentReadParams;
     result: Api.EnvironmentReadResponse;
+  };
+  /**
+   * List environment agents
+   *
+   * Reads the configured agents advertised by the live environment daemon. An environment without configured agents returns an empty list. A powered-down environment can wake on this handshake.
+   */
+  "environments/agents/list": {
+    params: Api.EnvironmentAgentListParams;
+    result: Api.EnvironmentAgentListResponse;
   };
   /**
    * Update an environment

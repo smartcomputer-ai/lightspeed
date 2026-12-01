@@ -1,4 +1,4 @@
-import type { EnvironmentCloseReasonView, EnvironmentIdlePolicyView } from "@lightspeed-ai/sdk";
+import type { EnvironmentAgentListResponse, EnvironmentCloseReasonView, EnvironmentIdlePolicyView } from "@lightspeed-ai/sdk";
 import { api, type Environment, type EnvironmentTemplate } from "@/api";
 
 /// One page of `GET /environments`, in environment id order.
@@ -42,6 +42,16 @@ export function openEnvironmentsQuery(universeId: string) {
     queryKey: ["environments", universeId] as const,
     queryFn: () => listOpenEnvironments(universeId),
   };
+}
+
+export function canCheckEnvironmentAgents({ source, status }: Pick<Environment, "source" | "status">) {
+  return status === "ready" ||
+    (source.type === "provisioned" && ["paused", "suspended", "stopped"].includes(status));
+}
+
+export function checkEnvironmentAgents(universeId: string, environmentId: string) {
+  return api<EnvironmentAgentListResponse>("GET",
+    `/api/ui/universes/${universeId}/environments/${encodeURIComponent(environmentId)}/agents`);
 }
 
 /// Templates of every enabled provider binding, listed live by the providers.

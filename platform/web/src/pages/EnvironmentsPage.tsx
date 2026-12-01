@@ -1,5 +1,5 @@
 import { useWatchConnected } from "@/lib/universe-watch";
-import { useActionPermissions } from "@/lib/permissions";
+import { useActionPermissions, usePermissionIdentity } from "@/lib/permissions";
 import { ResourceIdentityCell, ResourceRow, ResourceStatus, ResourceTable, ResourceValue } from "@/components/resource-table";
 import { ResourceActions, ResourceDetail, ResourceDetailsDialog, ResourceDetailsGrid } from "@/components/resource-details-dialog";
 import { ConfirmDangerButton } from "@/components/confirm-danger-button";
@@ -60,6 +60,7 @@ import { EmptyState, LoadingNote, PageHeader, SectionHeader, ShowHiddenToggle, U
 import type { EnvironmentIdlePolicyView } from "@lightspeed-ai/sdk";
 import { isKeyIdConflict, KeyIdField } from "@/components/key-id-field";
 import { EnvironmentPowerControls } from "@/components/environment/power-controls";
+import { EnvironmentAgents, EnvironmentAgentsCell } from "@/components/environment/agents";
 import { IdlePolicyFields, idlePolicyProblem, idleStagesFor } from "@/components/environment/idle-policy-fields";
 import { MetadataMapEditor } from "@/components/session/metadata-editor";
 import {
@@ -102,7 +103,10 @@ const REFRESH_MS = 10_000;
 
 function EnvironmentList({ universeId }: { universeId: string }) {
   const watchConnected = useWatchConnected(universeId);
-  const writable = useActionPermissions(universeId).can("configureResource");
+  const permissions = useActionPermissions(universeId);
+  const viewerId = usePermissionIdentity();
+  const writable = permissions.can("configureResource");
+  const agentViewerId = permissions.can("useResource") ? viewerId : null;
   const [showClosed, setShowClosed] = useState(false);
   const [selectedEnvironmentId, setSelectedEnvironmentId] = useState<string | null>(null);
   const detailsTriggerRef = useRef<HTMLElement | null>(null);
@@ -221,11 +225,13 @@ function EnvironmentList({ universeId }: { universeId: string }) {
         </EmptyState>
       )}
       {environmentRows.length > 0 && (
-        <ResourceTable label="Environments" columns={["Environment", "Source", "Status"]}>
+        <ResourceTable label="Environments" columns={agentViewerId ? ["Environment", "Source", "Agents", "Status"] : ["Environment", "Source", "Status"]}>
           {environmentRows.map((environment) => (
             <EnvironmentRow
               key={environment.environmentId}
+              universeId={universeId}
               environment={environment}
+              agentViewerId={agentViewerId}
               onSelect={(trigger) => {
                 detailsTriggerRef.current = trigger;
                 setSelectedEnvironmentId(environment.environmentId);
@@ -261,6 +267,7 @@ function EnvironmentList({ universeId }: { universeId: string }) {
             key={selectedEnvironment.environmentId}
             universeId={universeId}
             environment={selectedEnvironment}
+            agentViewerId={agentViewerId}
             configurable={writable}
             template={environmentTemplate(selectedEnvironment, templateRows)}
             registrationKey={registrationKeyOf(selectedEnvironment)}
@@ -296,12 +303,16 @@ function sourceLabel(environment: Environment): string {
 }
 
 function EnvironmentRow({
+  universeId,
   environment,
+  agentViewerId,
   onSelect,
   template,
   registrationKey,
 }: {
+  universeId: string;
   environment: Environment;
+  agentViewerId: string | null;
   onSelect: (trigger: HTMLButtonElement | null) => void;
   template: EnvironmentTemplate | undefined;
   registrationKey: EnvironmentRegistrationKey | undefined;
@@ -315,6 +326,7 @@ function EnvironmentRow({
     <ResourceRow name={environmentName(environment)} onOpen={onSelect}>
       <ResourceIdentityCell name={environmentName(environment)} subtitle={environment.environmentId} mono compactDescription={`${sourceName} · ${sourceDescription}`} />
       <TableCell className="hidden max-w-64 sm:table-cell"><ResourceValue description={sourceDescription}>{sourceName}</ResourceValue></TableCell>
+      {agentViewerId && <EnvironmentAgentsCell userId={agentViewerId} universeId={universeId} environment={environment} />}
       <TableCell><ResourceStatus status={environmentStatus(environment)} /></TableCell>
     </ResourceRow>
   );
@@ -323,6 +335,7 @@ function EnvironmentRow({
 function EnvironmentDetails({
   universeId,
   environment,
+  agentViewerId,
   configurable,
   template,
   registrationKey,
@@ -330,6 +343,7 @@ function EnvironmentDetails({
 }: {
   universeId: string;
   environment: Environment;
+  agentViewerId: string | null;
   /** Configuring this environment: rename, power, ingress, close. */
   configurable: boolean;
   template: EnvironmentTemplate | undefined;
@@ -416,6 +430,7 @@ function EnvironmentDetails({
         <Detail label="Created" value={resourceTimestamp(environment.createdAtMs)} />
         <Detail label="Updated" value={resourceTimestamp(environment.updatedAtMs)} />
       </ResourceDetailsGrid>
+      {agentViewerId && <EnvironmentAgents userId={agentViewerId} universeId={universeId} environment={environment} />}
       <EnvironmentCredentials
         universeId={universeId}
         environment={environment}
@@ -701,8 +716,6 @@ function AssignCredentialDialog({
                 onValueChange={(value) => {
                   setSourceValue(value as string);
                   setError(null);
-                  const suggested = sources.find((s) => s.value === value)?.suggestedEnvName;
-                  if (suggested && !envName.trim()) setEnvName(suggested);
                 }}
               >
                 <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>

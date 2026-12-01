@@ -11,12 +11,6 @@ use crate::{
 
 const RESERVED_RUN_CONTEXT_KEY_PREFIX: &str = "run";
 const INSTRUCTIONS_KEY_PREFIX: &str = "instructions.";
-/// Superseded catalog versions kept per key before the oldest is removed.
-/// A superseded catalog stays rendered so the provider prefix cache holds;
-/// the cap bounds how many stale versions a churning catalog can accumulate
-/// between prefix rewrites (one invalidation per `CAP` changes, not per
-/// change).
-pub const SUPERSEDED_CATALOG_CAP: usize = 5;
 pub const OPENAI_RESPONSES_COMPACTION_PROVIDER_KIND: &str = "openai.responses.compaction";
 pub const OPENAI_COMPLETIONS_COMPACTION_PROVIDER_KIND: &str = "openai.completions.compaction";
 pub const ANTHROPIC_MESSAGES_COMPACTION_PROVIDER_KIND: &str = "anthropic.messages.compaction";
@@ -24,14 +18,14 @@ pub const ANTHROPIC_MESSAGES_COMPACTION_PROVIDER_KIND: &str = "anthropic.message
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Event {
-    /// Applies new immutable entries to active context. Unkeyed entries append;
-    /// keyed entries replace the previous active entry for that key — except
-    /// catalog kinds, which *supersede* it: the previous version stays active
-    /// (and rendered byte-for-byte, so the provider prefix cache holds), the
-    /// new entry records `supersedes`, and versions beyond
-    /// `SUPERSEDED_CATALOG_CAP` are dropped oldest-first.
+    /// Applies new immutable entries to active context. A keyed catalog update
+    /// appends at the tail and identifies the earlier version it supersedes.
     EntriesApplied {
         base_revision: u64,
+        /// Earlier events evicted old catalog versions at each update. Replay
+        /// must preserve the context that later turns and checkpoints observed.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        retain_catalog_history: bool,
         entries: Vec<ContextEntry>,
     },
     /// Removes active context entries. The event log remains the durable audit
@@ -77,6 +71,16 @@ pub enum Event {
         #[serde(default)]
         calls: u32,
     },
+}
+
+impl Event {
+    pub fn entries_applied(base_revision: u64, entries: Vec<ContextEntry>) -> Self {
+        Self::EntriesApplied {
+            base_revision,
+            retain_catalog_history: entries.iter().any(|entry| entry.supersedes.is_some()),
+            entries,
+        }
+    }
 }
 
 pub type ContextEvent = Event;
@@ -286,9 +290,8 @@ pub struct ContextEntry {
     /// Optional accounting estimate used by context planning.
     pub token_estimate: Option<TokenEstimate>,
     /// The earlier version of this keyed catalog that this entry replaces
-    /// as the current one. The earlier entry stays active until a prefix
-    /// rewrite or the per-key cap removes it; renderers mark this entry as
-    /// the update. Only catalog kinds supersede; other keyed entries replace.
+    /// as the current one. Renderers mark this entry as the update even
+    /// after compaction covers the earlier version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supersedes: Option<ContextEntryId>,
 }
@@ -307,7 +310,8 @@ pub struct ContextEntryInput {
 }
 
 impl ContextEntryInput {
-    fn commit(
+    /// Assign the durable identity and provenance of an input recorded by a session.
+    pub fn commit(
         self,
         entry_id: ContextEntryId,
         key: Option<ContextEntryKey>,
@@ -404,9 +408,9 @@ pub enum ContextEntrySource {
         run_id: RunId,
         turn_id: TurnId,
     },
-    ApprovalDecision {
+    InteractionResponse {
         run_id: RunId,
-        approval_id: crate::ApprovalId,
+        interaction_id: crate::InteractionId,
     },
     Tool {
         run_id: RunId,
@@ -1566,10 +1570,7 @@ pub(crate) fn entries_applied_proposal(
             run_id: Some(run_id),
             ..CoreAgentJoins::default()
         },
-        CoreAgentEvent::Context(Event::EntriesApplied {
-            base_revision: state.context.revision,
-            entries,
-        }),
+        CoreAgentEvent::Context(Event::entries_applied(state.context.revision, entries)),
     )
 }
 
@@ -1577,10 +1578,20 @@ pub(crate) fn apply_event(state: &mut CoreAgentState, event: &Event) -> Result<(
     match event {
         Event::EntriesApplied {
             base_revision,
+            retain_catalog_history,
             entries,
         } => {
             validate_base_revision(state, *base_revision)?;
             apply_entries_applied(state, entries)?;
+            if !retain_catalog_history {
+                for entry in entries {
+                    if entry.supersedes.is_some()
+                        && let Some(key) = &entry.key
+                    {
+                        apply_legacy_catalog_cap(state, key);
+                    }
+                }
+            }
             bump_context_revision(state)?;
             Ok(())
         }
@@ -1864,38 +1875,27 @@ fn apply_entries_applied(
 
         state.context.entries.push(entry.clone());
         state.id_cursors.last_context_entry_id = entry.entry_id.as_u64();
-
-        if let Some(key) = entry.key.as_ref()
-            && entry.supersedes.is_some()
-        {
-            drop_superseded_beyond_cap(state, key);
-        }
     }
     Ok(())
 }
 
-/// Keep at most `SUPERSEDED_CATALOG_CAP` superseded versions under a key,
-/// dropping the oldest. Superseded catalogs are never run input, so no
-/// consumption check applies.
-fn drop_superseded_beyond_cap(state: &mut CoreAgentState, key: &ContextEntryKey) {
-    let mut versions = state
+/// Reproduce the five-superseded-version limit for historical publications.
+fn apply_legacy_catalog_cap(state: &mut CoreAgentState, key: &ContextEntryKey) {
+    const VERSIONS_KEPT: usize = 6; // current version plus five superseded versions
+    let newest_evicted = state
         .context
         .entries
         .iter()
+        .rev()
         .filter(|entry| entry.key.as_ref() == Some(key))
-        .map(|entry| entry.entry_id)
-        .collect::<Vec<_>>();
-    // The newest is current; everything before it is superseded.
-    versions.pop();
-    if versions.len() <= SUPERSEDED_CATALOG_CAP {
-        return;
+        .nth(VERSIONS_KEPT)
+        .map(|entry| entry.entry_id);
+    if let Some(id) = newest_evicted {
+        state
+            .context
+            .entries
+            .retain(|entry| entry.key.as_ref() != Some(key) || entry.entry_id > id);
     }
-    let excess = versions.len() - SUPERSEDED_CATALOG_CAP;
-    let dropped = versions.into_iter().take(excess).collect::<BTreeSet<_>>();
-    state
-        .context
-        .entries
-        .retain(|entry| !dropped.contains(&entry.entry_id));
 }
 
 fn validate_no_duplicate_entry_keys(entries: &[ContextEntry]) -> Result<(), DomainError> {
@@ -2029,7 +2029,7 @@ fn record_entry_materialization(
         }
         ContextEntrySource::ContextEdit
         | ContextEntrySource::AssistantOutput { .. }
-        | ContextEntrySource::ApprovalDecision { .. }
+        | ContextEntrySource::InteractionResponse { .. }
         | ContextEntrySource::Tool { .. }
         | ContextEntrySource::Reasoning { .. }
         | ContextEntrySource::Runtime { .. } => Ok(()),

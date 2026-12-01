@@ -201,6 +201,36 @@ macro_rules! protocol_id {
 }
 
 protocol_id!(
+    /// `name`: an operator-configured server on one environment, unique
+    /// among the servers of its driver.
+    ServerName,
+    general
+);
+protocol_id!(
+    /// `driver`: the runtime driver for a server's stdio protocol.
+    ServerDriverId,
+    general
+);
+protocol_id!(
+    /// `instanceId`: identity of one launch and its journal, chosen by the
+    /// caller or, for a keyed start, by envd.
+    ServerInstanceId,
+    general
+);
+protocol_id!(
+    /// `key` of a keyed `server/start`: callers naming the same server and
+    /// key share one live instance.
+    ServerKey,
+    general
+);
+protocol_id!(
+    /// `operationId` of one `server/send`, scoped to its instance or, for a
+    /// keyed instance, to its server and key. Also the `startId` of a keyed
+    /// start.
+    ServerOperationId,
+    general
+);
+protocol_id!(
     /// `processId`: caller-chosen handle of a process on one daemon.
     ProcessId,
     general

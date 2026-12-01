@@ -28,6 +28,9 @@ function core(sessions: Record<string, Access> = {}) {
       }
       return Response.json({ session: { id: request.params.sessionId, access } });
     }
+    if (request.method === "session/events/follow") {
+      return new Response("event: session/follow/end\ndata: {}\n\n", { headers: { "content-type": "text/event-stream" } });
+    }
     return Response.json({});
   }));
   return calls;
@@ -106,6 +109,15 @@ describe("session targets", () => {
     await expect(as("contributor").call("session/events/read", { sessionId: "draft" })).resolves.toBeDefined();
   });
 
+  it("checks session visibility before opening the transcript stream", async () => {
+    const calls = core({ personal: { visibility: "restricted", createdBy: { kind: "actor", id: "bob" } }, shared: { visibility: "universe" } });
+    await expect(as("viewer").openFollowSession({ sessionId: "personal" })).rejects.toMatchObject({ status: 404 });
+    expect(calls.map(call => call.method)).toEqual(["session/read"]);
+    const response = await as("viewer").openFollowSession({ sessionId: "shared", after: 8 });
+    expect(await response.text()).toContain("session/follow/end");
+    expect(calls.at(-1)?.params).toEqual({ sessionId: "shared", after: 8 });
+  });
+
   it("let the creator and admins act on unshared work; admins without a pre-read", async () => {
     const calls = core({ draft: { visibility: "restricted", createdBy: { kind: "actor", id: "alice" } } });
     await as("contributor").call("session/events/read", { sessionId: "draft" });
@@ -165,6 +177,19 @@ describe("lists and transport", () => {
 
 
 describe("prepared contributor sessions", () => {
+  it("checks environment use before launching an external session", async () => {
+    const calls = core();
+    const actions = new Set(universeActions(["operator"]));
+    actions.delete("useResource");
+    const client = universeClient(env, universe, { actorId: "alice", actions });
+    const params = { engine: { type: "external", environmentId: "devbox", agentId: "codex" } } as const;
+    expect(client.needsPolicyBody("session/start")).toBe(true);
+    await expect(client.call("session/start", params)).rejects.toThrow("useResource");
+    expect(calls).toHaveLength(0);
+    await as("operator").call("session/start", params);
+    expect(calls[0]?.params.engine).toEqual(params.engine);
+  });
+
   it("names the operator role when refusing an integration", async () => {
     const error = await refusal(as("contributor").call("session/start", { integration } as never));
     expect((error as GateRefusal).message).toBe("universe permission required to create integrated sessions: configureSession");
@@ -210,7 +235,7 @@ describe("prepared contributor sessions", () => {
   });
 
   it.each([
-    "session/config/put", "session/profiles/apply", "session/metadata/put",
+    "session/config/options", "session/config/put", "session/profiles/apply", "session/metadata/put",
     "session/environments/activate", "session/environments/deactivate",
     "profiles/create", "profiles/put", "profiles/delete",
   ] as const)("keeps %s out of contributor access, including owned sessions", async (method) => {
@@ -235,7 +260,8 @@ describe("prepared contributor sessions", () => {
     const calls = core({ own: { visibility: "restricted", createdBy: { kind: "actor", id: "alice" } } });
     await as(role).call("session/start", { profile: { kind: "inline", profile: { config: {} } } } as never);
     await as(role).call("session/config/put", { sessionId: "own", config: {} } as never);
-    expect(calls.map((call) => call.method)).toContain("session/config/put");
+    await as(role).call("session/config/options", { sessionId: "own" });
+    expect(calls.map((call) => call.method)).toEqual(expect.arrayContaining(["session/config/put", "session/config/options"]));
   });
 });
 

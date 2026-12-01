@@ -26,31 +26,51 @@ pub(super) async fn create_or_load_session(
     harness::storage::ensure_harness_blobs(deps.blobs.as_ref())
         .await
         .map_err(activity_error)?;
-    let record = match deps
-        .sessions
-        .create_session(CreateSession {
-            session_id: request.session_id.clone(),
-            display_name: request.display_name.clone(),
-            metadata: request.metadata.clone(),
-            origin: None,
-            delete_after_close_ms: request.delete_after_close_ms,
-            created_at_ms: request.observed_at_ms,
-        })
-        .await
+    // The gateway reserves the agent_ namespace for delegated sessions. A late
+    // bootstrap may load such a reservation, but cannot recreate it as a root
+    // after its owner discarded it.
+    let record = if request
+        .session_id
+        .as_str()
+        .starts_with(temporal_workflow::SUBAGENT_SESSION_ID_PREFIX)
     {
-        Ok(record) => record,
-        Err(SessionStoreError::SessionAlreadyExists { .. }) => deps
-            .sessions
+        deps.sessions
             .load_session(&request.session_id)
             .await
             .map_err(session_store_failure)?
             .ok_or_else(|| {
                 non_retryable_activity_error(anyhow::anyhow!(
-                    "session disappeared after create conflict: {}",
+                    "missing delegated session reservation: {}",
                     request.session_id
                 ))
-            })?,
-        Err(error) => return Err(session_store_failure(error)),
+            })?
+    } else {
+        match deps
+            .sessions
+            .create_session(CreateSession {
+                session_id: request.session_id.clone(),
+                display_name: request.display_name.clone(),
+                metadata: request.metadata.clone(),
+                origin: None,
+                delete_after_close_ms: request.delete_after_close_ms,
+                created_at_ms: request.observed_at_ms,
+            })
+            .await
+        {
+            Ok(record) => record,
+            Err(SessionStoreError::SessionAlreadyExists { .. }) => deps
+                .sessions
+                .load_session(&request.session_id)
+                .await
+                .map_err(session_store_failure)?
+                .ok_or_else(|| {
+                    non_retryable_activity_error(anyhow::anyhow!(
+                        "session disappeared after create conflict: {}",
+                        request.session_id
+                    ))
+                })?,
+            Err(error) => return Err(session_store_failure(error)),
+        }
     };
 
     // Reduce checkpoint + authoritative tail *inside the activity* and return
@@ -602,6 +622,9 @@ async fn maybe_refresh_checkpoint_after_append(
     let Some(record) = deps.sessions.load_session(session_id).await.ok().flatten() else {
         return;
     };
+    if record.engine != harness::storage::SessionEngine::Core {
+        return;
+    }
     let checkpoint_seq = deps
         .sessions
         .load_checkpoint(session_id)
@@ -1079,6 +1102,7 @@ mod tests {
         let session_id = SessionId::new("oversized");
         let result = CreateOrLoadSessionResult {
             record: SessionRecord {
+                engine: Default::default(),
                 revision: 1,
                 summary: Default::default(),
                 metadata: Default::default(),
@@ -1132,10 +1156,31 @@ mod tests {
         let sessions: Arc<dyn SessionStore> = store;
         let blobs: Arc<dyn BlobStore> = Arc::new(InMemoryBlobStore::new());
         StorageActivityDeps {
+            drafts: None,
             sessions,
             blobs,
             blob_graph: None,
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_delayed_delegated_bootstrap_cannot_recreate_a_discarded_child() {
+        let store = Arc::new(InMemorySessionStore::new());
+        let id = temporal_workflow::subagent_child_session_id("late-prepare");
+        let error = create_or_load_session(
+            &storage_deps(store.clone()),
+            CreateOrLoadSessionRequest {
+                session_id: id.clone(),
+                display_name: None,
+                metadata: Default::default(),
+                delete_after_close_ms: None,
+                observed_at_ms: 1,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, ActivityError::Application(failure) if failure.is_non_retryable()));
+        assert!(store.load_session(&id).await.unwrap().is_none());
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1559,6 +1604,7 @@ mod tests {
         text_reply: bool,
     ) -> Result<Option<String>, ActivityError> {
         let deps = StorageActivityDeps {
+            drafts: None,
             sessions: Arc::new(InMemorySessionStore::new()),
             blobs: blobs.clone(),
             blob_graph: None,
@@ -1734,6 +1780,7 @@ mod tests {
             }
         }
         let deps = StorageActivityDeps {
+            drafts: None,
             sessions: Arc::new(InMemorySessionStore::new()),
             blobs: Arc::new(Down),
             blob_graph: None,
@@ -1771,6 +1818,7 @@ mod tests {
             .await
             .expect("opaque root");
         let deps = StorageActivityDeps {
+            drafts: None,
             sessions,
             blobs: blobs.clone(),
             blob_graph: None,
@@ -1868,6 +1916,76 @@ mod tests {
         assert_eq!(retried, first);
         let page = read_all(store.as_ref(), &session_id).await;
         assert_eq!(page.entries, first.entries);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn external_item_retry_confirms_the_original_item_and_its_content() {
+        let store = Arc::new(InMemorySessionStore::new());
+        let deps = storage_deps(store.clone());
+        let session_id = SessionId::new("external-import-retry");
+        store
+            .create_session_with_engine(
+                CreateSession {
+                    session_id: session_id.clone(),
+                    display_name: None,
+                    metadata: Default::default(),
+                    origin: None,
+                    delete_after_close_ms: None,
+                    created_at_ms: 1,
+                },
+                harness::storage::SessionEngine::External,
+            )
+            .await
+            .unwrap();
+        let text_ref = deps
+            .blobs
+            .put_bytes(b"assistant reply".to_vec())
+            .await
+            .unwrap();
+        let request = |item_id: &str, text_ref| AppendEventsRequest {
+            session_id: session_id.clone(),
+            expected_head: None,
+            events: vec![
+                harness::external::ExternalEvent::TranscriptItemCommitted {
+                    run_id: 1,
+                    instance_id: "instance".into(),
+                    item: harness::external::ExternalTranscriptItem {
+                        duration_ms: None,
+                        item_id: item_id.into(),
+                        kind: harness::external::ExternalItemKind::Assistant,
+                        text_ref: Some(text_ref),
+                        native_ref: None,
+                        call_item_id: None,
+                        native_id: None,
+                        title: None,
+                        status: None,
+                        display: None,
+                    },
+                }
+                .uncommitted(5)
+                .unwrap(),
+            ],
+        };
+        let first = request("item-1", text_ref.clone());
+        let committed = store
+            .append(AppendSessionEvents {
+                session_id: session_id.clone(),
+                expected_head: None,
+                events: first.events.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(append_events(&deps, first).await.unwrap(), committed);
+        for conflict in [
+            request("item-2", text_ref),
+            request("item-1", harness::BlobRef::from_bytes(b"different reply")),
+        ] {
+            assert_expected_head_mismatch(append_events(&deps, conflict).await.unwrap_err());
+        }
+        assert_eq!(
+            read_all(store.as_ref(), &session_id).await.entries,
+            committed.entries
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

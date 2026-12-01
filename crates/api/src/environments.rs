@@ -68,6 +68,45 @@ pub struct EnvironmentReadResponse {
     pub environment: EnvironmentView,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentAgentListParams {
+    pub environment_id: EnvironmentId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentAgentListResponse {
+    /// The agents advertised by the environment's current daemon.
+    pub agents: Vec<EnvironmentAgentView>,
+    /// The MCP servers installed on the environment, as its current daemon
+    /// advertises them. A session offers them to its model through the
+    /// `environment` setting of its `mcp` feature.
+    #[serde(default)]
+    pub mcp_servers: Vec<EnvironmentMcpServerView>,
+}
+
+/// An MCP server installed on this environment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentMcpServerView {
+    /// Environment-local name. A session's tools of this server are named
+    /// `<name>__<tool>`.
+    pub name: String,
+    pub display_name: String,
+}
+
+/// A configured agent available for external sessions on this environment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentAgentView {
+    /// Environment-local identity accepted by external session creation.
+    pub agent_id: String,
+    pub display_name: String,
+    /// Protocol driver advertised by the daemon, for example `acp`.
+    pub driver: String,
+}
+
 /// Replace an environment's display name and caller metadata.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]

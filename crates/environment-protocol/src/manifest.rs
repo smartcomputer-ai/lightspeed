@@ -45,6 +45,10 @@ use crate::{
             WriteProcessResponse,
         },
         scan::{ScanParams, ScanResponse},
+        server::{
+            ReadServerParams, ReadServerResponse, SendServerParams, SendServerResponse,
+            StartServerParams, StartServerResponse, StopServerParams, StopServerResponse,
+        },
         transfer::{
             AppendTransferInventoryParams, BeginTransferParams, ListTransferMissingParams,
             ListTransferMissingResponse, ReadTransferContentParams, ReadTransferContentResponse,
@@ -119,6 +123,7 @@ pub enum Family {
     Transfer,
     Process,
     Job,
+    Server,
     Template,
     Target,
     Ingress,
@@ -135,6 +140,7 @@ impl Family {
             Self::Transfer => "transfer",
             Self::Process => "process",
             Self::Job => "job",
+            Self::Server => "server",
             Self::Template => "template",
             Self::Target => "target",
             Self::Ingress => "ingress",
@@ -332,6 +338,7 @@ const FILESYSTEM: Option<Capability> = Some(Capability::Filesystem);
 const WRITE: Option<Capability> = Some(Capability::FilesystemWrite);
 const PROCESS: Option<Capability> = Some(Capability::Process);
 const JOB: Option<Capability> = Some(Capability::Job);
+const SERVER: Option<Capability> = Some(Capability::Server);
 
 requests! {
     DataInitialize = "initialize" {
@@ -508,6 +515,30 @@ requests! {
         params: CancelJobsParams, response: CancelJobsResponse,
         summary: "Cancel jobs and optionally their dependents.",
     }
+    ServerStart = "server/start" {
+        plane: Data, direction: ClientToServer, family: Server, activity: USE,
+        capability: SERVER, abortable: false,
+        params: StartServerParams, response: StartServerResponse,
+        summary: "Start a configured server under a caller-chosen instance id, or replay an identical start.",
+    }
+    ServerSend = "server/send" {
+        plane: Data, direction: ClientToServer, family: Server, activity: USE,
+        capability: SERVER, abortable: false,
+        params: SendServerParams, response: SendServerResponse,
+        summary: "Send one line to the server or recover its delivery outcome by operation id.",
+    }
+    ServerRead = "server/read" {
+        plane: Data, direction: ClientToServer, family: Server, activity: OBSERVATION,
+        capability: SERVER, abortable: true,
+        params: ReadServerParams, response: ReadServerResponse,
+        summary: "Read journal entries after a sequence number, optionally acknowledging a committed prefix.",
+    }
+    ServerStop = "server/stop" {
+        plane: Data, direction: ClientToServer, family: Server, activity: USE,
+        capability: SERVER, abortable: false,
+        params: StopServerParams, response: StopServerResponse,
+        summary: "Stop the instance's process tree and keep its journal available to drain.",
+    }
     ControllerInitialize = "initialize" {
         plane: Controller, direction: ClientToServer, family: Handshake, activity: None,
         capability: None, abortable: false,
@@ -641,5 +672,20 @@ mod tests {
             find(Plane::Data, FsScan::NAME).unwrap().activity,
             Some(Activity::Observation)
         );
+    }
+
+    #[test]
+    fn polling_the_server_journal_can_be_aborted_and_does_not_wake_an_idle_environment() {
+        for (name, activity, abortable) in [
+            (ServerStart::NAME, Activity::Use, false),
+            (ServerSend::NAME, Activity::Use, false),
+            (ServerRead::NAME, Activity::Observation, true),
+            (ServerStop::NAME, Activity::Use, false),
+        ] {
+            let spec = find(Plane::Data, name).expect("data method");
+            assert_eq!(spec.capability, Some(Capability::Server), "{name}");
+            assert_eq!(spec.activity, Some(activity), "{name}");
+            assert_eq!(spec.abortable, abortable, "{name}");
+        }
     }
 }

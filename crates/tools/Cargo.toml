@@ -11,7 +11,7 @@ futures-util = "0.3"
 globset = "0.4"
 ignore = "0.4"
 environment-client = { path = "../environment-client" }
-environment-protocol = { path = "../environment-protocol" }
+environment-protocol = { path = "../environment-protocol", features = ["schema"] }
 jsonschema = { version = "0.58", default-features = false }
 regex = "1"
 schemars = "1"

@@ -535,6 +535,7 @@ mod tests {
     #[test]
     fn session_setup_requires_an_operator_but_ordinary_creation_and_runs_do_not() {
         for method in [
+            "session/config/options",
             "session/config/put",
             "session/profiles/apply",
             "session/metadata/put",

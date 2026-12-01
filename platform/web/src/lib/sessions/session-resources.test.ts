@@ -23,7 +23,11 @@ const config = {
       ],
     },
     mcp: { servers: [{ serverId: "github", tools: ["issues"] }, { serverId: "linear" }] },
-    subagents: { agents: [{ profileId: "reviewer" }], maxDepth: 2, maxConcurrent: 4 },
+    subagents: {
+      agents: [{ profileId: "reviewer" }],
+      allowEnvironmentAgents: true,
+      maxDepth: 2, maxConcurrent: 4,
+    },
     web: { search: {} },
   },
 };
@@ -53,7 +57,7 @@ it("names grants from the catalogs and flags what is missing or unhealthy", () =
     { serverId: "github", label: "GitHub", tools: ["issues"], toolTotal: 3, approval: true, tone: "ok", status: "active" },
     { serverId: "linear", label: "linear", tools: null, approval: false, tone: "problem", status: "needsAuthConfig" },
   ]);
-  expect(resources.agents).toEqual({ profiles: ["reviewer"], maxDepth: 2, maxConcurrent: 4 });
+  expect(resources.agents).toEqual({ profiles: ["reviewer"], allowEnvironmentAgents: true, maxDepth: 2, maxConcurrent: 4 });
   expect(resources.web).toEqual({ search: true, fetch: false });
   expect(resources.codeMode).toBeUndefined();
   expect(resources.timers).toBe(false);

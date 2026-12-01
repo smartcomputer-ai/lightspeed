@@ -37,14 +37,14 @@ const models: ModelOption[] = ["gpt-5.5", "gpt-5.5-mini"].map((model) => ({
   capabilities: { reasoningEfforts: ["low", "medium", "high"] }, source: "provider", fetchedAtMs: 0,
 }));
 
-async function setup({ runActive = true, canSteer = true, text = "  Change direction  ", onSaveDefault = vi.fn(async () => {}) } = {}) {
+async function setup({ runActive = true, canSteer = true, steeringUnavailableReason = undefined as string | undefined, text = "  Change direction  ", onSaveDefault = vi.fn(async () => {}) } = {}) {
   localStorage.setItem("composer-test", text);
   container = document.createElement("div");
   document.body.append(container);
   root = createRoot(container);
   const onSend = vi.fn();
   await act(async () => root.render(<SessionComposer draftKey="composer-test" runActive={runActive}
-    canSteer={canSteer} error={null} onSend={onSend} onStop={vi.fn()}
+    canSteer={canSteer} steeringUnavailableReason={steeringUnavailableReason} error={null} onSend={onSend} onStop={vi.fn()}
     attachments={{ universeId: "u1", apiKind: "anthropic:messages" }}
     model={{ config, models, canSaveDefault: true, onSaveDefault }} />));
   return { onSend, onSaveDefault };
@@ -87,6 +87,18 @@ it("keeps the draft and explains when nothing can be steered", async () => {
   expect(onSend).not.toHaveBeenCalled();
   expect(textarea().value).toBe("  Change direction  ");
   expect(container.textContent).toContain("There is no run to steer right now");
+});
+
+it("hides the steering menu and explains the engine restriction without submitting the draft", async () => {
+  const reason = "External agents can only receive follow-ups as a new run.";
+  const { onSend } = await setup({ canSteer: false, steeringUnavailableReason: reason });
+  expect(container.querySelector('[aria-label="Queue or steer"]')).toBeNull();
+  await press("Enter", { metaKey: true });
+  expect(onSend).not.toHaveBeenCalled();
+  expect(textarea().value.trim()).toBe("Change direction");
+  expect(container.textContent).toContain(reason);
+  await press("Enter");
+  expect(onSend).toHaveBeenCalledWith({ text: "Change direction", attachments: [] }, "queue");
 });
 
 it("uploads attachments on pick and sends them with the message", async () => {

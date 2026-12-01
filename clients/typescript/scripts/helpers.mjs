@@ -10,6 +10,7 @@ export const HELPERS = [
   ["session/list", "listSessions"],
   ["session/rename", "renameSession", "sessionId"],
   ["session/metadata/put", "putSessionMetadata", "sessionId"],
+  ["session/config/options", "getSessionConfigOptions", "sessionId"],
   ["session/config/put", "putSessionConfig", "sessionId"],
   ["session/share", "shareSession", "sessionId"],
   ["session/restart", "restartSession", "sessionId"],
@@ -19,7 +20,7 @@ export const HELPERS = [
   ["session/runs/list", "listRuns", "sessionId"],
   ["session/runs/read", "readRun", "sessionId", "runId"],
   ["session/runs/cancel", "cancelRun", "sessionId", "runId"],
-  ["session/runs/approvals/decide", "decideApprovals", "sessionId", "runId"],
+  ["session/interactions/respond", "respondInteractions", "sessionId"],
 
   ["session/context/append", "appendContext", "sessionId"],
   ["session/context/compact", "compactContext", "sessionId"],
@@ -39,6 +40,7 @@ export const HELPERS = [
 
   ["environments/create", "createEnvironment"],
   ["environments/read", "readEnvironment", "environmentId"],
+  ["environments/agents/list", "listEnvironmentAgents", "environmentId"],
   ["environments/list", "listEnvironments"],
   ["environments/close", "closeEnvironment", "environmentId"],
   ["environments/templates/list", "listEnvironmentTemplates"],
@@ -159,6 +161,7 @@ export const HELPERS = [
 // Both SDK generators validate the actual handwritten implementation exists.
 export const MANUAL_HELPERS = [
   ["universe/watch", "watch"],
+  ["session/events/follow", "followSession", "sessionId"],
   ["session/runs/start", "startRun", "sessionId"],
   ["session/runs/steer", "steerRun", "sessionId", "runId"],
   ["session/events/read", "readEvents", "sessionId"],

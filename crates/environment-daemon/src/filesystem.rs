@@ -73,8 +73,8 @@ const WRITE_STAGE_PREFIX: &str = ".lightspeed-write-";
 
 /// What the filesystem handlers need from the daemon.
 pub struct FilesystemConfig {
-    /// The root and state directory; transfers journal in
-    /// `<state_dir>/transfers`.
+    /// The root and state directory; transfers journal in the state
+    /// directory's record database and spool under `<state_dir>/transfers`.
     pub confinement: Arc<Confinement>,
     /// Canonical working directory, inside the root.
     pub cwd: PathBuf,

@@ -5,6 +5,13 @@ export * from "./access.js";
 export * from "./universe-appearance.js";
 export * from "./workspace-transfers.js";
 
+export const externalSessionEngineSchema = z.strictObject({
+  type: z.literal("external"),
+  environmentId: z.string().min(1),
+  agentId: z.string().min(1),
+  cwd: z.string().min(1).optional(),
+});
+
 /// Input shapes shared by the API (validation) and the CLI (request typing).
 
 /// A universe's handle is its deployment-unique name; the UUID remains stable
@@ -99,15 +106,19 @@ function defineFeatures<const Features extends Record<string, FeatureDefinition<
   return features;
 }
 
-/// Parts of the product a universe admin can switch on or off. A feature that
-/// is off is hidden in the web app and its runtime methods are refused for
-/// every member (`FEATURE_METHOD_PREFIXES`). The switch governs what members
-/// do through the Platform: bots already running in the runtime keep running. Features that let agents act on their own start switched off.
-/// Add a feature here and every surface can ask for it by key.
+/// Parts of the product a universe Owner can enable. The web app selects
+/// controls by feature. The Platform also gates the runtime methods listed
+/// in FEATURE_METHOD_PREFIXES.
 export const FEATURES = defineFeatures({
   bots: {
     label: "Bots",
     description: "Agents that run on their own: they react to events and schedules.",
+    default: false,
+    requires: [],
+  },
+  externalSessions: {
+    label: "External sessions",
+    description: "Show the option to start a session with an agent installed in an environment.",
     default: false,
     requires: [],
   },
@@ -160,6 +171,7 @@ export function mergeFeatureOverrides(stored: unknown, changes: FeatureOverrides
 /// name. A member's call to one is refused while the feature is off.
 export const FEATURE_METHOD_PREFIXES: Record<FeatureKey, readonly string[]> = {
   bots: ["bots/"],
+  externalSessions: [],
 };
 
 /// The feature a runtime method belongs to, if any.

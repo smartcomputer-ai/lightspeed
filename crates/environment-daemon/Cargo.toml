@@ -30,6 +30,7 @@ ed25519-dalek = { version = "3", features = ["rand_core"] }
 rand = "0.10"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
 rustls-pki-types = { version = "1", features = ["std"] }
+rusqlite = { version = "0.39", features = ["bundled", "fallible_uint"] }
 webpki-roots = "1.0"
 
 [target.'cfg(unix)'.dependencies]
@@ -60,6 +61,7 @@ windows-sys = { version = "0.61", features = [
 libc = "0.2"
 
 [dev-dependencies]
+acp = { path = "../acp" }
 store-fs = { path = "../store-fs" }
 vfs = { path = "../vfs" }
 harness = { path = "../harness" }

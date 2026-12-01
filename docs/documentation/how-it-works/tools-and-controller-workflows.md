@@ -57,7 +57,7 @@ so revision checks and the resource's own concurrency rules remain relevant.
 activity after the batch's other calls, because their waiting and invocation order
 is shared. That activity can return a durable suspension rather than remain occupied
 until all outside work finishes. The session workflow then owns the wait. So a batch
-holding a `sleep` and an `agent_spawn` takes both paths, and it stays one logical
+holding a `sleep` and an `agent_delegate` takes both paths, and it stays one logical
 batch to the model.
 
 Web and MCP tools make the execution boundary particularly visible. Hosted
@@ -84,7 +84,7 @@ This is not a universal human-approval layer around every built-in tool.
 
 A gated call does not interrupt its siblings. The calls in flight beside it finish
 and commit, and the run then parks once for every call waiting on a decision. Calls
-later in the batch, including `agent_spawn` or anything in the batch activity, wait
+later in the batch, including `agent_delegate` or anything in the batch activity, wait
 for the decision.
 
 A durable promise records an outstanding result in session state. It is
@@ -223,22 +223,25 @@ started is retried there once. An event whose run was under way ends as `runFail
 
 ## Reuse the same mechanism for delegation and compute
 
-A sub-agent is another session, supervised by a delegation workflow.
-`agent_run` uses joined completion, while `agent_spawn` returns a promise the
-parent can await later. The execution validates the admitted profile and grant,
-reserves capacity in the delegation tree, creates the child, and starts its
-run. It then receives the child's terminal result, resolves the parent's
-promise, and closes the child. Cancellation, a run timeout when one is set, and a
-child whose session workflow stopped also close it.
+Suppose the release editor asks a reviewer to check a claim. The runtime
+checks the editor's delegation grant and available capacity, then starts a
+run in a child session. The child can use a Lightspeed profile or an agent on
+an attached environment. Its delegation workflow returns the result through
+the same tool protocol in either case. `agent_run` waits for that result.
+`agent_delegate` returns the child session ID and a promise the editor can
+await later.
 
-The child receives its brief and its own profile. It does not automatically
-inherit the parent's transcript or every capability. Workspace sharing and
-environment inheritance require the relevant attachments; an `inherit`
-environment attachment is resolved against the parent's active machine
-captured at admission and stored on the child as a concrete id. Root-scoped limits
-constrain depth, concurrent open descendants, and deadlines.
-These policies live around normal session execution; the harness does not
-need a delegation-specific transport.
+The child starts with its own setup and a brief from the parent. It can read
+shared workspace files if both sessions have the attachments. An inherited
+environment resolves to the parent's active machine when the first
+assignment is admitted and stays fixed for that child. When the editor asks
+the reviewer to check a fix, the runtime rechecks the grant and starts
+another run in the same child conversation.
+
+Each outstanding assignment takes a slot. An idle reviewer can stay open for
+follow-ups without using one. Cancellation targets the assigned run, and the
+parent can close the child when it no longer needs it. Closing the parent
+closes its descendants.
 
 An independent bot contacted through federation is a different relationship.
 The sender puts an event into that bot's independently configured inbox and

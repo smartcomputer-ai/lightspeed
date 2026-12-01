@@ -40,6 +40,17 @@ it.each([["user:operator", "muted"], [undefined, "muted"]])("uses the standard m
   expect(container.querySelector("button")).toBeNull();
 });
 
+it("links a passive note to its sending session", async () => {
+  await act(async () => root.render(
+    <TranscriptLinksContext.Provider value={{ sessionHref: (id) => `/sessions/${id}` }}>
+      <TranscriptEntryView entry={{ kind: "agent-note", key: "note", senderSessionId: "reviewer", text: "One finding." }} />
+    </TranscriptLinksContext.Provider>,
+  ));
+  expect(container.querySelector("a")?.getAttribute("href")).toBe("/sessions/reviewer");
+  expect(container.querySelector("a")?.textContent).toBe("reviewer");
+  expect(container.textContent).toContain("One finding.");
+});
+
 it.each(["user:operator", "event"])("collapses and expands overflowing messages from %s", async (origin) => {
   // jsdom does not retain gradient stops containing calc() in its CSSOM.
   const maskImage = vi.spyOn(CSSStyleProperties.prototype, "maskImage", "set");

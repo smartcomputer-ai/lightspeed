@@ -508,6 +508,40 @@
       },
       "type": "object"
     },
+    "EnvironmentMcpConfig": {
+      "additionalProperties": false,
+      "description": "How a session uses the MCP servers its active environment advertises:\nthe stdio servers an operator installed on the machine. They are not in\nthe universe catalog, so exposure and approval are set here for all of\nthem.\n\nLightspeed always runs these servers on the environment and calls them\nitself, so they work with every model provider. A server's process is\nshared by the session's calls and keeps its state, such as an open browser\npage, until it has been unused for a while. The next call then starts a\nnew process and tells the model that the earlier state is gone.\n\nThe servers belong to the active environment and need `exec` access to it.\nTheir tools are named `<server>__<tool>`.",
+      "properties": {
+        "approval": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/RemoteMcpApprovalPolicy"
+            }
+          ],
+          "default": "never"
+        },
+        "exposure": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/RemoteMcpExposure"
+            }
+          ],
+          "default": "search",
+          "description": "`search`, the default, lets the model find tools on demand and starts\na server only when one is used. `inject` puts every tool into each\nrequest, which starts the servers when a turn begins."
+        },
+        "servers": {
+          "description": "Non-empty subset of the advertised server names offered to this\nsession; absent offers every advertised server.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "EnvironmentPromptsConfig": {
       "additionalProperties": false,
       "description": "Prompt loading scope resolved on the selected machine, never on the worker.",
@@ -894,6 +928,17 @@
       "additionalProperties": false,
       "description": "Grants remote MCP tools by declaring attached servers from the universe MCP\ncatalog. Server ids must be unique; an empty list grants no MCP tools.",
       "properties": {
+        "environment": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/EnvironmentMcpConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Offers the MCP servers installed on the session's active environment.\nAbsent offers none. Requires the `environments` feature."
+        },
         "servers": {
           "default": [],
           "items": {
@@ -1963,18 +2008,23 @@
     },
     "SubagentsFeature": {
       "additionalProperties": false,
-      "description": "Grants sub-agent delegation: `agent_run` (joined, result inline) and\n`agent_spawn` (promise, joined with `await`) over the listed agent\nprofiles. Limits are root-scoped and attenuating: every descendant of a\nroot session counts against the root, and a nested grant can narrow but\nnever widen the limits pinned on its origin.",
+      "description": "Grants `agent_run` and `agent_delegate` over the listed profiles and\nenvironment agents. Every outstanding assignment counts against the root\nsession's concurrency limit. Nested grants can further narrow the limits.",
       "properties": {
         "agents": {
-          "description": "The agent menu. Every id must name an existing profile; the model\npicks by id and reads descriptions from the sub-agent catalog.",
+          "default": [],
+          "description": "Native delegates available by profile ID.",
           "items": {
             "$ref": "#/definitions/SubagentAgentRef"
           },
           "type": "array"
         },
+        "allowEnvironmentAgents": {
+          "description": "Allow delegation to agents advertised by attached environments with exec or jobs access.",
+          "type": "boolean"
+        },
         "maxConcurrent": {
           "default": 8,
-          "description": "Open sessions under the root at any time, excluding the root.",
+          "description": "Maximum outstanding assignments across the delegation tree.",
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
@@ -2002,9 +2052,6 @@
           "type": "integer"
         }
       },
-      "required": [
-        "agents"
-      ],
       "type": "object"
     },
     "TimersFeature": {

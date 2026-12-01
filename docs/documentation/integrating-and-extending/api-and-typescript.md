@@ -221,6 +221,55 @@ that permits creation, and room under the applicable universe limit. The
 runtime's deployment operation is for creating universes directly on a
 private runtime.
 
+## Start and configure an environment agent
+
+Use `listEnvironmentAgents` to discover the agents configured on an
+environment. Pass the environment and an advertised `agentId` to
+`startSession`. Through Platform, creating an external session requires an
+Operator or Owner with access to the environment. Discovery can wake a
+powered-down environment.
+
+```ts
+const environmentId = "devbox";
+const { agents } = await client.listEnvironmentAgents(environmentId);
+const agent = agents.find(({ agentId }) => agentId === "codex");
+if (!agent) throw new Error("The environment does not advertise codex");
+
+const { session } = await client.startSession({
+  engine: { type: "external", environmentId, agentId: agent.agentId },
+});
+```
+
+Set `engine.cwd` to an absolute path on the environment to choose a working
+directory. The engine is fixed when you create the session. External sessions
+use the agent's own settings. Lightspeed profiles and workflow integrations
+are available for sessions using the Lightspeed engine.
+
+Call `getSessionConfigOptions` to see what this agent can configure. This can
+start the agent or load its conversation. Save overrides while the session is
+idle. Use the advertised option ID and one of its choices for a select control,
+or a boolean for a toggle. In this example, `optionId` and `selectedValue` come
+from your application's settings form.
+
+```ts
+const { config, configRevision } = await client.getSessionConfigOptions(session.id);
+await client.putSessionConfig(session.id, {
+  expectedConfigRevision: configRevision,
+  config: { ...config, options: { ...config.options, [optionId]: selectedValue } },
+});
+```
+
+`putSessionConfig` replaces the saved overrides. Omit an option to release its
+override and let the agent manage the value. Reload the options after saving
+because changing the model can change the available reasoning levels. If the
+revision has changed, reload before retrying. If discovery returns
+`requiresConfirmation`, a failed save may have changed some of the agent's
+settings. Save your overrides again or release them before starting another
+run.
+
+Submit text with `startRun(session.id, "What is in this directory?")`. Use the
+same session ID for follow-ups and a fresh submission ID for each new task.
+
 ## Follow events and reconnect
 
 Use `readEvents(sessionId, { after, limit, waitMs })` for paginated session
@@ -233,6 +282,41 @@ Use the run's status to determine whether it finished.
 events for the requested run, and `onPage` receives every event on each
 session page. For a transcript, page backward with `before` and
 `nextCursor`, then follow live events from the initial page's `headCursor`.
+
+## Follow a live transcript
+
+Use `followSession` to show text as the run produces it. Each update gives you
+committed events and drafts of assistant text, reasoning, and tool output.
+Add the events to the transcript and render that transcript with `state.drafts`
+from the same update. If you load recent history first, pass
+`{ after: headCursor.seq }` from its initial page so the stream picks up where
+that history ends.
+
+The SDK reconnects after the stream ends or a transient failure. See the
+[TypeScript example](../../../clients/typescript/README.md#follow-a-session-live)
+or [Python example](../../../clients/python/README.md#follow-a-session-live).
+
+### Read the HTTP stream
+
+Request `GET /api/v1/universes/{universe}/sessions/{sessionId}/follow?after=<seq>`
+with `Accept: text/event-stream`. Each connection starts with an empty draft
+list. Apply the committed events and then the draft changes before rendering.
+A frame that commits an item also removes its draft.
+
+- `session/follow/update` carries `events` since the previous cursor (possibly
+  none), the new cursor `through`, and the `drafts` changes for that cursor.
+- `session/follow/read` carries `after` and `drafts` when the next event is too
+  large for the stream frame. Call `session/events/read` with the frame's
+  `after` and `limit: 1`. Apply that event and the frame's draft changes as one
+  update through `after.seq + 1`.
+- `session/follow/end` closes the stream, which lasts up to 15 minutes. Keep
+  your committed events and reconnect from their last applied sequence with an
+  empty draft list. Drafts can arrive once the stream catches up with history.
+
+Draft keys contain `runId`, `generation`, `itemId`, and `turnId` when present.
+A `put` adds an item at the end of the list or replaces it in place. `append`
+extends an item's text, and `remove` drops it from the list. A tool draft's
+`callId` identifies the committed tool call whose output it shows.
 
 <a id="read-content-through-the-public-projection"></a>
 
@@ -248,9 +332,15 @@ import { runTimeline } from "@lightspeed-ai/sdk";
 const { run } = await client.readRun(sessionId, runId);
 for (const item of runTimeline(run)) {
   if (item.type === "message") console.log(item.role, item.entry.text);
-  if (item.type === "tool") console.log(item.name, item.call?.status);
+  if (item.type === "tool") console.log(item.name, item.call?.status ?? item.step?.status);
 }
 ```
+
+For tools Lightspeed schedules, use `call` for status, timing, and output
+preview. For provider-hosted or external tools, use `step` for status,
+activity, and duration. An external run reports its conversation as entries
+and has no tool batches or token usage. Read an external tool's arguments
+and output from the `text` of its call and result entries.
 
 Use `outputText` for visible terminal text. For a full result behind a content
 reference, call `readBlobBytes` with its `blobRef` and decode the bytes according
@@ -323,6 +413,7 @@ retry with the original identity before submitting new work.
 | `forbidden` or `notFound` | Check the selected universe, the identity's permissions, the key's restrictions, and visibility of the resource. |
 | `operationPending` | Keep the request and retry identity. The command can still be accepted. For run start or steering, use the `submissionId` returned in the error data. |
 | `sessionExecutionStopped` | Read the stored session and decide whether to call `restartSession` or close it. |
+| `conversationLost` | The external agent can no longer load the session's conversation. The session stays readable and closable. Start a new session to continue the work. |
 | Aborted wait or timeout | Resume observation by run ID, or explicitly cancel the run. |
 
 ## Verify the integration

@@ -75,6 +75,11 @@ pub trait AgentApiService: Send + Sync {
         params: ProfileApplyParams,
     ) -> Result<ProfileApplyResponse, AgentApiError>;
 
+    async fn session_config_options(
+        &self,
+        params: SessionConfigOptionsParams,
+    ) -> Result<SessionConfigOptionsResponse, AgentApiError>;
+
     async fn put_session_config(
         &self,
         params: SessionConfigPutParams,
@@ -165,10 +170,10 @@ pub trait AgentApiService: Send + Sync {
     async fn cancel_run(&self, params: RunCancelParams)
     -> Result<RunCancelResponse, AgentApiError>;
 
-    async fn decide_run_approvals(
+    async fn respond_interactions(
         &self,
-        params: RunApprovalsDecideParams,
-    ) -> Result<RunApprovalsDecideResponse, AgentApiError>;
+        params: InteractionsRespondParams,
+    ) -> Result<InteractionsRespondResponse, AgentApiError>;
 
     async fn steer_run(&self, params: RunSteerParams) -> Result<RunSteerResponse, AgentApiError>;
 
@@ -196,6 +201,11 @@ pub trait AgentApiService: Send + Sync {
         &self,
         params: EnvironmentReadParams,
     ) -> Result<EnvironmentReadResponse, AgentApiError>;
+
+    async fn list_environment_agents(
+        &self,
+        params: EnvironmentAgentListParams,
+    ) -> Result<EnvironmentAgentListResponse, AgentApiError>;
 
     async fn update_environment(
         &self,

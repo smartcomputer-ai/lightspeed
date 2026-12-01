@@ -115,34 +115,38 @@ async fn run_model_scenario(
     model: &harness::ModelSelection,
 ) -> anyhow::Result<()> {
     api.start_session(api::SessionStartParams {
+        engine: None,
         session_id: Some(session_id.to_string()),
         display_name: None,
         access: None,
         metadata: Default::default(),
         profile: None,
         delete_after_close_ms: None,
-        config: Some(api::SessionConfig {
-            model: Some(model_to_api(model)),
-            generation: Some(api::GenerationConfig {
-                max_output_tokens: Some(2048),
-                reasoning_effort: Some("low".into()),
-                ..Default::default()
-            }),
-            features: Some(api::FeaturesConfig {
-                code_mode: Some(api::CodeModeFeature {
-                    allowed_tools: Some(vec![
-                        "concurrency.sleep".into(),
-                        "concurrency.await".into(),
-                    ]),
+        config: Some(
+            api::SessionConfig {
+                model: Some(model_to_api(model)),
+                generation: Some(api::GenerationConfig {
+                    max_output_tokens: Some(2048),
+                    reasoning_effort: Some("low".into()),
                     ..Default::default()
                 }),
-                timers: Some(api::TimersFeature {
-                    version: api::CURRENT_FEATURE_VERSION,
+                features: Some(api::FeaturesConfig {
+                    code_mode: Some(api::CodeModeFeature {
+                        allowed_tools: Some(vec![
+                            "concurrency.sleep".into(),
+                            "concurrency.await".into(),
+                        ]),
+                        ..Default::default()
+                    }),
+                    timers: Some(api::TimersFeature {
+                        version: api::CURRENT_FEATURE_VERSION,
+                    }),
+                    ..Default::default()
                 }),
                 ..Default::default()
-            }),
-            ..Default::default()
-        }),
+            }
+            .into(),
+        ),
         integration: None,
     })
     .await?;
@@ -279,26 +283,29 @@ async fn run_media_model_scenario(
     let image_ref = store.put_bytes(image).await?;
     api.start_session(api::SessionStartParams {
         session_id: Some(session_id.to_string()),
-        config: Some(api::SessionConfig {
-            model: Some(model_to_api(model)),
-            generation: Some(api::GenerationConfig {
-                max_output_tokens: Some(2048),
-                reasoning_effort: Some("low".into()),
-                ..Default::default()
-            }),
-            features: Some(api::FeaturesConfig {
-                code_mode: Some(api::CodeModeFeature {
-                    allowed_tools: Some(vec![
-                        "blob.info".into(),
-                        "blob.read".into(),
-                        "blob.put".into(),
-                    ]),
+        config: Some(
+            api::SessionConfig {
+                model: Some(model_to_api(model)),
+                generation: Some(api::GenerationConfig {
+                    max_output_tokens: Some(2048),
+                    reasoning_effort: Some("low".into()),
+                    ..Default::default()
+                }),
+                features: Some(api::FeaturesConfig {
+                    code_mode: Some(api::CodeModeFeature {
+                        allowed_tools: Some(vec![
+                            "blob.info".into(),
+                            "blob.read".into(),
+                            "blob.put".into(),
+                        ]),
+                        ..Default::default()
+                    }),
                     ..Default::default()
                 }),
                 ..Default::default()
-            }),
-            ..Default::default()
-        }),
+            }
+            .into(),
+        ),
         ..Default::default()
     })
     .await?;

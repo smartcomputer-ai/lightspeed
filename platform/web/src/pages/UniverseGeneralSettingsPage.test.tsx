@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { act } from "react";
-import { organizationActions, universeActions } from "@lightspeed-ai/platform-shared";
+import { effectiveFeatures, organizationActions, universeActions } from "@lightspeed-ai/platform-shared";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
@@ -22,7 +22,7 @@ beforeEach(() => {
   vi.stubGlobal("PointerEvent", MouseEvent);
   universe = {
     id: "platform-id", organizationId: "team", lightspeedUniverseId: "core-id", name: "Factory", handle: "factory",
-    status: "active", createdAt: "2026-01-01T00:00:00Z", role: "owner", actions: [...universeActions(["owner"])], features: { bots: true },
+    status: "active", createdAt: "2026-01-01T00:00:00Z", role: "owner", actions: [...universeActions(["owner"])], features: effectiveFeatures({ bots: true }),
   };
   mocks.api.mockReset().mockImplementation(async (method: string, path: string, body?: Record<string, unknown>) => {
     if (method === "GET" && path === "/api/ui/universes") return [universe];
@@ -67,6 +67,16 @@ async function type(id: string, value: string) {
   });
 }
 const writes = () => mocks.api.mock.calls.filter(([method]) => method !== "GET");
+
+it("lets an Owner enable external sessions under Features", async () => {
+  await show();
+  const label = container.querySelector<HTMLLabelElement>('label[for="feature-externalSessions"]')!;
+  expect((label.control as HTMLInputElement).checked).toBe(false);
+  await act(async () => label.click());
+  await waitForUi(() => expect(mocks.api).toHaveBeenCalledWith(
+    "PATCH", "/api/ui/universes/platform-id", { features: { externalSessions: true } },
+  ));
+});
 
 it("hides settings from a member who cannot manage access", async () => {
   universe.role = "operator";

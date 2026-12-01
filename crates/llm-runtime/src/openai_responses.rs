@@ -1,14 +1,15 @@
 use std::{collections::BTreeSet, sync::Arc};
 
 mod patch;
+mod streaming;
 
 use async_trait::async_trait;
 use harness::{
-    ApprovalContinuation, ApprovalSubject, BlobRef, CompactionPolicy, ContextCompactionRequest,
-    ContextCompactionResult, ContextCompactionStatus, ContextCompactionTask, ContextEntry,
-    ContextEntryInput, ContextEntryKind, ContextMessageRole, LlmFinish, LlmGenerationFacts,
-    LlmGenerationRequest, LlmGenerationResult, LlmGenerationStatus, LlmRequest, LlmUsage,
-    OPENAI_RESPONSES_COMPACTION_PROVIDER_KIND, ObservedApprovalRequest, ObservedToolCall,
+    BlobRef, CompactionPolicy, ContextCompactionRequest, ContextCompactionResult,
+    ContextCompactionStatus, ContextCompactionTask, ContextEntry, ContextEntryInput,
+    ContextEntryKind, ContextMessageRole, InteractionContinuation, InteractionSubject, LlmFinish,
+    LlmGenerationFacts, LlmGenerationRequest, LlmGenerationResult, LlmGenerationStatus, LlmRequest,
+    LlmUsage, OPENAI_RESPONSES_COMPACTION_PROVIDER_KIND, ObservedApprovalRequest, ObservedToolCall,
     ProviderApiKind, ProviderNativeToolExecution, RemoteMcpApprovalPolicy, RemoteMcpExecution,
     RemoteMcpExposure, RemoteMcpToolSpec, TokenEstimate, TokenEstimateQuality, ToolCallId,
     ToolKind, ToolName, ToolSpec, storage::BlobStore,
@@ -24,6 +25,7 @@ use serde_json::{Value, json};
 use crate::tool_catalog::LoweredToolChoice;
 use crate::{
     blob_io::{put_json, put_text, read_json, read_text},
+    draft_preview::DraftPreview,
     error::{LlmAdapterError, LlmAdapterResult},
     executor::{LlmCompactionAdapter, LlmGenerationAdapter},
     mcp::{McpInventoryResolver, UnconfiguredMcpInventoryResolver, injected_runtime_tools},
@@ -55,6 +57,19 @@ pub trait OpenAiResponsesApi: Send + Sync {
         endpoint: Option<&llm_clients::EndpointOverride>,
     ) -> Result<ApiResponse<oai::Response>, llm_clients::LlmApiError>;
 
+    /// Every generation goes through this. The default answers with one
+    /// complete response, which suits a client that cannot stream.
+    async fn generate_stream(
+        &self,
+        request: oai::CreateResponseRequest,
+        auth: Option<llm_clients::RequestAuth<'_>>,
+        endpoint: Option<&llm_clients::EndpointOverride>,
+    ) -> Result<oai::GenerationResponse, llm_clients::LlmApiError> {
+        self.create(request, auth, endpoint)
+            .await
+            .map(|response| oai::GenerationResponse::Complete(Box::new(response)))
+    }
+
     async fn compact(
         &self,
         request: oai::CompactResponseRequest,
@@ -72,6 +87,15 @@ impl OpenAiResponsesApi for oai::Client {
         endpoint: Option<&llm_clients::EndpointOverride>,
     ) -> Result<ApiResponse<oai::Response>, llm_clients::LlmApiError> {
         oai::Client::create_with_transport(self, request, auth, endpoint).await
+    }
+
+    async fn generate_stream(
+        &self,
+        request: oai::CreateResponseRequest,
+        auth: Option<llm_clients::RequestAuth<'_>>,
+        endpoint: Option<&llm_clients::EndpointOverride>,
+    ) -> Result<oai::GenerationResponse, llm_clients::LlmApiError> {
+        oai::Client::generate_stream(self, request, auth, endpoint).await
     }
 
     async fn compact(
@@ -164,9 +188,10 @@ impl OpenAiResponsesLlmAdapter {
 
 #[async_trait]
 impl LlmGenerationAdapter for OpenAiResponsesLlmAdapter {
-    async fn generate(
+    async fn generate_previewed(
         &self,
         request: LlmGenerationRequest,
+        preview: &mut DraftPreview,
     ) -> LlmAdapterResult<LlmGenerationExecution> {
         if request.request.model.api_kind != ProviderApiKind::OpenAiResponses {
             return Err(LlmAdapterError::RequestKindMismatch {
@@ -177,7 +202,8 @@ impl LlmGenerationAdapter for OpenAiResponsesLlmAdapter {
             });
         }
 
-        let mcp = crate::mcp::RequestMcp::new(self.inventory.as_ref(), Some(self.secrets.as_ref()));
+        let mcp = crate::mcp::RequestMcp::new(self.inventory.as_ref(), Some(self.secrets.as_ref()))
+            .for_session(&request.session_id);
         let mut catalog = crate::tool_catalog::ToolCatalog::resolve_for_request(
             self.blobs.as_ref(),
             &request.request,
@@ -207,17 +233,24 @@ impl LlmGenerationAdapter for OpenAiResponsesLlmAdapter {
         let provider =
             resolve_model_provider(self.provider_keys.as_ref(), &request.request.model).await?;
         let request_dump = debug_dump_request(self.debug_dumps, &redacted_request)?;
-        let response = self
+        let auth = provider.as_ref().map(|provider| provider.as_request_auth());
+        let endpoint = provider
+            .as_ref()
+            .and_then(|p| p.endpoint.as_ref())
+            .map(|e| &e.transport);
+        let response = match self
             .client
-            .create(
-                send_request,
-                provider.as_ref().map(|provider| provider.as_request_auth()),
-                provider
-                    .as_ref()
-                    .and_then(|provider| provider.endpoint.as_ref())
-                    .map(|endpoint| &endpoint.transport),
-            )
-            .await;
+            .generate_stream(send_request, auth, endpoint)
+            .await
+        {
+            Ok(oai::GenerationResponse::Complete(response)) => Ok(*response),
+            Ok(oai::GenerationResponse::Streaming {
+                stream,
+                status,
+                headers,
+            }) => streaming::collect(*stream, status, headers, preview).await,
+            Err(error) => Err(error),
+        };
         let response = match response {
             Ok(response) => response,
             Err(error) => {
@@ -1330,13 +1363,13 @@ async fn mcp_approval_request_context(
     Ok((
         entry,
         ObservedApprovalRequest {
-            subject: ApprovalSubject::McpToolCall {
+            subject: InteractionSubject::McpToolCall {
                 server_id: remote.server_id.clone(),
                 server_label,
                 tool_name,
                 arguments_ref,
             },
-            continuation: ApprovalContinuation::ProviderMcp {
+            continuation: InteractionContinuation::ProviderMcp {
                 provider_request_id,
             },
         },
@@ -1862,6 +1895,7 @@ mod tests {
         ToolSpec {
             id: ToolId::try_new("mcp_github").expect("name"),
             kind: ToolKind::RemoteMcp(RemoteMcpToolSpec {
+                environment: None,
                 server_id: "github".to_owned(),
                 record_revision: 1,
                 server_label: "github".to_owned(),
@@ -1884,6 +1918,7 @@ mod tests {
         request.tools = vec![ToolSpec {
             id: ToolId::new("mcp_schema"),
             kind: ToolKind::RemoteMcp(harness::RemoteMcpToolSpec {
+                environment: None,
                 server_id: "schema".into(),
                 record_revision: 1,
                 server_label: "schema".into(),
@@ -2467,6 +2502,7 @@ mod tests {
             id: ToolId::new("mcp_echo"),
             execution: Default::default(),
             kind: ToolKind::RemoteMcp(RemoteMcpToolSpec {
+                environment: None,
                 server_id: "echo".to_string(),
                 record_revision: 1,
                 server_label: "echo".to_string(),
@@ -2537,9 +2573,10 @@ mod tests {
                 approval_request_id: "mcpr_1".to_owned(),
                 approve: true,
             },
-            source: ContextEntrySource::ApprovalDecision {
+            source: ContextEntrySource::InteractionResponse {
                 run_id: RunId::new(1),
-                approval_id: harness::ApprovalId::try_new("approval_1").expect("approval id"),
+                interaction_id: harness::InteractionId::try_new("interaction_1")
+                    .expect("interaction id"),
             },
             content: harness::ContentRef {
                 content_ref: response_ref,
@@ -2566,6 +2603,7 @@ mod tests {
             id: ToolId::new("mcp_echo"),
             execution: Default::default(),
             kind: ToolKind::RemoteMcp(RemoteMcpToolSpec {
+                environment: None,
                 server_id: "echo".to_string(),
                 record_revision: 1,
                 server_label: "echo".to_string(),
@@ -3721,13 +3759,13 @@ mod tests {
         assert_eq!(result.facts.approval_requests.len(), 1);
         assert_eq!(
             result.facts.approval_requests[0].continuation,
-            ApprovalContinuation::ProviderMcp {
+            InteractionContinuation::ProviderMcp {
                 provider_request_id: "mcpr_1".to_owned()
             }
         );
         assert!(matches!(
             &result.facts.approval_requests[0].subject,
-            ApprovalSubject::McpToolCall {
+            InteractionSubject::McpToolCall {
                 server_id,
                 server_label,
                 tool_name,

@@ -1,9 +1,7 @@
 //! Session event-log primitives.
 //!
 //! This module owns the durable session-log vocabulary: ids, log entry
-//! shapes, and the stored event envelope. The CoreAgent domain in `core` is
-//! the only producer and consumer of these entries; there is no pluggable
-//! agent domain.
+//! shapes, and the stored event envelope used by both session engines.
 
 pub mod codec;
 pub mod ids;

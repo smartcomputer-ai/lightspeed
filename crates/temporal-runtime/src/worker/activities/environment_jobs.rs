@@ -742,7 +742,7 @@ fn configured(
 /// The environment through the single use gate before a job call dials it:
 /// the activity retries a wait (provisioning, or a daemon reconnecting) and
 /// fails for good on an environment that is closing, closed, failed or away.
-async fn usable_instance(
+pub(super) async fn usable_instance(
     deps: &EnvironmentJobActivityDeps,
     environment_id: &EnvironmentId,
 ) -> Result<EnvironmentRecord, ActivityError> {
@@ -804,7 +804,7 @@ async fn job_client(
 /// unavailable daemons, server defects); refusals of the request itself,
 /// such as `invalidParams` or `failedPrecondition {jobIdInUse}`, and
 /// version or plane mismatches fail the activity for good.
-fn client_activity_error(error: ClientError) -> ActivityError {
+pub(super) fn client_activity_error(error: ClientError) -> ActivityError {
     if is_transient(&error) {
         activity_error(error)
     } else {

@@ -1,6 +1,6 @@
 use super::*;
 use crate::filesystem::transfer::{
-    journal::{self, JournalFormat, StageRecord},
+    journal::{Journal, JournalFormat, StageRecord},
     publish::STAGE_PREFIX,
 };
 
@@ -226,7 +226,6 @@ async fn recovery_retains_busy_cleanup_and_quarantines_foreign_path_encodings() 
     use std::os::windows::fs::OpenOptionsExt;
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
-    let journal_dir = root.join(".state/transfers");
     {
         let fs = filesystem(&root, true);
         begin(&fs, "recover", materialize(&root, "out"))
@@ -236,6 +235,7 @@ async fn recovery_retains_busy_cleanup_and_quarantines_foreign_path_encodings() 
             .await
             .unwrap();
     }
+    let journal = Journal::open(&root.join(".state")).unwrap();
     let stage_name = format!("{STAGE_PREFIX}0123456789abcdef0123456789abcdef");
     let parent = root.join("parent ü");
     std::fs::create_dir(&parent).unwrap();
@@ -247,16 +247,15 @@ async fn recovery_retains_busy_cleanup_and_quarantines_foreign_path_encodings() 
         .share_mode(0)
         .open(staged.join("locked"))
         .unwrap();
-    let mut record = journal::read(&journal_dir, &id("recover"))
-        .unwrap()
-        .unwrap();
+    let mut record = journal.read(&id("recover")).unwrap().unwrap();
     record.stage = Some(StageRecord::new(&["parent ü".into()], &stage_name));
     record.status.receipt_expires_at_ms = Some(0);
-    journal::write(&journal_dir, &id("recover"), &record).unwrap();
+    journal.write(&id("recover"), &record).unwrap();
     drop(filesystem(&root, true));
     assert!(staged.exists());
     assert!(
-        journal::read(&journal_dir, &id("recover"))
+        journal
+            .read(&id("recover"))
             .unwrap()
             .unwrap()
             .stage
@@ -265,28 +264,17 @@ async fn recovery_retains_busy_cleanup_and_quarantines_foreign_path_encodings() 
     drop(held);
     drop(filesystem(&root, true));
     assert!(!staged.exists());
-    assert!(
-        journal::read(&journal_dir, &id("recover"))
-            .unwrap()
-            .is_none()
-    );
+    assert!(journal.read(&id("recover")).unwrap().is_none());
 
-    // Neither a foreign tagged record nor a legacy Unix record may cause
-    // Windows to reinterpret its native path bytes for cleanup.
+    // A record tagged with the Unix path encoding must not cause Windows
+    // to reinterpret its native path bytes for cleanup.
     std::fs::create_dir(&staged).unwrap();
     record.format = JournalFormat::PosixBytes;
-    journal::write(&journal_dir, &id("foreign"), &record).unwrap();
-    let mut legacy = serde_json::to_value(&record).unwrap();
-    legacy.as_object_mut().unwrap().remove("format");
-    std::fs::write(
-        journal_dir.join("legacy.json"),
-        serde_json::to_vec(&legacy).unwrap(),
-    )
-    .unwrap();
+    journal.write(&id("foreign"), &record).unwrap();
     drop(filesystem(&root, true));
     assert!(staged.exists());
-    assert!(journal_dir.join("foreign.quarantined").exists());
-    assert!(journal_dir.join("legacy.quarantined").exists());
+    assert!(journal.read(&id("foreign")).unwrap().is_none());
+    assert_eq!(journal.quarantined(), ["foreign"]);
 }
 
 #[test]

@@ -9,6 +9,7 @@ pub mod code;
 pub mod config;
 pub(crate) mod credential_injection;
 pub mod environments;
+pub(crate) mod external_log;
 pub mod gateway;
 pub mod roles;
 pub(crate) mod session_deletion;

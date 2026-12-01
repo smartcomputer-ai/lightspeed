@@ -126,7 +126,7 @@ const featureInfo: Record<
   },
   subagents: {
     title: "Sub-agents",
-    description: "Let the agent run listed profiles as sub-agents (agent_run / agent_spawn) within root-scoped limits.",
+    description: "Let this session delegate work to Lightspeed profiles or agents on attached environments.",
     icon: SubAgentIcon,
   },
   codeMode: {
@@ -146,7 +146,7 @@ const featureInfo: Record<
   },
   mcp: {
     title: "MCP Servers",
-    description: "Declare remote tools from the universe MCP catalog.",
+    description: "Declare remote tools from the universe MCP catalog, and offer the MCP servers installed on the active environment.",
     icon: ToolsIcon,
   },
 };
@@ -345,6 +345,7 @@ export function normalizeSessionConfig(value: unknown): SessionConfig | undefine
     if (name === "subagents") {
       const agents = subagentProfileIds(feature.agents);
       next.agents = agents.map((profileId) => ({ profileId }));
+      if (feature.allowEnvironmentAgents === true) next.allowEnvironmentAgents = true;
       for (const key of ["maxDepth", "maxConcurrent", "runTimeoutMs"] as const) {
         const value = parseNumber(numberString(feature[key]));
         if (value !== undefined && value > 0) next[key] = value;
@@ -383,6 +384,14 @@ export function normalizeSessionConfig(value: unknown): SessionConfig | undefine
             })
         : [];
       next.servers = servers;
+      if (feature.environment != null) {
+        // A separator typed without a name after it names no server.
+        const environment = environmentMcpSetting(feature.environment);
+        const names = stringList(environment.servers).filter(Boolean);
+        if (names.length) environment.servers = names;
+        else delete environment.servers;
+        next.environment = environment;
+      }
     }
 
     // Newly enabled features leave their behavior version to admission.
@@ -443,9 +452,10 @@ export function configError(config: SessionConfig | undefined, pinnedApiKind?: s
       if (names.length !== server.tools.length || names.some((name) => !name.trim()) || new Set(names).size !== names.length) return "MCP tool selections must contain distinct nonempty names.";
     }
   }
-  const subagents = record(record(config.features).subagents);
-  if ("subagents" in record(config.features) && !subagentProfileIds(subagents.agents).length) {
-    return "Sub-agents require at least one agent profile.";
+  if (mcp.environment != null) {
+    if (!("environments" in record(config.features))) return "Environment MCP servers need the Environments feature.";
+    const names = stringList(record(mcp.environment).servers).map((name) => name.trim()).filter(Boolean);
+    if (new Set(names).size !== names.length) return "Each environment MCP server may be named only once.";
   }
   const codeError = codeModeError(record(record(config.features).codeMode));
   if (codeError) return codeError;
@@ -687,7 +697,7 @@ export function SessionConfigEditor({
                   )}
                   {name === "subagents" && <SubagentFields feature={record(features.subagents)} profiles={profiles} patch={(fn) => patchFeature("subagents", fn)} />}
                   {name === "codeMode" && <CodeModeFields feature={record(features.codeMode)} patch={(fn) => patchFeature("codeMode", fn)} />}
-                  {name === "mcp" && <McpFields feature={record(features.mcp)} servers={mcpServers} discoverySource={mcpToolDiscovery} patch={(fn) => patchFeature("mcp", fn)} />}
+                  {name === "mcp" && <McpFields feature={record(features.mcp)} servers={mcpServers} discoverySource={mcpToolDiscovery} environmentsEnabled={"environments" in features} patch={(fn) => patchFeature("mcp", fn)} />}
                 </FeaturePanel>
               ))}
             {(metadataSetup || retentionSetup) && (
@@ -723,7 +733,8 @@ export function SessionConfigEditor({
   );
 }
 
-function ExpandableSetupPanel({
+/** A collapsed card for one optional group of session-level settings. */
+export function ExpandableSetupPanel({
   title,
   description,
   icon: Icon,
@@ -1682,26 +1693,38 @@ function SubagentFields({
   const agents = subagentProfileIds(feature.agents);
   const limits = [
     { key: "maxDepth", label: "Max depth", placeholder: "2", hint: "How deep sub-agents may nest below this session." },
-    { key: "maxConcurrent", label: "Max concurrent", placeholder: "8", hint: "Sub-agents running at once under the root. A finished sub-agent frees its slot." },
+    { key: "maxConcurrent", label: "Max concurrent", placeholder: "8", hint: "Outstanding assignments across the session tree. A finished assignment frees its slot." },
     { key: "runTimeoutMs", label: "Run timeout (ms)", placeholder: "No limit", hint: "Optional per-child run deadline. Leave blank for no time limit." },
   ] as const;
   const customLimits = limits.filter((limit) => feature[limit.key] != null).length;
   return (
     <div className="grid gap-4 sm:grid-cols-2">
       <Field className="sm:col-span-2">
-        <FieldLabel>Agents</FieldLabel>
+        <FieldLabel>Lightspeed profiles</FieldLabel>
         <ProfileMultiSelect
           value={agents}
           profiles={profiles}
           onChange={(values) => patch((next) => {
             next.agents = values;
           })}
-          placeholder="Pick the profiles the agent may run"
+          placeholder="Choose profiles"
         />
-        <FieldDescription className="text-xs">
-          The agent menu. Every listed profile must exist; the model sees ids and descriptions in its sub-agent catalog.
-        </FieldDescription>
       </Field>
+      <div className="flex items-start justify-between gap-4 rounded-lg border p-3 sm:col-span-2">
+        <div className="grid gap-1">
+          <Label htmlFor={`${id}-environment-agents`}>Allow agents from attached environments</Label>
+          <p id={`${id}-environment-agents-hint`} className="text-xs text-muted-foreground">
+            Agents advertised by any attached environment with exec or jobs access are available for delegation.
+          </p>
+        </div>
+        <Switch
+          id={`${id}-environment-agents`}
+          aria-describedby={`${id}-environment-agents-hint`}
+          disabled={readOnly}
+          checked={feature.allowEnvironmentAgents === true}
+          onCheckedChange={(checked) => patch((next) => { next.allowEnvironmentAgents = checked; })}
+        />
+      </div>
       <SettingsDisclosure
         className="sm:col-span-2"
         contentClassName="sm:grid-cols-2"
@@ -2112,15 +2135,129 @@ function EnvironmentFields({
   );
 }
 
+/// The `mcp.environment` setting as the API takes it: both choices spelled
+/// out, and a server subset only when one is named.
+function environmentMcpSetting(value: unknown): RecordValue {
+  const setting = record(value);
+  return {
+    exposure: setting.exposure === "inject" ? "inject" : "search",
+    approval: setting.approval === "always" ? "always" : "never",
+    ...(Array.isArray(setting.servers) ? { servers: stringList(setting.servers).map((name) => name.trim()) } : {}),
+  };
+}
+
+/// The MCP servers an operator installed on the session's active environment.
+/// They are not catalog servers, so the session sets how they are offered.
+function EnvironmentMcpFields({
+  feature,
+  environmentsEnabled,
+  patch,
+}: {
+  feature: RecordValue;
+  environmentsEnabled: boolean;
+  patch: (fn: (feature: RecordValue) => void) => void;
+}) {
+  const readOnly = useContext(ConfigReadOnlyContext);
+  const id = useId();
+  const enabled = feature.environment != null;
+  const setting = environmentMcpSetting(feature.environment);
+  const subset = Array.isArray(setting.servers) ? stringList(setting.servers) : undefined;
+  const update = (mutate: (setting: RecordValue) => void) =>
+    patch((next) => {
+      const current = environmentMcpSetting(next.environment);
+      mutate(current);
+      next.environment = current;
+    });
+
+  return (
+    <div className="grid gap-3 rounded-lg border p-3">
+      <div className="flex items-start justify-between gap-4">
+        <div className="grid gap-1">
+          <Label htmlFor={`${id}-environment`}>Servers on the active environment</Label>
+          <p id={`${id}-environment-hint`} className="text-xs text-muted-foreground">
+            {environmentsEnabled
+              ? "Offer the MCP servers installed on the active environment. They need exec access, and a server keeps its state between calls until it has been idle for a while."
+              : "Enable Environments to offer the MCP servers installed on the active environment."}
+          </p>
+        </div>
+        <Switch
+          id={`${id}-environment`}
+          aria-describedby={`${id}-environment-hint`}
+          disabled={readOnly || (!environmentsEnabled && !enabled)}
+          checked={enabled}
+          onCheckedChange={(checked) => patch((next) => {
+            if (checked) next.environment = environmentMcpSetting(undefined);
+            else delete next.environment;
+          })}
+        />
+      </div>
+      {enabled && (
+        <div className="grid gap-3 sm:grid-cols-2">
+          <Field>
+            <FieldLabel>Tools</FieldLabel>
+            <Select disabled={readOnly}
+              value={string(setting.exposure)}
+              onValueChange={(value) => update((next) => { next.exposure = value as string; })}
+            >
+              <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="search">Found on demand</SelectItem>
+                <SelectItem value="inject">In every request</SelectItem>
+              </SelectContent>
+            </Select>
+            <FieldDescription>
+              {setting.exposure === "inject"
+                ? "Every tool is sent with each request, which starts the servers when a turn begins."
+                : "The model searches for tools, and a server starts when one is used."}
+            </FieldDescription>
+          </Field>
+          <Field>
+            <FieldLabel>Approval</FieldLabel>
+            <Select disabled={readOnly}
+              value={string(setting.approval)}
+              onValueChange={(value) => update((next) => { next.approval = value as string; })}
+            >
+              <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="never">Run without asking</SelectItem>
+                <SelectItem value="always">Ask before each call</SelectItem>
+              </SelectContent>
+            </Select>
+          </Field>
+          <Field className="sm:col-span-2">
+            <FieldLabel htmlFor={`${id}-environment-servers`}>Servers</FieldLabel>
+            <Input readOnly={readOnly}
+              id={`${id}-environment-servers`}
+              className="font-mono"
+              placeholder="All installed servers"
+              value={subset?.join(", ") ?? ""}
+              onChange={(e) => update((next) => {
+                const names = e.target.value.split(",").map((name) => name.trim());
+                if (names.every((name) => !name)) delete next.servers;
+                else next.servers = names;
+              })}
+            />
+            <FieldDescription>
+              Names as the environment lists them, separated by commas. Leave empty to offer every installed server.
+            </FieldDescription>
+          </Field>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function McpFields({
   feature,
   servers,
   discoverySource,
+  environmentsEnabled,
   patch,
 }: {
   feature: RecordValue;
   servers: McpServerOption[];
   discoverySource?: McpToolDiscoverySource;
+  environmentsEnabled: boolean;
   patch: (fn: (feature: RecordValue) => void) => void;
 }) {
   const readOnly = useContext(ConfigReadOnlyContext);
@@ -2229,6 +2366,7 @@ function McpFields({
           </Button>
         </div>
       ))}
+      <EnvironmentMcpFields feature={feature} environmentsEnabled={environmentsEnabled} patch={patch} />
     </div>
   );
 }

@@ -284,8 +284,7 @@ export function ModelApiKeyDetails({
         <span className="font-mono">
           model.providerId = {provider.providerId}
         </span>
-        . Not injected into environments; coding-agent subscriptions are
-        added separately.
+        . Not injected into environments.
       </p>
       {endpoint && <EndpointSummary endpoint={endpoint} />}
       <ProviderModelList

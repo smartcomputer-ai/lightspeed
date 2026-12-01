@@ -14,6 +14,7 @@ export const CLIENT_HELPERS = {
   listSessions: "session/list",
   renameSession: "session/rename",
   putSessionMetadata: "session/metadata/put",
+  getSessionConfigOptions: "session/config/options",
   putSessionConfig: "session/config/put",
   shareSession: "session/share",
   restartSession: "session/restart",
@@ -22,7 +23,7 @@ export const CLIENT_HELPERS = {
   listRuns: "session/runs/list",
   readRun: "session/runs/read",
   cancelRun: "session/runs/cancel",
-  decideApprovals: "session/runs/approvals/decide",
+  respondInteractions: "session/interactions/respond",
   appendContext: "session/context/append",
   compactContext: "session/context/compact",
   applyProfile: "session/profiles/apply",
@@ -38,6 +39,7 @@ export const CLIENT_HELPERS = {
   readModelDefaults: "models/defaults/read",
   createEnvironment: "environments/create",
   readEnvironment: "environments/read",
+  listEnvironmentAgents: "environments/agents/list",
   listEnvironments: "environments/list",
   closeEnvironment: "environments/close",
   listEnvironmentTemplates: "environments/templates/list",
@@ -141,6 +143,7 @@ export const CLIENT_HELPERS = {
   putUniverseEnvironmentProviderBinding: "deployment/environment-providers/bindings/put",
   deleteUniverseEnvironmentProviderBinding: "deployment/environment-providers/bindings/delete",
   watch: "universe/watch",
+  followSession: "session/events/follow",
   startRun: "session/runs/start",
   steerRun: "session/runs/steer",
   readEvents: "session/events/read",
@@ -184,7 +187,7 @@ export abstract class LightspeedHelpers {
   /**
    * Start a session
    *
-   * Creates a session, unshared unless access says universe, with optional config, profile and immutable integration. Explicit values override profile metadata and retention; the default environment attachment becomes active. Retrying an id returns it and restarts a stopped execution from its log, unless integrated. Failed setup closes a server-allocated id.
+   * Defaults to Lightspeed. Set engine to use an advertised agent. Sessions start unshared by default. For Lightspeed, explicit metadata and retention override profile values, and the default environment becomes active. Retrying an ID returns the session and restarts it if stopped and without an integration. Failed Lightspeed setup closes a server-allocated ID.
    */
   startSession(options: Api.SessionStartParams & CallOptions = {}): Promise<Api.SessionStartResponse> {
     return this.invoke("session/start", {  }, options);
@@ -227,9 +230,18 @@ export abstract class LightspeedHelpers {
   }
 
   /**
+   * Discover external session settings
+   *
+   * Returns the harness's current settings and this session's saved overrides. May wake the selected external agent. Requires an open external session.
+   */
+  getSessionConfigOptions(sessionId: Api.SessionConfigOptionsParams["sessionId"], options: Omit<Api.SessionConfigOptionsParams, "sessionId"> & CallOptions = {}): Promise<Api.SessionConfigOptionsResponse> {
+    return this.invoke("session/config/options", { sessionId }, options);
+  }
+
+  /**
    * Replace session configuration
    *
-   * Replaces the complete sparse config while the session is idle. Use the current config revision for safe read-modify-write; omitted features are revoked, an omitted model preserves the current model, and an identical document is a no-op. A newly attached MCP server must be usable; a held one that has gone away only drops out of later runs.
+   * Replaces the idle session's config. Pass expectedConfigRevision to guard edits. Identical writes preserve the revision. For a Lightspeed session, omitting the model keeps the current model. Any omitted features are revoked, and new MCP attachments must be usable. Removing an external option releases its override. The agent may keep its current value.
    */
   putSessionConfig(sessionId: Api.SessionConfigPutParams["sessionId"], options: Omit<Api.SessionConfigPutParams, "sessionId"> & CallOptions): Promise<Api.SessionConfigPutResponse> {
     return this.invoke("session/config/put", { sessionId }, options);
@@ -299,12 +311,12 @@ export abstract class LightspeedHelpers {
   }
 
   /**
-   * Decide pending run approvals
+   * Respond to session interactions
    *
-   * Approves or rejects pending MCP tool calls on the named active run. Valid decisions apply independently; the run resumes only after every pending approval has a decision. A decision whose wait runs out reports status pending and can still apply.
+   * Accepts or declines open approvals and questions, with values for a question's fields. Responses apply independently; the first valid one settles an interaction. An accepted non-blocking answer steers the active run or starts one, named by deliveredTo. A response whose wait runs out reports pending and can still apply.
    */
-  decideApprovals(sessionId: Api.RunApprovalsDecideParams["sessionId"], runId: Api.RunApprovalsDecideParams["runId"], options: Omit<Api.RunApprovalsDecideParams, "sessionId" | "runId"> & CallOptions): Promise<Api.RunApprovalsDecideResponse> {
-    return this.invoke("session/runs/approvals/decide", { sessionId, runId }, options);
+  respondInteractions(sessionId: Api.InteractionsRespondParams["sessionId"], options: Omit<Api.InteractionsRespondParams, "sessionId"> & CallOptions): Promise<Api.InteractionsRespondResponse> {
+    return this.invoke("session/interactions/respond", { sessionId }, options);
   }
 
   /**
@@ -440,6 +452,15 @@ export abstract class LightspeedHelpers {
    */
   readEnvironment(environmentId: Api.EnvironmentReadParams["environmentId"], options: Omit<Api.EnvironmentReadParams, "environmentId"> & CallOptions = {}): Promise<Api.EnvironmentReadResponse> {
     return this.invoke("environments/read", { environmentId }, options);
+  }
+
+  /**
+   * List environment agents
+   *
+   * Reads the configured agents advertised by the live environment daemon. An environment without configured agents returns an empty list. A powered-down environment can wake on this handshake.
+   */
+  listEnvironmentAgents(environmentId: Api.EnvironmentAgentListParams["environmentId"], options: Omit<Api.EnvironmentAgentListParams, "environmentId"> & CallOptions = {}): Promise<Api.EnvironmentAgentListResponse> {
+    return this.invoke("environments/agents/list", { environmentId }, options);
   }
 
   /**

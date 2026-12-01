@@ -15,6 +15,11 @@ use environment_protocol::{
     routes::{CanonicalOrigin, canonical_origin, gateway_stream_url},
 };
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod servers;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use servers::ServerLaunch;
+
 /// Listener address when the daemon is not registering outbound.
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:19091";
 

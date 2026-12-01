@@ -131,6 +131,11 @@ pub struct SessionOperationRequest {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SessionOperation {
+    ConfigureExternal {
+        options: BTreeMap<String, harness::external::ExternalConfigValue>,
+        expected_revision: Option<u64>,
+    },
+    DiscoverExternalOptions,
     Configure {
         config: SessionConfig,
         expected_revision: Option<u64>,
@@ -456,6 +461,10 @@ mod tests {
                 }],
                 ..Default::default()
             }),
+            subagents: Some(harness::SubagentsFeature {
+                allow_environment_agents: true,
+                ..Default::default()
+            }),
             mcp: Some(harness::McpFeature {
                 servers: vec![harness::McpServerAttachment {
                     server_id: "crm".into(),
@@ -750,6 +759,7 @@ mod tests {
             id: tool_id,
             execution: Default::default(),
             kind: harness::ToolKind::RemoteMcp(harness::RemoteMcpToolSpec {
+                environment: None,
                 server_id: "crm".to_owned(),
                 record_revision: 1,
                 server_label: "crm".to_owned(),

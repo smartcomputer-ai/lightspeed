@@ -42,10 +42,8 @@ export function universeHome(universe: { handle: string; features?: FeatureState
   return `/u/${universe.handle}/${universe.features?.bots ? "bots" : "sessions"}`;
 }
 
-/// Whether a feature is on in the active universe. The Platform refuses a
-/// switched-off feature's requests itself, so this only decides what to show
-/// and which requests are worth making; before the universe loads, the
-/// default holds.
+/// Whether a feature is on in the active universe. Use the default while
+/// the universe loads or when the server omits this switch.
 export function useFeature(feature: FeatureKey): boolean {
   const { universe } = useActiveUniverse();
   return universe?.features?.[feature] ?? FEATURES[feature].default;

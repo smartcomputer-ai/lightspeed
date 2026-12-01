@@ -1,3 +1,8 @@
+use crate::{
+    ACTIVITY_EXTERNAL_SESSION_OPEN, ACTIVITY_EXTERNAL_SESSION_POSITION,
+    ACTIVITY_EXTERNAL_SESSION_PUMP, ACTIVITY_EXTERNAL_SESSION_SEAL,
+    ACTIVITY_EXTERNAL_SESSION_SUBMISSION_MATCHES, ACTIVITY_EXTERNAL_SESSION_TRANSPORT,
+};
 use harness::{
     BlobRef, ContextCompactionResult, LlmGenerationResult, PromiseSourceCheckResult,
     ToolBatchOutcome,
@@ -14,7 +19,7 @@ use crate::{
     EnvironmentJobStartActivityRequest, EnvironmentJobStartActivityResult,
     JoinedContextPreparationRequest, LlmGenerateActivityRequest, PutBlobRequest, ReadBlobRequest,
     ReadBlobResult, RuntimeProjectionRefreshActivityRequest,
-    RuntimeProjectionRefreshActivityResult, SubagentCloseActivityRequest,
+    RuntimeProjectionRefreshActivityResult, SubagentFinishAssignmentRequest,
     SubagentLivenessActivityRequest, SubagentLivenessActivityResult,
     SubagentPrepareActivityRequest, SubagentPrepareActivityResult, SubagentResolveActivityRequest,
     ToolInvokeBatchActivityRequest, ToolInvokeCallActivityRequest, ToolInvokeCallActivityResult,
@@ -56,7 +61,8 @@ pub const ACTIVITY_CANCEL_WORKFLOW_TOOL_EXECUTION: &str =
 pub const ACTIVITY_AWAIT_ENVIRONMENT_READY: &str = "WorkflowActivities::await_environment_ready";
 pub const ACTIVITY_SUBAGENT_PREPARE: &str = "WorkflowActivities::subagent_prepare";
 pub const ACTIVITY_SUBAGENT_RESOLVE: &str = "WorkflowActivities::subagent_resolve";
-pub const ACTIVITY_SUBAGENT_CLOSE: &str = "WorkflowActivities::subagent_close";
+pub const ACTIVITY_SUBAGENT_FINISH_ASSIGNMENT: &str =
+    "WorkflowActivities::subagent_finish_assignment";
 pub const ACTIVITY_SUBAGENT_LIVENESS: &str = "WorkflowActivities::subagent_liveness";
 pub const ACTIVITY_CODE_PREPARE: &str = "WorkflowActivities::code_prepare";
 pub const ACTIVITY_CODE_RUN: &str = "WorkflowActivities::code_run";
@@ -66,6 +72,68 @@ pub struct WorkflowActivities;
 
 #[activities]
 impl WorkflowActivities {
+    #[activity(name = crate::ACTIVITY_EXTERNAL_SESSION_PROMPT_NOTES)]
+    pub async fn external_session_prompt_notes(
+        _ctx: ActivityContext,
+        _request: crate::ExternalPromptNotesRequest,
+    ) -> Result<crate::ExternalPromptNotes, ActivityError> {
+        unimplemented!("workflow activity definition only")
+    }
+    #[activity(name = crate::ACTIVITY_EXTERNAL_SESSION_PREPARE_STEERING)]
+    pub async fn external_session_prepare_steering(
+        _ctx: ActivityContext,
+        _request: crate::ExternalSteeringRequest,
+    ) -> Result<crate::ExternalSteeringPreparation, ActivityError> {
+        unimplemented!("workflow activity definition only")
+    }
+
+    #[activity(name = ACTIVITY_EXTERNAL_SESSION_SUBMISSION_MATCHES)]
+    pub async fn external_session_submission_matches(
+        _ctx: ActivityContext,
+        _request: crate::ExternalSubmissionRequest,
+    ) -> Result<Option<bool>, ActivityError> {
+        unimplemented!("workflow activity definition only")
+    }
+
+    #[activity(name = ACTIVITY_EXTERNAL_SESSION_OPEN)]
+    pub async fn external_session_open(
+        _ctx: ActivityContext,
+        _request: crate::ExternalOpenRequest,
+    ) -> Result<crate::ExternalOpenResult, ActivityError> {
+        unimplemented!("workflow activity definition only")
+    }
+
+    #[activity(name = ACTIVITY_EXTERNAL_SESSION_TRANSPORT)]
+    pub async fn external_session_transport(
+        _ctx: ActivityContext,
+        _request: crate::ExternalTransportRequest,
+    ) -> Result<(), ActivityError> {
+        unimplemented!("workflow activity definition only")
+    }
+
+    #[activity(name = ACTIVITY_EXTERNAL_SESSION_PUMP)]
+    pub async fn external_session_pump(
+        _ctx: ActivityContext,
+        _request: crate::ExternalPumpRequest,
+    ) -> Result<crate::ExternalPumpResult, ActivityError> {
+        unimplemented!("workflow activity definition only")
+    }
+
+    #[activity(name = ACTIVITY_EXTERNAL_SESSION_POSITION)]
+    pub async fn external_session_position(
+        _ctx: ActivityContext,
+        _request: crate::ExternalPositionRequest,
+    ) -> Result<crate::ExternalPumpResult, ActivityError> {
+        unimplemented!("workflow activity definition only")
+    }
+
+    #[activity(name = ACTIVITY_EXTERNAL_SESSION_SEAL)]
+    pub async fn external_session_seal(
+        _ctx: ActivityContext,
+        _request: crate::ExternalSealRequest,
+    ) -> Result<crate::ExternalSealResult, ActivityError> {
+        unimplemented!("workflow activity definition only")
+    }
     #[activity(name = ACTIVITY_CODE_PREPARE)]
     pub async fn code_prepare(
         _ctx: ActivityContext,
@@ -320,9 +388,8 @@ impl WorkflowActivities {
         unimplemented!("workflow activity definition only")
     }
 
-    /// Validate the pinned sub-agent grant, reserve the root-scoped tree
-    /// slot, create the child session from the pinned profile, and start
-    /// its run with a notify intent back to the execution.
+    /// Validate the pinned grant, reserve the assignment and start a run in
+    /// the target child with a terminal notification back to the execution.
     #[activity(name = ACTIVITY_SUBAGENT_PREPARE)]
     pub async fn subagent_prepare(
         _ctx: ActivityContext,
@@ -331,8 +398,7 @@ impl WorkflowActivities {
         unimplemented!("workflow activity definition only")
     }
 
-    /// Build the child's result envelope, close the child, and return the
-    /// parent's `reply` resolution.
+    /// Build the assignment's result and resolve the parent's `reply` promise.
     #[activity(name = ACTIVITY_SUBAGENT_RESOLVE)]
     pub async fn subagent_resolve(
         _ctx: ActivityContext,
@@ -341,11 +407,10 @@ impl WorkflowActivities {
         unimplemented!("workflow activity definition only")
     }
 
-    /// Force-close the child session (cancelled delegation).
-    #[activity(name = ACTIVITY_SUBAGENT_CLOSE)]
-    pub async fn subagent_close(
+    #[activity(name = ACTIVITY_SUBAGENT_FINISH_ASSIGNMENT)]
+    pub async fn subagent_finish_assignment(
         _ctx: ActivityContext,
-        _request: SubagentCloseActivityRequest,
+        _request: SubagentFinishAssignmentRequest,
     ) -> Result<(), ActivityError> {
         unimplemented!("workflow activity definition only")
     }

@@ -1,0 +1,13 @@
+{
+  "params": {
+    "instanceId": "inst-1",
+    "operationId": "op-1",
+    "data": "e30="
+  },
+  "response": {"outcome": "unknown", "writtenAfter": 0},
+  "error": {
+    "code": -32007,
+    "message": "operation id op-1 was used for different input",
+    "data": {"kind": "failedPrecondition", "reason": "operationIdInUse"}
+  }
+}

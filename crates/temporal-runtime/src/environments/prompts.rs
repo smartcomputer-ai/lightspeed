@@ -17,7 +17,10 @@ pub(crate) async fn refresh(
         return Ok(BTreeMap::new());
     };
     let attempt = async {
-        let connection = discovery.connection().await?;
+        let connection = discovery
+            .connection()
+            .await
+            .map_err(|error| error.to_string())?;
         let query = tools::environment::sources::scan_query(
             source.roots.as_deref(),
             connection.cwd.as_str(),
@@ -190,15 +193,13 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            crate::environments::sources::refresh(
-                &blobs,
+            Discovery::new(
                 None,
                 None,
-                &SessionId::new("session"),
                 Some(&feature),
                 Some(&EnvironmentId::new("machine")),
-                None,
             )
+            .refresh(&blobs, &SessionId::new("session"), None, false)
             .await
             .unwrap()
             .prompt_entries

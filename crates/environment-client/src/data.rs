@@ -4,15 +4,19 @@ use std::{sync::Arc, time::Duration};
 
 use environment_protocol::{
     ENVD_PROTOCOL_VERSION,
-    data::handshake::{InitializeParams, InitializeResponse},
+    data::{
+        handshake::{InitializeParams, InitializeResponse},
+        server::{ReadServerParams, ReadServerResponse},
+    },
     handshake::Plane,
     jsonrpc::{Request, Response},
     manifest::{
         DataInitialize, EnvGetIdle, FsCreateDirectory, FsGetMetadata, FsGlobFiles, FsReadDirectory,
         FsReadFile, FsRemove, FsRename, FsScan, FsSearchText, FsWriteFile, JobCancel, JobRead,
         JobStart, ProcessRead, ProcessStart, ProcessTerminate, ProcessWrite, RequestMethod,
-        TransferAbort, TransferAdvance, TransferAppend, TransferBegin, TransferCommit,
-        TransferGetStatus, TransferListMissing, TransferRead, TransferReadInventory, TransferWrite,
+        ServerRead, ServerSend, ServerStart, ServerStop, TransferAbort, TransferAdvance,
+        TransferAppend, TransferBegin, TransferCommit, TransferGetStatus, TransferListMissing,
+        TransferRead, TransferReadInventory, TransferWrite,
     },
 };
 use futures_util::future::BoxFuture;
@@ -187,6 +191,26 @@ impl DataClient {
         self.inner.connection.is_closed()
     }
 
+    /// `server/read`. Verifies that the page covers the requested cursor and
+    /// respects the journal limits advertised at initialization.
+    pub async fn read_server(
+        &self,
+        params: &ReadServerParams,
+    ) -> Result<ReadServerResponse, ClientError> {
+        let page = self.call::<ServerRead>(params).await?;
+        let limits = self
+            .initialize_response()
+            .limits
+            .server
+            .as_ref()
+            .ok_or_else(|| {
+                ClientError::Decode("server/read succeeded without advertised server limits".into())
+            })?;
+        page.validate_for(params, limits)
+            .map_err(|error| ClientError::Decode(error.to_string()))?;
+        Ok(page)
+    }
+
     typed_calls! {
         /// `env/getIdle`.
         get_idle => EnvGetIdle;
@@ -244,6 +268,12 @@ impl DataClient {
         read_jobs => JobRead;
         /// `job/cancel`.
         cancel_jobs => JobCancel;
+        /// `server/start`.
+        start_server => ServerStart;
+        /// `server/send`.
+        send_server => ServerSend;
+        /// `server/stop`.
+        stop_server => ServerStop;
     }
 }
 

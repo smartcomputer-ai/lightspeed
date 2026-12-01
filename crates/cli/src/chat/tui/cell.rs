@@ -129,7 +129,7 @@ impl ChatCell for MessageCell {
     }
 }
 
-fn assistant_message_lines(content: &str, width: u16) -> Vec<Line<'static>> {
+pub(super) fn assistant_message_lines(content: &str, width: u16) -> Vec<Line<'static>> {
     let marker_style = Style::default().fg(Color::DarkGray);
     let mut rendered = Vec::new();
     append_markdown(
@@ -473,7 +473,11 @@ fn wrap_message_lines(content: &str, width: u16) -> Vec<String> {
     out
 }
 
-fn reasoning_lines(content: &str, width: u16, trailing_blank: bool) -> Vec<Line<'static>> {
+pub(super) fn reasoning_lines(
+    content: &str,
+    width: u16,
+    trailing_blank: bool,
+) -> Vec<Line<'static>> {
     let marker_style = Style::default().fg(Color::DarkGray);
     let content_style = Style::default()
         .fg(Color::Gray)

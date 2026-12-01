@@ -123,6 +123,11 @@
           "type": "string"
         },
         {
+          "const": "server",
+          "description": "The `server` family of supervised, journaled processes.",
+          "type": "string"
+        },
+        {
           "const": "power",
           "description": "The controller's `power` capability.",
           "type": "string"
@@ -723,6 +728,11 @@
       "description": "Why a handle, path or identity was not found.",
       "oneOf": [
         {
+          "const": "unknownServer",
+          "description": "No launch definition on this environment has the requested `driver`\nand `name`.",
+          "type": "string"
+        },
+        {
           "const": "expired",
           "description": "Its retention window ended; a tombstone remembers it.",
           "type": "string"
@@ -870,8 +880,13 @@
           "type": "string"
         },
         {
+          "const": "serverInstanceIdInUse",
+          "description": "An `server/start` with different input already reserved this `instanceId`.",
+          "type": "string"
+        },
+        {
           "const": "operationIdInUse",
-          "description": "A transfer `operationId` is in use for different input.",
+          "description": "A transfer or server send already reserved this `operationId` for different input.",
           "type": "string"
         },
         {
@@ -1088,7 +1103,7 @@
       ]
     }
   },
-  "description": "Every wire type of the registration plane, protocol version 5.",
+  "description": "Every wire type of the registration plane, protocol version 6.",
   "title": "Lightspeed environment registration channel",
   "x-lightspeed-bootstrap": {
     "buildFacts": {

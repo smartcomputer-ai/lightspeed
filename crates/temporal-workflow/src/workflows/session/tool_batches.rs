@@ -654,7 +654,7 @@ mod tests {
         ]);
         let request = request_with(vec![
             call("read_file", "call_read"),
-            workflow_call("agent_spawn", "call_spawn"),
+            workflow_call("agent_delegate", "call_delegate"),
             call("grep", "call_grep"),
             call("await", "call_await"),
             call("write_file", "call_write"),
@@ -670,7 +670,7 @@ mod tests {
                 .call_request(0, ToolExecutionSpec::default())
                 .expect("first call")
                 .sibling_tool_ids,
-            ["agent_spawn", "concurrency.await", "grep", "write_file"].map(ToolId::new)
+            ["agent_delegate", "concurrency.await", "grep", "write_file"].map(ToolId::new)
         );
     }
 
@@ -681,7 +681,7 @@ mod tests {
             execution_groups(
                 &state,
                 &request_with(vec![
-                    workflow_call("agent_spawn", "call_spawn"),
+                    workflow_call("agent_delegate", "call_delegate"),
                     call("await", "call_await"),
                 ])
             )

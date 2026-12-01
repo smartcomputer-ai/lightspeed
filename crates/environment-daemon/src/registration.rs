@@ -554,6 +554,11 @@ impl Outbound {
             installed.protocol_version,
             restart.executable.display()
         ));
+        // The control session has ended, so no controller can reach a running
+        // server until the replacement registers. Waiting would only keep the
+        // environment offline: stop the servers now. Their journals stay with
+        // the state directory, and the replacement serves them.
+        self.runtime.shutdown_servers().await;
         let error = exec_replacement(
             restart,
             installed.protocol_version,

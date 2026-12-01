@@ -181,6 +181,160 @@ fn read_params() -> ReadProcessParams {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn advertised_server_accepts_a_send_during_a_journal_read() {
+    use environment_protocol::{
+        data::server::{
+            ReadServerParams, SendServerParams, ServerInstanceState, ServerJournalEntry,
+            ServerMessage, ServerSendOutcome, StartServerParams, StopServerParams,
+        },
+        ids::{ServerInstanceId, ServerOperationId},
+    };
+
+    let url = server(|mut socket| async move {
+        answer_initialize(&mut socket, fixture("data")).await;
+        let start = next_request(&mut socket).await.expect("start");
+        assert_eq!(start.method, "server/start");
+        assert_eq!(
+            start.params,
+            json!({
+                "driver": "acp", "name": "opencode",
+                "instance": {"by": "id", "instanceId": "instance-1"}, "cwd": "/workspace"
+            })
+        );
+        let running = json!({"kind": "running"});
+        send(
+            &mut socket,
+            Response::success(start.id, &json!({"state": running})),
+        )
+        .await;
+
+        let read = next_request(&mut socket).await.expect("read");
+        assert_eq!(read.method, "server/read");
+        assert_eq!(read.params["instanceId"], "instance-1");
+        assert_eq!(read.params["after"], 0);
+        let write = next_request(&mut socket)
+            .await
+            .expect("send while read waits");
+        assert_eq!(write.method, "server/send");
+        assert_eq!(
+            write.params,
+            json!({"instanceId": "instance-1", "operationId": "op-1", "data": "e30="})
+        );
+        send(
+            &mut socket,
+            Response::success(write.id, &json!({"outcome": "written", "writtenAfter": 0})),
+        )
+        .await;
+        let page = json!({
+            "entries": [{"kind": "message", "seq": 1, "receivedMs": 7, "data": "e30="}],
+            "next": 1, "end": 1, "state": running
+        });
+        send(&mut socket, Response::success(read.id, &page)).await;
+
+        let stop = next_request(&mut socket).await.expect("stop");
+        assert_eq!(stop.method, "server/stop");
+        assert_eq!(stop.params, json!({"instanceId": "instance-1"}));
+        send(
+            &mut socket,
+            Response::success(stop.id, &json!({"state": {"kind": "stopped"}})),
+        )
+        .await;
+        while socket.next().await.is_some() {}
+    })
+    .await;
+    let (client, initialized) = DataClient::connect_initialized(
+        &url,
+        options().with_request_timeout(Duration::from_secs(5)),
+    )
+    .await
+    .expect("connect");
+    let server = initialized
+        .capabilities
+        .server
+        .as_ref()
+        .expect("advertised servers")
+        .servers
+        .iter()
+        .find(|server| server.name.as_str() == "opencode")
+        .expect("OpenCode");
+    assert_eq!(server.driver.as_str(), "acp");
+    let instance_id = ServerInstanceId::new("instance-1").unwrap();
+    let started = client
+        .start_server(&StartServerParams::named(
+            server.driver.clone(),
+            server.name.clone(),
+            instance_id.clone(),
+            Some(initialized.default_cwd),
+        ))
+        .await
+        .expect("started");
+    assert_eq!(started.state, ServerInstanceState::Running {});
+
+    let read = ReadServerParams {
+        instance_id: instance_id.clone(),
+        after: 0,
+        ack: None,
+        max_entries: 8,
+        wait_ms: 5_000,
+        stderr_tail_bytes: 0,
+    };
+    let data = ServerMessage::new(ByteChunk::new(b"{}")).unwrap();
+    let write = SendServerParams {
+        instance_id: instance_id.clone(),
+        operation_id: ServerOperationId::new("op-1").unwrap(),
+        data: data.clone(),
+    };
+    let (page, sent) = tokio::join!(biased; client.read_server(&read), client.send_server(&write));
+    assert_eq!(sent.expect("written").outcome, ServerSendOutcome::Written);
+    let page = page.expect("journal page");
+    assert_eq!(
+        page.entries,
+        [ServerJournalEntry::Message {
+            seq: 1,
+            data,
+            received_ms: 7
+        }]
+    );
+    assert_eq!((page.next, page.end), (1, 1));
+    let stopped = client
+        .stop_server(&StopServerParams { instance_id })
+        .await
+        .expect("stopped");
+    assert_eq!(stopped.state, ServerInstanceState::Stopped {});
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_journal_page_cannot_advance_past_unreported_messages() {
+    use environment_protocol::{data::server::ReadServerParams, ids::ServerInstanceId};
+
+    let client = DataClient::in_process(
+        serde_json::from_value(fixture("data")).expect("initialize"),
+        |request| {
+            Box::pin(async move {
+                assert_eq!(request.method, "server/read");
+                Ok(Response::success(
+                    request.id,
+                    &json!({
+                        "state": {"kind": "running"}, "entries": [], "next": 2, "end": 2
+                    }),
+                ))
+            })
+        },
+    );
+    let result = client
+        .read_server(&ReadServerParams {
+            instance_id: ServerInstanceId::new("instance-1").unwrap(),
+            after: 0,
+            ack: None,
+            max_entries: 1,
+            wait_ms: 0,
+            stderr_tail_bytes: 0,
+        })
+        .await;
+    assert!(matches!(result, Err(ClientError::Decode(_))), "{result:?}");
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn connect_initialized_returns_the_handshake_and_close_sends_a_close_frame() {
     let (saw_close, mut closed) = mpsc::unbounded_channel();
     let url = server(move |mut socket| async move {

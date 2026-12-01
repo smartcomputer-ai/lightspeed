@@ -9,7 +9,7 @@
 import type { Environment, GitHubApp, SecretGrant, SessionOrigin } from "@/api";
 import type { BotEventOutcome, ModelConfig, SessionSummaryView } from "@lightspeed-ai/sdk";
 import { activeRun, appendExchange, appendScriptedRun, closeSession, hurryRun, newSession, refreshDemoCompactionView, startRun } from "../engine";
-import { type DemoResponder, type DemoStore, type DemoToolCall, type DemoTurn, type SessionRecord, type UniverseState } from "../store";
+import { basicSessionSummary, type DemoResponder, type DemoStore, type DemoToolCall, type DemoTurn, type SessionRecord, type UniverseState } from "../store";
 import {
   BOT_TOOLS,
   DAY_MS,
@@ -23,7 +23,7 @@ import {
   SONNET,
   ago,
   agentRun,
-  agentSpawn,
+  agentDelegate,
   agoIso,
   at,
   atIso,
@@ -290,24 +290,6 @@ function subagentSession(store: DemoStore, universe: UniverseState, init: Subage
     activeEnvironmentId: init.environmentId,
     createdAtMs: init.createdAtMs,
   });
-}
-
-/// One descendant as the bot state's flat list carries it; profile and
-/// depth already travel on the session's own `origin`.
-function lineageChild(session: SessionRecord): SessionSummaryView {
-  const view = session.view;
-  return {
-    access: view.access,
-    activity: view.activity,
-    id: view.id,
-    displayName: view.displayName ?? null,
-    createdAtMs: view.createdAtMs,
-    updatedAtMs: view.updatedAtMs,
-    lifecycleStatus: view.lifecycleStatus === "closed" ? "closed" : "open",
-    retention: view.retention,
-    lifecycleControlled: view.lifecycleControlled,
-    origin: view.origin ?? null,
-  };
 }
 
 // ---------------------------------------------------------------------------
@@ -3030,7 +3012,7 @@ function seedImplementer(store: DemoStore, universe: UniverseState): void {
       {
         thinking:
           "**Refill from whole intervals, and only then**\n\nNothing imports the old limiter, so this is a clean file. The invariant that matters is that refill depends on elapsed intervals, not on calls; keep `creditedAt` on the interval boundary so a hot caller sees the same clock as a quiet one. Tests go to test-writer in parallel while I write the docstrings.",
-        tools: [writeFile("src/ratelimit/bucket.ts", RATELIMIT_BUCKET, "TokenBuckets: whole-interval refill, sweep"), agentSpawn(PROFILE.tests, TESTS_BUCKET_TASK, "promise_1")],
+        tools: [writeFile("src/ratelimit/bucket.ts", RATELIMIT_BUCKET, "TokenBuckets: whole-interval refill, sweep"), agentDelegate(PROFILE.tests, TESTS_BUCKET_TASK, "promise_1")],
       },
       {
         tools: [
@@ -3316,7 +3298,7 @@ function seedImplementer(store: DemoStore, universe: UniverseState): void {
         tools: [
           writeFile("src/ratelimit/metrics.ts", RATELIMIT_METRICS, "decisions counter + Retry-After histogram"),
           writeFile("docs/api/limits.md", LIMITS_DOC, "customer-facing: limits, headers, 429"),
-          agentSpawn(PROFILE.tests, TESTS_METRICS_TASK, "promise_1"),
+          agentDelegate(PROFILE.tests, TESTS_METRICS_TASK, "promise_1"),
         ],
       },
       {
@@ -3392,13 +3374,7 @@ function seedImplementer(store: DemoStore, universe: UniverseState): void {
     },
   }).id;
 
-  const descendants: SessionSummaryView[] = [
-    lineageChild(exploreBucket),
-    lineageChild(testsBucket),
-    lineageChild(conventions),
-    lineageChild(exploreConfig),
-    lineageChild(testsMetrics),
-  ];
+  const descendants: SessionSummaryView[] = [exploreBucket, testsBucket, conventions, exploreConfig, testsMetrics].map(basicSessionSummary);
   universe.bots.set(BOT.implementer, {
     bot: record,
     triggers: new Map(triggers.map((entry) => [entry.triggerId, entry])),

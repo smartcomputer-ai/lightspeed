@@ -13,7 +13,20 @@ interface Request {
   replyText: (body: string | null, status: number) => void;
   reject: (error: Error) => void;
 }
+/** One session follow connection. */
+interface Follow {
+  url: URL;
+  signal: AbortSignal;
+  /** Answer with an event stream; frames are then sent with `update`. */
+  open: () => void;
+  update: (params: unknown) => void;
+  send: (method: string, params: unknown) => void;
+  reply: (body: unknown, status: number) => void;
+  reject: (error: Error) => void;
+  fail: (error: Error) => void;
+}
 let requests: Request[];
+let follows: Follow[];
 let root: Root;
 let container: HTMLDivElement;
 let tail: SessionTail;
@@ -44,13 +57,41 @@ function codeToolProgress(seq: number): SessionEvent {
 async function reply(index: number, body: unknown, status = 200) {
   await act(async () => requests[index]!.reply(body, status));
 }
+/** Open follow connection `index` and deliver one update frame on it. */
+async function update(index: number, events: SessionEvent[], through: number, drafts: unknown[] = []) {
+  await act(async () => {
+    follows[index]!.open();
+    follows[index]!.update({ events, through: { seq: through }, drafts });
+  });
+}
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   requests = [];
-  vi.stubGlobal("fetch", vi.fn((url: string, options: RequestInit) => new Promise<Response>((resolve, reject) => {
+  follows = [];
+  const encoder = new TextEncoder();
+  vi.stubGlobal("fetch", vi.fn((input: string, options: RequestInit) => new Promise<Response>((resolve, reject) => {
+    const url = new URL(input, "http://localhost");
     const signal = options.signal as AbortSignal;
-    signal.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
-    requests.push({ url: new URL(url, "http://localhost"), signal, reject,
+    signal.addEventListener("abort", () => reject(signal.reason ?? new DOMException("Aborted", "AbortError")), { once: true });
+    if (url.pathname.endsWith("/follow")) {
+      let body!: ReadableStreamDefaultController<Uint8Array>;
+      let opened = false;
+      const send = (method: string, params: unknown) =>
+        body.enqueue(encoder.encode(`event: session/follow/${method}\ndata: ${JSON.stringify(params)}\n\n`));
+      follows.push({ url, signal, reject, send,
+        open: () => {
+          if (opened) return;
+          opened = true;
+          resolve(new Response(new ReadableStream({ start(controller) { body = controller; } }), {
+            headers: { "content-type": "text/event-stream" },
+          }));
+        },
+        update: (params) => send("update", params),
+        reply: (answer, status) => resolve(new Response(JSON.stringify(answer), { status })),
+        fail: (error) => body.error(error) });
+      return;
+    }
+    requests.push({ url, signal, reject,
       reply: (body, status = 200) => resolve(new Response(JSON.stringify(body), { status })),
       replyText: (body, status) => resolve(new Response(body, { status })) });
   })));
@@ -73,44 +114,55 @@ describe("recent transcript and live history", () => {
     await reply(0, history([11999, 12000], 12000, 11999));
     expect(tail.phase).toBe("live");
     expect(tail.hasOlder).toBe(true);
-    expect(requests).toHaveLength(2);
-    expect(requests[1]!.url.searchParams.get("after")).toBe("12000");
+    expect(follows).toHaveLength(1);
+    expect(follows[0]!.url.searchParams.get("after")).toBe("12000");
     await act(async () => { tail.loadOlder(); tail.loadOlder(); });
-    expect(requests).toHaveLength(3);
-    expect(requests[2]!.url.searchParams.get("before")).toBe("11999");
-    await reply(1, { events: [message(12001)], nextCursor: { seq: 12001 }, complete: true });
-    expect(requests[3]!.url.searchParams.get("after")).toBe("12001");
-    await reply(2, history([11998], 13000, 11998));
+    expect(requests).toHaveLength(2);
+    expect(requests[1]!.url.searchParams.get("before")).toBe("11999");
+    await update(0, [message(12001)], 12001);
+    await reply(1, history([11998], 13000, 11998));
     expect(tail.transcript.entries.map((entry) => entry.key)).toEqual([
       "message-11998", "message-11999", "message-12000", "message-12001",
     ]);
     expect(tail.historyRevision).toBe(1);
     expect(tail.loadingOlder).toBe(false);
-    await reply(3, { events: [message(12002)], nextCursor: { seq: 12002 }, complete: true });
-    expect(requests[4]!.url.searchParams.get("after")).toBe("12002");
+    await update(0, [message(12002)], 12002);
+    expect(tail.transcript.entries.at(-1)?.key).toBe("message-12002");
   });
 
   it("follows an initially empty session from zero", async () => {
     await act(async () => root.render(<Harness />));
     await reply(0, history([], 0));
     expect(tail.hasOlder).toBe(false);
-    expect(requests[1]!.url.searchParams.get("after")).toBe("0");
-    await reply(1, { events: [message(1)], nextCursor: { seq: 1 }, complete: true });
+    expect(follows[0]!.url.searchParams.get("after")).toBe("0");
+    await update(0, [message(1)], 1);
     expect(tail.transcript.entries[0]!.key).toBe("message-1");
   });
 
-  it("keeps code tool progress contiguous through history and live reads without adding chat entries", async () => {
+  it("reads an event too large for a follow frame by itself", async () => {
+    await act(async () => root.render(<Harness />));
+    await reply(0, history([1], 1));
+    await act(async () => {
+      follows[0]!.open();
+      follows[0]!.send("read", { after: { seq: 1 }, drafts: [] });
+    });
+    expect(requests[1]!.url.searchParams.get("after")).toBe("1");
+    expect(requests[1]!.url.searchParams.get("limit")).toBe("1");
+    await reply(1, { events: [message(2)], complete: true });
+    expect(tail.transcript.entries.map((entry) => entry.key)).toEqual(["message-1", "message-2"]);
+  });
+
+  it("keeps code tool progress contiguous through history and live frames without adding chat entries", async () => {
     await act(async () => root.render(<Harness />));
     await reply(0, { events: [message(1), codeToolProgress(2), message(3)],
       headCursor: { seq: 3 }, complete: true, nextCursor: null });
     expect(tail.phase).toBe("live");
     expect(tail.error).toBeNull();
-    expect(requests[1]!.url.searchParams.get("after")).toBe("3");
+    expect(follows[0]!.url.searchParams.get("after")).toBe("3");
     expect(tail.transcript.entries.map((entry) => entry.key)).toEqual(["message-1", "message-3"]);
 
-    await reply(1, { events: [codeToolProgress(4), message(5)], complete: true });
+    await update(0, [codeToolProgress(4), message(5)], 5);
     expect(tail.error).toBeNull();
-    expect(requests[2]!.url.searchParams.get("after")).toBe("5");
     expect(tail.transcript.entries.map((entry) => entry.key)).toEqual(["message-1", "message-3", "message-5"]);
     expect([...tail.transcript.seenEvents]).toEqual([1, 2, 3, 4, 5]);
   });
@@ -119,64 +171,52 @@ describe("recent transcript and live history", () => {
     vi.useFakeTimers();
     await act(async () => root.render(<Harness />));
     await reply(0, history([10], 10, 10));
-    expect(requests[1]!.url.searchParams.get("waitMs")).toBe("25000");
     if (failure === "network") {
-      await act(async () => requests[1]!.reject(new TypeError("Failed to fetch")));
+      await act(async () => follows[0]!.reject(new TypeError("Failed to fetch")));
     } else {
-      await reply(1, { error: "upstream unavailable" }, 502);
+      await act(async () => follows[0]!.reply({ error: "upstream unavailable" }, 502));
     }
     expect(tail.error).toBeNull();
-    expect(requests).toHaveLength(3);
-    expect(requests[2]!.url.searchParams.get("after")).toBe("10");
-    expect(requests[2]!.url.searchParams.get("waitMs")).toBe("0");
-    expect(requests[2]!.url.searchParams.get("limit")).toBe("1");
-
-    // Even an idle session proves it has reconnected without waiting 25s.
-    await reply(2, { events: [], complete: true });
+    expect(follows).toHaveLength(2);
+    expect(follows[1]!.url.searchParams.get("after")).toBe("10");
+    await update(1, [message(11)], 11);
     expect(tail.error).toBeNull();
-    expect(requests).toHaveLength(4);
-    expect(requests[3]!.url.searchParams.get("waitMs")).toBe("25000");
-    expect(requests[3]!.url.searchParams.get("limit")).toBe("500");
-    await reply(3, { events: [message(11)], complete: true });
-    expect(requests[4]!.url.searchParams.get("after")).toBe("11");
     expect(tail.transcript.entries.map((entry) => entry.key)).toEqual(["message-10", "message-11"]);
   });
 
-  it("reports a failed reconnect, paces retries, and clears the warning on an empty probe", async () => {
+  it("reports a failed reconnect, paces retries, and clears the warning on the next frame", async () => {
     vi.useFakeTimers();
     await act(async () => root.render(<Harness />));
     await reply(0, history([10], 10, 10));
-    await act(async () => requests[1]!.reject(new TypeError("Failed to fetch")));
-    await act(async () => requests[2]!.reject(new TypeError("Failed to fetch")));
+    await act(async () => follows[0]!.reject(new TypeError("Failed to fetch")));
+    await act(async () => follows[1]!.reject(new TypeError("Failed to fetch")));
     expect(tail.error).toBe("Failed to fetch");
     expect(tail.errorIsTransient).toBe(true);
-    expect(requests).toHaveLength(3);
+    expect(follows).toHaveLength(2);
     await act(async () => vi.advanceTimersByTime(2999));
-    expect(requests).toHaveLength(3);
+    expect(follows).toHaveLength(2);
     await act(async () => vi.advanceTimersByTime(1));
-    expect(requests[3]!.url.searchParams.get("after")).toBe("10");
-    expect(requests[3]!.url.searchParams.get("waitMs")).toBe("0");
-    await reply(3, { events: [], complete: true });
+    expect(follows[2]!.url.searchParams.get("after")).toBe("10");
+    await update(2, [], 10);
     expect(tail.error).toBeNull();
-    expect(requests[4]!.url.searchParams.get("waitMs")).toBe("25000");
   });
 
-  it("bounds stalled polls and reconnect probes instead of hanging indefinitely", async () => {
+  it("bounds a stalled connection attempt instead of hanging indefinitely", async () => {
     vi.useFakeTimers();
     await act(async () => root.render(<Harness />));
     await reply(0, history([10], 10, 10));
-    await act(async () => vi.advanceTimersByTime(34_999));
-    expect(requests).toHaveLength(2);
+    await act(async () => vi.advanceTimersByTime(9_999));
+    expect(follows).toHaveLength(1);
     await act(async () => vi.advanceTimersByTime(1));
-    expect(requests[1]!.signal.aborted).toBe(true);
-    expect(requests[2]!.url.searchParams.get("waitMs")).toBe("0");
+    expect(follows[0]!.signal.aborted).toBe(true);
+    expect(follows).toHaveLength(2);
     expect(tail.error).toBeNull();
     await act(async () => vi.advanceTimersByTime(10_000));
-    expect(requests[2]!.signal.aborted).toBe(true);
+    expect(follows[1]!.signal.aborted).toBe(true);
     expect(tail.error).toContain("timed out");
     await act(async () => vi.advanceTimersByTime(3000));
-    expect(requests[3]!.url.searchParams.get("after")).toBe("10");
-    await reply(3, { events: [message(11)], complete: true });
+    expect(follows[2]!.url.searchParams.get("after")).toBe("10");
+    await update(2, [message(11)], 11);
     expect(tail.error).toBeNull();
     expect(tail.transcript.entries).toHaveLength(2);
   });
@@ -185,10 +225,10 @@ describe("recent transcript and live history", () => {
     vi.useFakeTimers();
     await act(async () => root.render(<Harness />));
     await reply(0, history([10], 10, 10));
-    await reply(1, { error: "unauthorized" }, 401);
+    await act(async () => follows[0]!.reply({ error: "unauthorized" }, 401));
     expect(tail.error).toContain("401");
     expect(tail.errorIsTransient).toBe(false);
-    expect(requests).toHaveLength(2);
+    expect(follows).toHaveLength(1);
   });
 
   it("shows the status and text of a failed answer that is not JSON", async () => {
@@ -233,13 +273,13 @@ describe("recent transcript and live history", () => {
     vi.useFakeTimers();
     await act(async () => root.render(<Harness />));
     await reply(0, history([10], 10, 10));
-    await act(async () => requests[1]!.reject(new TypeError("Failed to fetch")));
+    await act(async () => follows[0]!.reject(new TypeError("Failed to fetch")));
     await act(async () => root.render(<Harness id="other" />));
-    expect(requests[2]!.signal.aborted).toBe(true);
+    expect(follows[1]!.signal.aborted).toBe(true);
     expect(vi.getTimerCount()).toBe(0);
     expect(tail.error).toBeNull();
     expect(tail.phase).toBe("loading");
-    await reply(3, history([1], 1));
+    await reply(1, history([1], 1));
     expect(tail.transcript.entries.map((entry) => entry.key)).toEqual(["message-1"]);
   });
 
@@ -248,13 +288,13 @@ describe("recent transcript and live history", () => {
     await act(async () => root.render(<Harness />));
     await reply(0, history([3], 3, 3));
     await act(async () => tail.loadOlder());
-    await reply(2, { error: "offline" }, 503);
+    await reply(1, { error: "offline" }, 503);
     expect(tail.historyError).toContain("503");
     expect(tail.loadingOlder).toBe(true);
-    await reply(1, { events: [message(4)], complete: true });
+    await update(0, [message(4)], 4);
     await act(async () => vi.advanceTimersByTime(3000));
-    expect(requests[4]!.url.searchParams.get("before")).toBe("3");
-    await reply(4, history([1, 2], 4));
+    expect(requests[2]!.url.searchParams.get("before")).toBe("3");
+    await reply(2, history([1, 2], 4));
     expect(tail.historyError).toBeNull();
     expect(tail.hasOlder).toBe(false);
     expect(tail.transcript.entries).toHaveLength(4);
@@ -268,12 +308,12 @@ describe("recent transcript and live history", () => {
     await reply(0, history([10], 10, 10));
     await act(async () => tail.loadOlder());
     await act(async () => root.render(<Harness id="other" />));
+    expect(follows[0]!.signal.aborted).toBe(true);
     expect(requests[1]!.signal.aborted).toBe(true);
-    expect(requests[2]!.signal.aborted).toBe(true);
     expect(tail.transcript.entries).toEqual([]);
-    await reply(2, history([9], 10, 9));
+    await reply(1, history([9], 10, 9));
     expect(tail.transcript.entries).toEqual([]);
-    await reply(3, history([1], 1));
+    await reply(2, history([1], 1));
     expect(tail.transcript.entries.map((entry) => entry.key)).toEqual(["message-1"]);
   });
 
@@ -281,10 +321,10 @@ describe("recent transcript and live history", () => {
     vi.useFakeTimers();
     await act(async () => root.render(<Harness />));
     await reply(0, history([10], 10, 10));
-    await reply(1, { events: [message(12)], nextCursor: { seq: 12 }, headCursor: { seq: 50 } });
+    await update(0, [message(12)], 12);
     expect(tail.error).toContain("not contiguous");
     await act(async () => vi.advanceTimersByTime(3000));
-    expect(requests[2]!.url.searchParams.get("after")).toBe("10");
+    expect(follows[1]!.url.searchParams.get("after")).toBe("10");
     expect(tail.transcript.entries).toHaveLength(1);
   });
 
@@ -299,4 +339,20 @@ describe("recent transcript and live history", () => {
     expect(requests[1]!.url.searchParams.get("direction")).toBe("backward");
     expect(requests[1]!.url.searchParams.has("after")).toBe(false);
   });
+});
+
+it("reconnects to an idle draft and replaces it with one committed message in one frame", async () => {
+  await act(async () => root.render(<Harness />));
+  await reply(0, history([], 0));
+  const row = { runId: "run_1", itemId: "m", generation: "attempt1" };
+  await update(0, [], 0, [{ type: "put", item: { ...row, kind: "assistant", text: "He" } }]);
+  expect(tail.transcript.entries).toMatchObject([{ text: "He" }]);
+  await act(async () => follows[0]!.fail(new TypeError("socket closed")));
+  expect(follows).toHaveLength(2);
+  expect(follows[1]!.url.searchParams.get("after")).toBe("0");
+  // The new connection starts without drafts and sends the whole text again.
+  await update(1, [], 0, [{ type: "put", item: { ...row, kind: "assistant", text: "Hello" } }]);
+  expect(tail.transcript.entries).toMatchObject([{ text: "Hello" }]);
+  await update(1, [message(1)], 1, [{ ...row, type: "remove" }]);
+  expect(tail.transcript.entries).toMatchObject([{ key: "message-1", text: "Message 1" }]);
 });

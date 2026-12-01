@@ -12,6 +12,7 @@ mod cas_sweep;
 pub mod changes;
 mod credentials;
 mod deployment;
+mod drafts;
 mod environment;
 mod environment_registration;
 mod mcp;

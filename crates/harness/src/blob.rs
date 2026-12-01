@@ -77,7 +77,11 @@ impl BlobRef {
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Self {
-        let digest = Sha256::digest(bytes);
+        Self::from_sha256(Sha256::digest(bytes).into())
+    }
+
+    /// Address a stream whose complete SHA-256 digest is already available.
+    pub fn from_sha256(digest: [u8; 32]) -> Self {
         Self(format!("{SHA256_PREFIX}{}", hex::encode(digest)))
     }
 

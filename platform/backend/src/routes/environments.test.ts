@@ -41,6 +41,8 @@ function engineResult(method: string, params: Record<string, unknown>): unknown 
       return { templates: [template(String(params.providerId))] };
     case "environments/list":
       return { environments: [{ environmentId: "env_1" }], nextAfter: "env_1" };
+    case "environments/agents/list":
+      return { agents: [{ agentId: "codex", displayName: "Codex", driver: "acp" }] };
     case "environments/update":
       return { environment: { environmentId: params.environmentId } };
     case "environments/registered/put":
@@ -109,6 +111,13 @@ function request(method: string, path: string, body?: unknown, platformRole?: st
 }
 
 const callsOf = (method: string) => calls.filter((call) => call.method === method);
+
+it("returns the selected environment's live agent catalog", async () => {
+  const response = await request("GET", "/universes/u/environments/devbox/agents");
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({ agents: [{ agentId: "codex", displayName: "Codex", driver: "acp" }] });
+  expect(callsOf("environments/agents/list")[0]?.params).toEqual({ environmentId: "devbox" });
+});
 
 it("lists templates per available provider and drops a provider that fails", async () => {
   failingProviders.add("beta");

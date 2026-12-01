@@ -30,6 +30,18 @@
     animation: transcript-enter var(--content-transition-duration) ease-out;
 }
 
+/* The words a live reply has just written (marked by rehypeStreamWords) fade
+   in at the leading edge; settled text carries no class. The reveal keeps
+   the class on for FADE_MS (lib/sessions/reveal.ts), which must cover this
+   duration. */
+@keyframes stream-word-enter {
+    from { opacity: 0; }
+}
+
+:root[data-motion="full"] .stream-word {
+    animation: stream-word-enter var(--content-transition-duration) ease-out backwards;
+}
+
 /* Status dots (StatusDot): all in CSS. The dot is its tone's text color
    (currentColor); live pulses, fading its fill (not its opacity, which would
    fade its rings too). Its three ring children (.status-dot-ring) send rings

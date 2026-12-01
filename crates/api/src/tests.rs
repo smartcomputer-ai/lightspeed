@@ -46,6 +46,54 @@ fn session_retention_put_requires_an_explicit_nullable_policy() {
 }
 
 #[test]
+fn environment_agent_discovery_requires_resource_use_and_returns_public_descriptors() {
+    assert_eq!(
+        method_access(METHOD_ENVIRONMENTS_AGENTS_LIST),
+        Some(MethodAccess::Universe(UniverseAction::UseResource)),
+    );
+    let response = EnvironmentAgentListResponse {
+        agents: vec![EnvironmentAgentView {
+            agent_id: "codex".into(),
+            display_name: "Codex".into(),
+            driver: "acp".into(),
+        }],
+        mcp_servers: vec![EnvironmentMcpServerView {
+            name: "browser".into(),
+            display_name: "Browser".into(),
+        }],
+    };
+    assert_eq!(
+        serde_json::to_value(response).unwrap(),
+        json!({
+            "agents": [{"agentId": "codex", "displayName": "Codex", "driver": "acp"}],
+            "mcpServers": [{"name": "browser", "displayName": "Browser"}],
+        }),
+    );
+    let without: EnvironmentAgentListResponse =
+        serde_json::from_value(json!({"agents": []})).unwrap();
+    assert!(without.mcp_servers.is_empty());
+}
+
+#[test]
+fn external_start_selects_an_advertised_agent_and_keeps_launch_commands_local() {
+    let selection =
+        json!({"type":"external","environmentId":"devbox","agentId":"codex","cwd":"/work"});
+    let params: SessionStartParams = serde_json::from_value(json!({"engine":selection})).unwrap();
+    assert_eq!(
+        serde_json::to_value(params.engine.unwrap()).unwrap(),
+        selection
+    );
+    let old: SessionStartParams = serde_json::from_value(json!({})).unwrap();
+    assert!(old.engine.is_none());
+    assert!(serde_json::to_value(old).unwrap().get("engine").is_none());
+    for key in ["argv", "env", "driver"] {
+        let mut requested = selection.clone();
+        requested[key] = json!("override");
+        assert!(serde_json::from_value::<SessionStartParams>(json!({"engine":requested})).is_err());
+    }
+}
+
+#[test]
 fn session_start_retention_distinguishes_inherit_clear_and_override() {
     let decode = |value| {
         serde_json::from_value::<SessionStartParams>(value)
@@ -807,6 +855,7 @@ fn provider_context_entry_serializes_mcp_display() {
             arguments: Some(r#"{"data":"simba"}"#.to_owned()),
             output: Some("Echoing your input: simba".to_owned()),
             error: None,
+            duration_ms: None,
         }),
         citations: Vec::new(),
         source: None,
@@ -884,7 +933,7 @@ fn run_view_can_expose_tool_batches() {
             }],
         }],
         usage: None,
-        pending_approvals: Vec::new(),
+        pending_interactions: Vec::new(),
         failure: None,
         earlier_events_omitted: false,
     };
@@ -987,6 +1036,32 @@ fn session_execution_failure_serializes_camel_case_and_is_omitted_when_absent() 
 }
 
 #[test]
+fn session_view_exposes_the_external_launch_when_known() {
+    let session = test_session("session_1".to_owned(), SessionLifecycleStatus::Open);
+    let core = serde_json::to_value(&session).unwrap();
+    assert!(core.get("externalAgentId").is_none());
+    assert!(core.get("externalCwd").is_none());
+    assert_eq!(
+        serde_json::from_value::<SessionView>(core).unwrap(),
+        session
+    );
+
+    let external = SessionView {
+        engine: SessionEngine::External,
+        external_agent_id: Some("codex".to_owned()),
+        external_cwd: Some("/work".to_owned()),
+        ..session
+    };
+    let value = serde_json::to_value(&external).unwrap();
+    assert_eq!(value["externalAgentId"], "codex");
+    assert_eq!(value["externalCwd"], "/work");
+    assert_eq!(
+        serde_json::from_value::<SessionView>(value).unwrap(),
+        external
+    );
+}
+
+#[test]
 fn run_lifecycle_statuses_keep_cancelling_distinct() {
     assert_eq!(
         serde_json::to_value(RunStatus::Cancelling).expect("serialize status"),
@@ -1040,6 +1115,10 @@ fn session_id_reserves_slash_as_the_workflow_id_separator() {
 fn test_session(id: SessionId, lifecycle_status: SessionLifecycleStatus) -> SessionView {
     let retention = test_session_retention(&id);
     SessionView {
+        engine: SessionEngine::Core,
+        external_agent_id: None,
+        external_cwd: None,
+        supports_steering: true,
         execution_failure: None,
         access: test_access_summary(),
         activity: SessionActivity::Idle,
@@ -1050,6 +1129,7 @@ fn test_session(id: SessionId, lifecycle_status: SessionLifecycleStatus) -> Sess
         closed_at_ms: None,
         retention,
         active_run: None,
+        pending_interactions: Vec::new(),
         lifecycle_controlled: false,
         config_revision: 0,
         config: None,
@@ -1234,4 +1314,47 @@ fn gone_error_carries_the_permanent_universe_record() {
     assert_eq!(value["deletedUniverse"]["handle"], "old");
     let decoded: AgentApiError = serde_json::from_value(value).unwrap();
     assert_eq!(decoded.deleted_universe.as_deref(), Some(&record));
+}
+
+#[test]
+fn external_session_content_and_supervision_use_the_shared_wire_shapes() {
+    let entries: Vec<ContextEntryView> = serde_json::from_value(json!([{
+        "id": "ls-1-4-call",
+        "kind": {"type": "toolCall", "callId": "ls-1-4-call", "name": "Run tests"},
+        "content": {"blobRef": "sha256:args", "mime": "text/plain", "providerKind": null},
+        "source": {"type": "externalAgent", "runId": "run_2"},
+        "display": {
+            "summary": {"group": "execute", "verb": "Run", "target": "cargo test"},
+            "toolName": "Run tests", "status": "running"
+        }
+    }]))
+    .unwrap();
+    let committed = serde_json::to_value(SessionEventKindView::ExternalEntriesCommitted {
+        entries: entries.clone(),
+    })
+    .unwrap();
+    assert_eq!(committed["type"], "externalEntriesCommitted");
+    assert_eq!(committed["entries"][0]["source"]["type"], "externalAgent");
+    assert!(
+        committed["entries"][0]["display"]
+            .get("durationMs")
+            .is_none()
+    );
+
+    let lost = serde_json::to_value(SessionEventKindView::ExternalAgentDiagnostic {
+        instance_id: "ls-1".into(),
+        diagnostic: ExternalAgentDiagnosticView::InstanceLost {
+            reason: "exited".into(),
+        },
+    })
+    .unwrap();
+    assert_eq!(
+        lost,
+        json!({"type": "externalAgentDiagnostic", "instanceId": "ls-1",
+               "diagnostic": {"type": "instanceLost", "reason": "exited"}})
+    );
+    assert_eq!(
+        serde_json::to_value(RunFailureKindView::ConversationLost).unwrap(),
+        "conversationLost"
+    );
 }

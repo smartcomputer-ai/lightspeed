@@ -174,6 +174,8 @@ export interface IconSet {
   CancelledIcon: IconComponent;
   WaitingIcon: IconComponent;
   ApprovalIcon: IconComponent;
+  /** A question an agent asked, waiting for an answer. */
+  QuestionIcon: IconComponent;
   LockedIcon: IconComponent;
 
   // Files and media.
