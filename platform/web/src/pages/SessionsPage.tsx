@@ -15,10 +15,11 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { Navigate, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { AddIcon, BotIcon, ConfigureIcon, DeleteIcon, FilterIcon, LoadingIcon, QuestionIcon, RemoveIcon, SelectModeIcon, SessionCloseIcon, SessionIcon } from "@/icons";
 import {
   api,
+  ApiError,
   botLabel,
   type BotListResponse,
   type InlineProfile,
@@ -152,6 +153,7 @@ import {
   searchParamsWithMetadataFilter,
 } from "@/lib/sessions/list-preferences";
 import { SETTINGS, settings, useSetting } from "@/lib/settings";
+import { forgetOpened, rememberOpened, reopensLastOpened } from "@/lib/last-opened";
 import { DetailHeader } from "@/components/detail-header";
 import { useDocumentTitle } from "@/lib/document-title";
 import {
@@ -193,8 +195,13 @@ export function SessionsPage() {
   const { universe, handle, isLoading } = useActiveUniverse();
   const { sessionId } = useParams<{ sessionId: string }>();
   const location = useLocation();
+  const navigate = useNavigate();
   const canCreate = useActionPermissions(universe?.id).can("createSession");
   const [, setCreateOpen] = useCreateParam("session");
+  const universeId = universe?.role ? universe.id : undefined;
+  useEffect(() => {
+    if (universeId && sessionId) rememberOpened(SETTINGS.lastSession(universeId), sessionId);
+  }, [universeId, sessionId]);
 
   if (isLoading) {
     return <LoadingNote />;
@@ -206,6 +213,13 @@ export function SessionsPage() {
       </div>
     );
   }
+  // The session open last reopens, even when closed or filtered out of the
+  // list; the list's filters stay in the address.
+  const lastSession = sessionId ? null : settings.get(SETTINGS.lastSession(universe.id));
+  if (lastSession && reopensLastOpened()) {
+    return <Navigate replace to={`/u/${handle}/sessions/${lastSession}${location.search}`} />;
+  }
+  const backTo = `/u/${handle}/sessions${location.search}`;
 
   return (
     <div className="flex min-h-0 min-w-0 max-w-full flex-1">
@@ -220,8 +234,12 @@ export function SessionsPage() {
             universeId={universe.id}
             handle={handle!}
             sessionId={sessionId}
-            backTo={`/u/${handle}/sessions${location.search}`}
+            backTo={backTo}
             sessionHref={(target) => `/u/${handle}/sessions/${target}${location.search}`}
+            onGone={() => {
+              forgetOpened(SETTINGS.lastSession(universe.id), sessionId);
+              navigate(backTo, { replace: true });
+            }}
           />
         ) : (
           <DetailPrompt
@@ -1483,6 +1501,7 @@ export function SessionDetail({
   embedded = false,
   embeddedHeader,
   sessionHref,
+  onGone,
 }: {
   universeId: string;
   handle: string;
@@ -1503,6 +1522,12 @@ export function SessionDetail({
   embeddedHeader?: { title: ReactNode; actions?: ReactNode };
   /** Where lineage links go; defaults to the Sessions page. */
   sessionHref?: (sessionId: string) => string;
+  /**
+   * The session no longer exists: deleted here, or not found when read.
+   * Without it, deleting goes back to `backTo` and a missing session shows
+   * its read error.
+   */
+  onGone?: () => void;
 }) {
   const dictation = useDictationAvailability(universeId);
   const queryClient = useQueryClient();
@@ -1516,6 +1541,10 @@ export function SessionDetail({
       ),
     refetchInterval: (query) => sessionMayBeRunning(query.state.data) ? SESSION_LIVENESS_REFRESH_MS : false,
   });
+  const notFound = session.error instanceof ApiError && session.error.status === 404;
+  useEffect(() => {
+    if (notFound) onGone?.();
+  }, [notFound, onGone]);
   const tail = useSessionTail(universeId, sessionId);
   const title = session.data?.displayName ?? sessionId.slice(0, 24);
   // Embedded, the surrounding page names what is open.
@@ -2158,7 +2187,8 @@ export function SessionDetail({
           }
         : current,
     );
-    navigate(backTo);
+    if (onGone) onGone();
+    else navigate(backTo);
     await queryClient.invalidateQueries({ queryKey: ["sessions", universeId] });
   };
 

@@ -94,6 +94,16 @@ const environmentAgentInventory = z.object({
   mcpServers: z.array(z.object({ name: z.string(), displayName: z.string() })).default([]),
 });
 
+/// The id of the item open last in one of a universe's lists, which the list
+/// reopens when it opens bare on a wide screen. Null: nothing remembered.
+const lastOpened = (key: string) => ({
+  key,
+  format: "text" as const,
+  defaultValue: null as string | null,
+  parse: (stored: unknown) => (typeof stored === "string" && stored ? stored : undefined),
+  isEmpty: (id: string | null) => !id,
+});
+
 /// Drafts and the choices kept beside them, for sessions since deleted too:
 /// dropped after a month without use.
 export const DRAFT_PREFIX = "lightspeed:sessions:draft:";
@@ -173,6 +183,12 @@ export const SETTINGS = {
     parse: (stored) => (typeof stored === "string" && stored ? stored : undefined),
     isEmpty: (handle) => !handle,
   }),
+  /// The session opened last in a universe.
+  lastSession: defineSettingFamily("lastSession", (universeId: string) =>
+    lastOpened(`lightspeed:sessions:last:${universeId}`)),
+  /// The bot opened last in a universe.
+  lastBot: defineSettingFamily("lastBot", (universeId: string) =>
+    lastOpened(`lightspeed:bots:last:${universeId}`)),
   /// The welcome dialog was turned off ("Don't show anymore").
   welcomeDismissed: defineSetting<boolean>("welcomeDismissed", {
     key: "lightspeed:welcome-dismissed",
