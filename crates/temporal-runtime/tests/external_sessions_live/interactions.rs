@@ -74,9 +74,9 @@ async fn an_answer_reaches_a_restored_conversation_after_controller_restart() ->
             })
             .await?;
         ensure!(restarted.restarted);
-        ensure!(ctx.daemon.idle_report().await.running_agent_count == 0);
+        ensure!(ctx.daemon.idle_report().await.running_server_count == 0);
         let open = read_session_view(api, id).await?.pending_interactions;
-        assert_eq!(open, [question.clone()]);
+        assert_eq!(open, std::slice::from_ref(question));
 
         let result = answer_project_name(ctx, question, "Orchid").await?;
         ensure!(

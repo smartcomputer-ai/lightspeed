@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, sync::Mutex};
 
 use async_trait::async_trait;
-use harness::{RemoteMcpToolSpec, ResolvedToolTarget, ToolId, ToolName};
+use harness::{RemoteMcpToolSpec, ResolvedToolTarget, SessionId, ToolId, ToolName};
 use serde_json::Value;
 
 use crate::{LlmAdapterError, LlmAdapterResult};
@@ -76,6 +76,18 @@ pub trait McpInventoryResolver: Send + Sync {
         })
     }
 
+    /// [`Self::list_tools_with_status`] on behalf of one session. The MCP
+    /// servers of an environment keep one process per session, so their
+    /// tools are listed from the asking session's process. A catalog
+    /// server's tools are the same for every session.
+    async fn list_session_tools(
+        &self,
+        _session: &SessionId,
+        spec: &RemoteMcpToolSpec,
+    ) -> Result<McpListing, McpInventoryError> {
+        self.list_tools_with_status(spec).await
+    }
+
     /// The URL a provider should connect to, or `None` when the server's record
     /// is gone, switched off or no longer provider-hosted.
     async fn server_url(&self, server_id: &str) -> Result<Option<String>, McpInventoryError>;
@@ -104,6 +116,8 @@ impl McpListing {
 /// after their credential is resolved; the value stays bound to that URL for this request.
 pub(crate) struct RequestMcp<'a> {
     inventory: &'a dyn McpInventoryResolver,
+    /// The session the request is built for, when the caller knows it.
+    session: Option<&'a SessionId>,
     secrets: Option<&'a dyn crate::SecretResolver>,
     tokens: Mutex<BTreeMap<(String, String), Option<crate::ResolvedSecretValue>>>,
     warnings: Mutex<BTreeMap<String, String>>,
@@ -116,10 +130,16 @@ impl<'a> RequestMcp<'a> {
     ) -> Self {
         Self {
             inventory,
+            session: None,
             secrets,
             tokens: Mutex::default(),
             warnings: Mutex::default(),
         }
+    }
+
+    pub fn for_session(mut self, session: &'a SessionId) -> Self {
+        self.session = Some(session);
+        self
     }
 
     pub fn token(
@@ -230,14 +250,14 @@ impl McpInventoryResolver for RequestMcp<'_> {
         &self,
         spec: &RemoteMcpToolSpec,
     ) -> Result<Vec<RuntimeMcpTool>, McpInventoryError> {
-        let listing = self
-            .inventory
-            .list_tools_with_status(spec)
-            .await
-            .unwrap_or_else(|_| McpListing {
-                tools: Vec::new(),
-                warning: Some("tools/list failed"),
-            });
+        let listing = match self.session {
+            Some(session) => self.inventory.list_session_tools(session, spec).await,
+            None => self.inventory.list_tools_with_status(spec).await,
+        }
+        .unwrap_or_else(|_| McpListing {
+            tools: Vec::new(),
+            warning: Some("tools/list failed"),
+        });
         if let Some(reason) = listing.notice() {
             self.warnings
                 .lock()
@@ -418,6 +438,7 @@ mod tests {
 
     fn spec(server: &str) -> RemoteMcpToolSpec {
         RemoteMcpToolSpec {
+            environment: None,
             server_id: server.to_owned(),
             record_revision: 1,
             server_label: server.to_owned(),
@@ -480,6 +501,58 @@ mod tests {
                 alias
             );
         }
+    }
+
+    /// Lists a session's tools apart from the tools every session shares.
+    struct SessionInventory;
+
+    #[async_trait]
+    impl McpInventoryResolver for SessionInventory {
+        async fn list_tools(
+            &self,
+            _: &RemoteMcpToolSpec,
+        ) -> Result<Vec<RuntimeMcpTool>, McpInventoryError> {
+            Ok(vec![tool("shared")])
+        }
+
+        async fn list_session_tools(
+            &self,
+            session: &SessionId,
+            _: &RemoteMcpToolSpec,
+        ) -> Result<McpListing, McpInventoryError> {
+            Ok(McpListing {
+                tools: vec![tool(&format!("{session}__open"))],
+                warning: None,
+            })
+        }
+
+        async fn server_url(&self, _: &str) -> Result<Option<String>, McpInventoryError> {
+            Ok(None)
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_request_lists_tools_on_behalf_of_its_session() {
+        let names = |tools: Vec<(String, RuntimeMcpTool)>| {
+            tools
+                .into_iter()
+                .map(|(_, tool)| tool.remote_name)
+                .collect::<Vec<_>>()
+        };
+        let server = ToolName::new("mcp_environment");
+        let session = SessionId::new("session-a");
+        let request = RequestMcp::new(&SessionInventory, None).for_session(&session);
+        let listed = injected_runtime_tools(&request, &spec("environment"), &server, &mut 0)
+            .await
+            .expect("inventory");
+        assert_eq!(names(listed), ["session-a__open"]);
+
+        // A caller that knows no session gets the tools every session shares.
+        let request = RequestMcp::new(&SessionInventory, None);
+        let listed = injected_runtime_tools(&request, &spec("environment"), &server, &mut 0)
+            .await
+            .expect("inventory");
+        assert_eq!(names(listed), ["shared"]);
     }
 
     #[tokio::test(flavor = "current_thread")]

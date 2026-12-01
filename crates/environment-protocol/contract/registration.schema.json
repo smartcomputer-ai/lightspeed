@@ -123,8 +123,8 @@
           "type": "string"
         },
         {
-          "const": "agent",
-          "description": "The `agent` family of supervised, journaled processes.",
+          "const": "server",
+          "description": "The `server` family of supervised, journaled processes.",
           "type": "string"
         },
         {
@@ -728,8 +728,8 @@
       "description": "Why a handle, path or identity was not found.",
       "oneOf": [
         {
-          "const": "unknownAgent",
-          "description": "No launch definition on this environment has the requested `agentId`.",
+          "const": "unknownServer",
+          "description": "No launch definition on this environment has the requested `driver`\nand `name`.",
           "type": "string"
         },
         {
@@ -880,13 +880,13 @@
           "type": "string"
         },
         {
-          "const": "agentInstanceIdInUse",
-          "description": "An `agent/start` with different input already reserved this `instanceId`.",
+          "const": "serverInstanceIdInUse",
+          "description": "An `server/start` with different input already reserved this `instanceId`.",
           "type": "string"
         },
         {
           "const": "operationIdInUse",
-          "description": "A transfer or agent send already reserved this `operationId` for different input.",
+          "description": "A transfer or server send already reserved this `operationId` for different input.",
           "type": "string"
         },
         {

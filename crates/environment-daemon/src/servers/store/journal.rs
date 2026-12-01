@@ -1,25 +1,27 @@
-//! Indexed sequence reads and incremental reclamation of acknowledged lines.
+//! Indexed sequence reads and incremental reclamation of released lines: by
+//! acknowledgement, or by age for a timed-release journal.
 use environment_protocol::{
     bytes::ByteChunk,
-    data::agent::{
-        AgentGapReason, AgentJournalEntry, AgentLimits, AgentMessage, AgentStderrTail,
-        ReadAgentParams, ReadAgentResponse,
+    data::server::{
+        ReadServerParams, ReadServerResponse, ServerGapReason, ServerJournalEntry, ServerLimits,
+        ServerMessage, ServerStderrTail,
     },
     error::ProtocolError,
-    ids::AgentInstanceId,
+    ids::ServerInstanceId,
     limits::{MAX_MESSAGE_BYTES, MAX_RESULT_BYTES},
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 
-use super::{AgentStore, StoreError, is_live, missing_instance, unknown_instance};
+use super::{ServerStore, StoreError, is_live, missing_instance, now_ms, unknown_instance};
 
-impl AgentStore {
+impl ServerStore {
     /// False leaves the journal unchanged. The reader holds the complete frame
-    /// and waits for an acknowledgement to free capacity.
-    pub(in crate::agents) async fn append(
+    /// and waits for an acknowledgement, or for time under timed release, to
+    /// free capacity.
+    pub(in crate::servers) async fn append(
         &self,
-        id: &AgentInstanceId,
-        message: AgentMessage,
+        id: &ServerInstanceId,
+        message: ServerMessage,
         received_ms: u64,
     ) -> Result<bool, ProtocolError> {
         let id = id.clone();
@@ -33,9 +35,11 @@ impl AgentStore {
                 )
                 .into());
             }
+            let written_ms = now_ms();
+            release_expired(tx, id.as_str(), written_ms, limits)?;
             let (live, head, backlog): (bool, i64, u64) = tx
                 .query_row(
-                    "SELECT live, head, backlog FROM agent_instances WHERE id = ?1",
+                    "SELECT live, head, backlog FROM server_instances WHERE id = ?1",
                     [id.as_str()],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
@@ -52,11 +56,12 @@ impl AgentStore {
                 .checked_add(1)
                 .ok_or(StoreError::Invalid("stdout sequence overflow"))?;
             tx.execute(
-                "INSERT INTO agent_messages(id,seq,body,received_ms) VALUES(?1,?2,?3,?4)",
-                params![id.as_str(), seq, body, received_ms],
+                "INSERT INTO server_messages(id,seq,body,received_ms,written_ms)
+                 VALUES(?1,?2,?3,?4,?5)",
+                params![id.as_str(), seq, body, received_ms, written_ms],
             )?;
             tx.execute(
-                "UPDATE agent_instances SET head=?2, backlog=backlog+?3 WHERE id=?1",
+                "UPDATE server_instances SET head=?2, backlog=backlog+?3 WHERE id=?1",
                 params![id.as_str(), seq, cost],
             )?;
             Ok(true)
@@ -64,9 +69,9 @@ impl AgentStore {
         .await
     }
 
-    pub(in crate::agents) async fn append_stderr(
+    pub(in crate::servers) async fn append_stderr(
         &self,
-        id: &AgentInstanceId,
+        id: &ServerInstanceId,
         data: Vec<u8>,
     ) -> Result<(), ProtocolError> {
         if data.is_empty() {
@@ -76,7 +81,7 @@ impl AgentStore {
         self.transaction(move |tx, limits| {
             let (live, previous_end): (bool, u64) = tx
                 .query_row(
-                    "SELECT live,stderr_end FROM agent_instances WHERE id=?1",
+                    "SELECT live,stderr_end FROM server_instances WHERE id=?1",
                     [id.as_str()],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
@@ -91,16 +96,16 @@ impl AgentStore {
             let keep = (data.len() as u64).min(limits.max_stderr_bytes) as usize;
             if keep != 0 {
                 tx.execute(
-                    "INSERT INTO agent_diagnostics(id,end_offset,body) VALUES(?1,?2,?3)",
+                    "INSERT INTO server_diagnostics(id,end_offset,body) VALUES(?1,?2,?3)",
                     params![id.as_str(), end, &data[data.len() - keep..]],
                 )?;
             }
             tx.execute(
-                "UPDATE agent_instances SET stderr_end=?2 WHERE id=?1",
+                "UPDATE server_instances SET stderr_end=?2 WHERE id=?1",
                 params![id.as_str(), end],
             )?;
             tx.execute(
-                "DELETE FROM agent_diagnostics WHERE id=?1 AND end_offset<=?2",
+                "DELETE FROM server_diagnostics WHERE id=?1 AND end_offset<=?2",
                 params![id.as_str(), end.saturating_sub(limits.max_stderr_bytes)],
             )?;
             Ok(())
@@ -108,10 +113,10 @@ impl AgentStore {
         .await
     }
 
-    pub(in crate::agents) async fn read(
+    pub(in crate::servers) async fn read(
         &self,
-        request: &ReadAgentParams,
-    ) -> Result<ReadAgentResponse, ProtocolError> {
+        request: &ReadServerParams,
+    ) -> Result<ReadServerResponse, ProtocolError> {
         let request = request.clone();
         self.transaction(move |tx, limits| {
             if request.max_entries == 0 {
@@ -138,6 +143,7 @@ impl AgentStore {
                 .into());
             }
             let id = request.instance_id.as_str();
+            let timed = release_expired(tx, id, now_ms(), limits)?;
             let Some((state, head, mut acknowledged, stderr_end, drained)): Option<(
                 String,
                 u64,
@@ -146,7 +152,7 @@ impl AgentStore {
                 bool,
             )> = tx
                 .query_row(
-                    "SELECT state,head,ack,stderr_end,drained FROM agent_instances WHERE id=?1",
+                    "SELECT state,head,ack,stderr_end,drained FROM server_instances WHERE id=?1",
                     [id],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
@@ -154,6 +160,13 @@ impl AgentStore {
             else {
                 return Err(missing_instance(tx, &request.instance_id));
             };
+            if timed && request.ack.is_some() {
+                return Err(ProtocolError::invalid_field(
+                    "ack",
+                    "a timed-release journal accepts no acknowledgement",
+                )
+                .into());
+            }
             if request.after > head {
                 return Err(
                     ProtocolError::invalid_field("after", "after exceeds journal end").into(),
@@ -164,18 +177,7 @@ impl AgentStore {
                     return Err(ProtocolError::invalid_field("ack", "ack exceeds after").into());
                 }
                 if ack > acknowledged {
-                    tx.execute(
-                        "UPDATE agent_instances SET ack = ?2, backlog = CASE WHEN ?2 = head THEN 0
-                         ELSE backlog - (
-                             SELECT COALESCE(SUM(length(body) + 1), 0)
-                             FROM agent_messages WHERE id = ?1 AND seq <= ?2
-                         ) END WHERE id = ?1",
-                        params![id, ack],
-                    )?;
-                    tx.execute(
-                        "DELETE FROM agent_messages WHERE id=?1 AND seq<=?2",
-                        params![id, ack],
-                    )?;
+                    release_through(tx, id, ack)?;
                     acknowledged = ack;
                 }
             }
@@ -184,7 +186,7 @@ impl AgentStore {
             } else {
                 None
             };
-            let mut page = ReadAgentResponse {
+            let mut page = ReadServerResponse {
                 state: serde_json::from_str(&state)?,
                 entries: Vec::new(),
                 next: request.after,
@@ -192,13 +194,18 @@ impl AgentStore {
                 stderr,
             };
             if page.next < acknowledged {
-                push_gap(&mut page, acknowledged, AgentGapReason::Acknowledged);
+                let reason = if timed {
+                    ServerGapReason::Expired
+                } else {
+                    ServerGapReason::Acknowledged
+                };
+                push_gap(&mut page, acknowledged, reason);
             }
             fill_page(tx, &request, limits, &mut page)?;
             // A settled journal read through its end may expire after the
             // record retention, even if the final page is never acknowledged.
             if !drained && !is_live(&page.state) && page.next == page.end {
-                tx.execute("UPDATE agent_instances SET drained=1 WHERE id=?1", [id])?;
+                tx.execute("UPDATE server_instances SET drained=1 WHERE id=?1", [id])?;
             }
             Ok(page)
         })
@@ -206,15 +213,64 @@ impl AgentStore {
     }
 }
 
+/// Release every entry through `through` and return its bytes to the backlog.
+fn release_through(tx: &Transaction<'_>, id: &str, through: u64) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE server_instances SET ack = ?2, backlog = CASE WHEN ?2 = head THEN 0
+         ELSE backlog - (
+             SELECT COALESCE(SUM(length(body) + 1), 0)
+             FROM server_messages WHERE id = ?1 AND seq <= ?2
+         ) END WHERE id = ?1",
+        params![id, through],
+    )?;
+    tx.execute(
+        "DELETE FROM server_messages WHERE id=?1 AND seq<=?2",
+        params![id, through],
+    )?;
+    Ok(())
+}
+
+/// Under timed release, release the entries written before the retention
+/// window. Returns whether the journal is timed; false for an unknown id.
+fn release_expired(
+    tx: &Transaction<'_>,
+    id: &str,
+    now_ms: i64,
+    limits: &ServerLimits,
+) -> Result<bool, StoreError> {
+    let timed: Option<bool> = tx
+        .query_row(
+            "SELECT timed FROM server_instances WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if timed != Some(true) {
+        return Ok(false);
+    }
+    let before =
+        now_ms.saturating_sub(i64::try_from(limits.timed_retention_ms).unwrap_or(i64::MAX));
+    // Sequences follow write order, so the newest expired entry bounds them all.
+    let through: Option<u64> = tx.query_row(
+        "SELECT MAX(seq) FROM server_messages WHERE id = ?1 AND written_ms <= ?2",
+        params![id, before],
+        |row| row.get(0),
+    )?;
+    if let Some(through) = through {
+        release_through(tx, id, through)?;
+    }
+    Ok(true)
+}
+
 fn read_stderr(
     tx: &Transaction<'_>,
     id: &str,
     end: u64,
     wanted: u64,
-) -> Result<AgentStderrTail, StoreError> {
+) -> Result<ServerStderrTail, StoreError> {
     let start = end.saturating_sub(wanted);
     let mut bytes = Vec::new();
-    let mut stmt = tx.prepare("SELECT end_offset, body FROM agent_diagnostics WHERE id=?1 AND end_offset>?2 ORDER BY end_offset")?;
+    let mut stmt = tx.prepare("SELECT end_offset, body FROM server_diagnostics WHERE id=?1 AND end_offset>?2 ORDER BY end_offset")?;
     let mut rows = stmt.query(params![id, start])?;
     while let Some(row) = rows.next()? {
         let chunk_end: u64 = row.get(0)?;
@@ -234,14 +290,14 @@ fn read_stderr(
     if bytes.len() as u64 != end - start {
         return Err(StoreError::Invalid("incomplete diagnostic tail"));
     }
-    Ok(AgentStderrTail {
+    Ok(ServerStderrTail {
         end,
         data: ByteChunk::from(bytes),
     })
 }
 
-fn push_gap(page: &mut ReadAgentResponse, through: u64, reason: AgentGapReason) {
-    page.entries.push(AgentJournalEntry::Gap {
+fn push_gap(page: &mut ReadServerResponse, through: u64, reason: ServerGapReason) {
+    page.entries.push(ServerJournalEntry::Gap {
         from: page.next + 1,
         through,
         reason,
@@ -251,16 +307,16 @@ fn push_gap(page: &mut ReadAgentResponse, through: u64, reason: AgentGapReason) 
 
 fn fill_page(
     tx: &Transaction<'_>,
-    request: &ReadAgentParams,
-    limits: &AgentLimits,
-    page: &mut ReadAgentResponse,
+    request: &ReadServerParams,
+    limits: &ServerLimits,
+    page: &mut ReadServerResponse,
 ) -> Result<(), StoreError> {
     let max_entries = request.max_entries as usize;
     if page.entries.len() == max_entries || page.next == page.end {
         return Ok(());
     }
     let mut stmt = tx.prepare(
-        "SELECT seq,body,received_ms FROM agent_messages WHERE id=?1 AND seq>?2 ORDER BY seq LIMIT ?3",
+        "SELECT seq,body,received_ms FROM server_messages WHERE id=?1 AND seq>?2 ORDER BY seq LIMIT ?3",
     )?;
     let mut rows = stmt.query(params![
         request.instance_id.as_str(),
@@ -280,7 +336,7 @@ fn fill_page(
         max_entries.min(((MAX_MESSAGE_BYTES - MAX_RESULT_BYTES - 16 * 1024) / 128) as usize);
     while page.entries.len() < max_entries && page.next < page.end {
         let Some(row) = rows.next()? else {
-            push_gap(page, page.end, AgentGapReason::Lost);
+            push_gap(page, page.end, ServerGapReason::Lost);
             break;
         };
         let seq: u64 = row.get(0)?;
@@ -288,7 +344,7 @@ fn fill_page(
             return Err(StoreError::Invalid("journal row beyond committed head"));
         }
         if seq != page.next + 1 {
-            push_gap(page, seq - 1, AgentGapReason::Lost);
+            push_gap(page, seq - 1, ServerGapReason::Lost);
             if page.entries.len() == max_entries {
                 break;
             }
@@ -307,9 +363,9 @@ fn fill_page(
             }
             break;
         }
-        let message = AgentMessage::new(ByteChunk::from(data))
+        let message = ServerMessage::new(ByteChunk::from(data))
             .map_err(|_| StoreError::Invalid("embedded LF in stored line"))?;
-        page.entries.push(AgentJournalEntry::Message {
+        page.entries.push(ServerJournalEntry::Message {
             seq,
             data: message,
             received_ms: row.get(2)?,

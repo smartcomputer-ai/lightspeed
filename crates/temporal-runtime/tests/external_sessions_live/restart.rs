@@ -29,7 +29,7 @@ async fn restart_interrupts_the_run_and_loads_the_conversation_in_a_fresh_proces
             interrupted.failure
         );
         ensure!(
-            ctx.daemon.idle_report().await.running_agent_count == 0,
+            ctx.daemon.idle_report().await.running_server_count == 0,
             "the recorded process kept running after the restart"
         );
         let events = history(api, &ctx.id).await?;
@@ -197,7 +197,7 @@ async fn force_close_without_a_controller_cancels_the_run_and_releases_waiters()
         wait_until(
             "the force close to stop the recorded process",
             Duration::from_secs(15),
-            async || Ok(ctx.daemon.idle_report().await.running_agent_count == 0),
+            async || Ok(ctx.daemon.idle_report().await.running_server_count == 0),
         )
         .await?;
         api.delete_session(api::SessionDeleteParams {
@@ -257,7 +257,7 @@ async fn an_idle_restorable_process_is_not_polled_and_retires_after_its_grace() 
                 "the idle process retired after only {:?}",
                 idle_from.elapsed()
             );
-            ensure!(ctx.daemon.idle_report().await.running_agent_count == 0);
+            ensure!(ctx.daemon.idle_report().await.running_server_count == 0);
 
             // Between the retirement timer's start and its firing the controller
             // ran no activity: no journal pump polled the idle process.
@@ -364,7 +364,7 @@ async fn hold_then_terminate(ctx: &TrialContext) -> anyhow::Result<api::RunSumma
         )
         .await?;
     ensure!(
-        ctx.daemon.idle_report().await.running_agent_count == 1,
+        ctx.daemon.idle_report().await.running_server_count == 1,
         "terminating the controller must leave its process to the restart"
     );
     Ok(run)
@@ -400,7 +400,7 @@ async fn expect_conversation_lost(ctx: &TrialContext, run_id: &str) -> anyhow::R
         })
         .count();
     ensure!(losses == 1, "expected one recorded loss, got {losses}");
-    ensure!(ctx.daemon.idle_report().await.running_agent_count == 0);
+    ensure!(ctx.daemon.idle_report().await.running_server_count == 0);
     Ok(())
 }
 

@@ -376,6 +376,42 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           ],
           "type": "object"
         },
+        "EnvironmentMcpConfig": {
+          "additionalProperties": {
+            "not": {}
+          },
+          "description": "How a session uses the MCP servers its active environment advertises:\nthe stdio servers an operator installed on the machine. They are not in\nthe universe catalog, so exposure and approval are set here for all of\nthem.\n\nLightspeed always runs these servers on the environment and calls them\nitself, so they work with every model provider. A server's process is\nshared by the session's calls and keeps its state, such as an open browser\npage, until it has been unused for a while. The next call then starts a\nnew process and tells the model that the earlier state is gone.\n\nThe servers belong to the active environment and need `exec` access to it.\nTheir tools are named `<server>__<tool>`.",
+          "properties": {
+            "approval": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/RemoteMcpApprovalPolicy"
+                }
+              ],
+              "default": "never"
+            },
+            "exposure": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/RemoteMcpExposure"
+                }
+              ],
+              "default": "search",
+              "description": "`search`, the default, lets the model find tools on demand and starts\na server only when one is used. `inject` puts every tool into each\nrequest, which starts the servers when a turn begins."
+            },
+            "servers": {
+              "description": "Non-empty subset of the advertised server names offered to this\nsession; absent offers every advertised server.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
         "EnvironmentPromptsConfig": {
           "additionalProperties": {
             "not": {}
@@ -713,6 +749,17 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           },
           "description": "Grants remote MCP tools by declaring attached servers from the universe MCP\ncatalog. Server ids must be unique; an empty list grants no MCP tools.",
           "properties": {
+            "environment": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/EnvironmentMcpConfig"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Offers the MCP servers installed on the session's active environment.\nAbsent offers none. Requires the `environments` feature."
+            },
             "servers": {
               "default": [],
               "items": {
@@ -876,6 +923,20 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
               "type": "object"
             }
           ]
+        },
+        "RemoteMcpApprovalPolicy": {
+          "enum": [
+            "never",
+            "always"
+          ],
+          "type": "string"
+        },
+        "RemoteMcpExposure": {
+          "enum": [
+            "inject",
+            "search"
+          ],
+          "type": "string"
         },
         "SessionConfig": {
           "additionalProperties": {
@@ -1740,6 +1801,42 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           ],
           "type": "object"
         },
+        "EnvironmentMcpConfig": {
+          "additionalProperties": {
+            "not": {}
+          },
+          "description": "How a session uses the MCP servers its active environment advertises:\nthe stdio servers an operator installed on the machine. They are not in\nthe universe catalog, so exposure and approval are set here for all of\nthem.\n\nLightspeed always runs these servers on the environment and calls them\nitself, so they work with every model provider. A server's process is\nshared by the session's calls and keeps its state, such as an open browser\npage, until it has been unused for a while. The next call then starts a\nnew process and tells the model that the earlier state is gone.\n\nThe servers belong to the active environment and need `exec` access to it.\nTheir tools are named `<server>__<tool>`.",
+          "properties": {
+            "approval": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/RemoteMcpApprovalPolicy"
+                }
+              ],
+              "default": "never"
+            },
+            "exposure": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/RemoteMcpExposure"
+                }
+              ],
+              "default": "search",
+              "description": "`search`, the default, lets the model find tools on demand and starts\na server only when one is used. `inject` puts every tool into each\nrequest, which starts the servers when a turn begins."
+            },
+            "servers": {
+              "description": "Non-empty subset of the advertised server names offered to this\nsession; absent offers every advertised server.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
         "EnvironmentPromptsConfig": {
           "additionalProperties": {
             "not": {}
@@ -2022,6 +2119,17 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           },
           "description": "Grants remote MCP tools by declaring attached servers from the universe MCP\ncatalog. Server ids must be unique; an empty list grants no MCP tools.",
           "properties": {
+            "environment": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/EnvironmentMcpConfig"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Offers the MCP servers installed on the session's active environment.\nAbsent offers none. Requires the `environments` feature."
+            },
             "servers": {
               "default": [],
               "items": {
@@ -2092,6 +2200,20 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           "type": "string"
         },
         "ProfileId": {
+          "type": "string"
+        },
+        "RemoteMcpApprovalPolicy": {
+          "enum": [
+            "never",
+            "always"
+          ],
+          "type": "string"
+        },
+        "RemoteMcpExposure": {
+          "enum": [
+            "inject",
+            "search"
+          ],
           "type": "string"
         },
         "SessionConfig": {
@@ -4246,6 +4368,42 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           ],
           "type": "object"
         },
+        "EnvironmentMcpConfig": {
+          "additionalProperties": {
+            "not": {}
+          },
+          "description": "How a session uses the MCP servers its active environment advertises:\nthe stdio servers an operator installed on the machine. They are not in\nthe universe catalog, so exposure and approval are set here for all of\nthem.\n\nLightspeed always runs these servers on the environment and calls them\nitself, so they work with every model provider. A server's process is\nshared by the session's calls and keeps its state, such as an open browser\npage, until it has been unused for a while. The next call then starts a\nnew process and tells the model that the earlier state is gone.\n\nThe servers belong to the active environment and need `exec` access to it.\nTheir tools are named `<server>__<tool>`.",
+          "properties": {
+            "approval": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/RemoteMcpApprovalPolicy"
+                }
+              ],
+              "default": "never"
+            },
+            "exposure": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/RemoteMcpExposure"
+                }
+              ],
+              "default": "search",
+              "description": "`search`, the default, lets the model find tools on demand and starts\na server only when one is used. `inject` puts every tool into each\nrequest, which starts the servers when a turn begins."
+            },
+            "servers": {
+              "description": "Non-empty subset of the advertised server names offered to this\nsession; absent offers every advertised server.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
         "EnvironmentPromptsConfig": {
           "additionalProperties": {
             "not": {}
@@ -4545,6 +4703,17 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           },
           "description": "Grants remote MCP tools by declaring attached servers from the universe MCP\ncatalog. Server ids must be unique; an empty list grants no MCP tools.",
           "properties": {
+            "environment": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/EnvironmentMcpConfig"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Offers the MCP servers installed on the session's active environment.\nAbsent offers none. Requires the `environments` feature."
+            },
             "servers": {
               "default": [],
               "items": {
@@ -4708,6 +4877,20 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
               "type": "object"
             }
           ]
+        },
+        "RemoteMcpApprovalPolicy": {
+          "enum": [
+            "never",
+            "always"
+          ],
+          "type": "string"
+        },
+        "RemoteMcpExposure": {
+          "enum": [
+            "inject",
+            "search"
+          ],
+          "type": "string"
         },
         "SessionConfig": {
           "additionalProperties": {
@@ -6339,6 +6522,42 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           ],
           "type": "object"
         },
+        "EnvironmentMcpConfig": {
+          "additionalProperties": {
+            "not": {}
+          },
+          "description": "How a session uses the MCP servers its active environment advertises:\nthe stdio servers an operator installed on the machine. They are not in\nthe universe catalog, so exposure and approval are set here for all of\nthem.\n\nLightspeed always runs these servers on the environment and calls them\nitself, so they work with every model provider. A server's process is\nshared by the session's calls and keeps its state, such as an open browser\npage, until it has been unused for a while. The next call then starts a\nnew process and tells the model that the earlier state is gone.\n\nThe servers belong to the active environment and need `exec` access to it.\nTheir tools are named `<server>__<tool>`.",
+          "properties": {
+            "approval": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/RemoteMcpApprovalPolicy"
+                }
+              ],
+              "default": "never"
+            },
+            "exposure": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/RemoteMcpExposure"
+                }
+              ],
+              "default": "search",
+              "description": "`search`, the default, lets the model find tools on demand and starts\na server only when one is used. `inject` puts every tool into each\nrequest, which starts the servers when a turn begins."
+            },
+            "servers": {
+              "description": "Non-empty subset of the advertised server names offered to this\nsession; absent offers every advertised server.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
         "EnvironmentPromptsConfig": {
           "additionalProperties": {
             "not": {}
@@ -6583,6 +6802,17 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           },
           "description": "Grants remote MCP tools by declaring attached servers from the universe MCP\ncatalog. Server ids must be unique; an empty list grants no MCP tools.",
           "properties": {
+            "environment": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/EnvironmentMcpConfig"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Offers the MCP servers installed on the session's active environment.\nAbsent offers none. Requires the `environments` feature."
+            },
             "servers": {
               "default": [],
               "items": {
@@ -6710,6 +6940,20 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
             "deleteAfterCloseMs"
           ],
           "type": "object"
+        },
+        "RemoteMcpApprovalPolicy": {
+          "enum": [
+            "never",
+            "always"
+          ],
+          "type": "string"
+        },
+        "RemoteMcpExposure": {
+          "enum": [
+            "inject",
+            "search"
+          ],
+          "type": "string"
         },
         "SessionConfig": {
           "additionalProperties": {
@@ -7463,6 +7707,42 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           ],
           "type": "object"
         },
+        "EnvironmentMcpConfig": {
+          "additionalProperties": {
+            "not": {}
+          },
+          "description": "How a session uses the MCP servers its active environment advertises:\nthe stdio servers an operator installed on the machine. They are not in\nthe universe catalog, so exposure and approval are set here for all of\nthem.\n\nLightspeed always runs these servers on the environment and calls them\nitself, so they work with every model provider. A server's process is\nshared by the session's calls and keeps its state, such as an open browser\npage, until it has been unused for a while. The next call then starts a\nnew process and tells the model that the earlier state is gone.\n\nThe servers belong to the active environment and need `exec` access to it.\nTheir tools are named `<server>__<tool>`.",
+          "properties": {
+            "approval": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/RemoteMcpApprovalPolicy"
+                }
+              ],
+              "default": "never"
+            },
+            "exposure": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/RemoteMcpExposure"
+                }
+              ],
+              "default": "search",
+              "description": "`search`, the default, lets the model find tools on demand and starts\na server only when one is used. `inject` puts every tool into each\nrequest, which starts the servers when a turn begins."
+            },
+            "servers": {
+              "description": "Non-empty subset of the advertised server names offered to this\nsession; absent offers every advertised server.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
         "EnvironmentPromptsConfig": {
           "additionalProperties": {
             "not": {}
@@ -7707,6 +7987,17 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           },
           "description": "Grants remote MCP tools by declaring attached servers from the universe MCP\ncatalog. Server ids must be unique; an empty list grants no MCP tools.",
           "properties": {
+            "environment": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/EnvironmentMcpConfig"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Offers the MCP servers installed on the session's active environment.\nAbsent offers none. Requires the `environments` feature."
+            },
             "servers": {
               "default": [],
               "items": {
@@ -7834,6 +8125,20 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
             "deleteAfterCloseMs"
           ],
           "type": "object"
+        },
+        "RemoteMcpApprovalPolicy": {
+          "enum": [
+            "never",
+            "always"
+          ],
+          "type": "string"
+        },
+        "RemoteMcpExposure": {
+          "enum": [
+            "inject",
+            "search"
+          ],
+          "type": "string"
         },
         "SessionConfig": {
           "additionalProperties": {

@@ -102,13 +102,13 @@ use credentials::{
     OAuthTokenClient, RegistryTokenBroker, SecretStore, StartCredentialFlow, TokenAudience,
 };
 use harness::{
-    BlobRef, BoundWorkflowToolDispatch, CompactionPolicy, ContextEntry,
-    ContextEntryInput, ContextEntryKey, ContextEntryKind, ContextMessageRole, CoreAgentCommand,
-    CoreAgentStatus, DeclaredSessionWorkflowTools, FunctionToolSpec, ModelSelection,
-    ProviderApiKind, RunConfig, RunId, RunStatus, SessionConfig, SessionId, SubmissionId,
-    ToolChoice, ToolId, ToolKind, ToolParallelism, ToolSpec, WorkflowEndpointRef, WorkflowStartRef,
-    WorkflowToolCompletion, WorkflowToolCompletionKeySource, WorkflowToolDeclaration,
-    WorkflowToolDefinition, WorkflowToolId, WorkflowToolTarget,
+    BlobRef, BoundWorkflowToolDispatch, CompactionPolicy, ContextEntry, ContextEntryInput,
+    ContextEntryKey, ContextEntryKind, ContextMessageRole, CoreAgentCommand, CoreAgentStatus,
+    DeclaredSessionWorkflowTools, FunctionToolSpec, ModelSelection, ProviderApiKind, RunConfig,
+    RunId, RunStatus, SessionConfig, SessionId, SubmissionId, ToolChoice, ToolId, ToolKind,
+    ToolParallelism, ToolSpec, WorkflowEndpointRef, WorkflowStartRef, WorkflowToolCompletion,
+    WorkflowToolCompletionKeySource, WorkflowToolDeclaration, WorkflowToolDefinition,
+    WorkflowToolId, WorkflowToolTarget,
     storage::{BlobStore, BlobStoreError, ReadSessionEvents, SessionStore},
 };
 use llm_clients::{anthropic::messages as anthropic, openai::responses as openai};
@@ -3297,7 +3297,7 @@ impl AgentApiService for GatewayAgentApi {
                 .await
                 .map_err(environments::map_environment_resolve_error)?;
         Ok(environments::advertised_agents(
-            initialized.capabilities.agent,
+            initialized.capabilities.server,
         ))
     }
 

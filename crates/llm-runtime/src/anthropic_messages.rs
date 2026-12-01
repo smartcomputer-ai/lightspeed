@@ -249,7 +249,8 @@ impl LlmGenerationAdapter for AnthropicMessagesLlmAdapter {
             });
         }
 
-        let mcp = crate::mcp::RequestMcp::new(self.inventory.as_ref(), Some(self.secrets.as_ref()));
+        let mcp = crate::mcp::RequestMcp::new(self.inventory.as_ref(), Some(self.secrets.as_ref()))
+            .for_session(&request.session_id);
         let mut catalog = crate::tool_catalog::ToolCatalog::resolve_for_request(
             self.blobs.as_ref(),
             &request.request,
@@ -2198,6 +2199,7 @@ mod tests {
         request.tools = vec![ToolSpec {
             id: ToolId::new("mcp_schema"),
             kind: ToolKind::RemoteMcp(harness::RemoteMcpToolSpec {
+                environment: None,
                 server_id: "schema".into(),
                 record_revision: 1,
                 server_label: "schema".into(),
@@ -2278,6 +2280,7 @@ mod tests {
                 &[ToolSpec {
                     id: ToolId::try_new("mcp_docs").expect("name"),
                     kind: ToolKind::RemoteMcp(RemoteMcpToolSpec {
+                        environment: None,
                         server_id: "docs".to_owned(),
                         record_revision: 1,
                         server_label: "docs".to_owned(),
@@ -3174,6 +3177,7 @@ mod tests {
             id: ToolId::new("mcp_echo"),
             execution: Default::default(),
             kind: ToolKind::RemoteMcp(RemoteMcpToolSpec {
+                environment: None,
                 server_id: "echo".to_string(),
                 record_revision: 1,
                 server_label: "echo".to_string(),
@@ -3224,6 +3228,7 @@ mod tests {
             id: ToolId::try_new(format!("mcp_{server_id}")).expect("tool name"),
             execution: Default::default(),
             kind: ToolKind::RemoteMcp(RemoteMcpToolSpec {
+                environment: None,
                 server_id: server_id.to_owned(),
                 record_revision: 1,
                 server_label: server_id.to_owned(),
@@ -3366,6 +3371,7 @@ mod tests {
             id: ToolId::new("mcp_echo"),
             execution: Default::default(),
             kind: ToolKind::RemoteMcp(RemoteMcpToolSpec {
+                environment: None,
                 server_id: "echo".to_string(),
                 record_revision: 1,
                 server_label: "echo".to_string(),
@@ -3837,6 +3843,7 @@ mod tests {
             id: ToolId::new("mcp_echo"),
             execution: Default::default(),
             kind: ToolKind::RemoteMcp(RemoteMcpToolSpec {
+                environment: None,
                 server_id: "echo".to_string(),
                 record_revision: 1,
                 server_label: "echo".to_string(),

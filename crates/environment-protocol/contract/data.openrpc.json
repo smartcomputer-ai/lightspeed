@@ -16,386 +16,6 @@
           }
         ]
       },
-      "AgentCapabilities": {
-        "additionalProperties": false,
-        "description": "Configured agents on the environment. Each `agentId` occurs at most once.",
-        "properties": {
-          "agents": {
-            "items": {
-              "$ref": "#/components/schemas/AgentDescriptor"
-            },
-            "type": "array"
-          },
-          "termination": {
-            "$ref": "#/components/schemas/TerminationMode"
-          },
-          "tree": {
-            "$ref": "#/components/schemas/ProcessTree"
-          }
-        },
-        "required": [
-          "agents",
-          "tree",
-          "termination"
-        ],
-        "type": "object"
-      },
-      "AgentDescriptor": {
-        "additionalProperties": false,
-        "description": "Public identity of an agent launch definition local to this environment.",
-        "properties": {
-          "agentId": {
-            "$ref": "#/components/schemas/AgentId"
-          },
-          "displayName": {
-            "$ref": "#/components/schemas/DisplayName"
-          },
-          "driver": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/AgentDriverId"
-              }
-            ],
-            "description": "Driver the runtime uses to interpret messages (for example, `acp`)."
-          }
-        },
-        "required": [
-          "agentId",
-          "displayName",
-          "driver"
-        ],
-        "type": "object"
-      },
-      "AgentDriverId": {
-        "description": "`driver`: the runtime driver for an agent's stdio protocol.",
-        "maxLength": 128,
-        "minLength": 1,
-        "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
-        "type": "string"
-      },
-      "AgentGapReason": {
-        "oneOf": [
-          {
-            "const": "acknowledged",
-            "description": "These acknowledged entries have been released.",
-            "type": "string"
-          },
-          {
-            "const": "lost",
-            "description": "These journal entries have been lost. Reaching the backlog cap\napplies backpressure and never causes this gap.",
-            "type": "string"
-          }
-        ]
-      },
-      "AgentId": {
-        "description": "`agentId`: an operator-configured agent on one environment.",
-        "maxLength": 128,
-        "minLength": 1,
-        "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
-        "type": "string"
-      },
-      "AgentInstanceId": {
-        "description": "`instanceId`: caller-chosen identity of one launch and its journal.",
-        "maxLength": 128,
-        "minLength": 1,
-        "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
-        "type": "string"
-      },
-      "AgentInstanceState": {
-        "description": "State of the supervised process tree. Terminal states have a settled\njournal end, so readers can drain the tail after any termination.",
-        "oneOf": [
-          {
-            "additionalProperties": false,
-            "properties": {
-              "kind": {
-                "const": "starting",
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "kind": {
-                "const": "running",
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "properties": {
-              "kind": {
-                "const": "stopping",
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "description": "Natural exit, after the owned tree and output have settled.",
-            "properties": {
-              "exit": {
-                "$ref": "#/components/schemas/ExitStatus"
-              },
-              "kind": {
-                "const": "exited",
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind",
-              "exit"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "description": "A stop has completed: `agent/stop`, an expired read lease or a\ndeliberate daemon shutdown.",
-            "properties": {
-              "kind": {
-                "const": "stopped",
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "description": "Supervision was lost, e.g. by a daemon restart with a live instance.",
-            "properties": {
-              "kind": {
-                "const": "interrupted",
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "description": "Launch or capture failed. The error identifies the failure.",
-            "properties": {
-              "error": {
-                "$ref": "#/components/schemas/ProtocolError"
-              },
-              "kind": {
-                "const": "failed",
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind",
-              "error"
-            ],
-            "type": "object"
-          }
-        ]
-      },
-      "AgentJournalEntry": {
-        "description": "One journal item. Message sequences start at one within each instance.",
-        "oneOf": [
-          {
-            "additionalProperties": false,
-            "properties": {
-              "data": {
-                "$ref": "#/components/schemas/AgentMessage"
-              },
-              "kind": {
-                "const": "message",
-                "type": "string"
-              },
-              "receivedMs": {
-                "description": "Monotonic milliseconds since stdout capture began for this instance.",
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "seq": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "kind",
-              "seq",
-              "data",
-              "receivedMs"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
-            "description": "Unavailable inclusive interval `from..=through`.",
-            "properties": {
-              "from": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "kind": {
-                "const": "gap",
-                "type": "string"
-              },
-              "reason": {
-                "$ref": "#/components/schemas/AgentGapReason"
-              },
-              "through": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "kind",
-              "from",
-              "through",
-              "reason"
-            ],
-            "type": "object"
-          }
-        ]
-      },
-      "AgentLimits": {
-        "additionalProperties": false,
-        "description": "Ceilings of `agent/*`. Journal occupancy counts only unacknowledged\nmessage bytes plus one LF per message. Acknowledging frees capacity.",
-        "properties": {
-          "maxMessageBytes": {
-            "description": "Largest message body on stdin or stdout, excluding LF.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxReadBytes": {
-            "description": "Maximum sum of message body bytes in a page. At least `maxMessageBytes`.\nA page may end early to fit a transport frame with its encoded entries.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxReadEntries": {
-            "description": "Largest `maxEntries` a read accepts.",
-            "format": "uint32",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxStderrBytes": {
-            "description": "Largest retained stderr tail per instance, in bytes. Zero disables\ndiagnostic content. The sum of the padded base64 lengths of this tail\nand a maximum-size message must fit the 12 MiB result budget.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "maxUnacknowledgedBytes": {
-            "description": "Unacknowledged journal bytes per instance. Must fit a maximum-size\nmessage plus its LF.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "readLeaseMs": {
-            "description": "A running instance with neither `agent/read` nor `agent/send` for this\nlong is stopped. An in-flight read holds the lease while it waits.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "recordRetentionMs": {
-            "description": "How long a terminal, fully consumed instance remains readable before\nits record expires.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "stopGraceMs": {
-            "description": "Grace before forced tree termination; zero for `immediateKill`.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "unreadRetentionMs": {
-            "description": "How long a terminal instance whose journal was never consumed to its\nend remains readable before its record expires. At least\n`recordRetentionMs`.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          }
-        },
-        "required": [
-          "maxMessageBytes",
-          "maxReadEntries",
-          "maxReadBytes",
-          "maxUnacknowledgedBytes",
-          "maxStderrBytes",
-          "stopGraceMs",
-          "readLeaseMs",
-          "recordRetentionMs",
-          "unreadRetentionMs"
-        ],
-        "type": "object"
-      },
-      "AgentMessage": {
-        "allOf": [
-          {
-            "$ref": "#/components/schemas/ByteChunk"
-          }
-        ],
-        "description": "A complete line's bytes, transported as padded base64. Excludes the\nframing LF (0x0a); every other byte is preserved, including CR."
-      },
-      "AgentOperationId": {
-        "description": "`operationId` of one `agent/send`, scoped to its instance.",
-        "maxLength": 128,
-        "minLength": 1,
-        "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
-        "type": "string"
-      },
-      "AgentSendOutcome": {
-        "description": "What envd can establish about a single write to stdin.",
-        "oneOf": [
-          {
-            "const": "written",
-            "description": "The complete line reached the pipe. Execution is established by the\nharness protocol.",
-            "type": "string"
-          },
-          {
-            "const": "unknown",
-            "description": "Complete delivery could not be established. If a partial frame may\nremain in the pipe, envd closes stdin before admitting another write.",
-            "type": "string"
-          }
-        ]
-      },
-      "AgentStderrTail": {
-        "additionalProperties": false,
-        "description": "Bounded diagnostic bytes, independent of stdout import and acknowledgement.",
-        "properties": {
-          "data": {
-            "$ref": "#/components/schemas/ByteChunk"
-          },
-          "end": {
-            "description": "Total captured diagnostic bytes. `data` is the last\n`min(end, stderrTailBytes)` bytes at this position.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          }
-        },
-        "required": [
-          "end",
-          "data"
-        ],
-        "type": "object"
-      },
       "AppendTransferInventoryParams": {
         "additionalProperties": false,
         "description": "`transfer/append` params: add incoming inventory entries in order.\nRetrying an identical page is safe.",
@@ -579,8 +199,8 @@
             "type": "string"
           },
           {
-            "const": "agent",
-            "description": "The `agent` family of supervised, journaled processes.",
+            "const": "server",
+            "description": "The `server` family of supervised, journaled processes.",
             "type": "string"
           },
           {
@@ -686,14 +306,6 @@
         "additionalProperties": false,
         "description": "Capability families. A present family means its base methods exist; a\nfamily's fields are facts that vary per instance. A request to an\nabsent family, or one needing an absent fact, is\n`capabilityUnavailable`.",
         "properties": {
-          "agent": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/AgentCapabilities"
-              }
-            ],
-            "description": "`agent/*` and the launch definitions available on this environment."
-          },
           "filesystem": {
             "anyOf": [
               {
@@ -717,6 +329,14 @@
               }
             ],
             "description": "`process/*`."
+          },
+          "server": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ServerCapabilities"
+              }
+            ],
+            "description": "`server/*` and the launch definitions available on this environment."
           }
         },
         "type": "object"
@@ -725,14 +345,6 @@
         "additionalProperties": false,
         "description": "Operational ceilings this daemon enforces. A request above a ceiling is\n`invalidParams` naming the field and the ceiling; nothing is clamped.",
         "properties": {
-          "agent": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/AgentLimits"
-              }
-            ],
-            "description": "Present exactly when the daemon advertises the `agent` capability."
-          },
           "filesystem": {
             "$ref": "#/components/schemas/FilesystemLimits"
           },
@@ -746,13 +358,21 @@
             "type": "integer"
           },
           "maxWaitMs": {
-            "description": "Largest `waitMs` of `process/read`, `job/read`, and `agent/read`.",
+            "description": "Largest `waitMs` of `process/read`, `job/read`, and `server/read`.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
           },
           "process": {
             "$ref": "#/components/schemas/ProcessLimits"
+          },
+          "server": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ServerLimits"
+              }
+            ],
+            "description": "Present exactly when the daemon advertises the `server` capability."
           }
         },
         "required": [
@@ -1419,19 +1039,13 @@
         "description": "`env/getIdle` response.",
         "properties": {
           "idleForMs": {
-            "description": "Milliseconds since the last `use` request, or since running work\nlast ended, whichever is later. Zero while any process, job, or agent instance runs\nor any leftover process group has live members; the clock restarts\nwhen the last of them ends.",
+            "description": "Milliseconds since the last `use` request, or since running work\nlast ended, whichever is later. Zero while any process, job, or server instance runs\nor any leftover process group has live members; the clock restarts\nwhen the last of them ends.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
           },
           "leftoverProcessGroupCount": {
             "description": "Process groups of exited processes that still have members alive:\nservices a command started and left running. They hold `idleForMs`\nat zero like running work.",
-            "format": "uint32",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "runningAgentCount": {
-            "description": "Running `agent/start` instances, including those waiting for input.",
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
@@ -1444,6 +1058,12 @@
           },
           "runningProcessCount": {
             "description": "Processes started with `process/start` whose root has not exited.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "runningServerCount": {
+            "description": "Running `server/start` instances, including those waiting for input.",
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
@@ -2286,6 +1906,50 @@
           }
         ]
       },
+      "JournalRelease": {
+        "description": "What releases journal entries.",
+        "oneOf": [
+          {
+            "const": "acknowledged",
+            "description": "Only an acknowledgement on `server/read`.",
+            "type": "string"
+          },
+          {
+            "const": "timed",
+            "description": "Time: each entry `limits.server.timedRetentionMs` after it was\nwritten. A read with `ack` is `invalidParams`.",
+            "type": "string"
+          }
+        ]
+      },
+      "KeyedServerInstance": {
+        "additionalProperties": false,
+        "description": "The instance a keyed start resolved to.",
+        "properties": {
+          "generation": {
+            "description": "Counts the instances started for this server and key, from one.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "instanceId": {
+            "$ref": "#/components/schemas/ServerInstanceId"
+          },
+          "startedBy": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ServerOperationId"
+              }
+            ],
+            "description": "`startId` of the request that created this generation."
+          }
+        },
+        "required": [
+          "instanceId",
+          "generation",
+          "startedBy"
+        ],
+        "type": "object"
+      },
       "LeftoverDisposition": {
         "description": "What the daemon did with leftovers. The policies differ on purpose.",
         "oneOf": [
@@ -2390,8 +2054,8 @@
         "description": "Why a handle, path or identity was not found.",
         "oneOf": [
           {
-            "const": "unknownAgent",
-            "description": "No launch definition on this environment has the requested `agentId`.",
+            "const": "unknownServer",
+            "description": "No launch definition on this environment has the requested `driver`\nand `name`.",
             "type": "string"
           },
           {
@@ -2693,13 +2357,13 @@
             "type": "string"
           },
           {
-            "const": "agentInstanceIdInUse",
-            "description": "An `agent/start` with different input already reserved this `instanceId`.",
+            "const": "serverInstanceIdInUse",
+            "description": "An `server/start` with different input already reserved this `instanceId`.",
             "type": "string"
           },
           {
             "const": "operationIdInUse",
-            "description": "A transfer or agent send already reserved this `operationId` for different input.",
+            "description": "A transfer or server send already reserved this `operationId` for different input.",
             "type": "string"
           },
           {
@@ -2925,93 +2589,6 @@
         "minLength": 1,
         "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
         "type": "string"
-      },
-      "ReadAgentParams": {
-        "additionalProperties": false,
-        "description": "`agent/read` returns journal entries after an explicit sequence. Only a\nsupplied acknowledgement releases entries. envd validates the request,\ndurably applies the acknowledgement, then waits. Cancelling the wait or\nlosing the response leaves a committed acknowledgement in effect. It is\nsafe to repeat the same acknowledgement. Re-reading a retained position\nreturns the same entries, up to the requested page limits.",
-        "properties": {
-          "ack": {
-            "description": "Release every sequence through this position (inclusive) before\nreading. At most `after`. Repeated or older acknowledgements are no-ops.\nAcknowledge only after the consumer's durable import has committed.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "after": {
-            "description": "Last consumed sequence. Zero starts at the beginning. A cursor beyond\nthe journal end is `invalidParams`.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "instanceId": {
-            "$ref": "#/components/schemas/AgentInstanceId"
-          },
-          "maxEntries": {
-            "description": "1 to `limits.agent.maxReadEntries`, counting messages and gaps.",
-            "format": "uint32",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "stderrTailBytes": {
-            "description": "Include the last N diagnostic bytes, up to `limits.agent.maxStderrBytes`.\nZero omits diagnostics. This tail has its own position outside the journal.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "waitMs": {
-            "description": "Return once an entry is available, the instance is terminal or this\nwait expires; at most `limits.maxWaitMs`. Zero polls.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          }
-        },
-        "required": [
-          "instanceId",
-          "after",
-          "maxEntries",
-          "waitMs"
-        ],
-        "type": "object"
-      },
-      "ReadAgentResponse": {
-        "additionalProperties": false,
-        "description": "`agent/read` response for a single instance. Entries cover every sequence\nfrom `after + 1` through `next` in order. A missing range is explicit.",
-        "properties": {
-          "end": {
-            "description": "Highest journal sequence, initially zero. Final in a terminal state.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "entries": {
-            "items": {
-              "$ref": "#/components/schemas/AgentJournalEntry"
-            },
-            "type": "array"
-          },
-          "next": {
-            "description": "Last covered sequence. Equals `after` on an empty page.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "state": {
-            "$ref": "#/components/schemas/AgentInstanceState"
-          },
-          "stderr": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/AgentStderrTail"
-              }
-            ]
-          }
-        },
-        "required": [
-          "state",
-          "entries",
-          "next",
-          "end"
-        ],
-        "type": "object"
       },
       "ReadDirectoryParams": {
         "additionalProperties": false,
@@ -3286,6 +2863,93 @@
           "output",
           "state",
           "pid"
+        ],
+        "type": "object"
+      },
+      "ReadServerParams": {
+        "additionalProperties": false,
+        "description": "`server/read` returns journal entries after an explicit sequence. Under\nacknowledged release only a supplied acknowledgement releases entries;\nunder timed release an acknowledgement is `invalidParams`. envd validates the request,\ndurably applies the acknowledgement, then waits. Cancelling the wait or\nlosing the response leaves a committed acknowledgement in effect. It is\nsafe to repeat the same acknowledgement. Re-reading a retained position\nreturns the same entries, up to the requested page limits.",
+        "properties": {
+          "ack": {
+            "description": "Release every sequence through this position (inclusive) before\nreading. At most `after`. Repeated or older acknowledgements are no-ops.\nAcknowledge only after the consumer's durable import has committed.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "after": {
+            "description": "Last consumed sequence. Zero starts at the beginning. A cursor beyond\nthe journal end is `invalidParams`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "instanceId": {
+            "$ref": "#/components/schemas/ServerInstanceId"
+          },
+          "maxEntries": {
+            "description": "1 to `limits.server.maxReadEntries`, counting messages and gaps.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "stderrTailBytes": {
+            "description": "Include the last N diagnostic bytes, up to `limits.server.maxStderrBytes`.\nZero omits diagnostics. This tail has its own position outside the journal.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "waitMs": {
+            "description": "Return once an entry is available, the instance is terminal or this\nwait expires; at most `limits.maxWaitMs`. Zero polls.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "instanceId",
+          "after",
+          "maxEntries",
+          "waitMs"
+        ],
+        "type": "object"
+      },
+      "ReadServerResponse": {
+        "additionalProperties": false,
+        "description": "`server/read` response for a single instance. Entries cover every sequence\nfrom `after + 1` through `next` in order. A missing range is explicit.",
+        "properties": {
+          "end": {
+            "description": "Highest journal sequence, initially zero. Final in a terminal state.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/ServerJournalEntry"
+            },
+            "type": "array"
+          },
+          "next": {
+            "description": "Last covered sequence. Equals `after` on an empty page.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "state": {
+            "$ref": "#/components/schemas/ServerInstanceState"
+          },
+          "stderr": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ServerStderrTail"
+              }
+            ]
+          }
+        },
+        "required": [
+          "state",
+          "entries",
+          "next",
+          "end"
         ],
         "type": "object"
       },
@@ -4073,18 +3737,18 @@
         "description": "A secret value carried on the wire, such as a `secretEnv` value, a\nregistration key or a stream token. It serializes as a plain string;\n`Debug` is redacted so structured logging never prints it.",
         "type": "string"
       },
-      "SendAgentParams": {
+      "SendServerParams": {
         "additionalProperties": false,
-        "description": "`agent/send` writes one complete line, including a final LF added by envd.\nenvd records the operation ID and message identity durably before touching\nstdin. Concurrent sends with the same ID and data wait on that one write.\nThe same operation and data return the recorded outcome even if the\ninstance ended. Writes for distinct operations serialize whole lines.\nDifferent bytes for a reserved operation are\n`failedPrecondition` (`operationIdInUse`). A new send with closed stdin is\n`failedPrecondition` (`inputClosed`). No replay writes to stdin again.",
+        "description": "`server/send` writes one complete line, including a final LF added by envd.\nenvd records the operation ID and message identity durably before touching\nstdin. Concurrent sends with the same ID and data wait on that one write.\nThe same operation and data return the recorded outcome even if the\ninstance ended. Writes for distinct operations serialize whole lines.\nDifferent bytes for a reserved operation are\n`failedPrecondition` (`operationIdInUse`). A new send with closed stdin is\n`failedPrecondition` (`inputClosed`). No replay writes to stdin again.\n\nOperation IDs of a keyed instance are scoped to its server and key across\ngenerations. A send whose operation is recorded on another generation\nwrites nothing and answers with that generation's receipt in `recordedOn`.",
         "properties": {
           "data": {
-            "$ref": "#/components/schemas/AgentMessage"
+            "$ref": "#/components/schemas/ServerMessage"
           },
           "instanceId": {
-            "$ref": "#/components/schemas/AgentInstanceId"
+            "$ref": "#/components/schemas/ServerInstanceId"
           },
           "operationId": {
-            "$ref": "#/components/schemas/AgentOperationId"
+            "$ref": "#/components/schemas/ServerOperationId"
           }
         },
         "required": [
@@ -4094,16 +3758,503 @@
         ],
         "type": "object"
       },
-      "SendAgentResponse": {
+      "SendServerResponse": {
         "additionalProperties": false,
-        "description": "`agent/send` response.",
+        "description": "`server/send` response.",
         "properties": {
           "outcome": {
-            "$ref": "#/components/schemas/AgentSendOutcome"
+            "$ref": "#/components/schemas/ServerSendOutcome"
+          },
+          "recordedOn": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ServerInstanceId"
+              }
+            ],
+            "description": "Present when the operation is recorded on another generation of the\naddressed instance's key. `outcome` and `writtenAfter` then describe\nthat instance, and nothing was written to the addressed one."
+          },
+          "replayed": {
+            "description": "True when the operation was already recorded: this request wrote\nnothing and reports the earlier receipt. Exactly one request of an\noperation sees false, so callers can use an operation as a claim.",
+            "type": "boolean"
+          },
+          "writtenAfter": {
+            "description": "The journal end of the receipt's instance when the operation was\nreserved, before its line was written. Output caused by the line has a\nlater sequence, so a reader looking for a reply starts here.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
-          "outcome"
+          "outcome",
+          "writtenAfter"
+        ],
+        "type": "object"
+      },
+      "ServerCapabilities": {
+        "additionalProperties": false,
+        "description": "Configured servers on the environment. Each pair of `driver` and `name`\noccurs at most once.",
+        "properties": {
+          "servers": {
+            "items": {
+              "$ref": "#/components/schemas/ServerDescriptor"
+            },
+            "type": "array"
+          },
+          "termination": {
+            "$ref": "#/components/schemas/TerminationMode"
+          },
+          "tree": {
+            "$ref": "#/components/schemas/ProcessTree"
+          }
+        },
+        "required": [
+          "servers",
+          "tree",
+          "termination"
+        ],
+        "type": "object"
+      },
+      "ServerDescriptor": {
+        "additionalProperties": false,
+        "description": "Public identity of a server launch definition local to this environment.",
+        "properties": {
+          "displayName": {
+            "$ref": "#/components/schemas/DisplayName"
+          },
+          "driver": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ServerDriverId"
+              }
+            ],
+            "description": "Driver the runtime uses to interpret messages: `acp` for an agent\nserver, `mcp` for an MCP server."
+          },
+          "name": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ServerName"
+              }
+            ],
+            "description": "Unique among the servers of one driver."
+          }
+        },
+        "required": [
+          "driver",
+          "name",
+          "displayName"
+        ],
+        "type": "object"
+      },
+      "ServerDriverId": {
+        "description": "`driver`: the runtime driver for a server's stdio protocol.",
+        "maxLength": 128,
+        "minLength": 1,
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
+        "type": "string"
+      },
+      "ServerGapReason": {
+        "oneOf": [
+          {
+            "const": "acknowledged",
+            "description": "These acknowledged entries have been released.",
+            "type": "string"
+          },
+          {
+            "const": "expired",
+            "description": "These entries of a timed-release journal are past their retention.",
+            "type": "string"
+          },
+          {
+            "const": "lost",
+            "description": "These journal entries have been lost. Reaching the backlog cap\napplies backpressure and never causes this gap.",
+            "type": "string"
+          }
+        ]
+      },
+      "ServerInstanceId": {
+        "description": "`instanceId`: identity of one launch and its journal, chosen by the\ncaller or, for a keyed start, by envd.",
+        "maxLength": 128,
+        "minLength": 1,
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
+        "type": "string"
+      },
+      "ServerInstanceSelection": {
+        "description": "Which instance a start addresses.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "The caller names the instance. Repeating the same request returns the\nretained instance's current state, even after exit or daemon restart.\nDifferent input under the same ID is `failedPrecondition`\n(`serverInstanceIdInUse`). A new launch uses a fresh ID.",
+            "properties": {
+              "by": {
+                "const": "id",
+                "type": "string"
+              },
+              "instanceId": {
+                "$ref": "#/components/schemas/ServerInstanceId"
+              }
+            },
+            "required": [
+              "by",
+              "instanceId"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "envd keeps at most one live instance per server and key. The start\nreturns it, or starts the next generation when none is live. A\nstopping instance is awaited first, so two generations never overlap.\nThe process finds its key in the `LIGHTSPEED_SERVER_KEY` environment\nvariable.",
+            "properties": {
+              "by": {
+                "const": "key",
+                "type": "string"
+              },
+              "idleStopMs": {
+                "description": "The instance is stopped after this long without `server/read` or\n`server/send`, in place of `limits.server.readLeaseMs`. From 1 to\n`limits.server.maxIdleStopMs`. Fixed by the start that creates\nthe generation.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "key": {
+                "$ref": "#/components/schemas/ServerKey"
+              },
+              "startId": {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/ServerOperationId"
+                  }
+                ],
+                "description": "Identifies this request. The response reports the `startId` that\ncreated the returned generation, so a caller can tell on any\nretry whether its own request started the process."
+              }
+            },
+            "required": [
+              "by",
+              "key",
+              "startId",
+              "idleStopMs"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "ServerInstanceState": {
+        "description": "State of the supervised process tree. Terminal states have a settled\njournal end, so readers can drain the tail after any termination.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "starting",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "running",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "stopping",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Natural exit, after the owned tree and output have settled.",
+            "properties": {
+              "exit": {
+                "$ref": "#/components/schemas/ExitStatus"
+              },
+              "kind": {
+                "const": "exited",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "exit"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A stop has completed: `server/stop`, an expired read lease or a\ndeliberate daemon shutdown.",
+            "properties": {
+              "kind": {
+                "const": "stopped",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Supervision was lost, e.g. by a daemon restart with a live instance.",
+            "properties": {
+              "kind": {
+                "const": "interrupted",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Launch or capture failed. The error identifies the failure.",
+            "properties": {
+              "error": {
+                "$ref": "#/components/schemas/ProtocolError"
+              },
+              "kind": {
+                "const": "failed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "error"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "ServerJournalEntry": {
+        "description": "One journal item. Message sequences start at one within each instance.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "data": {
+                "$ref": "#/components/schemas/ServerMessage"
+              },
+              "kind": {
+                "const": "message",
+                "type": "string"
+              },
+              "receivedMs": {
+                "description": "Monotonic milliseconds since stdout capture began for this instance.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "seq": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "kind",
+              "seq",
+              "data",
+              "receivedMs"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Unavailable inclusive interval `from..=through`.",
+            "properties": {
+              "from": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "const": "gap",
+                "type": "string"
+              },
+              "reason": {
+                "$ref": "#/components/schemas/ServerGapReason"
+              },
+              "through": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "kind",
+              "from",
+              "through",
+              "reason"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "ServerKey": {
+        "description": "`key` of a keyed `server/start`: callers naming the same server and\nkey share one live instance.",
+        "maxLength": 128,
+        "minLength": 1,
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
+        "type": "string"
+      },
+      "ServerLimits": {
+        "additionalProperties": false,
+        "description": "Ceilings of `server/*`. Journal occupancy counts only unacknowledged\nmessage bytes plus one LF per message. Acknowledging frees capacity.",
+        "properties": {
+          "maxIdleStopMs": {
+            "description": "Largest `idleStopMs` a keyed start accepts. Positive.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxMessageBytes": {
+            "description": "Largest message body on stdin or stdout, excluding LF.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxReadBytes": {
+            "description": "Maximum sum of message body bytes in a page. At least `maxMessageBytes`.\nA page may end early to fit a transport frame with its encoded entries.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxReadEntries": {
+            "description": "Largest `maxEntries` a read accepts.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxStderrBytes": {
+            "description": "Largest retained stderr tail per instance, in bytes. Zero disables\ndiagnostic content. The sum of the padded base64 lengths of this tail\nand a maximum-size message must fit the 12 MiB result budget.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxUnacknowledgedBytes": {
+            "description": "Unacknowledged journal bytes per instance. Must fit a maximum-size\nmessage plus its LF.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "readLeaseMs": {
+            "description": "A running instance with neither `server/read` nor `server/send` for this\nlong is stopped. An in-flight read holds the lease while it waits.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "recordRetentionMs": {
+            "description": "How long a terminal, fully consumed instance remains readable before\nits record expires.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "stopGraceMs": {
+            "description": "Grace before forced tree termination; zero for `immediateKill`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "timedRetentionMs": {
+            "description": "How long an entry of a timed-release journal stays readable after it\nwas written. Positive.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unreadRetentionMs": {
+            "description": "How long a terminal instance whose journal was never consumed to its\nend remains readable before its record expires. At least\n`recordRetentionMs`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "maxMessageBytes",
+          "maxReadEntries",
+          "maxReadBytes",
+          "maxUnacknowledgedBytes",
+          "maxStderrBytes",
+          "stopGraceMs",
+          "readLeaseMs",
+          "recordRetentionMs",
+          "unreadRetentionMs",
+          "maxIdleStopMs",
+          "timedRetentionMs"
+        ],
+        "type": "object"
+      },
+      "ServerMessage": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/ByteChunk"
+          }
+        ],
+        "description": "A complete line's bytes, transported as padded base64. Excludes the\nframing LF (0x0a); every other byte is preserved, including CR."
+      },
+      "ServerName": {
+        "description": "`name`: an operator-configured server on one environment, unique\namong the servers of its driver.",
+        "maxLength": 128,
+        "minLength": 1,
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
+        "type": "string"
+      },
+      "ServerOperationId": {
+        "description": "`operationId` of one `server/send`, scoped to its instance or, for a\nkeyed instance, to its server and key. Also the `startId` of a keyed\nstart.",
+        "maxLength": 128,
+        "minLength": 1,
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
+        "type": "string"
+      },
+      "ServerSendOutcome": {
+        "description": "What envd can establish about a single write to stdin.",
+        "oneOf": [
+          {
+            "const": "written",
+            "description": "The complete line reached the pipe. Execution is established by the\nharness protocol.",
+            "type": "string"
+          },
+          {
+            "const": "unknown",
+            "description": "Complete delivery could not be established. If a partial frame may\nremain in the pipe, envd closes stdin before admitting another write.",
+            "type": "string"
+          }
+        ]
+      },
+      "ServerStderrTail": {
+        "additionalProperties": false,
+        "description": "Bounded diagnostic bytes, independent of stdout import and acknowledgement.",
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/ByteChunk"
+          },
+          "end": {
+            "description": "Total captured diagnostic bytes. `data` is the last\n`min(end, stderrTailBytes)` bytes at this position.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "end",
+          "data"
         ],
         "type": "object"
       },
@@ -4160,49 +4311,6 @@
             "type": "string"
           }
         ]
-      },
-      "StartAgentParams": {
-        "additionalProperties": false,
-        "description": "`agent/start` reserves the instance ID durably before spawning. Repeating\nthe same request returns the retained instance's current state, even after\nexit or daemon restart. A change to the local definition does not affect an\nexisting reservation. Different input under the same ID is\n`failedPrecondition` (`agentInstanceIdInUse`). A new launch uses a fresh ID.",
-        "properties": {
-          "agentId": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/AgentId"
-              }
-            ],
-            "description": "Unconfigured IDs are `notFound` (`unknownAgent`)."
-          },
-          "cwd": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/EnvironmentPath"
-              }
-            ],
-            "description": "Absolute working directory. Absent uses the daemon's `defaultCwd`."
-          },
-          "instanceId": {
-            "$ref": "#/components/schemas/AgentInstanceId"
-          }
-        },
-        "required": [
-          "agentId",
-          "instanceId"
-        ],
-        "type": "object"
-      },
-      "StartAgentResponse": {
-        "additionalProperties": false,
-        "description": "`agent/start` response. Instances still starting may report `starting`\nwhen a concurrent retry observes their reservation.",
-        "properties": {
-          "state": {
-            "$ref": "#/components/schemas/AgentInstanceState"
-          }
-        },
-        "required": [
-          "state"
-        ],
-        "type": "object"
       },
       "StartJobsParams": {
         "additionalProperties": false,
@@ -4293,12 +4401,75 @@
         ],
         "type": "object"
       },
-      "StopAgentParams": {
+      "StartServerParams": {
         "additionalProperties": false,
-        "description": "`agent/stop` initiates termination of the owned process tree using the\nadvertised termination mode. A retry observes the existing state.",
+        "description": "`server/start` reserves its instance durably before spawning. A change\nto the local definition does not affect an existing reservation.",
+        "properties": {
+          "cwd": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EnvironmentPath"
+              }
+            ],
+            "description": "Absolute working directory. Absent uses the daemon's `defaultCwd`.\nA keyed start that finds a live instance does not change its directory."
+          },
+          "driver": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ServerDriverId"
+              }
+            ],
+            "description": "With `name`, selects the launch definition. An unconfigured pair is\n`notFound` (`unknownServer`)."
+          },
+          "instance": {
+            "$ref": "#/components/schemas/ServerInstanceSelection"
+          },
+          "name": {
+            "$ref": "#/components/schemas/ServerName"
+          },
+          "release": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/JournalRelease"
+              }
+            ],
+            "description": "How the instance's journal is released. A keyed start that finds a\nlive instance must name that instance's mode."
+          }
+        },
+        "required": [
+          "driver",
+          "name",
+          "instance"
+        ],
+        "type": "object"
+      },
+      "StartServerResponse": {
+        "additionalProperties": false,
+        "description": "`server/start` response. Instances still starting may report `starting`\nwhen a concurrent retry observes their reservation.",
+        "properties": {
+          "keyed": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/KeyedServerInstance"
+              }
+            ],
+            "description": "Present exactly for a keyed start."
+          },
+          "state": {
+            "$ref": "#/components/schemas/ServerInstanceState"
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "type": "object"
+      },
+      "StopServerParams": {
+        "additionalProperties": false,
+        "description": "`server/stop` initiates termination of the owned process tree using the\nadvertised termination mode. A retry observes the existing state.",
         "properties": {
           "instanceId": {
-            "$ref": "#/components/schemas/AgentInstanceId"
+            "$ref": "#/components/schemas/ServerInstanceId"
           }
         },
         "required": [
@@ -4306,12 +4477,12 @@
         ],
         "type": "object"
       },
-      "StopAgentResponse": {
+      "StopServerResponse": {
         "additionalProperties": false,
-        "description": "`agent/stop` response. While `stopping`, use `agent/read` for the final\nstate and journal position. Stopping preserves journal and send receipts.",
+        "description": "`server/stop` response. While `stopping`, use `server/read` for the final\nstate and journal position. Stopping preserves journal and send receipts.",
         "properties": {
           "state": {
-            "$ref": "#/components/schemas/AgentInstanceState"
+            "$ref": "#/components/schemas/ServerInstanceState"
           }
         },
         "required": [
@@ -6419,21 +6590,9 @@
       "x-lightspeed-result-type": "CancelJobsResponse"
     },
     {
-      "name": "agent/start",
+      "name": "server/start",
       "paramStructure": "by-name",
       "params": [
-        {
-          "name": "agentId",
-          "required": true,
-          "schema": {
-            "allOf": [
-              {
-                "$ref": "#/components/schemas/AgentId"
-              }
-            ],
-            "description": "Unconfigured IDs are `notFound` (`unknownAgent`)."
-          }
-        },
         {
           "name": "cwd",
           "required": false,
@@ -6443,75 +6602,106 @@
                 "$ref": "#/components/schemas/EnvironmentPath"
               }
             ],
-            "description": "Absolute working directory. Absent uses the daemon's `defaultCwd`."
+            "description": "Absolute working directory. Absent uses the daemon's `defaultCwd`.\nA keyed start that finds a live instance does not change its directory."
           }
         },
         {
-          "name": "instanceId",
+          "name": "driver",
           "required": true,
           "schema": {
-            "$ref": "#/components/schemas/AgentInstanceId"
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ServerDriverId"
+              }
+            ],
+            "description": "With `name`, selects the launch definition. An unconfigured pair is\n`notFound` (`unknownServer`)."
+          }
+        },
+        {
+          "name": "instance",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/ServerInstanceSelection"
+          }
+        },
+        {
+          "name": "name",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/ServerName"
+          }
+        },
+        {
+          "name": "release",
+          "required": false,
+          "schema": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/JournalRelease"
+              }
+            ],
+            "description": "How the instance's journal is released. A keyed start that finds a\nlive instance must name that instance's mode."
           }
         }
       ],
       "result": {
         "name": "result",
         "schema": {
-          "$ref": "#/components/schemas/StartAgentResponse"
+          "$ref": "#/components/schemas/StartServerResponse"
         }
       },
-      "summary": "Start a configured agent under a caller-chosen instance id, or replay an identical start.",
+      "summary": "Start a configured server under a caller-chosen instance id, or replay an identical start.",
       "x-lightspeed-activity": "use",
-      "x-lightspeed-capability": "agent",
+      "x-lightspeed-capability": "server",
       "x-lightspeed-direction": "clientToServer",
-      "x-lightspeed-family": "agent",
+      "x-lightspeed-family": "server",
       "x-lightspeed-kind": "request",
-      "x-lightspeed-params-type": "StartAgentParams",
-      "x-lightspeed-result-type": "StartAgentResponse"
+      "x-lightspeed-params-type": "StartServerParams",
+      "x-lightspeed-result-type": "StartServerResponse"
     },
     {
-      "name": "agent/send",
+      "name": "server/send",
       "paramStructure": "by-name",
       "params": [
         {
           "name": "data",
           "required": true,
           "schema": {
-            "$ref": "#/components/schemas/AgentMessage"
+            "$ref": "#/components/schemas/ServerMessage"
           }
         },
         {
           "name": "instanceId",
           "required": true,
           "schema": {
-            "$ref": "#/components/schemas/AgentInstanceId"
+            "$ref": "#/components/schemas/ServerInstanceId"
           }
         },
         {
           "name": "operationId",
           "required": true,
           "schema": {
-            "$ref": "#/components/schemas/AgentOperationId"
+            "$ref": "#/components/schemas/ServerOperationId"
           }
         }
       ],
       "result": {
         "name": "result",
         "schema": {
-          "$ref": "#/components/schemas/SendAgentResponse"
+          "$ref": "#/components/schemas/SendServerResponse"
         }
       },
-      "summary": "Send one line to the agent or recover its delivery outcome by operation id.",
+      "summary": "Send one line to the server or recover its delivery outcome by operation id.",
       "x-lightspeed-activity": "use",
-      "x-lightspeed-capability": "agent",
+      "x-lightspeed-capability": "server",
       "x-lightspeed-direction": "clientToServer",
-      "x-lightspeed-family": "agent",
+      "x-lightspeed-family": "server",
       "x-lightspeed-kind": "request",
-      "x-lightspeed-params-type": "SendAgentParams",
-      "x-lightspeed-result-type": "SendAgentResponse"
+      "x-lightspeed-params-type": "SendServerParams",
+      "x-lightspeed-result-type": "SendServerResponse"
     },
     {
-      "name": "agent/read",
+      "name": "server/read",
       "paramStructure": "by-name",
       "params": [
         {
@@ -6538,14 +6728,14 @@
           "name": "instanceId",
           "required": true,
           "schema": {
-            "$ref": "#/components/schemas/AgentInstanceId"
+            "$ref": "#/components/schemas/ServerInstanceId"
           }
         },
         {
           "name": "maxEntries",
           "required": true,
           "schema": {
-            "description": "1 to `limits.agent.maxReadEntries`, counting messages and gaps.",
+            "description": "1 to `limits.server.maxReadEntries`, counting messages and gaps.",
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
@@ -6555,7 +6745,7 @@
           "name": "stderrTailBytes",
           "required": false,
           "schema": {
-            "description": "Include the last N diagnostic bytes, up to `limits.agent.maxStderrBytes`.\nZero omits diagnostics. This tail has its own position outside the journal.",
+            "description": "Include the last N diagnostic bytes, up to `limits.server.maxStderrBytes`.\nZero omits diagnostics. This tail has its own position outside the journal.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
@@ -6575,45 +6765,45 @@
       "result": {
         "name": "result",
         "schema": {
-          "$ref": "#/components/schemas/ReadAgentResponse"
+          "$ref": "#/components/schemas/ReadServerResponse"
         }
       },
       "summary": "Read journal entries after a sequence number, optionally acknowledging a committed prefix.",
       "x-lightspeed-abortable": true,
       "x-lightspeed-activity": "observation",
-      "x-lightspeed-capability": "agent",
+      "x-lightspeed-capability": "server",
       "x-lightspeed-direction": "clientToServer",
-      "x-lightspeed-family": "agent",
+      "x-lightspeed-family": "server",
       "x-lightspeed-kind": "request",
-      "x-lightspeed-params-type": "ReadAgentParams",
-      "x-lightspeed-result-type": "ReadAgentResponse"
+      "x-lightspeed-params-type": "ReadServerParams",
+      "x-lightspeed-result-type": "ReadServerResponse"
     },
     {
-      "name": "agent/stop",
+      "name": "server/stop",
       "paramStructure": "by-name",
       "params": [
         {
           "name": "instanceId",
           "required": true,
           "schema": {
-            "$ref": "#/components/schemas/AgentInstanceId"
+            "$ref": "#/components/schemas/ServerInstanceId"
           }
         }
       ],
       "result": {
         "name": "result",
         "schema": {
-          "$ref": "#/components/schemas/StopAgentResponse"
+          "$ref": "#/components/schemas/StopServerResponse"
         }
       },
       "summary": "Stop the instance's process tree and keep its journal available to drain.",
       "x-lightspeed-activity": "use",
-      "x-lightspeed-capability": "agent",
+      "x-lightspeed-capability": "server",
       "x-lightspeed-direction": "clientToServer",
-      "x-lightspeed-family": "agent",
+      "x-lightspeed-family": "server",
       "x-lightspeed-kind": "request",
-      "x-lightspeed-params-type": "StopAgentParams",
-      "x-lightspeed-result-type": "StopAgentResponse"
+      "x-lightspeed-params-type": "StopServerParams",
+      "x-lightspeed-result-type": "StopServerResponse"
     },
     {
       "name": "$/cancelRequest",

@@ -224,11 +224,11 @@ impl<'a> Discovery<'a> {
 fn agent_ids(initialized: &InitializeResponse) -> Vec<String> {
     initialized
         .capabilities
-        .agent
+        .server
         .iter()
-        .flat_map(|capability| &capability.agents)
-        .filter(|agent| agent.driver.as_str() == super::ACP_DRIVER)
-        .map(|agent| agent.agent_id.as_str().to_owned())
+        .flat_map(|capability| &capability.servers)
+        .filter(|server| server.driver.as_str() == super::ACP_DRIVER)
+        .map(|server| server.name.as_str().to_owned())
         .collect()
 }
 

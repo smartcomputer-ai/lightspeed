@@ -1441,6 +1441,19 @@ class EnvironmentIngressPutParams(TypedDict):
     environmentId: str
 
 
+class EnvironmentMcpServerView(TypedDict):
+    """
+    An MCP server installed on this environment.
+    """
+
+    displayName: str
+    name: str
+    """
+    Environment-local name. A session's tools of this server are named
+    `<name>__<tool>`.
+    """
+
+
 EnvironmentPowerStateView: TypeAlias = (
     Literal['running'] | Literal['paused'] | Literal['suspended'] | Literal['stopped']
 )
@@ -5300,6 +5313,12 @@ class EnvironmentAgentListResponse(TypedDict):
     """
     The agents advertised by the environment's current daemon.
     """
+    mcpServers: NotRequired[list[EnvironmentMcpServerView]]
+    """
+    The MCP servers installed on the environment, as its current daemon
+    advertises them. A session offers them to its model through the
+    `environment` setting of its `mcp` feature.
+    """
 
 
 class EnvironmentCreateParams(TypedDict):
@@ -5408,6 +5427,37 @@ class EnvironmentListParams(TypedDict):
     """
     Only environments in this lifecycle state. `closed` lists closed
     environments without `includeClosed`.
+    """
+
+
+class EnvironmentMcpConfig(TypedDict):
+    """
+    How a session uses the MCP servers its active environment advertises:
+    the stdio servers an operator installed on the machine. They are not in
+    the universe catalog, so exposure and approval are set here for all of
+    them.
+
+    Lightspeed always runs these servers on the environment and calls them
+    itself, so they work with every model provider. A server's process is
+    shared by the session's calls and keeps its state, such as an open browser
+    page, until it has been unused for a while. The next call then starts a
+    new process and tells the model that the earlier state is gone.
+
+    The servers belong to the active environment and need `exec` access to it.
+    Their tools are named `<server>__<tool>`.
+    """
+
+    approval: NotRequired[RemoteMcpApprovalPolicy]
+    exposure: NotRequired[RemoteMcpExposure]
+    """
+    `search`, the default, lets the model find tools on demand and starts
+    a server only when one is used. `inject` puts every tool into each
+    request, which starts the servers when a turn begins.
+    """
+    servers: NotRequired[list[str] | None]
+    """
+    Non-empty subset of the advertised server names offered to this
+    session; absent offers every advertised server.
     """
 
 
@@ -5737,6 +5787,11 @@ class McpFeature(TypedDict):
     catalog. Server ids must be unique; an empty list grants no MCP tools.
     """
 
+    environment: NotRequired[EnvironmentMcpConfig | None]
+    """
+    Offers the MCP servers installed on the session's active environment.
+    Absent offers none. Requires the `environments` feature.
+    """
     servers: NotRequired[list[McpServerAttachment]]
     version: NotRequired[int]
 

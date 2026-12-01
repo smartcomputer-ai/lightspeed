@@ -348,6 +348,37 @@ describe("MCP feature config", () => {
       },
     });
   });
+
+  it("spells out how environment servers are offered and keeps a named subset", () => {
+    const environments = { environments: [{ environmentId: "devbox", access: "exec" }] };
+    const normalized = (environment: unknown) =>
+      (normalizeSessionConfig({ features: { environments, mcp: { environment } } }) as { features: { mcp: unknown } }).features.mcp;
+    expect(normalized({})).toEqual({ servers: [], environment: { exposure: "search", approval: "never" } });
+    expect(normalized({ exposure: "inject", approval: "always", servers: [" browser ", "", "postgres"] })).toEqual({
+      servers: [],
+      environment: { exposure: "inject", approval: "always", servers: ["browser", "postgres"] },
+    });
+    // A list left with no name offers every installed server.
+    expect(normalized({ servers: ["", " "] })).toEqual({
+      servers: [],
+      environment: { exposure: "search", approval: "never" },
+    });
+    expect(normalizeSessionConfig({ features: { mcp: { servers: [] } } })).toEqual({ features: { mcp: { servers: [] } } });
+  });
+
+  it("needs the Environments feature and distinct server names", () => {
+    const environments = { environments: [{ environmentId: "devbox", access: "exec" }] };
+    const environment = { exposure: "search", approval: "never" };
+    expect(configError({ features: { environments, mcp: { servers: [], environment } } })).toBeNull();
+    expect(configError({ features: { mcp: { servers: [], environment } } })).toContain("Environments feature");
+    expect(configError({
+      features: { environments, mcp: { servers: [], environment: { ...environment, servers: ["browser", " browser"] } } },
+    })).toContain("only once");
+    // A separator typed before the next name is not an error yet.
+    expect(configError({
+      features: { environments, mcp: { servers: [], environment: { ...environment, servers: ["browser", ""] } } },
+    })).toBeNull();
+  });
 });
 
 describe("attachment validation and source discovery", () => {

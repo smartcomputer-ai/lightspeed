@@ -54,7 +54,9 @@ fn interaction_view(
                 title: subject,
                 options: options.iter().map(|o| o.name.clone()).collect(),
             },
-            harness::InteractionKind::Input => InteractionSubjectView::Question { message: subject },
+            harness::InteractionKind::Input => {
+                InteractionSubjectView::Question { message: subject }
+            }
         },
         fields: fields.iter().map(interaction_field_to_api).collect(),
     }
@@ -1117,7 +1119,11 @@ mod tests {
             .map(|(index, event)| stored(index as u64 + 1, event))
             .collect::<Vec<_>>();
         let runs = external_runs(&entries).unwrap();
-        assert_eq!(runs[&1].status, ApiRunStatus::Running, "a question holds nothing");
+        assert_eq!(
+            runs[&1].status,
+            ApiRunStatus::Running,
+            "a question holds nothing"
+        );
 
         let permission = request("interaction_2", harness::InteractionKind::Approval, true);
         let completed = ExternalEvent::RunCompleted {

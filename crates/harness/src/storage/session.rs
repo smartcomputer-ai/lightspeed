@@ -2304,7 +2304,7 @@ mod tests {
     /// A real event of the kind a projection branches on. Stores decode what they
     /// append, so a fixture cannot stand in with an empty payload.
     fn event_of_kind(kind: &str) -> CoreAgentEvent {
-        use crate::{InteractionEvent, CoreAgentLifecycleEvent, RunEvent, RunId};
+        use crate::{CoreAgentLifecycleEvent, InteractionEvent, RunEvent, RunId};
         let run_id = RunId::new(1);
         match kind {
             event_kind::LIFECYCLE_OPENED => {
@@ -2342,37 +2342,41 @@ mod tests {
             }
             event_kind::RUN_STARTED => CoreAgentEvent::Run(RunEvent::Started { run_id }),
             event_kind::RUN_CANCELLED => CoreAgentEvent::Run(RunEvent::Cancelled { run_id }),
-            event_kind::INTERACTION_REQUESTED => CoreAgentEvent::Interaction(InteractionEvent::Requested {
-                interaction: crate::InteractionRequest {
-                    interaction_id: crate::InteractionId::new("interaction_1"),
-                    run_id,
-                    kind: crate::InteractionKind::Approval,
-                    fields: Vec::new(),
-                    subject: crate::InteractionSubject::McpToolCall {
-                        server_id: "server".to_owned(),
-                        server_label: "server".to_owned(),
-                        tool_name: "tool".to_owned(),
-                        arguments_ref: crate::BlobRef::from_bytes(b"{}"),
+            event_kind::INTERACTION_REQUESTED => {
+                CoreAgentEvent::Interaction(InteractionEvent::Requested {
+                    interaction: crate::InteractionRequest {
+                        interaction_id: crate::InteractionId::new("interaction_1"),
+                        run_id,
+                        kind: crate::InteractionKind::Approval,
+                        fields: Vec::new(),
+                        subject: crate::InteractionSubject::McpToolCall {
+                            server_id: "server".to_owned(),
+                            server_label: "server".to_owned(),
+                            tool_name: "tool".to_owned(),
+                            arguments_ref: crate::BlobRef::from_bytes(b"{}"),
+                        },
+                        continuation: crate::InteractionContinuation::ProviderMcp {
+                            provider_request_id: "request".to_owned(),
+                        },
                     },
-                    continuation: crate::InteractionContinuation::ProviderMcp {
-                        provider_request_id: "request".to_owned(),
-                    },
-                },
-            }),
+                })
+            }
             event_kind::INTERACTION_RUN_PARKED => {
                 CoreAgentEvent::Interaction(InteractionEvent::RunParked { run_id })
             }
             event_kind::INTERACTION_RUN_UNPARKED => {
                 CoreAgentEvent::Interaction(InteractionEvent::RunUnparked { run_id })
             }
-            event_kind::INTERACTION_RESPONDED => CoreAgentEvent::Interaction(InteractionEvent::Responded {
-                interaction_id: crate::InteractionId::new("interaction_1"),
-                run_id,
-                action: crate::InteractionAction::Accept,
-                values: Default::default(),
-                note: None,
-                responded_by: None,
-            }),
+            event_kind::INTERACTION_RESPONDED => {
+                CoreAgentEvent::Interaction(InteractionEvent::Responded {
+                    interaction_id: crate::InteractionId::new("interaction_1"),
+                    run_id,
+                    action: crate::InteractionAction::Accept,
+                    values: Default::default(),
+                    note: None,
+                    responded_by: None,
+                })
+            }
             other => panic!("no fixture for event kind {other}"),
         }
     }

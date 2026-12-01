@@ -18,7 +18,7 @@ The protocol has three planes. Each runs over its own WebSocket connection.
 
 | Plane | Client (dials) | Server | Version number | Purpose |
 | --- | --- | --- | --- | --- |
-| Data | The Lightspeed runtime | `lightspeed-envd` in the environment | `ENVD_PROTOCOL_VERSION` | Filesystem, transfer, process, job, and agent operations in one environment. |
+| Data | The Lightspeed runtime | `lightspeed-envd` in the environment | `ENVD_PROTOCOL_VERSION` | Filesystem, transfer, process, job, and server operations in one environment. |
 | Controller | The Lightspeed runtime | A provider controller | `CONTROLLER_PROTOCOL_VERSION` | Create, observe, power, and close the provider's targets. |
 | Registration | `lightspeed-envd` | The Lightspeed environment gateway | `ENVD_PROTOCOL_VERSION` | Admit an outbound daemon and ask it for reverse-dialed data streams. |
 
@@ -211,9 +211,9 @@ Reasons by kind:
 | Kind | Reasons |
 | --- | --- |
 | `permissionDenied` | `outsideRoot`, `daemonState`, `filePermission`, `invalidSignature`, `invalidRegistrationKey`, `registrationKeyRevoked` |
-| `notFound` | `expired` (the handle was evicted, or the agent instance's record expired), `daemonRestarted` (the handle belongs to an earlier daemon instance), `unknownDaemon`, `unknownAgent` (the environment has no such launch definition) |
-| `capabilityUnavailable` | `filesystem`, `filesystemWrite`, `process`, `processPty`, `job`, `agent`, `power`, `ingress` |
-| `failedPrecondition` | `inputClosed`, `ifMatchFailed`, `createCondition`, `notEmpty`, `isDirectory`, `notDirectory`, `notRegularFile`, `symlinkLoop`, `symlinkRejected`, `filesystemRoot`, `crossDevice`, `noSpace`, `jobIdInUse`, `agentInstanceIdInUse`, `operationIdInUse`, `transferPhase`, `transferOffset`, `digestMismatch`, `environmentClosed`, `identityInUse`, `ownerMismatch`, `templateDeprecated`, `ingressUnsupported`, `targetNotActive` |
+| `notFound` | `expired` (the handle was evicted, or the server instance's record expired), `daemonRestarted` (the handle belongs to an earlier daemon instance), `unknownDaemon`, `unknownServer` (the environment has no such launch definition) |
+| `capabilityUnavailable` | `filesystem`, `filesystemWrite`, `process`, `processPty`, `job`, `server`, `power`, `ingress` |
+| `failedPrecondition` | `inputClosed`, `ifMatchFailed`, `createCondition`, `notEmpty`, `isDirectory`, `notDirectory`, `notRegularFile`, `symlinkLoop`, `symlinkRejected`, `filesystemRoot`, `crossDevice`, `noSpace`, `jobIdInUse`, `serverInstanceIdInUse`, `operationIdInUse`, `transferPhase`, `transferOffset`, `digestMismatch`, `environmentClosed`, `identityInUse`, `ownerMismatch`, `templateDeprecated`, `ingressUnsupported`, `targetNotActive` |
 | `busy` | `requestLimit`, `transferCapacity`, `rateLimited`, `capacityExhausted` |
 | `aborted` | `cancelled`, `sourceChanged` |
 
@@ -270,7 +270,7 @@ it, a server answers `busy` with reason `requestLimit` at once.
 On the data plane, the client notification `$/cancelRequest {id}` aborts a
 pending request for a method the manifest marks as abortable. These methods
 stop waiting or walking and answer `aborted` with reason `cancelled`. An
-aborted `process/read` never advances the output cursor. An `agent/read`
+aborted `process/read` never advances the output cursor. A `server/read`
 acknowledgement can commit before cancellation. Every other method ignores
 the notification and runs to a consistent state. An unknown or finished id is
 ignored. The controller plane has no cancellation.
@@ -438,7 +438,7 @@ channel to the guest and applies the most escalated stage whose threshold
 `idleForMs` has reached and whose power state the template supports; `close`
 always qualifies. The protocol crate's
 [`IdlePolicy::due_action`](../../../crates/environment-protocol/src/idle.rs)
-implements that rule. Running processes, jobs, agent instances, and leftover
+implements that rule. Running processes, jobs, server instances, and leftover
 process groups hold `idleForMs` at zero, so they keep the target awake.
 
 ### Data routes
@@ -501,7 +501,7 @@ provider:
 2. wakes a powered-down target when its data route is dialed, holding the
    upgrade at most 5 seconds before it answers a typed refusal;
 3. decides idleness from the daemon's `env/getIdle`, so running processes,
-   jobs, agent instances, and leftover process groups keep the target awake.
+   jobs, server instances, and leftover process groups keep the target awake.
 4. never powers a target down while it relays a data connection to it;
 5. reports `closed`, or `notFound` from `target/get`, for a target it
    removed on its own, such as by a lifetime limit or an idle
@@ -561,13 +561,13 @@ The response carries `protocolVersion`, `plane: data`, `serverInfo`, and:
 | --- | --- |
 | `daemonInstanceId` | Random per daemon start. A different value than on an earlier connection means the daemon restarted and the earlier instance's process handles are gone. |
 | `capabilities` | Capability families (below). |
-| `limits` | `maxConcurrentRequests`, `maxWaitMs`, and per-family ceilings. `limits.agent` is present exactly when `capabilities.agent` is present. |
+| `limits` | `maxConcurrentRequests`, `maxWaitMs`, and per-family ceilings. `limits.server` is present exactly when `capabilities.server` is present. |
 | `defaultCwd` | The daemon's working directory, the default `cwd` of commands. |
 | `homeDirectory` | The home directory of the user commands run as, when it lies inside the filesystem root. |
 
 A present `filesystem` capability covers `fs/*`, including search, glob and
 scan. `filesystem.transfer` separately enables `transfer/*`; an omitted flag
-means transfers are unavailable. The `process`, `job`, and `agent`
+means transfers are unavailable. The `process`, `job`, and `server`
 capabilities enable their corresponding method families. `filesystem.write`
 is false on a daemon started read-only, and `process.pty` says whether
 `process/start` accepts `pty`. A request that needs an absent family or fact
@@ -578,7 +578,7 @@ is `capabilityUnavailable` before any side effect.
 | Method | Counts as use | Abortable | Needs | Purpose |
 | --- | --- | --- | --- | --- |
 | `initialize` | No | | | Handshake. |
-| `env/getIdle` | No | | | `idleForMs` since the last use, zero while a process root, job, agent instance, or leftover process group is running. Includes diagnostic counts. |
+| `env/getIdle` | No | | | `idleForMs` since the last use, zero while a process root, job, server instance, or leftover process group is running. Includes diagnostic counts. |
 | `$/cancelRequest` | No | | | Notification: abort a pending abortable request. |
 | `fs/readFile` | Yes | | `filesystem` | Read at most `maxBytes` of a regular file from `offset`. |
 | `fs/writeFile` | Yes | | `filesystem.write` | Write a file atomically, with `create`, `ifMatch`, and `executable`; answers the new `version`. |
@@ -598,112 +598,221 @@ is `capabilityUnavailable` before any side effect.
 | `job/start` | Yes | | `job` | Start jobs, or replay an identical earlier start. |
 | `job/read` | No | Yes | `job` | Read jobs' summaries and output pages. |
 | `job/cancel` | Yes | | `job` | Cancel jobs and optionally their dependents. |
-| `agent/start` | Yes | | `agent` | Start an advertised agent in a working directory, or retrieve its existing state on retry. |
-| `agent/send` | Yes | | `agent` | Deliver a single line to stdin under an instance-scoped operation ID. |
-| `agent/read` | No | Yes | `agent` | Read sequenced stdout messages and optionally acknowledge a committed range. |
-| `agent/stop` | Yes | | `agent` | Stop the owned process tree. Its journal stays readable. |
+| `server/start` | Yes | | `server` | Start an advertised server in a working directory, or retrieve the state of the instance it addresses. |
+| `server/send` | Yes | | `server` | Deliver a single line to stdin under an operation ID scoped to the instance or its key. |
+| `server/read` | No | Yes | `server` | Read sequenced stdout messages and optionally acknowledge a committed range. |
+| `server/stop` | Yes | | `server` | Stop the owned process tree. Its journal stays readable. |
 
 Methods that count as use reset the environment's idle clock. Handshakes,
 idle reports, cancellations, and scans do not, so discovery and a
 provider's idle policy can look at an environment without keeping it awake.
-The idle clock also restarts when the last running process, job, agent instance, or
+The idle clock also restarts when the last running process, job, server instance, or
 leftover process group ends: a service that a command started and left
 running keeps `idleForMs` at zero like running work.
 
-### Configured agents
+### Configured servers
 
-The included daemon supports `agent/*` on Linux and macOS. The environment
-operator installs the agents and configures their credentials. At startup, envd
-reads their launch definitions from `agents.json` in its private state directory.
-For example, this definition starts OpenCode over the Agent Client Protocol (ACP).
+The included daemon supports `server/*` on Linux and macOS. A server is a
+process the operator installs on the environment and Lightspeed talks to over
+stdin and stdout, one line per message. Two kinds exist:
+
+- **Agent servers** speak the Agent Client Protocol (ACP). They are the
+  [installed agents](../using-lightspeed/sessions-and-runs.md#run-an-installed-agent-on-an-environment)
+  a session can run on.
+- **MCP servers** speak the Model Context Protocol over stdio.
+
+envd moves the lines and never interprets them. The operator installs each
+server and configures its credentials. At startup, envd reads the launch
+definitions from `servers.json` in its private state directory. The file has
+one section per kind, each a map from the server's name to its definition:
 
 ```json
 {
-  "agents": [
-    {
-      "agentId": "opencode",
+  "agentServers": {
+    "opencode": {
       "displayName": "OpenCode",
-      "driver": "acp",
-      "argv": ["opencode", "acp"]
+      "command": "opencode",
+      "args": ["acp"]
     }
-  ]
+  },
+  "mcpServers": {
+    "browser": {
+      "command": "npx",
+      "args": ["@playwright/mcp"]
+    }
+  }
 }
 ```
 
-Use an absolute executable path or a program name. Names resolve at startup
-through the absolute directories in the definition's `env.PATH`, if set, or in
-the daemon's `PATH`. The optional `env` string map also supplies environment
-variables to the process.
+A definition is the standard MCP stdio definition, so the snippet from an MCP
+server's documentation can be pasted into `mcpServers` as it is. A file that
+holds only a standard `mcpServers` object is a valid `servers.json`.
 
-envd advertises the unique `agentId`, `displayName`, and `driver` of each agent
-in `capabilities.agent.agents`. Launch details stay local. Restart envd to apply
+| Field | Meaning |
+| --- | --- |
+| `command` | Required. An absolute executable path, or a program name. Names resolve at startup through the absolute directories in the definition's `env.PATH`, if set, or in the daemon's `PATH`. |
+| `args` | Optional arguments. |
+| `env` | Optional string map of environment variables for the process. Values are literal: `${VAR}` is not expanded. |
+| `type` | Optional. Only `"stdio"` is accepted. |
+| `displayName` | Optional. Defaults to the name. |
+
+envd refuses to start when it cannot honor a definition, and its error names
+the entry. This includes a `url` or a `type` other than `stdio`, because
+servers reached over HTTP belong in the universe's MCP catalog. It also
+includes any unknown member, such as another client's `disabled`: ignoring it
+would run a server its operator switched off.
+
+envd advertises the `driver` (`acp` or `mcp`), `name`, and `displayName` of
+each server in `capabilities.server.servers`. A name is unique among the
+servers of its driver. Launch details stay local. Restart envd to apply
 changes. Removing a definition prevents new launches, and clients can still
-drain existing instances through `agent/read`. To test an installed ACP v1
+drain existing instances through `server/read`. To test an installed ACP v1
 agent, follow [Test ACP sessions](../development/testing-and-evaluation.md#test-acp-sessions).
 
 Optional top-level `maxMessageBytes` and `maxUnacknowledgedBytes` default
 to 8 MiB per line and 1 GiB per instance respectively. The backlog must fit
 at least one maximum-size message plus its LF. The daemon keeps its journal
-in SQLite under the state directory. Acknowledgements release stdout storage
-for reuse. Disk use also includes database overhead and retained operation
-receipts. On a fresh state directory, envd advertises the capability when it has
-a launch file. `limits.agent` advertises the two configured limits along with
-`maxReadEntries`, `maxReadBytes`, `maxStderrBytes`, `stopGraceMs`, `readLeaseMs`,
-`recordRetentionMs`, and `unreadRetentionMs`.
+in SQLite under the state directory. Disk use also includes database overhead
+and retained operation receipts. On a fresh state directory, envd advertises
+the capability when it has a launch file. `limits.server` advertises the two
+configured limits along with `maxReadEntries`, `maxReadBytes`,
+`maxStderrBytes`, `stopGraceMs`, `readLeaseMs`, `recordRetentionMs`,
+`unreadRetentionMs`, `maxIdleStopMs`, and `timedRetentionMs`.
 
-### Agent calls
+### State of an MCP server per session
 
-To launch, a caller supplies the advertised `agentId`, a fresh `instanceId`, and
-an optional absolute `cwd`. Each instance ID identifies one process tree and its
-journal across connections. Repeating an identical start observes that instance.
-An unknown agent ID returns `notFound` with reason `unknownAgent`.
+Lightspeed runs one process of an MCP server for each session that uses it,
+all from the same definition. A definition must therefore be safe to run
+several times at once. A fixed profile directory, lock file, or port in the
+definition is shared by every session's process, and a server that needs it
+for itself fails for the second session.
 
-Each `agent/send` carries the bytes of one line as padded base64. The daemon
+envd gives each of these processes its key in the `LIGHTSPEED_SERVER_KEY`
+environment variable. For an MCP server that Lightspeed starts, the key is the
+session's ID. A definition cannot set this variable, and a process started by
+instance ID, such as an agent, does not have it.
+
+A launch script can use the key to give each session something of its own.
+Point `command` at the script in place of the server. This one keeps a
+browser profile per session, so a session's logins survive its process
+stopping after an idle period:
+
+```sh
+#!/bin/sh
+dir="/var/lib/browser/${LIGHTSPEED_SERVER_KEY:?}"
+mkdir -p "$dir"
+exec npx @playwright/mcp --user-data-dir "$dir"
+```
+
+envd does not create or remove such directories. Remove old ones yourself, for
+example with a scheduled job that deletes those unused for a month.
+
+A script that needs no state after its process ends can use a temporary
+directory instead and needs no key:
+
+```sh
+#!/bin/sh
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+trap 'exit 143' TERM INT
+npx @playwright/mcp --user-data-dir "$dir"
+```
+
+### Server calls
+
+To launch, a caller supplies the advertised `driver` and `name`, an optional
+absolute `cwd`, and the instance to address. An unknown server returns
+`notFound` with reason `unknownServer`.
+
+A start addresses its instance in one of two ways:
+
+- **By ID** (`{"by": "id", "instanceId": ...}`). The caller chooses a fresh
+  `instanceId`. Each instance ID identifies one process tree and its journal
+  across connections. Repeating an identical start observes that instance.
+- **By key** (`{"by": "key", "key": ..., "startId": ..., "idleStopMs": ...}`).
+  envd keeps at most one live instance per server and key. The start returns
+  it, or starts the key's next generation when none is live. The response's
+  `keyed` member carries the `instanceId`, the `generation` counted from one,
+  and `startedBy`, the `startId` of the request that created that generation.
+  A caller that retries can therefore tell whether its own request started the
+  process. A stopping instance is awaited first, so two generations of a key
+  never run at once. The process finds the key in its `LIGHTSPEED_SERVER_KEY`
+  environment variable.
+
+Callers that share one process without coordinating use a key. Lightspeed
+starts an environment MCP server with the session as its key, so every tool
+call of the session reaches the same process.
+
+Each `server/send` carries the bytes of one line as padded base64. The daemon
 appends the framing LF. Retrying with the same operation ID and bytes returns
-the recorded outcome. `written` confirms a complete pipe write. Only the
-harness can confirm execution. If a crash leaves delivery uncertain, the
-daemon returns `unknown` and suppresses any repeat write.
+the recorded outcome with `replayed: true`. Exactly one request of an
+operation is not a replay. `written` confirms a complete pipe write. Only the
+server's own protocol can confirm execution. If a crash leaves delivery
+uncertain, the daemon returns `unknown` and suppresses any repeat write. The
+receipt's `writtenAfter` is the journal end from before the line was written.
+Output the line caused has a later sequence, so a caller looking for a reply
+reads from there.
 
-For `agent/read`, start at `after: 0` and use each page's `next` for the next
-read. Acknowledge sequences through `ack` only after durably importing them.
-The journal applies backpressure at `maxUnacknowledgedBytes`. Acknowledgements
-free space for new output. Each message has a `seq`, `data`, and `receivedMs`,
-the monotonic milliseconds since the daemon began capturing the instance's
-stdout. Gaps mark unavailable sequences. The largest permitted stdout message
-and the separate stderr tail together must fit a 12 MiB budget after base64
-encoding. A live instance counts toward `runningAgentCount` even while waiting
-for input.
+Operation IDs of a keyed instance are scoped to its server and key across
+generations. A send whose operation is recorded on an earlier generation
+writes nothing to the addressed instance. Its response names that generation
+in `recordedOn` and returns its receipt. A call repeated after its process was
+replaced therefore never runs twice.
+
+For `server/read`, start at `after: 0` and use each page's `next` for the next
+read. Each message has a `seq`, `data`, and `receivedMs`, the monotonic
+milliseconds since the daemon began capturing the instance's stdout. Gaps mark
+unavailable sequences. The largest permitted stdout message and the separate
+stderr tail together must fit a 12 MiB budget after base64 encoding. A live
+instance counts toward `runningServerCount` even while waiting for input.
+
+A start chooses what releases the journal with `release`:
+
+- **`acknowledged`** (the default). Acknowledge sequences through `ack` only
+  after durably importing them. The journal applies backpressure at
+  `maxUnacknowledgedBytes`, and acknowledgements free space for new output.
+- **`timed`**. envd releases each entry `limits.server.timedRetentionMs`
+  after it was written (five minutes on envd) and refuses a read that carries
+  `ack`. Reads never consume, so several callers can each pick their own reply
+  out of one journal. A position read after its release is a gap with reason
+  `expired`.
 
 ### Instance lifetime
 
-`agent/read` and `agent/send` renew the read lease and hold it while the request
-is in flight. envd stops the instance when the lease expires, after
-`limits.agent.readLeaseMs` of inactivity (30 minutes on envd). This lets the
-environment become idle if a client disappears. Clients waiting for agent output
-can keep the lease active by long-polling `agent/read`.
+`server/read` and `server/send` renew the read lease and hold it while the
+request is in flight. envd stops the instance when the lease expires, after
+`limits.server.readLeaseMs` of inactivity (30 minutes on envd). This lets the
+environment become idle if a client disappears. Clients waiting for output
+can keep the lease active by long-polling `server/read`.
 
-During a managed shutdown, envd refuses `agent/start` with `failedPrecondition`
+A keyed instance uses the `idleStopMs` of the start that created it in place
+of the read lease, from 1 to `limits.server.maxIdleStopMs`. A keyed start
+that finds the instance running also renews it. Nobody owns a keyed instance,
+so this window is what stops an unused one. The key's next start then gets a
+new process, and the state the old process held is gone.
+
+During a managed shutdown, envd refuses `server/start` with `failedPrecondition`
 (`environmentClosed`) and stops its live instances. It requests graceful
-termination and kills any tree still running after `limits.agent.stopGraceMs`.
+termination and kills any tree still running after `limits.server.stopGraceMs`.
 An instance that stops and settles is `stopped`. If envd has to abandon
 supervision, it kills the tree and records `interrupted`. After an abrupt exit,
 the next daemon start kills surviving process groups from the same boot and
 marks formerly live instances `interrupted`. Journals survive in the state
 directory. Clients can drain the old instance and launch a new one with a fresh
-`instanceId`.
+`instanceId`, or with the same key.
 
-Start and send receipts remain with the instance record after acknowledgement.
-An ended instance can expire after `limits.agent.recordRetentionMs` (seven days
-on envd), measured from when it ended. It is eligible once the journal has been
-acknowledged through its end or read through its end after the instance ended.
-An ended instance whose journal was never consumed to its end expires after
-`limits.agent.unreadRetentionMs` instead (30 days on envd).
-envd checks expiry at startup and before each `agent/start`. It removes the
+Start and send receipts remain with the instance record after its journal is
+released. An ended instance can expire after `limits.server.recordRetentionMs`
+(seven days on envd), measured from when it ended. It is eligible once the
+journal has been released through its end or read through its end after the
+instance ended. An ended instance whose journal was never consumed to its end
+expires after `limits.server.unreadRetentionMs` instead (30 days on envd).
+envd checks expiry at startup and before each `server/start`. It removes the
 expired journal, receipts, and diagnostics, and records the expired ID. A request
-for that ID, including `agent/start`, returns `notFound` with reason `expired`.
-envd forgets an expired ID after four times the record retention.
-An instance ID the daemon has never seen, or has forgotten, returns `notFound`
-without a reason.
+for that ID, including `server/start`, returns `notFound` with reason `expired`.
+envd forgets an expired ID after four times the record retention, and forgets
+a key with its last instance. An instance ID the daemon has never seen, or has
+forgotten, returns `notFound` without a reason.
 
 ### Paths and confinement
 

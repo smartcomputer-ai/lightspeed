@@ -107,7 +107,7 @@ impl AgentCallArgs {
             (None, Some(target), None) => {
                 harness::EnvironmentId::try_new(&target.environment_id)
                     .map_err(|error| ToolError::InvalidRequest { message: error.to_string() })?;
-                environment_protocol::ids::AgentId::new(&target.agent_id)
+                environment_protocol::ids::ServerName::new(&target.agent_id)
                     .map_err(|error| ToolError::InvalidRequest { message: error.to_string() })?;
             }
             (None, None, Some(id)) if self.label.is_none() && harness::SessionId::try_new(id).is_ok() => {}

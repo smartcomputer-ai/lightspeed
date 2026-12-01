@@ -70,12 +70,17 @@ pub enum PlatformError {
     EnvironmentPathConvention,
     #[error("execution capabilities or grace periods disagree with the platform")]
     Lifecycle,
-    #[error("agent capabilities and limits must be advertised together")]
-    AgentLimitsPresence,
-    #[error("agent journal limits cannot deliver a complete message within the advertised bounds")]
-    AgentJournalLimits,
-    #[error("duplicate environment agent id: {0}")]
-    DuplicateAgent(crate::ids::AgentId),
+    #[error("server capabilities and limits must be advertised together")]
+    ServerLimitsPresence,
+    #[error("server journal limits cannot deliver a complete message within the advertised bounds")]
+    ServerJournalLimits,
+    #[error("duplicate environment server: {driver} {name}")]
+    DuplicateServer {
+        driver: crate::ids::ServerDriverId,
+        name: crate::ids::ServerName,
+    },
+    #[error("server idle stop and timed retention limits must be positive")]
+    ServerLifetimeLimits,
     #[error("shell installation is invalid for this platform: {0:?}")]
     InvalidShell(ShellKind),
     #[error("duplicate shell identity: {0:?}")]

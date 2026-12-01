@@ -237,10 +237,11 @@ async fn reviewer_trial(installed: Option<Vec<String>>, scenario: Scenario) -> a
         .collect()
     });
     std::fs::write(
-        state_dir.join("agents.json"),
+        state_dir.join("servers.json"),
         serde_json::to_vec(&serde_json::json!({
-            "agents": [{"agentId":"reviewer","displayName":"Reviewer","driver":"acp",
-                          "argv":argv}]
+            "agentServers": {"reviewer": {
+                "displayName": "Reviewer", "command": argv[0], "args": argv[1..]
+            }}
         }))?,
     )?;
     let socket = cwd.join("daemon.sock");

@@ -555,10 +555,10 @@ impl Outbound {
             restart.executable.display()
         ));
         // The control session has ended, so no controller can reach a running
-        // agent until the replacement registers. Waiting would only keep the
-        // environment offline: stop the agents now. Their journals stay with
+        // server until the replacement registers. Waiting would only keep the
+        // environment offline: stop the servers now. Their journals stay with
         // the state directory, and the replacement serves them.
-        self.runtime.shutdown_agents().await;
+        self.runtime.shutdown_servers().await;
         let error = exec_replacement(
             restart,
             installed.protocol_version,

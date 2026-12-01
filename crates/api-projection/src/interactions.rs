@@ -120,9 +120,11 @@ pub fn interaction_field_from_api(field: &InteractionFieldView) -> harness::Inte
         description: field.description.clone(),
         required: field.required,
         input: match &field.input {
-            InteractionFieldInputView::Text { max_length } => harness::InteractionFieldInput::Text {
-                max_length: *max_length,
-            },
+            InteractionFieldInputView::Text { max_length } => {
+                harness::InteractionFieldInput::Text {
+                    max_length: *max_length,
+                }
+            }
             InteractionFieldInputView::Number {
                 integer,
                 minimum,

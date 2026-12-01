@@ -360,7 +360,32 @@ fn active_tools(
     api_kind: &ProviderApiKind,
 ) -> Result<Vec<ToolSpec>, PlanningError> {
     validate_tools_for_api_kind(state.tooling.tools.values(), api_kind)?;
-    Ok(state.tooling.tools.values().cloned().collect())
+    let environment = super::tooling::active_mcp_environment(state);
+    Ok(state
+        .tooling
+        .tools
+        .values()
+        .filter_map(|tool| {
+            let ToolKind::RemoteMcp(remote) = &tool.kind else {
+                return Some(tool.clone());
+            };
+            let Some(servers) = &remote.environment else {
+                return Some(tool.clone());
+            };
+            // Environment MCP servers belong to the active environment. A
+            // request built without one carries none of their tools, and one
+            // built with it names that environment for the adapter.
+            let mut bound = remote.clone();
+            bound.environment = Some(crate::RemoteMcpEnvironment {
+                servers: servers.servers.clone(),
+                active: Some(environment.clone()?),
+            });
+            Some(ToolSpec {
+                kind: ToolKind::RemoteMcp(bound),
+                ..tool.clone()
+            })
+        })
+        .collect())
 }
 
 /// Whether requests of this API kind can carry these tools. Hosts check this while
@@ -627,6 +652,7 @@ mod tests {
             id: crate::ToolId::new("mcp_echo"),
             execution: Default::default(),
             kind: ToolKind::RemoteMcp(crate::RemoteMcpToolSpec {
+                environment: None,
                 server_id: server_id.to_owned(),
                 record_revision: 1,
                 server_label: "echo".to_owned(),
@@ -677,6 +703,106 @@ mod tests {
         };
         assert!(message.contains("provider-executed MCP tool mcp_echo"));
         assert!(message.contains("OpenAiCompletions"));
+    }
+
+    /// A session with one attached environment and the spec that stands for
+    /// that environment's MCP servers.
+    fn state_with_environment_mcp(access: crate::EnvironmentAccess) -> CoreAgentState {
+        let mut state = CoreAgentState::new();
+        let mut tool = remote_mcp_tool(crate::ENVIRONMENT_MCP_SERVER_ID);
+        let ToolKind::RemoteMcp(spec) = &mut tool.kind else {
+            unreachable!("fixture is remote MCP")
+        };
+        spec.execution = crate::RemoteMcpExecution::Runtime;
+        spec.allowed_tools = None;
+        spec.environment = Some(crate::RemoteMcpEnvironment {
+            servers: Some(vec!["browser".to_owned()]),
+            active: None,
+        });
+        state.tooling.tools.insert(tool.id.clone(), tool);
+        state.lifecycle.config = Some(crate::SessionConfig {
+            model: crate::ModelSelection {
+                api_kind: ProviderApiKind::OpenAiCompletions,
+                provider_id: "provider".to_owned(),
+                model: "model".to_owned(),
+            },
+            generation: Default::default(),
+            limits: Default::default(),
+            context: crate::ContextConfig {
+                input_limit_tokens: None,
+                compaction: None,
+            },
+            features: crate::FeaturesConfig {
+                environments: Some(crate::EnvironmentsFeature {
+                    environments: vec![crate::EnvironmentAttachment {
+                        environment_id: "environment-a".to_owned(),
+                        default: false,
+                        access,
+                        working_directory: Some("/work".to_owned()),
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        });
+        state
+    }
+
+    fn bound_environment(tools: &[ToolSpec]) -> Option<crate::RemoteMcpActiveEnvironment> {
+        tools.iter().find_map(|tool| match &tool.kind {
+            ToolKind::RemoteMcp(spec) => spec.environment.as_ref()?.active.clone(),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn environment_mcp_tools_follow_the_active_environment_with_exec_access() {
+        let api_kind = ProviderApiKind::OpenAiCompletions;
+        let mut state = state_with_environment_mcp(crate::EnvironmentAccess::Exec);
+        assert!(
+            active_tools(&state, &api_kind).unwrap().is_empty(),
+            "no environment is active, so its servers offer nothing"
+        );
+
+        state.environment.active_environment_id = Some(crate::EnvironmentId::new("environment-a"));
+        let tools = active_tools(&state, &api_kind).unwrap();
+        assert_eq!(
+            bound_environment(&tools),
+            Some(crate::RemoteMcpActiveEnvironment {
+                environment_id: crate::EnvironmentId::new("environment-a"),
+                working_directory: Some("/work".to_owned()),
+            }),
+            "the request names the environment its tools run on"
+        );
+        let ToolKind::RemoteMcp(stored) = &state.tooling.tools.values().next().unwrap().kind else {
+            unreachable!("fixture is remote MCP")
+        };
+        assert_eq!(
+            stored.environment.as_ref().unwrap().active,
+            None,
+            "session state stays unbound"
+        );
+
+        state.environment.active_environment_id = Some(crate::EnvironmentId::new("environment-b"));
+        assert!(
+            active_tools(&state, &api_kind).unwrap().is_empty(),
+            "an environment that is not attached offers nothing"
+        );
+    }
+
+    #[test]
+    fn environment_mcp_tools_need_exec_access_or_more() {
+        use crate::EnvironmentAccess::{Edit, Exec, Jobs, Read};
+        // Access is a ladder: a level that includes running commands
+        // includes running the environment's servers.
+        for (access, offered) in [(Read, false), (Edit, false), (Exec, true), (Jobs, true)] {
+            let mut state = state_with_environment_mcp(access);
+            state.environment.active_environment_id =
+                Some(crate::EnvironmentId::new("environment-a"));
+            let tools = active_tools(&state, &ProviderApiKind::OpenAiCompletions).unwrap();
+            assert_eq!(bound_environment(&tools).is_some(), offered, "{access:?}");
+            assert_eq!(tools.is_empty(), !offered, "{access:?}");
+        }
     }
 
     #[test]

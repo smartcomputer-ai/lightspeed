@@ -1,8 +1,9 @@
 # P213 — Environment MCP servers over envd stdio
 
-**Status** — Proposed, 2026-11-30. The `agent/*` surface becomes `server/*`
-with a `servers.json` launch file. The rest needs the
-[open decisions](#open-decisions) answered before work starts.
+**Status** — Implemented, 2026-12-01, on `feature/environment-agent-protocol`
+(uncommitted). Unit and integration tests pass, including the runtime client
+against a real environment daemon and a stdio MCP server. Not yet run through
+a live session with a model: see [Verification](#verification).
 
 ## Servers that only run next to the workspace
 
@@ -19,19 +20,20 @@ External agents do not need this. An ACP agent already runs inside the
 environment and can be handed servers in `session/new` `mcpServers`. This
 document is about native Lightspeed sessions.
 
-## What already exists
+## What existed before
 
-**envd supervises line-framed stdio processes.** The `agent/*` methods
-([crates/environment-protocol/src/data/agent.rs](../../crates/environment-protocol/src/data/agent.rs))
+**envd supervised line-framed stdio processes.** The `agent/*` methods, now
+`server/*`
+([crates/environment-protocol/src/data/server.rs](../../crates/environment-protocol/src/data/server.rs)),
 start an operator-defined launch, write whole lines to stdin, journal whole
 stdout lines durably, drain stderr into a bounded tail and apply
 backpressure. envd never parses the lines. The advertised `driver` tells the
-runtime how to interpret them. Today only `acp` exists, and the runtime ignores
+runtime how to interpret them. Only `acp` existed, and the runtime ignored
 other drivers
 ([environments/sources.rs](../../crates/temporal-runtime/src/environments/sources.rs),
 [external_session.rs](../../crates/temporal-runtime/src/worker/activities/external_session.rs)).
 
-The surface already has these properties:
+The surface already had these properties:
 
 - **Reads do not consume.** Re-reading a retained position returns the same
   entries. Only an explicit acknowledgement releases them.
@@ -120,7 +122,7 @@ directory. It has one section per kind, each a map from name to definition:
   "mcpServers": {
     "browser": {
       "command": "npx",
-      "args": ["@playwright/mcp", "--user-data-dir", "/var/lib/browser"]
+      "args": ["@playwright/mcp"]
     }
   }
 }
@@ -152,103 +154,139 @@ starts a server by itself. Starting at boot would hold the environment awake.
 
 ### envd: keyed servers
 
-Four additions, each opt-in on `server/start`. They are generic supervision
-features; envd still does not parse MCP.
+Additions to `server/*`, each opt-in. They are generic supervision features;
+envd still does not parse MCP.
 
-**Keyed start.** A start names either an `instanceId`, as today, or a `key`.
-For a key, envd returns the live instance for that server and key, or starts a
-new one. The response carries the instance id, a per-key generation and
-whether this start replaced an ended generation. Concurrent keyed starts
-receive the same instance.
+**Keyed start.** A start addresses its instance by id, as before, or by key.
+For a key, envd returns the live instance for that server and key, or starts
+the key's next generation. A stopping instance is awaited first, so two
+generations never overlap. The request carries a `startId`, and the response
+reports the instance id, the generation and `startedBy`: the `startId` that
+created that generation.
 
 **Idle stop.** A keyed start sets `idleStopMs`, bounded by
 `limits.server.maxIdleStopMs`. envd stops the instance after that long without
 a send or a read. An in-flight read counts as use for its whole wait, as the
-read lease does today.
+read lease does. A keyed start that finds the instance running renews it.
 
 **Sends deduplicated per key.** For keyed instances, envd records operation
-ids per server and key, across generations. A send whose operation id was
-recorded against an earlier generation is not written. It returns that
-generation's instance id and receipt instead. Each send receipt also records
-the journal end at the moment of the write, `writtenAfter`, so a reader knows
-where the response can start.
+ids per server and key, across generations. A send whose operation is
+recorded on another generation is not written. Its response names that
+generation in `recordedOn` and returns its receipt. Every receipt carries
+`writtenAfter`, the journal end from before the line was written, so a reader
+knows where a reply can start. It also carries `replayed`, which is false for
+exactly one request of an operation. An operation can therefore serve as a
+claim.
 
-**Timed release.** A start chooses `release: "acknowledged"` (today's
-behavior) or `"timed"`. Under timed release envd releases entries
-`limits.server.timedRetentionMs` after they are written, and rejects
-acknowledgements. A position read after its release is a gap, which the
-journal already represents.
+**Timed release.** A start chooses `release: "acknowledged"` (the default) or
+`"timed"`. Under timed release envd releases entries
+`limits.server.timedRetentionMs` after they are written (five minutes), and
+refuses acknowledgements. A position read after its release is a gap with
+reason `expired`.
 
-ACP starts with an `instanceId` and acknowledged release, unchanged.
+ACP starts by instance id with acknowledged release, unchanged.
 
 ### Runtime: one call
 
-Each environment MCP call is one stateless activity on the existing MCP
+Each environment MCP call is one stateless exchange on the existing MCP
 execution path. Approval, search, validation, media and rendering are shared
 with catalog servers. The session workflow does not change.
 
-1. **Start.** Keyed `server/start` with the session id as key, the session's
+1. **Start.** Keyed `server/start` with the session id as key, a 15-minute
    idle window and timed release.
 2. **Initialize.** Send the `initialize` request and the `initialized`
-   notification under fixed per-instance operation ids, then read until the
-   `initialize` reply. envd writes each once, and concurrent first calls get
-   the recorded outcome. The bytes are built only from configuration, so every
-   sender produces the same ones.
-3. **Send.** Send `tools/call` with the tool call id as both the JSON-RPC id
-   and the operation id.
+   notification under fixed per-instance operation ids. envd writes each
+   once. Nobody waits for the `initialize` reply: the server reads the
+   handshake before any request, in the order envd wrote the lines. The bytes
+   are built only from constants, so every sender produces the same ones.
+3. **Send.** Send `tools/call` with an id derived from the tool call's
+   identity (session, run, turn, batch and call) as both the JSON-RPC id and
+   the operation id.
 4. **Read.** Read from the receipt's `writtenAfter` and keep only the
    response with the call's id.
 
-A retried activity repeats the same steps. The deduplicated send returns the
+A repeat of the same call repeats the steps. The deduplicated send returns the
 original receipt, and the read finds the response from that position. If the
-receipt belongs to an ended generation, the activity reads that generation's
-retained journal. A response found there is the result. Otherwise the call
-reports **outcome unknown**. A call is never sent to a new process after its
+receipt is on another generation, the call reads that generation's retained
+journal. A response found there is the result. Otherwise the call reports
+that its outcome is unknown. A call is never sent to a new process after its
 first send, since a repeated click or statement could change state twice.
+
+Runtime MCP calls are not retried by their activity today, so a repeat
+happens only when a worker is replaced mid-call.
 
 ### Lifetime
 
 One server process serves one session on one environment, keyed by the
-session. Every call renews it. After the idle window without a call, envd
-stops it. The next call starts a fresh process at a new generation. State
-never outlives the process.
+session. Every call renews it. After 15 minutes without a call, envd stops
+it. The next call starts a fresh process at a new generation. State never
+outlives the process.
 
-The default window is 15 minutes, matching non-restorable external agents.
-Idle is measured from the last call, not from the end of the run. A run whose
-gap between two calls to the same server exceeds the window loses that
-server's state. A daemon restart, a suspended environment, an oversized line
-or a crash also end the process.
+The window matches non-restorable external agents. Idle is measured from the
+last call, not from the end of the run. A run whose gap between two calls to
+the same server exceeds the window loses that server's state. A daemon
+restart, a suspended environment, an oversized line or a crash also end the
+process.
 
-When a start replaced an ended generation, the call result tells the model
-that earlier pages, connections or transactions are gone. Server
-descriptions say that state lasts while the server is in use and for a short
-idle window. Operators can keep durable state on disk where the server
-supports it. For example, Playwright's `--user-data-dir` keeps cookies and
-logins across restarts, and only open pages are lost.
+The first call on a replacement process tells the model that earlier pages,
+connections or transactions are gone. Listing tools may have started that
+process, so "which caller started it" does not identify that call. Instead,
+each call on a generation after the first sends an MCP `ping` under a fixed
+per-instance operation id. The one caller whose send was not a replay carries
+the note.
 
 Ending a session or switching environments needs no action. The old
 process stops at its idle window.
+
+### State on disk per session
+
+Every session runs its own process of a server from one definition. An
+exclusive resource named in the definition, such as a browser profile
+directory, a lock file or a port, is therefore contended as soon as two
+sessions use the server at once.
+
+envd adds one thing: a keyed process finds its key in the
+`LIGHTSPEED_SERVER_KEY` environment variable. The key is the session's id. A
+definition cannot set the variable, and an instance started by id does not
+have it.
+
+Everything else is the operator's launch script. It can derive a directory
+from the key, so each session has its own browser profile and its logins
+survive the idle stop, or use a temporary directory per process when nothing
+has to survive. Creating and removing those directories is the script's job.
+The environment protocol reference has both scripts.
+
+envd deliberately does not manage state directories or expand variables in
+definitions.
 
 ### Wire details
 
 - A stdout line that is not JSON-RPC is logged and skipped, not treated as a
   failure. Wrappers such as `npx` sometimes print banners to stdout.
 - A line above `maxMessageBytes` fails the instance in envd. The call reports
-  the size error, and the next call starts a new generation.
-- The stderr tail goes to worker diagnostics, not to the model.
-- Requests from the server are answered by whichever call activity reads
-  them, under the operation id `reply:<request id>`, so duplicate answers are
-  dropped. `roots/list` returns the attachment's working directory. Sampling
-  and elicitation are declined until interactions exist (see
-  [P212](p212-interactions.md)). A request that arrives while no call is in
-  flight waits for the next call.
-- Cancelling a run sends `notifications/cancelled` for its in-flight request
-  ids. Those calls report outcome unknown.
+  that its outcome is unknown, and the next call starts a new generation.
+- The server's stderr never reaches the model.
+- The client advertises no capabilities, so a compliant server sends it no
+  requests. Roots are left out on purpose. Playwright, offered roots, asks
+  for them as it starts and holds its first tool call until it is answered.
+  That request lands in the journal before any call's own read position, so
+  no call would see it. The process already runs in the working directory
+  that roots would name.
+- A request that still arrives while a call is reading is answered by that
+  call, under an operation id derived from the request id, so duplicate
+  answers are dropped. `roots/list` returns the working directory, `ping` is
+  answered, and anything else is refused. A request that arrives while no
+  call is reading is never answered. See [P212](p212-interactions.md) for
+  where elicitation could go.
+- A call waits 100 seconds for its reply, inside the deadline of a remote
+  tool call. On timeout it sends `notifications/cancelled` and reports that
+  its outcome is unknown.
 
 ### Session configuration
 
-`McpFeature` gains an optional `environment` setting. When it is absent, no
-environment server is exposed.
+`McpFeature` has an optional `environment` setting. When it is absent, no
+environment server is offered. It requires the `environments` feature.
+`exposure` defaults to `search` and `approval` to `never`.
 
 ```jsonc
 "mcp": {
@@ -256,7 +294,7 @@ environment server is exposed.
   "environment": {
     "exposure": "search",           // "search" | "inject"
     "approval": "never",            // "never" | "always"
-    "servers": ["browser"]          // optional allowlist of advertised ids
+    "servers": ["browser"]          // optional subset of the installed servers
   }
 }
 ```
@@ -264,35 +302,52 @@ environment server is exposed.
 - **Environment.** The setting applies to the active environment, the way
   environment prompts and skills resolve on the selected machine. Switching
   environments changes the tool set from the next turn.
-- **Access.** The attachment needs `exec` access. A server runs arbitrary code
-  with the environment's credentials, so a lower level would be a false
-  limit.
-- **Execution.** These servers always run in the Lightspeed worker, never at
-  the provider. They work on every provider kind, including Completions.
+- **Access.** The attachment needs `exec` access or more (`jobs` includes
+  it). A server runs arbitrary code with the environment's credentials, so a
+  lower level would be a false limit.
+- **Execution.** The servers run on the environment and are always called by
+  the Lightspeed runtime, never by a model provider. They work on every
+  provider kind, including Completions.
 - **Approval.** Catalog servers take approval from their record. Environment
   servers have no record, so the setting carries it.
 
 ### Inventory
 
-The environment handshake lists advertised servers without waking the machine,
-which is enough to name the servers in search mode. Tool lists are fetched
-with `tools/list` on the session's keyed instance, so listing never starts a
-second browser or database connection. Lists are cached by environment, server
-and daemon instance, so a restarted daemon is listed again. A
-`notifications/tools/list_changed` seen by any call invalidates the cache.
+The model sees the environment as one MCP server named `environment`. A tool
+of an installed server is named `<server>__<tool>`, such as
+`browser__navigate`. Search and injection then work as they do for a catalog
+server, and a session with several installed servers still has one entry.
 
-`search` fetches a list only when the model searches or calls a server.
-`inject` needs the list when the tool set is built, which starts the process
-at turn start whenever the cache is stale. `search` is the recommended
-exposure.
+Tool lists are fetched with `tools/list` on the session's keyed instance, so
+listing never starts a second browser or database connection. They are cached
+for five minutes by environment, daemon instance and server, so a restarted
+daemon is listed again. A `notifications/tools/list_changed` seen by a call
+drops that server's list. Checking one call's arguments lists only the server
+the call names.
+
+`search` fetches a list only when the model searches or calls a server. An
+environment that is asleep, unreachable or not active is a line in the search
+result, and the catalog servers' tools are still returned. `inject` needs
+the list when a request is built, which wakes the environment and starts
+every offered server on each turn whose cache is stale. `search` is the
+default.
 
 ### Tool specs
 
-The harness tool spec records where a server comes from. Catalog servers keep
-their record id and revision. Environment servers record the environment id
-and server name. Model-facing server names carry a prefix that cannot collide
-with a catalog server id. The harness branches only on these facts.
-Generations and connection details stay in the runtime and envd.
+One harness tool spec stands for the environment's servers. It is built from
+the session's setting alone, so preparing a toolset never dials an
+environment. It names no environment in session state.
+
+The reducer binds it when it is used. A model request carries the spec only
+when an environment is active and attached with `exec` access, and then names
+that environment and its working directory. A dispatched call carries the
+same binding. Switching environments therefore changes the tools from the
+next request, and nothing has to be prepared again. The session is known to
+the adapter and the executor from their own request, and is the key of the
+server process.
+
+An attached catalog server named `environment` collides with this spec, and
+the toolset is refused with that reason.
 
 ## Left out
 
@@ -300,11 +355,18 @@ Generations and connection details stay in the runtime and envd.
   someone who knows when runs end. That would be a controller workflow per
   session and server, renewing the process while the run that used it is
   active. Revisit if gaps longer than the idle window turn out to matter.
+- **A configurable idle window.** It is 15 minutes for every session.
+- **Cancelling with the run.** A cancelled run does not send
+  `notifications/cancelled` for its calls in flight. Only a timeout does.
 - **Sharing across sessions.** A sub-agent gets its own process, not its
   parent's browser.
+- **Code mode.** A script cannot call environment MCP tools. Its tool scope
+  is prepared without the session that owns the server process.
+- **Per-server approval.** One approval setting covers every environment
+  server of a session.
 - **Workspace-declared servers.** A `.mcp.json` in the working directory
   would let a repository declare its own servers. It needs a start variant
-  that takes an argv from the caller, allowed only with `exec` access.
+  that takes a command from the caller, allowed only with `exec` access.
 - **Runtime-supplied credentials.** Credentials stay in the launch file.
   Injecting catalog secrets at start would need secret environment on
   `server/start`.
@@ -313,65 +375,101 @@ Generations and connection details stay in the runtime and envd.
 - **ACP on keyed servers.** External sessions could later use keyed starts and
   idle stop in place of their own instance and timer bookkeeping. Their
   restorability rule still needs the workflow.
+- **State directories managed by envd.** envd passes the key and nothing
+  more. A directory per session that envd creates, hands over and removes
+  with the key was considered and left to launch scripts.
+- **The working directory in the key.** A session that changes its working
+  directory keeps its running process in the old one until the idle stop.
+  Adding the directory to the key would start a fresh process at once, and
+  would also change the key a launch script derives its state from.
+- **A server picker in the web editor.** The session editor takes server
+  names as text. The environment page lists the installed servers.
 
 ## Delivery
 
-1. **Rename and launch file.** `agent/*` becomes `server/*` across the
-   protocol, envd, the environment client, the runtime and the contracts.
-   envd reads `servers.json` with both sections and advertises `mcp` servers.
-   The environment protocol and registered daemon docs are updated. Existing
-   `agents.json` files are rewritten by hand, including the development one.
-   Behavior for agents is unchanged.
-2. **Keyed servers in envd.** Keyed start with generations, idle stop, per-key
-   send deduplication with `writtenAfter`, timed release, the new limits and
-   the regenerated protocol contract. This uses version 6 if it lands with
-   this branch, otherwise a version bump.
-3. **Wire.** The worker gets an rmcp transport over `server/*` with the call
-   steps, initialization, server-request answers and the wire rules above.
-4. **Session surface.** `McpFeature.environment`, the tool-spec source, access
-   checks, inventory caching, search and inject materialization, the
-   restarted and outcome-unknown results, and regenerated API contracts and
-   TypeScript consumers.
-5. **Web.** The MCP section of session and profile configuration shows the
-   environment setting and lists the active environment's advertised servers.
+All five steps are implemented.
+
+1. **Rename and launch file.** `agent/*` is `server/*` across the protocol,
+   envd, the environment client, the runtime and the contracts. envd reads
+   `servers.json`. The envd state database moved to schema 2, so an older one
+   is set aside at startup. The environment protocol and registered daemon
+   docs are updated. The development `agents.json` was converted to
+   `servers.json` beside it.
+2. **Keyed servers in envd.** Protocol version 6.
+3. **Wire.** `crates/temporal-runtime/src/worker/mcp_environment.rs`. It
+   speaks the four MCP messages it needs directly. rmcp's client owns a
+   connection for its lifetime, which a stateless exchange per call has not.
+4. **Session surface.** `mcp.environment` in the API and harness, the bound
+   tool spec, materialization, and regenerated contracts and clients.
+   `environments/agents/list` also returns `mcpServers`.
+5. **Web.** The MCP section of the session and profile editor has the
+   environment setting. The environment page lists installed MCP servers
+   beside agents.
 
 ## Verification
 
-- Launch file tests:
-  - a standard `mcpServers` file loads unchanged
-  - both sections are advertised with their drivers
-  - a `url`, a non-stdio `type` or an unknown key stops startup and names the
-    entry
-- envd tests:
-  - an agent server started by instance id behaves as before
-  - concurrent keyed starts get one instance
-  - idle stop fires after the window and not during an in-flight read
-  - a stopped key starts the next generation
-  - an operation sent to an ended generation is not written again
-  - timed release turns old positions into gaps and rejects acknowledgements
-- Transport tests over a scripted journal: a non-JSON line is skipped,
-  concurrent initializers produce one `initialize`, two calls read
-  interleaved responses by id, and a server request is answered once.
-- Worker tests against a stateful stdio fixture that counts calls in its
-  process:
-  - state persists across calls and across turns inside the idle window
-  - a stop yields the restarted note
-  - a retried activity finds its response without sending twice
-  - a mid-call exit yields outcome unknown
-- Configuration tests: rejected without `exec` access, resolved against the
-  active environment, and no tools when no environment is active.
-- Live: the fixture on a registered daemon, called from native sessions on
-  Anthropic and Completions, including a daemon restart between turns.
+Run on 2026-12-01:
 
-## Open decisions
+- `cargo test --workspace`: passes except
+  `schema_export::tests::method_manifest_has_compact_operational_documentation`,
+  which fails on the committed code because the `session/start` description
+  is 489 bytes against a limit of 360.
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`: clean.
+- `npm run typecheck`, `npm run check:openapi` and `npm run test:consumers`:
+  pass.
 
-1. **Placement.** `mcp.environment` (recommended; exposure and approval sit
-   with catalog servers) or `environments.mcp`, next to environment prompts
-   and skills.
-2. **Idle window.** A fixed 15 minutes (recommended for version 1), or an
-   `idleStopMs` on the setting, bounded by envd's maximum.
-3. **Approval granularity.** One approval for all environment servers
-   (recommended for version 1), or per-server overrides in the allowlist.
-4. **Timed retention.** How long envd keeps entries under timed release.
-   About five minutes (recommended) covers activity retries without holding
-   much output.
+What the tests cover:
+
+- **Launch file.** A standard `mcpServers` file loads unchanged, sections set
+  the driver, and a `url`, a non-stdio `type`, an unknown key or a definition
+  that sets `LIGHTSPEED_SERVER_KEY` stops startup and names the entry.
+- **envd store and daemon.** Keyed starts share one instance and count
+  generations, an idle keyed process stops, a send repeated on a later
+  generation is answered from the earlier receipt, and a timed journal
+  releases by age and refuses acknowledgements.
+- **Runtime client**, against a real daemon and a Python stdio MCP server
+  that counts calls in its process
+  (`worker/mcp_environment/tests.rs`, needs `python3`):
+  - tools are listed as `<server>__<tool>` and the session's subset applies
+  - a session keeps one stateful process per server, and another session
+    gets its own
+  - concurrent first calls share one process that was initialized once
+  - a repeated call is answered from its first attempt
+  - a replacement process is announced once and never runs an old call
+  - a process that dies mid-call leaves the outcome unknown
+  - a `roots/list` request is answered with the working directory
+  - each process finds its session in `LIGHTSPEED_SERVER_KEY`
+- **Playwright**, opt-in
+  (`an_installed_playwright_server_keeps_a_page_per_session`, ignored unless
+  `LIGHTSPEED_TEST_PLAYWRIGHT_MCP_ARGV` names an installed server). Run once
+  with `@playwright/mcp` 0.0.86 and headless Chrome, through a real daemon:
+  the tools are listed, a page opened by one call is seen by the next, and
+  another session has its own browser. An earlier direct run found the roots
+  problem described under wire details.
+- **Executor.** Search and call through `mcp_find_tools` and `mcp_call`, an
+  injected call, argument validation, approval, and a search while no
+  environment is active.
+- **Harness.** A model request carries environment tools only for an active
+  environment with `exec` access, and session state stays unbound.
+
+Found in the first live session (2026-12-01): an environment attached with
+`jobs` access offered no servers, because the check accepted only exactly
+`exec`. It now accepts `exec` or more, and a test covers every access level.
+
+Not verified:
+
+- **A live session.** No run with a model has used an environment MCP server
+  end to end, on any provider. The live Temporal suites were not run.
+- **A database server.** None was tried.
+- **The launch scripts in the protocol reference.** Their shell mechanics
+  were checked with a stand-in command, not with Playwright.
+- **Idle stop at 15 minutes.** The daemon test uses a 400 ms window.
+
+## Decisions taken
+
+The four open decisions were settled with the recommended option:
+
+1. **Placement.** `mcp.environment`.
+2. **Idle window.** A fixed 15 minutes.
+3. **Approval granularity.** One setting for all environment servers.
+4. **Timed retention.** Five minutes.

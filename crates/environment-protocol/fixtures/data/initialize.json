@@ -39,9 +39,10 @@
         "tree": "posixProcessGroup",
         "termination": "gracefulThenKill"
       },
-      "agent": {
-        "agents": [
-          {"agentId": "opencode", "displayName": "OpenCode", "driver": "acp"}
+      "server": {
+        "servers": [
+          {"driver": "acp", "name": "opencode", "displayName": "OpenCode"},
+          {"driver": "mcp", "name": "browser", "displayName": "browser"}
         ],
         "tree": "posixProcessGroup",
         "termination": "gracefulThenKill"
@@ -66,7 +67,7 @@
         "recordRetentionMs": 604800000,
         "cancelGraceMs": 5000
       },
-      "agent": {
+      "server": {
         "maxMessageBytes": 1048576,
         "maxReadEntries": 256,
         "maxReadBytes": 4194304,
@@ -75,7 +76,9 @@
         "stopGraceMs": 5000,
         "readLeaseMs": 1800000,
         "recordRetentionMs": 604800000,
-        "unreadRetentionMs": 2592000000
+        "unreadRetentionMs": 2592000000,
+        "maxIdleStopMs": 1800000,
+        "timedRetentionMs": 300000
       },
       "filesystem": {
         "maxReadFileBytes": 8388608,

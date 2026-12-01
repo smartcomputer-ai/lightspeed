@@ -107,7 +107,7 @@ async fn reconnect_imports_the_original_tool_result_after_envd_link_loss() -> an
                         .status
                         == api::RunStatus::Running
                 );
-                ensure!(ctx.daemon.idle_report().await.running_agent_count == 1);
+                ensure!(ctx.daemon.idle_report().await.running_server_count == 1);
 
                 anyhow::Ok(())
             }

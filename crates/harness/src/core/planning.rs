@@ -2,7 +2,7 @@
 
 use crate::{
     CoreAgentEventProposal, CoreAgentState, PlanningError,
-    core::components::{interaction, context, run, tooling, turn},
+    core::components::{context, interaction, run, tooling, turn},
 };
 
 /// Consults the approval, run, tool, context, and turn planners in order and

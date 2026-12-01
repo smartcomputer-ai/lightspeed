@@ -5,11 +5,11 @@ mod streaming;
 
 use async_trait::async_trait;
 use harness::{
-    InteractionContinuation, InteractionSubject, BlobRef, CompactionPolicy, ContextCompactionRequest,
-    ContextCompactionResult, ContextCompactionStatus, ContextCompactionTask, ContextEntry,
-    ContextEntryInput, ContextEntryKind, ContextMessageRole, LlmFinish, LlmGenerationFacts,
-    LlmGenerationRequest, LlmGenerationResult, LlmGenerationStatus, LlmRequest, LlmUsage,
-    OPENAI_RESPONSES_COMPACTION_PROVIDER_KIND, ObservedApprovalRequest, ObservedToolCall,
+    BlobRef, CompactionPolicy, ContextCompactionRequest, ContextCompactionResult,
+    ContextCompactionStatus, ContextCompactionTask, ContextEntry, ContextEntryInput,
+    ContextEntryKind, ContextMessageRole, InteractionContinuation, InteractionSubject, LlmFinish,
+    LlmGenerationFacts, LlmGenerationRequest, LlmGenerationResult, LlmGenerationStatus, LlmRequest,
+    LlmUsage, OPENAI_RESPONSES_COMPACTION_PROVIDER_KIND, ObservedApprovalRequest, ObservedToolCall,
     ProviderApiKind, ProviderNativeToolExecution, RemoteMcpApprovalPolicy, RemoteMcpExecution,
     RemoteMcpExposure, RemoteMcpToolSpec, TokenEstimate, TokenEstimateQuality, ToolCallId,
     ToolKind, ToolName, ToolSpec, storage::BlobStore,
@@ -202,7 +202,8 @@ impl LlmGenerationAdapter for OpenAiResponsesLlmAdapter {
             });
         }
 
-        let mcp = crate::mcp::RequestMcp::new(self.inventory.as_ref(), Some(self.secrets.as_ref()));
+        let mcp = crate::mcp::RequestMcp::new(self.inventory.as_ref(), Some(self.secrets.as_ref()))
+            .for_session(&request.session_id);
         let mut catalog = crate::tool_catalog::ToolCatalog::resolve_for_request(
             self.blobs.as_ref(),
             &request.request,
@@ -1894,6 +1895,7 @@ mod tests {
         ToolSpec {
             id: ToolId::try_new("mcp_github").expect("name"),
             kind: ToolKind::RemoteMcp(RemoteMcpToolSpec {
+                environment: None,
                 server_id: "github".to_owned(),
                 record_revision: 1,
                 server_label: "github".to_owned(),
@@ -1916,6 +1918,7 @@ mod tests {
         request.tools = vec![ToolSpec {
             id: ToolId::new("mcp_schema"),
             kind: ToolKind::RemoteMcp(harness::RemoteMcpToolSpec {
+                environment: None,
                 server_id: "schema".into(),
                 record_revision: 1,
                 server_label: "schema".into(),
@@ -2499,6 +2502,7 @@ mod tests {
             id: ToolId::new("mcp_echo"),
             execution: Default::default(),
             kind: ToolKind::RemoteMcp(RemoteMcpToolSpec {
+                environment: None,
                 server_id: "echo".to_string(),
                 record_revision: 1,
                 server_label: "echo".to_string(),
@@ -2571,7 +2575,8 @@ mod tests {
             },
             source: ContextEntrySource::InteractionResponse {
                 run_id: RunId::new(1),
-                interaction_id: harness::InteractionId::try_new("interaction_1").expect("interaction id"),
+                interaction_id: harness::InteractionId::try_new("interaction_1")
+                    .expect("interaction id"),
             },
             content: harness::ContentRef {
                 content_ref: response_ref,
@@ -2598,6 +2603,7 @@ mod tests {
             id: ToolId::new("mcp_echo"),
             execution: Default::default(),
             kind: ToolKind::RemoteMcp(RemoteMcpToolSpec {
+                environment: None,
                 server_id: "echo".to_string(),
                 record_revision: 1,
                 server_label: "echo".to_string(),

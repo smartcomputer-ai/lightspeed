@@ -56,7 +56,7 @@ async fn check_round_trip(ctx: &TrialContext) -> anyhow::Result<()> {
     let initial = overrides(json!({"preview":true}));
     let saved = read_session_view(&ctx.api, &ctx.id).await?;
     ensure!(saved.config == Some(initial.clone().into()) && saved.config_revision == 1);
-    ensure!(ctx.daemon.idle_report().await.running_agent_count == 0);
+    ensure!(ctx.daemon.idle_report().await.running_server_count == 0);
     let menu = settings(ctx).await?;
     ensure!(menu.config == initial && menu.config_revision == 1 && menu.options.len() == 3);
     ensure!(

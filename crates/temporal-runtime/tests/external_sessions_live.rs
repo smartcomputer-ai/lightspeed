@@ -204,9 +204,11 @@ async fn trial_with_config(
     fs::create_dir(&work)?;
     fs::create_dir(&state_dir)?;
     fs::write(
-        state_dir.join("agents.json"),
+        state_dir.join("servers.json"),
         serde_json::to_vec(&json!({
-            "agents":[{"agentId":"live","displayName":"Live harness","driver":"acp","argv":argv}]
+            "agentServers": {"live": {
+                "displayName": "Live harness", "command": argv[0], "args": argv[1..]
+            }}
         }))?,
     )?;
     let socket = base.join("envd.sock");
@@ -356,7 +358,7 @@ async fn open_session(
         "unexpected advertised agent: {agent:?}"
     );
     ensure!(
-        ctx.daemon.idle_report().await.running_agent_count == 0,
+        ctx.daemon.idle_report().await.running_server_count == 0,
         "agent discovery started a harness"
     );
     let params = api::SessionStartParams {

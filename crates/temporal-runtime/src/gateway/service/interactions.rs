@@ -17,7 +17,9 @@ pub(super) const MAX_RESPONSES: usize = 64;
 /// Where a response ended up for the caller that sent it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum InteractionResponseOutcome {
-    Responded { delivered_to: Option<RunId> },
+    Responded {
+        delivered_to: Option<RunId>,
+    },
     /// Another response, or the end of its run, settled it first.
     Settled(InteractionResponseFailureKind),
     Rejected(String),
@@ -55,9 +57,11 @@ pub(super) fn response_result(
         Ok(InteractionResponseOutcome::Settled(kind)) => {
             response_failure(interaction_id, kind, "the interaction is already settled")
         }
-        Ok(InteractionResponseOutcome::Rejected(message)) => {
-            response_failure(interaction_id, InteractionResponseFailureKind::Rejected, message)
-        }
+        Ok(InteractionResponseOutcome::Rejected(message)) => response_failure(
+            interaction_id,
+            InteractionResponseFailureKind::Rejected,
+            message,
+        ),
         Err(error) if error.kind == AgentApiErrorKind::OperationPending => {
             InteractionResponseResult {
                 interaction_id,
@@ -240,9 +244,10 @@ impl GatewayAgentApi {
     ) -> Result<Vec<InteractionResponseResult>, AgentApiError> {
         let session_id = record.session_id.clone();
         let loaded = self.load_core_state(record).await?;
-        let session_config = loaded.state.lifecycle.config.clone().ok_or_else(|| {
-            AgentApiError::rejected(format!("session is not open: {session_id}"))
-        })?;
+        let session_config =
+            loaded.state.lifecycle.config.clone().ok_or_else(|| {
+                AgentApiError::rejected(format!("session is not open: {session_id}"))
+            })?;
         let responded_by = self.requested_by()?;
         let started = Instant::now();
         let mut seen = BTreeSet::new();
@@ -774,7 +779,11 @@ mod tests {
         );
     }
 
-    fn field(id: &str, title: Option<&str>, input: harness::InteractionFieldInput) -> harness::InteractionField {
+    fn field(
+        id: &str,
+        title: Option<&str>,
+        input: harness::InteractionFieldInput,
+    ) -> harness::InteractionField {
         harness::InteractionField {
             id: id.to_owned(),
             title: title.map(str::to_owned),
@@ -814,12 +823,22 @@ mod tests {
         );
         let several = [
             choice,
-            field("wrap", Some("Wrap edges"), harness::InteractionFieldInput::Boolean),
+            field(
+                "wrap",
+                Some("Wrap edges"),
+                harness::InteractionFieldInput::Boolean,
+            ),
         ];
         let mut both = values.clone();
         both.insert("wrap".to_owned(), harness::InteractionValue::Boolean(true));
         assert_eq!(
-            answer_text("Q", &several, harness::InteractionAction::Accept, &both, None),
+            answer_text(
+                "Q",
+                &several,
+                harness::InteractionAction::Accept,
+                &both,
+                None
+            ),
             "> Q\n\npattern: Glider\nWrap edges: yes"
         );
         assert_eq!(

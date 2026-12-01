@@ -1,7 +1,7 @@
 use super::*;
 use environment_protocol::{
     bytes::ByteChunk,
-    data::agent::{AgentGapReason, AgentMessage},
+    data::server::{ServerGapReason, ServerMessage},
 };
 use serde_json::{Value, json};
 
@@ -18,25 +18,25 @@ fn reader(driver: Option<AcpDriver>) -> Reader {
     }
 }
 
-fn line(seq: u64, data: &[u8]) -> AgentJournalEntry {
-    AgentJournalEntry::Message {
+fn line(seq: u64, data: &[u8]) -> ServerJournalEntry {
+    ServerJournalEntry::Message {
         received_ms: 0,
         seq,
-        data: AgentMessage::new(ByteChunk::new(data)).unwrap(),
+        data: ServerMessage::new(ByteChunk::new(data)).unwrap(),
     }
 }
 
-fn page(entries: Vec<AgentJournalEntry>, end: u64) -> ReadAgentResponse {
-    ReadAgentResponse {
+fn page(entries: Vec<ServerJournalEntry>, end: u64) -> ReadServerResponse {
+    ReadServerResponse {
         entries,
         end,
         next: end,
-        state: AgentInstanceState::Running {},
+        state: ServerInstanceState::Running {},
         stderr: None,
     }
 }
 
-fn read(reader: &mut Reader, cursor: u64, page: ReadAgentResponse) -> Batch {
+fn read(reader: &mut Reader, cursor: u64, page: ReadServerResponse) -> Batch {
     let mut batch = Batch {
         through: cursor,
         ..Batch::default()
@@ -208,10 +208,10 @@ fn restore_replay_is_not_imported_but_its_completion_is_a_control_frame() {
 #[test]
 fn a_gap_seals_open_items_and_is_recorded_before_the_stop() {
     let mut reader = reader(None);
-    let gap = AgentJournalEntry::Gap {
+    let gap = ServerJournalEntry::Gap {
         from: 2,
         through: 5,
-        reason: AgentGapReason::Lost,
+        reason: ServerGapReason::Lost,
     };
     let batch = read(&mut reader, 0, page(vec![line(1, b"opaque"), gap], 5));
     assert_eq!(batch.through, 5);
@@ -232,7 +232,7 @@ fn a_gap_seals_open_items_and_is_recorded_before_the_stop() {
 fn a_drain_settles_only_at_the_end_of_an_ended_journal() {
     let mut drain = reader(None);
     let mut ended = page(vec![line(1, b"tail")], 2);
-    ended.state = AgentInstanceState::Stopped {};
+    ended.state = ServerInstanceState::Stopped {};
     assert!(read(&mut drain, 0, ended.clone()).stop.is_none());
     ended.end = 1;
     let batch = read(&mut drain, 0, ended);

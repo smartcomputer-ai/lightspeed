@@ -4,6 +4,7 @@ import type { Environment } from "@/api";
 import { ReadError } from "@/components/read-error";
 import { Button } from "@/components/ui/button";
 import { TableCell } from "@/components/ui/table";
+import { ToolsIcon } from "@/icons";
 import { agentMark } from "@/lib/agent-marks";
 import { canCheckEnvironmentAgents, checkEnvironmentAgents } from "@/lib/environments";
 import { resourceTimestamp } from "@/lib/resource-status";
@@ -48,8 +49,8 @@ export function EnvironmentAgents(props: Props) {
   const available = canCheckEnvironmentAgents(environment);
   const check = useMutation({
     mutationFn: async () => {
-      const { agents } = await checkEnvironmentAgents(universeId, environment.environmentId);
-      saveInventory({ agents, checkedAtMs: Date.now() });
+      const { agents, mcpServers = [] } = await checkEnvironmentAgents(universeId, environment.environmentId);
+      saveInventory({ agents, mcpServers, checkedAtMs: Date.now() });
     },
     retry: false,
     onSettled: () => { void client.invalidateQueries({ queryKey: ["environments", universeId] }); },
@@ -91,6 +92,28 @@ export function EnvironmentAgents(props: Props) {
         <p className="text-sm text-muted-foreground">
           {inventory ? "This environment advertises no agents." : "Agents haven’t been checked."}
         </p>
+      )}
+      {inventory && inventory.mcpServers.length > 0 && (
+        <div className="grid gap-2">
+          <h4 className="text-xs font-medium text-muted-foreground">MCP servers</h4>
+          <ul className="divide-y rounded-md border text-sm">
+            {inventory.mcpServers.map((server) => (
+              <li key={server.name} className="flex min-w-0 items-center gap-2 px-3 py-2">
+                <ToolsIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+                <div className="min-w-0 flex-1 break-words">
+                  <div className="font-medium">{server.displayName}</div>
+                  {server.displayName !== server.name && (
+                    <div className="font-mono text-xs text-muted-foreground">{server.name}</div>
+                  )}
+                </div>
+                <span className="text-xs text-muted-foreground">MCP</span>
+              </li>
+            ))}
+          </ul>
+          <p className="text-xs text-muted-foreground">
+            A session offers these to its model under MCP Servers in its configuration.
+          </p>
+        </div>
       )}
     </section>
   );

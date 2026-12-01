@@ -25,6 +25,7 @@ use vfs::VfsWorkspaceStore;
 use crate::worker::mcp::{
     McpPrivateNetworkPolicy, RuntimeMcpExecutor, RuntimeMcpInventoryResolver,
 };
+use crate::worker::mcp_environment::{EnvironmentMcp, GatewayDialer};
 use crate::{
     config::pg_store_from_env,
     credential_injection::EnvironmentCredentialResolver,
@@ -406,18 +407,33 @@ impl ActivityState {
             mcp_servers.clone(),
         ));
         let private_networks = McpPrivateNetworkPolicy::from_env().map_err(anyhow::Error::msg)?;
-        let runtime_inventory = Arc::new(RuntimeMcpInventoryResolver::new(
-            mcp_servers.clone(),
-            secrets.clone(),
-            private_networks.clone(),
-        ));
+        // The MCP servers installed on environments are reached over the same
+        // worker route as every other environment activity.
+        let environment_servers = Arc::new(EnvironmentMcp::new(Arc::new(GatewayDialer {
+            resolver: crate::environments::resolver::EnvironmentResolver::from_pg_store(
+                store.clone(),
+            ),
+            gateway: gateway.clone(),
+            universe_id: store.config().universe_id,
+        })));
+        let runtime_inventory = Arc::new(
+            RuntimeMcpInventoryResolver::new(
+                mcp_servers.clone(),
+                secrets.clone(),
+                private_networks.clone(),
+            )
+            .with_environment_servers(environment_servers.clone()),
+        );
         let inventory: Arc<dyn McpInventoryResolver> = runtime_inventory.clone();
-        let runtime_mcp = Arc::new(RuntimeMcpExecutor::new(
-            mcp_servers,
-            secrets.clone(),
-            runtime_inventory,
-            private_networks,
-        ));
+        let runtime_mcp = Arc::new(
+            RuntimeMcpExecutor::new(
+                mcp_servers,
+                secrets.clone(),
+                runtime_inventory,
+                private_networks,
+            )
+            .with_environment_servers(environment_servers),
+        );
         let provider_keys = stored_provider_key_resolver(store.clone(), broker);
         let transcriber: Arc<dyn AudioTranscriber> = Arc::new(OpenAiAudioTranscriber::new(
             clients.openai_audio.clone(),

@@ -90,6 +90,8 @@ const EMPTY_DESIGN: DesignOverrides = Object.freeze({ shared: {}, light: {}, dar
 const environmentAgentInventory = z.object({
   checkedAtMs: z.number().int().min(0).max(8_640_000_000_000_000),
   agents: z.array(z.object({ agentId: z.string(), displayName: z.string(), driver: z.string() })),
+  // Absent from an inventory saved before environments listed their MCP servers.
+  mcpServers: z.array(z.object({ name: z.string(), displayName: z.string() })).default([]),
 });
 
 /// Drafts and the choices kept beside them, for sessions since deleted too:
@@ -188,7 +190,8 @@ export const SETTINGS = {
   /// The dragged width of every page's list column, so it holds from page to
   /// page; null keeps the default.
   listWidth: layoutWidth("listWidth"),
-  /// The last agent inventory this user checked for this environment instance.
+  /// The last inventory of agents and MCP servers this user checked for this
+  /// environment instance.
   environmentAgentInventory: defineSettingFamily("environmentAgentInventory", (userId: string, universeId: string, environmentInstance: string) => ({
     persistence: "device" as const,
     key: `lightspeed:environment-agents:${JSON.stringify([userId, universeId, environmentInstance])}`,

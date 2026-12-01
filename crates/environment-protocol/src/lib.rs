@@ -4,7 +4,7 @@
 //! vocabulary ([`error`]):
 //!
 //! - the **data plane** ([`data`]): the runtime drives envd's filesystem,
-//!   processes, jobs and configured agents; versioned by [`ENVD_PROTOCOL_VERSION`];
+//!   processes, jobs and configured servers; versioned by [`ENVD_PROTOCOL_VERSION`];
 //! - the **controller plane** ([`control`]): the runtime drives a provider
 //!   controller's targets; versioned by [`CONTROLLER_PROTOCOL_VERSION`];
 //! - the **registration channel** ([`registration`]): a daemon registers

@@ -65,7 +65,7 @@ pub const RETRY_AFTER_MAX_SECS: u64 = 60;
 /// nothing: `next` says where to continue.
 pub const MAX_PAGE_CHUNKS: u32 = 4096;
 
-/// Budget, in encoded bytes, for a maximum-sized agent message and stderr
+/// Budget, in encoded bytes, for a maximum-sized server message and stderr
 /// tail together, and for the variable part of a filesystem walk's result:
 /// the matches of `fs/searchText` and `fs/globFiles`, and the entries,
 /// skips and base64 content of all roots of one `fs/scan`. A walk stops (search

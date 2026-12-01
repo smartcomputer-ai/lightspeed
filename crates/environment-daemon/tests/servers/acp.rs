@@ -11,7 +11,7 @@ async fn send_command(daemon: &Daemon, command: AcpCommand, input: &[String]) {
             .send(&command.operation_id, &command.encode(input).unwrap())
             .await
             .unwrap(),
-        AgentSendOutcome::Written,
+        ServerSendOutcome::Written,
     );
 }
 
@@ -60,7 +60,7 @@ impl Peer {
                     return text;
                 }
                 assert!(
-                    matches!(page.state, AgentInstanceState::Running {}),
+                    matches!(page.state, ServerInstanceState::Running {}),
                     "unexpected agent state {:?}",
                     page.state
                 );
@@ -81,9 +81,9 @@ async fn preinstalled_agent_completes_an_acp_prompt_through_envd() {
     .expect("JSON argv");
     assert!(!argv.is_empty(), "at least the executable is required");
     let daemon = Daemon::new(
-        json!({
-            "agentId":"trial","displayName":"Compatibility trial","driver":"acp","argv":argv
-        }),
+        json!({"agentServers": {"trial": {
+            "displayName": "Compatibility trial", "command": argv[0], "args": argv[1..]
+        }}}),
         None,
     )
     .await;
@@ -91,7 +91,7 @@ async fn preinstalled_agent_completes_an_acp_prompt_through_envd() {
     let cwd = start.cwd.as_ref().unwrap().to_native();
     daemon
         .client
-        .start_agent(&start)
+        .start_server(&start)
         .await
         .expect("launch ACP agent");
     let mut peer = Peer {
@@ -121,7 +121,7 @@ async fn preinstalled_agent_completes_an_acp_prompt_through_envd() {
             .unwrap()
             .to_str()
             .unwrap()
-            .trim_start_matches("ls-agent-")
+            .trim_start_matches("ls-server-")
     );
     let done = |fact: &AcpFact| matches!(fact,AcpFact::PromptEnded {stop_reason, ..} if stop_reason == "end_turn");
     let first = format!(

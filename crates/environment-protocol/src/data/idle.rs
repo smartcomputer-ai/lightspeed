@@ -23,7 +23,7 @@ pub struct GetIdleParams {}
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GetIdleResponse {
     /// Milliseconds since the last `use` request, or since running work
-    /// last ended, whichever is later. Zero while any process, job, or agent instance runs
+    /// last ended, whichever is later. Zero while any process, job, or server instance runs
     /// or any leftover process group has live members; the clock restarts
     /// when the last of them ends.
     pub idle_for_ms: u64,
@@ -33,9 +33,9 @@ pub struct GetIdleResponse {
     /// Jobs that are `running`.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub running_job_count: u32,
-    /// Running `agent/start` instances, including those waiting for input.
+    /// Running `server/start` instances, including those waiting for input.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
-    pub running_agent_count: u32,
+    pub running_server_count: u32,
     /// Process groups of exited processes that still have members alive:
     /// services a command started and left running. They hold `idleForMs`
     /// at zero like running work.

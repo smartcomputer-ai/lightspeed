@@ -480,10 +480,77 @@ pub struct RemoteMcpToolSpec {
     pub exposure: RemoteMcpExposure,
     pub approval: RemoteMcpApprovalPolicy,
     pub defer_loading: Option<bool>,
+    /// Present on the one spec that stands for the MCP servers of the
+    /// session's active environment instead of a catalog record. Its tools
+    /// are named `<server>__<tool>` after the environment server they run on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<RemoteMcpEnvironment>,
+}
+
+/// `server_id` of the spec that stands for the active environment's servers.
+pub const ENVIRONMENT_MCP_SERVER_ID: &str = "environment";
+/// Separates the environment server from its tool in a tool name of that spec.
+pub const ENVIRONMENT_MCP_TOOL_SEPARATOR: &str = "__";
+
+/// The environment servers a spec or call target stands for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteMcpEnvironment {
+    /// Advertised server names offered; absent offers every one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub servers: Option<Vec<String>>,
+    /// The environment a request or call is bound to. Session state leaves
+    /// it absent: the reducer stamps it from the active environment when it
+    /// builds a model request or dispatches a call, so executors never
+    /// reconstruct which environment was active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<RemoteMcpActiveEnvironment>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteMcpActiveEnvironment {
+    pub environment_id: crate::EnvironmentId,
+    /// The attachment's working directory; absent uses the machine's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_directory: Option<String>,
+}
+
+/// The active environment as environment MCP servers may use it: attached
+/// with `exec` access or more, because a server runs code with the
+/// environment's credentials. `None` offers no environment server.
+pub(crate) fn active_mcp_environment(state: &CoreAgentState) -> Option<RemoteMcpActiveEnvironment> {
+    let environment_id = state.environment.active_environment_id.as_ref()?;
+    let attachment = state
+        .lifecycle
+        .config
+        .as_ref()?
+        .features
+        .environments
+        .as_ref()?
+        .attachment(environment_id.as_str())?;
+    attachment
+        .access
+        .allows_exec()
+        .then(|| RemoteMcpActiveEnvironment {
+            environment_id: environment_id.clone(),
+            working_directory: attachment.working_directory.clone(),
+        })
 }
 
 impl RemoteMcpToolSpec {
     pub fn validate(&self) -> Result<(), DomainError> {
+        if let Some(environment) = &self.environment {
+            if self.execution != RemoteMcpExecution::Runtime {
+                return Err(DomainError::InvariantViolation(
+                    "environment MCP servers are always executed by the runtime".to_owned(),
+                ));
+            }
+            if environment.active.is_some() {
+                return Err(DomainError::InvariantViolation(
+                    "an environment MCP spec in session state is not bound to an environment"
+                        .to_owned(),
+                ));
+            }
+        }
         crate::validate_general_string_id("remote MCP server id", &self.server_id)
             .map_err(|error| DomainError::InvariantViolation(error.to_string()))?;
         if self.record_revision == 0 {
@@ -1328,7 +1395,7 @@ pub fn remote_mcp_call_runtime(
             return None;
         }
         return Some(crate::RemoteMcpCallRuntime::Injected {
-            target: remote_mcp_target(spec),
+            target: remote_mcp_target(state, spec),
             remote_tool_name: remote_name.clone(),
             approval_decision,
         });
@@ -1348,7 +1415,7 @@ pub fn remote_mcp_call_runtime(
                 if spec.execution == RemoteMcpExecution::Runtime
                     && spec.exposure == RemoteMcpExposure::Search =>
             {
-                Some(remote_mcp_target(spec))
+                Some(remote_mcp_target(state, spec))
             }
             _ => None,
         })
@@ -1359,13 +1426,26 @@ pub fn remote_mcp_call_runtime(
     })
 }
 
-fn remote_mcp_target(spec: &RemoteMcpToolSpec) -> crate::RemoteMcpCallTarget {
+/// The routing facts of a call. An environment target is bound to the
+/// environment that is active at dispatch; without one it stays unbound and
+/// the executor answers that no environment is active.
+fn remote_mcp_target(
+    state: &CoreAgentState,
+    spec: &RemoteMcpToolSpec,
+) -> crate::RemoteMcpCallTarget {
     crate::RemoteMcpCallTarget {
         server_id: spec.server_id.clone(),
         record_revision: spec.record_revision,
         server_label: spec.server_label.clone(),
         allowed_tools: spec.allowed_tools.clone(),
         approval: spec.approval.clone(),
+        environment: spec
+            .environment
+            .as_ref()
+            .map(|environment| RemoteMcpEnvironment {
+                servers: environment.servers.clone(),
+                active: active_mcp_environment(state),
+            }),
     }
 }
 
@@ -2078,6 +2158,7 @@ mod tests {
 
     fn remote_mcp_spec(server_label: &str) -> RemoteMcpToolSpec {
         RemoteMcpToolSpec {
+            environment: None,
             server_id: server_label.to_owned(),
             record_revision: 1,
             server_label: server_label.to_owned(),
@@ -2133,7 +2214,10 @@ mod tests {
             ]
         );
         assert_eq!(
-            keys(serde_json::to_value(remote_mcp_target(&spec)).expect("target")),
+            keys(
+                serde_json::to_value(remote_mcp_target(&CoreAgentState::new(), &spec))
+                    .expect("target")
+            ),
             [
                 "allowed_tools",
                 "approval",

@@ -120,10 +120,17 @@ below does.
 
 To offer [installed agents](../using-lightspeed/sessions-and-runs.md#run-an-installed-agent-on-an-environment),
 install each agent in the image or on the VM, configure its credentials, and
-add its launch definition to `agents.json` in the daemon's state directory.
-Restart the daemon to apply changes. This ends running agent processes, so a
-session can continue only if its agent can load the saved conversation in a new
-process. See [Configured agents](../reference/environment-protocol.md#configured-agents).
+add its launch definition to the `agentServers` section of `servers.json` in
+the daemon's state directory. MCP servers that should run on the environment
+go in the `mcpServers` section of the same file, in the standard MCP stdio
+definition. Restart the daemon to apply changes. This ends running server
+processes, so a session can continue only if its agent can load the saved
+conversation in a new process, and an MCP server starts again without the
+state its process held. Each session runs its own process of an MCP server, so
+a definition must be safe to run several times at once. See
+[Configured servers](../reference/environment-protocol.md#configured-servers)
+and
+[State of an MCP server per session](../reference/environment-protocol.md#state-of-an-mcp-server-per-session).
 
 ## Run a StatefulSet with persistent identities
 

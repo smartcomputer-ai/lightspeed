@@ -6,6 +6,7 @@ mod bots;
 mod code;
 mod fake;
 pub(crate) mod mcp;
+pub(crate) mod mcp_environment;
 mod reaper;
 mod secrets;
 mod session_content;

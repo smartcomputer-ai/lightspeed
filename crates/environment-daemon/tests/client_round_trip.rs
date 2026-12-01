@@ -134,42 +134,44 @@ async fn envd_passes_the_data_conformance_suite() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn daemon_without_agent_support_refuses_all_agent_methods() {
+async fn daemon_without_server_support_refuses_all_server_methods() {
     use environment_protocol::{
         bytes::ByteChunk,
         data::{
-            agent::{
-                AgentMessage, ReadAgentParams, SendAgentParams, StartAgentParams, StopAgentParams,
-            },
             idle::GetIdleParams,
+            server::{
+                ReadServerParams, SendServerParams, ServerMessage, StartServerParams,
+                StopServerParams,
+            },
         },
         error::{Capability, ErrorData},
-        ids::{AgentId, AgentInstanceId, AgentOperationId},
+        ids::{ServerDriverId, ServerInstanceId, ServerName, ServerOperationId},
     };
 
     let daemon = Daemon::start().await;
     let client = &daemon.client;
-    assert!(client.initialize_response().capabilities.agent.is_none());
-    let instance_id = AgentInstanceId::new("instance-1").unwrap();
+    assert!(client.initialize_response().capabilities.server.is_none());
+    let instance_id = ServerInstanceId::new("instance-1").unwrap();
     let errors = [
         client
-            .start_agent(&StartAgentParams {
-                agent_id: AgentId::new("opencode").unwrap(),
+            .start_server(&StartServerParams::named(
+                ServerDriverId::new("acp").unwrap(),
+                ServerName::new("opencode").unwrap(),
+                instance_id.clone(),
+                Some(daemon.path("")),
+            ))
+            .await
+            .unwrap_err(),
+        client
+            .send_server(&SendServerParams {
                 instance_id: instance_id.clone(),
-                cwd: Some(daemon.path("")),
+                operation_id: ServerOperationId::new("op-1").unwrap(),
+                data: ServerMessage::new(ByteChunk::new(b"{}")).unwrap(),
             })
             .await
             .unwrap_err(),
         client
-            .send_agent(&SendAgentParams {
-                instance_id: instance_id.clone(),
-                operation_id: AgentOperationId::new("op-1").unwrap(),
-                data: AgentMessage::new(ByteChunk::new(b"{}")).unwrap(),
-            })
-            .await
-            .unwrap_err(),
-        client
-            .read_agent(&ReadAgentParams {
+            .read_server(&ReadServerParams {
                 instance_id: instance_id.clone(),
                 after: 0,
                 ack: None,
@@ -180,7 +182,7 @@ async fn daemon_without_agent_support_refuses_all_agent_methods() {
             .await
             .unwrap_err(),
         client
-            .stop_agent(&StopAgentParams { instance_id })
+            .stop_server(&StopServerParams { instance_id })
             .await
             .unwrap_err(),
     ];
@@ -188,12 +190,12 @@ async fn daemon_without_agent_support_refuses_all_agent_methods() {
         assert_eq!(
             error.protocol_error().expect("typed error").data,
             ErrorData::CapabilityUnavailable {
-                capability: Capability::Agent
+                capability: Capability::Server
             },
         );
     }
     let idle = client.get_idle(&GetIdleParams {}).await.expect("idle");
-    assert_eq!(idle.running_agent_count, 0);
+    assert_eq!(idle.running_server_count, 0);
 }
 
 /// The actual model adapters edit, build and test in a native Windows cwd.

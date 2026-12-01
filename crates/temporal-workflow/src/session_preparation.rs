@@ -759,6 +759,7 @@ mod tests {
             id: tool_id,
             execution: Default::default(),
             kind: harness::ToolKind::RemoteMcp(harness::RemoteMcpToolSpec {
+                environment: None,
                 server_id: "crm".to_owned(),
                 record_revision: 1,
                 server_label: "crm".to_owned(),

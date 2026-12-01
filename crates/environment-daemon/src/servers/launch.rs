@@ -9,8 +9,9 @@ use std::{
 };
 
 use environment_protocol::{
+    data::server::SERVER_KEY_ENV,
     error::ProtocolError,
-    ids::{AgentInstanceId, DaemonInstanceId},
+    ids::{DaemonInstanceId, ServerInstanceId, ServerKey},
 };
 use tokio::{
     io::AsyncWriteExt,
@@ -18,20 +19,24 @@ use tokio::{
 };
 
 use crate::{
-    config::AgentLaunch,
+    config::ServerLaunch,
     exec::spawn_record::SpawnRecord,
     process_group::{self, Group},
 };
 
-use super::store::AgentStore;
+use super::store::ServerStore;
 
+/// `key` is the key of a keyed start. The process finds it in its
+/// environment and nowhere else: its command line and working directory are
+/// the same for every key.
 pub(super) async fn spawn(
-    definition: &AgentLaunch,
+    definition: &ServerLaunch,
     cwd: &Path,
     scrubbed_env: &[String],
-    instance: &AgentInstanceId,
+    key: Option<&ServerKey>,
+    instance: &ServerInstanceId,
     daemon: &DaemonInstanceId,
-    store: &AgentStore,
+    store: &ServerStore,
 ) -> Result<(Child, Group), ProtocolError> {
     let (parent, mut child_gate) = UnixStream::pair().map_err(launch_error)?;
     parent.set_nonblocking(true).map_err(launch_error)?;
@@ -50,6 +55,12 @@ pub(super) async fn spawn(
         command.env_remove(name);
     }
     command.envs(&definition.env);
+    // Set last, and removed when there is no key, so the value is envd's
+    // own and never one the daemon happened to inherit.
+    match key {
+        Some(key) => command.env(SERVER_KEY_ENV, key.as_str()),
+        None => command.env_remove(SERVER_KEY_ENV),
+    };
     process_group::spawn_in_own_group(&mut command);
     // SAFETY: runs in the child after fork with only close/getpid and socket
     // I/O on stack buffers. Close the child's inherited parent endpoint so
@@ -80,7 +91,7 @@ pub(super) async fn spawn(
     let handle = tokio::runtime::Handle::current();
     let (send_child, mut spawning) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
-        .name("envd-agent-launch".into())
+        .name("envd-server-launch".into())
         .spawn(move || {
             let _runtime = handle.enter();
             // Pins parent_fd until fork has happened even if the caller drops
@@ -97,7 +108,7 @@ pub(super) async fn spawn(
             let child = result.map_err(|e| ProtocolError::internal(e.to_string()))?;
             return Err(match child {
                 Err(error) => launch_error(error),
-                Ok(_) => ProtocolError::internal("agent exec completed before the ownership gate"),
+                Ok(_) => ProtocolError::internal("server exec completed before the ownership gate"),
             });
         }
         read = async {
@@ -121,7 +132,7 @@ pub(super) async fn spawn(
     let record = SpawnRecord::new(group.clone(), daemon);
     if record.boot_id.is_none() || record.leader_start_time.is_none() {
         return Err(ProtocolError::process_failed(
-            "cannot establish the agent process-group identity",
+            "cannot establish the server process-group identity",
         ));
     }
     store.record_group(instance, record).await?;
@@ -134,5 +145,5 @@ pub(super) async fn spawn(
 }
 
 fn launch_error(error: io::Error) -> ProtocolError {
-    ProtocolError::process_failed(format!("launch configured agent: {error}"))
+    ProtocolError::process_failed(format!("launch configured server: {error}"))
 }

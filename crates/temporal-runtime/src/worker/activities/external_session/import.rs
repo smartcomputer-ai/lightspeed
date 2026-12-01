@@ -15,8 +15,8 @@ use super::{ActivityState, activity_error, client, invalid, session_store_failur
 use acp::{AcpDriver, AcpFact, Content, FoldStep, TranscriptFold, TranscriptOp};
 use environment_client::{ClientError, DataClient};
 use environment_protocol::{
-    data::agent::{AgentInstanceState, AgentJournalEntry, ReadAgentParams, ReadAgentResponse},
-    ids::AgentInstanceId,
+    data::server::{ReadServerParams, ReadServerResponse, ServerInstanceState, ServerJournalEntry},
+    ids::ServerInstanceId,
 };
 use harness::{
     BlobRef, SessionId, SessionPosition,
@@ -168,12 +168,12 @@ impl Reader {
 
     /// Read one page into the batch. Stops at the first control frame, gap
     /// or unreadable frame; the suffix stays at envd for the next pump.
-    fn read(&mut self, page: ReadAgentResponse, batch: &mut Batch) -> Result<(), ActivityError> {
+    fn read(&mut self, page: ReadServerResponse, batch: &mut Batch) -> Result<(), ActivityError> {
         let imports = self.imports();
         for entry in page.entries {
             batch.entries += 1;
             match entry {
-                AgentJournalEntry::Gap { from, through, .. } => {
+                ServerJournalEntry::Gap { from, through, .. } => {
                     if imports {
                         batch.steps.push(Step::SealAll);
                     }
@@ -187,7 +187,7 @@ impl Reader {
                     Self::lost(batch, "external agent journal has a gap".into());
                     return Ok(());
                 }
-                AgentJournalEntry::Message {
+                ServerJournalEntry::Message {
                     seq,
                     data,
                     received_ms,
@@ -268,9 +268,9 @@ impl Reader {
         if batch.through == page.end
             && !matches!(
                 page.state,
-                AgentInstanceState::Running {}
-                    | AgentInstanceState::Starting {}
-                    | AgentInstanceState::Stopping {}
+                ServerInstanceState::Running {}
+                    | ServerInstanceState::Starting {}
+                    | ServerInstanceState::Stopping {}
             )
         {
             batch.stop = Some(ExternalPumpStop {
@@ -499,13 +499,13 @@ pub(in crate::worker::activities) async fn pump(
 async fn read(
     ctx: &ActivityContext,
     client: &DataClient,
-    params: &ReadAgentParams,
-) -> Result<Option<ReadAgentResponse>, ActivityError> {
+    params: &ReadServerParams,
+) -> Result<Option<ReadServerResponse>, ActivityError> {
     let budget = Duration::from_millis(params.wait_ms) + READ_GRACE;
     tokio::select! {
         biased;
         _ = ctx.cancelled() => Ok(None),
-        page = tokio::time::timeout(budget, client.read_agent(params)) => match page {
+        page = tokio::time::timeout(budget, client.read_server(params)) => match page {
             Ok(page) => page.map(Some).map_err(journal_error),
             Err(_) => Ok(None),
         },
@@ -576,12 +576,12 @@ async fn pump_journal(
     let client = client(state, &request.environment_id).await?;
     let limits = &client.initialize_response().limits;
     let ceiling = limits
-        .agent
+        .server
         .as_ref()
         .ok_or_else(|| invalid(anyhow::anyhow!("agent capabilities unavailable")))?;
     let page_entries = ceiling.max_read_entries.min(PAGE_ENTRIES);
     let max_wait = limits.max_wait_ms;
-    let instance_id = AgentInstanceId::new(&request.instance_id).map_err(invalid)?;
+    let instance_id = ServerInstanceId::new(&request.instance_id).map_err(invalid)?;
     let deadline = Instant::now() + Duration::from_millis(request.wait_ms);
     let remaining = |until: Instant| {
         u64::try_from(until.saturating_duration_since(Instant::now()).as_millis())
@@ -592,7 +592,7 @@ async fn pump_journal(
             through: import.cursor,
             ..Batch::default()
         };
-        let mut params = ReadAgentParams {
+        let mut params = ReadServerParams {
             instance_id: instance_id.clone(),
             after: import.cursor,
             ack: Some(import.cursor),

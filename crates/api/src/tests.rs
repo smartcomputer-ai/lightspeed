@@ -57,11 +57,21 @@ fn environment_agent_discovery_requires_resource_use_and_returns_public_descript
             display_name: "Codex".into(),
             driver: "acp".into(),
         }],
+        mcp_servers: vec![EnvironmentMcpServerView {
+            name: "browser".into(),
+            display_name: "Browser".into(),
+        }],
     };
     assert_eq!(
         serde_json::to_value(response).unwrap(),
-        json!({"agents": [{"agentId": "codex", "displayName": "Codex", "driver": "acp"}]}),
+        json!({
+            "agents": [{"agentId": "codex", "displayName": "Codex", "driver": "acp"}],
+            "mcpServers": [{"name": "browser", "displayName": "Browser"}],
+        }),
     );
+    let without: EnvironmentAgentListResponse =
+        serde_json::from_value(json!({"agents": []})).unwrap();
+    assert!(without.mcp_servers.is_empty());
 }
 
 #[test]

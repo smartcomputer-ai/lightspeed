@@ -203,12 +203,13 @@ fn invocation_is_awaited(
 mod tests {
     use super::*;
     use harness::{
-        BlobRef, CoreAgentCodec, InteractionSubject, FunctionToolSpec, LlmFinish, LlmGenerationFacts,
-        LlmGenerationResult, LlmGenerationStatus, ModelSelection, ObservedToolCall,
-        ProviderApiKind, RemoteMcpApprovalPolicy, RemoteMcpExecution, RemoteMcpExposure,
-        RemoteMcpToolSpec, RunConfig, RunRequestCommand, RunRequestSource, RunTerminalNotifyIntent,
-        RuntimeMcpApprovalRequest, SessionConfig, ToolCallId, ToolId, ToolInvocationResult,
-        ToolKind, ToolName, ToolParallelism, ToolSpec, apply_event, session::StoredSessionEntry,
+        BlobRef, CoreAgentCodec, FunctionToolSpec, InteractionSubject, LlmFinish,
+        LlmGenerationFacts, LlmGenerationResult, LlmGenerationStatus, ModelSelection,
+        ObservedToolCall, ProviderApiKind, RemoteMcpApprovalPolicy, RemoteMcpExecution,
+        RemoteMcpExposure, RemoteMcpToolSpec, RunConfig, RunRequestCommand, RunRequestSource,
+        RunTerminalNotifyIntent, RuntimeMcpApprovalRequest, SessionConfig, ToolCallId, ToolId,
+        ToolInvocationResult, ToolKind, ToolName, ToolParallelism, ToolSpec, apply_event,
+        session::StoredSessionEntry,
     };
 
     fn config() -> SessionConfig {
@@ -426,6 +427,7 @@ mod tests {
             id: ToolId::new(name),
             execution: Default::default(),
             kind: ToolKind::RemoteMcp(RemoteMcpToolSpec {
+                environment: None,
                 server_id: "mail".to_owned(),
                 record_revision: 1,
                 server_label: "mail".to_owned(),

@@ -12,15 +12,15 @@ mod support;
 use std::{sync::Arc, time::Duration};
 
 use api::{
-    AgentApiError, AgentApiErrorKind, AgentApiService, InteractionResponseInput, InteractionAction,
+    AgentApiError, AgentApiErrorKind, AgentApiService, InteractionAction, InteractionResponseInput,
     InteractionsRespondParams, SessionConfig, SessionEventsReadParams, SessionExecutionFailureView,
     SessionLifecycleStatus, SessionReadParams, SessionRestartParams, SessionStartParams,
 };
 use api_projection::model_to_api;
 use async_trait::async_trait;
 use harness::{
-    InteractionContinuation, InteractionSubject, ContextEntryInput, ContextEntryKind, ContextMessageRole,
-    CoreAgentIoError, CoreAgentLlm, CoreAgentTools, LlmFinish, LlmGenerationFacts,
+    ContextEntryInput, ContextEntryKind, ContextMessageRole, CoreAgentIoError, CoreAgentLlm,
+    CoreAgentTools, InteractionContinuation, InteractionSubject, LlmFinish, LlmGenerationFacts,
     LlmGenerationRequest, LlmGenerationResult, LlmGenerationStatus, ObservedApprovalRequest,
     SessionId, storage::BlobStore,
 };

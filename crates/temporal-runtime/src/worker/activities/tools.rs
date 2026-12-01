@@ -83,8 +83,11 @@ pub(super) async fn prepare_code_tool_scope(
     };
     for tool in resolved {
         if let tools::callable::ResolvedToolKind::RemoteMcp(spec) = &tool.kind {
+            // A script cannot call the MCP servers of an environment: their
+            // tools are listed for a session, which a code scope does not name.
             if spec.execution == harness::RemoteMcpExecution::Runtime
                 && spec.exposure == harness::RemoteMcpExposure::Inject
+                && spec.environment.is_none()
             {
                 let executor = deps.runtime_mcp.as_ref().ok_or_else(|| {
                     activity_error(anyhow::anyhow!("runtime MCP inventory is unavailable"))
@@ -742,6 +745,7 @@ mod tests {
             promise_control: None,
             remote_mcp: Some(RemoteMcpCallRuntime::Injected {
                 target: RemoteMcpCallTarget {
+                    environment: None,
                     server_id: "echo".to_owned(),
                     record_revision: 1,
                     server_label: "echo".to_owned(),
@@ -913,6 +917,7 @@ mod tests {
                     execution: Default::default(),
                     parallelism: harness::ToolParallelism::ParallelSafe,
                     kind: harness::ToolKind::RemoteMcp(harness::RemoteMcpToolSpec {
+                        environment: None,
                         server_id: "echo".into(),
                         server_label: "echo".into(),
                         record_revision: 1,

@@ -4,7 +4,7 @@
     "operationId": "op-1",
     "data": "e30="
   },
-  "response": {"outcome": "unknown"},
+  "response": {"outcome": "unknown", "writtenAfter": 0},
   "error": {
     "code": -32007,
     "message": "operation id op-1 was used for different input",

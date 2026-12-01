@@ -214,6 +214,7 @@ fn remote_mcp_tools() -> BTreeMap<ToolId, ToolSpec> {
         id: ToolId::new("mcp_playground"),
         execution: Default::default(),
         kind: ToolKind::RemoteMcp(RemoteMcpToolSpec {
+            environment: None,
             server_id: "playground".to_string(),
             record_revision: 1,
             server_label: "playground".to_string(),

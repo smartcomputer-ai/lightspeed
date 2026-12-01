@@ -201,23 +201,33 @@ macro_rules! protocol_id {
 }
 
 protocol_id!(
-    /// `agentId`: an operator-configured agent on one environment.
-    AgentId,
+    /// `name`: an operator-configured server on one environment, unique
+    /// among the servers of its driver.
+    ServerName,
     general
 );
 protocol_id!(
-    /// `driver`: the runtime driver for an agent's stdio protocol.
-    AgentDriverId,
+    /// `driver`: the runtime driver for a server's stdio protocol.
+    ServerDriverId,
     general
 );
 protocol_id!(
-    /// `instanceId`: caller-chosen identity of one launch and its journal.
-    AgentInstanceId,
+    /// `instanceId`: identity of one launch and its journal, chosen by the
+    /// caller or, for a keyed start, by envd.
+    ServerInstanceId,
     general
 );
 protocol_id!(
-    /// `operationId` of one `agent/send`, scoped to its instance.
-    AgentOperationId,
+    /// `key` of a keyed `server/start`: callers naming the same server and
+    /// key share one live instance.
+    ServerKey,
+    general
+);
+protocol_id!(
+    /// `operationId` of one `server/send`, scoped to its instance or, for a
+    /// keyed instance, to its server and key. Also the `startId` of a keyed
+    /// start.
+    ServerOperationId,
     general
 );
 protocol_id!(

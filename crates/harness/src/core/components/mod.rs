@@ -3,7 +3,6 @@
 //! These modules define the built-in agent's closed command/event/state
 //! vocabulary plus the domain-local logic that owns those facts.
 
-pub mod interaction;
 pub mod attribution;
 pub mod code_tool;
 pub mod command;
@@ -13,6 +12,7 @@ pub mod environment;
 pub mod error;
 pub mod event;
 pub mod ids;
+pub mod interaction;
 pub mod lifecycle;
 pub mod llm;
 pub mod log;
@@ -23,7 +23,6 @@ pub mod tooling;
 pub mod turn;
 pub mod workflow_tool;
 
-pub use interaction::*;
 pub use attribution::Attribution;
 pub use code_tool::*;
 pub use command::*;
@@ -47,6 +46,7 @@ pub use environment::{
 pub use error::*;
 pub use event::*;
 pub use ids::*;
+pub use interaction::*;
 pub use lifecycle::{CoreAgentLifecycleEvent, CoreAgentStatus, LifecycleState};
 pub use llm::*;
 pub use log::*;
@@ -76,17 +76,18 @@ pub use state::*;
 pub use tooling::{
     AWAIT_BATCH_CONFLICT_CONTENT, AWAIT_REJECTED_CONTENT, ActiveToolBatch, BuiltinToolSpec,
     CANCELLED_TOOL_RESULT_CONTENT, CompletedToolBatch, EMPTY_SUCCESS_CONTENT,
-    FAILED_WITHOUT_DETAIL_CONTENT, FunctionToolSpec, ObservedToolCall,
-    PROMISE_DEADLINE_EXCEEDED_CONTENT, ProviderNativeToolExecution, ProviderNativeToolSpec,
-    RECEIVER_CANCELLED_CONTENT, RemoteMcpApprovalPolicy, RemoteMcpExecution, RemoteMcpExposure,
-    RemoteMcpToolSpec, ResolvedToolTarget, TOOL_RUNTIME_BOUNDARY_FAILURE_CONTENT, ToolCallResult,
-    ToolCallState, ToolCallStatus, ToolChoice, ToolConfigEvent, ToolEvent, ToolExecutionClass,
-    ToolExecutionSpec, ToolKind, ToolParallelism, ToolPatch, ToolSpec, ToolingState,
-    UNAVAILABLE_TOOL_RESULT_CONTENT, await_batch_conflict_ref, await_rejected_ref,
-    cancelled_tool_result_ref, empty_success_ref, failed_without_detail_ref,
-    promise_deadline_exceeded_ref, receiver_cancelled_ref, remote_mcp_call_runtime,
-    tool_runtime_boundary_failure_ref, tools_frozen, unavailable_tool_result_ref,
-    validate_tool_map,
+    ENVIRONMENT_MCP_SERVER_ID, ENVIRONMENT_MCP_TOOL_SEPARATOR, FAILED_WITHOUT_DETAIL_CONTENT,
+    FunctionToolSpec, ObservedToolCall, PROMISE_DEADLINE_EXCEEDED_CONTENT,
+    ProviderNativeToolExecution, ProviderNativeToolSpec, RECEIVER_CANCELLED_CONTENT,
+    RemoteMcpActiveEnvironment, RemoteMcpApprovalPolicy, RemoteMcpEnvironment, RemoteMcpExecution,
+    RemoteMcpExposure, RemoteMcpToolSpec, ResolvedToolTarget,
+    TOOL_RUNTIME_BOUNDARY_FAILURE_CONTENT, ToolCallResult, ToolCallState, ToolCallStatus,
+    ToolChoice, ToolConfigEvent, ToolEvent, ToolExecutionClass, ToolExecutionSpec, ToolKind,
+    ToolParallelism, ToolPatch, ToolSpec, ToolingState, UNAVAILABLE_TOOL_RESULT_CONTENT,
+    await_batch_conflict_ref, await_rejected_ref, cancelled_tool_result_ref, empty_success_ref,
+    failed_without_detail_ref, promise_deadline_exceeded_ref, receiver_cancelled_ref,
+    remote_mcp_call_runtime, tool_runtime_boundary_failure_ref, tools_frozen,
+    unavailable_tool_result_ref, validate_tool_map,
 };
 pub use turn::{
     LlmFinish, LlmGenerationFacts, LlmGenerationStatus, LlmUsage, PlannedRequestState, TurnEvent,

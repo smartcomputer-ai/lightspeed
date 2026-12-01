@@ -1,4 +1,6 @@
-//! Supervision for the environment's configured line-protocol agents.
+//! Supervision for the environment's configured line-protocol servers:
+//! agent servers and MCP servers alike. envd moves their lines and never
+//! interprets them.
 //! Instance and operation identities are durable. Handles in this process
 //! provide pipes and wakeups, and are never a source of replay decisions.
 
@@ -18,13 +20,13 @@ use std::{
 };
 
 use environment_protocol::{
-    data::agent::{
-        AgentInstanceState, AgentLimits, AgentSendOutcome, ReadAgentParams, ReadAgentResponse,
-        SendAgentParams, SendAgentResponse, StartAgentParams, StartAgentResponse, StopAgentParams,
-        StopAgentResponse,
+    data::server::{
+        JournalRelease, ReadServerParams, ReadServerResponse, SendServerParams, SendServerResponse,
+        ServerInstanceSelection, ServerInstanceState, ServerLimits, ServerSendOutcome,
+        StartServerParams, StartServerResponse, StopServerParams, StopServerResponse,
     },
     error::{PreconditionReason, ProtocolError},
-    ids::{AgentId, AgentInstanceId, DaemonInstanceId},
+    ids::{DaemonInstanceId, ServerDriverId, ServerInstanceId, ServerName},
 };
 use tokio::{
     io::AsyncWriteExt,
@@ -36,43 +38,43 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     ActivityClock,
-    config::AgentLaunch,
+    config::ServerLaunch,
     dispatch::RequestContext,
     exec::outcome::exit_status,
     filesystem::Confinement,
     process_group::{Group, GroupSignal, OUTPUT_DRAIN_GRACE},
 };
 use lease::ReadLease;
-use store::{AgentStore, SendReservation, StartReservation};
+use store::{Reserved, SendReservation, ServerStore, StartReservation};
 
 /// Beyond the stop grace and the pipe drain grace, how long a shutdown waits
 /// for stopped instances to commit their final state before it kills what
 /// remains and records it as interrupted.
 const SHUTDOWN_SETTLE_MARGIN: Duration = Duration::from_secs(2);
 
-pub(crate) struct AgentConfig {
+pub(crate) struct ServerConfig {
     pub cwd: PathBuf,
     pub state_dir: PathBuf,
     pub confinement: Arc<Confinement>,
     pub scrubbed_env: Vec<String>,
     pub instance_id: DaemonInstanceId,
-    pub limits: AgentLimits,
+    pub limits: ServerLimits,
     pub max_wait_ms: u64,
-    pub definitions: BTreeMap<AgentId, AgentLaunch>,
+    pub definitions: BTreeMap<(ServerDriverId, ServerName), ServerLaunch>,
     pub activity: Arc<ActivityClock>,
 }
 
 #[derive(Clone)]
-pub(crate) struct AgentManager {
+pub(crate) struct ServerManager {
     inner: Arc<Manager>,
 }
 
 struct Manager {
-    config: AgentConfig,
-    store: AgentStore,
+    config: ServerConfig,
+    store: ServerStore,
     // Serialize acquisition and release of a process handle with actor shutdown.
     lifecycle: AsyncMutex<()>,
-    live: Mutex<BTreeMap<AgentInstanceId, Arc<Instance>>>,
+    live: Mutex<BTreeMap<ServerInstanceId, Arc<Instance>>>,
     // Refuses new starts once a shutdown begins.
     closing: CancellationToken,
     // Abandons supervision after a graceful shutdown ran out of time.
@@ -80,7 +82,7 @@ struct Manager {
 }
 
 struct Instance {
-    id: AgentInstanceId,
+    id: ServerInstanceId,
     group: Group,
     // One writer at a time owns the receipt reservation, the complete line
     // write and the outcome commit. Readers and stop never take this mutex.
@@ -92,7 +94,10 @@ struct Instance {
     finished: CancellationToken,
     output_settled: AtomicBool,
     commit_error: Mutex<Option<ProtocolError>>,
+    // The read lease, or the idle window of a keyed instance.
     lease: ReadLease,
+    // Time, not an acknowledgement, frees this instance's journal.
+    timed: bool,
 }
 
 impl Instance {
@@ -114,23 +119,23 @@ impl Manager {
     // launch failed while the storage for its final state was unavailable.
     async fn settled_state(
         &self,
-        id: &AgentInstanceId,
-        state: AgentInstanceState,
-    ) -> Result<AgentInstanceState, ProtocolError> {
+        id: &ServerInstanceId,
+        state: ServerInstanceState,
+    ) -> Result<ServerInstanceState, ProtocolError> {
         if let Some(live) = self.live().get(id) {
             live.check_commit()?;
             return Ok(state);
         }
         if !is_terminal(&state) {
             self.store
-                .set_state(id, AgentInstanceState::Interrupted {})
+                .set_state(id, ServerInstanceState::Interrupted {})
                 .await?;
-            return Ok(AgentInstanceState::Interrupted {});
+            return Ok(ServerInstanceState::Interrupted {});
         }
         Ok(state)
     }
 
-    fn live(&self) -> MutexGuard<'_, BTreeMap<AgentInstanceId, Arc<Instance>>> {
+    fn live(&self) -> MutexGuard<'_, BTreeMap<ServerInstanceId, Arc<Instance>>> {
         self.live
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
@@ -138,14 +143,17 @@ impl Manager {
 
     // Called with the lifecycle lock. Moves a running instance to stopping
     // and starts its graceful termination; other states are returned as is.
-    async fn stop_locked(&self, id: &AgentInstanceId) -> Result<AgentInstanceState, ProtocolError> {
+    async fn stop_locked(
+        &self,
+        id: &ServerInstanceId,
+    ) -> Result<ServerInstanceState, ProtocolError> {
         let previous = self.store.state(id).await?;
         let mut state = self.settled_state(id, previous).await?;
         let live = self.live().get(id).cloned();
         if let Some(live) = live
-            && matches!(state, AgentInstanceState::Running {})
+            && matches!(state, ServerInstanceState::Running {})
         {
-            state = AgentInstanceState::Stopping {};
+            state = ServerInstanceState::Stopping {};
             self.store.set_state(&live.id, state.clone()).await?;
             live.stop.cancel();
             live.changed.send_replace(());
@@ -160,7 +168,7 @@ impl Manager {
         let _transition = self.lifecycle.lock().await;
         if let Err(error) = self.stop_locked(&instance.id).await {
             eprintln!(
-                "lightspeed-envd: recording the stop of agent {} ({why}): {error}",
+                "lightspeed-envd: recording the stop of server {} ({why}): {error}",
                 instance.id
             );
             instance.stop.cancel();
@@ -176,13 +184,13 @@ impl Manager {
     }
 }
 
-impl AgentManager {
+impl ServerManager {
     pub(crate) fn has_records(state_dir: &Path) -> anyhow::Result<bool> {
-        AgentStore::has_records(state_dir)
+        ServerStore::has_records(state_dir)
     }
 
-    pub(crate) fn new(config: AgentConfig) -> anyhow::Result<Self> {
-        let store = AgentStore::open(&config.state_dir, config.limits.clone())?;
+    pub(crate) fn new(config: ServerConfig) -> anyhow::Result<Self> {
+        let store = ServerStore::open(&config.state_dir, config.limits.clone())?;
         Ok(Self {
             inner: Arc::new(Manager {
                 config,
@@ -199,7 +207,7 @@ impl AgentManager {
         u32::try_from(self.inner.running_count()).unwrap_or(u32::MAX)
     }
 
-    /// Refuse new starts, stop every live instance through the `agent/stop`
+    /// Refuse new starts, stop every live instance through the `server/stop`
     /// path (terminate, grace, kill) and wait for their final states. What
     /// has not settled within the stop and drain graces is killed and
     /// recorded as interrupted.
@@ -234,41 +242,84 @@ impl AgentManager {
     pub(crate) async fn start(
         &self,
         _ctx: &RequestContext,
-        params: StartAgentParams,
-    ) -> Result<StartAgentResponse, ProtocolError> {
+        params: StartServerParams,
+    ) -> Result<StartServerResponse, ProtocolError> {
         let manager = self.inner.clone();
-        let _admission = manager.lifecycle.lock().await;
-        if manager.closing.is_cancelled() {
-            return Err(ProtocolError::failed_precondition(
-                PreconditionReason::EnvironmentClosed,
-                "environment is closing",
-            ));
-        }
-        manager.store.expire(store::now_ms()).await?;
-        let definition = manager.config.definitions.get(&params.agent_id);
-        match manager
-            .store
-            .reserve_start(&params, definition.is_some())
-            .await?
-        {
-            StartReservation::Existing(state) => {
-                let state = manager.settled_state(&params.instance_id, state).await?;
-                return Ok(StartAgentResponse { state });
+        let definition = manager
+            .config
+            .definitions
+            .get(&(params.driver.clone(), params.name.clone()));
+        let reserved = loop {
+            let admission = manager.lifecycle.lock().await;
+            if manager.closing.is_cancelled() {
+                return Err(ProtocolError::failed_precondition(
+                    PreconditionReason::EnvironmentClosed,
+                    "environment is closing",
+                ));
             }
-            StartReservation::New => {}
-        }
-        let definition = definition.expect("new reservations require a configured agent");
+            let now_ms = store::now_ms();
+            manager.store.expire(now_ms).await?;
+            match manager
+                .store
+                .reserve_start(&params, definition.is_some(), now_ms)
+                .await?
+            {
+                StartReservation::New(reserved) => break (reserved, admission),
+                StartReservation::Existing(reserved, state) => {
+                    let state = manager.settled_state(&reserved.id, state).await?;
+                    if reserved.keyed.is_none() {
+                        return Ok(StartServerResponse { state, keyed: None });
+                    }
+                    // A key answers with a usable process or its next
+                    // generation, never with one that is ending or gone.
+                    match state {
+                        ServerInstanceState::Starting {} | ServerInstanceState::Running {} => {
+                            // Asking for the instance is use: the caller's
+                            // send must not find it stopped a moment later.
+                            if let Some(live) = manager.live().get(&reserved.id) {
+                                drop(live.lease.hold());
+                            }
+                            return Ok(StartServerResponse {
+                                state,
+                                keyed: reserved.keyed,
+                            });
+                        }
+                        ServerInstanceState::Stopping {} => {
+                            let live = manager.live().get(&reserved.id).cloned();
+                            drop(admission);
+                            if let Some(live) = live {
+                                live.finished.cancelled().await;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        };
+        let (reserved, _admission) = reserved;
+        let Reserved {
+            id,
+            keyed,
+            idle_stop_ms,
+            release,
+        } = reserved;
+        let definition = definition.expect("new reservations require a configured server");
         // Errors after reservation settle the same durable start identity.
         let started = async {
             let cwd = match &params.cwd {
                 Some(cwd) => manager.config.confinement.resolve_directory(cwd)?,
                 None => manager.config.cwd.clone(),
             };
+            let key = match &params.instance {
+                ServerInstanceSelection::Key { key, .. } => Some(key),
+                ServerInstanceSelection::Id { .. } => None,
+            };
             launch::spawn(
                 definition,
                 &cwd,
                 &manager.config.scrubbed_env,
-                &params.instance_id,
+                key,
+                &id,
                 &manager.config.instance_id,
                 &manager.store,
             )
@@ -278,26 +329,20 @@ impl AgentManager {
         let (mut child, group) = match started {
             Ok(spawned) => spawned,
             Err(error) => {
-                let state = AgentInstanceState::Failed { error };
-                manager
-                    .store
-                    .set_state(&params.instance_id, state.clone())
-                    .await?;
-                return Ok(StartAgentResponse { state });
+                let state = ServerInstanceState::Failed { error };
+                manager.store.set_state(&id, state.clone()).await?;
+                return Ok(StartServerResponse { state, keyed });
             }
         };
-        let state = AgentInstanceState::Running {};
-        if let Err(error) = manager
-            .store
-            .set_state(&params.instance_id, state.clone())
-            .await
-        {
+        let state = ServerInstanceState::Running {};
+        if let Err(error) = manager.store.set_state(&id, state.clone()).await {
             group.signal(GroupSignal::Kill);
             let _ = child.kill().await;
             return Err(error);
         }
+        let lease = idle_stop_ms.unwrap_or(manager.config.limits.read_lease_ms);
         let instance = Arc::new(Instance {
-            id: params.instance_id.clone(),
+            id: id.clone(),
             group,
             stdin: AsyncMutex::new(child.stdin.take()),
             changed: watch::channel(()).0,
@@ -307,22 +352,20 @@ impl AgentManager {
             finished: CancellationToken::new(),
             output_settled: AtomicBool::new(false),
             commit_error: Mutex::default(),
-            lease: ReadLease::new(
-                Duration::from_millis(manager.config.limits.read_lease_ms),
-                Instant::now(),
-            ),
+            lease: ReadLease::new(Duration::from_millis(lease), Instant::now()),
+            timed: release == JournalRelease::Timed,
         });
-        manager.live().insert(params.instance_id, instance.clone());
+        manager.live().insert(id, instance.clone());
         tokio::spawn(enforce_read_lease(manager.clone(), instance.clone()));
         tokio::spawn(supervise(manager.clone(), instance, child));
-        Ok(StartAgentResponse { state })
+        Ok(StartServerResponse { state, keyed })
     }
 
     pub(crate) async fn send(
         &self,
         _ctx: &RequestContext,
-        params: SendAgentParams,
-    ) -> Result<SendAgentResponse, ProtocolError> {
+        params: SendServerParams,
+    ) -> Result<SendServerResponse, ProtocolError> {
         let manager = &self.inner;
         let live = self.instance(&params.instance_id).await?;
         let _lease = live.as_ref().map(|instance| instance.lease.hold());
@@ -335,9 +378,20 @@ impl AgentManager {
             && live
                 .as_ref()
                 .is_some_and(|instance| !instance.swept.is_cancelled());
-        match manager.store.reserve_send(&params, open).await? {
-            SendReservation::Recorded(outcome) => return Ok(SendAgentResponse { outcome }),
-            SendReservation::Pending => {
+        let written_after = match manager.store.reserve_send(&params, open).await? {
+            SendReservation::Recorded {
+                outcome,
+                written_after,
+                recorded_on,
+            } => {
+                return Ok(SendServerResponse {
+                    outcome,
+                    written_after,
+                    recorded_on,
+                    replayed: true,
+                });
+            }
+            SendReservation::Pending { written_after } => {
                 // No other writer can be in flight with this lock. A pending
                 // reservation here means the previous outcome was not saved.
                 manager
@@ -345,15 +399,18 @@ impl AgentManager {
                     .finish_send(
                         &params.instance_id,
                         &params.operation_id,
-                        AgentSendOutcome::Unknown,
+                        ServerSendOutcome::Unknown,
                     )
                     .await?;
-                return Ok(SendAgentResponse {
-                    outcome: AgentSendOutcome::Unknown,
+                return Ok(SendServerResponse {
+                    outcome: ServerSendOutcome::Unknown,
+                    written_after,
+                    recorded_on: None,
+                    replayed: true,
                 });
             }
-            SendReservation::New => {}
-        }
+            SendReservation::New { written_after } => written_after,
+        };
         let stdin = input.expect("only an open writer can reserve a send");
         let write = async {
             stdin.write_all(params.data.as_bytes()).await?;
@@ -367,23 +424,28 @@ impl AgentManager {
             _ = manager.abandon.cancelled() => false,
         };
         let outcome = if complete {
-            AgentSendOutcome::Written
+            ServerSendOutcome::Written
         } else {
             writer.as_mut().expect("writer held").take();
-            AgentSendOutcome::Unknown
+            ServerSendOutcome::Unknown
         };
         manager
             .store
             .finish_send(&params.instance_id, &params.operation_id, outcome)
             .await?;
-        Ok(SendAgentResponse { outcome })
+        Ok(SendServerResponse {
+            outcome,
+            written_after,
+            recorded_on: None,
+            replayed: false,
+        })
     }
 
     pub(crate) async fn read(
         &self,
         ctx: &RequestContext,
-        mut params: ReadAgentParams,
-    ) -> Result<ReadAgentResponse, ProtocolError> {
+        mut params: ReadServerParams,
+    ) -> Result<ReadServerResponse, ProtocolError> {
         let manager = &self.inner;
         if params.wait_ms > manager.config.max_wait_ms {
             return Err(ProtocolError::above_ceiling(
@@ -434,7 +496,10 @@ impl AgentManager {
         }
     }
 
-    async fn instance(&self, id: &AgentInstanceId) -> Result<Option<Arc<Instance>>, ProtocolError> {
+    async fn instance(
+        &self,
+        id: &ServerInstanceId,
+    ) -> Result<Option<Arc<Instance>>, ProtocolError> {
         if let Some(instance) = self.inner.live().get(id).cloned() {
             instance.check_commit()?;
             return Ok(Some(instance));
@@ -448,27 +513,27 @@ impl AgentManager {
     pub(crate) async fn stop(
         &self,
         _ctx: &RequestContext,
-        params: StopAgentParams,
-    ) -> Result<StopAgentResponse, ProtocolError> {
+        params: StopServerParams,
+    ) -> Result<StopServerResponse, ProtocolError> {
         let manager = &self.inner;
         let _transition = manager.lifecycle.lock().await;
         let state = manager.stop_locked(&params.instance_id).await?;
-        Ok(StopAgentResponse { state })
+        Ok(StopServerResponse { state })
     }
 }
 
-fn is_terminal(state: &AgentInstanceState) -> bool {
+fn is_terminal(state: &ServerInstanceState) -> bool {
     !matches!(
         state,
-        AgentInstanceState::Starting {}
-            | AgentInstanceState::Running {}
-            | AgentInstanceState::Stopping {}
+        ServerInstanceState::Starting {}
+            | ServerInstanceState::Running {}
+            | ServerInstanceState::Stopping {}
     )
 }
 
 async fn supervise(manager: Arc<Manager>, instance: Arc<Instance>, mut child: Child) {
-    let stdout = child.stdout.take().expect("agent stdout is piped");
-    let stderr = child.stderr.take().expect("agent stderr is piped");
+    let stdout = child.stdout.take().expect("server stdout is piped");
+    let stderr = child.stderr.take().expect("server stderr is piped");
     let group = &instance.group;
     let grace = Duration::from_millis(manager.config.limits.stop_grace_ms);
     let failed = CancellationToken::new();
@@ -502,7 +567,7 @@ async fn supervise(manager: Arc<Manager>, instance: Arc<Instance>, mut child: Ch
         // A naturally exiting root can leave a descendant holding its pipes.
         group.clone().terminate(grace).await;
         instance.swept.cancel();
-        status.map_err(|error| ProtocolError::process_failed(format!("wait for agent: {error}")))
+        status.map_err(|error| ProtocolError::process_failed(format!("wait for server: {error}")))
     };
     let settled = tokio::select! {
         biased;
@@ -511,16 +576,16 @@ async fn supervise(manager: Arc<Manager>, instance: Arc<Instance>, mut child: Ch
     };
     let state = match settled {
         Some((status, stdout, stderr)) => match stdout.and(stderr).and(status) {
-            Ok(status) => AgentInstanceState::Exited {
+            Ok(status) => ServerInstanceState::Exited {
                 exit: exit_status(status),
             },
-            Err(error) => AgentInstanceState::Failed { error },
+            Err(error) => ServerInstanceState::Failed { error },
         },
         None => {
             group.signal(GroupSignal::Kill);
             let _ = child.kill().await;
             instance.swept.cancel();
-            AgentInstanceState::Interrupted {}
+            ServerInstanceState::Interrupted {}
         }
     };
     // A send that already reserved an operation must finish its receipt
@@ -532,10 +597,10 @@ async fn supervise(manager: Arc<Manager>, instance: Arc<Instance>, mut child: Ch
     loop {
         {
             let _transition = manager.lifecycle.lock().await;
-            let state = if matches!(state, AgentInstanceState::Exited { .. })
+            let state = if matches!(state, ServerInstanceState::Exited { .. })
                 && instance.stop.is_cancelled()
             {
-                AgentInstanceState::Stopped {}
+                ServerInstanceState::Stopped {}
             } else {
                 state.clone()
             };
@@ -544,7 +609,7 @@ async fn supervise(manager: Arc<Manager>, instance: Arc<Instance>, mut child: Ch
                 Err(error) => {
                     if !reported_failure {
                         eprintln!(
-                            "lightspeed-envd: committing terminal state of agent {}: {error}",
+                            "lightspeed-envd: committing terminal state of server {}: {error}",
                             instance.id
                         );
                         reported_failure = true;
@@ -569,14 +634,16 @@ async fn supervise(manager: Arc<Manager>, instance: Arc<Instance>, mut child: Ch
     instance.finished.cancel();
 }
 
-/// Stop a running instance once neither `agent/read` nor `agent/send` has
-/// renewed its lease for the lease duration. Its owner is presumed gone.
+/// Stop a running instance once neither `server/read` nor `server/send` has
+/// renewed its lease for the lease duration: the read lease, or the idle
+/// window of a keyed instance. Its owner is presumed gone.
 async fn enforce_read_lease(manager: Arc<Manager>, instance: Arc<Instance>) {
     loop {
         // A held lease is renewed on release, so re-check one lease later.
-        let expires = instance.lease.expires_at().unwrap_or_else(|| {
-            Instant::now() + Duration::from_millis(manager.config.limits.read_lease_ms)
-        });
+        let expires = instance
+            .lease
+            .expires_at()
+            .unwrap_or_else(|| Instant::now() + instance.lease.duration());
         tokio::select! {
             _ = instance.stop.cancelled() => return,
             _ = instance.finished.cancelled() => return,
@@ -588,7 +655,7 @@ async fn enforce_read_lease(manager: Arc<Manager>, instance: Arc<Instance>) {
             .is_some_and(|expires| expires <= Instant::now())
         {
             eprintln!(
-                "lightspeed-envd: stopping agent {}: no read or send within its read lease",
+                "lightspeed-envd: stopping server {}: no read or send within its lease",
                 instance.id
             );
             manager.stop_unrequested(&instance, "read lease").await;

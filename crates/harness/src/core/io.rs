@@ -165,6 +165,9 @@ pub struct RemoteMcpCallTarget {
     pub server_label: String,
     pub allowed_tools: Option<Vec<String>>,
     pub approval: crate::RemoteMcpApprovalPolicy,
+    /// Present when the target is the active environment's MCP servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<crate::RemoteMcpEnvironment>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -583,6 +586,7 @@ mod tests {
         let mut batch = batch_request_with_calls(&["call_a", "call_b"]);
         let routing = RemoteMcpCallRuntime::Injected {
             target: RemoteMcpCallTarget {
+                environment: None,
                 server_id: "echo".to_owned(),
                 record_revision: 1,
                 server_label: "echo".to_owned(),

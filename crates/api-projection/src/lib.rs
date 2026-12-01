@@ -7,20 +7,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use api::{
-    ActiveToolsView, AgentApiError, InteractionSubjectView, InteractionView,
-    BoundWorkflowToolDispatchInput, ContextEntryInputView, ContextEntryKindView,
-    ContextEntrySourceView, ContextEntryView, ContextMessageRoleView, ContextView, EventCursor,
-    EventJoinsView, InputItem, LlmUsageView, MediaKind, ModelConfig, 
-    ProviderContextDisplayView, ProviderNativeToolExecutionView, RunAcceptedSourceView,
-    RunFailureKindView, RunStatus as ApiRunStatus, RunSummarySourceView, RunSummaryView, RunView,
-    RunViewSource, SessionEventKindView, SessionEventView, SessionIntegrationInput,
-    SessionIntegrationView, SessionRetentionView, SessionView, TokenEstimateQualityView,
-    TokenEstimateView, ToolBatchView, ToolCallDisplayGroup, ToolCallDisplayView, ToolCallEventView,
-    ToolCallMediaView, ToolCallView, ToolEffectView, ToolItemStatus, ToolKindView,
-    ToolParallelismView, ToolView, WorkflowEndpointInput, WorkflowStartRefInput,
-    WorkflowToolCompletionInput, WorkflowToolCompletionKeySourceInput,
-    WorkflowToolDeclarationInput, WorkflowToolDefinitionInput, WorkflowToolKindInput,
-    WorkflowToolSpecInput, WorkflowToolTargetInput,
+    ActiveToolsView, AgentApiError, BoundWorkflowToolDispatchInput, ContextEntryInputView,
+    ContextEntryKindView, ContextEntrySourceView, ContextEntryView, ContextMessageRoleView,
+    ContextView, EventCursor, EventJoinsView, InputItem, InteractionSubjectView, InteractionView,
+    LlmUsageView, MediaKind, ModelConfig, ProviderContextDisplayView,
+    ProviderNativeToolExecutionView, RunAcceptedSourceView, RunFailureKindView,
+    RunStatus as ApiRunStatus, RunSummarySourceView, RunSummaryView, RunView, RunViewSource,
+    SessionEventKindView, SessionEventView, SessionIntegrationInput, SessionIntegrationView,
+    SessionRetentionView, SessionView, TokenEstimateQualityView, TokenEstimateView, ToolBatchView,
+    ToolCallDisplayGroup, ToolCallDisplayView, ToolCallEventView, ToolCallMediaView, ToolCallView,
+    ToolEffectView, ToolItemStatus, ToolKindView, ToolParallelismView, ToolView,
+    WorkflowEndpointInput, WorkflowStartRefInput, WorkflowToolCompletionInput,
+    WorkflowToolCompletionKeySourceInput, WorkflowToolDeclarationInput,
+    WorkflowToolDefinitionInput, WorkflowToolKindInput, WorkflowToolSpecInput,
+    WorkflowToolTargetInput,
 };
 use futures_util::future::try_join_all;
 use harness::{
@@ -45,8 +45,8 @@ use serde_json::Value;
 mod content;
 pub mod external;
 mod interactions;
-pub use interactions::*;
 pub use content::{content_ref_to_api, project_content_text};
+pub use interactions::*;
 
 /// Project a single log position with the codec chosen at session creation.
 pub async fn project_stored_entry(
@@ -487,7 +487,11 @@ impl<'a> CoreAgentProjector<'a> {
             blocking: request.is_blocking(),
             requested_at_ms,
             subject: self.interaction_subject_to_api(&request.subject).await?,
-            fields: request.fields.iter().map(interaction_field_to_api).collect(),
+            fields: request
+                .fields
+                .iter()
+                .map(interaction_field_to_api)
+                .collect(),
         })
     }
 
@@ -2564,6 +2568,17 @@ fn mcp_feature_to_api(mcp: &harness::McpFeature) -> api::McpFeature {
                 tools: attachment.tools.clone(),
             })
             .collect(),
+        environment: mcp
+            .environment
+            .as_ref()
+            .map(|environment| api::EnvironmentMcpConfig {
+                exposure: match environment.exposure {
+                    harness::RemoteMcpExposure::Inject => api::RemoteMcpExposure::Inject,
+                    harness::RemoteMcpExposure::Search => api::RemoteMcpExposure::Search,
+                },
+                approval: remote_mcp_approval_to_api(&environment.approval),
+                servers: environment.servers.clone(),
+            }),
     }
 }
 
@@ -5619,6 +5634,11 @@ mod tests {
                     ..Default::default()
                 }),
                 mcp: Some(harness::McpFeature {
+                    environment: Some(harness::EnvironmentMcpConfig {
+                        exposure: harness::RemoteMcpExposure::Inject,
+                        approval: harness::RemoteMcpApprovalPolicy::Always,
+                        servers: Some(vec!["browser".to_owned()]),
+                    }),
                     version: harness::CURRENT_FEATURE_VERSION,
                     servers: vec![harness::McpServerAttachment {
                         server_id: "linear".to_owned(),
@@ -5711,6 +5731,11 @@ mod tests {
                         }],
                     }),
                     mcp: Some(api::McpFeature {
+                        environment: Some(api::EnvironmentMcpConfig {
+                            exposure: api::RemoteMcpExposure::Inject,
+                            approval: api::RemoteMcpApprovalPolicy::Always,
+                            servers: Some(vec!["browser".to_owned()]),
+                        }),
                         version: api::CURRENT_FEATURE_VERSION,
                         servers: vec![api::McpServerAttachment {
                             server_id: "linear".to_owned(),

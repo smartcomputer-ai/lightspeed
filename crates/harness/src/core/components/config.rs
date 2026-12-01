@@ -681,6 +681,10 @@ pub struct McpFeature {
     /// Attached servers have unique ids. An empty list grants no MCP tools.
     #[serde(default)]
     pub servers: Vec<McpServerAttachment>,
+    /// Offers the MCP servers installed on the session's active environment.
+    /// Absent offers none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<EnvironmentMcpConfig>,
 }
 
 impl Default for McpFeature {
@@ -688,8 +692,46 @@ impl Default for McpFeature {
         Self {
             version: CURRENT_FEATURE_VERSION,
             servers: Vec::new(),
+            environment: None,
         }
     }
+}
+
+/// How a session uses the MCP servers its active environment advertises.
+/// They have no catalog record, so exposure and approval are set here for all
+/// of them. They run on the environment and are always called by the runtime,
+/// never by a model provider. Using them needs `exec` access to the
+/// environment: a server runs code with the environment's credentials.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvironmentMcpConfig {
+    #[serde(default = "search_exposure")]
+    pub exposure: crate::RemoteMcpExposure,
+    #[serde(default = "never_approve")]
+    pub approval: crate::RemoteMcpApprovalPolicy,
+    /// Non-empty subset of the advertised server names offered to this
+    /// session; absent offers every advertised server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub servers: Option<Vec<String>>,
+}
+
+impl Default for EnvironmentMcpConfig {
+    fn default() -> Self {
+        Self {
+            exposure: search_exposure(),
+            approval: never_approve(),
+            servers: None,
+        }
+    }
+}
+
+/// Search needs no tool list until the model asks for one, so the environment
+/// is not woken and no server is started just to build a request.
+fn search_exposure() -> crate::RemoteMcpExposure {
+    crate::RemoteMcpExposure::Search
+}
+
+fn never_approve() -> crate::RemoteMcpApprovalPolicy {
+    crate::RemoteMcpApprovalPolicy::Never
 }
 
 /// A selected universe MCP server. Its catalog record owns connection,
@@ -918,6 +960,11 @@ fn validate_features(
     if let Some(mcp) = &features.mcp {
         validate_feature_version("mcp", mcp.version)?;
         validate_mcp_feature(mcp)?;
+        if mcp.environment.is_some() && features.environments.is_none() {
+            return Err(DomainError::InvariantViolation(
+                "mcp environment servers require the environments feature".to_owned(),
+            ));
+        }
     }
     Ok(())
 }
@@ -1181,6 +1228,30 @@ fn validate_mcp_feature(mcp: &McpFeature) -> Result<(), DomainError> {
                         attachment.server_id
                     )));
                 }
+            }
+        }
+    }
+    if let Some(servers) = mcp
+        .environment
+        .as_ref()
+        .and_then(|environment| environment.servers.as_ref())
+    {
+        if servers.is_empty() {
+            return Err(DomainError::InvariantViolation(
+                "mcp environment servers subset must be non-empty; omit it to offer every advertised server".to_owned(),
+            ));
+        }
+        let mut names = std::collections::BTreeSet::new();
+        for server in servers {
+            if server.trim().is_empty() {
+                return Err(DomainError::InvariantViolation(
+                    "mcp environment servers subset contains an empty server name".to_owned(),
+                ));
+            }
+            if !names.insert(server.as_str()) {
+                return Err(DomainError::InvariantViolation(format!(
+                    "mcp environment servers subset lists {server} twice"
+                )));
             }
         }
     }
@@ -2214,6 +2285,43 @@ mod tests {
         narrowed
             .validate()
             .expect("a non-empty unique subset is valid");
+    }
+
+    #[test]
+    fn mcp_environment_servers_need_the_environments_feature_and_a_sound_subset() {
+        let with = |environment: EnvironmentMcpConfig, environments: bool| {
+            let mut config = config(ProviderApiKind::OpenAiResponses, None);
+            config.features.environments = environments.then(EnvironmentsFeature::default);
+            config.features.mcp = Some(McpFeature {
+                environment: Some(environment),
+                ..Default::default()
+            });
+            config.validate()
+        };
+        with(EnvironmentMcpConfig::default(), true).expect("defaults are valid");
+        assert!(
+            with(EnvironmentMcpConfig::default(), false).is_err(),
+            "the servers belong to an attached environment"
+        );
+        for servers in [
+            vec![],
+            vec!["".to_owned()],
+            vec!["browser".to_owned(), "browser".to_owned()],
+        ] {
+            let subset = EnvironmentMcpConfig {
+                servers: Some(servers.clone()),
+                ..Default::default()
+            };
+            assert!(with(subset, true).is_err(), "{servers:?}");
+        }
+        let default = EnvironmentMcpConfig::default();
+        assert_eq!(default.exposure, crate::RemoteMcpExposure::Search);
+        assert_eq!(default.approval, crate::RemoteMcpApprovalPolicy::Never);
+        assert_eq!(
+            serde_json::from_value::<EnvironmentMcpConfig>(serde_json::json!({})).unwrap(),
+            default,
+            "an empty setting takes the defaults"
+        );
     }
 
     #[test]

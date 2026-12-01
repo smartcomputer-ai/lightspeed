@@ -1,17 +1,17 @@
 //! Core command admission for external session requests.
 
 use crate::{
-    InteractionContinuation, InteractionEvent, CommandError, CommandRejection,
-    CommandRejectionKind, ContextEntrySource, ContextEvent, CoreAgentCommand, CoreAgentEvent,
-    CoreAgentEventProposal, CoreAgentJoins, CoreAgentLifecycleEvent, CoreAgentState,
-    CoreAgentStatus, DomainError, PromiseEvent, PromiseResolution, RunEvent, RunRequestSource,
-    RunSource, RunStatus, ToolConfigEvent, WorkflowToolConfigEvent,
+    CommandError, CommandRejection, CommandRejectionKind, ContextEntrySource, ContextEvent,
+    CoreAgentCommand, CoreAgentEvent, CoreAgentEventProposal, CoreAgentJoins,
+    CoreAgentLifecycleEvent, CoreAgentState, CoreAgentStatus, DomainError, InteractionContinuation,
+    InteractionEvent, PromiseEvent, PromiseResolution, RunEvent, RunRequestSource, RunSource,
+    RunStatus, ToolConfigEvent, WorkflowToolConfigEvent,
     core::components::{
-        interaction::open_interaction_expirations,
         config::{validate_config_update_for_state, validate_run_config_for_state},
         context::{
             compaction_abandoned_proposal, entries_applied_proposal, missing_steering_entries_after,
         },
+        interaction::open_interaction_expirations,
         tooling::{open_tool_group_closing_entries, validate_tool_map},
     },
 };
@@ -1137,10 +1137,12 @@ fn admit_interaction_response(
         };
     };
     crate::validate_interaction_values(&record.request.fields, command.action, &command.values)
-        .map_err(|message| CommandError::Rejected(CommandRejection::new(
-            CommandRejectionKind::Invalid,
-            message,
-        )))?;
+        .map_err(|message| {
+            CommandError::Rejected(CommandRejection::new(
+                CommandRejectionKind::Invalid,
+                message,
+            ))
+        })?;
     let origin_run = record.request.run_id;
     let InteractionResponseCommand {
         interaction_id,
@@ -1255,8 +1257,7 @@ fn admit_interaction_response(
             Some(crate::ContextEntryKind::McpApprovalResponse {
                 approval_request_id,
                 approve,
-            }) if approval_request_id == expected_provider_id
-                && *approve == expected_approve => {}
+            }) if approval_request_id == expected_provider_id && *approve == expected_approve => {}
             _ => {
                 return reject(
                     CommandRejectionKind::Invalid,
@@ -1327,12 +1328,10 @@ fn interaction_delivery_landed(
     state: &CoreAgentState,
     delivery: &crate::InteractionDelivery,
 ) -> bool {
-    if state
-        .runs
-        .active
-        .as_ref()
-        .is_some_and(|run| run.steering_for_submission(&delivery.submission_id).is_some())
-    {
+    if state.runs.active.as_ref().is_some_and(|run| {
+        run.steering_for_submission(&delivery.submission_id)
+            .is_some()
+    }) {
         return true;
     }
     crate::core::components::run::match_existing_run_submission(

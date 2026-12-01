@@ -1032,12 +1032,20 @@ mod tests {
             "unknown field"
         );
         assert!(
-            validate_interaction_values(&single, InteractionAction::Decline, &values(text("glider")))
-                .is_err(),
+            validate_interaction_values(
+                &single,
+                InteractionAction::Decline,
+                &values(text("glider"))
+            )
+            .is_err(),
             "a decline carries no values"
         );
-        validate_interaction_values(&single, InteractionAction::Decline, &InteractionValues::new())
-            .expect("plain decline");
+        validate_interaction_values(
+            &single,
+            InteractionAction::Decline,
+            &InteractionValues::new(),
+        )
+        .expect("plain decline");
 
         let own = [choice_field(false, true)];
         validate_interaction_values(&own, accept, &values(text("acorn"))).expect("own answer");
@@ -1046,7 +1054,10 @@ mod tests {
         validate_interaction_values(
             &multiple,
             accept,
-            &values(InteractionValue::List(vec!["glider".into(), "blinker".into()])),
+            &values(InteractionValue::List(vec![
+                "glider".into(),
+                "blinker".into(),
+            ])),
         )
         .expect("several options");
         assert!(validate_interaction_values(&multiple, accept, &values(text("glider"))).is_err());
@@ -1104,7 +1115,10 @@ mod tests {
             ("d".to_owned(), InteractionValue::List(vec!["y".to_owned()])),
         ]);
         let wire = serde_json::to_value(&values).expect("encode");
-        assert_eq!(wire, serde_json::json!({"a": true, "b": 2, "c": "x", "d": ["y"]}));
+        assert_eq!(
+            wire,
+            serde_json::json!({"a": true, "b": 2, "c": "x", "d": ["y"]})
+        );
         assert_eq!(
             serde_json::from_value::<InteractionValues>(wire).expect("decode"),
             values

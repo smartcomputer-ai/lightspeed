@@ -1,4 +1,4 @@
-//! The read lease of a running instance. `agent/read` and `agent/send` renew
+//! The read lease of a running instance. `server/read` and `server/send` renew
 //! it, and hold it while they are in flight, so a long-polling reader keeps
 //! the instance alive however long its wait.
 
@@ -38,6 +38,10 @@ impl ReadLease {
         state.holders += 1;
         state.renewed = Instant::now();
         LeaseHold(self)
+    }
+
+    pub(super) fn duration(&self) -> Duration {
+        self.duration
     }
 
     /// When the lease ends if nothing renews it, or `None` while held.

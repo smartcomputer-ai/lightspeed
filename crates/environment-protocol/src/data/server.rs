@@ -1,4 +1,4 @@
-//! Supervise a configured agent over line-framed stdio. One `instanceId`
+//! Supervise a configured server over line-framed stdio. One `instanceId`
 //! identifies one process tree and one journal, including after daemon restart.
 //! The environment supplies the executable, arguments and credentials. The
 //! runtime interprets the messages using the advertised driver.
@@ -10,25 +10,39 @@
 //! leaving earlier entries readable. Stderr is drained separately into a
 //! bounded tail.
 //!
-//! A running instance is held by a read lease: `agent/read` and `agent/send`
+//! A running instance is held by a read lease: `server/read` and `server/send`
 //! renew it, and an in-flight read holds it for its whole wait. After
-//! `limits.agent.readLeaseMs` without either, envd stops the instance as
-//! `agent/stop` would, so an abandoned harness cannot keep the environment
+//! `limits.server.readLeaseMs` without either, envd stops the instance as
+//! `server/stop` would, so an abandoned harness cannot keep the environment
 //! awake. A consumer that pauses longer must keep reading, for example with a
 //! long-polling read. Every daemon exit, including an automatic upgrade,
 //! stops running instances the same way before the daemon exits, so a daemon
-//! restart ends live agent processes. Instances that were still live when a
+//! restart ends live server processes. Instances that were still live when a
 //! daemon died are `interrupted` at its next start.
 //!
 //! Start and send receipts live as long as the instance record, independently
 //! of journal acknowledgements. A terminal instance whose journal has been
 //! acknowledged through its end, or read through its end after it ended, is
-//! retained for `limits.agent.recordRetentionMs` from the end of the instance.
+//! retained for `limits.server.recordRetentionMs` from the end of the instance.
 //! A journal never consumed to its end is retained for
-//! `limits.agent.unreadRetentionMs` from the end of the instance instead.
+//! `limits.server.unreadRetentionMs` from the end of the instance instead.
 //! Then its journal, receipts and diagnostics are released together and a
 //! tombstone remains for a while: requests for that ID return `notFound`
 //! (`expired`), including attempts to start that ID again.
+//!
+//! A start either names its instance or asks for the instance of a key. A
+//! keyed start is for callers that share one process without coordinating:
+//! envd keeps at most one live instance per server and key, counts its
+//! generations, and stops it after the start's idle window without a read or
+//! send. Operation ids of keyed instances are scoped to the key across
+//! generations, so a send repeated after the process was replaced is never
+//! written to the new process.
+//!
+//! A journal is released by acknowledgement or by time. A consumer that
+//! imports the stream durably acknowledges what it committed. Callers that
+//! only pick their own responses out of a shared journal use timed release:
+//! envd releases each entry `limits.server.timedRetentionMs` after it was
+//! written and accepts no acknowledgement.
 
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use thiserror::Error;
@@ -40,39 +54,42 @@ use crate::{
         platform::{ProcessTree, TerminationMode},
     },
     error::ProtocolError,
-    ids::{AgentDriverId, AgentId, AgentInstanceId, AgentOperationId},
+    ids::{ServerDriverId, ServerInstanceId, ServerKey, ServerName, ServerOperationId},
     metadata::DisplayName,
     paths::EnvironmentPath,
-    serde_util::is_zero_u64,
+    serde_util::{is_false, is_zero_u64},
 };
 
-/// Configured agents on the environment. Each `agentId` occurs at most once.
+/// Configured servers on the environment. Each pair of `driver` and `name`
+/// occurs at most once.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct AgentCapabilities {
-    pub agents: Vec<AgentDescriptor>,
+pub struct ServerCapabilities {
+    pub servers: Vec<ServerDescriptor>,
     pub tree: ProcessTree,
     pub termination: TerminationMode,
 }
 
-/// Public identity of an agent launch definition local to this environment.
+/// Public identity of a server launch definition local to this environment.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct AgentDescriptor {
-    pub agent_id: AgentId,
+pub struct ServerDescriptor {
+    /// Driver the runtime uses to interpret messages: `acp` for an agent
+    /// server, `mcp` for an MCP server.
+    pub driver: ServerDriverId,
+    /// Unique among the servers of one driver.
+    pub name: ServerName,
     pub display_name: DisplayName,
-    /// Driver the runtime uses to interpret messages (for example, `acp`).
-    pub driver: AgentDriverId,
 }
 
-/// Ceilings of `agent/*`. Journal occupancy counts only unacknowledged
+/// Ceilings of `server/*`. Journal occupancy counts only unacknowledged
 /// message bytes plus one LF per message. Acknowledging frees capacity.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct AgentLimits {
+pub struct ServerLimits {
     /// Largest message body on stdin or stdout, excluding LF.
     pub max_message_bytes: u64,
     /// Largest `maxEntries` a read accepts.
@@ -89,7 +106,7 @@ pub struct AgentLimits {
     pub max_stderr_bytes: u64,
     /// Grace before forced tree termination; zero for `immediateKill`.
     pub stop_grace_ms: u64,
-    /// A running instance with neither `agent/read` nor `agent/send` for this
+    /// A running instance with neither `server/read` nor `server/send` for this
     /// long is stopped. An in-flight read holds the lease while it waits.
     pub read_lease_ms: u64,
     /// How long a terminal, fully consumed instance remains readable before
@@ -99,32 +116,131 @@ pub struct AgentLimits {
     /// end remains readable before its record expires. At least
     /// `recordRetentionMs`.
     pub unread_retention_ms: u64,
+    /// Largest `idleStopMs` a keyed start accepts. Positive.
+    pub max_idle_stop_ms: u64,
+    /// How long an entry of a timed-release journal stays readable after it
+    /// was written. Positive.
+    pub timed_retention_ms: u64,
 }
 
-/// `agent/start` reserves the instance ID durably before spawning. Repeating
-/// the same request returns the retained instance's current state, even after
-/// exit or daemon restart. A change to the local definition does not affect an
-/// existing reservation. Different input under the same ID is
-/// `failedPrecondition` (`agentInstanceIdInUse`). A new launch uses a fresh ID.
+/// `server/start` reserves its instance durably before spawning. A change
+/// to the local definition does not affect an existing reservation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct StartAgentParams {
-    /// Unconfigured IDs are `notFound` (`unknownAgent`).
-    pub agent_id: AgentId,
-    pub instance_id: AgentInstanceId,
+pub struct StartServerParams {
+    /// With `name`, selects the launch definition. An unconfigured pair is
+    /// `notFound` (`unknownServer`).
+    pub driver: ServerDriverId,
+    pub name: ServerName,
+    pub instance: ServerInstanceSelection,
+    /// How the instance's journal is released. A keyed start that finds a
+    /// live instance must name that instance's mode.
+    #[serde(default, skip_serializing_if = "JournalRelease::is_acknowledged")]
+    pub release: JournalRelease,
     /// Absolute working directory. Absent uses the daemon's `defaultCwd`.
+    /// A keyed start that finds a live instance does not change its directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<EnvironmentPath>,
 }
 
-/// `agent/start` response. Instances still starting may report `starting`
+impl StartServerParams {
+    /// A start that names its instance, with acknowledged release.
+    pub fn named(
+        driver: ServerDriverId,
+        name: ServerName,
+        instance_id: ServerInstanceId,
+        cwd: Option<EnvironmentPath>,
+    ) -> Self {
+        Self {
+            driver,
+            name,
+            instance: ServerInstanceSelection::Id { instance_id },
+            release: JournalRelease::Acknowledged,
+            cwd,
+        }
+    }
+}
+
+/// The environment variable in which envd gives a keyed instance its key.
+/// The launch definition is the same for every key, so this is how a server
+/// or its launch script tells the callers it serves apart, for example to
+/// keep a directory of its own per key. It is absent from an instance started
+/// by id, and a launch definition cannot set it.
+pub const SERVER_KEY_ENV: &str = "LIGHTSPEED_SERVER_KEY";
+
+/// Which instance a start addresses.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "by", rename_all = "camelCase", deny_unknown_fields)]
+pub enum ServerInstanceSelection {
+    /// The caller names the instance. Repeating the same request returns the
+    /// retained instance's current state, even after exit or daemon restart.
+    /// Different input under the same ID is `failedPrecondition`
+    /// (`serverInstanceIdInUse`). A new launch uses a fresh ID.
+    #[serde(rename_all = "camelCase")]
+    Id { instance_id: ServerInstanceId },
+    /// envd keeps at most one live instance per server and key. The start
+    /// returns it, or starts the next generation when none is live. A
+    /// stopping instance is awaited first, so two generations never overlap.
+    /// The process finds its key in the `LIGHTSPEED_SERVER_KEY` environment
+    /// variable.
+    #[serde(rename_all = "camelCase")]
+    Key {
+        key: ServerKey,
+        /// Identifies this request. The response reports the `startId` that
+        /// created the returned generation, so a caller can tell on any
+        /// retry whether its own request started the process.
+        start_id: ServerOperationId,
+        /// The instance is stopped after this long without `server/read` or
+        /// `server/send`, in place of `limits.server.readLeaseMs`. From 1 to
+        /// `limits.server.maxIdleStopMs`. Fixed by the start that creates
+        /// the generation.
+        idle_stop_ms: u64,
+    },
+}
+
+/// What releases journal entries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum JournalRelease {
+    /// Only an acknowledgement on `server/read`.
+    #[default]
+    Acknowledged,
+    /// Time: each entry `limits.server.timedRetentionMs` after it was
+    /// written. A read with `ack` is `invalidParams`.
+    Timed,
+}
+
+impl JournalRelease {
+    pub fn is_acknowledged(&self) -> bool {
+        *self == Self::Acknowledged
+    }
+}
+
+/// `server/start` response. Instances still starting may report `starting`
 /// when a concurrent retry observes their reservation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct StartAgentResponse {
-    pub state: AgentInstanceState,
+pub struct StartServerResponse {
+    pub state: ServerInstanceState,
+    /// Present exactly for a keyed start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyed: Option<KeyedServerInstance>,
+}
+
+/// The instance a keyed start resolved to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct KeyedServerInstance {
+    pub instance_id: ServerInstanceId,
+    /// Counts the instances started for this server and key, from one.
+    pub generation: u64,
+    /// `startId` of the request that created this generation.
+    pub started_by: ServerOperationId,
 }
 
 /// State of the supervised process tree. Terminal states have a settled
@@ -132,7 +248,7 @@ pub struct StartAgentResponse {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
-pub enum AgentInstanceState {
+pub enum ServerInstanceState {
     Starting {},
     Running {},
     Stopping {},
@@ -140,7 +256,7 @@ pub enum AgentInstanceState {
     Exited {
         exit: ExitStatus,
     },
-    /// A stop has completed: `agent/stop`, an expired read lease or a
+    /// A stop has completed: `server/stop`, an expired read lease or a
     /// deliberate daemon shutdown.
     Stopped {},
     /// Supervision was lost, e.g. by a daemon restart with a live instance.
@@ -156,12 +272,12 @@ pub enum AgentInstanceState {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(transparent)]
-pub struct AgentMessage(ByteChunk);
+pub struct ServerMessage(ByteChunk);
 
-impl AgentMessage {
-    pub fn new(data: ByteChunk) -> Result<Self, AgentMessageError> {
+impl ServerMessage {
+    pub fn new(data: ByteChunk) -> Result<Self, ServerMessageError> {
         if data.as_slice().contains(&b'\n') {
-            return Err(AgentMessageError::EmbeddedLineFeed);
+            return Err(ServerMessageError::EmbeddedLineFeed);
         }
         Ok(Self(data))
     }
@@ -172,18 +288,18 @@ impl AgentMessage {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
-pub enum AgentMessageError {
-    #[error("agent message contains a line feed")]
+pub enum ServerMessageError {
+    #[error("server message contains a line feed")]
     EmbeddedLineFeed,
 }
 
-impl<'de> Deserialize<'de> for AgentMessage {
+impl<'de> Deserialize<'de> for ServerMessage {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         Self::new(ByteChunk::deserialize(deserializer)?).map_err(D::Error::custom)
     }
 }
 
-/// `agent/send` writes one complete line, including a final LF added by envd.
+/// `server/send` writes one complete line, including a final LF added by envd.
 /// envd records the operation ID and message identity durably before touching
 /// stdin. Concurrent sends with the same ID and data wait on that one write.
 /// The same operation and data return the recorded outcome even if the
@@ -191,28 +307,46 @@ impl<'de> Deserialize<'de> for AgentMessage {
 /// Different bytes for a reserved operation are
 /// `failedPrecondition` (`operationIdInUse`). A new send with closed stdin is
 /// `failedPrecondition` (`inputClosed`). No replay writes to stdin again.
+///
+/// Operation IDs of a keyed instance are scoped to its server and key across
+/// generations. A send whose operation is recorded on another generation
+/// writes nothing and answers with that generation's receipt in `recordedOn`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SendAgentParams {
-    pub instance_id: AgentInstanceId,
-    pub operation_id: AgentOperationId,
-    pub data: AgentMessage,
+pub struct SendServerParams {
+    pub instance_id: ServerInstanceId,
+    pub operation_id: ServerOperationId,
+    pub data: ServerMessage,
 }
 
-/// `agent/send` response.
+/// `server/send` response.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SendAgentResponse {
-    pub outcome: AgentSendOutcome,
+pub struct SendServerResponse {
+    pub outcome: ServerSendOutcome,
+    /// The journal end of the receipt's instance when the operation was
+    /// reserved, before its line was written. Output caused by the line has a
+    /// later sequence, so a reader looking for a reply starts here.
+    pub written_after: u64,
+    /// Present when the operation is recorded on another generation of the
+    /// addressed instance's key. `outcome` and `writtenAfter` then describe
+    /// that instance, and nothing was written to the addressed one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_on: Option<ServerInstanceId>,
+    /// True when the operation was already recorded: this request wrote
+    /// nothing and reports the earlier receipt. Exactly one request of an
+    /// operation sees false, so callers can use an operation as a claim.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub replayed: bool,
 }
 
 /// What envd can establish about a single write to stdin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
-pub enum AgentSendOutcome {
+pub enum ServerSendOutcome {
     /// The complete line reached the pipe. Execution is established by the
     /// harness protocol.
     Written,
@@ -221,8 +355,9 @@ pub enum AgentSendOutcome {
     Unknown,
 }
 
-/// `agent/read` returns journal entries after an explicit sequence. Only a
-/// supplied acknowledgement releases entries. envd validates the request,
+/// `server/read` returns journal entries after an explicit sequence. Under
+/// acknowledged release only a supplied acknowledgement releases entries;
+/// under timed release an acknowledgement is `invalidParams`. envd validates the request,
 /// durably applies the acknowledgement, then waits. Cancelling the wait or
 /// losing the response leaves a committed acknowledgement in effect. It is
 /// safe to repeat the same acknowledgement. Re-reading a retained position
@@ -230,8 +365,8 @@ pub enum AgentSendOutcome {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ReadAgentParams {
-    pub instance_id: AgentInstanceId,
+pub struct ReadServerParams {
+    pub instance_id: ServerInstanceId,
     /// Last consumed sequence. Zero starts at the beginning. A cursor beyond
     /// the journal end is `invalidParams`.
     pub after: u64,
@@ -240,103 +375,105 @@ pub struct ReadAgentParams {
     /// Acknowledge only after the consumer's durable import has committed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ack: Option<u64>,
-    /// 1 to `limits.agent.maxReadEntries`, counting messages and gaps.
+    /// 1 to `limits.server.maxReadEntries`, counting messages and gaps.
     pub max_entries: u32,
     /// Return once an entry is available, the instance is terminal or this
     /// wait expires; at most `limits.maxWaitMs`. Zero polls.
     pub wait_ms: u64,
-    /// Include the last N diagnostic bytes, up to `limits.agent.maxStderrBytes`.
+    /// Include the last N diagnostic bytes, up to `limits.server.maxStderrBytes`.
     /// Zero omits diagnostics. This tail has its own position outside the journal.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub stderr_tail_bytes: u64,
 }
 
-/// `agent/read` response for a single instance. Entries cover every sequence
+/// `server/read` response for a single instance. Entries cover every sequence
 /// from `after + 1` through `next` in order. A missing range is explicit.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ReadAgentResponse {
-    pub state: AgentInstanceState,
-    pub entries: Vec<AgentJournalEntry>,
+pub struct ReadServerResponse {
+    pub state: ServerInstanceState,
+    pub entries: Vec<ServerJournalEntry>,
     /// Last covered sequence. Equals `after` on an empty page.
     pub next: u64,
     /// Highest journal sequence, initially zero. Final in a terminal state.
     pub end: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stderr: Option<AgentStderrTail>,
+    pub stderr: Option<ServerStderrTail>,
 }
 
 /// A reply that cannot be safely imported or acknowledged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
-pub enum AgentReadError {
-    #[error("successful agent read for an invalid acknowledgement or page limit")]
+pub enum ServerReadError {
+    #[error("successful server read for an invalid acknowledgement or page limit")]
     RequestBounds,
-    #[error("agent journal page has inconsistent sequence positions")]
+    #[error("server journal page has inconsistent sequence positions")]
     SequenceRange,
-    #[error("agent journal page made no progress before the journal end")]
+    #[error("server journal page made no progress before the journal end")]
     NoProgress,
-    #[error("agent journal page exceeds the requested entry count")]
+    #[error("server journal page exceeds the requested entry count")]
     TooManyEntries,
-    #[error("agent journal page exceeds its message or page byte limit")]
+    #[error("server journal page exceeds its message or page byte limit")]
     MessageBytes,
-    #[error("agent diagnostic tail is inconsistent with its byte position or request")]
+    #[error("server diagnostic tail is inconsistent with its byte position or request")]
     DiagnosticTail,
 }
 
-impl ReadAgentResponse {
+impl ReadServerResponse {
     /// Check a page against the cursor and ceilings of the connection that
     /// returned it, before importing its records or acknowledging `next`.
     pub fn validate_for(
         &self,
-        request: &ReadAgentParams,
-        limits: &AgentLimits,
-    ) -> Result<(), AgentReadError> {
+        request: &ReadServerParams,
+        limits: &ServerLimits,
+    ) -> Result<(), ServerReadError> {
         if request.ack.is_some_and(|ack| ack > request.after)
             || request.max_entries == 0
             || request.max_entries > limits.max_read_entries
             || request.stderr_tail_bytes > limits.max_stderr_bytes
         {
-            return Err(AgentReadError::RequestBounds);
+            return Err(ServerReadError::RequestBounds);
         }
         if self.entries.len() > request.max_entries as usize {
-            return Err(AgentReadError::TooManyEntries);
+            return Err(ServerReadError::TooManyEntries);
         }
         let mut cursor = request.after;
         let mut remaining_bytes = limits.max_read_bytes;
         for entry in &self.entries {
-            let first = cursor.checked_add(1).ok_or(AgentReadError::SequenceRange)?;
+            let first = cursor
+                .checked_add(1)
+                .ok_or(ServerReadError::SequenceRange)?;
             cursor = match entry {
-                AgentJournalEntry::Message { seq, data, .. } if *seq == first => {
+                ServerJournalEntry::Message { seq, data, .. } if *seq == first => {
                     let bytes = data.as_bytes().len() as u64;
                     if bytes > limits.max_message_bytes {
-                        return Err(AgentReadError::MessageBytes);
+                        return Err(ServerReadError::MessageBytes);
                     }
                     remaining_bytes = remaining_bytes
                         .checked_sub(bytes)
-                        .ok_or(AgentReadError::MessageBytes)?;
+                        .ok_or(ServerReadError::MessageBytes)?;
                     *seq
                 }
-                AgentJournalEntry::Gap { from, through, .. }
+                ServerJournalEntry::Gap { from, through, .. }
                     if *from == first && from <= through =>
                 {
                     *through
                 }
-                _ => return Err(AgentReadError::SequenceRange),
+                _ => return Err(ServerReadError::SequenceRange),
             };
         }
         if cursor != self.next || self.next > self.end {
-            return Err(AgentReadError::SequenceRange);
+            return Err(ServerReadError::SequenceRange);
         }
         if self.entries.is_empty() && self.next < self.end {
-            return Err(AgentReadError::NoProgress);
+            return Err(ServerReadError::NoProgress);
         }
         match (&self.stderr, request.stderr_tail_bytes) {
             (None, 0) => Ok(()),
             (Some(tail), bytes) if bytes > 0 && tail.data.len() as u64 == bytes.min(tail.end) => {
                 Ok(())
             }
-            _ => Err(AgentReadError::DiagnosticTail),
+            _ => Err(ServerReadError::DiagnosticTail),
         }
     }
 }
@@ -345,10 +482,10 @@ impl ReadAgentResponse {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
-pub enum AgentJournalEntry {
+pub enum ServerJournalEntry {
     Message {
         seq: u64,
-        data: AgentMessage,
+        data: ServerMessage,
         /// Monotonic milliseconds since stdout capture began for this instance.
         #[serde(rename = "receivedMs")]
         received_ms: u64,
@@ -357,16 +494,18 @@ pub enum AgentJournalEntry {
     Gap {
         from: u64,
         through: u64,
-        reason: AgentGapReason,
+        reason: ServerGapReason,
     },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
-pub enum AgentGapReason {
+pub enum ServerGapReason {
     /// These acknowledged entries have been released.
     Acknowledged,
+    /// These entries of a timed-release journal are past their retention.
+    Expired,
     /// These journal entries have been lost. Reaching the backlog cap
     /// applies backpressure and never causes this gap.
     Lost,
@@ -376,29 +515,29 @@ pub enum AgentGapReason {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct AgentStderrTail {
+pub struct ServerStderrTail {
     /// Total captured diagnostic bytes. `data` is the last
     /// `min(end, stderrTailBytes)` bytes at this position.
     pub end: u64,
     pub data: ByteChunk,
 }
 
-/// `agent/stop` initiates termination of the owned process tree using the
+/// `server/stop` initiates termination of the owned process tree using the
 /// advertised termination mode. A retry observes the existing state.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct StopAgentParams {
-    pub instance_id: AgentInstanceId,
+pub struct StopServerParams {
+    pub instance_id: ServerInstanceId,
 }
 
-/// `agent/stop` response. While `stopping`, use `agent/read` for the final
+/// `server/stop` response. While `stopping`, use `server/read` for the final
 /// state and journal position. Stopping preserves journal and send receipts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct StopAgentResponse {
-    pub state: AgentInstanceState,
+pub struct StopServerResponse {
+    pub state: ServerInstanceState,
 }
 
 #[cfg(test)]
@@ -411,30 +550,30 @@ mod tests {
         for bytes in [&b""[..], b"\x00\xff\r", br#"{"text":"a\nb"}"#] {
             let raw = ByteChunk::from(bytes);
             let encoded = serde_json::to_value(&raw).unwrap();
-            let message: AgentMessage = serde_json::from_value(encoded.clone()).unwrap();
+            let message: ServerMessage = serde_json::from_value(encoded.clone()).unwrap();
             assert_eq!(message.as_bytes(), bytes);
             assert_eq!(serde_json::to_value(message).unwrap(), encoded);
         }
 
         let multiline = ByteChunk::from(&b"a\nb"[..]);
         assert_eq!(
-            AgentMessage::new(multiline.clone()).unwrap_err(),
-            AgentMessageError::EmbeddedLineFeed
+            ServerMessage::new(multiline.clone()).unwrap_err(),
+            ServerMessageError::EmbeddedLineFeed
         );
         let params = json!({"instanceId":"one","operationId":"send-1","data":multiline});
-        assert!(serde_json::from_value::<SendAgentParams>(params).is_err());
+        assert!(serde_json::from_value::<SendServerParams>(params).is_err());
     }
 
-    fn read_fixture() -> (ReadAgentParams, AgentLimits, ReadAgentResponse) {
-        let request = ReadAgentParams {
-            instance_id: AgentInstanceId::new("one").unwrap(),
+    fn read_fixture() -> (ReadServerParams, ServerLimits, ReadServerResponse) {
+        let request = ReadServerParams {
+            instance_id: ServerInstanceId::new("one").unwrap(),
             after: 9,
             ack: Some(8),
             max_entries: 3,
             wait_ms: 1000,
             stderr_tail_bytes: 0,
         };
-        let limits = AgentLimits {
+        let limits = ServerLimits {
             max_message_bytes: 10,
             max_read_entries: 10,
             max_read_bytes: 12,
@@ -444,6 +583,8 @@ mod tests {
             read_lease_ms: 1_800_000,
             record_retention_ms: 604_800_000,
             unread_retention_ms: 2_592_000_000,
+            max_idle_stop_ms: 1_800_000,
+            timed_retention_ms: 300_000,
         };
         let page = serde_json::from_value(json!({
             "state": {"kind": "interrupted"},
@@ -463,25 +604,25 @@ mod tests {
         let (request, limits, mut page) = read_fixture();
         assert_eq!(page.validate_for(&request, &limits), Ok(()));
         for (from, through) in [(9, 12), (11, 12), (10, 8), (10, 13), (10, u64::MAX)] {
-            page.entries[0] = AgentJournalEntry::Gap {
+            page.entries[0] = ServerJournalEntry::Gap {
                 from,
                 through,
-                reason: AgentGapReason::Lost,
+                reason: ServerGapReason::Lost,
             };
             assert_eq!(
                 page.validate_for(&request, &limits),
-                Err(AgentReadError::SequenceRange)
+                Err(ServerReadError::SequenceRange)
             );
         }
         page.entries.clear();
         assert_eq!(
             page.validate_for(&request, &limits),
-            Err(AgentReadError::SequenceRange)
+            Err(ServerReadError::SequenceRange)
         );
         page.next = request.after;
         assert_eq!(
             page.validate_for(&request, &limits),
-            Err(AgentReadError::NoProgress)
+            Err(ServerReadError::NoProgress)
         );
         page.end = request.after;
         assert_eq!(page.validate_for(&request, &limits), Ok(()));
@@ -493,24 +634,24 @@ mod tests {
         request.max_entries = 1;
         assert_eq!(
             page.validate_for(&request, &limits),
-            Err(AgentReadError::TooManyEntries)
+            Err(ServerReadError::TooManyEntries)
         );
         request.max_entries = 2;
         limits.max_message_bytes = 1;
         assert_eq!(
             page.validate_for(&request, &limits),
-            Err(AgentReadError::MessageBytes)
+            Err(ServerReadError::MessageBytes)
         );
         limits.max_message_bytes = 2;
         limits.max_read_bytes = 1;
         assert_eq!(
             page.validate_for(&request, &limits),
-            Err(AgentReadError::MessageBytes)
+            Err(ServerReadError::MessageBytes)
         );
         request.ack = Some(request.after + 1);
         assert_eq!(
             page.validate_for(&request, &limits),
-            Err(AgentReadError::RequestBounds)
+            Err(ServerReadError::RequestBounds)
         );
     }
 
@@ -520,7 +661,7 @@ mod tests {
         request.stderr_tail_bytes = 2;
         assert_eq!(
             page.validate_for(&request, &limits),
-            Err(AgentReadError::DiagnosticTail)
+            Err(ServerReadError::DiagnosticTail)
         );
         for (bytes, end, valid) in [
             (&b"ab"[..], 0, false),
@@ -529,7 +670,7 @@ mod tests {
             (b"a", 1, true),
             (b"ab", 5, true),
         ] {
-            page.stderr = Some(AgentStderrTail {
+            page.stderr = Some(ServerStderrTail {
                 data: ByteChunk::from(bytes),
                 end,
             });
@@ -538,7 +679,7 @@ mod tests {
         request.stderr_tail_bytes = 0;
         assert_eq!(
             page.validate_for(&request, &limits),
-            Err(AgentReadError::DiagnosticTail)
+            Err(ServerReadError::DiagnosticTail)
         );
     }
 }

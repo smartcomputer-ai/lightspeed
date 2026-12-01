@@ -196,7 +196,7 @@ impl GatewayAgentApi {
         {
             return Err(AgentApiError::forbidden());
         }
-        environment_protocol::ids::AgentId::new(&args.agent_id)
+        environment_protocol::ids::ServerName::new(&args.agent_id)
             .map_err(|e| AgentApiError::invalid_request(e.to_string()))?;
         if let Some(cwd) = &args.working_directory {
             environment_protocol::paths::EnvironmentPath::new(cwd)
@@ -1120,8 +1120,8 @@ impl GatewayAgentApi {
             )
             .await?;
             let stopped = client
-                .stop_agent(&environment_protocol::data::agent::StopAgentParams {
-                    instance_id: environment_protocol::ids::AgentInstanceId::new(instance_id)?,
+                .stop_server(&environment_protocol::data::server::StopServerParams {
+                    instance_id: environment_protocol::ids::ServerInstanceId::new(instance_id)?,
                 })
                 .await;
             let _ = client.close().await;
@@ -1142,7 +1142,6 @@ impl GatewayAgentApi {
             "could not stop the agent process of a force-closed external session"
         );
     }
-
 }
 
 #[cfg(test)]

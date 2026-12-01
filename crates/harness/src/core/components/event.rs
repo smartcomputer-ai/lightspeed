@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    InteractionEvent, ContextEvent, CoreAgentLifecycleEvent, EnvironmentEvent, PromiseEvent, RunEvent,
-    ToolConfigEvent, ToolEvent, TurnEvent, WorkflowToolConfigEvent, WorkflowToolEvent,
+    ContextEvent, CoreAgentLifecycleEvent, EnvironmentEvent, InteractionEvent, PromiseEvent,
+    RunEvent, ToolConfigEvent, ToolEvent, TurnEvent, WorkflowToolConfigEvent, WorkflowToolEvent,
 };
 
 /// A stored session's log has no fallback: it decodes and reduces, or the session cannot

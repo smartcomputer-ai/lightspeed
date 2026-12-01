@@ -613,6 +613,7 @@ async fn run_profiles_live_client(
                     config: Some(SessionConfig {
                         features: Some(api::FeaturesConfig {
                             mcp: Some(api::McpFeature {
+                                environment: None,
                                 version: api::CURRENT_FEATURE_VERSION,
                                 servers: vec![api::McpServerAttachment {
                                     server_id: server_id.clone(),

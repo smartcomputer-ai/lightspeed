@@ -217,7 +217,8 @@ impl LlmGenerationAdapter for OpenAiCompletionsLlmAdapter {
                 ),
             });
         }
-        let mcp = crate::mcp::RequestMcp::new(self.inventory.as_ref(), None);
+        let mcp = crate::mcp::RequestMcp::new(self.inventory.as_ref(), None)
+            .for_session(&request.session_id);
         let mut catalog = crate::tool_catalog::ToolCatalog::resolve_for_request(
             self.blobs.as_ref(),
             &request.request,
@@ -1591,6 +1592,7 @@ mod tests {
         request.tools = vec![ToolSpec {
             id: ToolId::new("mcp_schema"),
             kind: ToolKind::RemoteMcp(harness::RemoteMcpToolSpec {
+                environment: None,
                 server_id: "schema".into(),
                 record_revision: 1,
                 server_label: "schema".into(),
@@ -1660,6 +1662,7 @@ mod tests {
                 &[ToolSpec {
                     id: ToolId::try_new("mcp_internal").expect("name"),
                     kind: ToolKind::RemoteMcp(harness::RemoteMcpToolSpec {
+                        environment: None,
                         server_id: "internal".to_owned(),
                         record_revision: 2,
                         server_label: "internal".to_owned(),
@@ -1818,6 +1821,7 @@ mod tests {
             generation.request.tools.push(ToolSpec {
                 id: ToolId::new(format!("mcp_{id}")),
                 kind: ToolKind::RemoteMcp(harness::RemoteMcpToolSpec {
+                    environment: None,
                     server_id: id.into(),
                     record_revision: 1,
                     server_label: id.into(),

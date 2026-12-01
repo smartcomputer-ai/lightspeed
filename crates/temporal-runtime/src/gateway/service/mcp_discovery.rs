@@ -943,7 +943,7 @@ fn append_tools(
     Ok(())
 }
 
-fn project_tool(
+pub(crate) fn project_tool(
     tool: Tool,
     limits: McpToolDiscoveryLimits,
 ) -> Result<DiscoveredMcpTool, McpToolDiscoveryFailure> {

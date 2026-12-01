@@ -19,16 +19,17 @@ pub const MCP_FIND_TOOLS_TOOL_ID: &str = "mcp.find_tools";
 pub const MCP_CALL_TOOL_ID: &str = "mcp.call";
 
 use crate::{
-    InteractionEvent, InteractionId, InteractionRequest, AwaitMode, AwaitOutcome, AwaitSpec, BlobRef,
-    CodecError, CommandError, ContextCompactionRequest, ContextCompactionResult, ContextEntryInput,
-    ContextEntryKind, ContextEntrySource, ContextEvent, ContextMessageRole, CoreAgentCodec,
-    CoreAgentEntry, CoreAgentEvent, CoreAgentEventProposal, CoreAgentJoins, CoreAgentState,
-    CoreAgentStatus, DomainError, EventSeq, LlmFinish, LlmGenerationRequest, LlmGenerationResult,
-    LlmGenerationStatus, PlanningError, PromiseEvent, PromiseId, PromiseOwnership, PromiseStatus,
-    RunEvent, RuntimeMcpApprovalRequest, SessionId, SessionPosition, ToolBatchId, ToolBatchOutcome,
-    ToolBatchSuspension, ToolBatchUnparkOutput, ToolCallId, ToolCallResult, ToolCallStatus,
-    ToolEvent, ToolInvocationBatchRequest, ToolInvocationBatchResult, ToolInvocationRequest,
-    ToolInvocationResult, TurnEvent, TurnOutcome, UnparkToolBatchCommand,
+    AwaitMode, AwaitOutcome, AwaitSpec, BlobRef, CodecError, CommandError,
+    ContextCompactionRequest, ContextCompactionResult, ContextEntryInput, ContextEntryKind,
+    ContextEntrySource, ContextEvent, ContextMessageRole, CoreAgentCodec, CoreAgentEntry,
+    CoreAgentEvent, CoreAgentEventProposal, CoreAgentJoins, CoreAgentState, CoreAgentStatus,
+    DomainError, EventSeq, InteractionEvent, InteractionId, InteractionRequest, LlmFinish,
+    LlmGenerationRequest, LlmGenerationResult, LlmGenerationStatus, PlanningError, PromiseEvent,
+    PromiseId, PromiseOwnership, PromiseStatus, RunEvent, RuntimeMcpApprovalRequest, SessionId,
+    SessionPosition, ToolBatchId, ToolBatchOutcome, ToolBatchSuspension, ToolBatchUnparkOutput,
+    ToolCallId, ToolCallResult, ToolCallStatus, ToolEvent, ToolInvocationBatchRequest,
+    ToolInvocationBatchResult, ToolInvocationRequest, ToolInvocationResult, TurnEvent, TurnOutcome,
+    UnparkToolBatchCommand,
     core::components::context::context_entries_from_inputs,
     session::{StoredSessionEntry, UncommittedStoredEvent},
 };
@@ -289,7 +290,10 @@ impl CoreAgentDrive {
                         kind: crate::InteractionKind::Approval,
                         fields: Vec::new(),
                         subject,
-                        continuation: crate::InteractionContinuation::RuntimeMcp { batch_id, call_id },
+                        continuation: crate::InteractionContinuation::RuntimeMcp {
+                            batch_id,
+                            call_id,
+                        },
                     },
                 }),
             ));
@@ -1805,10 +1809,8 @@ fn raise_interaction_from_result(
     }
     let open = u64::try_from(state.interactions.len()).unwrap_or(u64::MAX);
     if open.saturating_add(*raised) >= crate::MAX_OPEN_INTERACTIONS as u64 {
-        *result_item = rejected_tool_result(
-            result_item.call_id.clone(),
-            crate::interaction_limit_ref(),
-        );
+        *result_item =
+            rejected_tool_result(result_item.call_id.clone(), crate::interaction_limit_ref());
         return Ok(Vec::new());
     }
     *raised += 1;
@@ -11662,6 +11664,7 @@ mod tests {
             id: ToolId::new(name),
             execution: Default::default(),
             kind: ToolKind::RemoteMcp(crate::RemoteMcpToolSpec {
+                environment: None,
                 server_id: "echo".to_owned(),
                 record_revision: 1,
                 server_label: "echo".to_owned(),
@@ -13952,7 +13955,14 @@ mod tests {
         let mut logged = question_asked_and_run_completed();
         logged.request_run(b"next");
         let _ = logged.until_generate();
-        let active = logged.drive.state().runs.active.as_ref().expect("active").run_id;
+        let active = logged
+            .drive
+            .state()
+            .runs
+            .active
+            .as_ref()
+            .expect("active")
+            .run_id;
 
         let entries = logged.admit(answer(crate::InteractionAction::Accept, "answer-1"));
         assert_eq!(
@@ -13963,7 +13973,14 @@ mod tests {
             ]
         );
         assert_eq!(
-            logged.drive.state().runs.active.as_ref().expect("active").run_id,
+            logged
+                .drive
+                .state()
+                .runs
+                .active
+                .as_ref()
+                .expect("active")
+                .run_id,
             active
         );
         logged.assert_replays(|_| {});

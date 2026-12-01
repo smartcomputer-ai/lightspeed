@@ -727,6 +727,43 @@ pub struct McpFeature {
     pub version: u32,
     #[serde(default)]
     pub servers: Vec<McpServerAttachment>,
+    /// Offers the MCP servers installed on the session's active environment.
+    /// Absent offers none. Requires the `environments` feature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<EnvironmentMcpConfig>,
+}
+
+/// How a session uses the MCP servers its active environment advertises:
+/// the stdio servers an operator installed on the machine. They are not in
+/// the universe catalog, so exposure and approval are set here for all of
+/// them.
+///
+/// Lightspeed always runs these servers on the environment and calls them
+/// itself, so they work with every model provider. A server's process is
+/// shared by the session's calls and keeps its state, such as an open browser
+/// page, until it has been unused for a while. The next call then starts a
+/// new process and tells the model that the earlier state is gone.
+///
+/// The servers belong to the active environment and need `exec` access to it.
+/// Their tools are named `<server>__<tool>`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EnvironmentMcpConfig {
+    /// `search`, the default, lets the model find tools on demand and starts
+    /// a server only when one is used. `inject` puts every tool into each
+    /// request, which starts the servers when a turn begins.
+    #[serde(default = "search_exposure")]
+    pub exposure: RemoteMcpExposure,
+    #[serde(default)]
+    pub approval: RemoteMcpApprovalPolicy,
+    /// Non-empty subset of the advertised server names offered to this
+    /// session; absent offers every advertised server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub servers: Option<Vec<String>>,
+}
+
+fn search_exposure() -> RemoteMcpExposure {
+    RemoteMcpExposure::Search
 }
 
 /// A selected universe MCP server. Its catalog record owns connection,

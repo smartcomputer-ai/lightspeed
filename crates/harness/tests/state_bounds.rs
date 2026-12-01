@@ -514,29 +514,31 @@ fn provider_approvals_across_many_turns_leave_only_what_is_waited_on() {
             .request
             .interaction_id
             .clone();
-        session.admit(CoreAgentCommand::RespondInteraction(InteractionResponseCommand {
-            interaction_id,
-            action: InteractionAction::Accept,
-            note: None,
-            responded_by: None,
-            values: Default::default(),
-            delivery: None,
-            response: Some(ContextEntryInput {
-                kind: ContextEntryKind::McpApprovalResponse {
-                    approval_request_id: provider_request_id,
-                    approve: true,
-                },
-                content: ContentRef {
-                    content_ref: blob(format!("response-{turn}")),
-                    media_type: Some("application/json".to_owned()),
-                    provider_kind: Some("openai.responses.mcp_approval_response".to_owned()),
-                },
-                preview: None,
-                origin: None,
-                provenance_ref: None,
-                token_estimate: None,
-            }),
-        }));
+        session.admit(CoreAgentCommand::RespondInteraction(
+            InteractionResponseCommand {
+                interaction_id,
+                action: InteractionAction::Accept,
+                note: None,
+                responded_by: None,
+                values: Default::default(),
+                delivery: None,
+                response: Some(ContextEntryInput {
+                    kind: ContextEntryKind::McpApprovalResponse {
+                        approval_request_id: provider_request_id,
+                        approve: true,
+                    },
+                    content: ContentRef {
+                        content_ref: blob(format!("response-{turn}")),
+                        media_type: Some("application/json".to_owned()),
+                        provider_kind: Some("openai.responses.mcp_approval_response".to_owned()),
+                    },
+                    preview: None,
+                    origin: None,
+                    provenance_ref: None,
+                    token_estimate: None,
+                }),
+            },
+        ));
         if turn % 25 == 0 {
             session.admit(CoreAgentCommand::CompactContext);
             let CoreAgentAction::CompactContext { request } = session.pump() else {
@@ -625,7 +627,10 @@ fn a_response_after_its_record_is_pruned_is_already_settled() {
     let CoreAgentDriveError::Command(CommandError::Rejected(rejection)) = refused else {
         panic!("expected a rejection, got {refused:?}");
     };
-    assert_eq!(rejection.kind, CommandRejectionKind::InteractionAlreadySettled);
+    assert_eq!(
+        rejection.kind,
+        CommandRejectionKind::InteractionAlreadySettled
+    );
 }
 
 #[test]

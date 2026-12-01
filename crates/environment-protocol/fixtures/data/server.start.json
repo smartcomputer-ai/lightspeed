@@ -1,7 +1,8 @@
 {
   "params": {
-    "agentId": "opencode",
-    "instanceId": "inst-1",
+    "driver": "acp",
+    "name": "opencode",
+    "instance": {"by": "id", "instanceId": "inst-1"},
     "cwd": "/workspace"
   },
   "response": {
@@ -10,6 +11,6 @@
   "error": {
     "code": -32007,
     "message": "instance id inst-1 was reserved with different start parameters",
-    "data": {"kind": "failedPrecondition", "reason": "agentInstanceIdInUse"}
+    "data": {"kind": "failedPrecondition", "reason": "serverInstanceIdInUse"}
   }
 }

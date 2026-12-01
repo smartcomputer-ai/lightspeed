@@ -375,6 +375,23 @@ fn features_from_api(
                     tools: attachment.tools,
                 })
                 .collect(),
+            environment: mcp
+                .environment
+                .map(|environment| harness::EnvironmentMcpConfig {
+                    exposure: match environment.exposure {
+                        api::RemoteMcpExposure::Inject => harness::RemoteMcpExposure::Inject,
+                        api::RemoteMcpExposure::Search => harness::RemoteMcpExposure::Search,
+                    },
+                    approval: match environment.approval {
+                        api::RemoteMcpApprovalPolicy::Always => {
+                            harness::RemoteMcpApprovalPolicy::Always
+                        }
+                        api::RemoteMcpApprovalPolicy::Never => {
+                            harness::RemoteMcpApprovalPolicy::Never
+                        }
+                    },
+                    servers: environment.servers,
+                }),
         }),
     })
 }

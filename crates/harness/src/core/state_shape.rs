@@ -175,6 +175,7 @@ fn session_config() -> SessionConfig {
                 }],
             }),
             mcp: Some(McpFeature {
+                environment: None,
                 version: 1,
                 servers: vec![McpServerAttachment {
                     server_id: "server".to_owned(),
@@ -667,6 +668,7 @@ fn tooling_state() -> ToolingState {
         tool_spec(
             "mcp_server",
             ToolKind::RemoteMcp(RemoteMcpToolSpec {
+                environment: None,
                 server_id: "server".to_owned(),
                 record_revision: 4,
                 server_label: "Server".to_owned(),
@@ -1007,7 +1009,12 @@ fn open_questions() -> BTreeMap<InteractionId, InteractionRecord> {
                         allow_other: true,
                     },
                 ),
-                field("note", InteractionFieldInput::Text { max_length: Some(200) }),
+                field(
+                    "note",
+                    InteractionFieldInput::Text {
+                        max_length: Some(200),
+                    },
+                ),
                 field(
                     "steps",
                     InteractionFieldInput::Number {

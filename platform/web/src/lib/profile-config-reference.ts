@@ -72,6 +72,14 @@ export const PROFILE_CONFIG_REFERENCE = `// Every field is optional — omit any
     },
     // Grants remote MCP tools by declaring attached servers from the universe MCP catalog. Server ids must be unique; an empty list grants no MCP tools.
     "mcp": {
+      // Offers the MCP servers installed on the session's active environment. Absent offers none. Requires the \`environments\` feature.
+      "environment": {
+        "approval": "…",
+        // \`search\`, the default, lets the model find tools on demand and starts a server only when one is used. \`inject\` puts every tool into each request, which starts the servers when a turn begins.
+        "exposure": "…",
+        // Non-empty subset of the advertised server names offered to this session; absent offers every advertised server.
+        "servers": ["string"],
+      },
       "servers": [{
         // (required when this object is present)
         "serverId": "string",

@@ -116,7 +116,7 @@ pub async fn run(runtime: DaemonRuntime) -> DaemonExit {
         .as_ref()
         .map_or(OnClosed::Exit, |registration| registration.on_closed);
     let exit = serve(runtime.clone()).await;
-    runtime.shutdown_agents().await;
+    runtime.shutdown_servers().await;
     #[cfg(windows)]
     {
         runtime.processes().shutdown();

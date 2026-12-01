@@ -2,7 +2,7 @@
 
 use std::{io, time::Duration};
 
-use environment_protocol::{bytes::ByteChunk, data::agent::AgentMessage, error::ProtocolError};
+use environment_protocol::{bytes::ByteChunk, data::server::ServerMessage, error::ProtocolError};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     process::{ChildStderr, ChildStdout},
@@ -13,6 +13,9 @@ use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
 
 use super::{Instance, Manager};
+
+/// How often a full timed-release journal is offered its held line again.
+const TIMED_RELEASE_POLL: Duration = Duration::from_secs(1);
 
 /// Once the group is gone, only pipe I/O uses this grace period. An importer
 /// can take any amount of time to acknowledge a journal that is still full.
@@ -43,7 +46,7 @@ impl<T: AsyncRead + Unpin> Pipe<T> {
         }
         let stalled = || {
             ProtocolError::process_failed(
-                "agent output pipe remained open after its process group exited",
+                "server output pipe remained open after its process group exited",
             )
         };
         if self.remaining.is_zero() {
@@ -75,7 +78,7 @@ pub(super) async fn stdout(
                 Ok(())
             } else {
                 Err(ProtocolError::process_failed(
-                    "agent stdout ended in an unterminated line",
+                    "server stdout ended in an unterminated line",
                 ))
             };
         }
@@ -86,12 +89,12 @@ pub(super) async fn stdout(
             if body.len() as u64 + bytes.len() as u64 > limit {
                 return Err(ProtocolError::payload_too_large(
                     limit,
-                    "agent stdout line exceeds maxMessageBytes",
+                    "server stdout line exceeds maxMessageBytes",
                 ));
             }
             body.extend_from_slice(bytes);
             if line_end {
-                let message = AgentMessage::new(ByteChunk::from(std::mem::take(&mut body)))
+                let message = ServerMessage::new(ByteChunk::from(std::mem::take(&mut body)))
                     .map_err(|e| ProtocolError::internal(e.to_string()))?;
                 let mut space = live.space.subscribe();
                 while !manager
@@ -99,7 +102,12 @@ pub(super) async fn stdout(
                     .append(&live.id, message.clone(), received_ms)
                     .await?
                 {
-                    space.changed().await.expect("instance owns space sender");
+                    if live.timed {
+                        // Time frees a timed journal, and nothing signals it.
+                        let _ = timeout(TIMED_RELEASE_POLL, space.changed()).await;
+                    } else {
+                        space.changed().await.expect("instance owns space sender");
+                    }
                 }
                 live.changed.send_replace(());
             }
@@ -127,7 +135,7 @@ pub(super) async fn stderr(
 }
 
 fn capture_error(error: io::Error) -> ProtocolError {
-    ProtocolError::process_failed(format!("read agent output: {error}"))
+    ProtocolError::process_failed(format!("read server output: {error}"))
 }
 
 #[cfg(test)]

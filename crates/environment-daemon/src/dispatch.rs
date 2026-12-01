@@ -232,24 +232,24 @@ pub async fn handle_request(
         JobRead::NAME => answer::<JobRead, _, _>(params, |p| jobs.read(ctx, p)).await,
         JobCancel::NAME => answer::<JobCancel, _, _>(params, |p| jobs.cancel(ctx, p)).await,
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        manifest::AgentStart::NAME => {
-            let agents = runtime.agents()?;
-            answer::<manifest::AgentStart, _, _>(params, |p| agents.start(ctx, p)).await
+        manifest::ServerStart::NAME => {
+            let servers = runtime.servers()?;
+            answer::<manifest::ServerStart, _, _>(params, |p| servers.start(ctx, p)).await
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        manifest::AgentSend::NAME => {
-            let agents = runtime.agents()?;
-            answer::<manifest::AgentSend, _, _>(params, |p| agents.send(ctx, p)).await
+        manifest::ServerSend::NAME => {
+            let servers = runtime.servers()?;
+            answer::<manifest::ServerSend, _, _>(params, |p| servers.send(ctx, p)).await
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        manifest::AgentRead::NAME => {
-            let agents = runtime.agents()?;
-            answer::<manifest::AgentRead, _, _>(params, |p| agents.read(ctx, p)).await
+        manifest::ServerRead::NAME => {
+            let servers = runtime.servers()?;
+            answer::<manifest::ServerRead, _, _>(params, |p| servers.read(ctx, p)).await
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        manifest::AgentStop::NAME => {
-            let agents = runtime.agents()?;
-            answer::<manifest::AgentStop, _, _>(params, |p| agents.stop(ctx, p)).await
+        manifest::ServerStop::NAME => {
+            let servers = runtime.servers()?;
+            answer::<manifest::ServerStop, _, _>(params, |p| servers.stop(ctx, p)).await
         }
         _ => Err(ProtocolError::method_not_found(method)),
     }
@@ -305,7 +305,7 @@ pub(crate) fn has_capability(
             .as_ref()
             .is_some_and(|process| process.pty),
         Capability::Job => capabilities.job.is_some(),
-        Capability::Agent => capabilities.agent.is_some(),
+        Capability::Server => capabilities.server.is_some(),
         Capability::Power | Capability::Ingress => false,
     }
 }

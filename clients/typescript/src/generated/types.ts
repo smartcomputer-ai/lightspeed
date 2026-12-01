@@ -312,6 +312,7 @@ export type CompactionPolicy =
  * read-only files with commands is deliberately not expressible.
  */
 export type EnvironmentAccess = "read" | "edit" | "exec" | "jobs";
+export type RemoteMcpExposure = "inject" | "search";
 /**
  * Per-attachment VFS access; `edit` implies `read`.
  */
@@ -1034,7 +1035,6 @@ export type McpServerCredential = {
  * can run again with its side effects, and the transcript shows at most one run.
  */
 export type RemoteMcpExecution = "provider" | "runtime";
-export type RemoteMcpExposure = "inject" | "search";
 export type McpServerStatus = "active" | "needsAuthConfig" | "unverified" | "disabled";
 /**
  * The result of one live MCP `tools/list` exchange. Operational connection
@@ -2373,8 +2373,42 @@ export interface EnvironmentSkillsConfig {
  * catalog. Server ids must be unique; an empty list grants no MCP tools.
  */
 export interface McpFeature {
+  /**
+   * Offers the MCP servers installed on the session's active environment.
+   * Absent offers none. Requires the `environments` feature.
+   */
+  environment?: EnvironmentMcpConfig | null;
   servers?: McpServerAttachment[];
   version?: number;
+}
+/**
+ * How a session uses the MCP servers its active environment advertises:
+ * the stdio servers an operator installed on the machine. They are not in
+ * the universe catalog, so exposure and approval are set here for all of
+ * them.
+ *
+ * Lightspeed always runs these servers on the environment and calls them
+ * itself, so they work with every model provider. A server's process is
+ * shared by the session's calls and keeps its state, such as an open browser
+ * page, until it has been unused for a while. The next call then starts a
+ * new process and tells the model that the earlier state is gone.
+ *
+ * The servers belong to the active environment and need `exec` access to it.
+ * Their tools are named `<server>__<tool>`.
+ */
+export interface EnvironmentMcpConfig {
+  approval?: RemoteMcpApprovalPolicy & string;
+  /**
+   * `search`, the default, lets the model find tools on demand and starts
+   * a server only when one is used. `inject` puts every tool into each
+   * request, which starts the servers when a turn begins.
+   */
+  exposure?: RemoteMcpExposure & string;
+  /**
+   * Non-empty subset of the advertised server names offered to this
+   * session; absent offers every advertised server.
+   */
+  servers?: string[] | null;
 }
 /**
  * A selected universe MCP server. Its catalog record owns connection,
@@ -4182,6 +4216,12 @@ export interface EnvironmentAgentListResponse {
    * The agents advertised by the environment's current daemon.
    */
   agents: EnvironmentAgentView[];
+  /**
+   * The MCP servers installed on the environment, as its current daemon
+   * advertises them. A session offers them to its model through the
+   * `environment` setting of its `mcp` feature.
+   */
+  mcpServers?: EnvironmentMcpServerView[];
 }
 /**
  * A configured agent available for external sessions on this environment.
@@ -4196,6 +4236,17 @@ export interface EnvironmentAgentView {
    * Protocol driver advertised by the daemon, for example `acp`.
    */
   driver: string;
+}
+/**
+ * An MCP server installed on this environment.
+ */
+export interface EnvironmentMcpServerView {
+  displayName: string;
+  /**
+   * Environment-local name. A session's tools of this server are named
+   * `<name>__<tool>`.
+   */
+  name: string;
 }
 export interface EnvironmentCloseParams {
   environmentId: string;

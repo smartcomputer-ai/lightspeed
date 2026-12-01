@@ -1,9 +1,9 @@
 //! The daemon's record database, `<state_dir>/envd.sqlite3`.
 //!
-//! Records live here: agent instances with their journals and receipts,
+//! Records live here: server instances with their journals and receipts,
 //! transfer operations and receipts, job records and process spawn records.
 //! Bytes live in files beside it: job output logs, transfer spools and
-//! staging. The identity key and `agents.json` stay files because an
+//! staging. The identity key and `servers.json` stay files because an
 //! operator provisions and inspects them.
 //!
 //! Each subsystem holds its own connection and chooses whether its commits
@@ -32,7 +32,7 @@ const OWNER_LOCK: &str = "owner.lock";
 
 /// Bumped with every change to [`SCHEMA`] or to the encoding of a stored
 /// record.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 /// How long a writer waits for another connection's transaction.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -48,32 +48,46 @@ pub(crate) const ANOMALY_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 
 const ASIDE_MARK: &str = ".unusable-";
 
 const SCHEMA: &str = "
-    CREATE TABLE agent_instances (
+    CREATE TABLE server_keys (
+        scope INTEGER PRIMARY KEY, driver TEXT NOT NULL, name TEXT NOT NULL,
+        key TEXT NOT NULL, generation INTEGER NOT NULL, instance TEXT NOT NULL,
+        UNIQUE(driver, name, key)
+    );
+    CREATE TABLE server_instances (
         id TEXT PRIMARY KEY, request TEXT NOT NULL, state TEXT NOT NULL,
         live INTEGER NOT NULL, spawn TEXT,
         head INTEGER NOT NULL DEFAULT 0, ack INTEGER NOT NULL DEFAULT 0,
         backlog INTEGER NOT NULL DEFAULT 0 CHECK(backlog >= 0),
         stderr_end INTEGER NOT NULL DEFAULT 0,
         terminal_ms INTEGER, drained INTEGER NOT NULL DEFAULT 0,
-        CHECK((live = 1) = (terminal_ms IS NULL))
+        timed INTEGER NOT NULL DEFAULT 0,
+        scope INTEGER REFERENCES server_keys(scope), generation INTEGER,
+        started_by TEXT, idle_stop_ms INTEGER,
+        CHECK((live = 1) = (terminal_ms IS NULL)),
+        CHECK((scope IS NULL) = (generation IS NULL)),
+        CHECK((scope IS NULL) = (started_by IS NULL)),
+        CHECK((scope IS NULL) = (idle_stop_ms IS NULL))
     );
-    CREATE INDEX agent_live_instances ON agent_instances(id) WHERE live = 1;
-    CREATE INDEX agent_ended_instances ON agent_instances(terminal_ms) WHERE live = 0;
-    CREATE TABLE agent_messages (
-        id TEXT NOT NULL REFERENCES agent_instances(id), seq INTEGER NOT NULL,
-        body BLOB NOT NULL, received_ms INTEGER NOT NULL, PRIMARY KEY(id, seq)
+    CREATE INDEX server_live_instances ON server_instances(id) WHERE live = 1;
+    CREATE INDEX server_ended_instances ON server_instances(terminal_ms) WHERE live = 0;
+    CREATE INDEX server_keyed_instances ON server_instances(scope) WHERE scope IS NOT NULL;
+    CREATE TABLE server_messages (
+        id TEXT NOT NULL REFERENCES server_instances(id), seq INTEGER NOT NULL,
+        body BLOB NOT NULL, received_ms INTEGER NOT NULL, written_ms INTEGER NOT NULL,
+        PRIMARY KEY(id, seq)
     ) WITHOUT ROWID;
-    CREATE TABLE agent_sends (
-        id TEXT NOT NULL REFERENCES agent_instances(id), operation TEXT NOT NULL,
+    CREATE TABLE server_sends (
+        id TEXT NOT NULL REFERENCES server_instances(id), operation TEXT NOT NULL,
         fingerprint BLOB NOT NULL, outcome TEXT CHECK(outcome IN ('written','unknown')),
+        head INTEGER NOT NULL,
         PRIMARY KEY(id, operation)
     ) WITHOUT ROWID;
-    CREATE INDEX agent_pending_sends ON agent_sends(id) WHERE outcome IS NULL;
-    CREATE TABLE agent_diagnostics (
-        id TEXT NOT NULL REFERENCES agent_instances(id), end_offset INTEGER NOT NULL,
+    CREATE INDEX server_pending_sends ON server_sends(id) WHERE outcome IS NULL;
+    CREATE TABLE server_diagnostics (
+        id TEXT NOT NULL REFERENCES server_instances(id), end_offset INTEGER NOT NULL,
         body BLOB NOT NULL, PRIMARY KEY(id, end_offset)
     ) WITHOUT ROWID;
-    CREATE TABLE agent_expired (
+    CREATE TABLE server_expired (
         id TEXT PRIMARY KEY, expired_ms INTEGER NOT NULL
     ) WITHOUT ROWID;
 

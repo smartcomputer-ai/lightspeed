@@ -12,12 +12,12 @@ use acp::{NoteFit, PromptBudget, input_block_bytes};
 use environment_client::DataClient;
 use environment_protocol::{
     bytes::ByteChunk,
-    data::agent::{
-        AgentInstanceState, AgentMessage, AgentSendOutcome, SendAgentParams, StartAgentParams,
-        StopAgentParams,
+    data::server::{
+        SendServerParams, ServerInstanceState, ServerMessage, ServerSendOutcome, StartServerParams,
+        StopServerParams,
     },
     error::ProtocolErrorKind,
-    ids::{AgentId, AgentInstanceId, AgentOperationId},
+    ids::{ServerDriverId, ServerInstanceId, ServerName, ServerOperationId},
     paths::EnvironmentPath,
 };
 use harness::{
@@ -79,23 +79,24 @@ async fn client(state: &ActivityState, id: &EnvironmentId) -> Result<DataClient,
 }
 
 fn require_agent(client: &DataClient, agent_id: &str) -> Result<(), ActivityError> {
-    let descriptor = client
+    // An agent is an `acp` server. A server of another driver that shares
+    // the name is not an agent.
+    client
         .initialize_response()
         .capabilities
-        .agent
+        .server
         .as_ref()
-        .and_then(|c| c.agents.iter().find(|a| a.agent_id.as_str() == agent_id))
+        .and_then(|capability| {
+            capability.servers.iter().find(|server| {
+                server.driver.as_str() == crate::environments::ACP_DRIVER
+                    && server.name.as_str() == agent_id
+            })
+        })
         .ok_or_else(|| {
             invalid(anyhow::anyhow!(
                 "environment does not advertise agent {agent_id}"
             ))
         })?;
-    if descriptor.driver.as_str() != crate::environments::ACP_DRIVER {
-        return Err(invalid(anyhow::anyhow!(
-            "unsupported external agent driver {}",
-            descriptor.driver.as_str()
-        )));
-    }
     Ok(())
 }
 
@@ -247,7 +248,7 @@ pub(super) async fn prompt_notes(
     let limit = client
         .initialize_response()
         .limits
-        .agent
+        .server
         .as_ref()
         .ok_or_else(|| invalid(anyhow::anyhow!("agent capabilities unavailable")))?
         .max_message_bytes;
@@ -301,21 +302,22 @@ pub(super) async fn transport(
     request: ExternalTransportRequest,
 ) -> Result<(), ActivityError> {
     let client = client(state, &request.environment_id).await?;
-    let instance_id = AgentInstanceId::new(request.instance_id).map_err(invalid)?;
+    let instance_id = ServerInstanceId::new(request.instance_id).map_err(invalid)?;
     match request.operation {
         ExternalTransportOperation::Start { agent_id, cwd } => {
             require_agent(&client, &agent_id)?;
             let result = client
-                .start_agent(&StartAgentParams {
-                    agent_id: AgentId::new(agent_id).map_err(invalid)?,
+                .start_server(&StartServerParams::named(
+                    ServerDriverId::new(crate::environments::ACP_DRIVER).map_err(invalid)?,
+                    ServerName::new(agent_id).map_err(invalid)?,
                     instance_id,
-                    cwd: Some(EnvironmentPath::new(cwd).map_err(invalid)?),
-                })
+                    Some(EnvironmentPath::new(cwd).map_err(invalid)?),
+                ))
                 .await
                 .map_err(client_activity_error)?;
             match result.state {
-                AgentInstanceState::Running {} => {}
-                AgentInstanceState::Starting {} => {
+                ServerInstanceState::Running {} => {}
+                ServerInstanceState::Starting {} => {
                     return Err(activity_error(anyhow::anyhow!(
                         "external agent is starting"
                     )));
@@ -343,21 +345,21 @@ pub(super) async fn transport(
             }
             let bytes = command.encode(&input).map_err(invalid)?;
             let response = client
-                .send_agent(&SendAgentParams {
+                .send_server(&SendServerParams {
                     instance_id,
-                    operation_id: AgentOperationId::new(command.operation_id).map_err(invalid)?,
-                    data: AgentMessage::new(ByteChunk::new(bytes)).map_err(invalid)?,
+                    operation_id: ServerOperationId::new(command.operation_id).map_err(invalid)?,
+                    data: ServerMessage::new(ByteChunk::new(bytes)).map_err(invalid)?,
                 })
                 .await
                 .map_err(client_activity_error)?;
-            if response.outcome == AgentSendOutcome::Unknown {
+            if response.outcome == ServerSendOutcome::Unknown {
                 return Err(invalid(anyhow::anyhow!(
                     "external agent command delivery is unknown"
                 )));
             }
         }
         ExternalTransportOperation::Stop => {
-            match client.stop_agent(&StopAgentParams { instance_id }).await {
+            match client.stop_server(&StopServerParams { instance_id }).await {
                 // An unknown or expired instance has nothing left to stop.
                 Err(error) if error.protocol_kind() == Some(ProtocolErrorKind::NotFound) => {}
                 result => {
@@ -406,7 +408,7 @@ pub(super) async fn prepare_steering(
     let limit = client
         .initialize_response()
         .limits
-        .agent
+        .server
         .as_ref()
         .ok_or_else(|| invalid(anyhow::anyhow!("agent capabilities unavailable")))?
         .max_message_bytes;

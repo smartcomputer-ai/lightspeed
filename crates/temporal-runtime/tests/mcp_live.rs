@@ -8,12 +8,12 @@ mod support;
 use std::{collections::BTreeSet, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 
 use api::{
-    AgentApiService, InteractionResponseInput, InteractionAction, InteractionResponseStatus,
-    FeaturesConfig, InputItem, McpServerAttachment, McpServerDeleteParams, McpServerInput,
-    McpServerListParams, McpServerPutParams, McpServerReadParams, McpServerStatus,
-    McpServerToolsDiscoverParams, McpServerToolsDiscoverResponse, RemoteMcpApprovalPolicy,
-    RemoteMcpExecution, RemoteMcpExposure, InteractionsRespondParams, RunStartParams,
-    RunStartSource, SessionConfig, SessionConfigPutParams, SessionEventsReadParams,
+    AgentApiService, FeaturesConfig, InputItem, InteractionAction, InteractionResponseInput,
+    InteractionResponseStatus, InteractionsRespondParams, McpServerAttachment,
+    McpServerDeleteParams, McpServerInput, McpServerListParams, McpServerPutParams,
+    McpServerReadParams, McpServerStatus, McpServerToolsDiscoverParams,
+    McpServerToolsDiscoverResponse, RemoteMcpApprovalPolicy, RemoteMcpExecution, RemoteMcpExposure,
+    RunStartParams, RunStartSource, SessionConfig, SessionConfigPutParams, SessionEventsReadParams,
     SessionReadParams, SessionStartParams, TimersFeature,
 };
 use api_projection::model_to_api;
@@ -26,8 +26,8 @@ use axum::{
     routing::post,
 };
 use harness::{
-    InteractionContinuation, InteractionSubject, ContextEntryInput, ContextEntryKind, ContextMessageRole,
-    CoreAgentIoError, CoreAgentLlm, CoreAgentTools, LlmFinish, LlmGenerationFacts,
+    ContextEntryInput, ContextEntryKind, ContextMessageRole, CoreAgentIoError, CoreAgentLlm,
+    CoreAgentTools, InteractionContinuation, InteractionSubject, LlmFinish, LlmGenerationFacts,
     LlmGenerationRequest, LlmGenerationResult, LlmGenerationStatus, ObservedApprovalRequest,
     ObservedToolCall, SessionId, ToolCallId, ToolKind, ToolName, storage::BlobStore,
 };
@@ -528,6 +528,7 @@ async fn run_matrix_client(
                 model: Some(model_to_api(&model)),
                 features: Some(FeaturesConfig {
                     mcp: Some(api::McpFeature {
+                        environment: None,
                         version: api::CURRENT_FEATURE_VERSION,
                         servers: vec![
                             McpServerAttachment {
@@ -1658,6 +1659,7 @@ async fn run_unavailable_server_live_client(
         model: Some(model_to_api(&model)),
         features: Some(FeaturesConfig {
             mcp: Some(api::McpFeature {
+                environment: None,
                 version: api::CURRENT_FEATURE_VERSION,
                 servers: servers
                     .iter()
@@ -2270,7 +2272,10 @@ async fn run_approval_live_client(
             })
             .await?;
         assert_eq!(decided.results.len(), 1);
-        assert_eq!(decided.results[0].status, InteractionResponseStatus::Responded);
+        assert_eq!(
+            decided.results[0].status,
+            InteractionResponseStatus::Responded
+        );
 
         let terminal = wait_for_terminal_run(&api, &session_id, &started.run.id).await?;
         let output = final_assistant_text(&terminal).expect("approval continuation output");
@@ -2405,6 +2410,7 @@ async fn run_runtime_mcp_live_client(
                 model: Some(model_to_api(&model)),
                 features: Some(FeaturesConfig {
                     mcp: Some(api::McpFeature {
+                        environment: None,
                         version: api::CURRENT_FEATURE_VERSION,
                         servers: vec![api::McpServerAttachment {
                             server_id: server_id.clone(),
@@ -2591,6 +2597,7 @@ async fn run_mcp_live_client(
         .expect("session config");
     let mut features = linked_config.features.clone().unwrap_or_default();
     features.mcp = Some(api::McpFeature {
+        environment: None,
         version: api::CURRENT_FEATURE_VERSION,
         servers: vec![api::McpServerAttachment {
             server_id: server_id.clone(),
@@ -3091,6 +3098,7 @@ async fn run_mixed_batch_live_client(
                         version: api::CURRENT_FEATURE_VERSION,
                     }),
                     mcp: Some(api::McpFeature {
+                        environment: None,
                         version: api::CURRENT_FEATURE_VERSION,
                         servers: vec![api::McpServerAttachment {
                             server_id: server_id.clone(),

@@ -532,7 +532,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn projection_replays_activity_terminal_state_and_preserves_unrelated_failures() {
         use crate::storage::{CreateSession, InMemorySessionStore, SessionStore};
-        use crate::{InteractionEvent, EnvironmentId, SessionId};
+        use crate::{EnvironmentId, InteractionEvent, SessionId};
         let initial = InMemorySessionStore::new()
             .create_session(CreateSession {
                 session_id: SessionId::new("summary-replay"),
