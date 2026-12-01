@@ -114,11 +114,10 @@ pub(crate) trait Resource: Send + Sync {
     fn secret_required(&self) -> bool {
         self.secret_field().is_some()
     }
-    /// Whether every write must carry the secret. An entry that names no
-    /// source then keeps what is stored: it can match an existing resource,
-    /// but neither create nor change it.
-    fn write_needs_secret(&self) -> bool {
-        false
+    /// What a plan says beside creating the resource, for example that it
+    /// is created without the secret the entry leaves out.
+    fn create_note(&self, _id: &str, _secret: Option<&str>) -> Option<String> {
+        None
     }
     /// Settings that cannot change once the resource exists.
     fn fixed_fields(&self) -> &'static [&'static str] {
@@ -261,19 +260,21 @@ fn list(value: &Value, field: &str) -> Vec<Value> {
 
 /// Token credentials (`credentials/grants/put`). The runtime compares the supplied
 /// token itself, so a dry run says whether it would be replaced. An entry may
-/// leave the token out to keep the stored one, for example one set in the UI;
-/// the runtime takes the token on every write, so such an entry can only
-/// match an existing credential.
+/// leave the token out so its value is managed elsewhere, for example in the
+/// UI: such an entry writes only the credential's settings, keeps the stored
+/// value, and creates a missing credential without one.
 pub(crate) struct Credentials;
 
 impl Credentials {
-    fn params(entry: &Value, token: Option<&str>, dry_run: bool) -> Result<Value> {
-        let token = token.context("a credential needs its token")?;
-        let mut params = with(entry.clone(), "token", json!(token));
+    pub(super) fn params(entry: &Value, token: Option<&str>, dry_run: bool) -> Value {
+        let mut params = entry.clone();
+        if let Some(token) = token {
+            params = with(params, "token", json!(token));
+        }
         if dry_run {
             params = with(params, "dryRun", json!(true));
         }
-        Ok(params)
+        params
     }
 }
 
@@ -291,8 +292,10 @@ impl Resource for Credentials {
     fn secret_required(&self) -> bool {
         false
     }
-    fn write_needs_secret(&self) -> bool {
-        true
+    fn create_note(&self, id: &str, secret: Option<&str>) -> Option<String> {
+        secret.is_none().then(|| {
+            format!("no value; set it in the UI or with `lightspeed credential replace {id}`")
+        })
     }
     /// Exposure says where the plain token may go and is decided when the
     /// credential is created; the runtime refuses to change it, so `apply`
@@ -309,7 +312,7 @@ impl Resource for Credentials {
         (field == "providerId").then(|| json!("static"))
     }
     fn normalize(&self, entry: Value) -> Result<Value> {
-        let typed = strict::<api::CredentialGrantPutParams>(with(entry, "token", json!("")))?;
+        let typed = strict::<api::CredentialGrantPutParams>(entry)?;
         Ok(without(typed, &["token", "dryRun"]))
     }
     fn input_schema(&self, generator: &mut schemars::SchemaGenerator) -> Value {
@@ -330,10 +333,9 @@ impl Resource for Credentials {
             };
             let token_credential = text(&view, "providerKind") == Some("staticToken");
             let active = text(&view, "status") == Some("active");
-            let entry =
-                from_view::<api::CredentialGrantPutParams>(with(view.clone(), "token", json!("")))
-                    .map(|entry| without(entry, &["token", "dryRun"]))
-                    .unwrap_or(Value::Null);
+            let entry = from_view::<api::CredentialGrantPutParams>(view.clone())
+                .map(|entry| without(entry, &["token", "dryRun"]))
+                .unwrap_or(Value::Null);
             live.insert(
                 id,
                 Live {
@@ -343,7 +345,9 @@ impl Resource for Credentials {
                             .to_owned()
                     }),
                     exportable: token_credential && active,
-                    has_secret: true,
+                    // One declared without its value is exported without a
+                    // source, so applying the export keeps it that way.
+                    has_secret: view["hasAccessToken"] == json!(true),
                     ..Live::default()
                 },
             );
@@ -357,8 +361,13 @@ impl Resource for Credentials {
         secret: Option<&str>,
         _live: &Live,
     ) -> Result<bool> {
+        // Without a token the stored value is kept, so there is nothing to
+        // compare.
+        if secret.is_none() {
+            return Ok(false);
+        }
         let response = target
-            .call("credentials/grants/put", Self::params(entry, secret, true)?)
+            .call("credentials/grants/put", Self::params(entry, secret, true))
             .await?;
         Ok(response["tokenReplaced"] == json!(true))
     }
@@ -370,10 +379,7 @@ impl Resource for Credentials {
         _live: Option<&Live>,
     ) -> Result<()> {
         target
-            .call(
-                "credentials/grants/put",
-                Self::params(entry, secret, false)?,
-            )
+            .call("credentials/grants/put", Self::params(entry, secret, false))
             .await
             .map(drop)
     }

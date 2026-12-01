@@ -294,8 +294,9 @@ enum CredentialGrantCommand {
     /// exists with these settings and holds exactly this token. Repeating
     /// the command changes nothing; unset flags clear their setting.
     Put(CredentialGrantPutArgs),
-    /// Replace the value of a token credential, keeping its settings, its id
-    /// and every server, header or environment variable that references it.
+    /// Set or replace the value of a token credential, keeping its settings,
+    /// its id and every server, header or environment variable that
+    /// references it.
     Replace(CredentialGrantReplaceArgs),
     /// List stored external credentials.
     List(CredentialGrantListArgs),
@@ -832,8 +833,13 @@ async fn grant_list(args: CredentialGrantListArgs) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&response)?);
         return Ok(());
     }
+    let rows = response
+        .grants
+        .iter()
+        .map(grant_row)
+        .collect::<Result<Vec<_>>>()?;
     crate::output::table(
-        &response.grants,
+        &rows,
         &[
             ("grantId", "ID"),
             ("displayName", "NAME"),
@@ -843,6 +849,22 @@ async fn grant_list(args: CredentialGrantListArgs) -> Result<()> {
         ],
         "No credentials found.",
     )
+}
+
+/// A token credential declared without its value is active but unusable
+/// until one is set; the list says so beside its status.
+fn grant_row(grant: &api::CredentialGrantView) -> Result<serde_json::Value> {
+    let mut row = serde_json::to_value(grant)?;
+    if lacks_value(grant) {
+        let status = row["status"].as_str().unwrap_or_default().to_owned();
+        row["status"] = serde_json::Value::String(format!("{status} (no value)"));
+    }
+    Ok(row)
+}
+
+/// A token credential holds its value; other kinds obtain theirs on demand.
+fn lacks_value(grant: &api::CredentialGrantView) -> bool {
+    grant.provider_kind == api::CredentialProviderKind::StaticToken && !grant.has_access_token
 }
 
 async fn grant_read(args: CredentialGrantReadArgs) -> Result<()> {
@@ -1426,6 +1448,15 @@ fn print_client(client: &api::OAuthClientView) {
 
 fn print_grant(grant: &api::CredentialGrantView) {
     crate::output::show(false, grant).expect("serializable credential metadata");
+    if lacks_value(grant) {
+        println!("{}", no_value_notice(&grant.grant_id));
+    }
+}
+
+fn no_value_notice(grant_id: &str) -> String {
+    format!(
+        "No value yet: anything using this credential fails until one is set in the UI or with `lightspeed credential replace {grant_id}`."
+    )
 }
 
 #[cfg(test)]
@@ -1557,5 +1588,37 @@ mod tests {
             put(&["--retrievable"]),
             api::CredentialGrantExposure::Retrievable
         );
+    }
+
+    #[test]
+    fn a_token_credential_without_a_value_says_so() {
+        let grant = |kind: &str, has_access_token: bool| -> api::CredentialGrantView {
+            serde_json::from_value(serde_json::json!({
+                "grantId": "tracker-token",
+                "providerId": "static",
+                "providerKind": kind,
+                "exposure": "brokered",
+                "createdBy": { "kind": "local" },
+                "hasAccessToken": has_access_token,
+                "hasRefreshToken": false,
+                "status": "active",
+                "leaseCount": 0,
+                "createdAtMs": 1,
+                "updatedAtMs": 1,
+            }))
+            .expect("view")
+        };
+
+        let unset = grant("staticToken", false);
+        assert!(lacks_value(&unset));
+        assert_eq!(grant_row(&unset).unwrap()["status"], "active (no value)");
+        assert!(no_value_notice("tracker-token").contains("lightspeed credential replace tracker-token"));
+
+        // A credential with a value, or one that mints its token on demand,
+        // reads as before.
+        for view in [grant("staticToken", true), grant("gitHubApp", false)] {
+            assert!(!lacks_value(&view));
+            assert_eq!(grant_row(&view).unwrap()["status"], "active");
+        }
     }
 }

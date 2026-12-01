@@ -520,7 +520,7 @@ profiles:
                 .unwrap()
                 .contains(&json!("credentialFrom"))
         );
-        // A credential without a token source keeps the stored token.
+        // A credential without a token source has its value managed elsewhere.
         let credential = &schema["definitions"]["CredentialsEntry"];
         assert!(credential["properties"].get("tokenFrom").is_some());
         assert!(
