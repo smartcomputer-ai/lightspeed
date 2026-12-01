@@ -279,6 +279,9 @@ pub(crate) struct ChatSessionDriver {
     generation_stats: BTreeMap<String, GenerationStats>,
     /// Runs whose failure this client already reported as it happened.
     observed_failures: BTreeSet<String>,
+    /// Runs whose input the session withdrew because the provider rejected the
+    /// request that first carried it.
+    withdrawn_input_runs: BTreeSet<String>,
     pending_run: Option<PendingRunHandle>,
     notice_seq: u64,
 }
@@ -369,6 +372,7 @@ impl ChatSessionDriver {
             transcript_errors: BTreeMap::new(),
             generation_stats: BTreeMap::new(),
             observed_failures: BTreeSet::new(),
+            withdrawn_input_runs: BTreeSet::new(),
             pending_run: None,
             notice_seq: 0,
         };
@@ -1188,6 +1192,20 @@ impl ChatSessionDriver {
                     message: run_failure_message(*kind, message),
                     action: None,
                 }));
+                // The turn still shows what was typed, so say that the session
+                // did not keep it and the next message starts without it.
+                if self.withdrawn_input_runs.remove(run_id) {
+                    events
+                        .push(self.notice_event("input-withdrawn", INPUT_WITHDRAWN_NOTICE.into()));
+                }
+            }
+            SessionEventKindView::ContextEntriesRemoved {
+                reason: api::ContextRemovalReason::InputRejected,
+                ..
+            } => {
+                if let Some(run_id) = &event.joins.run_id {
+                    self.withdrawn_input_runs.insert(run_id.clone());
+                }
             }
             SessionEventKindView::RunCancelled { run_id, .. } => {
                 events.push(ChatEvent::RunChanged(self.run_view_from_status(
@@ -1482,6 +1500,7 @@ impl ChatSessionDriver {
         self.transcript_errors.clear();
         self.generation_stats.clear();
         self.observed_failures.clear();
+        self.withdrawn_input_runs.clear();
         self.active_tool_chains.clear();
         self.observed_tool_chains.clear();
         self.agent_entries.clear();
@@ -1527,6 +1546,7 @@ impl ChatSessionDriver {
         self.transcript_errors.clear();
         self.generation_stats.clear();
         self.observed_failures.clear();
+        self.withdrawn_input_runs.clear();
         self.active_tool_chains.clear();
         self.observed_tool_chains.clear();
         self.agent_entries.clear();
@@ -2631,6 +2651,9 @@ fn run_seq_from_id(id: &str) -> u64 {
         .unwrap_or_default()
 }
 
+/// Shown after the failure of a run whose rejected input left the context.
+const INPUT_WITHDRAWN_NOTICE: &str = "Your message was not added to the conversation.";
+
 /// The error line for a failed run. A provider rejection names the provider
 /// as the source; its message is the provider's own text, shown unchanged. A
 /// truncated or refused response says which of the two it was.
@@ -2722,6 +2745,7 @@ mod tests {
             transcript_errors: BTreeMap::new(),
             generation_stats: BTreeMap::new(),
             observed_failures: BTreeSet::new(),
+            withdrawn_input_runs: BTreeSet::new(),
             pending_run: None,
             notice_seq: 0,
         };
@@ -3852,6 +3876,57 @@ mod tests {
             arguments: Some(r#"{"path":"src/lib.rs"}"#.into()),
             display: None,
         }
+    }
+
+    #[test]
+    fn a_failure_after_rejected_input_was_withdrawn_says_the_message_was_not_kept() {
+        let failed = |run_id: &str| {
+            tool_event(SessionEventKindView::RunFailed {
+                run_id: run_id.into(),
+                kind: api::RunFailureKindView::RequestRejected,
+                message: "images are not supported".into(),
+            })
+        };
+        let notices = |events: &[ChatEvent]| -> Vec<String> {
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    ChatEvent::TranscriptDelta(ChatDelta::AppendMessage { message, .. }) => {
+                        Some(message.content.clone())
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut driver = driver_fixture("http://unused", "openai", "openai:responses", "gpt-sol");
+
+        let mut withdrawn = tool_event(SessionEventKindView::ContextEntriesRemoved {
+            base_revision: 2,
+            revision: 3,
+            entry_ids: vec!["item_4".into()],
+            reason: api::ContextRemovalReason::InputRejected,
+        });
+        withdrawn.joins.run_id = Some("run_1".into());
+        assert!(driver.chat_events_from_session_event(&withdrawn).is_empty());
+        let events = driver.chat_events_from_session_event(&failed("run_1"));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            ChatEvent::Error(error)
+                if error.message == "The provider rejected the request: images are not supported"
+        )));
+        assert_eq!(notices(&events), [INPUT_WITHDRAWN_NOTICE]);
+
+        // A rejection that withdrew nothing, and a removal for any other reason.
+        let mut compacted = tool_event(SessionEventKindView::ContextEntriesRemoved {
+            base_revision: 3,
+            revision: 4,
+            entry_ids: vec!["item_1".into()],
+            reason: api::ContextRemovalReason::ProviderCompacted,
+        });
+        compacted.joins.run_id = Some("run_2".into());
+        driver.chat_events_from_session_event(&compacted);
+        let events = driver.chat_events_from_session_event(&failed("run_2"));
+        assert!(notices(&events).is_empty());
     }
 
     fn tool_event(kind: SessionEventKindView) -> SessionEventView {
