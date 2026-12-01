@@ -2411,20 +2411,6 @@ export function gatewayRoutes(ctx: AppContext) {
     }),
   );
 
-  app.get("/:id/blobs/:blobRef", async (c) => {
-    const access = await universeForRequest(ctx, c, c.req.param("id"));
-    if (!access) {
-      return c.json({ error: "not found" }, 404);
-    }
-    return withApiErrors(c, async () => {
-      // A digest is a capability within the universe.
-      const response = await universeClient(ctx.env, access.universe, access.caller).call("blobs/read", {
-        blobRef: c.req.param("blobRef"),
-      });
-      return c.json({ blobRef: c.req.param("blobRef"), bytes: response.byteLength, bytesBase64: Buffer.from(response).toString("base64") });
-    });
-  });
-
   /// Write a file: upload the blob, graft it into the head manifest,
   /// commit the new snapshot, advance the head at `expectedRevision`.
   /// The engine validates the manifest and enforces the revision (409).

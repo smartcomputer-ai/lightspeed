@@ -97,6 +97,7 @@ import { MetaToolbar } from "@/components/meta-toolbar";
 import { hasResources } from "@/lib/sessions/session-resources";
 import { findFileReference, filesByHandle } from "@/lib/file-references";
 import { appHref, blobHref } from "@/lib/blob-view";
+import { readBlob, readBlobText } from "@/lib/blob-preview";
 import { Switch } from "@/components/ui/switch";
 import {
   QueuedRunsBar,
@@ -1608,13 +1609,11 @@ export function SessionDetail({
   );
   const entries = tail.transcript.entries;
   const loadFullText = useCallback(
-    async (blobRef: string) => {
-      const result = await api<{ bytesBase64: string }>(
-        "GET", `/api/ui/universes/${universeId}/blobs/${encodeURIComponent(blobRef)}?resourceKind=session&resourceId=${encodeURIComponent(sessionId)}`,
-      );
-      return new TextDecoder().decode(Uint8Array.from(atob(result.bytesBase64), (char) => char.charCodeAt(0)));
+    (blobRef: string) => {
+      const page = blobHref(handle, blobRef, { session: sessionId });
+      return readBlobText(universeId, blobRef, page && appHref(page));
     },
-    [universeId, sessionId],
+    [universeId, handle, sessionId],
   );
   const activeRun = tail.transcript.activeRun;
   const queuedRuns = tail.transcript.queuedRuns;
@@ -1745,14 +1744,8 @@ export function SessionDetail({
   }) : [];
   const showStrip = SHOW_META_STRIP && meta.length > 0 && (resourcesShown || hasLineage(lineage));
   const loadMedia = useCallback(
-    async (blobRef: string, mime: string) => {
-      const result = await api<{ bytesBase64: string }>(
-        "GET", `/api/ui/universes/${universeId}/blobs/${encodeURIComponent(blobRef)}?resourceKind=session&resourceId=${encodeURIComponent(sessionId)}`,
-      );
-      const bytes = Uint8Array.from(atob(result.bytesBase64), (char) => char.charCodeAt(0));
-      return new Blob([bytes], { type: mime });
-    },
-    [universeId, sessionId],
+    (blobRef: string, mime: string) => readBlob(universeId, blobRef, mime),
+    [universeId],
   );
   const transcriptMedia = useMemo(() => mediaByHandle(entries), [entries]);
   const transcriptFiles = useMemo(() => filesByHandle(entries), [entries]);

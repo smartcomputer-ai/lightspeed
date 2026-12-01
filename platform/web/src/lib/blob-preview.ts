@@ -11,7 +11,7 @@ export interface BlobPreview {
 }
 
 /** Retain at most the preview budget, even when a proxy ignores Range. */
-export async function readBlobPreview(universe: string, ref: string, signal: AbortSignal,
+export async function readBlobPreview(universe: string, ref: string, signal: AbortSignal | undefined,
   needsBody?: (head: Uint8Array) => boolean): Promise<BlobPreview> {
   const url = blobContentUrl(universe, ref);
   async function read(limit: number) {
@@ -61,6 +61,32 @@ export async function readBlobPreview(universe: string, ref: string, signal: Abo
   const first = await read(needsBody ? SNIFF_BYTES : MAX_PREVIEW_BYTES);
   if (!first.bytes || (needsBody && !needsBody(first.bytes))) return { size: first.size, bytes: null };
   return first.bytes.length === first.size ? first : read(MAX_PREVIEW_BYTES);
+}
+
+/** A blob over the preview budget: the page offers its blob page instead. */
+export class BlobTooLarge extends Error {
+  constructor(readonly size: number, readonly href: string | null = null) {
+    super(`The entry is ${size} bytes, more than the page shows.`);
+    this.name = "BlobTooLarge";
+  }
+}
+
+/** A whole blob as text, refused above the preview budget instead of
+ * pulling an unbounded body into the page. `href` names its blob page. */
+export async function readBlobText(universe: string, ref: string, href: string | null = null, signal?: AbortSignal): Promise<string> {
+  const preview = await readBlobPreview(universe, ref, signal);
+  if (!preview.bytes) throw new BlobTooLarge(preview.size, href);
+  return new TextDecoder().decode(preview.bytes);
+}
+
+/** A whole blob as raw bytes, for media the page shows. */
+export async function readBlob(universe: string, ref: string, type: string, signal?: AbortSignal): Promise<Blob> {
+  const response = await fetch(blobContentUrl(universe, ref), { signal });
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new Error(`Cannot read blob (HTTP ${response.status})`);
+  }
+  return new Blob([await response.arrayBuffer()], { type });
 }
 
 export function previewUnavailable(path: string, mime?: string | null) {
