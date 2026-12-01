@@ -383,10 +383,11 @@ export function OpenAiCompatibleForm({
     initialEndpoint?.apiKinds.includes("openai:completions") ?? true,
   );
   const [error, setError] = useState<string | null>(null);
-  // Saving without a key declares an endpoint that needs none, so a provider
-  // that authenticates with a key must be given one on every save.
-  const keyRequired = replace && (initial?.hasCredential === true || initial?.config.type === "modelApiKey");
+  // A provider that authenticates with a key keeps it when saved without one;
+  // one that has no key yet is being given its first.
   const setting = replace && initial !== undefined && modelProviderNeedsKey(initial);
+  const keyRequired = setting;
+  const keepsKey = replace && initial?.hasCredential === true;
   const changeProvider = (choice: CompatibleProviderChoice) => {
     setProviderChoice(choice);
     setError(null);
@@ -442,11 +443,7 @@ export function OpenAiCompatibleForm({
           return;
         }
         if (keyRequired && !key) {
-          setError(
-            initial?.hasCredential
-              ? "paste the replacement API key; existing keys cannot be read back"
-              : "paste the API key; this provider authenticates with one",
-          );
+          setError("paste the API key; this provider authenticates with one");
           return;
         }
         save.mutate();
@@ -521,7 +518,7 @@ export function OpenAiCompatibleForm({
         />
       </Field>
       <Field>
-        <FieldLabel htmlFor="compatible-provider-key">{keyRequired ? "API key" : "API key (optional)"}</FieldLabel>
+        <FieldLabel htmlFor="compatible-provider-key">{keyRequired || keepsKey ? "API key" : "API key (optional)"}</FieldLabel>
         <Input
           id="compatible-provider-key"
           type="password"
@@ -532,6 +529,7 @@ export function OpenAiCompatibleForm({
           }}
           autoComplete="new-password"
           autoFocus={setting}
+          {...(keepsKey ? { placeholder: "Leave empty to keep the current key" } : {})}
         />
       </Field>
       <Field>

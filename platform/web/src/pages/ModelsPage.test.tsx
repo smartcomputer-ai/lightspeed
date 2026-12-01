@@ -365,3 +365,24 @@ it("shows a reader which providers need a key without offering to set it", async
   expect(callout()?.textContent).toContain("2 model providers need an API key");
   expect(callout()?.querySelector("button")).toBeNull();
 });
+
+it("saves a keyed compatible provider's settings without asking for its key again", async () => {
+  withKeylessProviders();
+  await show();
+  // Give Gateway its key first, then edit its settings.
+  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Set key for Gateway"]')!.click());
+  await settleQueries(client);
+  await typePassword("gateway-key");
+  await submitDialog("Set key");
+  mocks.api.mockClear();
+  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Details for Gateway"]')!.click());
+  await settleQueries(client);
+  await act(async () => button("Edit provider")!.click());
+  const dialog = document.body.querySelector('[role="dialog"]')!;
+  expect(dialog.querySelector('label[for="compatible-provider-key"]')?.textContent).toBe("API key");
+  expect(dialog.querySelector<HTMLInputElement>("#compatible-provider-key")?.placeholder).toBe("Leave empty to keep the current key");
+  await submitDialog("Save provider");
+  const put = mocks.api.mock.calls.find(([, path]) => String(path).endsWith("/integrations/model-keys"))!;
+  expect(put[2]).toMatchObject({ provider: "gateway", replace: true });
+  expect(put[2]).not.toHaveProperty("credential");
+});
