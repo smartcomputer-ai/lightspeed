@@ -175,17 +175,14 @@ HTTP_OPERATIONS: dict[str, Any] = {'universe/watch': {'access': {'action': 'read
                 'target': None,
                 'transfer': 'json'},
  'session/start': {'access': {'action': 'createSession', 'kind': 'universe'},
-                   'description': 'Creates a Lightspeed session by default. '
-                                  'Set engine to select an agent advertised by '
-                                  'an environment. Sessions start unshared '
-                                  'unless access.visibility is universe. For '
-                                  'Lightspeed sessions, explicit metadata and '
-                                  'retention override profile values, and the '
-                                  'default environment attachment becomes '
-                                  'active. Retrying with the same ID returns '
-                                  'the existing session and restarts a stopped '
-                                  'execution unless the session has a '
-                                  'lifecycle integration. Failed Lightspeed '
+                   'description': 'Defaults to Lightspeed. Set engine to use '
+                                  'an advertised agent. Sessions start '
+                                  'unshared by default. For Lightspeed, '
+                                  'explicit metadata and retention override '
+                                  'profile values, and the default environment '
+                                  'becomes active. Retrying an ID returns the '
+                                  'session and restarts it if stopped and '
+                                  'without an integration. Failed Lightspeed '
                                   'setup closes a server-allocated ID.',
                    'events': None,
                    'group': 'session',
@@ -1448,9 +1445,8 @@ HTTP_OPERATIONS: dict[str, Any] = {'universe/watch': {'access': {'action': 'read
                                        'during its active prompt. Queued, '
                                        'cancelling, and finished runs reject '
                                        'steering. Retry with the same '
-                                       'submissionId. If the request returns '
-                                       'operationPending, the instruction may '
-                                       'still arrive.',
+                                       'submissionId. On operationPending, the '
+                                       'instruction may still arrive.',
                         'events': None,
                         'group': 'session',
                         'method': 'POST',

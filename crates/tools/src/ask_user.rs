@@ -4,9 +4,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::{
-    ToolError, ToolResult, definitions::output_schema_for, runtime::FunctionDefinition,
-};
+use crate::{ToolError, ToolResult, definitions::output_schema_for, runtime::FunctionDefinition};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -47,8 +45,7 @@ impl AskUserArgs {
                 return invalid(format!("option `{option}` is repeated"));
             }
         }
-        harness::validate_interaction_fields(&self.fields())
-            .or_else(invalid)
+        harness::validate_interaction_fields(&self.fields()).or_else(invalid)
     }
 
     /// The one field an answer fills: a choice among the options, open to the
@@ -165,8 +162,14 @@ mod tests {
             .collect::<Vec<_>>();
         let many = many.iter().map(String::as_str).collect::<Vec<_>>();
         assert!(args("Pick", &many, false).validate().is_err());
-        assert!(args(&"x".repeat(harness::MAX_INTERACTION_TEXT_BYTES + 1), &[], false)
+        assert!(
+            args(
+                &"x".repeat(harness::MAX_INTERACTION_TEXT_BYTES + 1),
+                &[],
+                false
+            )
             .validate()
-            .is_err());
+            .is_err()
+        );
     }
 }

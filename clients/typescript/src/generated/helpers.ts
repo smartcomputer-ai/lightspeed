@@ -187,7 +187,7 @@ export abstract class LightspeedHelpers {
   /**
    * Start a session
    *
-   * Creates a Lightspeed session by default. Set engine to select an agent advertised by an environment. Sessions start unshared unless access.visibility is universe. For Lightspeed sessions, explicit metadata and retention override profile values, and the default environment attachment becomes active. Retrying with the same ID returns the existing session and restarts a stopped execution unless the session has a lifecycle integration. Failed Lightspeed setup closes a server-allocated ID.
+   * Defaults to Lightspeed. Set engine to use an advertised agent. Sessions start unshared by default. For Lightspeed, explicit metadata and retention override profile values, and the default environment becomes active. Retrying an ID returns the session and restarts it if stopped and without an integration. Failed Lightspeed setup closes a server-allocated ID.
    */
   startSession(options: Api.SessionStartParams & CallOptions = {}): Promise<Api.SessionStartResponse> {
     return this.invoke("session/start", {  }, options);

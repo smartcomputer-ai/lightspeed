@@ -2149,14 +2149,14 @@ fn answer_values(
             .ok_or_else(|| anyhow!("`{text}` is not one of the options"))
     };
     let value = match &field.input {
-        api::InteractionFieldInputView::Text { .. } => api::InteractionValue::Text(answer.to_owned()),
-        api::InteractionFieldInputView::Boolean => {
-            match answer.to_ascii_lowercase().as_str() {
-                "yes" | "y" | "true" => api::InteractionValue::Boolean(true),
-                "no" | "n" | "false" => api::InteractionValue::Boolean(false),
-                _ => return Err(anyhow!("answer yes or no")),
-            }
+        api::InteractionFieldInputView::Text { .. } => {
+            api::InteractionValue::Text(answer.to_owned())
         }
+        api::InteractionFieldInputView::Boolean => match answer.to_ascii_lowercase().as_str() {
+            "yes" | "y" | "true" => api::InteractionValue::Boolean(true),
+            "no" | "n" | "false" => api::InteractionValue::Boolean(false),
+            _ => return Err(anyhow!("answer yes or no")),
+        },
         api::InteractionFieldInputView::Number { .. } => api::InteractionValue::Number(
             answer
                 .parse::<serde_json::Number>()
@@ -2180,7 +2180,10 @@ fn answer_values(
                 .collect::<Result<_>>()?,
         ),
     };
-    Ok(std::collections::BTreeMap::from([(field.id.clone(), value)]))
+    Ok(std::collections::BTreeMap::from([(
+        field.id.clone(),
+        value,
+    )]))
 }
 
 fn approval_decision_notice(
@@ -3179,9 +3182,8 @@ mod tests {
 
     #[test]
     fn a_held_approval_decision_does_not_read_as_applied() {
-        let notice = |status| {
-            approval_decision_notice(api::InteractionAction::Accept, status, "approval_1")
-        };
+        let notice =
+            |status| approval_decision_notice(api::InteractionAction::Accept, status, "approval_1");
         assert_eq!(
             notice(api::InteractionResponseStatus::Responded),
             "approved approval_1"

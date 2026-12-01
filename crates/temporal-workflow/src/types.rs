@@ -793,7 +793,9 @@ pub enum ToolInvokeCallActivityResult {
     EnvironmentNotReady { environment_id: String },
     /// The runtime MCP call must receive a single-use run-owned decision
     /// before the worker performs any MCP wire I/O.
-    NeedsApproval { subject: harness::InteractionSubject },
+    NeedsApproval {
+        subject: harness::InteractionSubject,
+    },
 }
 
 /// Wait for the session's active environment to become reachable.

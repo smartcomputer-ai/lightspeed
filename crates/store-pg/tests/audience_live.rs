@@ -406,34 +406,38 @@ fn activity_event(kind: &str) -> CoreAgentEvent {
             run_id,
             output: None,
         }),
-        event_kind::INTERACTION_REQUESTED => CoreAgentEvent::Interaction(InteractionEvent::Requested {
-            interaction: harness::InteractionRequest {
-                interaction_id: harness::InteractionId::new("interaction_1"),
-                run_id,
-                kind: harness::InteractionKind::Approval,
-                fields: Vec::new(),
-                subject: harness::InteractionSubject::McpToolCall {
-                    server_id: "server".to_owned(),
-                    server_label: "server".to_owned(),
-                    tool_name: "tool".to_owned(),
-                    arguments_ref: harness::BlobRef::from_bytes(b"{}"),
+        event_kind::INTERACTION_REQUESTED => {
+            CoreAgentEvent::Interaction(InteractionEvent::Requested {
+                interaction: harness::InteractionRequest {
+                    interaction_id: harness::InteractionId::new("interaction_1"),
+                    run_id,
+                    kind: harness::InteractionKind::Approval,
+                    fields: Vec::new(),
+                    subject: harness::InteractionSubject::McpToolCall {
+                        server_id: "server".to_owned(),
+                        server_label: "server".to_owned(),
+                        tool_name: "tool".to_owned(),
+                        arguments_ref: harness::BlobRef::from_bytes(b"{}"),
+                    },
+                    continuation: harness::InteractionContinuation::ProviderMcp {
+                        provider_request_id: "request".to_owned(),
+                    },
                 },
-                continuation: harness::InteractionContinuation::ProviderMcp {
-                    provider_request_id: "request".to_owned(),
-                },
-            },
-        }),
+            })
+        }
         event_kind::INTERACTION_RUN_PARKED => {
             CoreAgentEvent::Interaction(InteractionEvent::RunParked { run_id })
         }
-        event_kind::INTERACTION_RESPONDED => CoreAgentEvent::Interaction(InteractionEvent::Responded {
-            interaction_id: harness::InteractionId::new("interaction_1"),
-            run_id,
-            action: harness::InteractionAction::Accept,
-            values: Default::default(),
-            note: None,
-            responded_by: None,
-        }),
+        event_kind::INTERACTION_RESPONDED => {
+            CoreAgentEvent::Interaction(InteractionEvent::Responded {
+                interaction_id: harness::InteractionId::new("interaction_1"),
+                run_id,
+                action: harness::InteractionAction::Accept,
+                values: Default::default(),
+                note: None,
+                responded_by: None,
+            })
+        }
         other => panic!("no fixture for event kind {other}"),
     }
 }

@@ -691,7 +691,8 @@ impl EvalRuntime {
         } else {
             bail!("eval run {run_id} has no reducer metadata");
         };
-        self.project_run(session_id, &outcome.state, projection).await
+        self.project_run(session_id, &outcome.state, projection)
+            .await
     }
 
     async fn drive(

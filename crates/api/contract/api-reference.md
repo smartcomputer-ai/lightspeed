@@ -66,7 +66,7 @@ Reads bytes at a path in the current workspace head.
 
 **Start a session**
 
-Creates a Lightspeed session by default. Set engine to select an agent advertised by an environment. Sessions start unshared unless access.visibility is universe. For Lightspeed sessions, explicit metadata and retention override profile values, and the default environment attachment becomes active. Retrying with the same ID returns the existing session and restarts a stopped execution unless the session has a lifecycle integration. Failed Lightspeed setup closes a server-allocated ID.
+Defaults to Lightspeed. Set engine to use an advertised agent. Sessions start unshared by default. For Lightspeed, explicit metadata and retention override profile values, and the default environment becomes active. Retrying an ID returns the session and restarts it if stopped and without an integration. Failed Lightspeed setup closes a server-allocated ID.
 
 - HTTP: `POST /api/v1/universes/{universe}/sessions`
 - Success: `200`
@@ -433,7 +433,7 @@ Accepts or declines open approvals and questions, with values for a question's f
 
 **Steer the active run**
 
-A Lightspeed run receives steering at its next turn boundary. A parked run holds the instruction until it resumes. An external agent that supports steering can receive text during its active prompt. Queued, cancelling, and finished runs reject steering. Retry with the same submissionId. If the request returns operationPending, the instruction may still arrive.
+A Lightspeed run receives steering at its next turn boundary. A parked run holds the instruction until it resumes. An external agent that supports steering can receive text during its active prompt. Queued, cancelling, and finished runs reject steering. Retry with the same submissionId. On operationPending, the instruction may still arrive.
 
 - HTTP: `POST /api/v1/universes/{universe}/sessions/{sessionId}/runs/{runId}/steer`
 - Success: `200`
