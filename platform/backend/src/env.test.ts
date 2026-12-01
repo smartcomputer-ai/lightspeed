@@ -26,6 +26,8 @@ beforeEach(() => {
   ]) {
     vi.stubEnv(name, "");
   }
+  // Empty means "off" here, so unset is the default.
+  vi.stubEnv("LIGHTSPEED_PLATFORM_CONTENT_SECURITY_POLICY", undefined);
 });
 
 afterEach(() => {
@@ -68,6 +70,16 @@ describe("platform environment", () => {
     expect(loadEnv().registrationKeysAdminOnly).toBe(true);
     vi.stubEnv("LIGHTSPEED_PLATFORM_REGISTRATION_KEYS_ADMIN_ONLY", "yes");
     expect(() => loadEnv()).toThrow("LIGHTSPEED_PLATFORM_REGISTRATION_KEYS_ADMIN_ONLY must be true or false");
+  });
+
+  test("uses the built-in content security policy unless the environment replaces it or turns it off", () => {
+    vi.stubEnv("LIGHTSPEED_PLATFORM_DATABASE_URL", "postgres://platform");
+    vi.stubEnv("LIGHTSPEED_PLATFORM_AUTH_SECRET", "platform-secret");
+    expect(loadEnv().contentSecurityPolicy).toBeUndefined();
+    vi.stubEnv("LIGHTSPEED_PLATFORM_CONTENT_SECURITY_POLICY", " default-src 'self' ");
+    expect(loadEnv().contentSecurityPolicy).toBe("default-src 'self'");
+    vi.stubEnv("LIGHTSPEED_PLATFORM_CONTENT_SECURITY_POLICY", "");
+    expect(loadEnv().contentSecurityPolicy).toBeNull();
   });
 
   test("loads the Lightspeed platform names", () => {

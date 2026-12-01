@@ -105,7 +105,7 @@ export function buildApp(ctx: AppContext) {
 
   app.route("/api/ui", api);
 
-  registerWebApp(app);
+  registerWebApp(app, ctx.env.contentSecurityPolicy);
 
   return app;
 }

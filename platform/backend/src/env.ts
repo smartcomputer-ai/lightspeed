@@ -60,6 +60,9 @@ export interface ServerEnv {
   /// (started by ./dev.sh) offered as the default when registering an
   /// external environment. Never set in deployed configuration.
   devEnvdEndpoint: string | null;
+  /// The Content-Security-Policy header on the web UI's pages: unset uses
+  /// the built-in policy, null sends none.
+  contentSecurityPolicy?: string | null;
   /// Workspace upload limits for the web UI and the upload route.
   requestTimeoutMs?: number;
   workspaceUploadLimits?: WorkspaceUploadLimits;
@@ -127,6 +130,9 @@ export function loadEnv(): ServerEnv {
     lightspeedApiUrl: process.env.LIGHTSPEED_API_URL ?? null,
     lightspeedApiToken,
     devEnvdEndpoint: process.env.LIGHTSPEED_PLATFORM_DEV_ENVD_ENDPOINT ?? null,
+    // An empty value turns the policy off.
+    contentSecurityPolicy: process.env.LIGHTSPEED_PLATFORM_CONTENT_SECURITY_POLICY === undefined
+      ? undefined : process.env.LIGHTSPEED_PLATFORM_CONTENT_SECURITY_POLICY.trim() || null,
     requestTimeoutMs: integerEnv("LIGHTSPEED_PLATFORM_REQUEST_TIMEOUT_MS", 30 * 60_000, 1, 2_147_483_647),
     workspaceUploadLimits: {
       maxBytes: integerEnv(
