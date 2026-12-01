@@ -174,6 +174,10 @@ function credentialStatus(
   if (secret?.status === "active" && secret.hasCredential) {
     return { credential: "configured", credentialSource: "universe", error: null };
   }
+  // Declared without its key: the universe row wins over any deployment key.
+  if (secret?.status === "active" && secret.config.type === "modelApiKey") {
+    return { credential: "missing", credentialSource: "universe", error: null };
+  }
   if (secret?.status === "active" && secret.config.type === "modelEndpoint") {
     return { credential: "notRequired", credentialSource: "universe", error: null };
   }
