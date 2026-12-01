@@ -705,7 +705,7 @@ checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
 
 [[package]]
 name = "cli"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "api",
@@ -1380,7 +1380,7 @@ dependencies = [
 
 [[package]]
 name = "environment-daemon"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "acp",
  "anyhow",
@@ -1437,7 +1437,7 @@ dependencies = [
 
 [[package]]
 name = "environment-provider-incus"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4282,7 +4282,7 @@ dependencies = [
 
 [[package]]
 name = "release-info"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "tempfile",
 ]
@@ -5395,7 +5395,7 @@ dependencies = [
 
 [[package]]
 name = "temporal-runtime"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "acp",
  "anyhow",

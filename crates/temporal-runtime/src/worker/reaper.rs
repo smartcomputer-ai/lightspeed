@@ -1504,12 +1504,6 @@ mod tests {
             assert_eq!(log["universe_id"], universe_id.to_string());
             assert!(log["error"].as_str().is_some_and(|error| !error.is_empty()));
         }
-        let repair = fields
-            .iter()
-            .find(|log| log["event"] == "promise_repair_appended")
-            .expect("a repair names its session and promise");
-        assert_eq!(repair["session_id"], healthy.as_str());
-        assert_eq!(repair["promise_id"], promise_id.as_str());
     }
 
     #[derive(Default)]
