@@ -1,113 +1,38 @@
 # Lightspeed TypeScript SDK
 
-Start and inspect Lightspeed agent sessions from TypeScript. The SDK is a typed
-HTTP client generated from the Lightspeed API contract, with helpers for
-starting runs, waiting for them to finish, inspecting what they did, and serving a
-browser UI.
-
-A runtime token can call every method in every universe, including reading private
-sessions, so keep it on your server. The client itself also
-runs in a browser; use a same-origin Platform session or [give it a proxy](#serve-a-browser-ui) instead of a runtime token.
-
-## Connect through Platform
-
-Use the deployment origin or `/api/v1` URL with a user or service-user API
-key. Runtime resources and native Platform operations share `client.call` and
-one credential. Platform derives the principal; omit `actor`.
-
-```ts
-import { LightspeedClient } from "@lightspeed-ai/sdk";
-
-const client = new LightspeedClient({
-  endpoint: "https://lightspeed.example",
-  token: process.env.LIGHTSPEED_PLATFORM_KEY!,
-});
-const { organizations } = await client.platform.listOrganizations();
-const { universe } = await client.platform.createUniverse({
-  organizationId: organizations[0]!.id,
-  universeId: crypto.randomUUID(), // Keep this ID if retrying creation.
-  name: "Experiment",
-  handle: "experiment",
-});
-// The same typed operation is available through the common dispatcher.
-const organization = await client.call("platform/organizations/read", {
-  organizationId: organizations[0]!.id,
-});
-```
-
-Creation requires an organization Creator or Admin and a credential that permits
-creation. Native helpers under `client.platform` are generated from the same
-contract as their routes and types. Each accepts a typed parameter object and
-optional `CallOptions`; helpers without required parameters accept no arguments.
-Organization IDs remain explicit parameters. Key-management routes require a human
-browser or CLI session; API keys cannot mint broader credentials.
-
-`ClientOperationId`, `ClientOperationParams`, and `ClientOperationResult` describe
-the composed client. `OperationId` and the corresponding runtime metadata remain
-runtime-only for server adapters. `client.initialize()` returns a discriminated
-`ClientConnectionResponse`: when `runtime === "platform"`, `platform` contains
-the authenticated principal, credential kind, accessible organizations, and restrictions.
-
-Origins, trailing slashes, and deployment base paths normalize consistently:
-`https://example.test/team/` becomes `https://example.test/team/api/v1`.
-Credential-bearing URLs, queries, fragments, and redirects are refused.
-Ordinary construction performs no discovery or implicit universe selection;
-set `universe` explicitly for runtime resource calls. A same-origin browser
-client can use its Platform session cookies without embedding a key.
-
-## Use a saved CLI connection in Node.js
-
-First save a deployment with `lightspeed connect add`, or sign in with
-`lightspeed connect login --url https://lightspeed.example --name work`.
-Then import the Node-only factory:
-
-```ts
-import { createClientFromConnection } from "@lightspeed-ai/sdk/node";
-
-const client = await createClientFromConnection({ name: "work" });
-const { organizations } = await client.platform.listOrganizations();
-if (client.organizationId) {
-  const serviceUsers = await client.platform.listServiceUsers({
-    organizationId: client.organizationId,
-  });
-}
-```
-
-The factory defaults to the CLI's selected connection. `configDir` overrides the
-configuration directory; otherwise it uses `LIGHTSPEED_CONFIG_DIR`, then
-`XDG_CONFIG_HOME/lightspeed` or `~/.config/lightspeed`. It verifies the saved
-server and credential kinds, reads private credential files for each request,
-and persists renewal of CLI-owned sessions atomically, including renewals on
-denied operations. Imported credential files and API keys are never rewritten.
-It neither logs in automatically nor borrows environment tokens or endpoint
-overrides. Saved HTTPS requirements and explicit CLI development exceptions apply.
-
-`universe` and `organization` factory options override selections for this client
-without editing the saved connection. Changing organizations clears the inherited
-universe unless you also supply `universe`. The selected organization is available
-as read-only `client.organizationId`; helpers still require explicit organization IDs.
-Removing or rebinding the named connection stops subsequent authenticated calls.
-This factory is separate from the browser-safe main package entry.
+The TypeScript SDK is a typed client for the Lightspeed API. It runs in Node.js
+and in the browser. A session holds your conversation with an agent. To give
+the agent a task, you start a run in that session. You can follow its messages
+and tool calls as it works, or wait for its reply and send a follow-up.
 
 ## Install
 
-Requires Node.js 24 or newer.
+With Node.js 24 or newer, install the SDK from npm.
 
 ```bash
 npm install @lightspeed-ai/sdk
 ```
 
-We recommend pinning the version that matches your Lightspeed release, because the
-client's types follow that release's API:
+## Connect
+
+Use your Lightspeed deployment URL and the UUID or handle of the universe
+where you want to work. Choose a universe with an agent model set up for
+new sessions.
+
+To get a personal API key, open the account menu in Lightspeed and choose
+**Settings → API keys → New key**. Copy the secret when it appears and use it
+for `LIGHTSPEED_API_TOKEN` below. [API key guide](https://ls.bot/docs/access-and-security/api-keys-and-service-access/#create-a-platform-api-key)
 
 ```bash
-npm install --save-exact @lightspeed-ai/sdk@<release-version>
+export LIGHTSPEED_API_URL="https://lightspeed.example"
+export LIGHTSPEED_API_TOKEN="your-token"
+export LIGHTSPEED_UNIVERSE="your-universe"
 ```
 
-## Start a session and run a task
+## Run an agent
 
-You need the gateway's `/api/v1` URL, a
-[runtime token](https://ls.bot/docs/access-and-security/api-keys-and-service-access/), and a universe with a default model or a profile to start from.
+Save this as `release-notes.mts`. The script opens a client, starts a session,
+and gives the agent two changes to turn into release notes.
 
 ```ts
 import { LightspeedClient } from "@lightspeed-ai/sdk";
@@ -118,82 +43,231 @@ const client = new LightspeedClient({
   universe: process.env.LIGHTSPEED_UNIVERSE!,
 });
 
-const { session } = await client.startSession({
-  displayName: "Repository summary",
-  metadata: { application: "my-app" },
-});
+const changes = "Search now includes archived projects. CSV exports keep the column order.";
+const prompt = `Write one release-note bullet for each change.\n${changes}`;
 
-const started = await client.startRun(session.id, "Summarize this repository.");
+const { session } = await client.startSession({ displayName: "Release notes" });
+const { run: started } = await client.startRun(session.id, prompt);
+console.log(`Session ${session.id}, run ${started.id}`);
 
-const { run } = await client.awaitRun(session.id, started.run.id, {
-  signal: AbortSignal.timeout(5 * 60_000),
-  onEvent: (event) => console.log(event.kind.type),
-});
-
+const { run } = await client.awaitRun(session.id, started.id);
 if (run.status === "completed") {
-  console.log(run.outputText);
+  console.log(run.outputText ?? "Completed without text output");
 } else {
-  console.error(run.status, run.failure?.kind, run.failure?.message);
+  console.error(run.status);
+  if (run.failure) console.error(run.failure.message);
 }
 ```
 
-Giving up on the wait does not cancel the run. It keeps going, and you can read or
-wait for it again later. To cancel it, call `cancelRun`.
+Run `node release-notes.mts`. The IDs print as soon as Lightspeed accepts the
+task. When the run finishes, the script prints the draft or the run's status
+and failure details. To revise the draft, start another run in the same session
+with `await client.startRun(session.id, "Shorten each bullet to one line.")`.
 
-For work that must survive a lost response or a restart, supply your own `sessionId`
-and `submissionId` so a retry finds the same session and run. See
-[Build with the API and TypeScript client](https://ls.bot/docs/integrating-and-extending/api-and-typescript/).
+### If the script disconnects
 
-## Connect
+Lightspeed executes the run on the server. If the script exits after printing
+the IDs, open a client to the same universe and call
+`await client.awaitRun(sessionId, runId)` again. To limit the wait to a minute,
+pass `{ signal: AbortSignal.timeout(60_000) }` as the third argument. The run
+keeps going when the wait expires. To stop the work, call
+`await client.cancelRun(sessionId, runId)`.
 
-| Option | Use |
-| --- | --- |
-| `endpoint` | Deployment origin or `/api/v1` base URL, for runtime or Platform. |
-| `token` | Sent as the bearer credential. |
-| `universe` | The universe's UUID or handle; required for universe methods in authenticated mode. |
-| `actor` | An opaque user ID for attribution. Any direct runtime token may name an actor. |
-| `headers` | Extra headers, or a function returning them for each request. These override the options above. |
-| `fetch` | A replacement `fetch`, for tests or custom transports. |
+If the connection drops during `startRun`, Lightspeed may have accepted the
+task before you received its run ID. For a release job you'll retry, choose
+a session ID and a submission ID before the first request and save them with
+the job.
 
-To act for several users from one client, use `client.withActor(userId)`. Attribution
-records who asked, but it does not limit what the token can do, so your application
-must check each user's access itself.
+```ts
+const { session } = await client.startSession({
+  sessionId: "release-1.4",
+  displayName: "Release 1.4",
+});
+const { run } = await client.startRun(session.id, prompt, { submissionId: "draft-notes" });
+```
+
+Retry with the same IDs and input. While Lightspeed remembers that submission,
+it returns the original run. It keeps a bounded number of recent submissions,
+so save the run ID once you receive it. You can use it to read the run later
+from TypeScript or the [Python SDK](https://github.com/smartcomputer-ai/lightspeed/tree/main/clients/python).
+
+### Inspect a run
+
+To see what the agent did, pass the run to `runTimeline`. It puts messages
+in order and pairs each tool call with its result.
+
+```ts
+import { runTimeline } from "@lightspeed-ai/sdk";
+
+const { run } = await client.readRun(sessionId, runId);
+for (const item of runTimeline(run)) {
+  if (item.type === "message") {
+    console.log(item.role, item.entry.text);
+  } else if (item.type === "tool") {
+    console.log(item.name, item.call?.status ?? item.step?.status);
+  }
+}
+```
+
+For a tool Lightspeed ran, `item.call` includes its status and output preview.
+If the preview was truncated, use its `outputRef` to read the full output.
+
+To report progress while waiting, pass an `onEvent` callback to `awaitRun`.
+It receives events for that run. The returned `cursor` marks how far the
+client read in the session. Pass it as `after` on the next wait in the same
+session to continue from there.
+
+## Follow a session live
+
+In a chat UI you can show a draft while the agent is writing. Each update
+from `followSession` contains newly committed events and the current drafts.
+When a message is committed, the same update adds the event and removes its
+draft. Render the two together so the reader sees the message once.
+
+```ts
+import type { SessionEventView } from "@lightspeed-ai/sdk";
+
+const transcript: SessionEventView[] = [];
+for await (const { events, state } of client.followSession(sessionId)) {
+  transcript.push(...events);
+  render(transcript, state.drafts);
+}
+```
+
+Here `render` is your UI's drawing function. The SDK reconnects after a
+transient failure and rebuilds the drafts. To resume after closing the UI,
+save `state.cursor` with the transcript and pass it as `after` when you open
+the stream again. Use `readEvents` to page through committed history. If your
+application reads the HTTP stream directly, the SDK also exposes
+`openFollowSession`, `readSessionFollowStream`, and `applySessionFollowUpdate`.
+[Read the HTTP stream](https://ls.bot/docs/integrating-and-extending/api-and-typescript/#read-the-http-stream)
+
+### Derive transcript authors and times
+
+To show who sent a message and when, pass the session ID and its loaded events
+to `transcriptMetadata`. Look up the message's context entry ID in the returned
+map. If the reader scrolls back, compute the map again with both the earlier
+pages and the live events. An earlier page can contain the time Lightspeed
+accepted a message that waited in a queue.
+
+The `requestedBy` field carries the recorded attribution. A user ID derived
+from a message's `origin` is a display claim. Your UI can resolve the ID to a
+name. [Transcript authors and times](https://ls.bot/docs/integrating-and-extending/api-and-typescript/#build-transcript-authors-and-times)
+
+## Connection options
+
+Use a Platform API key with your Platform URL, or a runtime token with a
+direct runtime URL. A personal key acts as you. A service-user key acts as
+that service user. Platform checks the identity's permissions and the key's
+restrictions, and supplies the actor for the request.
+
+### Use a saved CLI connection in Node.js
+
+A local script can reuse the deployment, credential, and universe you've
+selected in the Lightspeed CLI. Import the factory from the Node.js entry
+point.
+
+```ts
+import { createClientFromConnection } from "@lightspeed-ai/sdk/node";
+
+const client = await createClientFromConnection();
+const { sessions } = await client.listSessions();
+for (const session of sessions ?? []) console.log(session.id);
+```
+
+Pass `{ name: "work" }` to select a named connection. The SDK reads that
+connection's credential file for each request and renews CLI logins while
+the server allows it. [Connect to Platform with the CLI](https://ls.bot/docs/using-lightspeed/cli/#connect-to-platform)
+
+### Serve a browser UI
+
+A page served from the same origin as Platform can use the signed-in user's
+session cookie. Omit `token` when constructing the browser client.
+
+```ts
+import { LightspeedClient } from "@lightspeed-ai/sdk";
+
+const client = new LightspeedClient({
+  endpoint: window.location.origin,
+  universe: "your-universe",
+});
+```
+
+If your application connects directly to the runtime, keep its runtime token
+on your server. The token has access to every universe, including private
+sessions. Point the browser client at your application's proxy. For each
+request, the proxy authenticates the user, checks access to the requested
+resource, and forwards the request with the server's token. Use
+`client.withActor(userId)` on the server to record which user asked.
+
+The `@lightspeed-ai/sdk/server` entry point exports `HTTP_OPERATIONS` for
+registering routes and `prepareHttpRequest` for constructing requests. The
+[run inspector example](https://github.com/smartcomputer-ai/lightspeed/tree/main/clients/typescript/examples/run-inspector)
+uses these routes to list sessions, inspect runs, and stream downloads.
 
 ## Helpers and `call`
 
-The client has two layers, and you can mix them freely:
-
-- **Named helpers** cover all 148 runtime operations and all 26 native Platform operations.
-- **`client.call(method, params)`** reaches every method in the API, typed, by its name.
-
-Use named helpers for discoverable, typed arguments, or `call` when selecting an
-operation by its stable ID. Authorization is the same for both. The shapes differ:
+Runtime helpers take target IDs first and options in an object. You can also
+call an operation by its API name. These calls read the same session with up
+to five recent runs.
 
 ```ts
-// A helper: IDs of the target come first, everything else goes in options, and you
-// get the method's data directly.
-const { session } = await client.readSession(sessionId, { runLimit: 5 });
-await client.closeSession(sessionId, { force: true, signal });
-
-// call: one params object and one options object, returning the same direct DTO.
-const result = await client.call("session/read", { sessionId, runLimit: 5 }, { signal });
-console.log(result.session);
-
-// Administration also has named helpers.
-const universes = await client.listUniverses();
-await client.putUniverseExpiry("universe-id", { expiresAtMs: null });
+const byHelper = await client.readSession(sessionId, { runLimit: 5 });
+const byName = await client.call("session/read", { sessionId, runLimit: 5 });
 ```
 
-Use `watch` for live list changes and `readEvents` for durable session events.
-Both layers reject with the same
-[errors](#handle-errors), and every option also accepts `signal` and `headers`.
+For Platform operations such as listing organizations or creating a universe,
+use `client.platform`. Its helpers accept API field names, for example
+`await client.platform.readOrganization({ organizationId })`.
+When working with operation names in TypeScript, use `ClientOperationParams`
+and `ClientOperationResult` to get the request and response types for both
+runtime and Platform calls.
 
-Helper availability describes the client surface; the deployment still decides
-which operations your credential may use. Platform exposes permitted runtime
-and deployment operations through its policy checks. For organization-qualified
-universe creation on Platform, use `client.platform.createUniverse({ organizationId,
-... })`; `client.createUniverse(id, options)` addresses the runtime deployment
-operation without adding organization ownership.
+For live lists of sessions and resources, `watch` reports which rows changed.
+Fetch the list again on `watch/reset`, including when the stream opens.
+
+### Transfer files
+
+A blob reference identifies stored bytes by their contents. Use `putBlob`
+for a string or bytes already in memory. Given a reference from a tool
+result, `readBlobText` decodes UTF-8 and `readBlobBytes` returns the bytes.
+
+For a browser `File` or a disk-backed Node.js `Blob`, use
+`await client.uploadFile(file)`. It uploads the file in parts and returns
+`{ blobRef, bytes }`. If the transfer is interrupted, run it again with the
+same file. The SDK checks which parts Lightspeed already has and sends the
+missing ones. Pass an `onProgress(phase, bytes)` callback to show progress.
+
+Use `openDownload("blobs/read", { blobRef }, { offset })` on the client to
+resume a download. Before appending, check that the HTTP status is 206 and
+`Content-Range` starts at the requested offset. A 200 response contains the
+file from byte zero. Consume or cancel the response body when you're done.
+
+### Handle errors
+
+A structured API error rejects the promise with `LightspeedApiError`. Its
+`kind` identifies the problem, such as `notFound`, and `payload` contains
+the server's explanation. A network failure or an unusable response raises
+`LightspeedTransportError`. Its `transient` flag tells you whether the request
+may succeed on retry. If a write was interrupted, use the original request
+and IDs to recover it.
+
+## Write workflow code
+
+A session can call a tool implemented by a Temporal workflow. For example, a
+release review tool can ask a workflow to review the draft and send back a
+reference to the result. Import the workflow types, signal names, and reply
+helpers from `@lightspeed-ai/sdk/workflow` inside your workflow. The
+[workflow tools guide](https://ls.bot/docs/integrating-and-extending/workflow-tools/#implement-the-started-workflow)
+walks through the release review in TypeScript.
+
+## API reference
+
+Use your editor's type hints for helper signatures. For HTTP routes, fields,
+and access requirements, see the [HTTP API reference](https://ls.bot/docs/reference/api/).
+
+<details>
+<summary>TypeScript helpers by area</summary>
 
 | Area | Runtime helpers |
 | --- | --- |
@@ -243,225 +317,47 @@ operation without adding organization ownership.
 | universe | `watch` |
 | session/events | `readEvents`, `followSession` |
 
-Native Platform helpers use `client.platform` and typed parameter objects:
+Use `client.platform` for the following helpers.
 
 | Area | Platform helpers |
 | --- | --- |
 | session | `readCurrentSession`, `revokeCurrentSession` |
 | settings | `listPlatformSettings`, `putPlatformSetting` |
 | credentials | `listPersonalApiKeys`, `createPersonalApiKey`, `replacePersonalApiKey`, `revokePersonalApiKey` |
-| service-users | `listServiceUserApiKeys`, `createServiceUserApiKey`, `putServiceUserApiKey`, `replaceServiceUserApiKey`, `revokeServiceUserApiKey` |
-| organizations | `listOrganizations`, `enrollOrganization`, `createOrganization`, `readOrganization`, `updateOrganization`, `listOrganizationMembers`, `putOrganizationMember`, `removeOrganizationMember`, `listOrganizationApiKeys`, `listServiceUsers`, `createServiceUser`, `updateServiceUser`, `listFederatedCredentials`, `putFederatedCredential`, `deleteFederatedCredential` |
+| service-users | `listServiceUserApiKeys`, `createServiceUserApiKey`, `putServiceUserApiKey`, `replaceServiceUserApiKey`, `revokeServiceUserApiKey`, `listFederatedCredentials`, `putFederatedCredential`, `deleteFederatedCredential` |
+| organizations | `listOrganizations`, `enrollOrganization`, `createOrganization`, `readOrganization`, `updateOrganization`, `listOrganizationMembers`, `putOrganizationMember`, `removeOrganizationMember`, `listOrganizationApiKeys`, `listServiceUsers`, `createServiceUser`, `updateServiceUser` |
 | universes | `adoptUniverse`, `createUniverse`, `readPlatformUniverse`, `updateUniverse`, `listUniverseGrants`, `putUniverseGrant`, `removeUniverseGrant`, `readUniverseAccessPolicy`, `putUniverseAccessPolicy` |
 
-Additional conveniences include `awaitRun`, `readBlobText`, `putBlob`,
-`openWatch`, `openFollowSession`, and `openDownload`. They compose operations or
-expose their streams:
+</details>
 
-- `startRun` accepts plain text, input items, or a full `RunStartSource`; its options
-  include `notifyOnTerminal`. `steerRun` accepts plain text or input items. Both
-  generate a submission ID if you give none.
-- `readEvents` supports forward reads and backward pagination with `direction`
-  and `before`, preserving the complete event-read parameter set.
-- `awaitRun` has no single method behind it. It follows events, checks run state, retries
-  reads, and returns the finished run.
-- `putBlob` sends a JSON batch upload; `readBlobText` and `readBlobBytes` download raw bytes.
-- `uploadBlob` uploads bytes or a stream to an expected content digest. `openDownload` returns a streaming response that the caller consumes or cancels.
+## Install a specific release
 
-`OPERATION_INFO` describes every operation. `CLIENT_HELPERS` maps every canonical
-runtime helper, generated or handwritten, to its operation;
-`PLATFORM_CLIENT_HELPERS` maps the native namespace. The
-[API reference](https://github.com/smartcomputer-ai/lightspeed/blob/main/crates/api/contract/api-reference.md)
-covers them in full. Types are named by the API, and `OperationResult<"session/read">` and
-`SessionEventKindOf<"runFailed">` cover the common cases.
+The SDK's types follow the Lightspeed release. Replace `<release-version>`
+with your deployment's version to pin it in your application's dependencies.
 
-### Resumable file transfers
-
-Pass a browser `File` or a disk-backed Node `Blob` to `client.uploadFile(file)`.
-It hashes bounded slices, checks which parts exist, retries transient part
-failures, and returns the verified `{ blobRef, bytes }`. Repeating the call
-reuses completed parts. Options include `partBytes` (default 256 MiB),
-`signal` and `onProgress(phase, bytes)`. With `uploadWhileHashing: true`,
-the client can send one batch while hashing the next. It checks for each
-part before sending it. If the complete file is already stored but its parts
-have expired, this mode can resend earlier parts before learning the final
-digest. The workspace UI enables this option in its worker and reports
-byte-level send progress.
-When a compose can take longer than your Node fetch transport's header
-timeout, supply a `fetch` implementation configured to wait for the response.
-
-To resume a download, call `client.openDownload("blobs/read", { blobRef },
-{ offset })` and consume the response stream. Before appending, check that
-the status is 206 and the Content-Range starts at the requested offset. A
-200 response contains the full file.
-
-## Wait for a run
-
-`awaitRun` returns `{ run, cursor }` once the run has finished, where `run` is the same
-view `readRun` returns.
-
-- `onEvent` receives the run's own events. `onPage` receives every event page for the
-  session, and `heartbeat` receives the cursor after each page.
-- Pass `after` with a saved `cursor` to resume. Without it, the wait reads the session
-  from its beginning.
-- A run that has already finished returns at once, whatever the cursor.
-- Reads are repeated through network failures and stalled connections for about 30
-  seconds before the wait rejects.
-
-## Follow a session live
-
-Use `followSession` to render a live transcript. Each update gives you new
-committed events and the current drafts, which contain text the run is still
-producing. Render them together so a finished item replaces its draft in the same
-update.
-
-```ts
-import type { SessionEventView } from "@lightspeed-ai/sdk";
-
-const transcript: SessionEventView[] = [];
-
-for await (const { events, state } of client.followSession(sessionId)) {
-  transcript.push(...events);
-  render(transcript, state.drafts);
-}
+```bash
+npm install --save-exact "@lightspeed-ai/sdk@<release-version>"
 ```
-
-The SDK reconnects after the stream ends or a transient failure, resuming from the
-last applied event and rebuilding drafts from the new stream. To resume later,
-save `state.cursor` after processing an update and pass it as `after` when you
-reopen the stream. Use `reconnect: false` to limit the loop to one connection, or
-pass an abort `signal` to stop following.
-
-To consume the response from `openFollowSession` yourself, use
-`readSessionFollowStream` and `applySessionFollowUpdate`. See
-[Read the HTTP stream](https://ls.bot/docs/integrating-and-extending/api-and-typescript/#read-the-http-stream).
-
-## Inspect a run
-
-Pass a run from `readRun` to `runTimeline` to see its messages and tool calls in
-order, with each tool call joined to its result.
-
-```ts
-import { runTimeline } from "@lightspeed-ai/sdk";
-
-const { run } = await client.readRun(sessionId, runId);
-
-for (const item of runTimeline(run)) {
-  if (item.type === "message") {
-    console.log(item.role, item.entry.text);
-  } else if (item.type === "tool") {
-    const detail = item.call ?? item.step;
-    console.log(item.name, detail?.status, detail?.durationMs);
-    if (item.call?.outputPreviewTruncated && item.call.outputRef) {
-      console.log(await client.readBlobText(item.call.outputRef));
-    }
-  }
-}
-```
-
-Use `call` for tools Lightspeed schedules and `step` for provider-hosted or external
-tools. For an external agent's tool output, read the `text` of the `resultEntry`.
-
-`readBlobText` rejects with a `TypeError` if the blob is not UTF-8. `readBlobBytes`
-returns the raw bytes. Both work in a browser.
-
-To keep a view current, follow the run with `awaitRun` and read it again when
-`onEvent` fires, rather than building the view from events yourself.
-
-## Derive transcript authors and times
-
-`transcriptMetadata(sessionId, events)` returns message metadata keyed by context
-entry ID. Supply the union of loaded history and live events; order and overlapping
-pages do not matter. Rerun it when that union grows, since older pages can supply
-an input's acceptance event. It performs no requests and changes no input.
-
-```ts
-import { transcriptMetadata } from "@lightspeed-ai/sdk";
-
-// Compute once for the loaded event window, then reuse for every message.
-const metadataByEntryId = transcriptMetadata(sessionId, loadedEvents);
-const metadata = metadataByEntryId.get(entry.id);
-```
-
-The result contains `sentAtMs`, `timeSource`, `author`, and `requestedBy`. Input
-uses its run or steering acceptance time; other messages use the earliest loaded
-context event carrying the entry. These are existing server event times, not a
-new timestamp or a read receipt. A queued input without an applied entry has no
-entry ID to look up yet. This helper supplies metadata, not transcript ordering
-or rendering.
-
-An actor author includes its opaque `id` and a `source`: `requestedBy` is the
-recorded authenticated attribution; `origin` is an unverified `user:<id>` display
-claim. `origin=event` produces `{ kind: "event" }` for bot deliveries. Assistant
-messages have no user author. The full acceptance attribution remains in
-`requestedBy`, including service keys and internal work.
-
-`transcriptAuthor(origin, requestedBy?)` exposes the same author rule separately,
-for example for a user-role session-list preview. Resolve names and decide labels
-in your application. See [session view data](../../docs/documentation/integrating-and-extending/api-and-typescript.md#build-transcript-authors-and-times)
-for Platform integration and live list updates.
-
-## Serve a browser UI
-
-Use the shared HTTP route descriptors on your server. `HTTP_OPERATIONS` from
-`@lightspeed-ai/sdk/server` contains each operation's HTTP method, path, access
-classification, and parameter bindings. Register those routes in your framework,
-authenticate the caller, authorize the URL target, then stream requests to the
-runtime with the server's bearer token and actor attribution. The runtime validates
-request bodies; decode them in the proxy only when a policy needs to inspect or
-rewrite a field.
-
-`prepareHttpRequest(operation, params, { endpoint, universe })` constructs a resource
-URL and partitions logical parameters between its query and body. Both SDKs use
-the same generated contract. Browser clients use a client pointed at your proxy's
-base URL with the selected `universe`.
-
-The [run inspector example](examples/run-inspector/README.md) demonstrates a small
-route allowlist, application login, server-owned credentials and streamed downloads.
-Platform adds its organization and role policies around these shared routes.
-
-## Handle errors
-
-| Error | Meaning |
-| --- | --- |
-| `LightspeedApiError` | The server answered with an error. Check `kind`, such as `notFound`, `conflict` or `sessionExecutionStopped`, and `data`. A missing or invalid runtime token is `unauthenticated`, which the gateway answers with HTTP 401 before reading the request. |
-| `LightspeedTransportError` | The request failed or the response was unusable. `status` and `body` are set when there was a response, `cause` keeps the underlying failure, and `transient` says the same request may succeed later. |
-| The signal's reason | You aborted, or your timeout passed. Check `error.name` for `AbortError` or `TimeoutError`. |
-
-`awaitRun` retries reads. `watch` and `followSession` reconnect their streams.
-After a transport failure on a mutation, the request may still have landed. Retry
-with the same IDs.
-
-## Write workflow code
-
-Temporal workflows that receive tool calls from an integrated session import
-`@lightspeed-ai/sdk/workflow`. It has the generated types and constants, plus helpers for
-parsing, IDs, recipes, and replies. It is safe to use in Temporal's workflow sandbox and
-does not depend on any Temporal package. See
-[Workflow tools](https://ls.bot/docs/integrating-and-extending/workflow-tools/).
 
 ## Develop this package
 
-The types, method map, and most helpers are generated from the committed contract in
-`crates/api/contract/`, so don't edit `src/generated/` by hand. To give a method a helper,
-add it to [`scripts/helpers.mjs`](scripts/helpers.mjs) and to the table above; a helper
-that needs behavior of its own goes in `src/client.ts`. Regenerate and check with:
+From the repository root, install dependencies and run the SDK checks.
 
 ```bash
 npm install
 npm run check --workspace @lightspeed-ai/sdk
 ```
 
-`npm run check:generated` regenerates the types and packaged schemas, and fails if the
-committed output is stale.
+When the API contract changes, regenerate the SDK with
+`npm run generate --workspace @lightspeed-ai/sdk`. The runtime helper
+inventory lives in `clients/typescript/scripts/helpers.mjs`. Update the table
+above when adding a helper. [Contract guide](https://ls.bot/docs/development/changing-contracts/#regenerate-the-public-api-and-consumers)
 
-The [cross-SDK live validation](../python/README.md#develop-this-package) uses the
-real Platform, runtime and CLI to verify saved sessions/API keys, JSON and binary
-requests, scope restrictions and revocation. It requires dedicated fixtures and
-revokes their credentials after the check.
+The [cross-SDK test instructions](https://github.com/smartcomputer-ai/lightspeed/blob/main/platform/README.md#testing--visual-tests)
+cover running TypeScript and Python against a local Platform deployment. The
+test revokes the credentials it exercises, so create dedicated fixtures for
+each run.
 
 ## License
 
 Apache-2.0
-
-HTTP paths, query encoding, and response types are generated from `http.json`. Universe requests require the `universe` client option. Discover a single-mode runtime's default with `initialize()` and use its `defaultUniverse` when creating the scoped client. Errors expose an HTTP `status` and structured `kind`; `payload` retains the complete problem document.
