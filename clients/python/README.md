@@ -74,6 +74,7 @@ task. While the agent writes the notes, `await_run` reads the session's events.
 When the run finishes, the script prints the draft or the run's status and
 failure details. To revise the draft, start another run in the same session
 with `await client.start_run(session_id, "Shorten each bullet to one line.")`.
+To display the reply as it arrives, [stream the agent's response](#stream-the-agents-response).
 
 ### If the script disconnects
 
@@ -121,13 +122,14 @@ To report progress as the run happens, pass an `on_event` callback to
 marks how far the client read in the session. Pass it as `after` on the next
 wait in the same session to continue from there.
 
-## Follow a session live
+<a id="follow-a-session-live"></a>
 
-In a chat UI you usually want to show the draft while the agent is writing.
-`follow_session` gives you two things in each update. The events are new
-entries in the session history. The drafts are the items still taking shape.
-When a message is committed, the same update adds the event and removes its
-draft. Draw both together so the reader sees the message once.
+## Stream the agent's response
+
+Use `client.follow_session(session_id)` to stream the agent's response as it
+writes. Each update contains the current drafts and any newly committed
+events. When a message is committed, the same update adds the event and
+removes its draft. Render both together so the reader sees the message once.
 
 ```python
 transcript = []

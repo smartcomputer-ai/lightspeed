@@ -63,6 +63,7 @@ Run `node release-notes.mts`. The IDs print as soon as Lightspeed accepts the
 task. When the run finishes, the script prints the draft or the run's status
 and failure details. To revise the draft, start another run in the same session
 with `await client.startRun(session.id, "Shorten each bullet to one line.")`.
+To display the reply as it arrives, [stream the agent's response](#stream-the-agents-response).
 
 ### If the script disconnects
 
@@ -117,10 +118,12 @@ It receives events for that run. The returned `cursor` marks how far the
 client read in the session. Pass it as `after` on the next wait in the same
 session to continue from there.
 
-## Follow a session live
+<a id="follow-a-session-live"></a>
 
-In a chat UI you can show a draft while the agent is writing. Each update
-from `followSession` contains newly committed events and the current drafts.
+## Stream the agent's response
+
+Use `client.followSession(sessionId)` to stream the agent's response as it
+writes. Each update contains the current drafts and any newly committed events.
 When a message is committed, the same update adds the event and removes its
 draft. Render the two together so the reader sees the message once.
 
