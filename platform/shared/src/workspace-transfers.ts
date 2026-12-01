@@ -61,6 +61,31 @@ export const workspaceEntryRenameSchema = workspaceEntryDeleteSchema.extend({
 export const workspaceEntryMoveSchema = workspaceEntryDeleteSchema.extend({
   destination: pathSchema,
 });
+
+/// How many paths one batch delete or move may name, as one upload may.
+export const MAX_WORKSPACE_BATCH_ENTRIES = DEFAULT_WORKSPACE_UPLOAD_LIMITS.maxEntries;
+const batchPaths = z
+  .array(pathSchema)
+  .min(1)
+  .max(MAX_WORKSPACE_BATCH_ENTRIES)
+  .superRefine((paths, ctx) => {
+    const seen = new Set<string>();
+    for (const path of paths) {
+      if (seen.has(path))
+        ctx.addIssue({ code: "custom", message: `Duplicate path: ${path}` });
+      seen.add(path);
+    }
+  });
+/// Several files and folders deleted in one revision.
+export const workspaceEntriesDeleteSchema = z.object({
+  paths: batchPaths,
+  expectedRevision: z.number().int().nonnegative(),
+});
+/// Several files and folders moved, names kept, into one folder (`parent`;
+/// empty for the workspace root) in one revision.
+export const workspaceEntriesMoveSchema = workspaceEntriesDeleteSchema.extend({
+  parent: z.union([z.literal(""), pathSchema]),
+});
 const base64Content = z.string().refine((value) => {
   const padding = value.endsWith("==") ? 2 : value.endsWith("=") ? 1 : 0;
   return (
@@ -257,13 +282,8 @@ export function moveWorkspaceEntry<T extends TransferManifest>(
       "A file or folder with this name already exists.",
       409,
     );
-  const parts = path.split("/");
-  const previousName = parts.pop()!;
-  let parent = manifest.root.entries;
-  for (const part of parts)
-    parent = (own(parent, part) as TransferDirectory).entries;
   assign(destinationParent.entries, name, entry);
-  delete parent[previousName];
+  detach(manifest, path);
   return manifest;
 }
 
@@ -275,22 +295,107 @@ export function removeWorkspaceEntry<T extends TransferManifest>(
   const entry = findEntry(manifest, path);
   if (!path)
     throw new WorkspaceTransferError("Select a file or folder to delete", 400);
-  const subtract = (entry: TransferEntry) => {
-    if (entry.kind === "directory")
-      Object.values(entry.entries).forEach(subtract);
-    else {
-      manifest.totals.files--;
-      manifest.totals.bytes -= entry.size_bytes;
-    }
-  };
+  detach(manifest, path);
+  subtractTotals(manifest, entry);
+  return manifest;
+}
+
+/// The paths a batch acts on: each once, without those inside another
+/// selected folder (they go with it). In the order given.
+export function topLevelWorkspacePaths(paths: Iterable<string>): string[] {
+  const unique = [...new Set(paths)];
+  const chosen = new Set(unique);
+  return unique.filter((path) => {
+    const parts = path.split("/");
+    for (let i = 1; i < parts.length; i++)
+      if (chosen.has(parts.slice(0, i).join("/"))) return false;
+    return true;
+  });
+}
+
+/// The folder a path sits in ("" for the workspace root).
+export function workspaceParentPath(path: string): string {
+  return path.split("/").slice(0, -1).join("/");
+}
+
+/// Removes several files and folders (folders with everything inside) as one
+/// edit: every path must exist, or nothing is removed.
+export function removeWorkspaceEntries<T extends TransferManifest>(
+  source: T,
+  paths: readonly string[],
+): T {
+  if (!workspaceEntriesDeleteSchema.safeParse({ paths, expectedRevision: 0 }).success)
+    throw new WorkspaceTransferError("Select valid files or folders to delete", 400);
+  const manifest = structuredClone(source);
+  const targets = topLevelWorkspacePaths(paths).map((path) => ({ path, entry: findEntry(manifest, path) }));
+  for (const { path, entry } of targets) {
+    detach(manifest, path);
+    subtractTotals(manifest, entry);
+  }
+  return manifest;
+}
+
+/// Moves several files and folders, names kept, into the folder `parent`
+/// ("" for the workspace root) as one edit. Entries inside another selected
+/// folder go with it; an entry already in `parent` stays. Nothing moves when
+/// any path is missing, a folder would go into itself or a folder inside it,
+/// or a name would collide in `parent`.
+export function moveWorkspaceEntries<T extends TransferManifest>(
+  source: T,
+  paths: readonly string[],
+  parent: string,
+): T {
+  if (!workspaceEntriesMoveSchema.safeParse({ paths, parent, expectedRevision: 0 }).success)
+    throw new WorkspaceTransferError("Enter valid source paths and destination folder", 400);
+  const manifest = structuredClone(source);
+  const destination = findEntry(manifest, parent);
+  if (destination.kind !== "directory")
+    throw new WorkspaceTransferError("The destination must be a folder.", 409);
+  const moving: Array<{ path: string; name: string; entry: TransferEntry }> = [];
+  const names = new Set<string>();
+  for (const path of topLevelWorkspacePaths(paths)) {
+    const entry = findEntry(manifest, path);
+    if (parent === path || parent.startsWith(`${path}/`))
+      throw new WorkspaceTransferError(
+        `“${path}” cannot be moved into itself or a folder inside it.`,
+        409,
+      );
+    if (workspaceParentPath(path) === parent) continue;
+    const name = path.split("/").at(-1)!;
+    if (own(destination.entries, name) || names.has(name))
+      throw new WorkspaceTransferError(
+        `A file or folder named “${name}” already exists in ${parent ? `“${parent}”` : "the workspace root"}.`,
+        409,
+      );
+    names.add(name);
+    moving.push({ path, name, entry });
+  }
+  // No moving entry holds another or the destination, so each path still
+  // leads to its entry while the others move.
+  for (const { path, name, entry } of moving) {
+    detach(manifest, path);
+    assign(destination.entries, name, entry);
+  }
+  return manifest;
+}
+
+/// Takes the entry at an existing path out of its folder.
+function detach(manifest: TransferManifest, path: string) {
   const parts = path.split("/");
   const name = parts.pop()!;
   let parent = manifest.root.entries;
   for (const part of parts)
     parent = (own(parent, part) as TransferDirectory).entries;
   delete parent[name];
-  subtract(entry);
-  return manifest;
+}
+
+function subtractTotals(manifest: TransferManifest, entry: TransferEntry) {
+  if (entry.kind === "directory")
+    for (const child of Object.values(entry.entries)) subtractTotals(manifest, child);
+  else {
+    manifest.totals.files--;
+    manifest.totals.bytes -= entry.size_bytes;
+  }
 }
 
 // Validate every collision before storing blobs; the caller publishes the copy

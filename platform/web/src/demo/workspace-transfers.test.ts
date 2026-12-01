@@ -176,3 +176,36 @@ it("moves demo entries atomically and rejects stale, conflicting and recursive m
   const response = await app.request(`${workspace}/download?path=binary.dat`);
   expect(new Uint8Array(await response.arrayBuffer())).toEqual(new Uint8Array([0, 255]));
 });
+
+it("deletes and moves several demo entries in one revision each", async () => {
+  const app = createDemoRouter(createDemoStore());
+  const base = `/api/ui/universes/${SOFTWARE_FACTORY_UNIVERSE_ID}/workspaces`;
+  const post = (path: string, body: unknown) => app.request(path, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  expect((await post(base, { workspaceId: "batch-test" })).status).toBe(201);
+  const workspace = `${base}/batch-test`;
+  expect((await post(`${workspace}/upload`, {
+    expectedRevision: 0,
+    entries: [
+      { kind: "directory", path: "archive" },
+      { kind: "file", path: "a.txt", contentBase64: "AA==" },
+      { kind: "file", path: "b.txt", contentBase64: "AA==" },
+      { kind: "file", path: "folder/c.txt", contentBase64: "AA==" },
+    ],
+  })).status).toBe(200);
+  const move = (paths: string[], parent: string, expectedRevision = 1) =>
+    post(`${workspace}/entries/move`, { paths, parent, expectedRevision });
+  expect((await move(["a.txt", "folder"], "archive", 0)).status).toBe(409);
+  expect((await move(["folder", "a.txt"], "folder")).status).toBe(409);
+  expect((await move(["a.txt", "a.txt"], "archive")).status).toBe(400);
+  expect((await move(["a.txt", "folder"], "archive")).status).toBe(200);
+  expect((await post(`${workspace}/entries/delete`, { paths: ["archive/folder", "b.txt"], expectedRevision: 2 })).status).toBe(200);
+  const tree = await (await app.request(`${workspace}/tree`)).json();
+  expect(tree.workspace.revision).toBe(3);
+  expect(Object.keys(tree.manifest.root.entries)).toEqual(["archive"]);
+  expect(Object.keys(tree.manifest.root.entries.archive.entries)).toEqual(["a.txt"]);
+  expect(tree.manifest.totals).toEqual({ files: 1, bytes: 1 });
+});

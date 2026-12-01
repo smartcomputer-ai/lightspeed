@@ -7,6 +7,7 @@ import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { DEMO_WORKSPACE_UPLOAD_LIMITS, workspaceUploadBodyBytes, workspaceUploadSchemaFor, prepareWorkspaceUpload, workspaceDownload, WorkspaceTransferError, workspaceEntryDeleteSchema, removeWorkspaceEntry } from "@lightspeed-ai/platform-shared";
 import { workspaceEntryRenameSchema, renameWorkspaceEntry, workspaceEntryMoveSchema, moveWorkspaceEntry, workspaceRenameSchema } from "@lightspeed-ai/platform-shared";
+import { workspaceEntriesDeleteSchema, removeWorkspaceEntries, workspaceEntriesMoveSchema, moveWorkspaceEntries } from "@lightspeed-ai/platform-shared";
 import type { VfsDirEntry, VfsFileEntry, VfsTreeEntry, WorkspaceRow, WorkspaceTree } from "@/api";
 import { base64ToBytes, type DemoStore, type WorkspaceRecord } from "../store";
 import { badRequest, conflict, notFound, readBody, universeFor } from "./common";
@@ -194,6 +195,36 @@ export function workspaceRoutes(store: DemoStore): Hono {
       return conflict(c, "Workspace changed. Reload and try the move again.");
     try {
       return c.json({ workspace: commitHead(store, record, moveWorkspaceEntry(record.manifest, parsed.data.path, parsed.data.destination)) });
+    } catch (error) {
+      if (error instanceof WorkspaceTransferError) return c.json({ error: error.message }, error.status);
+      throw error;
+    }
+  });
+
+  app.post("/:id/workspaces/:workspaceId/entries/delete", async (c) => {
+    const record = universeFor(store, c)?.workspaces.get(c.req.param("workspaceId"));
+    if (!record) return notFound(c);
+    const parsed = workspaceEntriesDeleteSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return badRequest(c, "Enter valid paths and expectedRevision");
+    if (record.row.revision !== parsed.data.expectedRevision)
+      return conflict(c, "Workspace changed. Review the selection and try again.");
+    try {
+      return c.json({ workspace: commitHead(store, record, removeWorkspaceEntries(record.manifest, parsed.data.paths)) });
+    } catch (error) {
+      if (error instanceof WorkspaceTransferError) return c.json({ error: error.message }, error.status);
+      throw error;
+    }
+  });
+
+  app.post("/:id/workspaces/:workspaceId/entries/move", async (c) => {
+    const record = universeFor(store, c)?.workspaces.get(c.req.param("workspaceId"));
+    if (!record) return notFound(c);
+    const parsed = workspaceEntriesMoveSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return badRequest(c, "Enter valid paths, parent and expectedRevision");
+    if (record.row.revision !== parsed.data.expectedRevision)
+      return conflict(c, "Workspace changed. Reload and try the move again.");
+    try {
+      return c.json({ workspace: commitHead(store, record, moveWorkspaceEntries(record.manifest, parsed.data.paths, parsed.data.parent)) });
     } catch (error) {
       if (error instanceof WorkspaceTransferError) return c.json({ error: error.message }, error.status);
       throw error;

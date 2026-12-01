@@ -59,6 +59,10 @@ import {
   workspaceEntryMoveSchema,
   moveWorkspaceEntry,
   removeWorkspaceEntry,
+  workspaceEntriesDeleteSchema,
+  workspaceEntriesMoveSchema,
+  removeWorkspaceEntries,
+  moveWorkspaceEntries,
 } from "@lightspeed-ai/platform-shared";
 import type { AppContext, ApiVariables } from "../context.js";
 import { parseBody, withApiErrors } from "../http.js";
@@ -2272,6 +2276,62 @@ export function gatewayRoutes(ctx: AppContext) {
       });
       const manifest = moveWorkspaceEntry(
         asManifest(snapshot.manifest), body.data.path, body.data.destination,
+      );
+      return c.json(
+        await commitHead(client, workspaceId, manifest, body.data.expectedRevision),
+      );
+    }),
+  );
+
+  // Several entries at once: every edit lands in one manifest, committed
+  // once, so the workspace gets one new revision or none.
+  app.post("/:id/workspaces/:workspaceId/entries/delete", (c) =>
+    withApiErrors(c, async () => {
+      const access = await universeForRequest(ctx, c, c.req.param("id"));
+      if (!access) return c.json({ error: "not found" }, 404);
+      if (!access.actions.has("useResource"))
+        throw new GateRefusal(403, "universe permission required: useResource");
+      const body = await parseBody(c, workspaceEntriesDeleteSchema);
+      if (!body.ok) return body.response;
+      const client = universeClient(ctx.env, access.universe, access.caller);
+      const workspaceId = c.req.param("workspaceId");
+      const { workspace } = await client.call("vfs/workspaces/read", { workspaceId });
+      if (workspace.revision !== body.data.expectedRevision)
+        return c.json(
+          { error: "Workspace changed. Review the selection and try again." },
+          409,
+        );
+      const snapshot = await client.call("vfs/snapshots/read", {
+        snapshotRef: workspace.headSnapshotRef,
+      });
+      const manifest = removeWorkspaceEntries(asManifest(snapshot.manifest), body.data.paths);
+      return c.json(
+        await commitHead(client, workspaceId, manifest, body.data.expectedRevision),
+      );
+    }),
+  );
+
+  app.post("/:id/workspaces/:workspaceId/entries/move", (c) =>
+    withApiErrors(c, async () => {
+      const access = await universeForRequest(ctx, c, c.req.param("id"));
+      if (!access) return c.json({ error: "not found" }, 404);
+      if (!access.actions.has("useResource"))
+        throw new GateRefusal(403, "universe permission required: useResource");
+      const body = await parseBody(c, workspaceEntriesMoveSchema);
+      if (!body.ok) return body.response;
+      const client = universeClient(ctx.env, access.universe, access.caller);
+      const workspaceId = c.req.param("workspaceId");
+      const { workspace } = await client.call("vfs/workspaces/read", { workspaceId });
+      if (workspace.revision !== body.data.expectedRevision)
+        return c.json(
+          { error: "Workspace changed. Reload and try the move again." },
+          409,
+        );
+      const snapshot = await client.call("vfs/snapshots/read", {
+        snapshotRef: workspace.headSnapshotRef,
+      });
+      const manifest = moveWorkspaceEntries(
+        asManifest(snapshot.manifest), body.data.paths, body.data.parent,
       );
       return c.json(
         await commitHead(client, workspaceId, manifest, body.data.expectedRevision),
