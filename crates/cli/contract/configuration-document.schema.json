@@ -366,8 +366,7 @@
         }
       },
       "required": [
-        "grantId",
-        "tokenFrom"
+        "grantId"
       ],
       "type": "object"
     },

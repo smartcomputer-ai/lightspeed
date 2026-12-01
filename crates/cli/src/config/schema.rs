@@ -508,7 +508,7 @@ profiles:
     }
 
     #[test]
-    fn an_optional_provider_credential_stays_optional() {
+    fn optional_secret_sources_stay_optional() {
         // The second provider of the full document has no credential.
         let schema = document_schema();
         let provider = &schema["definitions"]["ProvidersEntry"];
@@ -520,9 +520,11 @@ profiles:
                 .unwrap()
                 .contains(&json!("credentialFrom"))
         );
+        // A credential without a token source keeps the stored token.
         let credential = &schema["definitions"]["CredentialsEntry"];
+        assert!(credential["properties"].get("tokenFrom").is_some());
         assert!(
-            credential["required"]
+            !credential["required"]
                 .as_array()
                 .unwrap()
                 .contains(&json!("tokenFrom"))

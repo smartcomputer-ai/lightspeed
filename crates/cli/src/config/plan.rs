@@ -1035,9 +1035,19 @@ async fn plan_entry(
         });
         step
     };
+    // The source this entry leaves out although every write needs the
+    // secret: the entry keeps what is stored and can write nothing.
+    let missing_source = resource
+        .secret_field()
+        .filter(|_| secret.is_none() && resource.write_needs_secret())
+        .map(source_field);
     let Some(live) = live else {
         return Ok(if resource.declares_absence(&entry.body) {
             Step::new(subject, section, &entry.id, Action::Unchanged)
+        } else if let Some(source) = missing_source {
+            Step::new(subject, section, &entry.id, Action::Conflict).with_message(format!(
+                "does not exist, and creating it needs `{source}`; create it in the UI or with the CLI first, or declare `{source}`"
+            ))
         } else {
             write(Action::Create, None)
         });
@@ -1074,6 +1084,18 @@ async fn plan_entry(
             }
         };
         return Ok(Step::new(subject, section, &entry.id, Action::Conflict).with_message(message));
+    }
+    if let Some(source) = missing_source {
+        if fields.is_empty() {
+            return Ok(Step::new(subject, section, &entry.id, Action::Unchanged));
+        }
+        let secret = resource.secret_field().unwrap_or_default();
+        return Ok(
+            Step::new(subject, section, &entry.id, Action::Conflict).with_message(format!(
+                "`{}` differs, and changing its settings needs `{source}` because every write sends the {secret}; declare `{source}`, or state the stored settings",
+                fields.join("`, `")
+            )),
+        );
     }
     let secret_replaced = if resource.secret_field().is_some() {
         resource
@@ -1146,7 +1168,6 @@ mod tests {
                 json!([{ "grantId": "t", "token": "plaintext" }]),
                 "never holds a secret",
             ),
-            (json!([{ "grantId": "t" }]), "`tokenFrom` is missing"),
             (
                 json!([{ "grantId": "t", "tokenFrom": { "vault": "x" } }]),
                 "must be { env: NAME } or { file: PATH }",
@@ -1166,6 +1187,9 @@ mod tests {
             let error = format!("{:#}", entries(&Credentials, raw).err().expect(expected));
             assert!(error.contains(expected), "{error}");
         }
+        // A credential may leave its token out to keep the stored one.
+        let kept = entries(&Credentials, json!([{ "grantId": "t" }])).unwrap();
+        assert_eq!(kept[0].secret, None);
         // A provider's credential is optional.
         let provider = entries(
             &Providers,
@@ -1532,6 +1556,62 @@ mod tests {
         assert!(message.contains("stored as `retrievable`"), "{message}");
         assert!(message.contains("state that value"), "{message}");
     }
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_credential_without_its_token_keeps_the_stored_one_and_writes_nothing() {
+        let declared = entries(
+            &Credentials,
+            json!([{ "grantId": "tracker-token", "displayName": "Tracker" }]),
+        )
+        .unwrap()
+        .remove(0);
+        let plan = |stored: Option<Live>| {
+            let declared = &declared;
+            async move {
+                plan_entry(
+                    "universe demo",
+                    0,
+                    &Credentials,
+                    &target(false),
+                    declared,
+                    None,
+                    stored.as_ref(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        // Settings as stored: nothing is sent, not even the comparison of
+        // the token, which would need the token.
+        let step = plan(Some(live(declared.body.clone()))).await;
+        assert_eq!(step.action, Action::Unchanged);
+        assert!(step.work.is_none());
+
+        // The runtime takes the token on every write, so other settings
+        // cannot be written without it.
+        let renamed = with_field(&declared.body, "displayName", json!("Old tracker"));
+        let step = plan(Some(live(renamed))).await;
+        assert_eq!(step.action, Action::Conflict);
+        assert!(step.work.is_none());
+        let message = step.message.expect("the conflict says why");
+        assert!(message.contains("`displayName` differs"), "{message}");
+        assert!(message.contains("needs `tokenFrom`"), "{message}");
+
+        // Nor can it be created: the plan says so before anything is written.
+        let step = plan(None).await;
+        assert_eq!(step.action, Action::Conflict);
+        assert!(step.work.is_none());
+        let message = step.message.expect("the conflict says why");
+        assert!(message.contains("does not exist"), "{message}");
+        assert!(message.contains("declare `tokenFrom`"), "{message}");
+    }
+
+    fn with_field(entry: &Value, field: &str, value: Value) -> Value {
+        let mut entry = entry.clone();
+        entry[field] = value;
+        entry
+    }
+
     #[test]
     fn a_step_reads_as_one_line() {
         let mut step = Step::new("universe research", "mcpServers", "tracker", Action::Update);
