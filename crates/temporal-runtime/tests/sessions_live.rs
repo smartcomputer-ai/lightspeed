@@ -2383,14 +2383,17 @@ async fn run_provider_rejection_live_client(
         })
         .await?
         .events;
-    let (kind, message) = events
+    let (kind, message, attributed) = events
         .iter()
         .find_map(|event| match &event.kind {
             api::SessionEventKindView::RunFailed {
                 run_id,
                 kind,
                 message,
-            } if run_id.as_str() == run.id.as_str() => Some((*kind, message.clone())),
+                entry_ids,
+            } if run_id.as_str() == run.id.as_str() => {
+                Some((*kind, message.clone(), entry_ids.clone()))
+            }
             _ => None,
         })
         .expect("runFailed event");
@@ -2420,6 +2423,17 @@ async fn run_provider_rejection_live_client(
         .map(|entry| entry.id.clone())
         .collect();
     assert!(input.len() >= 2, "the image and the text: {input:?}");
+    // Attribution is best effort: the provider's message may cite no position.
+    // What it does name is this run's input, the only entries the request had
+    // besides instructions, and the run read back says the same as the event.
+    assert!(
+        attributed.iter().all(|entry_id| input.contains(entry_id)),
+        "{attributed:?} are among {input:?}: {message}"
+    );
+    assert_eq!(
+        run.failure.as_ref().map(|failure| &failure.entry_ids),
+        Some(&attributed)
+    );
     let withdrawn = events
         .iter()
         .find(|event| {

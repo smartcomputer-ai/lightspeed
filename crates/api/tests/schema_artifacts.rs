@@ -144,13 +144,18 @@ fn serialized_fixtures_validate_against_exported_schemas() {
         usage: None,
         pending_interactions: Vec::new(),
         failure: Some(RunFailureView {
-            kind: RunFailureKindView::ModelFailure,
+            kind: RunFailureKindView::RequestRejected,
             message: "the provider refused".to_owned(),
             message_truncated: true,
+            entry_ids: vec!["item_12".to_owned(), "item_15".to_owned()],
         }),
     };
     let value = serde_json::to_value(RunStartResponse { run: summary }).expect("serialize");
     assert_validates(&bundle, "RunStartResponse", &value);
+    assert_eq!(
+        value["run"]["failure"]["entryIds"],
+        json!(["item_12", "item_15"])
+    );
     assert_validates(&bundle, "RunView", &serde_json::to_value(&run).unwrap());
 
     let params = SessionEventsReadParams {
@@ -182,6 +187,39 @@ fn serialized_fixtures_validate_against_exported_schemas() {
     let value = serde_json::to_value(&backward).expect("backward request");
     assert_validates(&bundle, "SessionEventsReadParams", &value);
     assert_eq!(value["direction"], "backward");
+}
+
+/// A failure about no entry in particular keeps the shape it had before
+/// failures named entries, and a reader of that shape sees none named.
+#[test]
+fn a_run_failure_that_names_no_entries_omits_them_on_the_wire() {
+    let bundle = api::export_schemas().schema_bundle;
+    let earlier = json!({ "kind": "requestRejected", "message": "the provider refused" });
+    assert_validates(&bundle, "RunFailureView", &earlier);
+    let failure: RunFailureView = serde_json::from_value(earlier.clone()).expect("earlier shape");
+    assert!(failure.entry_ids.is_empty());
+    assert_eq!(serde_json::to_value(&failure).expect("serialize"), earlier);
+
+    for event in [
+        json!({
+            "type": "runFailed",
+            "runId": "run_1",
+            "kind": "requestRejected",
+            "message": "the provider refused",
+        }),
+        json!({
+            "type": "runFailed",
+            "runId": "run_1",
+            "kind": "requestRejected",
+            "message": "the provider refused",
+            "entryIds": ["item_12"],
+        }),
+    ] {
+        assert_validates(&bundle, "SessionEventKindView", &event);
+        let kind: api::SessionEventKindView =
+            serde_json::from_value(event.clone()).expect("event decodes");
+        assert_eq!(serde_json::to_value(&kind).expect("serialize"), event);
+    }
 }
 
 /// The API has one casing rule, so a closed value never holds an underscore.

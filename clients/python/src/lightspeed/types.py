@@ -2868,9 +2868,18 @@ Why a run failed, as the harness classified it.
 class RunFailureView(TypedDict):
     """
     Why a run failed. `kind` is the harness's classification; `message` is free text
-    for display, and the provider's own message for `requestRejected`.
+    for display, and for `requestRejected` the rejection word for word: the
+    provider's own message, or Lightspeed's when it refused to send what the run
+    brought.
     """
 
+    entryIds: NotRequired[list[str]]
+    """
+    Context entries the rejection is about, when the provider or Lightspeed
+    could tell. They may no longer be in the active context: input the
+    rejected request carried for the first time is withdrawn. Omitted when
+    none could be attributed, and for every kind but `requestRejected`.
+    """
     kind: RunFailureKindView
     message: str
     messageTruncated: NotRequired[bool]
@@ -3323,10 +3332,19 @@ class SessionEventKindViewRunCompleted(TypedDict):
 class SessionEventKindViewRunFailed(TypedDict):
     """
     The run ended in failure. `kind` is the harness's classification;
-    `message` is free text for display, and the provider's own message for
-    `requestRejected`.
+    `message` is free text for display, and for `requestRejected` the
+    rejection word for word: the provider's own message, or Lightspeed's when
+    it refused to send what the run brought.
     """
 
+    entryIds: NotRequired[list[str]]
+    """
+    Context entries the rejection is about, when the provider or
+    Lightspeed could tell. They may no longer be in the active context:
+    input the rejected request carried for the first time is withdrawn.
+    Omitted when none could be attributed, and for every kind but
+    `requestRejected`.
+    """
     kind: RunFailureKindView
     message: str
     runId: str

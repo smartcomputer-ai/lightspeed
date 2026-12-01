@@ -1181,6 +1181,7 @@ impl ChatSessionDriver {
                 run_id,
                 kind,
                 message,
+                ..
             } => {
                 self.observed_failures.insert(run_id.clone());
                 events.push(ChatEvent::RunChanged(self.run_view_from_status(
@@ -3885,6 +3886,7 @@ mod tests {
                 run_id: run_id.into(),
                 kind: api::RunFailureKindView::RequestRejected,
                 message: "images are not supported".into(),
+                entry_ids: Vec::new(),
             })
         };
         let notices = |events: &[ChatEvent]| -> Vec<String> {

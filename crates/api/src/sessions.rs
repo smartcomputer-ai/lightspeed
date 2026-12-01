@@ -1681,12 +1681,20 @@ pub enum SessionEventKindView {
         output: Option<crate::ContentRefView>,
     },
     /// The run ended in failure. `kind` is the harness's classification;
-    /// `message` is free text for display, and the provider's own message for
-    /// `requestRejected`.
+    /// `message` is free text for display, and for `requestRejected` the
+    /// rejection word for word: the provider's own message, or Lightspeed's when
+    /// it refused to send what the run brought.
     RunFailed {
         run_id: RunId,
         kind: RunFailureKindView,
         message: String,
+        /// Context entries the rejection is about, when the provider or
+        /// Lightspeed could tell. They may no longer be in the active context:
+        /// input the rejected request carried for the first time is withdrawn.
+        /// Omitted when none could be attributed, and for every kind but
+        /// `requestRejected`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        entry_ids: Vec<String>,
     },
     RunCancelled {
         run_id: RunId,
@@ -1885,7 +1893,8 @@ pub enum PromiseSourceKind {
 pub enum TurnGenerationStatus {
     Succeeded,
     Failed,
-    /// The provider rejected the request instead of serving it.
+    /// The request was rejected instead of served, by the provider or by
+    /// Lightspeed before any provider call.
     Rejected,
     Cancelled,
 }
@@ -1896,8 +1905,9 @@ pub enum TurnGenerationStatus {
 pub enum ContextRemovalReason {
     /// A compaction the provider ran replaced them.
     ProviderCompacted,
-    /// The provider rejected the request that first carried them, so they were
-    /// never delivered and were withdrawn. These are entries of user input: a
+    /// The request that first carried them was rejected, by the provider or by
+    /// Lightspeed before any provider call, so they were never delivered and
+    /// were withdrawn. These are entries of user input: a
     /// run's own input or a steering message, as each entry's `source` said when
     /// it was applied. The event's `joins` name the run and the rejected turn,
     /// and the run ends right after, normally as failed with `requestRejected`.
@@ -1939,9 +1949,12 @@ pub enum RunFailureKindView {
     /// the provider cancelled unasked. A run someone cancelled has status `cancelled`
     /// and no failure.
     ModelFailure,
-    /// The provider rejected the request as invalid or larger than the model
-    /// accepts. `message` is the provider's own text, unchanged; resending the
-    /// same context fails the same way.
+    /// The request was rejected as invalid or larger than the model accepts.
+    /// `message` is the rejection word for word: the provider's own text, or
+    /// Lightspeed's when it refused to send what the run brought, as when a
+    /// text-only model is sent an image. The failure's `entryIds` name the
+    /// context entries it is about, when that could be told. Resending the same
+    /// context fails the same way.
     RequestRejected,
     /// The provider cut the response off at its output cap. Raising
     /// `maxOutputTokens` or lowering `reasoningEffort` can help; the partial text

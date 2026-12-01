@@ -363,6 +363,7 @@ impl<'a> CoreAgentProjector<'a> {
                 None => message,
             },
             message_truncated,
+            entry_ids: run_failure_entry_ids(failure),
         }
     }
 
@@ -991,6 +992,7 @@ impl<'a> CoreAgentProjector<'a> {
                     run_id: api_run_id(*run_id),
                     kind: run_failure_kind_to_api(failure.kind.clone()),
                     message: self.run_failure_message(failure).await,
+                    entry_ids: run_failure_entry_ids(failure),
                 }),
                 RunEvent::Cancelled { run_id } | RunEvent::ForceCancelled { run_id } => {
                     Ok(SessionEventKindView::RunCancelled {
@@ -1748,6 +1750,11 @@ fn openai_annotated_span(text: &str, annotation: &Value) -> Option<String> {
 /// Every failure the harness records carries a message. This is for a message that
 /// cannot be read back; the kind is on the event already.
 const UNREADABLE_RUN_FAILURE_MESSAGE: &str = "the run failed and its message could not be read";
+
+/// The entries a failure is about, under the ids the context shows them by.
+fn run_failure_entry_ids(failure: &RunFailure) -> Vec<String> {
+    failure.entry_ids.iter().copied().map(api_item_id).collect()
+}
 
 fn run_failure_kind_to_api(kind: RunFailureKind) -> RunFailureKindView {
     match kind {
@@ -4865,9 +4872,100 @@ mod tests {
                     run_id: api_run_id(harness::RunId::new(1)),
                     kind: view,
                     message: message.to_owned(),
+                    entry_ids: Vec::new(),
                 }
             );
+            assert!(
+                serde_json::to_value(&projected)
+                    .expect("event serializes")
+                    .get("entryIds")
+                    .is_none(),
+                "a failure about no entry omits the field"
+            );
         }
+    }
+
+    /// A rejected run's failure names the entries it is about, under the ids
+    /// the context shows them by, wherever the failure appears: the `runFailed`
+    /// event, the run read in full and the run's summary.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_rejected_run_names_the_entries_its_rejection_is_about() {
+        let blobs = InMemoryBlobStore::new();
+        let message = "messages.3.content.1.image.source.base64: image exceeds 5 MB maximum";
+        let failure = RunFailure {
+            kind: RunFailureKind::RequestRejected,
+            message_ref: Some(blobs.insert_text(message).await),
+            entry_ids: vec![ContextEntryId::new(12), ContextEntryId::new(15)],
+        };
+        let entry_ids = vec!["item_12".to_owned(), "item_15".to_owned()];
+        let projector = CoreAgentProjector::new(&blobs);
+
+        let event = projector
+            .project_event_kind(&CoreAgentEvent::Run(RunEvent::Failed {
+                run_id: RunId::new(4),
+                failure: failure.clone(),
+            }))
+            .await
+            .expect("project run failure");
+        assert_eq!(
+            event,
+            SessionEventKindView::RunFailed {
+                run_id: api_run_id(RunId::new(4)),
+                kind: RunFailureKindView::RequestRejected,
+                message: message.to_owned(),
+                entry_ids: entry_ids.clone(),
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(&event).expect("event serializes"),
+            serde_json::json!({
+                "type": "runFailed",
+                "runId": "run_4",
+                "kind": "requestRejected",
+                "message": message,
+                "entryIds": ["item_12", "item_15"],
+            })
+        );
+
+        let source = RunSource::Input { input: Vec::new() };
+        let run = projector
+            .project_run_with_metadata(ProjectRun {
+                state: &CoreAgentState::new(),
+                entries: &[],
+                run_id: RunId::new(4),
+                status: ApiRunStatus::Failed,
+                output: None,
+                source: &source,
+                started_at_ms: None,
+                finished_at_ms: Some(1),
+                usage: None,
+                failure: Some(&failure),
+                earlier_events_omitted: false,
+            })
+            .await
+            .expect("project run");
+        let read = run.failure.expect("failure");
+        assert_eq!(read.kind, RunFailureKindView::RequestRejected);
+        assert_eq!(read.entry_ids, entry_ids);
+        assert_eq!(
+            serde_json::to_value(&read).expect("failure serializes"),
+            serde_json::json!({
+                "kind": "requestRejected",
+                "message": message,
+                "entryIds": ["item_12", "item_15"],
+            })
+        );
+
+        let record = harness::RunRecord {
+            failure: Some(failure),
+            ..terminal_run_record(RunId::new(4))
+        };
+        let summary = projector
+            .project_run_summary(&CoreAgentState::new(), Some(&record), RunId::new(4))
+            .await
+            .expect("summary")
+            .expect("found in the pruned record");
+        assert_eq!(summary.failure.expect("failure").entry_ids, entry_ids);
     }
 
     #[tokio::test(flavor = "current_thread")]

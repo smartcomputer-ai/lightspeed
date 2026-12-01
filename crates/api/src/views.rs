@@ -106,7 +106,9 @@ pub struct RunSummaryView {
 }
 
 /// Why a run failed. `kind` is the harness's classification; `message` is free text
-/// for display, and the provider's own message for `requestRejected`.
+/// for display, and for `requestRejected` the rejection word for word: the
+/// provider's own message, or Lightspeed's when it refused to send what the run
+/// brought.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RunFailureView {
@@ -114,6 +116,12 @@ pub struct RunFailureView {
     pub message: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub message_truncated: bool,
+    /// Context entries the rejection is about, when the provider or Lightspeed
+    /// could tell. They may no longer be in the active context: input the
+    /// rejected request carried for the first time is withdrawn. Omitted when
+    /// none could be attributed, and for every kind but `requestRejected`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entry_ids: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
