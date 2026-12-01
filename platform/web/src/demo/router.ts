@@ -35,6 +35,16 @@ export function createDemoRouter(store: DemoStore): Hono {
     const page: AuditPage = { events, nextCursor: rows.length > limit ? events.at(-1)!.id : null };
     return c.json(page);
   });
+  // People an organization admin can add: everyone not yet a member, by name.
+  app.get("/api/ui/organizations/:organizationId/member-candidates", (c) => {
+    const members = store.organizationMemberships.get(c.req.param("organizationId"));
+    if (!members) return c.json({ error: "Organization not found" }, 404);
+    const users = [...store.users.values()]
+      .filter((user) => !user.banned && !members.has(user.id))
+      .map((user) => ({ id: user.id, name: user.name, email: user.email }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    return c.json({ users });
+  });
   app.get("/api/ui/admin/universes/:id/deleted-sessions", (c) => {
     if (!demoDeploymentAllows(store, "purgeSessions")) return c.json({ error: "deployment permission required: purgeSessions" }, 403);
     const prefix = `${c.req.param("id")}:`;

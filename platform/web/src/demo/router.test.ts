@@ -59,6 +59,19 @@ const universeReads = [
 ];
 
 describe("demo router", () => {
+  it("offers organization admins everyone who is not yet a member", async () => {
+    const { store, call } = await boot();
+    const members = store.organizationMemberships.get("demo-organization")!;
+    const [outside, banned] = [...store.users.values()].filter((user) => user.id !== store.currentUser.id);
+    members.delete(outside!.id);
+    members.delete(banned!.id);
+    banned!.banned = true;
+    const { status, json } = await call("GET", "/api/ui/organizations/demo-organization/member-candidates");
+    expect(status).toBe(200);
+    expect(json).toEqual({ users: [{ id: outside!.id, name: outside!.name, email: outside!.email }] });
+    expect((await call("GET", "/api/ui/organizations/missing/member-candidates")).status).toBe(404);
+  });
+
   it("paginates audit events by time and id while new events arrive", async () => {
     const { store, call } = await boot();
     const id = (n: number) => `00000000-0000-4000-8000-${n.toString().padStart(12, "0")}`;
