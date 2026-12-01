@@ -32,9 +32,9 @@ use crate::{
     params::{openai_completions_params, validate_openai_reasoning_effort},
     provider_keys::{ModelProviderResolver, NoStoredModelProviders, resolve_model_provider},
     result::{
-        LlmGenerationExecution, RequestPositions, debug_dump_request, fail_on_invalid_response,
-        log_input_rejection, log_request_rejection, partial_output_entries, store_debug_dumps,
-        truncation_failure_text,
+        LlmGenerationExecution, PositionForm, RequestPositions, cited_positions,
+        debug_dump_request, entries_at_positions, fail_on_invalid_response, log_input_rejection,
+        log_request_rejection, partial_output_entries, store_debug_dumps, truncation_failure_text,
     },
 };
 
@@ -70,6 +70,33 @@ impl CompletionDialect {
             "deepseek" => Self::DeepSeek,
             "openrouter" => Self::OpenRouter,
             _ => Self::Compatible,
+        }
+    }
+
+    /// How a rejection on this route writes an index into the `messages` array
+    /// this adapter sent, or nothing when a position it cites may count some
+    /// other array.
+    ///
+    /// OpenAI cites its own request three ways: `messages[3].content`,
+    /// `messages.[3].role` and, from schema validation, `messages.3.content`.
+    /// DeepSeek and other compatible servers answer in the wire's bracketed
+    /// forms, as in `Failed to deserialize the JSON body into the target type:
+    /// messages[0]: unknown variant`. A dotted path from them is not read: it is
+    /// how Anthropic writes a position, and behind a compatible endpoint it may
+    /// be an upstream's, counted in a request the endpoint rewrote. OpenRouter
+    /// always relays an upstream it translated the request for, so nothing it
+    /// cites is attributed.
+    fn rejection_position_forms(self) -> &'static [PositionForm] {
+        match self {
+            Self::OpenAi => &[
+                PositionForm::Bracketed,
+                PositionForm::DottedBracket,
+                PositionForm::Dotted,
+            ],
+            Self::DeepSeek | Self::Compatible => {
+                &[PositionForm::Bracketed, PositionForm::DottedBracket]
+            }
+            Self::OpenRouter => &[],
         }
     }
 
@@ -170,8 +197,13 @@ impl OpenAiCompletionsLlmAdapter {
         }
     }
 
-    /// Enable or disable storing raw provider request/response dumps.
-    async fn log_rejection(&self, request: &LlmGenerationRequest, message: &str) {
+    /// The context entries at the `messages` position a rejection cites, logged
+    /// beside where every entry was lowered. Empty when it cites none.
+    async fn rejected_entries(
+        &self,
+        request: &LlmGenerationRequest,
+        rejection: &llm_clients::ProviderHttpError,
+    ) -> Vec<harness::ContextEntryId> {
         let model = &request.request.model;
         let dialect = CompletionDialect::for_provider(&model.provider_id);
         match materialize_messages_tracked(
@@ -182,11 +214,22 @@ impl OpenAiCompletionsLlmAdapter {
         )
         .await
         {
-            Ok((_, positions)) => log_request_rejection(request, "messages", &positions, message),
-            Err(error) => tracing::warn!(%error, "could not map a rejected Completions request"),
+            Ok((_, positions)) => {
+                let cited = entries_at_positions(
+                    &positions,
+                    &rejected_message_positions(dialect, rejection),
+                );
+                log_request_rejection(request, "messages", &positions, &cited, &rejection.message);
+                cited
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not map a rejected Completions request");
+                Vec::new()
+            }
         }
     }
 
+    /// Enable or disable storing raw provider request/response dumps.
     pub fn with_debug_dumps(mut self, enabled: bool) -> Self {
         self.debug_dumps = enabled;
         self
@@ -293,10 +336,14 @@ impl LlmGenerationAdapter for OpenAiCompletionsLlmAdapter {
         let response = match response {
             Ok(response) => response,
             Err(error) => {
-                if let Some(rejection) = error.request_rejection() {
-                    self.log_rejection(&request, &rejection.message).await;
-                }
-                return Err(error.into());
+                let rejected_entry_ids = match error.request_rejection() {
+                    Some(rejection) => self.rejected_entries(&request, rejection).await,
+                    None => Vec::new(),
+                };
+                return Err(LlmAdapterError::Provider {
+                    source: Box::new(error),
+                    rejected_entry_ids,
+                });
             }
         };
         reject_failure_finish(&response)?;
@@ -498,6 +545,30 @@ fn compaction_instruction(target_tokens: Option<u32>) -> String {
     match target_tokens {
         Some(tokens) => format!("{COMPACTION_INSTRUCTION} Keep the summary under {tokens} tokens."),
         None => COMPACTION_INSTRUCTION.to_owned(),
+    }
+}
+
+/// The `messages` indexes a Chat Completions rejection cites, in the forms the
+/// route's [dialect](CompletionDialect::rejection_position_forms) writes. The
+/// error's `param` decides when it names a message, as OpenAI's
+/// `messages.[3].role` does; the message text is read when it does not. The
+/// index counts the instruction message this adapter puts first.
+fn rejected_message_positions(
+    dialect: CompletionDialect,
+    rejection: &llm_clients::ProviderHttpError,
+) -> Vec<usize> {
+    let forms = dialect.rejection_position_forms();
+    let param = rejection
+        .raw_json
+        .as_ref()
+        .and_then(|body| body.pointer("/error/param"))
+        .and_then(Value::as_str)
+        .map(|param| cited_positions(param, "messages", forms))
+        .unwrap_or_default();
+    if param.is_empty() {
+        cited_positions(&rejection.message, "messages", forms)
+    } else {
+        param
     }
 }
 
@@ -1296,6 +1367,7 @@ pub async fn result_from_response(
         turn_id: request.turn_id,
         status,
         failure_ref,
+        rejected_entry_ids: Vec::new(),
         context_entries,
         facts: LlmGenerationFacts {
             duration_ms: None,
@@ -2885,7 +2957,7 @@ mod tests {
                 headers: HeaderSnapshot::default(),
             };
             let error = reject_failure_finish(&response).expect_err("failure finish");
-            let LlmAdapterError::Provider { source } = error else {
+            let LlmAdapterError::Provider { source, .. } = error else {
                 panic!("failure finish must become a provider error");
             };
             assert!(source.retryable());
@@ -3643,5 +3715,140 @@ mod tests {
             positions,
             [(1, 0), (2, 1), (3, 2)].map(|(id, index)| (ContextEntryId::new(id), index))
         );
+    }
+
+    fn completions_rejection(message: &str, param: Value) -> llm_clients::ProviderHttpError {
+        crate::result::request_rejection_for_tests(
+            message,
+            Some(json!({
+                "error": {
+                    "message": message,
+                    "type": "invalid_request_error",
+                    "param": param,
+                    "code": null,
+                }
+            })),
+        )
+    }
+
+    const DESERIALIZE_REJECTION: &str = "Failed to deserialize the JSON body into the target \
+        type: messages[1]: unknown variant `image_url`, expected `text` at line 1 column 250";
+
+    #[test]
+    fn an_openai_rejection_cites_the_message_its_param_or_message_names() {
+        for (message, param, expected) in [
+            (
+                "Invalid 'messages[3].content[1].image_url.url'. Expected a valid URL, but got \
+                 a value with an invalid format.",
+                json!("messages[3].content[1].image_url.url"),
+                3,
+            ),
+            (
+                "Invalid parameter: messages with role 'tool' must be a response to a \
+                 preceeding message with 'tool_calls'.",
+                json!("messages.[4].role"),
+                4,
+            ),
+            (
+                "None is not of type 'string' - 'messages.2.content'",
+                Value::Null,
+                2,
+            ),
+            (
+                "'$.messages[1].content' is invalid. Please check the API reference: \
+                 https://platform.openai.com/docs/api-reference.",
+                Value::Null,
+                1,
+            ),
+        ] {
+            assert_eq!(
+                rejected_message_positions(
+                    CompletionDialect::OpenAi,
+                    &completions_rejection(message, param)
+                ),
+                [expected],
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_compatible_rejection_is_read_in_the_wire_forms_only() {
+        for dialect in [CompletionDialect::DeepSeek, CompletionDialect::Compatible] {
+            assert_eq!(
+                rejected_message_positions(
+                    dialect,
+                    &completions_rejection(DESERIALIZE_REJECTION, Value::Null)
+                ),
+                [1],
+                "{dialect:?}"
+            );
+            // An upstream's dotted path, relayed: it may count another request.
+            let relayed = "litellm.BadRequestError: AnthropicException - \
+                           messages.1.content.0.image.source.base64: image exceeds 5 MB maximum";
+            assert!(
+                rejected_message_positions(dialect, &completions_rejection(relayed, Value::Null))
+                    .is_empty(),
+                "{dialect:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nothing_a_relaying_route_cites_is_attributed() {
+        for message in [
+            DESERIALIZE_REJECTION,
+            "Invalid 'messages[3].content[1].image_url.url'.",
+            "messages.1.content.0.image.source.base64: image exceeds 5 MB maximum",
+        ] {
+            assert!(
+                rejected_message_positions(
+                    CompletionDialect::OpenRouter,
+                    &completions_rejection(message, json!("messages[3]"))
+                )
+                .is_empty(),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rejection_that_names_no_message_cites_none() {
+        for (message, param) in [
+            (
+                "Invalid value: 'ultra'. Supported values are: 'low', 'medium', and 'high'.",
+                json!("reasoning_effort"),
+            ),
+            (
+                "You uploaded an unsupported image. Please make sure your image is valid.",
+                Value::Null,
+            ),
+            (
+                "Invalid parameter: messages with role 'tool' must be a response to a \
+                 preceeding message with 'tool_calls'.",
+                json!("messages"),
+            ),
+            (
+                "Missing required parameter: 'tools[0].function'.",
+                json!("tools[0].function"),
+            ),
+            ("[] is too short - 'messages'", json!("messages")),
+        ] {
+            for dialect in [
+                CompletionDialect::OpenAi,
+                CompletionDialect::DeepSeek,
+                CompletionDialect::OpenRouter,
+                CompletionDialect::Compatible,
+            ] {
+                assert!(
+                    rejected_message_positions(
+                        dialect,
+                        &completions_rejection(message, param.clone())
+                    )
+                    .is_empty(),
+                    "{dialect:?}: {message}"
+                );
+            }
+        }
     }
 }

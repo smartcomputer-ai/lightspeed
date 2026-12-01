@@ -2803,6 +2803,7 @@ mod tests {
                     turn_id: generation.turn_id,
                     status: LlmGenerationStatus::Succeeded,
                     failure_ref: None,
+                    rejected_entry_ids: Vec::new(),
                     context_entries: Vec::new(),
                     facts: LlmGenerationFacts {
                         duration_ms: None,

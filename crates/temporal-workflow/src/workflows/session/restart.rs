@@ -478,6 +478,7 @@ mod tests {
             turn_id: request.turn_id,
             status: LlmGenerationStatus::Succeeded,
             failure_ref: None,
+            rejected_entry_ids: Vec::new(),
             context_entries,
             facts: LlmGenerationFacts {
                 duration_ms: None,

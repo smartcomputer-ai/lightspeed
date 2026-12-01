@@ -186,18 +186,25 @@ impl LlmRuntime {
 /// the request itself becomes `Rejected` with the provider's message unchanged,
 /// and so does run input an adapter knows its route cannot carry, with the
 /// adapter's message unchanged; every other adapter error stays terminal.
+///
+/// A rejection keeps the context entries the adapter attributed it to: those it
+/// refused to send, or those at the request position the provider cited. A
+/// request refused for its size is about no entry in particular and keeps none.
 fn io_error_from_adapter_error(error: LlmAdapterError) -> CoreAgentIoError {
     match &error {
         LlmAdapterError::ContextLimit { message } => CoreAgentIoError::ContextLimit {
             message: message.clone(),
         },
-        LlmAdapterError::InputRejected { message, .. } => CoreAgentIoError::Rejected {
+        LlmAdapterError::InputRejected { entry_ids, message } => CoreAgentIoError::Rejected {
             message: message.clone(),
+            entry_ids: entry_ids.clone(),
         },
-        LlmAdapterError::Provider { source } if source.retryable() => CoreAgentIoError::Retryable {
-            retry_after: source.retry_after(),
-            message: error.to_string(),
-        },
+        LlmAdapterError::Provider { source, .. } if source.retryable() => {
+            CoreAgentIoError::Retryable {
+                retry_after: source.retry_after(),
+                message: error.to_string(),
+            }
+        }
         LlmAdapterError::BlobStore {
             transient: true, ..
         }
@@ -210,7 +217,10 @@ fn io_error_from_adapter_error(error: LlmAdapterError) -> CoreAgentIoError {
             retry_after: None,
             message: error.to_string(),
         },
-        LlmAdapterError::Provider { source } => match source.request_rejection() {
+        LlmAdapterError::Provider {
+            source,
+            rejected_entry_ids,
+        } => match source.request_rejection() {
             Some(rejection)
                 if rejection.kind == llm_clients::ProviderFailureKind::ContextLength =>
             {
@@ -220,6 +230,7 @@ fn io_error_from_adapter_error(error: LlmAdapterError) -> CoreAgentIoError {
             }
             Some(rejection) => CoreAgentIoError::Rejected {
                 message: rejection.message.clone(),
+                entry_ids: rejected_entry_ids.clone(),
             },
             None => CoreAgentIoError::Failed {
                 message: error.to_string(),
@@ -264,6 +275,8 @@ mod tests {
 
     struct FailingAdapter {
         error: llm_clients::LlmApiError,
+        /// The entries the adapter attributes a rejection to.
+        rejected_entry_ids: Vec<harness::ContextEntryId>,
     }
 
     #[async_trait]
@@ -275,14 +288,25 @@ mod tests {
         ) -> LlmAdapterResult<LlmGenerationExecution> {
             Err(LlmAdapterError::Provider {
                 source: Box::new(self.error.clone()),
+                rejected_entry_ids: self.rejected_entry_ids.clone(),
             })
         }
     }
 
     async fn failing_generate(error: llm_clients::LlmApiError) -> CoreAgentIoError {
+        failing_generate_about(error, &[]).await
+    }
+
+    async fn failing_generate_about(
+        error: llm_clients::LlmApiError,
+        rejected_entry_ids: &[u64],
+    ) -> CoreAgentIoError {
         let registry = LlmAdapterRegistry::new().with_generation_adapter(
             ProviderApiKind::OpenAiResponses,
-            Arc::new(FailingAdapter { error }),
+            Arc::new(FailingAdapter {
+                error,
+                rejected_entry_ids: entry_ids(rejected_entry_ids),
+            }),
         );
         let runtime = LlmRuntime::new(registry);
         CoreAgentLlm::generate(&runtime, request())
@@ -298,16 +322,24 @@ mod tests {
         assert!(error.to_string().contains("boom"));
     }
 
+    fn entry_ids(ids: &[u64]) -> Vec<harness::ContextEntryId> {
+        ids.iter()
+            .copied()
+            .map(harness::ContextEntryId::new)
+            .collect()
+    }
+
     #[test]
-    fn refused_run_input_is_a_rejection_with_the_adapter_message_unchanged() {
+    fn refused_run_input_is_a_rejection_with_the_adapter_message_and_entries_unchanged() {
         let message = "text-model accepts text only, so the attached image/png was not sent";
         assert_eq!(
             io_error_from_adapter_error(LlmAdapterError::InputRejected {
-                entry_ids: vec![harness::ContextEntryId::new(7)],
+                entry_ids: entry_ids(&[7, 9]),
                 message: message.to_owned(),
             }),
             CoreAgentIoError::Rejected {
-                message: message.to_owned()
+                message: message.to_owned(),
+                entry_ids: entry_ids(&[7, 9]),
             }
         );
     }
@@ -402,21 +434,46 @@ mod tests {
         assert_eq!(
             error,
             CoreAgentIoError::Rejected {
-                message: message.to_owned()
+                message: message.to_owned(),
+                entry_ids: Vec::new(),
             }
         );
 
         let context = "prompt is too long: 250000 tokens > 200000 maximum";
-        let error = failing_generate(http_error(
-            400,
-            llm_clients::ProviderFailureKind::ContextLength,
-            context,
-        ))
+        let error = failing_generate_about(
+            http_error(
+                400,
+                llm_clients::ProviderFailureKind::ContextLength,
+                context,
+            ),
+            &[4],
+        )
         .await;
         assert_eq!(
             error,
             CoreAgentIoError::ContextLimit {
                 message: context.to_owned()
+            }
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_provider_rejection_keeps_the_entries_its_adapter_attributed() {
+        let message = "messages.3.content.1.image.source.base64: image exceeds 2000 pixels";
+        let error = failing_generate_about(
+            http_error(
+                400,
+                llm_clients::ProviderFailureKind::InvalidRequest,
+                message,
+            ),
+            &[11, 12],
+        )
+        .await;
+        assert_eq!(
+            error,
+            CoreAgentIoError::Rejected {
+                message: message.to_owned(),
+                entry_ids: entry_ids(&[11, 12]),
             }
         );
     }

@@ -214,8 +214,9 @@ impl ContextSnapshot {
 #[serde(rename_all = "snake_case")]
 pub enum ContextRemovalReason {
     ProviderCompacted,
-    /// The provider rejected the request that first carried these entries of user
-    /// input, so no model ever took them and their run withdrew them before it ended.
+    /// The request that first carried these entries of user input was rejected, by
+    /// the provider or by the runtime before any provider call, so no model ever
+    /// took them and their run withdrew them before it ended.
     InputRejected,
 }
 

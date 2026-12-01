@@ -286,6 +286,7 @@ fn generation(request: &LlmGenerationRequest, facts: LlmGenerationFacts) -> LlmG
         turn_id: request.turn_id,
         status: LlmGenerationStatus::Succeeded,
         failure_ref: None,
+        rejected_entry_ids: Vec::new(),
         context_entries: Vec::new(),
         facts,
     }

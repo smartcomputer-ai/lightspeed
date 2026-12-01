@@ -53,6 +53,7 @@ pub(super) async fn call_llm_generate(
                     turn_id,
                     status: harness::LlmGenerationStatus::Failed,
                     failure_ref: Some(failure_ref),
+                    rejected_entry_ids: Vec::new(),
                     context_entries: Vec::new(),
                     facts: harness::LlmGenerationFacts {
                         duration_ms: None,

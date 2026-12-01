@@ -223,6 +223,218 @@ async fn anthropic_overflow_rejection_makes_rolling_compaction_split_its_chunk()
     assert_eq!(result.context_entries.len(), 1);
 }
 
+fn entry_of_kind(id: u64, kind: ContextEntryKind, content_ref: BlobRef) -> ContextEntry {
+    ContextEntry {
+        kind,
+        ..user_entry(id, content_ref)
+    }
+}
+
+/// Instructions, two user entries, an assistant reply and a follow-up, as
+/// entries 1 to 5. Each adapter lowers them to different request positions.
+async fn conversation(blobs: &InMemoryBlobStore) -> Vec<ContextEntry> {
+    let text = blobs.insert_text("hello").await;
+    let user = ContextEntryKind::Message {
+        role: ContextMessageRole::User,
+    };
+    let assistant = ContextEntryKind::Message {
+        role: ContextMessageRole::Assistant,
+    };
+    vec![
+        entry_of_kind(1, ContextEntryKind::Instructions, text.clone()),
+        entry_of_kind(2, user.clone(), text.clone()),
+        entry_of_kind(3, user.clone(), text.clone()),
+        entry_of_kind(4, assistant, text.clone()),
+        entry_of_kind(5, user, text),
+    ]
+}
+
+/// What the runtime hands the harness when the provider answers `body` with a
+/// `400` to a request carrying [`conversation`].
+async fn rejection_of_conversation(
+    api_kind: ProviderApiKind,
+    adapter: impl FnOnce(String, Arc<InMemoryBlobStore>) -> Arc<dyn LlmGenerationAdapter>,
+    body: Value,
+) -> CoreAgentIoError {
+    let blobs = Arc::new(InMemoryBlobStore::new());
+    let entries = conversation(&blobs).await;
+    let base_url = scripted_server(vec![(400, body)]).await;
+    let runtime = LlmRuntime::new(
+        LlmAdapterRegistry::new()
+            .with_generation_adapter(api_kind.clone(), adapter(base_url, blobs.clone())),
+    );
+    runtime
+        .generate(generation_request(api_kind, entries))
+        .await
+        .expect_err("the rejection is an error")
+}
+
+fn rejected_about(message: &str, entry_ids: &[u64]) -> CoreAgentIoError {
+    CoreAgentIoError::Rejected {
+        message: message.to_owned(),
+        entry_ids: entry_ids.iter().copied().map(ContextEntryId::new).collect(),
+    }
+}
+
+fn anthropic_generation(
+    base_url: String,
+    blobs: Arc<InMemoryBlobStore>,
+) -> Arc<dyn LlmGenerationAdapter> {
+    Arc::new(anthropic_adapter(base_url, blobs))
+}
+
+fn responses_generation(
+    base_url: String,
+    blobs: Arc<InMemoryBlobStore>,
+) -> Arc<dyn LlmGenerationAdapter> {
+    let mut config = oai::Config::new("test-key");
+    config.base_url = base_url;
+    Arc::new(OpenAiResponsesLlmAdapter::new(
+        Arc::new(oai::Client::new(config).expect("client")),
+        blobs,
+    ))
+}
+
+fn completions_generation(
+    base_url: String,
+    blobs: Arc<InMemoryBlobStore>,
+) -> Arc<dyn LlmGenerationAdapter> {
+    let mut config = oai_c::Config::new("test-key");
+    config.base_url = base_url;
+    Arc::new(OpenAiCompletionsLlmAdapter::new(
+        Arc::new(oai_c::Client::new(config).expect("client")),
+        blobs,
+    ))
+}
+
+fn anthropic_rejection_body(message: &str) -> Value {
+    json!({
+        "type": "error",
+        "error": { "type": "invalid_request_error", "message": message },
+        "request_id": "req_test",
+    })
+}
+
+fn openai_rejection_body(message: &str, param: Value) -> Value {
+    json!({
+        "error": {
+            "message": message,
+            "type": "invalid_request_error",
+            "param": param,
+            "code": "invalid_value",
+        }
+    })
+}
+
+/// Anthropic's `messages` leaves the instructions out and merges the two user
+/// entries into its first message, so a rejection of that message is about both.
+#[tokio::test(flavor = "current_thread")]
+async fn an_anthropic_rejection_names_the_entries_at_the_message_it_cites() {
+    let message = "messages.0.content.1.image.source.base64: image exceeds 5 MB maximum: \
+                   6291456 bytes > 5242880 bytes";
+    let error = rejection_of_conversation(
+        ProviderApiKind::AnthropicMessages,
+        anthropic_generation,
+        anthropic_rejection_body(message),
+    )
+    .await;
+    assert_eq!(error, rejected_about(message, &[2, 3]));
+
+    let message = "messages.2.content.0.text.text: Field required";
+    let error = rejection_of_conversation(
+        ProviderApiKind::AnthropicMessages,
+        anthropic_generation,
+        anthropic_rejection_body(message),
+    )
+    .await;
+    assert_eq!(error, rejected_about(message, &[5]));
+}
+
+/// The Responses `input` leaves the instructions out and folds the two user
+/// entries into its first item. The error's `param` names the item.
+#[tokio::test(flavor = "current_thread")]
+async fn a_responses_rejection_names_the_entries_at_the_input_item_it_cites() {
+    let message = "Invalid 'input[0].content[1].image_url'. Expected a valid URL, but got a \
+                   value with an invalid format.";
+    let error = rejection_of_conversation(
+        ProviderApiKind::OpenAiResponses,
+        responses_generation,
+        openai_rejection_body(message, json!("input[0].content[1].image_url")),
+    )
+    .await;
+    assert_eq!(error, rejected_about(message, &[2, 3]));
+
+    let message = "The item is not valid here.";
+    let error = rejection_of_conversation(
+        ProviderApiKind::OpenAiResponses,
+        responses_generation,
+        openai_rejection_body(message, json!("input[1]")),
+    )
+    .await;
+    assert_eq!(error, rejected_about(message, &[4]));
+}
+
+/// Chat Completions carries the instructions as its first message, so the
+/// positions count from there, and folds the two user entries into its second.
+#[tokio::test(flavor = "current_thread")]
+async fn a_completions_rejection_names_the_entries_at_the_message_it_cites() {
+    let message = "Invalid 'messages[1].content[1].image_url.url'. Expected a valid URL, but \
+                   got a value with an invalid format.";
+    let error = rejection_of_conversation(
+        ProviderApiKind::OpenAiCompletions,
+        completions_generation,
+        openai_rejection_body(message, json!("messages[1].content[1].image_url.url")),
+    )
+    .await;
+    assert_eq!(error, rejected_about(message, &[2, 3]));
+
+    let message = "Invalid value for 'content': expected a string, got null.";
+    let error = rejection_of_conversation(
+        ProviderApiKind::OpenAiCompletions,
+        completions_generation,
+        openai_rejection_body(message, json!("messages.[0].content")),
+    )
+    .await;
+    assert_eq!(error, rejected_about(message, &[1]));
+}
+
+/// Best effort: a rejection that cites no position, or one past everything the
+/// context supplied, is still a rejection and names nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn a_rejection_that_cites_no_context_entry_names_none() {
+    for message in [
+        "Could not process image",
+        "messages: text content blocks must be non-empty",
+        "messages.7.content.0.text.text: Field required",
+    ] {
+        let error = rejection_of_conversation(
+            ProviderApiKind::AnthropicMessages,
+            anthropic_generation,
+            anthropic_rejection_body(message),
+        )
+        .await;
+        assert_eq!(error, rejected_about(message, &[]), "{message}");
+    }
+
+    let message = "No tool output found for function call call_9cqNhOGNqMXRjyNfgRdfk1Dd.";
+    let error = rejection_of_conversation(
+        ProviderApiKind::OpenAiResponses,
+        responses_generation,
+        openai_rejection_body(message, json!("input")),
+    )
+    .await;
+    assert_eq!(error, rejected_about(message, &[]));
+
+    let message = "You uploaded an unsupported image. Please make sure your image is valid.";
+    let error = rejection_of_conversation(
+        ProviderApiKind::OpenAiCompletions,
+        completions_generation,
+        openai_rejection_body(message, Value::Null),
+    )
+    .await;
+    assert_eq!(error, rejected_about(message, &[]));
+}
+
 /// The turn ended as a normal failed generation with what it cost, the reason in
 /// its failure text and nothing of the response in context.
 async fn assert_unreadable_response_failed(

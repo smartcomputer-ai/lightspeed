@@ -36,7 +36,7 @@ fn unusable_summary_error(message: &str) -> LlmAdapterError {
 fn is_context_limit(error: &LlmAdapterError) -> bool {
     match error {
         LlmAdapterError::ContextLimit { .. } => true,
-        LlmAdapterError::Provider { source } => source
+        LlmAdapterError::Provider { source, .. } => source
             .request_rejection()
             .is_some_and(|r| r.kind == llm_clients::ProviderFailureKind::ContextLength),
         _ => false,

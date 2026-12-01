@@ -1414,6 +1414,9 @@
             "generation_status": "succeeded",
             "outcome": {
               "rejected": {
+                "entry_ids": [
+                  2
+                ],
                 "failure_ref": "sha256:20cd938a2ea64f612b3523bc9219130c6fc66cd09b394ea38437488c0b8898b2"
               }
             },
@@ -1504,6 +1507,9 @@
         {
           "accepted_at_ms": 500,
           "failure": {
+            "entry_ids": [
+              1
+            ],
             "kind": "model_failure",
             "message_ref": "sha256:131e42f3fb037dda76ebb51491e3da188e4b2013cc9f1eb1c33f9f660455b18f"
           },

@@ -321,6 +321,12 @@ pub struct PromiseContextEntries {
 pub struct RunFailure {
     pub kind: RunFailureKind,
     pub message_ref: Option<BlobRef>,
+    /// The context entries a rejected request's failure is about, as the rejected
+    /// turn recorded them. Empty when the runtime attributed none, and for every
+    /// kind but `RequestRejected`. They name entries by id only: an entry may have
+    /// left the active context since, as rejected input does before its run fails.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entry_ids: Vec<ContextEntryId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -419,8 +425,9 @@ pub enum RunFailureKind {
     ContextFailure,
     /// The provider or the path to it failed the generation.
     ModelFailure,
-    /// The provider rejected the request as invalid or too large. The
-    /// failure message is the provider's own text.
+    /// The request was rejected as invalid or too large. The failure message is
+    /// the rejection word for word: the provider's own text, or the runtime's
+    /// when it refused to send what the run brought.
     RequestRejected,
     /// The provider cut the generation off at its output cap.
     OutputTruncated,
@@ -592,6 +599,7 @@ pub fn plan_next(state: &CoreAgentState) -> Result<Vec<CoreAgentEventProposal>, 
                         failure: RunFailure {
                             kind: RunFailureKind::ContextFailure,
                             message_ref: Some(entry_guard_failure_ref()),
+                            entry_ids: Vec::new(),
                         },
                     }),
                 )]);
@@ -643,6 +651,7 @@ fn turn_limit_failure(state: &CoreAgentState, active_run: &ActiveRun) -> Option<
                 failure: RunFailure {
                     kind: RunFailureKind::LimitExceeded,
                     message_ref: Some(turn_limit_failure_ref()),
+                    entry_ids: Vec::new(),
                 },
             })
         },
@@ -711,6 +720,7 @@ fn terminal_run_proposal(
                     message_ref: failure_ref
                         .clone()
                         .or_else(|| Some(context_limit_failure_ref())),
+                    entry_ids: Vec::new(),
                 },
             }))
         }
@@ -747,20 +757,26 @@ fn terminal_run_proposal(
                 failure: RunFailure {
                     kind,
                     message_ref: Some(failure_ref.clone().unwrap_or(fallback)),
+                    entry_ids: Vec::new(),
                 },
             }))
         }
-        (TurnStatus::Failed, Some(TurnOutcome::Rejected { failure_ref })) => {
-            Some(CoreAgentEvent::Run(Event::Failed {
-                run_id: active_run.run_id,
-                failure: RunFailure {
-                    kind: RunFailureKind::RequestRejected,
-                    message_ref: failure_ref
-                        .clone()
-                        .or_else(|| Some(crate::llm_runtime_boundary_failure_ref())),
-                },
-            }))
-        }
+        (
+            TurnStatus::Failed,
+            Some(TurnOutcome::Rejected {
+                failure_ref,
+                entry_ids,
+            }),
+        ) => Some(CoreAgentEvent::Run(Event::Failed {
+            run_id: active_run.run_id,
+            failure: RunFailure {
+                kind: RunFailureKind::RequestRejected,
+                message_ref: failure_ref
+                    .clone()
+                    .or_else(|| Some(crate::llm_runtime_boundary_failure_ref())),
+                entry_ids: entry_ids.clone(),
+            },
+        })),
         // Only an active run gets here: a run being cancelled ends as cancelled
         // before this planner looks. So nobody asked for this, and run status alone
         // keeps saying whether someone cancelled.
@@ -770,6 +786,7 @@ fn terminal_run_proposal(
                 failure: RunFailure {
                     kind: RunFailureKind::ModelFailure,
                     message_ref: Some(provider_cancelled_failure_ref()),
+                    entry_ids: Vec::new(),
                 },
             }))
         }

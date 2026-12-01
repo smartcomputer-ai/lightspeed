@@ -651,6 +651,7 @@ fn turn_outcome_for_generation_result(result: &LlmGenerationResult) -> TurnOutco
         }
         LlmGenerationStatus::Rejected => TurnOutcome::Rejected {
             failure_ref: result.failure_ref.clone(),
+            entry_ids: result.rejected_entry_ids.clone(),
         },
         LlmGenerationStatus::Succeeded => match result.facts.finish {
             // The calls decide, not the provider's label: a chat-completions
@@ -882,6 +883,7 @@ pub fn context_compaction_result_proposals(
                     message_ref: result
                         .failure_ref
                         .or_else(|| Some(crate::context_limit_failure_ref())),
+                    entry_ids: Vec::new(),
                 },
             }),
         ));
@@ -2847,6 +2849,7 @@ mod tests {
                     turn_id: request.turn_id,
                     status: LlmGenerationStatus::Succeeded,
                     failure_ref: None,
+                    rejected_entry_ids: Vec::new(),
                     context_entries: Vec::new(),
                     facts: LlmGenerationFacts {
                         duration_ms: None,
@@ -3594,6 +3597,7 @@ mod tests {
                     turn_id: request.turn_id,
                     status: LlmGenerationStatus::Succeeded,
                     failure_ref: None,
+                    rejected_entry_ids: Vec::new(),
                     context_entries: vec![message],
                     facts: LlmGenerationFacts {
                         duration_ms: None,
@@ -4845,6 +4849,7 @@ mod tests {
                         turn_id: llm_request.turn_id,
                         status: LlmGenerationStatus::Succeeded,
                         failure_ref: None,
+                        rejected_entry_ids: Vec::new(),
                         context_entries: vec![
                             compacted,
                             message_input(
@@ -5063,6 +5068,7 @@ mod tests {
                     turn_id: request.turn_id,
                     status: LlmGenerationStatus::Succeeded,
                     failure_ref: None,
+                    rejected_entry_ids: Vec::new(),
                     context_entries: vec![message_input(
                         ContextMessageRole::Assistant,
                         BlobRef::from_bytes(b"Reviewed."),
@@ -5307,6 +5313,7 @@ mod tests {
             turn_id: request.turn_id,
             status: LlmGenerationStatus::Rejected,
             failure_ref: Some(BlobRef::from_bytes(b"provider context length exceeded")),
+            rejected_entry_ids: Vec::new(),
             context_entries: vec![],
             facts: LlmGenerationFacts {
                 duration_ms: None,
@@ -5551,6 +5558,7 @@ mod tests {
                     turn_id: request.turn_id,
                     status: LlmGenerationStatus::Succeeded,
                     failure_ref: None,
+                    rejected_entry_ids: Vec::new(),
                     context_entries: vec![message_input(
                         ContextMessageRole::Assistant,
                         BlobRef::from_bytes(b"answer"),
@@ -6654,6 +6662,7 @@ mod tests {
                 turn_id: request.turn_id,
                 status: LlmGenerationStatus::Succeeded,
                 failure_ref: None,
+                rejected_entry_ids: Vec::new(),
                 context_entries: Vec::new(),
                 facts: LlmGenerationFacts {
                     duration_ms: None,
@@ -6743,6 +6752,7 @@ mod tests {
                     turn_id: request.turn_id,
                     status: LlmGenerationStatus::Succeeded,
                     failure_ref: None,
+                    rejected_entry_ids: Vec::new(),
                     context_entries: Vec::new(),
                     facts: LlmGenerationFacts {
                         duration_ms: None,
@@ -6952,6 +6962,7 @@ mod tests {
                     turn_id: first.turn_id,
                     status: LlmGenerationStatus::Succeeded,
                     failure_ref: None,
+                    rejected_entry_ids: Vec::new(),
                     context_entries: Vec::new(),
                     facts: LlmGenerationFacts {
                         duration_ms: None,
@@ -7023,6 +7034,7 @@ mod tests {
             turn_id: request.turn_id,
             status: LlmGenerationStatus::Succeeded,
             failure_ref: None,
+            rejected_entry_ids: Vec::new(),
             context_entries: Vec::new(),
             facts: LlmGenerationFacts {
                 duration_ms: None,
@@ -7383,6 +7395,7 @@ mod tests {
             turn_id: turn.turn_id,
             status: LlmGenerationStatus::Succeeded,
             failure_ref: None,
+            rejected_entry_ids: Vec::new(),
             context_entries: vec![ContextEntryInput {
                 kind: ContextEntryKind::Message {
                     role: ContextMessageRole::Assistant,
@@ -7727,6 +7740,7 @@ mod tests {
                     turn_id: request.turn_id,
                     status: LlmGenerationStatus::Succeeded,
                     failure_ref: None,
+                    rejected_entry_ids: Vec::new(),
                     context_entries: vec![ContextEntryInput {
                         kind: ContextEntryKind::Message {
                             role: ContextMessageRole::Assistant,
@@ -7801,6 +7815,7 @@ mod tests {
                     turn_id: llm_request.turn_id,
                     status: LlmGenerationStatus::Failed,
                     failure_ref: Some(failure_ref.clone()),
+                    rejected_entry_ids: Vec::new(),
                     context_entries: Vec::new(),
                     facts: LlmGenerationFacts {
                         duration_ms: None,
@@ -7903,6 +7918,7 @@ mod tests {
                     turn_id: llm_request.turn_id,
                     status: LlmGenerationStatus::Failed,
                     failure_ref: Some(failure_ref.clone()),
+                    rejected_entry_ids: Vec::new(),
                     context_entries: vec![message_input(
                         ContextMessageRole::Assistant,
                         partial_ref.clone(),
@@ -7984,6 +8000,7 @@ mod tests {
                     turn_id: llm_request.turn_id,
                     status: LlmGenerationStatus::Succeeded,
                     failure_ref: Some(failure_ref.clone()),
+                    rejected_entry_ids: Vec::new(),
                     context_entries: Vec::new(),
                     facts: LlmGenerationFacts {
                         duration_ms: None,
@@ -8076,6 +8093,7 @@ mod tests {
                     turn_id: llm_request.turn_id,
                     status: LlmGenerationStatus::Succeeded,
                     failure_ref: None,
+                    rejected_entry_ids: Vec::new(),
                     context_entries: vec![message_input(
                         ContextMessageRole::Assistant,
                         BlobRef::from_bytes(b"answer"),
@@ -8275,6 +8293,7 @@ mod tests {
                     turn_id: llm_request.turn_id,
                     status: LlmGenerationStatus::Rejected,
                     failure_ref: Some(failure_ref.clone()),
+                    rejected_entry_ids: Vec::new(),
                     context_entries: Vec::new(),
                     facts: LlmGenerationFacts {
                         duration_ms: None,
@@ -8367,6 +8386,7 @@ mod tests {
                     turn_id: llm_request.turn_id,
                     status: LlmGenerationStatus::Failed,
                     failure_ref: Some(failure_ref.clone()),
+                    rejected_entry_ids: Vec::new(),
                     context_entries: Vec::new(),
                     facts: LlmGenerationFacts {
                         duration_ms: None,
@@ -8934,6 +8954,7 @@ mod tests {
                     turn_id: llm_request.turn_id,
                     status: LlmGenerationStatus::Succeeded,
                     failure_ref: None,
+                    rejected_entry_ids: Vec::new(),
                     context_entries: Vec::new(),
                     facts: LlmGenerationFacts {
                         duration_ms: None,
@@ -10710,6 +10731,7 @@ mod tests {
             turn_id: request.turn_id,
             status: LlmGenerationStatus::Succeeded,
             failure_ref: None,
+            rejected_entry_ids: Vec::new(),
             context_entries: vec![message_input(
                 ContextMessageRole::Assistant,
                 BlobRef::from_bytes(b"answer"),
@@ -12026,6 +12048,7 @@ mod tests {
                     turn_id: generation.turn_id,
                     status: LlmGenerationStatus::Succeeded,
                     failure_ref: None,
+                    rejected_entry_ids: Vec::new(),
                     context_entries: vec![ContextEntryInput {
                         kind: ContextEntryKind::ToolCall {
                             call_id: call.call_id.clone(),
@@ -13728,6 +13751,7 @@ mod tests {
             turn_id: request.turn_id,
             status,
             failure_ref: None,
+            rejected_entry_ids: Vec::new(),
             context_entries,
             facts: LlmGenerationFacts {
                 duration_ms: None,
@@ -18654,5 +18678,151 @@ mod tests {
             run.failure.as_ref().map(|failure| &failure.kind),
             Some(&RunFailureKind::RequestRejected)
         );
+    }
+
+    /// A rejected turn whose runtime named the entries the rejection is about.
+    fn rejected_turn_about(
+        request: &LlmGenerationRequest,
+        entry_ids: Vec<ContextEntryId>,
+    ) -> LlmGenerationResult {
+        LlmGenerationResult {
+            rejected_entry_ids: entry_ids,
+            ..rejected_turn(request)
+        }
+    }
+
+    /// The runtime knows which entries a rejection is about and the harness does
+    /// not: it writes down what it is handed, on the turn and on the run's failure,
+    /// so a repair can start from the failure alone. The second id names no entry
+    /// of this session, which the harness neither checks nor drops.
+    #[test]
+    fn the_entries_a_rejection_is_about_reach_the_run_failure_and_survive_replay() {
+        let mut logged = LoggedDrive::open(config(), &[]);
+        logged.request_run(b"an image this model cannot read");
+        let request = logged.until_generate();
+        let input = input_entries_of(openai_items(&request), request.run_id);
+        let about = vec![input[0], ContextEntryId::new(9_000)];
+        logged.resume(rejected_turn_about(&request, about.clone()));
+        assert!(matches!(logged.pump(), CoreAgentAction::Idle));
+
+        let turn = logged
+            .log
+            .iter()
+            .find_map(|entry| match &entry.event {
+                CoreAgentEvent::Turn(TurnEvent::Completed { outcome, .. }) => Some(outcome),
+                _ => None,
+            })
+            .expect("the rejected turn");
+        assert!(
+            matches!(turn, TurnOutcome::Rejected { entry_ids, .. } if *entry_ids == about),
+            "{turn:?}"
+        );
+        let failed = logged
+            .log
+            .iter()
+            .find_map(|entry| match &entry.event {
+                CoreAgentEvent::Run(RunEvent::Failed { failure, .. }) => Some(failure),
+                _ => None,
+            })
+            .expect("the run failure");
+        assert_eq!(failed.kind, RunFailureKind::RequestRejected);
+        assert_eq!(failed.entry_ids, about);
+        assert_eq!(logged.last_run().failure.as_ref(), Some(failed));
+        // The input was withdrawn all the same: the failure names it by id only.
+        assert!(logged.drive.state().context.entries.is_empty());
+        logged.assert_replays(|_| {});
+    }
+
+    /// Best effort: a rejection nobody could attribute fails the run just the same.
+    #[test]
+    fn a_rejection_the_runtime_could_not_attribute_names_no_entries() {
+        let mut logged = LoggedDrive::open(config(), &[]);
+        logged.request_run(b"input");
+        let request = logged.until_generate();
+        logged.resume(rejected_turn(&request));
+        assert!(matches!(logged.pump(), CoreAgentAction::Idle));
+
+        assert_failed_as_rejected(&logged);
+        let failure = logged.last_run().failure.as_ref().expect("failure");
+        assert!(failure.entry_ids.is_empty());
+        logged.assert_replays(|_| {});
+    }
+
+    /// A request refused for its size is about no entry in particular, whatever
+    /// the runtime attached: compaction answers it, not a repair.
+    #[test]
+    fn a_context_limit_rejection_carries_no_entries_into_its_turn() {
+        let mut logged = LoggedDrive::open(config(), &[]);
+        logged.request_run(b"input");
+        let request = logged.until_generate();
+        let mut overflow = rejected_turn_about(&request, vec![ContextEntryId::new(1)]);
+        overflow.facts.finish = LlmFinish::ContextLimit;
+        logged.resume(overflow);
+
+        let outcome = logged
+            .log
+            .iter()
+            .find_map(|entry| match &entry.event {
+                CoreAgentEvent::Turn(TurnEvent::Completed { outcome, .. }) => Some(outcome),
+                _ => None,
+            })
+            .expect("the turn");
+        assert!(
+            matches!(outcome, TurnOutcome::ContextLimit { .. }),
+            "{outcome:?}"
+        );
+    }
+
+    /// Logs, checkpoints and activity results written before rejections named
+    /// their entries have no such field. They decode, and read as naming none.
+    #[test]
+    fn rejections_recorded_before_entries_were_attributed_decode_as_naming_none() {
+        let mut logged = LoggedDrive::open(config(), &[]);
+        logged.request_run(b"input");
+        let request = logged.until_generate();
+        let result = rejected_turn_about(&request, vec![ContextEntryId::new(1)]);
+
+        let mut stored = serde_json::to_value(&result).expect("result encodes");
+        assert_eq!(stored["rejected_entry_ids"], serde_json::json!([1]));
+        stored
+            .as_object_mut()
+            .expect("result")
+            .remove("rejected_entry_ids")
+            .expect("field");
+        let old: LlmGenerationResult = serde_json::from_value(stored).expect("old result decodes");
+        assert_eq!(old, rejected_turn(&request));
+
+        logged.resume(result);
+        assert!(matches!(logged.pump(), CoreAgentAction::Idle));
+        let mut state = CoreAgentState::new();
+        let mut stripped = 0;
+        for entry in &logged.log {
+            let mut stored = CoreAgentCodec.encode_entry(entry).expect("entry encodes");
+            for holder in ["/turn/completed/outcome/rejected", "/run/failed/failure"] {
+                let fields = stored.event.payload.pointer_mut(holder);
+                if let Some(fields) = fields.and_then(serde_json::Value::as_object_mut) {
+                    fields.remove("entry_ids").expect("the field is recorded");
+                    stripped += 1;
+                }
+            }
+            let decoded = CoreAgentCodec
+                .decode_entry(&stored)
+                .expect("old entry decodes");
+            crate::apply_event(&mut state, &decoded).expect("old entry reduces");
+        }
+        assert_eq!(stripped, 2, "the rejected turn and the run failure");
+        let failure = state.runs.finished[0].failure.as_ref().expect("failure");
+        assert_eq!(failure.kind, RunFailureKind::RequestRejected);
+        assert!(failure.entry_ids.is_empty());
+
+        // The same for state carried in a checkpoint or across a workflow restart.
+        let mut carried = serde_json::to_value(logged.drive.state()).expect("state encodes");
+        carried["runs"]["finished"][0]["failure"]
+            .as_object_mut()
+            .expect("failure")
+            .remove("entry_ids")
+            .expect("field");
+        let restored: CoreAgentState = serde_json::from_value(carried).expect("old state decodes");
+        assert_eq!(restored, state);
     }
 }

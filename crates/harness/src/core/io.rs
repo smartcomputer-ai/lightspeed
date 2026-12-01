@@ -17,11 +17,11 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
-    AwaitSpec, BlobRef, ContextCompactionRequest, ContextCompactionResult, ContextEntryInput,
-    ContextEntryKind, EnvironmentId, LlmGenerationFacts, LlmGenerationStatus, LlmRequest,
-    PromiseId, PromiseOwnership, PromiseScope, PromiseStatus, RunId, SessionId, ToolBatchId,
-    ToolCallId, ToolCallStatus, ToolExecutionSpec, ToolId, ToolName, TurnId, WorkflowToolBinding,
-    WorkspaceAttachment,
+    AwaitSpec, BlobRef, ContextCompactionRequest, ContextCompactionResult, ContextEntryId,
+    ContextEntryInput, ContextEntryKind, EnvironmentId, LlmGenerationFacts, LlmGenerationStatus,
+    LlmRequest, PromiseId, PromiseOwnership, PromiseScope, PromiseStatus, RunId, SessionId,
+    ToolBatchId, ToolCallId, ToolCallStatus, ToolExecutionSpec, ToolId, ToolName, TurnId,
+    WorkflowToolBinding, WorkspaceAttachment,
 };
 
 #[async_trait]
@@ -87,6 +87,12 @@ pub struct LlmGenerationResult {
     pub status: LlmGenerationStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_ref: Option<BlobRef>,
+    /// The context entries a rejection is about, as far as the runtime could tell:
+    /// those it refused to send, or those at the request position the provider's
+    /// message cites. Empty when nothing could be attributed, and for every status
+    /// but `Rejected`. The harness stores these ids and never interprets them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected_entry_ids: Vec<ContextEntryId>,
     pub context_entries: Vec<ContextEntryInput>,
     pub facts: LlmGenerationFacts,
 }
@@ -567,12 +573,18 @@ pub enum CoreAgentIoError {
         message: String,
         retry_after: Option<std::time::Duration>,
     },
-    /// The provider refused the request itself, as invalid or too large,
-    /// rather than failing to serve it. `message` is the provider's own text,
-    /// unchanged. Resending the same request fails the same way, so the
-    /// runtime records the rejection instead of retrying.
-    #[error("provider rejected the request: {message}")]
-    Rejected { message: String },
+    /// The request was refused itself, as invalid or too large, rather than
+    /// failing to be served. `message` is the refusal word for word: the
+    /// provider's own text, or the runtime's when it knew before any provider
+    /// call that the route cannot carry what the run brought. `entry_ids` are the
+    /// context entries the refusal is about, empty when the runtime could not
+    /// tell. Resending the same request fails the same way, so the runtime
+    /// records the rejection instead of retrying.
+    #[error("request rejected: {message}")]
+    Rejected {
+        message: String,
+        entry_ids: Vec<ContextEntryId>,
+    },
     #[error("provider context limit exceeded: {message}")]
     ContextLimit { message: String },
 }

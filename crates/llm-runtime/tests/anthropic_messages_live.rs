@@ -908,7 +908,7 @@ async fn anthropic_messages_live_runtime_reports_a_refused_forced_tool_choice() 
             .await
             .expect_err("the provider refuses a forced tool choice on this model");
 
-        let CoreAgentIoError::Rejected { message } = error else {
+        let CoreAgentIoError::Rejected { message, .. } = error else {
             panic!("expected a rejection, got {error:?}");
         };
         assert!(
@@ -1601,7 +1601,7 @@ fn preserved_thinking_model() -> String {
 fn is_http_status(error: &llm_runtime::LlmAdapterError, status: u16) -> bool {
     matches!(
         error,
-        llm_runtime::LlmAdapterError::Provider { source }
+        llm_runtime::LlmAdapterError::Provider { source, .. }
             if matches!(source.as_ref(), llm_clients::LlmApiError::HttpStatus(http) if http.status == status)
     )
 }
@@ -2006,13 +2006,20 @@ async fn anthropic_messages_live_runtime_reports_provider_rejections() {
         .await
         .expect_err("the provider rejects an undecodable image");
 
-    let CoreAgentIoError::Rejected { message } = error else {
+    let CoreAgentIoError::Rejected { message, entry_ids } = error else {
         panic!("expected a rejection, got {error:?}");
     };
     assert!(!message.is_empty());
     assert!(
         !message.contains("provider call failed"),
         "the provider's message is kept without runtime wrapping: {message}"
+    );
+    // Attribution is best effort. Both entries share the request's one message,
+    // so a message that cites a position names both and one that cites none
+    // names neither.
+    assert!(
+        entry_ids.is_empty() || entry_ids == [ContextEntryId::new(1), ContextEntryId::new(2)],
+        "{entry_ids:?} for {message}"
     );
 }
 

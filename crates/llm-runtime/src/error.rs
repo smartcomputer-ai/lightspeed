@@ -78,11 +78,15 @@ pub enum LlmAdapterError {
 
     /// A provider client call failed. The typed client error is retained so
     /// the runtime can preserve its retry disposition instead of flattening
-    /// classification into a string.
+    /// classification into a string. When the provider rejected the request
+    /// and its message cites a request position, `rejected_entry_ids` are the
+    /// context entries the adapter lowered at that position; empty for every
+    /// other failure and for a rejection that cites none.
     #[error("provider call failed: {source}")]
     Provider {
         #[source]
         source: Box<llm_clients::LlmApiError>,
+        rejected_entry_ids: Vec<ContextEntryId>,
     },
 }
 
@@ -99,6 +103,7 @@ impl From<llm_clients::LlmApiError> for LlmAdapterError {
     fn from(error: llm_clients::LlmApiError) -> Self {
         Self::Provider {
             source: Box::new(error),
+            rejected_entry_ids: Vec::new(),
         }
     }
 }

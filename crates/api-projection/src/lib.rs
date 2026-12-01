@@ -4377,6 +4377,7 @@ mod tests {
         let failure = RunFailure {
             kind: RunFailureKind::ModelFailure,
             message_ref: Some(message_ref),
+            entry_ids: Vec::new(),
         };
         let source = RunSource::Input { input: Vec::new() };
         let projector = CoreAgentProjector::new(&blobs);
@@ -4809,7 +4810,11 @@ mod tests {
         let failed = |kind, message_ref| {
             CoreAgentEvent::Run(RunEvent::Failed {
                 run_id: harness::RunId::new(1),
-                failure: RunFailure { kind, message_ref },
+                failure: RunFailure {
+                    kind,
+                    message_ref,
+                    entry_ids: Vec::new(),
+                },
             })
         };
         for (kind, view, message_ref, message) in [

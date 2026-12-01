@@ -429,6 +429,7 @@ fn active_run() -> ActiveRun {
                 15,
                 TurnOutcome::Rejected {
                     failure_ref: Some(blob("rejected")),
+                    entry_ids: vec![ContextEntryId::new(2)],
                 },
             ),
             turn_state(16, TurnOutcome::Cancelled),
@@ -503,6 +504,7 @@ fn run_record() -> RunRecord {
         failure: Some(RunFailure {
             kind: RunFailureKind::ModelFailure,
             message_ref: Some(blob("failure message")),
+            entry_ids: vec![ContextEntryId::new(1)],
         }),
         notify_on_terminal: vec![notify()],
     }

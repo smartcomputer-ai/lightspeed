@@ -32,8 +32,9 @@ use crate::{
     params::{openai_reasoning_from_effort, openai_responses_params},
     provider_keys::{ModelProviderResolver, NoStoredModelProviders, resolve_model_provider},
     result::{
-        LlmGenerationExecution, RequestPositions, debug_dump_request, fail_on_invalid_response,
-        log_request_rejection, partial_output_entries, store_debug_dumps, truncation_failure_text,
+        LlmGenerationExecution, PositionForm, RequestPositions, cited_positions,
+        debug_dump_request, entries_at_positions, fail_on_invalid_response, log_request_rejection,
+        partial_output_entries, store_debug_dumps, truncation_failure_text,
     },
     secrets::{REDACTED_SECRET_PLACEHOLDER, SecretResolver, UnconfiguredSecretResolver},
 };
@@ -138,16 +139,29 @@ impl OpenAiResponsesLlmAdapter {
         self
     }
 
-    /// Enable or disable storing raw provider request/response dumps.
-    async fn log_rejection(&self, request: &LlmGenerationRequest, message: &str) {
+    /// The context entries at the `input` position a rejection cites, logged
+    /// beside where every entry was lowered. Empty when it cites none.
+    async fn rejected_entries(
+        &self,
+        request: &LlmGenerationRequest,
+        rejection: &llm_clients::ProviderHttpError,
+    ) -> Vec<harness::ContextEntryId> {
         match materialize_input_items_tracked(self.blobs.as_ref(), &input_entries(&request.request))
             .await
         {
-            Ok((_, positions)) => log_request_rejection(request, "input", &positions, message),
-            Err(error) => tracing::warn!(%error, "could not map a rejected Responses request"),
+            Ok((_, positions)) => {
+                let cited = entries_at_positions(&positions, &rejected_input_positions(rejection));
+                log_request_rejection(request, "input", &positions, &cited, &rejection.message);
+                cited
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not map a rejected Responses request");
+                Vec::new()
+            }
         }
     }
 
+    /// Enable or disable storing raw provider request/response dumps.
     pub fn with_debug_dumps(mut self, enabled: bool) -> Self {
         self.debug_dumps = enabled;
         self
@@ -254,10 +268,14 @@ impl LlmGenerationAdapter for OpenAiResponsesLlmAdapter {
         let response = match response {
             Ok(response) => response,
             Err(error) => {
-                if let Some(rejection) = error.request_rejection() {
-                    self.log_rejection(&request, &rejection.message).await;
-                }
-                return Err(error.into());
+                let rejected_entry_ids = match error.request_rejection() {
+                    Some(rejection) => self.rejected_entries(&request, rejection).await,
+                    None => Vec::new(),
+                };
+                return Err(LlmAdapterError::Provider {
+                    source: Box::new(error),
+                    rejected_entry_ids,
+                });
             }
         };
         let parsed = result_from_response_with_catalog(
@@ -658,6 +676,28 @@ async fn materialize_input_items_tracked(
         positions.push((item.entry_id, input.len().saturating_sub(1)));
     }
     Ok((input, positions))
+}
+
+/// The `input` indexes a Responses rejection cites. The API names the offending
+/// field in the error's `param`, `input[7].content[0].image_url`, and repeats it
+/// in the message: `Invalid 'input[7].content[0].image_url'. Expected a valid
+/// URL`. `param` decides when it names an item; the message is read when it
+/// does not, which is also all an error raised mid-stream carries. The index
+/// counts the `input` array alone: instructions travel beside it.
+fn rejected_input_positions(rejection: &llm_clients::ProviderHttpError) -> Vec<usize> {
+    const FORMS: &[PositionForm] = &[PositionForm::Bracketed, PositionForm::DottedBracket];
+    let param = rejection
+        .raw_json
+        .as_ref()
+        .and_then(|body| body.pointer("/error/param"))
+        .and_then(Value::as_str)
+        .map(|param| cited_positions(param, "input", FORMS))
+        .unwrap_or_default();
+    if param.is_empty() {
+        cited_positions(&rejection.message, "input", FORMS)
+    } else {
+        param
+    }
 }
 
 /// Entries the request lowers into `input`; instructions travel separately.
@@ -1292,6 +1332,7 @@ async fn result_from_response_with_catalog(
         turn_id: request.turn_id,
         status,
         failure_ref,
+        rejected_entry_ids: Vec::new(),
         context_entries,
         facts: LlmGenerationFacts {
             duration_ms: None,
@@ -4478,5 +4519,101 @@ mod tests {
             positions,
             [(1, 0), (2, 0), (3, 1), (4, 2)].map(|(id, index)| (ContextEntryId::new(id), index))
         );
+    }
+
+    fn responses_rejection(message: &str, param: Value) -> llm_clients::ProviderHttpError {
+        crate::result::request_rejection_for_tests(
+            message,
+            Some(json!({
+                "error": {
+                    "message": message,
+                    "type": "invalid_request_error",
+                    "param": param,
+                    "code": "invalid_value",
+                }
+            })),
+        )
+    }
+
+    #[test]
+    fn a_rejection_cites_the_input_item_its_param_or_message_names() {
+        for (message, param, expected) in [
+            (
+                "Invalid 'input[7].content[0].image_url'. Expected a valid URL, but got a value \
+                 with an invalid format.",
+                json!("input[7].content[0].image_url"),
+                7,
+            ),
+            (
+                "The image data you provided does not represent a valid image. Please check \
+                 your input and try again.",
+                json!("input[2].content[1].image_url"),
+                2,
+            ),
+            (
+                "Invalid type for 'input[4]': expected an input item, but got a string instead.",
+                Value::Null,
+                4,
+            ),
+            (
+                "Invalid value: 'input_text'. Supported values are: 'output_text' and 'refusal'.",
+                json!("input.[3].content.[0]"),
+                3,
+            ),
+        ] {
+            assert_eq!(
+                rejected_input_positions(&responses_rejection(message, param)),
+                [expected],
+                "{message}"
+            );
+        }
+        // The param is the field at fault; the message may mention others.
+        assert_eq!(
+            rejected_input_positions(&responses_rejection(
+                "Item 'input[5]' must directly follow 'input[4]'.",
+                json!("input[5]"),
+            )),
+            [5]
+        );
+        // An error raised mid-stream has no body, only its message.
+        let streamed = crate::result::request_rejection_for_tests(
+            "Invalid 'input[1].content[0].file_data'. Expected a base64-encoded data URL.",
+            None,
+        );
+        assert_eq!(rejected_input_positions(&streamed), [1]);
+    }
+
+    #[test]
+    fn a_rejection_that_names_no_input_item_cites_none() {
+        for (message, param) in [
+            (
+                "No tool output found for function call call_9cqNhOGNqMXRjyNfgRdfk1Dd.",
+                json!("input"),
+            ),
+            (
+                "Item 'rs_0a1b2c' of type 'reasoning' was provided without its required \
+                 following item.",
+                json!("input"),
+            ),
+            (
+                "Unsupported parameter: 'temperature' is not supported with this model.",
+                json!("temperature"),
+            ),
+            (
+                "Missing required parameter: 'tools[0].name'.",
+                json!("tools[0].name"),
+            ),
+            (
+                "Invalid 'messages[3].content'.",
+                json!("messages[3].content"),
+            ),
+            ("Invalid 'input.3.content'.", Value::Null),
+            ("The input 3 is invalid.", Value::Null),
+        ] {
+            assert!(
+                rejected_input_positions(&responses_rejection(message, param)).is_empty(),
+                "{message}"
+            );
+        }
     }
 }
