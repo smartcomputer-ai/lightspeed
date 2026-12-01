@@ -1040,7 +1040,7 @@ async fn plan_entry(
             return Ok(Step::new(subject, section, &entry.id, Action::Unchanged));
         }
         let mut step = write(Action::Create, None);
-        step.message = resource.create_note(&entry.id, secret.as_deref());
+        step.message = resource.create_note(&entry.id, &entry.body, secret.as_deref());
         return Ok(step);
     };
     if let Some(reason) = &live.blocked {
@@ -1597,6 +1597,118 @@ mod tests {
         let params = Credentials::params(&entry, None, false);
         assert!(params.get("token").is_none(), "{params}");
         assert_eq!(params["displayName"], "Tracker");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_model_provider_without_its_key_is_written_without_one() {
+        let declared = entries(
+            &Providers,
+            json!([{
+                "providerId": "model:openai",
+                "displayName": "OpenAI",
+                "config": { "type": "modelApiKey" },
+            }]),
+        )
+        .unwrap()
+        .remove(0);
+        assert_eq!(declared.secret, None);
+        // The target is unreachable: no step may ask the runtime to compare
+        // a key, since none is declared.
+        let plan = |stored: Option<Live>| {
+            let declared = &declared;
+            async move {
+                plan_entry(
+                    "universe demo",
+                    0,
+                    &Providers,
+                    &target(false),
+                    declared,
+                    None,
+                    stored.as_ref(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let written = |step: &Step| match &step.work {
+            Some(Work::Write { entry, secret, .. }) => (entry.clone(), secret.clone()),
+            other => panic!("expected a write, found {other:?}"),
+        };
+        let stored = |entry: Value, has_secret: bool| Live {
+            entry,
+            has_secret,
+            exportable: true,
+            ..Live::default()
+        };
+
+        // A missing provider is created without its key, and the plan says so.
+        let step = plan(None).await;
+        assert_eq!(step.action, Action::Create);
+        assert_eq!(
+            step.line(),
+            "  create      providers/model:openai: no API key; set it under Models"
+        );
+        let (entry, secret) = written(&step);
+        assert_eq!(secret, None);
+        let params = Providers::params(&entry, None, false);
+        assert!(params.get("credential").is_none(), "{params}");
+        assert!(params.get("clearCredential").is_none(), "{params}");
+
+        // Settings as stored, with or without a key: unchanged, nothing sent.
+        for has_secret in [true, false] {
+            let step = plan(Some(stored(declared.body.clone(), has_secret))).await;
+            assert_eq!(step.action, Action::Unchanged);
+            assert!(step.work.is_none());
+        }
+
+        // Other settings are updated without a key, which keeps the stored
+        // one: never "(secret)".
+        let renamed = with_field(&declared.body, "displayName", json!("Old name"));
+        let step = plan(Some(stored(renamed, true))).await;
+        assert_eq!(step.action, Action::Update);
+        assert_eq!(step.fields, ["displayName"]);
+        assert!(!step.secret_replaced);
+        assert_eq!(written(&step).1, None);
+        assert_eq!(
+            step.line(),
+            "  update      providers/model:openai (displayName)"
+        );
+
+        // A change of kind drops the key the provider held, and says so.
+        let other_kind = with_field(
+            &declared.body,
+            "config",
+            json!({ "type": "modelEndpoint", "endpoint": { "baseUrl": "http://127.0.0.1:1/v1", "apiKinds": ["openai:completions"] } }),
+        );
+        let step = plan(Some(stored(other_kind, true))).await;
+        assert_eq!(step.action, Action::Update);
+        assert!(step.secret_replaced);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_provider_that_takes_no_key_is_created_without_a_note() {
+        let declared = entries(
+            &Providers,
+            json!([{
+                "providerId": "model:local",
+                "config": { "type": "modelEndpoint", "endpoint": { "baseUrl": "http://127.0.0.1:1/v1", "apiKinds": ["openai:completions"] } },
+            }]),
+        )
+        .unwrap()
+        .remove(0);
+        let step = plan_entry(
+            "universe demo",
+            0,
+            &Providers,
+            &target(false),
+            &declared,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(step.action, Action::Create);
+        assert_eq!(step.message, None);
     }
 
     #[tokio::test(flavor = "current_thread")]

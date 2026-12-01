@@ -116,7 +116,7 @@ pub(crate) trait Resource: Send + Sync {
     }
     /// What a plan says beside creating the resource, for example that it
     /// is created without the secret the entry leaves out.
-    fn create_note(&self, _id: &str, _secret: Option<&str>) -> Option<String> {
+    fn create_note(&self, _id: &str, _entry: &Value, _secret: Option<&str>) -> Option<String> {
         None
     }
     /// Settings that cannot change once the resource exists.
@@ -292,7 +292,7 @@ impl Resource for Credentials {
     fn secret_required(&self) -> bool {
         false
     }
-    fn create_note(&self, id: &str, secret: Option<&str>) -> Option<String> {
+    fn create_note(&self, id: &str, _entry: &Value, secret: Option<&str>) -> Option<String> {
         secret.is_none().then(|| {
             format!("no value; set it in the UI or with `lightspeed credential replace {id}`")
         })
@@ -416,11 +416,15 @@ fn normalize_request_headers(headers: Option<&mut Value>, what: &str) -> Result<
 // --- providers ---------------------------------------------------------------
 
 /// Model providers and GitHub Apps (`credentials/providers/put`). A provider's
-/// credential is optional; a dry run says whether it would change.
+/// credential is optional: an entry without `credentialFrom` leaves it to be
+/// managed elsewhere, for example under Models in the UI. Such an entry writes
+/// only the provider's settings and keeps the stored credential, and creates
+/// a missing model API key provider without its key. With a credential, a dry
+/// run says whether it would change.
 pub(crate) struct Providers;
 
 impl Providers {
-    fn params(entry: &Value, credential: Option<&str>, dry_run: bool) -> Value {
+    pub(super) fn params(entry: &Value, credential: Option<&str>, dry_run: bool) -> Value {
         let mut params = entry.clone();
         if let Some(credential) = credential {
             params = with(params, "credential", json!(credential));
@@ -464,6 +468,10 @@ impl Resource for Providers {
     }
     fn secret_required(&self) -> bool {
         false
+    }
+    fn create_note(&self, _id: &str, entry: &Value, secret: Option<&str>) -> Option<String> {
+        (secret.is_none() && text(&entry["config"], "type") == Some("modelApiKey"))
+            .then(|| "no API key; set it under Models".to_owned())
     }
     fn normalize(&self, entry: Value) -> Result<Value> {
         // A document states what a provider is, never an action on its
@@ -533,8 +541,14 @@ impl Resource for Providers {
         target: &Target,
         entry: &Value,
         secret: Option<&str>,
-        _live: &Live,
+        live: &Live,
     ) -> Result<bool> {
+        // Left out, the stored credential is kept, so there is nothing to
+        // compare; only a change to another kind drops the one it holds.
+        if secret.is_none() {
+            let kind = |entry: &Value| text(&entry["config"], "type").map(str::to_owned);
+            return Ok(live.has_secret && kind(entry) != kind(&live.entry));
+        }
         let response = target
             .call(
                 "credentials/providers/put",

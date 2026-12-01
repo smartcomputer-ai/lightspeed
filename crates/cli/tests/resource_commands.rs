@@ -648,6 +648,58 @@ fn model_provider_put_sends_each_header_with_its_value_source() {
 }
 
 #[test]
+fn model_provider_put_keeps_the_key_unless_told_to_clear_it() {
+    let runtime = Runtime::start(|method, params| {
+        assert_eq!(method, "credentials/providers/put");
+        assert_eq!(params["config"]["type"], "modelApiKey");
+        let mut provider = provider("model:openai", "modelApiKey", json!({"type":"modelApiKey"}));
+        provider["hasCredential"] = json!(params["clearCredential"] != json!(true));
+        json!({"provider": provider, "created": false, "credentialReplaced": params["clearCredential"] == json!(true)})
+    });
+    let sent = |args: &[&str]| {
+        runtime.success(args);
+        let requests = runtime.requests.lock().unwrap();
+        requests.last().unwrap()["params"].clone()
+    };
+
+    // No key source: no credential is sent, so the stored key is kept.
+    let params = sent(&["models", "provider", "put", "openai"]);
+    assert_eq!(params["providerId"], "model:openai");
+    assert!(params.get("credential").is_none(), "{params}");
+    assert!(params.get("clearCredential").is_none(), "{params}");
+
+    // --clear-credential removes it, and the output says the provider has
+    // no key now.
+    let output = runtime.success(&["models", "provider", "put", "openai", "--clear-credential"]);
+    let params = runtime.requests.lock().unwrap().last().unwrap()["params"].clone();
+    assert_eq!(params["clearCredential"], true);
+    assert!(params.get("credential").is_none(), "{params}");
+    assert!(
+        output.contains("the stored credential was removed"),
+        "{output}"
+    );
+    assert!(output.contains("No API key yet"), "{output}");
+
+    // A key and its removal at once are refused before anything is sent.
+    let before = runtime.requests.lock().unwrap().len();
+    assert!(
+        !runtime
+            .run(&[
+                "models",
+                "provider",
+                "put",
+                "openai",
+                "--clear-credential",
+                "--api-key-env",
+                "OPENAI_API_KEY",
+            ])
+            .status
+            .success()
+    );
+    assert_eq!(runtime.requests.lock().unwrap().len(), before);
+}
+
+#[test]
 fn oauth_no_wait_and_empty_lists_have_useful_output_and_clean_json() {
     let runtime = Runtime::start(|method, _| match method {
         "credentials/flows/start" => {
