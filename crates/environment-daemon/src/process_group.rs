@@ -11,6 +11,8 @@
 
 use std::time::Duration;
 
+use environment_protocol::data::platform::{ProcessTree, TerminationMode};
+
 #[cfg(not(windows))]
 use tokio::process::Command;
 
@@ -19,6 +21,17 @@ pub(crate) mod windows;
 
 #[cfg(unix)]
 use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
+
+pub(crate) const TREE: ProcessTree = if cfg!(windows) {
+    ProcessTree::WindowsJobObject
+} else {
+    ProcessTree::PosixProcessGroup
+};
+pub(crate) const TERMINATION: TerminationMode = if cfg!(windows) {
+    TerminationMode::ImmediateKill
+} else {
+    TerminationMode::GracefulThenKill
+};
 
 /// How long remaining output is drained after the root process exits
 /// before the execution settles without it.

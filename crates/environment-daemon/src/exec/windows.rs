@@ -39,7 +39,7 @@ fn wide(value: &OsStr) -> Vec<u16> {
 
 /// Windows environment names use the OS's ordinal case comparison, including
 /// Unicode names; ASCII folding is insufficient.
-pub(super) fn same_env_name(left: &str, right: &str) -> bool {
+pub(crate) fn same_env_name(left: &str, right: &str) -> bool {
     compare_names(OsStr::new(left), OsStr::new(right)) == std::cmp::Ordering::Equal
 }
 
@@ -104,8 +104,7 @@ fn environment_block(values: &[(OsString, OsString)]) -> Vec<u16> {
     result
 }
 
-fn executable(command: &PreparedCommand, env: &[(OsString, OsString)]) -> io::Result<PathBuf> {
-    let program = Path::new(&command.argv[0]);
+pub(crate) fn executable_name(program: &Path) -> io::Result<PathBuf> {
     let program = if program.extension().is_none() {
         program.with_extension("exe")
     } else {
@@ -120,6 +119,11 @@ fn executable(command: &PreparedCommand, env: &[(OsString, OsString)]) -> io::Re
             "direct Windows execution requires an .exe; batch files need an explicit shell adapter",
         ));
     }
+    Ok(program)
+}
+
+fn executable(command: &PreparedCommand, env: &[(OsString, OsString)]) -> io::Result<PathBuf> {
+    let program = executable_name(Path::new(&command.argv[0]))?;
     if program.is_absolute() {
         return Ok(program);
     }
@@ -182,7 +186,7 @@ fn command_line(argv: &[String]) -> Vec<u16> {
     result
 }
 
-fn pipe() -> io::Result<(File, File)> {
+pub(crate) fn pipe() -> io::Result<(File, File)> {
     let mut read = ptr::null_mut();
     let mut write = ptr::null_mut();
     // SAFETY: two output handles; null attributes make them non-inheritable.
@@ -356,7 +360,7 @@ impl MasterPty for NativePty {
     }
 }
 
-pub(super) struct Child {
+pub(crate) struct Child {
     handle: OwnedHandle,
 }
 impl Child {
@@ -391,8 +395,71 @@ fn spawn_inner<S: OutputSink>(
     redactions: Vec<Vec<u8>>,
     capacity: u64,
 ) -> io::Result<Execution<S>> {
-    let environment = environment(&command);
-    let executable = wide(executable(&command, &environment)?.as_os_str());
+    let (child, group, pty, readers, input) = if let Some(size) = command.pty {
+        let terminal = NativePty::open(size)?;
+        let readers = vec![(terminal.output.try_clone()?, OutputStream::Pty)];
+        let writer = terminal.input.try_clone()?;
+        let (child, group) = create_child(&command, ChildStdio::Pty(&terminal))?;
+        let initial = match command.input {
+            ExecInput::Bytes { data } => Some(data.into_inner()),
+            _ => None,
+        };
+        let input = Input::new(
+            InputSink::Pty(Box::new(writer)),
+            initial,
+            false,
+            true,
+            capacity,
+        );
+        let pty: Box<dyn MasterPty + Send> = Box::new(terminal);
+        (child, group, Some(pty), readers, input)
+    } else {
+        let (stdin_read, stdin_write) = pipe()?;
+        let (stdout_read, stdout_write) = pipe()?;
+        let (stderr_read, stderr_write) = pipe()?;
+        let (child, group) =
+            spawn_pipe_child(&command, [&stdin_read, &stdout_write, &stderr_write])?;
+        let readers = vec![
+            (stdout_read, OutputStream::Stdout),
+            (stderr_read, OutputStream::Stderr),
+        ];
+        let input = match command.input {
+            ExecInput::None {} => Input::none(),
+            ExecInput::Bytes { data } => Input::new(
+                InputSink::NativePipe(stdin_write),
+                Some(data.into_inner()),
+                true,
+                false,
+                0,
+            ),
+            ExecInput::Pipe {} => Input::new(
+                InputSink::NativePipe(stdin_write),
+                None,
+                false,
+                true,
+                capacity,
+            ),
+        };
+        (child, group, None, readers, input)
+    };
+    Execution::start_native(group, child, pty, readers, input, sink, redactions, options)
+}
+
+enum ChildStdio<'a> {
+    Pipes([&'a File; 3]),
+    Pty(&'a NativePty),
+}
+
+pub(crate) fn spawn_pipe_child(
+    command: &PreparedCommand,
+    pipes: [&File; 3],
+) -> io::Result<(Child, Group)> {
+    create_child(command, ChildStdio::Pipes(pipes))
+}
+
+fn create_child(command: &PreparedCommand, stdio: ChildStdio<'_>) -> io::Result<(Child, Group)> {
+    let environment = environment(command);
+    let executable = wide(executable(command, &environment)?.as_os_str());
     let mut env = environment_block(&environment);
     let cwd = wide(command.cwd.as_os_str());
     let mut cmdline = command_line(&command.argv);
@@ -409,12 +476,9 @@ fn spawn_inner<S: OutputSink>(
     }
     let mut startup = STARTUPINFOEXW::default();
     startup.StartupInfo.cb = mem::size_of::<STARTUPINFOEXW>() as u32;
-    let mut child_handles = Vec::<File>::new();
-    let mut inherit_handles = Vec::<HANDLE>::new();
-    let mut readers = Vec::new();
-    let input;
-    let pty: Option<Box<dyn MasterPty + Send>>;
-    if let Some(size) = command.pty {
+    let inherit_handles;
+    let has_pipes = matches!(stdio, ChildStdio::Pipes(_));
+    if let ChildStdio::Pty(terminal) = stdio {
         // Explicitly discard the daemon's redirected standard handles. Console
         // attachment replaces these invalid handles with the pseudoconsole's
         // handles; leaving them unspecified can retain the daemon's pipes.
@@ -422,7 +486,6 @@ fn spawn_inner<S: OutputSink>(
         startup.StartupInfo.hStdInput = INVALID_HANDLE_VALUE;
         startup.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
         startup.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
-        let terminal = NativePty::open(size)?;
         // SAFETY: pseudoconsole attribute takes the HPCON value itself.
         unsafe {
             attributes.set(
@@ -431,81 +494,36 @@ fn spawn_inner<S: OutputSink>(
                 mem::size_of::<HPCON>(),
             )?;
         }
-        readers.push((terminal.output.try_clone()?, OutputStream::Pty));
-        let initial = match command.input {
-            ExecInput::Bytes { data } => Some(data.into_inner()),
-            _ => None,
-        };
-        input = Input::new(
-            InputSink::Pty(Box::new(terminal.input.try_clone()?)),
-            initial,
-            false,
-            true,
-            capacity,
-        );
-        pty = Some(Box::new(terminal));
-    } else {
-        let (stdin_read, stdin_write) = pipe()?;
-        let (stdout_read, stdout_write) = pipe()?;
-        let (stderr_read, stderr_write) = pipe()?;
+    } else if let ChildStdio::Pipes(pipes) = stdio {
+        inherit_handles = pipes.map(AsRawHandle::as_raw_handle);
         startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-        startup.StartupInfo.hStdInput = stdin_read.as_raw_handle();
-        startup.StartupInfo.hStdOutput = stdout_write.as_raw_handle();
-        startup.StartupInfo.hStdError = stderr_write.as_raw_handle();
-        child_handles.extend([stdin_read, stdout_write, stderr_write]);
-        for handle in &child_handles {
+        [
+            startup.StartupInfo.hStdInput,
+            startup.StartupInfo.hStdOutput,
+            startup.StartupInfo.hStdError,
+        ] = inherit_handles;
+        for &handle in &inherit_handles {
             // SAFETY: only explicit stdio handles become inheritable. The spawn
             // attribute list limits inheritance to exactly these three handles.
-            if unsafe {
-                SetHandleInformation(
-                    handle.as_raw_handle(),
-                    HANDLE_FLAG_INHERIT,
-                    HANDLE_FLAG_INHERIT,
-                )
-            } == 0
+            if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) }
+                == 0
             {
                 return Err(io::Error::last_os_error());
             }
-            inherit_handles.push(handle.as_raw_handle());
         }
         unsafe {
             attributes.set(
                 PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
                 inherit_handles.as_ptr().cast(),
-                mem::size_of_val(inherit_handles.as_slice()),
+                mem::size_of_val(&inherit_handles),
             )?;
         }
-        readers.extend([
-            (stdout_read, OutputStream::Stdout),
-            (stderr_read, OutputStream::Stderr),
-        ]);
-        input = match command.input {
-            ExecInput::None {} => {
-                drop(stdin_write);
-                Input::none()
-            }
-            ExecInput::Bytes { data } => Input::new(
-                InputSink::NativePipe(stdin_write),
-                Some(data.into_inner()),
-                true,
-                false,
-                0,
-            ),
-            ExecInput::Pipe {} => Input::new(
-                InputSink::NativePipe(stdin_write),
-                None,
-                false,
-                true,
-                capacity,
-            ),
-        };
-        pty = None;
     }
     startup.lpAttributeList = attributes.raw();
     let mut information = PROCESS_INFORMATION::default();
     let flags = EXTENDED_STARTUPINFO_PRESENT
         | CREATE_UNICODE_ENVIRONMENT
-        | if pty.is_none() { CREATE_NO_WINDOW } else { 0 };
+        | if has_pipes { CREATE_NO_WINDOW } else { 0 };
     // SAFETY: all buffers and attribute values remain alive through this call.
     // The JOB_LIST attribute establishes ownership before the primary thread runs.
     if unsafe {
@@ -514,7 +532,7 @@ fn spawn_inner<S: OutputSink>(
             cmdline.as_mut_ptr(),
             ptr::null::<SECURITY_ATTRIBUTES>(),
             ptr::null(),
-            i32::from(pty.is_none()),
+            i32::from(has_pipes),
             flags,
             env.as_mut_ptr().cast(),
             cwd.as_ptr(),
@@ -530,11 +548,10 @@ fn spawn_inner<S: OutputSink>(
     };
     let thread = unsafe { OwnedHandle::from_raw_handle(information.hThread) };
     drop(thread);
-    drop(child_handles);
     let group = Group {
         pgid: information.dwProcessId,
         leader_start_time: crate::process_group::process_start_time(information.dwProcessId),
         job: Some(job),
     };
-    Execution::start_native(group, child, pty, readers, input, sink, redactions, options)
+    Ok((child, group))
 }

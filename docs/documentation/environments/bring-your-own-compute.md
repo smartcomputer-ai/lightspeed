@@ -7,7 +7,8 @@ inbound daemon port.
 
 This walkthrough connects a Linux or macOS machine, selects it for a session,
 and runs `pwd` to verify the connection. It uses persistent registration so
-the machine keeps its environment across restarts. For Kubernetes and
+the machine keeps its environment across restarts. For a Windows machine,
+see [Run envd on a Windows desktop](windows-desktop.md). For Kubernetes and
 systemd, see [Run registered daemons](registered-daemons.md).
 
 ## Prepare the machine

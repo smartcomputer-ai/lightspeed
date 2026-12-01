@@ -612,7 +612,7 @@ running keeps `idleForMs` at zero like running work.
 
 ### Configured servers
 
-The included daemon supports `server/*` on Linux and macOS. A server is a
+The included daemon supports `server/*` on Linux, macOS, and Windows. A server is a
 process the operator installs on the environment and Lightspeed talks to over
 stdin and stdout, one line per message. Two kinds exist:
 
@@ -655,6 +655,11 @@ holds only a standard `mcpServers` object is a valid `servers.json`.
 | `env` | Optional string map of environment variables for the process. Values are literal: `${VAR}` is not expanded. |
 | `type` | Optional. Only `"stdio"` is accepted. |
 | `displayName` | Optional. Defaults to the name. |
+
+On Windows, envd appends `.exe` to a command without an extension and matches
+`PATH` and other environment variable names without regard to case. To launch a
+`.cmd` or `.ps1` script, configure an executable shell or adapter as the command
+and pass the script in its arguments.
 
 envd refuses to start when it cannot honor a definition, and its error names
 the entry. This includes a `url` or a `type` other than `stdio`, because
@@ -792,14 +797,17 @@ so this window is what stops an unused one. The key's next start then gets a
 new process, and the state the old process held is gone.
 
 During a managed shutdown, envd refuses `server/start` with `failedPrecondition`
-(`environmentClosed`) and stops its live instances. It requests graceful
-termination and kills any tree still running after `limits.server.stopGraceMs`.
+(`environmentClosed`) and stops its live instances. On Linux and macOS, it
+requests graceful termination and kills any tree still running after
+`limits.server.stopGraceMs`. On Windows, it immediately terminates the owned
+Job Object and advertises a stop grace of zero.
 An instance that stops and settles is `stopped`. If envd has to abandon
 supervision, it kills the tree and records `interrupted`. After an abrupt exit,
-the next daemon start kills surviving process groups from the same boot and
-marks formerly live instances `interrupted`. Journals survive in the state
-directory. Clients can drain the old instance and launch a new one with a fresh
-`instanceId`, or with the same key.
+Windows closes the Job Objects and terminates their members. On Linux and
+macOS, the next daemon start kills surviving process groups from the same boot.
+On all three platforms, restart marks formerly live instances `interrupted`.
+Journals survive in the state directory. Clients can drain the old instance
+and launch a new one with a fresh `instanceId`, or with the same key.
 
 Start and send receipts remain with the instance record after its journal is
 released. An ended instance can expire after `limits.server.recordRetentionMs`

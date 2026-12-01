@@ -18,11 +18,9 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::sync::Mutex;
 
-use crate::{
-    exec::spawn_record::SpawnRecord,
-    process_group,
-    state_db::{self, Durability},
-};
+use crate::state_db::{self, Durability};
+#[cfg(not(windows))]
+use crate::{exec::spawn_record::SpawnRecord, process_group};
 
 #[derive(Clone)]
 pub(super) struct ServerStore(Arc<Mutex<Inner>>);
@@ -123,6 +121,8 @@ impl ServerStore {
 
     fn recover(connection: &mut Connection) -> Result<(), StoreError> {
         let tx = connection.transaction()?;
+        // Windows closes the non-inheritable Job Object with the old daemon.
+        #[cfg(not(windows))]
         {
             let boot = process_group::boot_id();
             let mut stmt = tx.prepare(
@@ -218,6 +218,7 @@ impl ServerStore {
         .await
     }
 
+    #[cfg(not(windows))]
     pub(super) async fn record_group(
         &self,
         id: &ServerInstanceId,

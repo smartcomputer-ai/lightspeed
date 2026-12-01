@@ -19,6 +19,8 @@ use std::{
     time::Duration,
 };
 
+#[cfg(not(windows))]
+use environment_protocol::ids::DaemonInstanceId;
 use environment_protocol::{
     data::server::{
         JournalRelease, ReadServerParams, ReadServerResponse, SendServerParams, SendServerResponse,
@@ -26,11 +28,9 @@ use environment_protocol::{
         StartServerParams, StartServerResponse, StopServerParams, StopServerResponse,
     },
     error::{PreconditionReason, ProtocolError},
-    ids::{DaemonInstanceId, ServerDriverId, ServerInstanceId, ServerName},
+    ids::{ServerDriverId, ServerInstanceId, ServerName},
 };
 use tokio::{
-    io::AsyncWriteExt,
-    process::{Child, ChildStdin},
     sync::{Mutex as AsyncMutex, watch},
     time::{Instant, sleep_until, timeout, timeout_at},
 };
@@ -57,6 +57,7 @@ pub(crate) struct ServerConfig {
     pub state_dir: PathBuf,
     pub confinement: Arc<Confinement>,
     pub scrubbed_env: Vec<String>,
+    #[cfg(not(windows))]
     pub instance_id: DaemonInstanceId,
     pub limits: ServerLimits,
     pub max_wait_ms: u64,
@@ -86,7 +87,7 @@ struct Instance {
     group: Group,
     // One writer at a time owns the receipt reservation, the complete line
     // write and the outcome commit. Readers and stop never take this mutex.
-    stdin: AsyncMutex<Option<ChildStdin>>,
+    stdin: AsyncMutex<Option<launch::Stdin>>,
     changed: watch::Sender<()>,
     space: watch::Sender<()>,
     stop: CancellationToken,
@@ -208,7 +209,7 @@ impl ServerManager {
     }
 
     /// Refuse new starts, stop every live instance through the `server/stop`
-    /// path (terminate, grace, kill) and wait for their final states. What
+    /// path and wait for their final states. What
     /// has not settled within the stop and drain graces is killed and
     /// recorded as interrupted.
     pub(crate) async fn shutdown_and_wait(&self) {
@@ -306,24 +307,36 @@ impl ServerManager {
         let definition = definition.expect("new reservations require a configured server");
         // Errors after reservation settle the same durable start identity.
         let started = async {
-            let cwd = match &params.cwd {
-                Some(cwd) => manager.config.confinement.resolve_directory(cwd)?,
-                None => manager.config.cwd.clone(),
-            };
             let key = match &params.instance {
                 ServerInstanceSelection::Key { key, .. } => Some(key),
                 ServerInstanceSelection::Id { .. } => None,
             };
-            launch::spawn(
-                definition,
-                &cwd,
-                &manager.config.scrubbed_env,
-                key,
-                &id,
-                &manager.config.instance_id,
-                &manager.store,
-            )
-            .await
+            #[cfg(windows)]
+            {
+                let cwd = crate::exec::pin_cwd(
+                    &manager.config.confinement,
+                    params.cwd.as_ref(),
+                    &manager.config.cwd,
+                )?;
+                launch::spawn(definition, cwd.path(), &manager.config.scrubbed_env, key).await
+            }
+            #[cfg(not(windows))]
+            {
+                let cwd = match &params.cwd {
+                    Some(cwd) => manager.config.confinement.resolve_directory(cwd)?,
+                    None => manager.config.cwd.clone(),
+                };
+                launch::spawn(
+                    definition,
+                    &cwd,
+                    &manager.config.scrubbed_env,
+                    key,
+                    &id,
+                    &manager.config.instance_id,
+                    &manager.store,
+                )
+                .await
+            }
         }
         .await;
         let (mut child, group) = match started {
@@ -336,8 +349,7 @@ impl ServerManager {
         };
         let state = ServerInstanceState::Running {};
         if let Err(error) = manager.store.set_state(&id, state.clone()).await {
-            group.signal(GroupSignal::Kill);
-            let _ = child.kill().await;
+            launch::kill(&mut child.process, &group).await;
             return Err(error);
         }
         let lease = idle_stop_ms.unwrap_or(manager.config.limits.read_lease_ms);
@@ -412,10 +424,7 @@ impl ServerManager {
             SendReservation::New { written_after } => written_after,
         };
         let stdin = input.expect("only an open writer can reserve a send");
-        let write = async {
-            stdin.write_all(params.data.as_bytes()).await?;
-            stdin.write_all(b"\n").await
-        };
+        let write = launch::write_line(stdin, params.data.as_bytes());
         let instance = live.as_ref().expect("new sends require a live instance");
         let complete = tokio::select! {
             biased;
@@ -531,9 +540,13 @@ fn is_terminal(state: &ServerInstanceState) -> bool {
     )
 }
 
-async fn supervise(manager: Arc<Manager>, instance: Arc<Instance>, mut child: Child) {
-    let stdout = child.stdout.take().expect("server stdout is piped");
-    let stderr = child.stderr.take().expect("server stderr is piped");
+async fn supervise(manager: Arc<Manager>, instance: Arc<Instance>, child: launch::Child) {
+    let launch::Child {
+        mut process,
+        stdout,
+        stderr,
+        ..
+    } = child;
     let group = &instance.group;
     let grace = Duration::from_millis(manager.config.limits.stop_grace_ms);
     let failed = CancellationToken::new();
@@ -553,15 +566,15 @@ async fn supervise(manager: Arc<Manager>, instance: Arc<Instance>, mut child: Ch
     };
     let wait = async {
         let status = tokio::select! {
-            status = child.wait() => status,
+            status = process.wait() => status,
             _ = failed.cancelled() => {
                 group.signal(GroupSignal::Kill);
-                child.wait().await
+                process.wait().await
             },
             _ = instance.stop.cancelled() => {
                 // Reap the root concurrently so its zombie cannot consume
                 // the full graceful-stop budget.
-                tokio::join!(child.wait(), group.clone().terminate(grace)).0
+                tokio::join!(process.wait(), group.clone().terminate(grace)).0
             }
         };
         // A naturally exiting root can leave a descendant holding its pipes.
@@ -582,8 +595,7 @@ async fn supervise(manager: Arc<Manager>, instance: Arc<Instance>, mut child: Ch
             Err(error) => ServerInstanceState::Failed { error },
         },
         None => {
-            group.signal(GroupSignal::Kill);
-            let _ = child.kill().await;
+            launch::kill(&mut process, group).await;
             instance.swept.cancel();
             ServerInstanceState::Interrupted {}
         }

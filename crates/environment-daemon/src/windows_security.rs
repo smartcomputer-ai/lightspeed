@@ -39,8 +39,8 @@ use windows_sys::{
             },
             DACL_SECURITY_INFORMATION, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
             GetSecurityDescriptorOwner, GetTokenInformation, OWNER_SECURITY_INFORMATION,
-            PROTECTED_DACL_SECURITY_INFORMATION, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
-            TokenUser, UNPROTECTED_DACL_SECURITY_INFORMATION,
+            PROTECTED_DACL_SECURITY_INFORMATION, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
+            TOKEN_QUERY, TOKEN_USER, TokenUser, UNPROTECTED_DACL_SECURITY_INFORMATION,
         },
         Storage::FileSystem::{
             BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_ATTRIBUTE_DIRECTORY,
@@ -153,6 +153,17 @@ impl Drop for LocalAllocation {
 }
 
 struct PrivateDescriptor(LocalAllocation);
+
+pub(crate) fn with_private_security_attributes<T>(
+    create: impl FnOnce(&mut SECURITY_ATTRIBUTES) -> io::Result<T>,
+) -> io::Result<T> {
+    let descriptor = PrivateDescriptor::new(false)?;
+    create(&mut SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor.0.0,
+        bInheritHandle: 0,
+    })
+}
 
 impl PrivateDescriptor {
     fn new(directory: bool) -> io::Result<Self> {

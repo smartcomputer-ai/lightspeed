@@ -456,6 +456,12 @@ Found in the first live session (2026-12-01): an environment attached with
 `jobs` access offered no servers, because the check accepted only exactly
 `exec`. It now accepts `exec` or more, and a test covers every access level.
 
+Windows envd now loads both sections of `servers.json` and exposes the same
+server RPCs and journals. Launch uses the native non-breakaway, kill-on-close
+Job Object, and restart reconciles previously live instances as interrupted.
+Windows packaged release acceptance exercises both catalog sections, send
+replay, and cleanup of a server descendant after abrupt daemon exit.
+
 Not verified:
 
 - **A live session.** No run with a model has used an environment MCP server

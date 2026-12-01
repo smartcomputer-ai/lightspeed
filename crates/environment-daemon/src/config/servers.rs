@@ -18,7 +18,6 @@ use anyhow::{Context, Result, bail, ensure};
 use environment_protocol::{
     data::{
         exec::{CommandSpec, ExecInput},
-        platform::{ProcessTree, TerminationMode},
         server::{SERVER_KEY_ENV, ServerCapabilities, ServerDescriptor, ServerLimits},
     },
     ids::{ServerDriverId, ServerName},
@@ -26,7 +25,7 @@ use environment_protocol::{
 };
 use serde::Deserialize;
 
-pub(crate) const FILE_NAME: &str = "servers.json";
+use super::SERVER_CONFIG_FILE_NAME;
 
 const MAX_MESSAGE_BYTES: u64 = 8 * 1024 * 1024;
 const DEFAULT_JOURNAL_BYTES: u64 = 1024 * 1024 * 1024;
@@ -93,7 +92,7 @@ struct LaunchFile {
 
 impl ServerSettings {
     pub fn load(state_dir: &Path) -> Result<Option<Self>> {
-        let path = state_dir.join(FILE_NAME);
+        let path = state_dir.join(SERVER_CONFIG_FILE_NAME);
         let file: LaunchFile = match File::open(&path) {
             Ok(file) => serde_json::from_reader(std::io::BufReader::new(file))
                 .with_context(|| format!("decode {}", path.display()))?,
@@ -142,8 +141,8 @@ impl ServerSettings {
         Ok(Self {
             capabilities: ServerCapabilities {
                 servers,
-                tree: ProcessTree::PosixProcessGroup,
-                termination: TerminationMode::GracefulThenKill,
+                tree: crate::process_group::TREE,
+                termination: crate::process_group::TERMINATION,
             },
             definitions,
             limits: ServerLimits {
@@ -152,7 +151,7 @@ impl ServerSettings {
                 max_read_bytes: MAX_MESSAGE_BYTES,
                 max_unacknowledged_bytes,
                 max_stderr_bytes: 64 * 1024,
-                stop_grace_ms: 5000,
+                stop_grace_ms: if cfg!(windows) { 0 } else { 5_000 },
                 read_lease_ms: READ_LEASE.as_millis() as u64,
                 record_retention_ms: RECORD_RETENTION.as_millis() as u64,
                 unread_retention_ms: UNREAD_RETENTION.as_millis() as u64,
@@ -197,11 +196,15 @@ fn server(
         !spec
             .env
             .keys()
-            .any(|name| super::is_scrubbed_env_name(name) || name == SERVER_KEY_ENV),
+            .any(|name| super::is_scrubbed_env_name(name) || same_env_name(name, SERVER_KEY_ENV)),
         "sets a daemon-reserved environment variable"
     );
     // Resolve before accepting any caller-selected cwd.
-    let program = installed_program(&spec.argv[0], spec.env.get("PATH"))?;
+    let path = spec
+        .env
+        .iter()
+        .find_map(|(name, value)| same_env_name(name, "PATH").then_some(value.as_str()));
+    let program = installed_program(&spec.argv[0], path)?;
     spec.argv[0] = program
         .into_os_string()
         .into_string()
@@ -223,11 +226,35 @@ fn server(
     ))
 }
 
-fn installed_program(program: &str, configured_path: Option<&String>) -> Result<PathBuf> {
-    let is_executable = |path: &Path| {
+#[cfg(windows)]
+use crate::exec::windows::same_env_name;
+
+#[cfg(not(windows))]
+fn same_env_name(left: &str, right: &str) -> bool {
+    left == right
+}
+
+fn is_executable(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        path.is_file()
+    }
+    #[cfg(not(windows))]
+    {
         path.is_file() && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
-    };
+    }
+}
+
+fn installed_program(program: &str, configured_path: Option<&str>) -> Result<PathBuf> {
     let path = Path::new(program);
+    ensure!(
+        path.is_absolute() || path.file_name().is_some_and(|name| name == program),
+        "server executable must be an absolute path or a program name: {program}"
+    );
+    #[cfg(windows)]
+    let executable = crate::exec::windows::executable_name(path)?;
+    #[cfg(windows)]
+    let path = executable.as_path();
     if path.is_absolute() {
         ensure!(
             is_executable(path),
@@ -235,16 +262,12 @@ fn installed_program(program: &str, configured_path: Option<&String>) -> Result<
         );
         return Ok(path.to_owned());
     }
-    ensure!(
-        path.file_name().is_some_and(|name| name == program),
-        "server executable must be an absolute path or a program name: {program}"
-    );
     let search = configured_path
         .map(std::ffi::OsString::from)
         .or_else(|| std::env::var_os("PATH"));
     if let Some(search) = search {
         for directory in std::env::split_paths(&search).filter(|dir| dir.is_absolute()) {
-            let candidate = directory.join(program);
+            let candidate = directory.join(path);
             if is_executable(&candidate) {
                 return Ok(candidate);
             }
@@ -258,9 +281,24 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn test_program() -> PathBuf {
+        #[cfg(windows)]
+        {
+            PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                .join("System32/WindowsPowerShell/v1.0/powershell.exe")
+        }
+        #[cfg(not(windows))]
+        {
+            PathBuf::from("/bin/sh")
+        }
+    }
+
     fn definition() -> serde_json::Value {
-        json!({"displayName": "Terminal server", "command": "sh", "args": ["-s"],
-            "env": {"PATH": "/bin", "LOCAL_SETTING": "private"}})
+        let program = test_program();
+        let path_name = if cfg!(windows) { "Path" } else { "PATH" };
+        json!({"displayName": "Terminal server", "command": program.file_stem().unwrap().to_str().unwrap(),
+            "args": ["a test argument"],
+            "env": {path_name: program.parent().unwrap(), "LOCAL_SETTING": "private"}})
     }
 
     fn settings(file: serde_json::Value) -> Result<ServerSettings> {
@@ -271,7 +309,8 @@ mod tests {
     fn resolves_installed_program_before_launch_and_only_advertises_its_descriptor() {
         let settings = settings(json!({"agentServers": {"terminal": definition()}})).unwrap();
         let definition = settings.definitions.values().next().unwrap();
-        assert_eq!(definition.argv, ["/bin/sh", "-s"]);
+        assert_eq!(Path::new(&definition.argv[0]), test_program());
+        assert_eq!(definition.argv[1..], ["a test argument"]);
         assert_eq!(definition.env["LOCAL_SETTING"], "private");
         assert_eq!(
             serde_json::to_value(&settings.capabilities.servers).unwrap(),
@@ -285,8 +324,8 @@ mod tests {
     fn a_standard_mcp_servers_file_loads_as_it_is() {
         let settings = settings(json!({
             "mcpServers": {
-                "shell": {"type": "stdio", "command": "/bin/sh", "args": ["-s"], "env": {"A": "${B}"}},
-                "bare": {"command": "/bin/sh"}
+                "shell": {"type": "stdio", "command": test_program(), "args": ["-s"], "env": {"A": "${B}"}},
+                "bare": {"command": test_program()}
             }
         }))
         .unwrap();
@@ -371,5 +410,23 @@ mod tests {
         ] {
             assert!(settings(value.clone()).is_err(), "{value}");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_requires_a_native_executable_and_reserves_the_server_key_ignoring_case() {
+        let mut batch = definition();
+        batch["command"] = json!("npx.cmd");
+        let error = settings(json!({"mcpServers": {"batch": batch}}))
+            .err()
+            .unwrap();
+        assert!(format!("{error:#}").contains("requires an .exe"));
+
+        let mut keyed = definition();
+        keyed["env"]["Lightspeed_Server_Key"] = json!("operator-set");
+        let error = settings(json!({"mcpServers": {"keyed": keyed}}))
+            .err()
+            .unwrap();
+        assert!(format!("{error:#}").contains("daemon-reserved environment variable"));
     }
 }
