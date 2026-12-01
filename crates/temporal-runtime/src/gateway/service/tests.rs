@@ -682,15 +682,13 @@ async fn a_token_declaration_writes_settings_over_active_token_credentials_only(
     .await;
     let (held, update) = credentials_api::token_credential_update(&token, &draft, 4_000)
         .expect("an active token credential can be declared");
-    assert_eq!(held, expected);
+    assert_eq!(held.as_ref(), Some(&expected));
     // The update keeps pointing at the held value; the caller swaps in the
     // new sealed secret only when the token differs.
-    assert_eq!(update.access_token_secret, expected);
-    assert_ne!(draft.secret.secret_id, expected);
-    assert_eq!(
-        draft.secret.secret_kind,
-        credentials::SECRET_KIND_STATIC_TOKEN
-    );
+    assert_eq!(update.access_token_secret.as_ref(), Some(&expected));
+    let secret = draft.secret.as_ref().expect("an import carries its token");
+    assert_ne!(secret.secret_id, expected);
+    assert_eq!(secret.secret_kind, credentials::SECRET_KIND_STATIC_TOKEN);
     assert_eq!(update.display_name.as_deref(), Some("Tracker"));
     assert_eq!(update.scopes, ["read"]);
     assert_eq!(update.metadata, serde_json::json!({"owner": "ops"}));
@@ -706,7 +704,7 @@ async fn a_token_declaration_writes_settings_over_active_token_credentials_only(
                 grant_id: "authgrant_upstream".to_owned(),
                 provider_id: None,
                 exposure: api::CredentialGrantExposure::Brokered,
-                token: "never-logged".to_owned(),
+                token: Some("never-logged".to_owned()),
                 display_name: None,
                 subject_hint: None,
                 scopes: Vec::new(),
@@ -767,6 +765,279 @@ async fn a_token_declaration_writes_settings_over_active_token_credentials_only(
             .expect_err("exposure and provider never change");
         assert_eq!(error.kind, AgentApiErrorKind::Conflict);
     }
+}
+
+fn tracker_put(token: Option<&str>, display_name: &str, dry_run: bool) -> CredentialGrantPutParams {
+    CredentialGrantPutParams {
+        grant_id: "tracker-token".to_owned(),
+        provider_id: None,
+        exposure: api::CredentialGrantExposure::Brokered,
+        token: token.map(str::to_owned),
+        display_name: Some(display_name.to_owned()),
+        subject_hint: None,
+        scopes: Vec::new(),
+        audience: None,
+        expires_at_ms: None,
+        metadata: None,
+        dry_run,
+    }
+}
+
+/// `credentials/grants/put` as the gateway runs it, over the given stores.
+async fn declare_tracker(
+    grants: &dyn credentials::CredentialGrantStore,
+    secrets: &dyn credentials::SecretStore,
+    params: CredentialGrantPutParams,
+    now_ms: i64,
+) -> Result<CredentialGrantPutResponse, AgentApiError> {
+    let dry_run = params.dry_run;
+    // The draft records who is declaring, so it needs a caller.
+    let draft = crate::gateway::request_context::with_request_context(
+        crate::gateway::request_context::RequestContext::local(api::AccessScope::Deployment),
+        async move { credentials_api::credential_grant_put_draft(params, now_ms) },
+    )
+    .await?;
+    credentials_api::declare_token_credential(grants, secrets, draft, dry_run, now_ms).await
+}
+
+async fn stored_value(
+    grants: &dyn credentials::CredentialGrantStore,
+    secrets: &dyn credentials::SecretStore,
+) -> Option<String> {
+    let grant = grants
+        .read_grant(&credentials::CredentialGrantId::new("tracker-token"))
+        .await
+        .expect("the credential exists");
+    let secret_id = grant.access_token_secret?;
+    let (_, value) = secrets.read_secret(&secret_id).await.expect("value");
+    Some(value.expose().to_owned())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_token_credential_is_declared_without_its_value_and_gets_one_later() {
+    let grants = credentials::InMemoryCredentialGrantStore::new();
+    let secrets = credentials::InMemorySecretStore::new();
+    let missing = || async {
+        matches!(
+            grants
+                .read_grant(&credentials::CredentialGrantId::new("tracker-token"))
+                .await,
+            Err(credentials::CredentialRegistryError::GrantNotFound { .. })
+        )
+    };
+
+    // Missing, no token: a dry run says it would be created without a value
+    // and writes nothing.
+    let preview = declare_tracker(&grants, &secrets, tracker_put(None, "Tracker", true), 4_000)
+        .await
+        .expect("dry run");
+    assert!(preview.created && !preview.token_replaced);
+    assert!(!preview.grant.has_access_token);
+    assert_eq!(preview.grant.status, api::CredentialGrantStatus::Active);
+    assert!(missing().await);
+
+    // Created without a value, and still active.
+    let created = declare_tracker(&grants, &secrets, tracker_put(None, "Tracker", false), 4_000)
+        .await
+        .expect("create without a value");
+    assert!(created.created && !created.token_replaced);
+    assert!(!created.grant.has_access_token);
+    assert_eq!(created.grant.status, api::CredentialGrantStatus::Active);
+    assert_eq!(stored_value(&grants, &secrets).await, None);
+
+    // Exists without a value, no token, same settings: unchanged.
+    let same = declare_tracker(&grants, &secrets, tracker_put(None, "Tracker", false), 5_000)
+        .await
+        .expect("declare again");
+    assert!(!same.created && !same.token_replaced);
+    assert_eq!(same.grant.updated_at_ms, created.grant.updated_at_ms);
+
+    // Exists without a value, no token, other settings: they change and it
+    // still has no value; a dry run only reports it.
+    let preview = declare_tracker(&grants, &secrets, tracker_put(None, "Issues", true), 5_000)
+        .await
+        .expect("dry run");
+    assert_eq!(preview.grant.display_name.as_deref(), Some("Issues"));
+    assert!(!preview.token_replaced && !preview.grant.has_access_token);
+    let renamed = declare_tracker(&grants, &secrets, tracker_put(None, "Issues", false), 5_000)
+        .await
+        .expect("rename without a value");
+    assert!(!renamed.created && !renamed.token_replaced);
+    assert_eq!(renamed.grant.display_name.as_deref(), Some("Issues"));
+    assert!(!renamed.grant.has_access_token);
+
+    // Exists without a value, with a token: the first value is set. A dry
+    // run reports it without storing it.
+    let preview = declare_tracker(
+        &grants,
+        &secrets,
+        tracker_put(Some("first-token"), "Issues", true),
+        6_000,
+    )
+    .await
+    .expect("dry run");
+    assert!(!preview.created && preview.token_replaced);
+    assert!(preview.grant.has_access_token);
+    assert_eq!(stored_value(&grants, &secrets).await, None);
+    let set = declare_tracker(
+        &grants,
+        &secrets,
+        tracker_put(Some("first-token"), "Issues", false),
+        6_000,
+    )
+    .await
+    .expect("set the first value");
+    assert!(!set.created && set.token_replaced);
+    assert!(set.grant.has_access_token);
+    assert_eq!(
+        stored_value(&grants, &secrets).await.as_deref(),
+        Some("first-token")
+    );
+
+    // Exists with a value, the same token: unchanged.
+    let same = declare_tracker(
+        &grants,
+        &secrets,
+        tracker_put(Some("first-token"), "Issues", false),
+        7_000,
+    )
+    .await
+    .expect("declare again");
+    assert!(!same.created && !same.token_replaced);
+    assert_eq!(same.grant.updated_at_ms, set.grant.updated_at_ms);
+
+    // Exists with a value, no token: unchanged with its settings, and other
+    // settings change while the value is kept.
+    let same = declare_tracker(&grants, &secrets, tracker_put(None, "Issues", false), 7_000)
+        .await
+        .expect("declare without the token");
+    assert!(!same.created && !same.token_replaced);
+    assert_eq!(same.grant.updated_at_ms, set.grant.updated_at_ms);
+    let renamed = declare_tracker(&grants, &secrets, tracker_put(None, "Tracker", false), 7_000)
+        .await
+        .expect("rename keeping the value");
+    assert!(!renamed.token_replaced && renamed.grant.has_access_token);
+    assert_eq!(renamed.grant.display_name.as_deref(), Some("Tracker"));
+    assert_eq!(
+        stored_value(&grants, &secrets).await.as_deref(),
+        Some("first-token")
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_token_credential_declared_with_its_value_is_created_with_it() {
+    let grants = credentials::InMemoryCredentialGrantStore::new();
+    let secrets = credentials::InMemorySecretStore::new();
+    let created = declare_tracker(
+        &grants,
+        &secrets,
+        tracker_put(Some("tracker-token-value"), "Tracker", false),
+        4_000,
+    )
+    .await
+    .expect("create with a value");
+    assert!(created.created && !created.token_replaced);
+    assert!(created.grant.has_access_token);
+    assert_eq!(
+        stored_value(&grants, &secrets).await.as_deref(),
+        Some("tracker-token-value")
+    );
+}
+
+/// A secret store that lets another writer give the credential a value
+/// right after this declaration stored its own, before it is written.
+struct RacingSecrets<'a> {
+    inner: credentials::InMemorySecretStore,
+    grants: &'a credentials::InMemoryCredentialGrantStore,
+    stored: std::sync::Mutex<Vec<credentials::SecretId>>,
+}
+
+#[async_trait::async_trait]
+impl credentials::SecretStore for RacingSecrets<'_> {
+    async fn put_secret(
+        &self,
+        record: credentials::PutSecretRecord,
+    ) -> Result<credentials::SecretRecordMeta, credentials::CredentialRegistryError> {
+        self.stored.lock().unwrap().push(record.secret_id.clone());
+        let meta = self.inner.put_secret(record).await?;
+        let grant_id = credentials::CredentialGrantId::new("tracker-token");
+        let current = self.grants.read_grant(&grant_id).await?;
+        let raced = self
+            .grants
+            .update_token_credential(
+                &grant_id,
+                current.access_token_secret.as_ref(),
+                credentials::TokenCredentialUpdate {
+                    access_token_secret: Some(credentials::SecretId::new("authsec_racer")),
+                    display_name: current.display_name,
+                    subject_hint: current.subject_hint,
+                    scopes: current.scopes,
+                    audience: current.audience,
+                    metadata: current.metadata,
+                    expires_at_ms: current.expires_at_ms,
+                    updated_at_ms: current.updated_at_ms,
+                },
+            )
+            .await?;
+        assert!(raced.is_some(), "the other writer goes first");
+        Ok(meta)
+    }
+
+    async fn read_secret(
+        &self,
+        secret_id: &credentials::SecretId,
+    ) -> Result<
+        (credentials::SecretRecordMeta, credentials::SecretValue),
+        credentials::CredentialRegistryError,
+    > {
+        self.inner.read_secret(secret_id).await
+    }
+
+    async fn delete_secret(
+        &self,
+        secret_id: &credentials::SecretId,
+    ) -> Result<(), credentials::CredentialRegistryError> {
+        self.inner.delete_secret(secret_id).await
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn setting_a_first_value_loses_to_a_concurrent_one_and_cleans_up() {
+    let grants = credentials::InMemoryCredentialGrantStore::new();
+    let plain = credentials::InMemorySecretStore::new();
+    declare_tracker(&grants, &plain, tracker_put(None, "Tracker", false), 4_000)
+        .await
+        .expect("create without a value");
+    let secrets = RacingSecrets {
+        inner: credentials::InMemorySecretStore::new(),
+        grants: &grants,
+        stored: Default::default(),
+    };
+
+    let error = declare_tracker(
+        &grants,
+        &secrets,
+        tracker_put(Some("first-token"), "Tracker", false),
+        5_000,
+    )
+    .await
+    .expect_err("another writer set a value first");
+    assert_eq!(error.kind, AgentApiErrorKind::Conflict);
+    // The other writer's value stands, and this declaration's is removed.
+    assert_eq!(
+        grants
+            .read_grant(&credentials::CredentialGrantId::new("tracker-token"))
+            .await
+            .expect("read")
+            .access_token_secret,
+        Some(credentials::SecretId::new("authsec_racer"))
+    );
+    let ours = secrets.stored.lock().unwrap().clone();
+    assert_eq!(ours.len(), 1);
+    assert!(matches!(
+        secrets.inner.read_secret(&ours[0]).await,
+        Err(credentials::CredentialRegistryError::SecretNotFound { .. })
+    ));
 }
 
 fn header_input(headers: serde_json::Value) -> api::McpServerInput {

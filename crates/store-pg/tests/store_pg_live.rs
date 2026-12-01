@@ -2870,7 +2870,7 @@ async fn pg_live_token_credential_update_writes_only_over_the_expected_value() {
         .await
         .expect("create grant");
     let replacement = |secret: &str| credentials::TokenCredentialUpdate {
-        access_token_secret: SecretId::new(secret),
+        access_token_secret: Some(SecretId::new(secret)),
         display_name: Some("Replaced".to_owned()),
         subject_hint: Some("ops".to_owned()),
         scopes: vec!["read".to_owned(), "write".to_owned()],
@@ -2883,7 +2883,7 @@ async fn pg_live_token_credential_update_writes_only_over_the_expected_value() {
     let swapped = store
         .update_token_credential(
             &grant_id,
-            &SecretId::new("authsec_replace_old"),
+            Some(&SecretId::new("authsec_replace_old")),
             replacement("authsec_replace_new"),
         )
         .await
@@ -2910,7 +2910,7 @@ async fn pg_live_token_credential_update_writes_only_over_the_expected_value() {
     let kept = store
         .update_token_credential(
             &grant_id,
-            &SecretId::new("authsec_replace_new"),
+            Some(&SecretId::new("authsec_replace_new")),
             settings_only,
         )
         .await
@@ -2932,7 +2932,7 @@ async fn pg_live_token_credential_update_writes_only_over_the_expected_value() {
         store
             .update_token_credential(
                 &grant_id,
-                &SecretId::new("authsec_replace_old"),
+                Some(&SecretId::new("authsec_replace_old")),
                 replacement("authsec_replace_late"),
             )
             .await
@@ -2957,12 +2957,76 @@ async fn pg_live_token_credential_update_writes_only_over_the_expected_value() {
         store
             .update_token_credential(
                 &CredentialGrantId::new("authgrant_replace_missing"),
-                &SecretId::new("authsec_replace_new"),
+                Some(&SecretId::new("authsec_replace_new")),
                 replacement("authsec_replace_late"),
             )
             .await,
         Err(CredentialRegistryError::GrantNotFound { .. })
     ));
+    // A writer that saw no value loses against a credential that has one.
+    assert!(
+        store
+            .update_token_credential(&grant_id, None, replacement("authsec_replace_late"))
+            .await
+            .expect("replace")
+            .is_none()
+    );
+
+    // A credential created without a value: its settings change while it
+    // has none, its first value is set over none, and a second writer that
+    // also saw none then loses.
+    let unset_id = CredentialGrantId::new("authgrant_replace_unset");
+    store
+        .create_grant(CreateCredentialGrantRecord {
+            grant_id: unset_id.clone(),
+            provider_id: "static".to_owned(),
+            provider_kind: CredentialProviderKind::StaticToken,
+            exposure: credentials::CredentialGrantExposure::Brokered,
+            created_by: api::Attribution::Local,
+            display_name: None,
+            subject_hint: None,
+            scopes: Vec::new(),
+            audience: None,
+            access_token_secret: None,
+            refresh_token_secret: None,
+            oauth_client: None,
+            expires_at_ms: None,
+            status: CredentialGrantStatus::Active,
+            metadata: serde_json::Value::Object(Default::default()),
+            created_at_ms: 10,
+        })
+        .await
+        .expect("create a credential without a value");
+    let renamed = store
+        .update_token_credential(
+            &unset_id,
+            None,
+            credentials::TokenCredentialUpdate {
+                access_token_secret: None,
+                ..replacement("authsec_replace_late")
+            },
+        )
+        .await
+        .expect("update settings")
+        .expect("still without a value");
+    assert_eq!(renamed.access_token_secret, None);
+    assert_eq!(renamed.display_name.as_deref(), Some("Replaced"));
+    let set = store
+        .update_token_credential(&unset_id, None, replacement("authsec_replace_late"))
+        .await
+        .expect("set the first value")
+        .expect("still without a value");
+    assert_eq!(
+        set.access_token_secret,
+        Some(SecretId::new("authsec_replace_late"))
+    );
+    assert!(
+        store
+            .update_token_credential(&unset_id, None, replacement("authsec_replace_old"))
+            .await
+            .expect("set again")
+            .is_none()
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]

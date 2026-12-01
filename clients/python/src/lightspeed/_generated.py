@@ -260,7 +260,7 @@ OPERATION_INFO = {
     'credentials/grants/lease': {'scope': 'service', 'access': {'kind': 'service'}, 'summary': 'Lease a retrievable credential grant', 'description': 'Service callers only. Resolves the current access token through the broker, records the lease, and returns it once. Cache only in memory until expiry minus margin (or at most five minutes without expiry), re-lease after target 401/403, and never persist or place the token in workflow payloads.', 'streaming': False, 'notifications': []},
     'credentials/grants/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read credential grant metadata', 'description': 'Returns creator attribution, provider binding, scopes, audience, expiry, status, and token-presence flags; access and refresh token values are never returned.', 'streaming': False, 'notifications': []},
     'credentials/grants/list': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'List credential grants', 'description': 'Lists non-secret grant metadata for the universe, optionally filtered by status.', 'streaming': False, 'notifications': []},
-    'credentials/grants/put': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Declare a token credential', 'description': 'Makes the token credential of this id exist with these settings and hold exactly the supplied token, encrypted on receipt. Repeating it changes nothing. A missing credential is created; a different token replaces the stored one for everything referencing the id. Conflict: another kind of grant, a revoked one, or changed exposure.', 'streaming': False, 'notifications': []},
+    'credentials/grants/put': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Declare a token credential', 'description': 'Makes the token credential of this id exist with these settings. A supplied token is encrypted and replaces a different stored one; without one the value is kept, or a missing credential is created without one and fails every use until it is set. Repeating it changes nothing. Conflict: another kind of grant, a revoked one, or changed exposure.', 'streaming': False, 'notifications': []},
     'credentials/grants/revoke': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Revoke a credential grant', 'description': 'Marks the grant unusable by token consumers while retaining non-secret audit metadata.', 'streaming': False, 'notifications': []},
     'credentials/clients/create': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Register an OAuth client', 'description': 'Stores provider endpoints and client identity; an optional plaintext client secret is encrypted and represented thereafter only by hasClientSecret.', 'streaming': False, 'notifications': []},
     'credentials/clients/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read OAuth client metadata', 'description': 'Returns endpoints, public client identity, defaults, and secret-presence state; the client secret is never returned.', 'streaming': False, 'notifications': []},
@@ -2404,13 +2404,13 @@ class GeneratedClient:
             params['status'] = status
         return cast(Api.CredentialGrantListResponse, await self._invoke('credentials/grants/list', params, headers))
 
-    async def put_credential_grant(self, grant_id: str, *, audience: str | None | Unset = UNSET, display_name: str | None | Unset = UNSET, dry_run: bool | Unset = UNSET, expires_at_ms: int | None | Unset = UNSET, exposure: Api.CredentialGrantExposure | Unset = UNSET, metadata: Any | Unset = UNSET, provider_id: str | None | Unset = UNSET, scopes: list[str] | Unset = UNSET, subject_hint: str | None | Unset = UNSET, token: str, headers: HeadersInput | None = None) -> Api.CredentialGrantPutResponse:
+    async def put_credential_grant(self, grant_id: str, *, audience: str | None | Unset = UNSET, display_name: str | None | Unset = UNSET, dry_run: bool | Unset = UNSET, expires_at_ms: int | None | Unset = UNSET, exposure: Api.CredentialGrantExposure | Unset = UNSET, metadata: Any | Unset = UNSET, provider_id: str | None | Unset = UNSET, scopes: list[str] | Unset = UNSET, subject_hint: str | None | Unset = UNSET, token: str | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.CredentialGrantPutResponse:
         """Declare a token credential
 
-        Makes the token credential of this id exist with these settings and hold exactly the
-        supplied token, encrypted on receipt. Repeating it changes nothing. A missing credential is
-        created; a different token replaces the stored one for everything referencing the id.
-        Conflict: another kind of grant, a revoked one, or changed exposure.
+        Makes the token credential of this id exist with these settings. A supplied token is
+        encrypted and replaces a different stored one; without one the value is kept, or a missing
+        credential is created without one and fails every use until it is set. Repeating it changes
+        nothing. Conflict: another kind of grant, a revoked one, or changed exposure.
 
         Args:
             dry_run: Report what the declaration would do without doing it.
@@ -2421,6 +2421,8 @@ class GeneratedClient:
                 material here.
             provider_id: Label recorded on the credential; `static` when absent. It cannot be
                 changed afterwards.
+            token: The credential's value. Absent creates a missing credential without a value and
+                keeps the value of one that exists.
         """
         params: dict[str, Any] = {}
         if audience is not UNSET:
@@ -2442,7 +2444,8 @@ class GeneratedClient:
             params['scopes'] = scopes
         if subject_hint is not UNSET:
             params['subjectHint'] = subject_hint
-        params['token'] = token
+        if token is not UNSET:
+            params['token'] = token
         return cast(Api.CredentialGrantPutResponse, await self._invoke('credentials/grants/put', params, headers))
 
     async def revoke_credential_grant(self, grant_id: str, *, headers: HeadersInput | None = None) -> Api.CredentialGrantRevokeResponse:

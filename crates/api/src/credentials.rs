@@ -58,6 +58,8 @@ pub struct CredentialGrantView {
     pub scopes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audience: Option<String>,
+    /// Whether the credential holds a value. False for a token credential
+    /// declared without one: every use of it fails until a value is set.
     pub has_access_token: bool,
     pub has_refresh_token: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -195,12 +197,18 @@ pub struct CredentialGrantReadResponse {
     pub grant: CredentialGrantView,
 }
 
-/// Declare a token credential (`staticToken`): its id, its settings and the
-/// token it holds. A credential that is missing is created. One that exists
-/// has its settings replaced by these (an absent field is unset) and, when it
-/// holds a different token, that token replaced, so MCP servers, headers,
-/// bot polls and environment variables referencing the id use the new value
-/// from their next request or process. Declaring it again changes nothing.
+/// Declare a token credential (`staticToken`): its id, its settings and,
+/// optionally, the token it holds. A credential that is missing is created.
+/// One that exists has its settings replaced by these (an absent field is
+/// unset). Declaring it again changes nothing.
+///
+/// With `token`, the credential's value is set, or replaced when it holds a
+/// different one, so MCP servers, headers, bot polls and environment
+/// variables referencing the id use the new value from their next request or
+/// process. Without `token`, a missing credential is created without a value
+/// (`hasAccessToken: false`), and an existing one keeps the value it holds.
+/// A credential without a value can be referenced like any other, but every
+/// use of it fails until a value is set by declaring it again with `token`.
 ///
 /// `token` is encrypted on receipt and never returned; `Debug` output redacts
 /// it and request logging must never echo these params.
@@ -216,7 +224,10 @@ pub struct CredentialGrantPutParams {
     /// environment. It cannot be changed afterwards.
     #[serde(default)]
     pub exposure: CredentialGrantExposure,
-    pub token: String,
+    /// The credential's value. Absent creates a missing credential without
+    /// a value and keeps the value of one that exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -243,7 +254,7 @@ impl std::fmt::Debug for CredentialGrantPutParams {
             .field("grant_id", &self.grant_id)
             .field("provider_id", &self.provider_id)
             .field("exposure", &self.exposure)
-            .field("token", &"<redacted>")
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
             .field("display_name", &self.display_name)
             .field("subject_hint", &self.subject_hint)
             .field("scopes", &self.scopes)
@@ -262,7 +273,8 @@ pub struct CredentialGrantPutResponse {
     pub grant: CredentialGrantView,
     /// False when the credential already existed.
     pub created: bool,
-    /// True when an existing credential held a different token.
+    /// True when the value of a credential that already existed changed:
+    /// it held a different token, or it had none and `token` set its first.
     pub token_replaced: bool,
 }
 

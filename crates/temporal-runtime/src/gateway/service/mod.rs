@@ -45,7 +45,8 @@ use blobs::{compose_blob, has_blobs, put_blobs};
 use catalogs::parse_client_context_key;
 use common::now_ms;
 use credentials_api::{
-    api_credential_provider_kind, credential_grant_import_draft, credential_grant_view,
+    api_credential_provider_kind, credential_grant_import_draft, credential_grant_put_draft,
+    credential_grant_view,
     map_credential_broker_error, map_credential_error, parse_credential_grant_id,
     registry_credential_grant_exposure, registry_credential_grant_status_for_filter,
     require_retrievable_grant,
@@ -4035,21 +4036,12 @@ impl AgentApiService for GatewayAgentApi {
         self.authorize_method(METHOD_CREDENTIALS_GRANTS_IMPORT, None)
             .await?;
         let draft = credential_grant_import_draft(params, now_ms()?)?;
-        self.store
-            .put_secret(draft.secret.clone())
-            .await
-            .map_err(map_credential_error)?;
-        match self.store.create_grant(draft.grant).await {
-            Ok(record) => Ok(CredentialGrantImportResponse {
-                grant: credential_grant_view(record),
-            }),
-            Err(error) => {
-                // The secret is orphaned without its grant; clean up best-effort
-                // so a failed import does not leave sealed values behind.
-                let _ = self.store.delete_secret(&draft.secret.secret_id).await;
-                Err(map_credential_error(error))
-            }
-        }
+        let record =
+            credentials_api::create_token_credential(self.store.as_ref(), self.store.as_ref(), draft)
+                .await?;
+        Ok(CredentialGrantImportResponse {
+            grant: credential_grant_view(record),
+        })
     }
 
     async fn lease_credential_grant(
@@ -4108,113 +4100,15 @@ impl AgentApiService for GatewayAgentApi {
         let now = now_ms()?;
         // The declaration is validated exactly as an import is, so the rules
         // cannot drift; nothing is written until it is known to be valid.
-        let draft = credential_grant_import_draft(
-            CredentialGrantImportParams {
-                grant_id: Some(params.grant_id),
-                provider_id: params.provider_id,
-                exposure: params.exposure,
-                token: params.token,
-                display_name: params.display_name,
-                subject_hint: params.subject_hint,
-                scopes: params.scopes,
-                audience: params.audience,
-                expires_at_ms: params.expires_at_ms,
-                metadata: params.metadata,
-            },
+        let draft = credential_grant_put_draft(params, now)?;
+        credentials_api::declare_token_credential(
+            self.store.as_ref(),
+            self.store.as_ref(),
+            draft,
+            dry_run,
             now,
-        )?;
-        let grant_id = draft.grant.grant_id.clone();
-        let current = match self.store.read_grant(&grant_id).await {
-            Ok(record) => Some(record),
-            Err(credentials::CredentialRegistryError::GrantNotFound { .. }) => None,
-            Err(error) => return Err(map_credential_error(error)),
-        };
-        let outcome = |record, created, token_replaced| {
-            Ok(CredentialGrantPutResponse {
-                grant: credential_grant_view(record),
-                created,
-                token_replaced,
-            })
-        };
-        let Some(current) = current else {
-            if dry_run {
-                return outcome(draft.grant.into_record(), true, false);
-            }
-            self.store
-                .put_secret(draft.secret.clone())
-                .await
-                .map_err(map_credential_error)?;
-            return match self.store.create_grant(draft.grant).await {
-                Ok(record) => outcome(record, true, false),
-                Err(error) => {
-                    let _ = self.store.delete_secret(&draft.secret.secret_id).await;
-                    Err(map_credential_error(error))
-                }
-            };
-        };
-        let (expected, update) = credentials_api::token_credential_update(&current, &draft, now)?;
-        // The stored token is compared here, where it can be read, so the
-        // caller never has to keep a fingerprint of what it last supplied.
-        let (_, stored) = self
-            .store
-            .read_secret(&expected)
-            .await
-            .map_err(map_credential_error)?;
-        let token_replaced = credentials::secret_sha256_hex(stored.expose())
-            != credentials::secret_sha256_hex(draft.secret.value.expose());
-        let update = credentials::TokenCredentialUpdate {
-            access_token_secret: if token_replaced {
-                draft.secret.secret_id.clone()
-            } else {
-                expected.clone()
-            },
-            ..update
-        };
-        let declared = update.apply(&current);
-        declared.validate().map_err(map_credential_error)?;
-        let unchanged = !token_replaced && {
-            let mut same_time = declared.clone();
-            same_time.updated_at_ms = current.updated_at_ms;
-            same_time == current
-        };
-        if unchanged {
-            return outcome(current, false, false);
-        }
-        if dry_run {
-            return outcome(declared, false, token_replaced);
-        }
-        if token_replaced {
-            self.store
-                .put_secret(draft.secret.clone())
-                .await
-                .map_err(map_credential_error)?;
-        }
-        // Write only if nobody changed the value since the read, so two
-        // concurrent declarations never strand each other's secrets.
-        let written = self
-            .store
-            .update_token_credential(&grant_id, &expected, update)
-            .await;
-        let record = match written {
-            Ok(Some(record)) => record,
-            other => {
-                if token_replaced {
-                    let _ = self.store.delete_secret(&draft.secret.secret_id).await;
-                }
-                return Err(match other {
-                    Ok(_) => AgentApiError::conflict(format!(
-                        "credential grant {grant_id} was changed while it was being declared; retry"
-                    )),
-                    Err(error) => map_credential_error(error),
-                });
-            }
-        };
-        // The old value is unreferenced now. A failed delete leaves an
-        // unreachable sealed value behind, never a broken credential.
-        if token_replaced && let Err(error) = self.store.delete_secret(&expected).await {
-            tracing::warn!(grant_id = %grant_id, %error, "could not delete a replaced credential value");
-        }
-        outcome(record, false, token_replaced)
+        )
+        .await
     }
 
     async fn revoke_credential_grant(

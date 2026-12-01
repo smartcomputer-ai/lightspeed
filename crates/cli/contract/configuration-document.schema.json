@@ -308,7 +308,7 @@
     },
     "CredentialsEntry": {
       "additionalProperties": false,
-      "description": "Declare a token credential (`staticToken`): its id, its settings and the\ntoken it holds. A credential that is missing is created. One that exists\nhas its settings replaced by these (an absent field is unset) and, when it\nholds a different token, that token replaced, so MCP servers, headers,\nbot polls and environment variables referencing the id use the new value\nfrom their next request or process. Declaring it again changes nothing.\n\n`token` is encrypted on receipt and never returned; `Debug` output redacts\nit and request logging must never echo these params.",
+      "description": "Declare a token credential (`staticToken`): its id, its settings and,\noptionally, the token it holds. A credential that is missing is created.\nOne that exists has its settings replaced by these (an absent field is\nunset). Declaring it again changes nothing.\n\nWith `token`, the credential's value is set, or replaced when it holds a\ndifferent one, so MCP servers, headers, bot polls and environment\nvariables referencing the id use the new value from their next request or\nprocess. Without `token`, a missing credential is created without a value\n(`hasAccessToken: false`), and an existing one keeps the value it holds.\nA credential without a value can be referenced like any other, but every\nuse of it fails until a value is set by declaring it again with `token`.\n\n`token` is encrypted on receipt and never returned; `Debug` output redacts\nit and request logging must never echo these params.",
       "properties": {
         "audience": {
           "type": [

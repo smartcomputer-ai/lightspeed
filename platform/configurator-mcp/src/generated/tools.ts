@@ -9472,12 +9472,12 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
     "method": "credentials/grants/put",
     "group": "credentials",
     "summary": "Declare a token credential",
-    "description": "Makes the token credential of this id exist with these settings and hold exactly the supplied token, encrypted on receipt. Repeating it changes nothing. A missing credential is created; a different token replaces the stored one for everything referencing the id. Conflict: another kind of grant, a revoked one, or changed exposure.",
+    "description": "Makes the token credential of this id exist with these settings. A supplied token is encrypted and replaces a different stored one; without one the value is kept, or a missing credential is created without one and fails every use until it is set. Repeating it changes nothing. Conflict: another kind of grant, a revoked one, or changed exposure.",
     "paramsType": "CredentialGrantPutParams",
     "resultType": "CredentialGrantPutResponse",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
-      "description": "Declare a token credential (`staticToken`): its id, its settings and the\ntoken it holds. A credential that is missing is created. One that exists\nhas its settings replaced by these (an absent field is unset) and, when it\nholds a different token, that token replaced, so MCP servers, headers,\nbot polls and environment variables referencing the id use the new value\nfrom their next request or process. Declaring it again changes nothing.\n\n`token` is encrypted on receipt and never returned; `Debug` output redacts\nit and request logging must never echo these params.",
+      "description": "Declare a token credential (`staticToken`): its id, its settings and,\noptionally, the token it holds. A credential that is missing is created.\nOne that exists has its settings replaced by these (an absent field is\nunset). Declaring it again changes nothing.\n\nWith `token`, the credential's value is set, or replaced when it holds a\ndifferent one, so MCP servers, headers, bot polls and environment\nvariables referencing the id use the new value from their next request or\nprocess. Without `token`, a missing credential is created without a value\n(`hasAccessToken: false`), and an existing one keeps the value it holds.\nA credential without a value can be referenced like any other, but every\nuse of it fails until a value is set by declaring it again with `token`.\n\n`token` is encrypted on receipt and never returned; `Debug` output redacts\nit and request logging must never echo these params.",
       "properties": {
         "audience": {
           "type": [
@@ -9538,12 +9538,15 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           ]
         },
         "token": {
-          "type": "string"
+          "description": "The credential's value. Absent creates a missing credential without\na value and keeps the value of one that exists.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
-        "grantId",
-        "token"
+        "grantId"
       ],
       "type": "object",
       "definitions": {

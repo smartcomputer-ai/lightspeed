@@ -904,12 +904,18 @@ class CredentialGrantLeaseParams(TypedDict):
 
 class CredentialGrantPutParams(TypedDict):
     """
-    Declare a token credential (`staticToken`): its id, its settings and the
-    token it holds. A credential that is missing is created. One that exists
-    has its settings replaced by these (an absent field is unset) and, when it
-    holds a different token, that token replaced, so MCP servers, headers,
-    bot polls and environment variables referencing the id use the new value
-    from their next request or process. Declaring it again changes nothing.
+    Declare a token credential (`staticToken`): its id, its settings and,
+    optionally, the token it holds. A credential that is missing is created.
+    One that exists has its settings replaced by these (an absent field is
+    unset). Declaring it again changes nothing.
+
+    With `token`, the credential's value is set, or replaced when it holds a
+    different one, so MCP servers, headers, bot polls and environment
+    variables referencing the id use the new value from their next request or
+    process. Without `token`, a missing credential is created without a value
+    (`hasAccessToken: false`), and an existing one keeps the value it holds.
+    A credential without a value can be referenced like any other, but every
+    use of it fails until a value is set by declaring it again with `token`.
 
     `token` is encrypted on receipt and never returned; `Debug` output redacts
     it and request logging must never echo these params.
@@ -943,7 +949,11 @@ class CredentialGrantPutParams(TypedDict):
     """
     scopes: NotRequired[list[str]]
     subjectHint: NotRequired[str | None]
-    token: str
+    token: NotRequired[str | None]
+    """
+    The credential's value. Absent creates a missing credential without
+    a value and keeps the value of one that exists.
+    """
 
 
 class CredentialGrantReadParams(TypedDict):
@@ -5305,6 +5315,10 @@ class CredentialGrantView(TypedDict):
     exposure: CredentialGrantExposure
     grantId: str
     hasAccessToken: bool
+    """
+    Whether the credential holds a value. False for a token credential
+    declared without one: every use of it fails until a value is set.
+    """
     hasRefreshToken: bool
     lastLeasedAtMs: NotRequired[int | None]
     leaseCount: int
@@ -6941,7 +6955,8 @@ class CredentialGrantPutResponse(TypedDict):
     """
     tokenReplaced: bool
     """
-    True when an existing credential held a different token.
+    True when the value of a credential that already existed changed:
+    it held a different token, or it had none and `token` set its first.
     """
 
 

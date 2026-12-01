@@ -884,7 +884,7 @@ export const OPERATION_INFO = {
     notifications: [],
     access: {"action":"configureResource","kind":"universe"},
     summary: "Declare a token credential",
-    description: "Makes the token credential of this id exist with these settings and hold exactly the supplied token, encrypted on receipt. Repeating it changes nothing. A missing credential is created; a different token replaces the stored one for everything referencing the id. Conflict: another kind of grant, a revoked one, or changed exposure.",
+    description: "Makes the token credential of this id exist with these settings. A supplied token is encrypted and replaces a different stored one; without one the value is kept, or a missing credential is created without one and fails every use until it is set. Repeating it changes nothing. Conflict: another kind of grant, a revoked one, or changed exposure.",
   },
   "credentials/grants/revoke": {
     scope: "universe",
@@ -2128,7 +2128,7 @@ export interface OperationMap {
   /**
    * Declare a token credential
    *
-   * Makes the token credential of this id exist with these settings and hold exactly the supplied token, encrypted on receipt. Repeating it changes nothing. A missing credential is created; a different token replaces the stored one for everything referencing the id. Conflict: another kind of grant, a revoked one, or changed exposure.
+   * Makes the token credential of this id exist with these settings. A supplied token is encrypted and replaces a different stored one; without one the value is kept, or a missing credential is created without one and fails every use until it is set. Repeating it changes nothing. Conflict: another kind of grant, a revoked one, or changed exposure.
    */
   "credentials/grants/put": {
     params: Api.CredentialGrantPutParams;
