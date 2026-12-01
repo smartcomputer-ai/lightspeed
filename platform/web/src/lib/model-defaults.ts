@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { api, type ModelConfig, type ModelDefaults, type ModelListResponse } from "@/api";
+import { usableModelDiscovery } from "@/lib/model-provider-key";
 
 export const modelDefaultsKey = (universeId: string) => ["model-defaults", universeId] as const;
 
@@ -11,10 +12,13 @@ export function useModelDefaults(universeId: string, enabled = true) {
   });
 }
 
+/// Discovered models for pickers and readiness. Models of a provider whose
+/// credential is missing are left out; the provider stays listed.
 export function useModelDiscovery(universeId: string, enabled = true) {
   return useQuery({
     queryKey: ["models", universeId],
     queryFn: () => api<ModelListResponse>("GET", `/api/ui/universes/${universeId}/models`),
+    select: usableModelDiscovery,
     staleTime: 60_000,
     enabled,
   });

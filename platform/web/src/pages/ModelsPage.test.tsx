@@ -246,3 +246,122 @@ it("warns on a provider's details that a header credential has no value", async 
   expect(note.textContent).toBe("Credential Gateway tenant key has no value yet. Set it under Credentials");
   expect(note.querySelector("a")?.getAttribute("href")).toBe("/u/test/credentials");
 });
+
+const keylessGateway = {
+  providerId: "gateway", credentialId: "model:gateway", usableForModels: true, providerKind: "modelApiKey", displayName: "Gateway",
+  config: { type: "modelApiKey", endpoint: { baseUrl: "https://gateway.example/v1", apiKinds: ["openai:completions"] } },
+  hasCredential: false, status: "active", createdAtMs: 1, updatedAtMs: 1,
+};
+const keylessOpenAi = {
+  providerId: "openai", credentialId: "model:openai", usableForModels: true, providerKind: "modelApiKey", displayName: "OpenAI production",
+  config: { type: "modelApiKey", endpoint: null }, hasCredential: false, status: "active", createdAtMs: 1, updatedAtMs: 1,
+};
+
+/// The two API-key providers above, declared without their keys; discovery
+/// reports them missing, as the runtime does, and a put stores the key.
+function withKeylessProviders() {
+  const providers: Record<string, unknown>[] = [keylessGateway, keylessOpenAi];
+  const implementation = mocks.api.getMockImplementation()!;
+  mocks.api.mockImplementation(async (method, path, body) => {
+    if (path.endsWith("/secrets")) return { providers: [...providers], grants: [] };
+    if (path.endsWith("/models")) {
+      return { models: [], providers: providers.map((provider) => ({
+        providerId: provider.providerId, apiKinds: ["openai:completions"], error: null,
+        credential: provider.hasCredential ? "configured" : "missing", credentialSource: "universe",
+      })) };
+    }
+    if (path.endsWith("/integrations/model-keys")) {
+      const index = providers.findIndex((provider) => provider.providerId === body.provider);
+      providers[index] = { ...providers[index], hasCredential: true };
+      return providers[index];
+    }
+    return implementation(method, path, body);
+  });
+}
+
+function rowOf(name: string) {
+  return [...container.querySelectorAll("table:has(thead) tbody tr")].find((row) => row.textContent?.includes(name))!;
+}
+function callout() {
+  return container.querySelector<HTMLElement>('[data-slot="info-box"][data-tone="warning"]');
+}
+/// The callout's buttons read "Set key" too, so the form's is found in the dialog.
+async function submitDialog(label: string) {
+  const node = [...document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((candidate) => candidate.textContent?.trim() === label)!;
+  await act(async () => node.click());
+  await settleQueries(client, { minSteps: 4 });
+}
+async function typePassword(value: string) {
+  const input = document.body.querySelector<HTMLInputElement>('[role="dialog"] input[type="password"]')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
+it("marks API-key providers without a key and lists them above the providers", async () => {
+  withKeylessProviders();
+  await show();
+  expect(rowOf("Gateway").textContent).toContain("No API key yet");
+  expect(rowOf("OpenAI production").textContent).toContain("No API key yet");
+  const box = callout()!;
+  expect(box.textContent).toContain("2 model providers need an API key");
+  expect(box.textContent).toContain("Sessions that use one fail until its key is set.");
+  expect([...box.querySelectorAll("button")].map((node) => node.getAttribute("aria-label")))
+    .toEqual(["Set key for Gateway", "Set key for OpenAI production"]);
+});
+
+it("sets the first key of a built-in provider from the callout and keeps its settings", async () => {
+  withKeylessProviders();
+  await show();
+  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Set key for OpenAI production"]')!.click());
+  await settleQueries(client);
+  const dialog = document.body.querySelector('[role="dialog"]')!;
+  expect(dialog.textContent).toContain("This provider has no API key yet; sessions using it fail until one is set.");
+  expect(dialog.textContent).not.toContain("Saving replaces the current key.");
+  expect(button("Replace key")).toBeUndefined();
+  await typePassword("sk-first");
+  await submitDialog("Set key");
+  const put = mocks.api.mock.calls.find(([, path]) => String(path).endsWith("/integrations/model-keys"))!;
+  expect(put[2]).toEqual({ provider: "openai", credential: "sk-first", replace: true, displayName: "OpenAI production" });
+  expect(callout()?.textContent).toContain("1 model provider needs an API key");
+  expect(rowOf("OpenAI production").textContent).not.toContain("No API key yet");
+});
+
+it("sets the key of a compatible provider from the callout and requires one", async () => {
+  withKeylessProviders();
+  await show();
+  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Set key for Gateway"]')!.click());
+  await settleQueries(client);
+  const dialog = document.body.querySelector('[role="dialog"]')!;
+  expect(dialog.textContent).toContain("This provider has no API key yet");
+  expect(dialog.querySelector('label[for="compatible-provider-key"]')?.textContent).toBe("API key");
+  await submitDialog("Set key");
+  expect(dialog.textContent).toContain("paste the API key; this provider authenticates with one");
+  expect(mocks.api.mock.calls.some(([, path]) => String(path).endsWith("/integrations/model-keys"))).toBe(false);
+  await typePassword("gateway-key");
+  await submitDialog("Set key");
+  const put = mocks.api.mock.calls.find(([, path]) => String(path).endsWith("/integrations/model-keys"))!;
+  expect(put[2]).toMatchObject({ provider: "gateway", credential: "gateway-key", replace: true, endpoint: { baseUrl: "https://gateway.example/v1", apiKinds: ["openai:completions"] } });
+});
+
+it("says a provider without a key has no models yet instead of a discovery failure", async () => {
+  withKeylessProviders();
+  await show();
+  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Details for Gateway"]')!.click());
+  await settleQueries(client);
+  const dialog = document.body.querySelector('[role="dialog"]')!;
+  expect(dialog.textContent).toContain("No API key yet. Models are listed once a key is set.");
+  expect(dialog.textContent).not.toContain("Model discovery failed");
+  expect([...dialog.querySelectorAll("button")].map((node) => node.textContent)).toContain("Set key");
+  expect(button("Edit provider")).toBeUndefined();
+});
+
+it("shows a reader which providers need a key without offering to set it", async () => {
+  withKeylessProviders();
+  mocks.role = "viewer";
+  await show();
+  expect(rowOf("Gateway").textContent).toContain("No API key yet");
+  expect(callout()?.textContent).toContain("2 model providers need an API key");
+  expect(callout()?.querySelector("button")).toBeNull();
+});

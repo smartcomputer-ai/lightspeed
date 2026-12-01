@@ -6,6 +6,7 @@ import type { UniverseAction } from "@lightspeed-ai/platform-shared";
 import { useActionPermissions } from "@/lib/permissions";
 import { universeHome, useActiveUniverse } from "@/lib/universes";
 import { CredentialsNeedValueBadge } from "@/components/credentials-nav-badge";
+import { ModelsNeedKeyBadge } from "@/components/models-nav-badge";
 
 /// One universe page in the sidebar. The item shows when the caller holds
 /// `action` in the universe and its feature, if any, is on; the page applies
@@ -60,7 +61,7 @@ export const UNIVERSE_NAV: UniverseNavGroup[] = [
       { path: "profiles", label: "Profiles", icon: ProfileIcon, action: "read" },
       { path: "environments", label: "Environments", icon: EnvironmentIcon, action: "read" },
       { path: "mcp-servers", label: "MCP servers", icon: McpServerIcon, action: "read" },
-      { path: "models", label: "Models", icon: ModelIcon, action: "read" },
+      { path: "models", label: "Models", icon: ModelIcon, action: "read", badge: ModelsNeedKeyBadge },
       { path: "credentials", label: "Credentials", icon: CredentialIcon, action: "configureResource", badge: CredentialsNeedValueBadge },
     ],
   },

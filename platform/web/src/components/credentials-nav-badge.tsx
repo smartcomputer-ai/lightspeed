@@ -1,4 +1,4 @@
-import { SidebarMenuBadge } from "@/components/ui/sidebar";
+import { NavCountBadge } from "@/components/nav-count-badge";
 import { credentialNeedsValue } from "@/lib/credential-value";
 import { useSecretsInventory } from "@/lib/environment-credentials";
 
@@ -12,14 +12,5 @@ export function CredentialsNeedValueBadge({ universeId }: { universeId: string }
   const count = (secrets.data?.grants ?? []).filter(credentialNeedsValue).length;
   if (count === 0) return null;
   const label = count === 1 ? "1 credential needs a value" : `${count} credentials need a value`;
-  return (
-    <SidebarMenuBadge
-      data-credentials-need-value=""
-      title={label}
-      className="bg-warning/15 text-(--note-warning-title) peer-hover/menu-button:text-(--note-warning-title) peer-data-active/menu-button:text-(--note-warning-title)"
-    >
-      <span aria-hidden>{count}</span>
-      <span className="sr-only">{label}</span>
-    </SidebarMenuBadge>
-  );
+  return <NavCountBadge data-credentials-need-value="" count={count} label={label} />;
 }

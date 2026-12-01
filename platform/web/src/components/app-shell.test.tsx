@@ -29,9 +29,11 @@ let container: HTMLDivElement;
 let client: QueryClient;
 let personalOrganization = false;
 let secretGrants: unknown[] = [];
+let secretProviders: unknown[] = [];
 beforeEach(() => {
   personalOrganization = false;
   secretGrants = [];
+  secretProviders = [];
   vi.useFakeTimers();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("matchMedia", vi.fn(() => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() })));
@@ -58,7 +60,7 @@ async function sidebarFor(role: string, features = { bots: true }, platformAdmin
       return { organizations: [{ id: "team", name: "Team", personal: personalOrganization, role: organizationRole ?? "member", actions: [...organizationActions(roles)] }], canCreate: false };
     }
     if (path === "/api/ui/universes") return [{ id: "universe", organizationId: "team", handle: "test", name: "Test", status: "active", role: mocks.role, actions: [...universeActions([mocks.role as never])], features }];
-    if (path === "/api/ui/universes/universe/secrets") return { providers: [], grants: secretGrants };
+    if (path === "/api/ui/universes/universe/secrets") return { providers: secretProviders, grants: secretGrants };
     throw new Error(`Unexpected request: ${path}`);
   });
   await act(async () => root.render(
@@ -118,6 +120,35 @@ it("never reads credentials for a caller who cannot set values", async () => {
   secretGrants = [tokenGrant("tracker", false)];
   await sidebarFor("contributor");
   expect(container.querySelector("[data-credentials-need-value]")).toBeNull();
+  expect(mocks.api.mock.calls.some(([, path]) => String(path).endsWith("/secrets"))).toBe(false);
+});
+
+function apiKeyProvider(providerId: string, hasCredential: boolean) {
+  return { providerId, credentialId: `model:${providerId}`, usableForModels: true, providerKind: "modelApiKey", config: { type: "modelApiKey" }, hasCredential, status: "active", createdAtMs: 1, updatedAtMs: 1 };
+}
+
+it("counts the model providers that need an API key beside Models for an Operator", async () => {
+  secretProviders = [apiKeyProvider("openai", false), apiKeyProvider("gateway", false), apiKeyProvider("anthropic", true)];
+  await sidebarFor("operator");
+  const badge = container.querySelector<HTMLElement>("[data-models-need-key]")!;
+  expect(badge).not.toBeNull();
+  expect(badge.closest("li")?.querySelector("a")?.getAttribute("href")).toBe("/u/test/models");
+  expect(badge.querySelector('[aria-hidden="true"]')?.textContent).toBe("2");
+  expect(badge.querySelector(".sr-only")?.textContent).toBe("2 model providers need an API key");
+  // One read serves both the Models and the Credentials counts.
+  expect(mocks.api.mock.calls.filter(([, path]) => String(path).endsWith("/secrets"))).toHaveLength(1);
+});
+
+it("shows no Models count when every provider has its key", async () => {
+  secretProviders = [apiKeyProvider("openai", true)];
+  await sidebarFor("operator");
+  expect(container.querySelector("[data-models-need-key]")).toBeNull();
+});
+
+it("shows Models without a count, and reads no providers, for a caller who cannot configure them", async () => {
+  secretProviders = [apiKeyProvider("openai", false)];
+  expect((await sidebarFor("contributor")).Setup).toContain("Models");
+  expect(container.querySelector("[data-models-need-key]")).toBeNull();
   expect(mocks.api.mock.calls.some(([, path]) => String(path).endsWith("/secrets"))).toBe(false);
 });
 

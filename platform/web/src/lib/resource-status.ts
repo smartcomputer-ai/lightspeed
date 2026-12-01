@@ -14,7 +14,8 @@ export function modelProviderStatus(provider: SecretProvider, grant?: Pick<Secre
     if (!grant || grant.status === "revoked") return { label: "Needs sign-in", tone: "warning", description: "OAuth connection is missing" };
     if (grant.status !== "active") return grantStatus(grant);
   } else if (provider.config.type !== "modelEndpoint" && !provider.hasCredential) {
-    return { label: "Needs API key", tone: "warning" };
+    // Declared without its key: sessions using it fail until a key is set.
+    return { label: "No API key yet", tone: "warning" };
   }
   if (provider.status !== "active") return { label: "Needs configuration", tone: "warning" };
   return { label: "Active", tone: "positive" };
