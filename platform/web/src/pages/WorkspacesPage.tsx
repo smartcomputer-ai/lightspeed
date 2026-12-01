@@ -51,7 +51,8 @@ import { useWorkspaceFileEditing, type FileRelocation } from "@/components/file-
 import { canEdit, fileFacts, providerFor } from "@/components/file-providers/registry";
 import { mediaTypeFor } from "@/components/file-providers/media-types";
 import { textProvider } from "@/components/file-providers/providers/text";
-import { SETTINGS, useSetting } from "@/lib/settings";
+import { SETTINGS, settings, useSetting } from "@/lib/settings";
+import { forgetWorkspaceFile, lastWorkspaceFile, rememberOpened, rememberWorkspaceFile, reopensLastOpened } from "@/lib/last-opened";
 import { WorkspaceTransfers, WorkspaceActionsMenu, WorkspaceDropArea, useWorkspaceDownload } from "@/components/workspace-transfers";
 
 /// U4b: workspace explorer + functional editor. Pane = workspace picker +
@@ -204,14 +205,24 @@ function WorkspacePane({
   useDocumentTitle([...(filePath?.split("/").reverse() ?? []), workspaceName]);
   const [createOpen, setCreateOpen] = useCreateParam("workspace");
 
-  // Auto-select the first workspace when landing on bare /workspaces.
   useEffect(() => {
-    if (!workspaceId && workspaces.data?.[0]) {
-      navigate(`/u/${handle}/workspaces/${workspaces.data[0].workspaceId}`, {
-        replace: true,
-      });
+    if (workspaceId) rememberOpened(SETTINGS.lastWorkspace(universeId), workspaceId);
+  }, [universeId, workspaceId]);
+  // Bare /workspaces opens the workspace open last while it is still
+  // listed, else the first. On a wide screen a workspace opens on the file
+  // open last in it.
+  useEffect(() => {
+    if (filePath) return;
+    let target = workspaceId;
+    if (!target) {
+      const last = settings.get(SETTINGS.lastWorkspace(universeId));
+      target = (workspaces.data?.find((w) => w.workspaceId === last) ?? workspaces.data?.[0])?.workspaceId;
+      if (!target) return;
     }
-  }, [workspaceId, workspaces.data, navigate, handle]);
+    const file = reopensLastOpened() ? lastWorkspaceFile(universeId, target) : null;
+    if (file) navigate(`/u/${handle}/workspaces/${target}/files/${file.split("/").map(encodeURIComponent).join("/")}`, { replace: true });
+    else if (target !== workspaceId) navigate(`/u/${handle}/workspaces/${target}`, { replace: true });
+  }, [universeId, workspaceId, filePath, workspaces.data, navigate, handle]);
 
   return (
     <>
@@ -398,6 +409,19 @@ function FileDetail({
   // A draft stays in a text editor even if the file can no longer be read
   // as text (it was replaced, or removed).
   const provider = editing.hasDraft && !(matched && canEdit(matched)) ? textProvider : matched;
+  const navigate = useNavigate();
+  const found = Boolean(file);
+  const missing = Boolean(tree.data && !file && !editing.hasDraft);
+  // The workspace reopens on this file, while it is there. A remembered
+  // file that is gone is forgotten, and the workspace shows instead.
+  useEffect(() => {
+    if (found) rememberWorkspaceFile(universeId, workspaceId, filePath);
+  }, [found, universeId, workspaceId, filePath]);
+  useEffect(() => {
+    if (!missing || lastWorkspaceFile(universeId, workspaceId) !== filePath) return;
+    forgetWorkspaceFile(universeId, workspaceId, filePath);
+    navigate(`/u/${handle}/workspaces/${workspaceId}`, { replace: true });
+  }, [missing, universeId, workspaceId, filePath, handle, navigate]);
 
   if (tree.isLoading) {
     return <LoadingNote />;
