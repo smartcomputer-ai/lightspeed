@@ -10,10 +10,17 @@ import { api, type SessionEventsPage, type SessionRunView } from "@/api";
 /// placeholder, or swapped for text the user writes.
 export type RepairChoice = { action: "keep" } | { action: "redact" } | { action: "replace"; text: string };
 
+/// Why an entry is offered: the failure names it, it is input of the failed
+/// streak still in context, or, for a rejection that named nothing, it is
+/// one of the entries a rejection is plausibly about.
+export type RepairReason = "named" | "input" | "candidate";
+
 export interface RepairTarget {
   entry: ContextEntryView;
-  /// The failure message names this entry (`context entry 12`).
-  named: boolean;
+  reason: RepairReason;
+  /// For a tool result: the name of the tool that produced it, when its call
+  /// is still in context.
+  toolName?: string;
 }
 
 const OUTPUT_FAILURES: ReadonlySet<string> = new Set(["limitExceeded", "outputTruncated"]);
@@ -35,25 +42,21 @@ export function redactionPlaceholder(entry: ContextEntryView): string | null {
   return `[${head} · ${handle} · removed by operator]`;
 }
 
-/// Entry ids a failure message names: adapters that refuse a request before
-/// sending it say `context entry <n>`, which the API lists as `item_<n>`, and
-/// a context-limit failure names its largest entry as `item_<n>`.
-export function namedEntryIds(message: string | null | undefined): string[] {
-  const ids = new Set<string>();
-  for (const match of (message ?? "").matchAll(/\b(?:context entry |item_)(\d+)\b/g)) ids.add(`item_${match[1]}`);
-  return [...ids];
-}
-
 type RunFacts = Pick<SessionRunView, "id" | "status" | "failure">;
 
-/// What the latest failed run offers to repair: entries its failure message
-/// names, then the input and steering of every run since the last one that
-/// completed, in context order. An image that broke one run is still there
-/// after the next message fails too, so the whole failed streak counts. Only
-/// active, replaceable entries count. A run's
-/// later work (model output, tool results) is not offered unless named: the
-/// input is what every later run sends again. A turn limit or a cut-off
-/// response is about the run's output, so it offers nothing.
+/// What the latest failed run offers to repair, in this order:
+///
+/// 1. entries the failure attributes (`failure.entryIds`) that are still in
+///    the active context; ids the session already withdrew need no repair;
+/// 2. input and steering of every run since the last completed one that is
+///    still in context: a content filter, for one, leaves the refused input
+///    there, and every later run sends it again;
+/// 3. for a rejection that attributes nothing, what a rejection is plausibly
+///    about, newest first: entries that carry media, and the tool results of
+///    the failed streak's last tool batch.
+///
+/// Only active, replaceable entries count, each once. A turn limit or a
+/// cut-off response is about the run's output, so it offers nothing.
 ///
 /// `runs` is newest first, as `session/read` lists them.
 export function repairTargets(
@@ -62,21 +65,53 @@ export function repairTargets(
 ): RepairTarget[] {
   const latest = runs?.[0];
   if (!latest || latest.status !== "failed" || !entries) return [];
-  if (latest.failure && OUTPUT_FAILURES.has(latest.failure.kind)) return [];
-  const streak = new Set<string>();
+  const failure = latest.failure;
+  if (failure && OUTPUT_FAILURES.has(failure.kind)) return [];
+  const streak: string[] = [];
   for (const run of runs ?? []) {
     if (run.status !== "failed" && run.status !== "cancelled") break;
-    streak.add(run.id);
+    streak.push(run.id);
   }
-  const named = new Set(namedEntryIds(latest.failure?.message));
-  const targets = entries
-    .filter(isReplaceable)
-    .flatMap((entry): RepairTarget[] => {
-      const source = entry.source;
-      const input = (source?.type === "runInput" || source?.type === "steering") && streak.has(source.runId);
-      return named.has(entry.id) || input ? [{ entry, named: named.has(entry.id) }] : [];
-    });
-  return [...targets.filter((target) => target.named), ...targets.filter((target) => !target.named)];
+  const toolNames = new Map<string, string>();
+  for (const entry of entries) if (entry.kind.type === "toolCall") toolNames.set(entry.kind.callId, entry.kind.name);
+  const replaceable = entries.filter(isReplaceable);
+  const offered = new Set<string>();
+  const targets: RepairTarget[] = [];
+  const offer = (entry: ContextEntryView, reason: RepairReason) => {
+    if (offered.has(entry.id)) return;
+    offered.add(entry.id);
+    const toolName = entry.kind.type === "toolResult" ? toolNames.get(entry.kind.callId) : undefined;
+    targets.push(toolName ? { entry, reason, toolName } : { entry, reason });
+  };
+
+  const attributed = new Set(failure?.entryIds ?? []);
+  for (const entry of replaceable) if (attributed.has(entry.id)) offer(entry, "named");
+  for (const entry of replaceable) {
+    const source = entry.source;
+    if ((source?.type === "runInput" || source?.type === "steering") && streak.includes(source.runId)) offer(entry, "input");
+  }
+  if (failure?.kind === "requestRejected" && attributed.size === 0) {
+    const batch = lastToolBatch(replaceable, streak);
+    for (const entry of [...replaceable].reverse()) {
+      if (entry.content.mediaHandle || batch.has(entry.id)) offer(entry, "candidate");
+    }
+  }
+  return targets;
+}
+
+/// The tool results the failed streak's last tool batch appended: of the
+/// newest streak run that has tool results in context, those sharing the
+/// last one's batch (or, without a batch id, its turn).
+function lastToolBatch(entries: readonly ContextEntryView[], streak: readonly string[]): Set<string> {
+  const results = entries.filter((entry) => entry.kind.type === "toolResult" && entry.source?.type === "tool");
+  const batchOf = (entry: ContextEntryView) =>
+    entry.source?.type === "tool" ? `${entry.source.runId}/${entry.source.batchId ?? entry.source.turnId}` : "";
+  for (const runId of streak) {
+    const own = results.filter((entry) => entry.source?.type === "tool" && entry.source.runId === runId);
+    const last = own.at(-1);
+    if (last) return new Set(own.filter((entry) => batchOf(entry) === batchOf(last)).map((entry) => entry.id));
+  }
+  return new Set();
 }
 
 type SessionEvent = NonNullable<SessionEventsPage["events"]>[number];
@@ -98,10 +133,10 @@ export function replacedSinceFailure(events: readonly SessionEvent[], runId: str
 }
 
 /// An entry the failure names, or media the failed runs sent: repairing
-/// anything else rarely fixes a run, so a timeout or a passing provider
-/// error offers no repair.
+/// anything else rarely fixes a run that failed for another reason than a
+/// rejection, so a timeout or a passing provider error offers no repair.
 function likelyCulprit(target: RepairTarget): boolean {
-  return target.named || Boolean(target.entry.content.mediaHandle);
+  return target.reason === "named" || (target.reason === "input" && Boolean(target.entry.content.mediaHandle));
 }
 
 interface OfferInput {
@@ -116,15 +151,21 @@ interface OfferInput {
 /// The repair a session's chat offers, if any: only to a caller who may
 /// control the session, while it is open and nothing runs or waits (the
 /// runtime refuses replacement during an active run), for the latest run
-/// once it has failed, and only while a likely culprit has not been replaced
-/// since. `replaced` is null or absent until the events say what has been.
+/// once it has failed, and only while something is left that has not been
+/// replaced since: an entry the failure names or media the failed runs sent,
+/// or anything at all for a rejection that named nothing. `replaced` is null or absent until the events
+/// say what has been.
 export function repairOffer({ canControl, closed, busy, runs, entries, replaced }: OfferInput & {
   replaced: ReadonlySet<string> | null | undefined;
 }): { run: SessionRunView; targets: RepairTarget[] } | null {
   const run = runs?.[0];
   if (!canControl || closed || busy || !run || !replaced) return null;
   const targets = repairTargets(runs, entries).filter((target) => !replaced.has(target.entry.id));
-  return targets.some(likelyCulprit) ? { run, targets } : null;
+  // A rejection that attributed nothing offers whatever is left; one that
+  // did is settled once its entries are, like any other failure.
+  const unattributed = run.failure?.kind === "requestRejected" && !run.failure.entryIds?.length;
+  const offered = unattributed ? targets.length > 0 : targets.some(likelyCulprit);
+  return offered ? { run, targets } : null;
 }
 
 /// How many of the latest events the repair check reads. A failure further
@@ -156,10 +197,10 @@ export function useRepairOffer({ universeId, sessionId, ...input }: OfferInput &
 /// The starting choice for each target: redact what the failure names;
 /// failing that, the media the failed runs sent. Anything else starts as
 /// Keep, so a passing provider failure cannot wipe a good message with one
-/// click.
+/// click, and the person decides about the other possible causes.
 export function defaultChoices(targets: readonly RepairTarget[]): Record<string, RepairChoice> {
-  const pick = targets.some((target) => target.named)
-    ? (target: RepairTarget) => target.named
+  const pick = targets.some((target) => target.reason === "named")
+    ? (target: RepairTarget) => target.reason === "named"
     : likelyCulprit;
   return Object.fromEntries(targets.map((target) => [
     target.entry.id,

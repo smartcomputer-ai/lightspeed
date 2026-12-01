@@ -1,7 +1,7 @@
 import type { ContextEntryView } from "@lightspeed-ai/sdk";
 import { describe, expect, it } from "vitest";
 import type { SessionRunView } from "@/api";
-import { defaultChoices, namedEntryIds, redactionPlaceholder, repairOffer, repairTargets, replacedSinceFailure, replacements } from "./context-repair";
+import { defaultChoices, redactionPlaceholder, repairOffer, repairTargets, replacedSinceFailure, replacements } from "./context-repair";
 
 function entry(id: string, overrides: Partial<ContextEntryView> = {}): ContextEntryView {
   return {
@@ -16,8 +16,16 @@ const image = (id: string, runId: string) => entry(id, {
   preview: "[image: chart.png]",
   source: { type: "runInput", runId, inputIndex: 1 },
 });
-const failed = (id: string, message: string, kind: "modelFailure" | "requestRejected" | "limitExceeded" = "modelFailure") =>
-  ({ id, status: "failed", acceptedAtMs: 1, source: { type: "input" }, failure: { kind, message } }) as SessionRunView;
+type FailureKind = "modelFailure" | "requestRejected" | "limitExceeded" | "contentFiltered";
+const failed = (id: string, message: string, kind: FailureKind = "modelFailure", entryIds?: string[]) =>
+  ({ id, status: "failed", acceptedAtMs: 1, source: { type: "input" }, failure: { kind, message, ...entryIds && { entryIds } } }) as SessionRunView;
+const call = (id: string, callId: string, name: string, runId: string, batchId: string) => entry(id, {
+  kind: { type: "toolCall", callId, name }, source: { type: "tool", runId, turnId: "turn_1", batchId },
+});
+const result = (id: string, callId: string, runId: string, batchId: string) => entry(id, {
+  kind: { type: "toolResult", callId, isError: false }, text: `output of ${callId}`, source: { type: "tool", runId, turnId: "turn_1", batchId },
+});
+const ids = (targets: Array<{ entry: ContextEntryView; reason: string }>) => targets.map((target) => [target.entry.id, target.reason]);
 const completed = (id: string) => ({ id, status: "completed", acceptedAtMs: 1, source: { type: "input" } }) as SessionRunView;
 
 describe("redactionPlaceholder", () => {
@@ -30,16 +38,6 @@ describe("redactionPlaceholder", () => {
   });
 });
 
-describe("namedEntryIds", () => {
-  it("reads the entries an adapter names", () => {
-    expect(namedEntryIds("DeepSeek Chat Completions accepts text input only; context entry 12 is image/png"))
-      .toEqual(["item_12"]);
-    expect(namedEntryIds("context window exceeded; item_9 is the largest entry at about 400 tokens")).toEqual(["item_9"]);
-    expect(namedEntryIds("messages.3.content.1.image: unsupported")).toEqual([]);
-    expect(namedEntryIds(undefined)).toEqual([]);
-  });
-});
-
 describe("repairTargets", () => {
   const text = entry("item_5", { text: "what is in this chart?", source: { type: "runInput", runId: "run_2", inputIndex: 0 } });
   const picture = image("item_6", "run_2");
@@ -47,20 +45,52 @@ describe("repairTargets", () => {
   const reply = entry("item_3", { kind: { type: "message", role: "assistant" }, source: { type: "assistantOutput", runId: "run_1", turnId: "turn_1" } });
   const context = [older, reply, text, picture];
 
-  it("offers the failed run's input, with named entries first", () => {
-    const targets = repairTargets([failed("run_2", "context entry 2 is image/png"), completed("run_1")], context);
-    expect(targets.map((target) => [target.entry.id, target.named])).toEqual([
-      ["item_2", true], ["item_5", false], ["item_6", false],
-    ]);
+  it("offers the attributed entries first and redacts them", () => {
+    const targets = repairTargets([failed("run_2", "unsupported image", "requestRejected", ["item_2"]), completed("run_1")], context);
+    expect(ids(targets)).toEqual([["item_2", "named"], ["item_5", "input"], ["item_6", "input"]]);
     expect(defaultChoices(targets)).toEqual({
       item_2: { action: "redact" }, item_5: { action: "keep" }, item_6: { action: "keep" },
     });
   });
 
-  it("defaults to the run's media when nothing is named", () => {
+  it("does not read entry ids out of the failure text", () => {
+    const targets = repairTargets([failed("run_2", "context entry 2 is image/png; item_2 too", "modelFailure"), completed("run_1")], context);
+    expect(ids(targets)).toEqual([["item_5", "input"], ["item_6", "input"]]);
+  });
+
+  it("ignores attributed ids no longer in context", () => {
+    const targets = repairTargets([failed("run_2", "rejected", "requestRejected", ["item_40", "item_3"]), completed("run_1")], [older, reply]);
+    expect(targets).toEqual([]);
+  });
+
+  it("for an unattributed rejection, adds media and the last tool batch, newest first", () => {
     const targets = repairTargets([failed("run_2", "provider error", "requestRejected"), completed("run_1")], context);
-    expect(targets.map((target) => target.entry.id)).toEqual(["item_5", "item_6"]);
-    expect(defaultChoices(targets)).toEqual({ item_5: { action: "keep" }, item_6: { action: "redact" } });
+    expect(ids(targets)).toEqual([["item_5", "input"], ["item_6", "input"], ["item_2", "candidate"]]);
+    expect(defaultChoices(targets)).toEqual({ item_5: { action: "keep" }, item_6: { action: "redact" }, item_2: { action: "keep" } });
+  });
+
+  it("offers the tool results of the failed streak's last batch, named after their tool", () => {
+    const context = [
+      entry("item_1", { text: "look it up", source: { type: "runInput", runId: "run_1", inputIndex: 0 } }),
+      call("item_2", "call_a", "web_fetch", "run_1", "batch_1"), result("item_3", "call_a", "run_1", "batch_1"),
+      call("item_4", "call_b", "read_file", "run_1", "batch_2"), call("item_5", "call_c", "web_fetch", "run_1", "batch_2"),
+      result("item_6", "call_b", "run_1", "batch_2"), result("item_7", "call_c", "run_1", "batch_2"),
+    ];
+    // run_1 failed after its tool batch; run_2's "hi" fails the same way before any tool runs.
+    const hi = entry("item_8", { text: "hi", source: { type: "runInput", runId: "run_2", inputIndex: 0 } });
+    const runs = [failed("run_2", "invalid content", "requestRejected"), failed("run_1", "invalid content", "requestRejected")];
+    const targets = repairTargets(runs, [...context, hi]);
+    expect(ids(targets)).toEqual([["item_1", "input"], ["item_8", "input"], ["item_7", "candidate"], ["item_6", "candidate"]]);
+    expect(targets.find((target) => target.entry.id === "item_6")?.toolName).toBe("read_file");
+    expect(Object.values(defaultChoices(targets))).toEqual(Array(4).fill({ action: "keep" }));
+  });
+
+  it("adds no other candidates when the rejection attributed entries, or for other failures", () => {
+    const runs = (failure: SessionRunView) => [failure, completed("run_1")];
+    expect(ids(repairTargets(runs(failed("run_2", "rejected", "requestRejected", ["item_99"])), context)))
+      .toEqual([["item_5", "input"], ["item_6", "input"]]);
+    expect(ids(repairTargets(runs(failed("run_2", "refused", "contentFiltered")), context)))
+      .toEqual([["item_5", "input"], ["item_6", "input"]]);
   });
 
   it("offers nothing for a finished or output-side run", () => {
@@ -86,7 +116,7 @@ describe("input a rejected request withdrew", () => {
   it("still offers what an earlier failed run left in context", () => {
     const earlier = image("item_3", "run_1");
     const targets = repairTargets([rejected, failed("run_1", "provider error", "requestRejected")], [question, earlier]);
-    expect(targets.map((target) => target.entry.id)).toEqual(["item_1", "item_3"]);
+    expect(ids(targets)).toEqual([["item_1", "input"], ["item_3", "input"]]);
   });
 });
 
@@ -148,21 +178,32 @@ describe("repairOffer", () => {
     expect(offer({ replaced: null })).toBeNull();
     expect(offer({ replaced: new Set(["item_6"]) })).toBeNull();
     // Written text keeps no placeholder, so only the event shows the repair.
-    const named = { entries: [text], runs: [failed("run_2", "context entry 5 is too large")] };
+    const named = { entries: [text], runs: [failed("run_2", "too large", "requestRejected", ["item_5"])] };
     expect(offer(named)).not.toBeNull();
     expect(offer({ ...named, replaced: new Set(["item_5"]) })).toBeNull();
   });
 
-  it("offers a repair only for a named entry or media", () => {
+  it("offers a repair for a named entry, a rejection, or the failed runs' media", () => {
     expect(offer({ entries: [text] })).toBeNull();
-    expect(offer({ entries: [text], runs: [failed("run_2", "context entry 5 is image/png")] })).toMatchObject({ targets: [{ named: true }] });
-    expect(offer({ entries: [text], runs: [failed("run_2", "request timed out", "requestRejected")] })).toBeNull();
+    expect(offer({ entries: [text], runs: [failed("run_2", "too large", "requestRejected", ["item_5"])] }))
+      .toMatchObject({ targets: [{ reason: "named" }] });
+    expect(offer({ entries: [text], runs: [failed("run_2", "invalid request", "requestRejected")] }))
+      .toMatchObject({ targets: [{ reason: "input" }] });
+    expect(offer({ entries: [text], runs: [failed("run_2", "refused", "contentFiltered")] })).toBeNull();
+    expect(offer({ runs: [failed("run_2", "refused", "contentFiltered")] })).not.toBeNull();
+  });
+
+  it("offers nothing when the rejection named only withdrawn entries and nothing else is left", () => {
+    const answer = entry("item_2", { kind: { type: "message", role: "assistant" } });
+    expect(offer({ entries: [answer], runs: [failed("run_2", "rejected", "requestRejected", ["item_5", "item_6"])] })).toBeNull();
+    // What the rejection named is gone, so text input left over is no reason to offer.
+    expect(offer({ entries: [text], runs: [failed("run_2", "rejected", "requestRejected", ["item_6"])] })).toBeNull();
   });
 });
 
 describe("replacements", () => {
   it("sends placeholders and written text, and skips kept or empty entries", () => {
-    const targets = [image("item_6", "run_2"), entry("item_5"), entry("item_7")].map((entry) => ({ entry, named: false }));
+    const targets = [image("item_6", "run_2"), entry("item_5"), entry("item_7")].map((entry) => ({ entry, reason: "input" as const }));
     expect(replacements(targets, {
       item_6: { action: "redact" },
       item_5: { action: "replace", text: "Describe the chart in words instead." },

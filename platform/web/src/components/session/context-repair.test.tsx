@@ -17,7 +17,7 @@ const run = {
   status: "failed",
   acceptedAtMs: 1,
   source: { type: "input" },
-  failure: { kind: "modelFailure", message: "DeepSeek Chat Completions accepts text input only; context entry 6 is image/png" },
+  failure: { kind: "requestRejected", message: "messages.1.content.0: image input is not supported", entryIds: ["item_6"] },
 } as SessionRunView;
 const entries: ContextEntryView[] = [
   {
@@ -62,9 +62,15 @@ async function click(target: HTMLElement | undefined | null) {
 it("redacts the entry the error names and hides once repaired", async () => {
   mocks.api.mockResolvedValue({ contextRevision: 9, results: [{ entryId: "item_6", status: "replaced" }] });
   await show();
-  expect(container.textContent).toContain("Repair it to keep chatting");
+  expect(container.textContent).toContain("The error names context that every new message still sends.");
   await click(button("Repair"));
-  expect(document.body.textContent).toContain("context entry 6 is image/png");
+  expect(document.body.textContent).toContain("image input is not supported");
+  const rows = [...document.body.querySelectorAll("[role=alertdialog] li")];
+  expect(rows[0]?.textContent).toContain("Your attachment");
+  expect(rows[0]?.textContent).toContain("Named by the error");
+  expect(rows[0]?.textContent).toContain("image/png");
+  expect(rows[1]?.textContent).toContain("Your message");
+  expect(rows[1]?.textContent).not.toContain("Named by the error");
   expect(group("item_6").querySelector("[aria-pressed=true]")?.textContent).toBe("Redact");
   expect(group("item_5").querySelector("[aria-pressed=true]")?.textContent).toBe("Keep");
 
@@ -110,8 +116,39 @@ it("does not say the run's input is sent again when only earlier input is left t
   </QueryClientProvider>));
   expect(container.textContent).toContain("Every new message still sends earlier input to the model.");
   expect(container.textContent).not.toContain("this run's input");
-  await show();
+  const filtered = { ...run, failure: { kind: "contentFiltered", message: "the response was filtered" } } as SessionRunView;
+  await act(async () => root.render(<QueryClientProvider client={client}>
+    <ContextRepairCard universeId="u" sessionId="s" run={filtered} targets={repairTargets([filtered], entries)} />
+  </QueryClientProvider>));
   expect(container.textContent).toContain("Every new message sends this run's input to the model again.");
+});
+
+it("lists an unattributed rejection's other possible causes, a few at a time", async () => {
+  // run_4's input was withdrawn; its last tool batch and five earlier screenshots are still in context.
+  const latest = { ...run, id: "run_4", failure: { kind: "requestRejected", message: "invalid request" } } as SessionRunView;
+  const screenshots: ContextEntryView[] = [1, 2, 3, 4, 5].map((n) => ({
+    id: `item_${n}`, kind: { type: "message", role: "user" }, preview: `[image: shot-${n}.png]`,
+    content: { blobRef: `sha256:${n}`, mime: "image/png", mediaHandle: `media:00000000000${n}` },
+    source: { type: "runInput", runId: "run_1", inputIndex: n },
+  }));
+  const tools: ContextEntryView[] = [
+    { id: "item_10", kind: { type: "toolCall", callId: "call_1", name: "web_fetch" }, content: { blobRef: "sha256:10" }, source: { type: "tool", runId: "run_4", turnId: "turn_1", batchId: "batch_1" } },
+    { id: "item_11", kind: { type: "toolResult", callId: "call_1", isError: false }, text: "<html>…", content: { blobRef: "sha256:11" }, source: { type: "tool", runId: "run_4", turnId: "turn_1", batchId: "batch_1" } },
+  ];
+  const targets = repairTargets([latest, { ...run, id: "run_1", status: "completed" } as SessionRunView], [...screenshots, ...tools]);
+  await act(async () => root.render(<QueryClientProvider client={client}>
+    <ContextRepairCard universeId="u" sessionId="s" run={latest} targets={targets} />
+  </QueryClientProvider>));
+  expect(container.textContent).toContain("If new messages keep failing, earlier context may be the cause.");
+  await click(button("Repair"));
+  expect(document.body.textContent).toContain("The error does not name an entry. Possible causes:");
+  expect(document.body.textContent).toContain("Tool result · web_fetch");
+  expect(group("item_11").querySelector("[aria-pressed=true]")?.textContent).toBe("Keep");
+  expect(group("item_5")).not.toBeNull();
+  expect(document.body.querySelector('[aria-label="Repair item_3"]')).toBeNull();
+  await click(button("Show 3 more"));
+  expect(document.body.querySelector('[aria-label="Repair item_1"]')).not.toBeNull();
+  expect(button("Show 3 more")).toBeUndefined();
 });
 
 function Chat() {
