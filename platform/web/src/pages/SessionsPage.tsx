@@ -142,7 +142,7 @@ import {
 } from "@/lib/sessions/resource-features";
 import { ProviderReadinessBanner } from "@/components/provider-readiness-banner";
 import { modelFromConfig, modelLabel, resolveCreationModel, useModelDefaults, useModelDiscovery } from "@/lib/model-defaults";
-import { useActionPermissions, useSessionClosePermission, useSessionDeletePermission } from "@/lib/permissions";
+import { useActionPermissions, useSessionClosePermission, useSessionDeletePermission, useSessionModelPermission } from "@/lib/permissions";
 import { useActiveUniverse, useFeature } from "@/lib/universes";
 import { cn } from "@/lib/utils";
 import {
@@ -1550,6 +1550,7 @@ export function SessionDetail({
   const permissions = useActionPermissions(universeId);
   const mayClose = useSessionClosePermission(universeId);
   const mayDelete = useSessionDeletePermission(universeId);
+  const mayChooseModel = useSessionModelPermission(universeId);
   const canControl = permissions.can("controlSession");
   const coreSession = session.data?.engine !== "external";
   const coreConfigAvailable = Boolean(session.data) && coreSession;
@@ -1557,6 +1558,8 @@ export function SessionDetail({
   const canViewSettings = Boolean(session.data) && permissions.can("read");
   const canConfigure = canViewSettings && permissions.can("configureSession");
   const canConfigureCore = coreSession && canConfigure;
+  // A creator may switch its own session's model without configuring it.
+  const canChooseModel = coreSession && mayChooseModel(session.data?.access);
   const canStop = permissions.can("stopSession");
   const canClose = mayClose(session.data?.access);
   const canDelete = mayDelete(session.data?.access);
@@ -1789,7 +1792,7 @@ export function SessionDetail({
             text,
             submissionId,
             ...(message.attachments.length ? { attachments: message.attachments.map(wireAttachment) } : {}),
-            ...(canConfigureCore && message.options ? { options: message.options } : {}),
+            ...(canChooseModel && message.options ? { options: message.options } : {}),
           },
         ),
         () => currentScope.current === submissionScope,
@@ -1850,7 +1853,7 @@ export function SessionDetail({
   /// The composer's model choice becomes the session default. Config
   /// replacement needs an idle session and the revision last read.
   const saveModelDefault = async (config: Record<string, unknown>) => {
-    if (!canConfigureCore) return;
+    if (!canChooseModel) return;
     const current = session.data;
     if (!current) return;
     const updated = await api<SessionView>(
@@ -2466,7 +2469,7 @@ export function SessionDetail({
           universeId, sessionId, idle: externalAgentSettingsIdle(session.data, runActive),
           onOpenSettings: () => setSettingsOpen(true),
         } : undefined}
-        model={canConfigureCore && session.data?.config ? {
+        model={canChooseModel && session.data?.config ? {
           config: session.data.config,
           models: modelDiscovery.data?.models,
           canSaveDefault: !closed,

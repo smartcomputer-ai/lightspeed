@@ -7,6 +7,7 @@ import {
   PLATFORM_UNIVERSE_ACTIONS,
   UNIVERSE_ROLES,
   UNIVERSE_ROLE_ACTIONS,
+  canChooseSessionModel,
   canCloseSession,
   canDeleteSession,
   deploymentActions,
@@ -75,5 +76,14 @@ describe("session lifecycle rules", () => {
     expect(remove("operator", true)).toBe(true);
     expect(remove("operator", false)).toBe(false);
     expect(remove("owner", false)).toBe(true);
+  });
+
+  it("let a contributor choose the model of its own sessions and configurers choose any", () => {
+    const choose = (role: (typeof UNIVERSE_ROLES)[number], creator: boolean) => canChooseSessionModel(universeActions([role]), creator);
+    expect(choose("viewer", true)).toBe(false);
+    expect(choose("contributor", true)).toBe(true);
+    expect(choose("contributor", false)).toBe(false);
+    expect(choose("operator", false)).toBe(true);
+    expect(choose("owner", false)).toBe(true);
   });
 });

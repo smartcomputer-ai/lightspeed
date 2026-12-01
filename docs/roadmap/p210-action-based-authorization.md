@@ -61,19 +61,25 @@ method's action first appears in the role core recommends for it.
 | Role | Adds |
 | --- | --- |
 | Viewer | `read` |
-| Contributor | `createSession`, `controlSession`, `stopSession`, `closeSession`, `shareSession`, `invokeBot`, `useResource` |
+| Contributor | `createSession`, `controlSession`, `stopSession`, `closeSession`, `shareSession`, `chooseSessionModel`, `invokeBot`, `useResource` |
 | Operator | `configureSession`, `deleteSession`, `closeSharedSessions`, `createProfile`, `manageProfile`, `createBot`, `manageBot`, `configureResource`, `createWorkspace` |
 | Owner | `setSessionRetention`, `accessPrivateSessions`, `administer` |
 
 Each role also holds everything the role above it in the table holds. The
-three Platform actions express rules inside methods that previously named
-roles:
+Platform actions express rules inside methods that previously named roles
+or that core grants as a whole:
 
 - `accessPrivateSessions`: read and act on sessions their creators have not
   shared, and watch every session.
 - `closeSharedSessions`: close a shared session, including one somebody else
   started. Closing an unshared session needs its creator or
   `accessPrivateSessions`; deleting one needs `accessPrivateSessions`.
+- `chooseSessionModel`: change the model (on the session's existing provider
+  and API kind) and the reasoning effort of a session one created, shared or
+  not, as its default through `session/config/put` or for one run. The rest of
+  the configuration document must stay unchanged, a run override may carry
+  nothing else, and a configuration replacement is pinned to the revision the
+  gate checked. Everything else still needs `configureSession`.
 - `administer`: the universe's grants, settings and lifecycle.
 
 Without `configureSession`, a session starts from the universe defaults or a

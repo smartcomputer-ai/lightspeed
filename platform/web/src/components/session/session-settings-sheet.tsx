@@ -1,4 +1,4 @@
-import { useActionPermissions } from "@/lib/permissions";
+import { useActionPermissions, useSessionModelPermission } from "@/lib/permissions";
 import { attachedEnvironments, isEnvironmentAttached } from "@/lib/sessions/resource-features";
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -66,6 +66,7 @@ export function SessionSettingsDialog({
   onOpenChange: (open: boolean) => void;
 }) {
   const canConfigure = useActionPermissions(universeId).can("configureSession");
+  const canChooseModel = useSessionModelPermission(universeId)(session?.access);
   const integration = session?.integration;
   const controlled = session?.lifecycleControlled === true;
   const external = session?.engine === "external";
@@ -78,7 +79,7 @@ export function SessionSettingsDialog({
         <DialogHeader className="border-b p-6 pr-14">
           <DialogTitle>Session settings</DialogTitle>
           <DialogDescription>
-            {!canConfigure ? "View this session’s configuration. Operator permission is required to change it." : external
+            {!canConfigure ? `View this session’s configuration. Operator permission is required to change it${canChooseModel && !external ? "; you can switch its model and effort from the message box." : "."}` : external
               ? "The agent this session runs, its settings, and the session’s own data."
               : controlled
                 ? `Edit configuration directly. Lifecycle and chat delivery remain managed by ${controlledSessionOwnerLabel(integration)}.`
