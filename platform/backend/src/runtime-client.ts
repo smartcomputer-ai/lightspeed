@@ -43,12 +43,22 @@ export class GateRefusal extends Error {
 export interface UniverseCaller {
   actorId: string;
   actions: ReadonlySet<UniverseAction>;
+  /// Whether the deployment lets this caller mint registration key secrets.
+  /// A deployment can reserve it to Organization Admins; the method's
+  /// universe action applies as well.
+  mintsRegistrationKeys: boolean;
 }
 
 /// Methods only a session's creator or a universe Owner may call.
 const CREATOR_OPERATIONS: ReadonlySet<string> = new Set(["session/share"]);
 /// Methods that may name a session that does not exist yet.
 const CREATION_OPERATIONS: ReadonlySet<string> = new Set(["session/start"]);
+/// Registration key methods that return a new secret.
+const REGISTRATION_KEY_MINTING: ReadonlySet<string> = new Set([
+  "environments/registration-keys/create",
+  "environments/registration-keys/rotate",
+  "environments/registration-keys/put",
+]);
 
 /// Deployment methods, with the Platform's runtime token and no universe or
 /// actor. Callers must authorize the deployment operation first.
@@ -164,6 +174,9 @@ export class UniverseClient extends LightspeedClient {
       throw new GateRefusal(403, `universe permission required: ${required}`);
     } else if (modelChoice && !this.can("chooseSessionModel")) {
       throw new GateRefusal(403, "universe permission required for run configuration overrides: configureSession");
+    }
+    if (REGISTRATION_KEY_MINTING.has(method) && !this.caller.mintsRegistrationKeys) {
+      throw new GateRefusal(403, "only an Organization Admin may create or rotate registration keys on this deployment");
     }
     if (modelChoice && method === "session/config/put" && !record(params.config)) {
       throw new GateRefusal(403, MODEL_CHOICE_ONLY);

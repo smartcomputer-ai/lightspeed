@@ -96,16 +96,19 @@ export function EnvironmentsPage() {
     return <UniverseNotFound handle={handle} />;
   }
 
-  return <EnvironmentList key={universe.id} universeId={universe.id} />;
+  return <EnvironmentList key={universe.id} universeId={universe.id} mintsKeys={universe.canMintRegistrationKeys} />;
 }
 
 const REFRESH_MS = 10_000;
 
-function EnvironmentList({ universeId }: { universeId: string }) {
+function EnvironmentList({ universeId, mintsKeys: mintsKeysHere }: { universeId: string; mintsKeys?: boolean }) {
   const watchConnected = useWatchConnected(universeId);
   const permissions = useActionPermissions(universeId);
   const viewerId = usePermissionIdentity();
   const writable = permissions.can("configureResource");
+  // Creating and rotating a key yields a secret; a deployment can reserve
+  // that to admins while Operators keep managing the keys.
+  const mintsKeys = writable && mintsKeysHere !== false;
   const agentViewerId = permissions.can("useResource") ? viewerId : null;
   const [showClosed, setShowClosed] = useState(false);
   const [selectedEnvironmentId, setSelectedEnvironmentId] = useState<string | null>(null);
@@ -279,8 +282,10 @@ function EnvironmentList({ universeId }: { universeId: string }) {
         <section className="mt-8">
           <SectionHeader
             title="Enrollment"
-            description="Registration keys let daemons on your machines enroll as environments."
-            actions={<CreateRegistrationKeyDialog universeId={universeId} />}
+            description={mintsKeys
+              ? "Registration keys let daemons on your machines enroll as environments."
+              : "Registration keys let daemons on your machines enroll as environments. On this deployment, only admins create and rotate them."}
+            actions={mintsKeys && <CreateRegistrationKeyDialog universeId={universeId} />}
           />
           {registrationKeys.isLoading && <LoadingNote />}
           {registrationKeys.error && (
@@ -289,7 +294,7 @@ function EnvironmentList({ universeId }: { universeId: string }) {
           {registrationKeys.data && keyRows.length === 0 && (
             <p className="text-sm text-muted-foreground">No registration keys yet.</p>
           )}
-          {keyRows.length > 0 && <RegistrationKeys universeId={universeId} keys={keyRows} />}
+          {keyRows.length > 0 && <RegistrationKeys universeId={universeId} keys={keyRows} mintsKeys={mintsKeys} />}
         </section>
       )}
       {providerRows.length > 0 && <AvailableProviders providers={providerRows} />}
@@ -762,9 +767,11 @@ function Detail({ label, value, mono = false }: { label: string; value: string; 
 function RegistrationKeys({
   universeId,
   keys,
+  mintsKeys,
 }: {
   universeId: string;
   keys: EnvironmentRegistrationKey[];
+  mintsKeys: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [showInactive, setShowInactive] = useState(false);
@@ -823,7 +830,7 @@ function RegistrationKeys({
                     Declare environment
                   </Button>
                 )}
-                {key.status === "active" && (
+                {key.status === "active" && mintsKeys && (
                   <RotateRegistrationKeyButton universeId={universeId} registrationKey={key} />
                 )}
                 {key.status === "active" && (

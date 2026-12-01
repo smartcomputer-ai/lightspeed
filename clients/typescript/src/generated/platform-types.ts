@@ -609,7 +609,7 @@ export interface PlatformSettingsListParams {}
  */
 export interface PlatformSettingsListResult {
   settings: {
-    key: "personalOrganizations" | "personalUniverseQuota" | "sharedUniverseQuota";
+    key: "personalOrganizations" | "personalUniverseQuota" | "sharedUniverseQuota" | "registrationKeysAdminOnly";
     /**
      * The value in effect.
      */
@@ -634,7 +634,7 @@ export interface PlatformSettingsListResult {
  * via the `definition` "PlatformSettingsPutParams".
  */
 export interface PlatformSettingsPutParams {
-  key: "personalOrganizations" | "personalUniverseQuota" | "sharedUniverseQuota";
+  key: "personalOrganizations" | "personalUniverseQuota" | "sharedUniverseQuota" | "registrationKeysAdminOnly";
   /**
    * The new value; null returns the setting to its default.
    */
@@ -646,7 +646,7 @@ export interface PlatformSettingsPutParams {
  */
 export interface PlatformSettingsPutResult {
   setting: {
-    key: "personalOrganizations" | "personalUniverseQuota" | "sharedUniverseQuota";
+    key: "personalOrganizations" | "personalUniverseQuota" | "sharedUniverseQuota" | "registrationKeysAdminOnly";
     /**
      * The value in effect.
      */

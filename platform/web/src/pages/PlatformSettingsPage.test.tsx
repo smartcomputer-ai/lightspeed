@@ -14,6 +14,7 @@ const settings = [
   { key: "personalOrganizations", value: false, source: "environment", defaultValue: true, environmentVariable: "LIGHTSPEED_PLATFORM_PERSONAL_ORGANIZATIONS", updatedAt: null },
   { key: "personalUniverseQuota", value: 10, source: "platform", defaultValue: 25, environmentVariable: "LIGHTSPEED_PLATFORM_PERSONAL_UNIVERSE_QUOTA", updatedAt: "2026-11-17T00:00:00.000Z" },
   { key: "sharedUniverseQuota", value: 100, source: "default", defaultValue: 100, environmentVariable: "LIGHTSPEED_PLATFORM_SHARED_UNIVERSE_QUOTA", updatedAt: null },
+  { key: "registrationKeysAdminOnly", value: false, source: "default", defaultValue: false, environmentVariable: "LIGHTSPEED_PLATFORM_REGISTRATION_KEYS_ADMIN_ONLY", updatedAt: null },
 ];
 let root: Root;
 let container: HTMLDivElement;
@@ -64,4 +65,12 @@ it("saves a limit only with its own Save, and resets one changed here to the def
   await act(async () => reset.click());
   await waitForUi(() => expect(mocks.api).toHaveBeenCalledWith("platform/settings/put", { key: "personalUniverseQuota", value: null }));
   await waitForUi(() => expect(field("personalUniverseQuota").value).toBe("25"));
+});
+
+it("saves the registration key switch as soon as it changes", async () => {
+  const toggle = container.querySelector<HTMLElement>("#setting-registrationKeysAdminOnly")!;
+  expect(toggle.hasAttribute("data-disabled")).toBe(false);
+  expect(toggle.hasAttribute("data-checked")).toBe(false);
+  await act(async () => toggle.click());
+  await waitForUi(() => expect(mocks.api).toHaveBeenCalledWith("platform/settings/put", { key: "registrationKeysAdminOnly", value: true }));
 });

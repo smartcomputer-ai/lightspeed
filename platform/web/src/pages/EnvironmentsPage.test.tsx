@@ -9,10 +9,10 @@ import { PermissionIdentityProvider } from "@/lib/permissions";
 import { EnvironmentsPage } from "./EnvironmentsPage";
 import { settleQueries } from "@/test/settle-queries";
 
-const mocks = vi.hoisted(() => ({ api: vi.fn(), role: "viewer" }));
+const mocks = vi.hoisted(() => ({ api: vi.fn(), role: "viewer", canMintRegistrationKeys: undefined as boolean | undefined }));
 vi.mock("@/api", async (original) => ({ ...await original<typeof import("@/api")>(), api: mocks.api }));
 vi.mock("@/lib/universes", () => ({
-  useActiveUniverse: () => ({ universe: { id: "universe", role: mocks.role, actions: [...universeActions([mocks.role as never])] }, handle: "test", isLoading: false }),
+  useActiveUniverse: () => ({ universe: { id: "universe", role: mocks.role, actions: [...universeActions([mocks.role as never])], canMintRegistrationKeys: mocks.canMintRegistrationKeys }, handle: "test", isLoading: false }),
 }));
 
 function environment(
@@ -73,6 +73,7 @@ beforeEach(() => {
   vi.stubGlobal("PointerEvent", MouseEvent);
   window.localStorage.clear();
   mocks.role = "viewer";
+  mocks.canMintRegistrationKeys = undefined;
   rows = [registered, external, provisioned];
   keys = [];
   mocks.api.mockReset().mockImplementation(async (method: string, path: string) => {
@@ -480,6 +481,19 @@ it("keeps a key's declared-only policy when another field is edited", async () =
   expect(writes()).toEqual([["PUT", "/api/ui/universes/universe/environment-registration-keys/key-id", {
     displayName: "Build machines", offlineCloseAfterMs: 600_000,
   }]]);
+});
+
+it.each([[true, true], [false, false]])("offers minting and rotating keys only when the caller may mint (%s)", async (canMint, offered) => {
+  mocks.canMintRegistrationKeys = canMint;
+  keys = [registrationKey];
+  await showRegistrationKeys();
+  const keyRow = [...container.querySelectorAll<HTMLElement>("div.rounded-xl")].find((row) => row.querySelector("p")?.textContent === "Build machines")!;
+  expect(buttonIn(container, "Registration key") !== undefined).toBe(offered);
+  expect(buttonIn(keyRow, "Rotate") !== undefined).toBe(offered);
+  // Operators keep managing the keys either way.
+  expect(buttonIn(keyRow, "Edit")).toBeDefined();
+  expect(buttonIn(keyRow, "Revoke")).toBeDefined();
+  expect(container.textContent?.includes("only admins create and rotate them")).toBe(!offered);
 });
 
 it("mints a registration key under a chosen id, and reopens the id field when that id is taken", async () => {

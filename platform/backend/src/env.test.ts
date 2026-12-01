@@ -22,6 +22,7 @@ beforeEach(() => {
     "LIGHTSPEED_PLATFORM_PASSWORD_SIGN_IN",
     "LIGHTSPEED_PLATFORM_WORKSPACE_UPLOAD_MAX_BYTES",
     "LIGHTSPEED_PLATFORM_WORKSPACE_UPLOAD_MAX_ENTRIES",
+    "LIGHTSPEED_PLATFORM_REGISTRATION_KEYS_ADMIN_ONLY",
   ]) {
     vi.stubEnv(name, "");
   }
@@ -57,6 +58,16 @@ describe("platform environment", () => {
       vi.stubEnv("LIGHTSPEED_PLATFORM_WORKSPACE_UPLOAD_MAX_BYTES", value);
       expect(() => loadEnv(), value).toThrow("LIGHTSPEED_PLATFORM_WORKSPACE_UPLOAD_MAX_BYTES");
     }
+  });
+
+  test("leaves registration key minting to the stored setting unless the environment decides", () => {
+    vi.stubEnv("LIGHTSPEED_PLATFORM_DATABASE_URL", "postgres://platform");
+    vi.stubEnv("LIGHTSPEED_PLATFORM_AUTH_SECRET", "platform-secret");
+    expect(loadEnv().registrationKeysAdminOnly).toBeUndefined();
+    vi.stubEnv("LIGHTSPEED_PLATFORM_REGISTRATION_KEYS_ADMIN_ONLY", "true");
+    expect(loadEnv().registrationKeysAdminOnly).toBe(true);
+    vi.stubEnv("LIGHTSPEED_PLATFORM_REGISTRATION_KEYS_ADMIN_ONLY", "yes");
+    expect(() => loadEnv()).toThrow("LIGHTSPEED_PLATFORM_REGISTRATION_KEYS_ADMIN_ONLY must be true or false");
   });
 
   test("loads the Lightspeed platform names", () => {

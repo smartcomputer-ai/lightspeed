@@ -44,7 +44,7 @@ function setup(role: string, stored: Record<string, boolean>) {
     c.set("auth", userSubject(c.get("session").user.id, c.get("session").user.role === "owner"));
     await next();
   });
-  app.route("/", universeRoutes({ db, env: {} } as unknown as AppContext));
+  app.route("/", universeRoutes({ db, env: { registrationKeysAdminOnly: false } } as unknown as AppContext));
   const request = (method = "GET", body?: unknown) => app.request("/platform-universe", {
     method, headers: { "content-type": "application/json" }, ...(body ? { body: JSON.stringify(body) } : {}),
   });

@@ -499,7 +499,10 @@ class PlatformSettingsListParams(TypedDict):
 
 class Setting(TypedDict):
     key: Literal[
-        'personalOrganizations', 'personalUniverseQuota', 'sharedUniverseQuota'
+        'personalOrganizations',
+        'personalUniverseQuota',
+        'sharedUniverseQuota',
+        'registrationKeysAdminOnly',
     ]
     value: bool | int
     """
@@ -526,7 +529,10 @@ class PlatformSettingsListResult(TypedDict):
 
 class PlatformSettingsPutParams(TypedDict):
     key: Literal[
-        'personalOrganizations', 'personalUniverseQuota', 'sharedUniverseQuota'
+        'personalOrganizations',
+        'personalUniverseQuota',
+        'sharedUniverseQuota',
+        'registrationKeysAdminOnly',
     ]
     value: bool | int | None
     """

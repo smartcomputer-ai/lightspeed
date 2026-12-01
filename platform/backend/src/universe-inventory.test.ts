@@ -18,7 +18,7 @@ it("resolves a large deployment inventory in four batched queries without reveal
     const query = { where: () => query, then: (resolve: (value: unknown[]) => unknown) => Promise.resolve(rows).then(resolve) };
     return query;
   } }));
-  const result = await listUniverseAccesses({ db: { select } } as unknown as AppContext, userSubject());
+  const result = await listUniverseAccesses({ db: { select }, env: { registrationKeysAdminOnly: false } } as unknown as AppContext, userSubject());
   expect(select).toHaveBeenCalledTimes(4);
   expect(result.map(access => access.role)).toEqual(["owner", "viewer"]);
   expect(result.map(access => access.universe.id)).toEqual([universes[0]!.id, universes[1]!.id]);
@@ -52,7 +52,7 @@ it("marks universes reached only through platform administration as not direct",
     const query = { where: () => query, then: (resolve: (value: unknown[]) => unknown) => Promise.resolve(rows).then(resolve) };
     return query;
   } }));
-  const result = await listUniverseAccesses({ db: { select } } as unknown as AppContext, userSubject("caller", true));
+  const result = await listUniverseAccesses({ db: { select }, env: { registrationKeysAdminOnly: false } } as unknown as AppContext, userSubject("caller", true));
   const direct = Object.fromEntries(result.map(access => [access.universe.handle, access.direct]));
   expect(direct).toEqual({ "member-work": true, "managed-work": true, "foreign-work": false, "granted-work": true, "declared-work": true, "creator-work": false });
   // Platform administration still holds every universe as Owner.

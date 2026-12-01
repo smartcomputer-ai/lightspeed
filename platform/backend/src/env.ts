@@ -44,6 +44,7 @@ export interface ServerEnv {
   personalOrganizations?: boolean;
   personalOrganizationUniverseQuota?: number;
   sharedOrganizationUniverseQuota?: number;
+  registrationKeysAdminOnly?: boolean;
   apiKeyDefaultExpiryDays?: number;
   /** Unset: no maximum, and keys may be created without expiry. */
   apiKeyMaxExpiryDays?: number;
@@ -115,6 +116,7 @@ export function loadEnv(): ServerEnv {
     personalOrganizations: optionalBooleanEnv("LIGHTSPEED_PLATFORM_PERSONAL_ORGANIZATIONS"),
     personalOrganizationUniverseQuota: optionalIntegerEnv("LIGHTSPEED_PLATFORM_PERSONAL_UNIVERSE_QUOTA", 0, 100000),
     sharedOrganizationUniverseQuota: optionalIntegerEnv("LIGHTSPEED_PLATFORM_SHARED_UNIVERSE_QUOTA", 0, 100000),
+    registrationKeysAdminOnly: optionalBooleanEnv("LIGHTSPEED_PLATFORM_REGISTRATION_KEYS_ADMIN_ONLY"),
     apiKeyDefaultExpiryDays: integerEnv("LIGHTSPEED_PLATFORM_API_KEY_DEFAULT_EXPIRY_DAYS", 365, 1, 3650),
     apiKeyMaxExpiryDays: optionalIntegerEnv("LIGHTSPEED_PLATFORM_API_KEY_MAX_EXPIRY_DAYS", 1, 3650),
     github,

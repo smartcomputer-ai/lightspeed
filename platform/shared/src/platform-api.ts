@@ -41,10 +41,13 @@ export const PLATFORM_SETTINGS = {
   personalOrganizations: { environmentVariable: "LIGHTSPEED_PLATFORM_PERSONAL_ORGANIZATIONS", defaultValue: true, schema: z.boolean() },
   personalUniverseQuota: { environmentVariable: "LIGHTSPEED_PLATFORM_PERSONAL_UNIVERSE_QUOTA", defaultValue: 25, schema: universeQuotaSchema },
   sharedUniverseQuota: { environmentVariable: "LIGHTSPEED_PLATFORM_SHARED_UNIVERSE_QUOTA", defaultValue: 100, schema: universeQuotaSchema },
+  /** Reserve creating, rotating and declaring environment registration keys,
+   * the operations that yield a secret, to Organization Admins. */
+  registrationKeysAdminOnly: { environmentVariable: "LIGHTSPEED_PLATFORM_REGISTRATION_KEYS_ADMIN_ONLY", defaultValue: false, schema: z.boolean() },
 } as const;
 export type PlatformSettingKey = keyof typeof PLATFORM_SETTINGS;
 export type PlatformSettings = { [K in PlatformSettingKey]: z.infer<(typeof PLATFORM_SETTINGS)[K]["schema"]> };
-export const platformSettingKeySchema = z.enum(["personalOrganizations", "personalUniverseQuota", "sharedUniverseQuota"]);
+export const platformSettingKeySchema = z.enum(["personalOrganizations", "personalUniverseQuota", "sharedUniverseQuota", "registrationKeysAdminOnly"]);
 const platformSettingValueSchema = z.union([z.boolean(), z.number().int()]);
 export const platformSettingViewSchema = z.object({
   key: platformSettingKeySchema,

@@ -122,6 +122,9 @@ export interface Universe {
   /// Whether the caller reaches this universe through access of its own,
   /// not only through platform administration. Navigation lists only these.
   direct?: boolean;
+  /// Whether the caller may create and rotate environment registration
+  /// keys here. A deployment can reserve that to Organization Admins.
+  canMintRegistrationKeys?: boolean;
   /// What is switched on in this universe, requirements applied.
   features: FeatureStates;
 }

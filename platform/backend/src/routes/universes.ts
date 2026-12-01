@@ -8,7 +8,7 @@ import type { AppContext, ApiVariables } from "../context.js";
 import { deploymentAllows, enforceRestrictions, getAuth, type AuthContext } from "../auth-context.js";
 import { organizationForPrincipal, listOrganizationsForPrincipal, declaredPrincipalRole, declaredUniverseRole, resourceScopeAllowed, type OrganizationAccess } from "../organization-access.js";
 import { auditAsSubject } from "../identity-audit.js";
-import { effectiveUniverseQuota, platformSettings } from "../platform-settings.js";
+import { effectiveUniverseQuota, platformSettings, registrationKeysAdminOnly } from "../platform-settings.js";
 import { deploymentClient, GateRefusal, type UniverseCaller } from "../runtime-client.js";
 import { requireAvailableCachedHandle } from "../universe-handles.js";
 import { parseBody, withApiErrors } from "../http.js";
@@ -39,6 +39,7 @@ export function universeView(access: UniverseAccess) {
   return { id: universe.id, organizationId: universe.organizationId, lightspeedUniverseId: universe.lightspeedUniverseId,
     name: universe.name, handle: access.handle, role, organizationRole, direct: access.direct, status: universe.status,
     actions: [...access.actions], organizationActions: [...access.organizationActions],
+    canMintRegistrationKeys: access.actions.has("configureResource") && access.caller.mintsRegistrationKeys,
     protected: configuration.protected === true, expiresAtMs: typeof configuration.expiresAtMs === "number" ? configuration.expiresAtMs : null,
     createdBy: universe.createdBy, deletion: configuration.deletion, features: effectiveFeatures(universe.features),
     icon: universe.icon, iconColor: universe.iconColor, createdAt: universe.createdAt, updatedAt: universe.updatedAt,
@@ -65,15 +66,18 @@ export async function universeForPrincipal(ctx: AppContext, auth: AuthContext, r
     || !resourceScopeAllowed(auth, universe.organizationId, universe.lightspeedUniverseId)) return null;
   const organization = await organizationForPrincipal(ctx, auth, universe.organizationId);
   if (!organization) return null;
-  const [grant] = await ctx.db.select().from(schema.universeGrants).where(and(eq(schema.universeGrants.universeId, universe.id), auth.principal.kind === "user" ? eq(schema.universeGrants.userId, auth.principal.id) : eq(schema.universeGrants.serviceUserId, auth.principal.id))).limit(1);
-  return universeAccess(auth, universe, organization, grant?.role);
+  const [[grant], adminOnly] = await Promise.all([
+    ctx.db.select().from(schema.universeGrants).where(and(eq(schema.universeGrants.universeId, universe.id), auth.principal.kind === "user" ? eq(schema.universeGrants.userId, auth.principal.id) : eq(schema.universeGrants.serviceUserId, auth.principal.id))).limit(1),
+    registrationKeysAdminOnly(ctx.db, ctx.env),
+  ]);
+  return universeAccess(auth, universe, organization, grant?.role, adminOnly);
 }
 
 /** A principal's universe authority is the union of every role it holds
  * there: its explicit grant, the universe's declared access policy, the
  * organization's base role for a member person, and Owner through
  * organization administration. */
-function universeAccess(auth: AuthContext, universe: UniverseRow, organization: OrganizationAccess, granted: UniverseRole | undefined): UniverseAccess | null {
+function universeAccess(auth: AuthContext, universe: UniverseRow, organization: OrganizationAccess, granted: UniverseRole | undefined, registrationKeysAdminOnly: boolean): UniverseAccess | null {
   const roles: UniverseRole[] = granted ? [granted] : [];
   if (auth.principal.kind === "user") {
     const declared = declaredUniverseRole(universe.accessPolicy, auth.principal.user);
@@ -86,7 +90,7 @@ function universeAccess(auth: AuthContext, universe: UniverseRow, organization: 
   const role = highestRole(UNIVERSE_ROLES, roles);
   if (!role) return null;
   const actions = universeActions(roles);
-  return { universe, handle: typeof universe.runtimeConfiguration.deletionHandle === "string" ? universe.runtimeConfiguration.deletionHandle : universe.handle, role, actions, organizationRole: organization.role, organizationActions: organization.actions, organization: organization.organization, auth, caller: { actorId: auth.actorId, actions }, direct };
+  return { universe, handle: typeof universe.runtimeConfiguration.deletionHandle === "string" ? universe.runtimeConfiguration.deletionHandle : universe.handle, role, actions, organizationRole: organization.role, organizationActions: organization.actions, organization: organization.organization, auth, caller: { actorId: auth.actorId, actions, mintsRegistrationKeys: !registrationKeysAdminOnly || organization.actions.has("administerUniverses") }, direct };
 }
 export async function universeForRequest(ctx: AppContext, c: ApiContext, reference: string, allowDeleting = false) { return universeForPrincipal(ctx, getAuth(c), reference, allowDeleting); }
 
@@ -102,9 +106,10 @@ export async function listUniverseAccesses(ctx: AppContext, auth: AuthContext, a
   const rows = await ctx.db.select().from(schema.universes).where(and(inArray(schema.universes.organizationId, [...organizationMap.keys()]), ...(allowedIds ? [inArray(schema.universes.lightspeedUniverseId, allowedIds)] : [])));
   const grants = await ctx.db.select().from(schema.universeGrants).where(auth.principal.kind === "user" ? eq(schema.universeGrants.userId, auth.principal.id) : eq(schema.universeGrants.serviceUserId, auth.principal.id));
   const grantRoles = new Map(grants.map(grant => [grant.universeId, grant.role]));
+  const adminOnly = await registrationKeysAdminOnly(ctx.db, ctx.env);
   return rows.flatMap(universe => {
     if (!allowInactive && universe.status !== "active" && universe.status !== "archived") return [];
-    const access = universeAccess(auth, universe, organizationMap.get(universe.organizationId)!, grantRoles.get(universe.id));
+    const access = universeAccess(auth, universe, organizationMap.get(universe.organizationId)!, grantRoles.get(universe.id), adminOnly);
     return access ? [access] : [];
   });
 }

@@ -45,7 +45,7 @@ function core(sessions: Record<string, Access> = {}) {
   return calls;
 }
 
-const as = (role: UniverseRole, actorId = "alice") => universeClient(env, universe, { actorId, actions: universeActions([role]) });
+const as = (role: UniverseRole, actorId = "alice") => universeClient(env, universe, { actorId, actions: universeActions([role]), mintsRegistrationKeys: true });
 const refusal = (promise: Promise<unknown>) => promise.then(() => null, (error: unknown) => error);
 
 describe("method actions", () => {
@@ -99,6 +99,48 @@ describe("method actions", () => {
     const calls = core();
     await expect(as(role).call("vfs/workspaces/create", {})).resolves.toBeDefined();
     expect(calls.map((call) => call.method)).toEqual(["vfs/workspaces/create"]);
+  });
+
+  describe("when only Organization Admins may mint registration keys", () => {
+    const operator = (mintsRegistrationKeys: boolean) => universeClient(env, universe, { actorId: "alice", actions: universeActions(["operator"]), mintsRegistrationKeys });
+    const minting = [
+      ["environments/registration-keys/create", { identityMode: "persistent" }],
+      ["environments/registration-keys/rotate", { registrationKeyId: "rk" }],
+      ["environments/registration-keys/put", { registrationKeyId: "rk", identityMode: "persistent" }],
+    ] as const;
+    const managing = [
+      ["environments/registration-keys/list", {}],
+      ["environments/registration-keys/read", { registrationKeyId: "rk" }],
+      ["environments/registration-keys/update", { registrationKeyId: "rk", displayName: "CI" }],
+      ["environments/registration-keys/revoke", { registrationKeyId: "rk" }],
+    ] as const;
+
+    it.each(minting)("refuses %s to a caller who may not mint, before reaching core", async (method, params) => {
+      const calls = core();
+      const error = await refusal(operator(false).call(method, params as never));
+      expect(error).toBeInstanceOf(GateRefusal);
+      expect((error as GateRefusal).status).toBe(403);
+      expect(calls).toHaveLength(0);
+    });
+
+    it.each(minting)("admits %s from a caller who may mint", async (method, params) => {
+      const calls = core();
+      await operator(true).call(method, params as never);
+      expect(calls.map((call) => call.method)).toEqual([method]);
+    });
+
+    it.each(managing)("still admits %s from an Operator", async (method, params) => {
+      const calls = core();
+      await operator(false).call(method, params as never);
+      expect(calls.map((call) => call.method)).toEqual([method]);
+    });
+
+    it("still requires configureResource of a caller who may mint", async () => {
+      const calls = core();
+      const error = await refusal(universeClient(env, universe, { actorId: "alice", actions: universeActions(["contributor"]), mintsRegistrationKeys: true }).call("environments/registration-keys/create", { identityMode: "persistent" } as never));
+      expect((error as GateRefusal).status).toBe(403);
+      expect(calls).toHaveLength(0);
+    });
   });
 
   it("still allows contributors to update workspace contents", async () => {
@@ -179,7 +221,7 @@ describe("lists and transport", () => {
   it("requires a configured runtime token and refuses credentials in its URL", () => {
     expect(() => deploymentClient({ ...env, lightspeedApiUrl: "https://user:password@core.example/api/v1" })).toThrow("runtime endpoint");
     expect(() => deploymentClient({ ...env, lightspeedApiToken: null })).toThrow("runtime endpoint");
-    expect(() => universeClient({ ...env, lightspeedApiToken: null }, universe, { actorId: "alice", actions: universeActions(["owner"]) })).toThrow("runtime endpoint");
+    expect(() => universeClient({ ...env, lightspeedApiToken: null }, universe, { actorId: "alice", actions: universeActions(["owner"]), mintsRegistrationKeys: true })).toThrow("runtime endpoint");
   });
 
 });
@@ -190,7 +232,7 @@ describe("prepared contributor sessions", () => {
     const calls = core();
     const actions = new Set(universeActions(["operator"]));
     actions.delete("useResource");
-    const client = universeClient(env, universe, { actorId: "alice", actions });
+    const client = universeClient(env, universe, { actorId: "alice", actions, mintsRegistrationKeys: true });
     const params = { engine: { type: "external", environmentId: "devbox", agentId: "codex" } } as const;
     expect(client.needsPolicyBody("session/start")).toBe(true);
     await expect(client.call("session/start", params)).rejects.toThrow("useResource");
@@ -334,7 +376,7 @@ describe("session lifecycle permissions", () => {
 
 describe("feature switches", () => {
   const within = (features: unknown, role: UniverseRole = "owner") =>
-    universeClient(env, { ...universe, features }, { actorId: "alice", actions: universeActions([role]) });
+    universeClient(env, { ...universe, features }, { actorId: "alice", actions: universeActions([role]), mintsRegistrationKeys: true });
   const featureMethods = (prefix: string) =>
     (Object.keys(METHOD_ACTIONS) as (typeof OPERATIONS)[number][]).filter((method) => method.startsWith(prefix));
 
@@ -389,7 +431,7 @@ describe("feature switches", () => {
 
 describe("trigger secrets", () => {
   const within = (role: UniverseRole) =>
-    universeClient(env, { ...universe, features: { bots: true } }, { actorId: "alice", actions: universeActions([role]) });
+    universeClient(env, { ...universe, features: { bots: true } }, { actorId: "alice", actions: universeActions([role]), mintsRegistrationKeys: true });
   const target = { botId: "triage", triggerId: "github" };
 
   it("let every member read a trigger and only operators read its secrets", async () => {
@@ -435,9 +477,9 @@ it("gates watch collections and forces the member's session visibility", async (
     calls.push({ params: decodeHttpRequest(_url as string | Request | URL, init).params, headers: new Headers(init.headers) });
     return new Response("event: watch/reset\ndata: {}\n\n", { headers: { "content-type": "text/event-stream" } });
   }));
-  const viewer = universeClient(env, { ...universe, features: { bots: false } }, { actorId: "alice", actions: universeActions(["viewer"]) });
+  const viewer = universeClient(env, { ...universe, features: { bots: false } }, { actorId: "alice", actions: universeActions(["viewer"]), mintsRegistrationKeys: true });
   await (await viewer.openWatch({ visibleTo: "bob" })).body!.cancel();
-  await (await universeClient(env, { ...universe, features: { bots: true } }, { actorId: "carol", actions: universeActions(["owner"]) }).openWatch()).body!.cancel();
+  await (await universeClient(env, { ...universe, features: { bots: true } }, { actorId: "carol", actions: universeActions(["owner"]), mintsRegistrationKeys: true }).openWatch()).body!.cancel();
   expect(calls[0]!.params).toEqual({ kinds: ["session", "environment", "workspace"], visibleTo: "alice" });
   expect(calls[1]!.params).toEqual({ kinds: ["session", "bot", "environment", "workspace"] });
   expect(calls[0]!.headers.get("x-lightspeed-actor")).toBe("alice");
