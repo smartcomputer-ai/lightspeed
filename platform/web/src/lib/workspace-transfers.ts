@@ -57,11 +57,14 @@ export interface UploadDirectoryHandle {
 export async function directoryEntries(
   root: UploadDirectoryHandle,
   limits: WorkspaceUploadLimits = DEFAULT_WORKSPACE_UPLOAD_LIMITS,
+  signal?: AbortSignal,
 ): Promise<UploadEntry[]> {
   const entries: UploadEntry[] = [];
   const walk = async (directory: UploadDirectoryHandle, path: string) => {
+    signal?.throwIfAborted();
     entries.push({ kind: "directory", path });
     for await (const child of directory.values()) {
+      signal?.throwIfAborted();
       if (entries.length >= limits.maxEntries) throw tooManyEntries(limits);
       const childPath = `${path}/${child.name}`;
       if (child.kind === "directory") await walk(child, childPath);
@@ -83,6 +86,7 @@ export async function directoryEntries(
 export async function droppedEntries(
   transfer: DataTransfer,
   limits: WorkspaceUploadLimits = DEFAULT_WORKSPACE_UPLOAD_LIMITS,
+  signal?: AbortSignal,
 ): Promise<UploadEntry[]> {
   const items = Array.from(transfer.items ?? []).filter(
     (item) => item.kind === "file",
@@ -93,6 +97,7 @@ export async function droppedEntries(
   }));
   const result: UploadEntry[] = [];
   const visit = async (entry: FileSystemEntry, parent: string) => {
+    signal?.throwIfAborted();
     const path = parent ? `${parent}/${entry.name}` : entry.name;
     if (result.length >= limits.maxEntries) throw tooManyEntries(limits);
     if (entry.isFile) {
@@ -132,6 +137,7 @@ export async function uploadPayload(
   replace: boolean,
   progress: (done: number) => void,
   limits: WorkspaceUploadLimits = DEFAULT_WORKSPACE_UPLOAD_LIMITS,
+  signal?: AbortSignal,
 ): Promise<WorkspaceUpload> {
   validateUploadEntries(entries, limits);
   const prefix = destination.trim().replace(/^\/+|\/+$/g, "");
@@ -139,11 +145,16 @@ export async function uploadPayload(
     throw new Error("Enter a valid destination folder.");
   const result: WorkspaceUpload["entries"] = [];
   for (const entry of entries) {
+    signal?.throwIfAborted();
     const path = prefix ? `${prefix}/${entry.path}` : entry.path;
     if (entry.kind === "directory") result.push({ kind: "directory", path });
     else {
       const contentBase64 = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader();
+        const abort = () => reader.abort();
+        signal?.addEventListener("abort", abort, { once: true });
+        reader.onloadend = () => signal?.removeEventListener("abort", abort);
+        reader.onabort = () => reject(new DOMException("Upload cancelled", "AbortError"));
         reader.onerror = () =>
           reject(new Error(`Could not read ${entry.path}`));
         reader.onload = () => resolve(String(reader.result).split(",")[1]!);
@@ -163,4 +174,30 @@ export async function uploadPayload(
 
 export function workspaceBaseUrl(universeId: string, workspaceId: string) {
   return `/api/ui/universes/${encodeURIComponent(universeId)}/workspaces/${encodeURIComponent(workspaceId)}`;
+}
+
+/** Keep file I/O, SHA-256 and multipart transfer off the rendering thread. */
+export async function stageWorkspaceFiles(
+  universeId: string, entries: UploadEntry[], signal: AbortSignal,
+  onProgress: (event: Extract<import("./workspace-upload-worker").UploadMessage, { kind: "progress" }>) => void,
+): Promise<WorkspaceUpload["entries"]> {
+  signal.throwIfAborted();
+  const worker = new Worker(new URL("./workspace-upload-worker.ts", import.meta.url), { type: "module" });
+  let abort: () => void = () => {};
+  try {
+    return await new Promise((resolve, reject) => {
+      abort = () => reject(signal.reason);
+      signal.addEventListener("abort", abort, { once: true });
+      worker.onerror = event => reject(new Error(event.message || "Upload worker failed"));
+      worker.onmessage = ({ data }: MessageEvent<import("./workspace-upload-worker").UploadMessage>) => {
+        if (data.kind === "complete") resolve(data.entries);
+        else if (data.kind === "error") reject(new Error(data.message));
+        else onProgress(data);
+      };
+      worker.postMessage({ universeId, entries });
+    });
+  } finally {
+    worker.terminate();
+    signal.removeEventListener("abort", abort);
+  }
 }

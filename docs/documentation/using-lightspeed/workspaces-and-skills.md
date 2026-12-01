@@ -30,13 +30,26 @@ latest version.
 To bring existing files into the workspace, open **Workspace actions** or a
 folder's actions menu and choose **Upload files** or **Upload folder**. You
 can also drop files and folders onto the workspace or a destination folder.
-By default an upload supports up to 32 MiB of file content and 10,000
-file/directory entries; an operator can change both with
+A selection can contain up to 1 TiB and 10,000 file or directory entries by
+default. Operators can set lower limits with
 `LIGHTSPEED_PLATFORM_WORKSPACE_UPLOAD_MAX_BYTES` and
 `LIGHTSPEED_PLATFORM_WORKSPACE_UPLOAD_MAX_ENTRIES` (see the
 [environment-variable reference](../reference/environment-variables.md#platform-backend)).
-The upload dialog checks against the deployment's limits before sending.
-This is a one-time copy; later local edits are not synchronized.
+The browser hashes the files in a worker and sends missing content in parts
+of up to 256 MiB. For large files it can send one part while reading the
+next. The progress panel shows the current file and transfer
+phase. Cancel before publishing to leave the workspace at its previous
+revision. Select the same files again to reuse parts already stored in the
+universe. Later edits to the local files require another upload.
+The in-browser demo limits each selection to 32 MiB.
+
+Platform streams the binary request to the Runtime. The Runtime spools one
+part per active request in its OS temporary directory, verifies its digest,
+and streams it into storage. For a multipart file, the Runtime then reads
+the stored parts in order and streams the final object to storage while
+verifying its SHA-256. Allow space in object storage for both the parts and
+the final object until the unreferenced parts pass the garbage collection
+grace period (seven days by default).
 
 Uploads with no conflicts publish directly. If files already exist, review
 the collisions and choose whether to replace them or skip them and upload the
@@ -46,8 +59,9 @@ retrying against the latest tree rather than silently overwriting them.
 
 The same menus provide **New folder** and **Rename…** for files and folders.
 Choose **Download** for one file or **Download as ZIP** for a folder or the
-whole workspace. Uploaded binary files can be previewed where supported and
-downloaded without converting them to text.
+whole workspace. The browser download manager receives a streamed attachment.
+File downloads support HTTP byte ranges. Files over 4 MiB and unsupported
+formats open in a details view with a download action.
 
 In a profile's **Virtual File System: Files, Instructions, Skills** section,
 enable VFS, choose **Add workspace** under **Workspace attachments** and

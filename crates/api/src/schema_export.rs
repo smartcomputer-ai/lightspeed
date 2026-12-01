@@ -254,7 +254,7 @@ mod tests {
         methods.sort_unstable();
         methods.dedup();
         assert_eq!(methods.len(), total, "duplicate method in manifest");
-        assert_eq!(total, 141);
+        assert_eq!(total, 142);
         let streaming: Vec<_> = manifest
             .iter()
             .filter(|spec| !spec.notifications.is_empty())

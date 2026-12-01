@@ -1,6 +1,7 @@
 import {
   createContext,
   useContext,
+  useEffect,
   useRef,
   useState,
   type ReactNode,
@@ -11,6 +12,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { DeleteIcon, DownloadIcon, EditFilesIcon, EditIcon, LoadingIcon, MoreIcon, NewFileIcon, NewFolderIcon, UploadFolderIcon, UploadIcon } from "@/icons";
 import {
   DEFAULT_WORKSPACE_UPLOAD_LIMITS,
+  formatUploadBytes,
   validWorkspaceTransferPath,
   workspaceUploadConflicts,
   renameWorkspaceEntry,
@@ -24,6 +26,7 @@ import {
   droppedEntries,
   selectedFiles,
   uploadPayload,
+  stageWorkspaceFiles,
   validateUploadEntries,
   workspaceBaseUrl,
   type UploadDirectoryHandle,
@@ -48,6 +51,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { ContextMenu, ContextMenuContent, ContextMenuTrigger } from "@/components/ui/context-menu";
+import { saveDownload } from "@/lib/blob-preview";
 import { cn } from "@/lib/utils";
 
 type UploadReview = {
@@ -154,6 +158,50 @@ export function WorkspaceTransfers({
   const [progress, setProgress] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [downloading, setDownloading] = useState(false);
+  const activeUpload = useRef<AbortController | null>(null);
+  const [uploadPanel, setUploadPanel] = useState(false);
+  const [publishing, setPublishing] = useState(false);
+  const [fileProgress, setFileProgress] = useState<{
+    path: string;
+    index: number;
+    count: number;
+    transferred: number;
+    total: number;
+  } | null>(null);
+  const [confirmation, setConfirmation] = useState("");
+  useEffect(() => () => activeUpload.current?.abort(), [universeId, workspaceId]);
+  useEffect(() => {
+    if (!confirmation) return;
+    const timer = setTimeout(() => setConfirmation(""), 4000);
+    return () => clearTimeout(timer);
+  }, [confirmation]);
+  useEffect(() => {
+    if (!busy) return;
+    const warn = (event: BeforeUnloadEvent) => {
+      if (activeUpload.current) { event.preventDefault(); event.returnValue = ""; }
+    };
+    const navigate = (event: MouseEvent) => {
+      const link = event.target instanceof Element && event.target.closest("a[href]");
+      if (!activeUpload.current || !(link instanceof HTMLAnchorElement) || link.download ||
+          link.target === "_blank" || event.metaKey || event.ctrlKey || event.shiftKey) return;
+      if (!window.confirm("Leave this page while the upload is in progress?")) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    };
+    const traverse = (event: NavigateEvent) => {
+      if (activeUpload.current && event.navigationType === "traverse" && event.cancelable &&
+          !window.confirm("Leave this page while the upload is in progress?")) event.preventDefault();
+    };
+    window.navigation?.addEventListener("navigate", traverse);
+    window.addEventListener("beforeunload", warn);
+    document.addEventListener("click", navigate, true);
+    return () => {
+      window.navigation?.removeEventListener("navigate", traverse);
+      window.removeEventListener("beforeunload", warn);
+      document.removeEventListener("click", navigate, true);
+    };
+  }, [busy]);
   const invalidate = () =>
     Promise.all([
       queryClient.invalidateQueries({ queryKey: treeKey }),
@@ -166,22 +214,30 @@ export function WorkspaceTransfers({
   // Paths are fixed by the invoked menu or drop target. Only collisions and
   // failures need a dialog; a normal upload goes straight to one atomic commit.
   const upload = async (
-    readEntries: () => Promise<UploadEntry[]>,
+    readEntries: (signal: AbortSignal) => Promise<UploadEntry[]>,
     approvedRevision?: number,
   ) => {
     if (!canUpload || uploadLock.current) return;
     uploadLock.current = true;
     setBusy(true);
+    const controller = new AbortController();
+    activeUpload.current = controller;
+    const timer = setTimeout(() => setUploadPanel(true), 300);
+    setPublishing(false);
+    setFileProgress(null);
+    setConfirmation("");
     setProgress("Preparing upload…");
     setError(null);
     let entries: UploadEntry[] = [];
     let attempted = false;
     try {
-      entries = await readEntries();
+      entries = await readEntries(controller.signal);
+      controller.signal.throwIfAborted();
       validateUploadEntries(entries, uploadLimits);
       let revision = approvedRevision;
       if (revision === undefined) {
         const latest = await api<WorkspaceTree>("GET", `${baseUrl}/tree`);
+        controller.signal.throwIfAborted();
         queryClient.setQueryData(treeKey, latest);
         revision = latest.workspace.revision;
         const conflicts = workspaceUploadConflicts(latest.manifest, entries);
@@ -190,17 +246,28 @@ export function WorkspaceTransfers({
           return;
         }
       }
-      const body = await uploadPayload(
-        entries,
-        "",
-        revision,
-        approvedRevision !== undefined,
-        (done) => setProgress(`Preparing ${done} of ${entries.length}…`),
-        uploadLimits,
-      );
-      setProgress("Uploading…");
+      controller.signal.throwIfAborted();
+      setReview(null);
+      const files = entries.filter(item => item.kind === "file");
+      const total = files.reduce((sum, item) => sum + item.file.size, 0);
+      let transferred = 0;
+      const staged = import.meta.env.MODE === "demo"
+        ? (await uploadPayload(entries, "", revision, approvedRevision !== undefined,
+          done => setProgress(`Preparing ${done} of ${entries.length}…`), uploadLimits, controller.signal)).entries
+        : await stageWorkspaceFiles(universeId, entries, controller.signal, event => {
+          // Hashing reads local bytes. A retried part can report the same bytes again.
+          const fileBytes = event.phase === "hashing" ? 0 : event.bytes;
+          transferred = Math.max(transferred, event.completedBytes + fileBytes);
+          setFileProgress({ path: event.path, index: event.index, count: files.length, transferred, total });
+          setProgress({ hashing: "Reading file", uploading: "Uploading file", composing: "Assembling file" }[event.phase]);
+        });
+      controller.signal.throwIfAborted();
+      setPublishing(true);
+      setFileProgress(null);
+      setProgress("Publishing workspace…");
       attempted = true;
-      await api("POST", `${baseUrl}/upload`, body);
+      await api("POST", `${baseUrl}/upload`, { entries: staged, expectedRevision: revision, replace: approvedRevision !== undefined });
+      setConfirmation(`Uploaded ${files.length} ${files.length === 1 ? "file" : "files"} to /${target.current}`);
       setReview(null);
     } catch (error) {
       if ((error as Error).name !== "AbortError") {
@@ -214,6 +281,9 @@ export function WorkspaceTransfers({
         });
       }
     } finally {
+      clearTimeout(timer);
+      activeUpload.current = null;
+      setUploadPanel(false);
       if (attempted) await invalidate();
       uploadLock.current = false;
       setBusy(false);
@@ -233,15 +303,15 @@ export function WorkspaceTransfers({
         }) => Promise<UploadDirectoryHandle>;
       }
     ).showDirectoryPicker;
+    target.current = path;
     if (folder && picker) {
       // Invoke the picker during the click's user activation, before awaiting.
       const selection = picker.call(window, { mode: "read" });
-      void upload(async () =>
-        into(await directoryEntries(await selection, uploadLimits), path),
+      void upload(async signal =>
+        into(await directoryEntries(await selection, uploadLimits, signal), path),
       );
       return;
     }
-    target.current = path;
     (replacement
       ? replacementInput
       : folder
@@ -338,8 +408,9 @@ export function WorkspaceTransfers({
       return;
     }
     // Capture browser drag entries before the event's data store is cleared.
-    const entries = droppedEntries(event.dataTransfer, uploadLimits);
-    void upload(async () => into(await entries, path));
+    target.current = path;
+    const transfer = event.dataTransfer;
+    void upload(async signal => into(await droppedEntries(transfer, uploadLimits, signal), path));
   };
   const confirmDelete = async () => {
     if (!deletion || uploadLock.current) return;
@@ -558,23 +629,15 @@ export function WorkspaceTransfers({
     setDownloading(true);
     setError(null);
     try {
-      const response = await fetch(
-        `${baseUrl}/download?${new URLSearchParams({ path })}`,
-        { credentials: "same-origin" },
-      );
-      if (!response.ok)
-        throw new ApiError(
-          response.status,
-          await response.json().catch(() => null),
-        );
-      const url = URL.createObjectURL(await response.blob());
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = `${path.split("/").at(-1) || workspaceId}${directory ? ".zip" : ""}`;
-      document.body.append(link);
-      link.click();
-      link.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      const params = new URLSearchParams({ path });
+      if (tree.data?.workspace.headSnapshotRef) params.set("snapshotRef", tree.data.workspace.headSnapshotRef);
+      const url = `${baseUrl}/download?${params}`;
+      // Validate the path before handing the attachment to the browser's download manager.
+      if (import.meta.env.MODE !== "demo") {
+        const response = await fetch(url, { method: "HEAD", credentials: "same-origin" });
+        if (!response.ok) throw new ApiError(response.status, null);
+      }
+      await saveDownload(url, `${path.split("/").at(-1) || workspaceId}${directory ? ".zip" : ""}`);
     } catch (error) {
       setError(`Download failed: ${(error as Error).message}`);
     } finally {
@@ -672,6 +735,30 @@ export function WorkspaceTransfers({
         onDragEnd={resetDrag}
       >
         {children}
+        {uploadPanel && <section aria-label="Workspace upload" className="absolute inset-x-3 bottom-3 z-20 mx-auto grid max-w-md gap-2 rounded-lg border bg-popover p-3 shadow-md">
+          <div className="flex items-center justify-between gap-3">
+            <span className="truncate text-sm font-medium">Upload to /{target.current}</span>
+            {!publishing && <Button size="sm" variant="ghost" onClick={() => activeUpload.current?.abort()}>Cancel</Button>}
+          </div>
+          {fileProgress && (
+            <div className="flex items-baseline justify-between gap-3">
+              <span className="min-w-0 text-sm [overflow-wrap:anywhere]">{fileProgress.path}</span>
+              {fileProgress.count > 1 && (
+                <span className="shrink-0 text-xs text-muted-foreground">File {fileProgress.index} of {fileProgress.count}</span>
+              )}
+            </div>
+          )}
+          {fileProgress && fileProgress.total > 0 && (
+            <progress aria-label="Upload progress" className="h-1.5 w-full" max={fileProgress.total} value={fileProgress.transferred} />
+          )}
+          <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-xs text-muted-foreground">
+            <span role="status">{progress}</span>
+            {fileProgress && fileProgress.total > 0 && (
+              <span className="tabular-nums">{formatUploadBytes(fileProgress.transferred)} of {formatUploadBytes(fileProgress.total)}</span>
+            )}
+          </div>
+        </section>}
+        {confirmation && <div role="status" className="absolute bottom-3 right-3 z-20 rounded-lg border bg-popover px-3 py-2 text-sm shadow-md">{confirmation}</div>}
         {dragTarget !== null && (
           <div className="pointer-events-none absolute inset-x-3 bottom-3 z-20 flex justify-center">
             <div

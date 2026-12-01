@@ -1,4 +1,3 @@
-import { Zip, ZipDeflate } from "fflate";
 import { z } from "zod";
 
 /// How much one workspace upload may carry: total file content and entries.
@@ -11,24 +10,24 @@ export interface WorkspaceUploadLimits {
 
 const MIB = 1024 * 1024;
 
+export const MAX_CONFIGURABLE_WORKSPACE_UPLOAD_BYTES = 1024 ** 4;
 export const DEFAULT_WORKSPACE_UPLOAD_LIMITS: WorkspaceUploadLimits = {
-  maxBytes: 32 * MIB,
+  maxBytes: MAX_CONFIGURABLE_WORKSPACE_UPLOAD_BYTES,
   maxEntries: 10_000,
 };
 
-/// The highest configurable content limit. An upload travels as one JSON
-/// request with base64 content, and its body must stay within what one
-/// JavaScript string can hold.
-export const MAX_CONFIGURABLE_WORKSPACE_UPLOAD_BYTES = 256 * MIB;
+// Legacy clients and the in-browser demo still send inline JSON.
+export const DEMO_WORKSPACE_UPLOAD_LIMITS = { maxBytes: 32 * MIB, maxEntries: 10_000 };
+function inlineLimit(limits: WorkspaceUploadLimits) {
+  return limits.maxBytes <= 256 * MIB ? limits.maxBytes : 32 * MIB;
+}
 
-/// Request body budget for an upload: base64 grows content by a third, plus
-/// room for paths and JSON, never less than 1 MiB so a small content limit
-/// still admits the request around it. 32 MiB of content allows a 48 MiB body.
 export function workspaceUploadBodyBytes(limits: WorkspaceUploadLimits): number {
-  return Math.max(Math.ceil(limits.maxBytes * 1.5), MIB);
+  return Math.max(Math.ceil(inlineLimit(limits) * 1.5), MIB);
 }
 
 export function formatUploadBytes(bytes: number): string {
+  if (bytes >= 1024 ** 4) return `${+(bytes / 1024 ** 4).toFixed(1)} TiB`;
   if (bytes >= 1024 * MIB) return `${+(bytes / (1024 * MIB)).toFixed(1)} GiB`;
   if (bytes >= MIB) return `${+(bytes / MIB).toFixed(1)} MiB`;
   if (bytes >= 1024) return `${+(bytes / 1024).toFixed(1)} KiB`;
@@ -72,12 +71,12 @@ const base64Content = z.string().refine((value) => {
 
 /// The upload request schema for a deployment's limits.
 export function workspaceUploadSchemaFor(limits: WorkspaceUploadLimits) {
-  const fileSchema = z.object({
+  const inlineFile = z.strictObject({
     kind: z.literal("file"),
     path: pathSchema,
     contentBase64: z
       .string()
-      .max(Math.ceil(limits.maxBytes / 3) * 4)
+      .max(Math.ceil(inlineLimit(limits) / 3) * 4)
       .pipe(base64Content),
     mediaType: z.string().max(255).optional(),
   });
@@ -87,8 +86,13 @@ export function workspaceUploadSchemaFor(limits: WorkspaceUploadLimits) {
       replace: z.boolean().default(false),
       entries: z
         .array(
-          z.discriminatedUnion("kind", [
-            fileSchema,
+          z.union([
+            inlineFile,
+            z.strictObject({ kind: z.literal("file"), path: pathSchema,
+              blobRef: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+              sizeBytes: z.number().int().nonnegative().max(MAX_CONFIGURABLE_WORKSPACE_UPLOAD_BYTES),
+              mediaType: z.string().max(255).optional(),
+            }),
             z.object({ kind: z.literal("directory"), path: pathSchema }),
           ]),
         )
@@ -97,6 +101,7 @@ export function workspaceUploadSchemaFor(limits: WorkspaceUploadLimits) {
     })
     .superRefine((value, ctx) => {
       let bytes = 0;
+      let inlineBytes = 0;
       const paths = new Set<string>();
       for (const entry of value.entries) {
         if (paths.has(entry.path))
@@ -105,9 +110,12 @@ export function workspaceUploadSchemaFor(limits: WorkspaceUploadLimits) {
             message: `Duplicate path: ${entry.path}`,
           });
         paths.add(entry.path);
-        if (entry.kind === "file") bytes += base64Size(entry.contentBase64);
+        if (entry.kind === "file") {
+          if ("contentBase64" in entry) inlineBytes += base64Size(entry.contentBase64);
+          else bytes += entry.sizeBytes;
+        }
       }
-      if (bytes > limits.maxBytes)
+      if (inlineBytes > inlineLimit(limits) || bytes + inlineBytes > limits.maxBytes)
         ctx.addIssue({
           code: "custom",
           message: `Upload exceeds ${formatUploadBytes(limits.maxBytes)}`,
@@ -334,8 +342,8 @@ export function prepareWorkspaceUpload<T extends TransferManifest>(
         );
       const entry: TransferFile = {
         kind: "file",
-        blob_ref: "",
-        size_bytes: base64Size(input.contentBase64),
+        blob_ref: "blobRef" in input ? input.blobRef : "",
+        size_bytes: "sizeBytes" in input ? input.sizeBytes : base64Size(input.contentBase64),
         ...(input.mediaType ? { media_type: input.mediaType } : {}),
         executable: existing?.executable ?? false,
       };
@@ -376,11 +384,14 @@ function findEntry(manifest: TransferManifest, path: string): TransferEntry {
   return entry;
 }
 
-export function workspaceDownload(
+export async function workspaceDownload(
   manifest: TransferManifest,
   path: string,
   workspaceName: string,
-  readBlob: (ref: string) => Promise<Uint8Array<ArrayBuffer>>,
+  openBlob: (ref: string, range?: string) => Promise<Response>,
+  range?: string,
+  signal?: AbortSignal,
+  headersOnly = false,
 ): Promise<Response> {
   const entry = findEntry(manifest, path);
   const name = path ? path.split("/").at(-1)! : workspaceName;
@@ -392,10 +403,16 @@ export function workspaceDownload(
     "cache-control": "private, no-store",
     "x-content-type-options": "nosniff",
   };
-  if (entry.kind === "file")
-    return readBlob(entry.blob_ref).then(
-      (bytes) => new Response(bytes, { headers }),
-    );
+  if (headersOnly) return new Response(null, { headers });
+  if (entry.kind === "file") {
+    const response = await openBlob(entry.blob_ref, range);
+    const resultHeaders = new Headers(headers);
+    for (const key of ["content-length", "content-range", "accept-ranges"]) {
+      const value = response.headers.get(key);
+      if (value !== null) resultHeaders.set(key, value);
+    }
+    return new Response(response.body, { headers: resultHeaders, status: response.status });
+  }
 
   const entries: Array<{ path: string; entry: TransferEntry }> = [];
   const collect = (entry: TransferEntry, path: string) => {
@@ -414,58 +431,23 @@ export function workspaceDownload(
   };
   collect(entry, name);
 
-  async function* archive() {
-    let chunks: Uint8Array<ArrayBuffer>[] = [];
-    const zip = new Zip((error, data) => {
-      if (error) throw error;
-      chunks.push(new Uint8Array(data));
-    });
-    try {
-      for (const { path, entry } of entries) {
-        const file = new ZipDeflate(path, { level: 6 });
-        file.os = 3;
-        file.attrs =
-          ((entry.kind === "directory"
-            ? 0o40755
-            : entry.executable
-              ? 0o100755
-              : 0o100644) <<
-            16) >>>
-          0;
-        zip.add(file);
-        file.push(
-          entry.kind === "file"
-            ? await readBlob(entry.blob_ref)
-            : new Uint8Array(),
-          true,
-        );
-        yield* chunks;
-        chunks = [];
-      }
-      zip.end();
-      yield* chunks;
-    } finally {
-      zip.terminate();
+  const { ZipWriter } = await import("@zip.js/zip.js");
+  const pipe = new TransformStream<Uint8Array, Uint8Array>();
+  const writer = new ZipWriter(pipe.writable, { useWebWorkers: false, bufferedWrite: false });
+  async function writeArchive() {
+    for (const { path, entry } of entries) {
+      signal?.throwIfAborted();
+      const directory = entry.kind === "directory";
+      const response = directory ? undefined : await openBlob(entry.blob_ref);
+      if (response && (!response.ok || !response.body)) throw new Error("Cannot read archive entry");
+      await writer.add(path, response?.body ?? undefined, {
+        directory, msDosCompatible: false,
+        unixMode: directory ? 0o40755 : entry.executable ? 0o100755 : 0o100644,
+        signal, zip64: !directory && entry.size_bytes >= 0xffffffff ? true : undefined,
+      });
     }
+    await writer.close();
   }
-  const iterator = archive();
-  return Promise.resolve(
-    new Response(
-      new ReadableStream({
-        async pull(controller) {
-          try {
-            const next = await iterator.next();
-            if (next.done) controller.close();
-            else controller.enqueue(next.value);
-          } catch (error) {
-            controller.error(error);
-          }
-        },
-        async cancel() {
-          await iterator.return();
-        },
-      }),
-      { headers },
-    ),
-  );
+  void writeArchive().catch(error => pipe.writable.abort(error).catch(() => {}));
+  return new Response(pipe.readable, { headers });
 }

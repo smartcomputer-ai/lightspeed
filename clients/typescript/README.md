@@ -226,7 +226,7 @@ operation without adding organization ownership.
 | environments/jobs | `createEnvironmentJobs`, `readEnvironmentJobs`, `cancelEnvironmentJobs` |
 | environments/registration-keys | `createEnvironmentRegistrationKey`, `putEnvironmentRegistrationKey`, `readEnvironmentRegistrationKey`, `listEnvironmentRegistrationKeys`, `updateEnvironmentRegistrationKey`, `rotateEnvironmentRegistrationKey`, `revokeEnvironmentRegistrationKey` |
 | transcriptions | `startTranscription`, `readTranscription`, `cancelTranscription` |
-| blobs | `putBlobs`, `hasBlobs`, `readBlobBytes`, `uploadBlob` |
+| blobs | `putBlobs`, `hasBlobs`, `composeBlob`, `readBlobBytes`, `uploadBlob` |
 | credentials/grants | `importCredentialGrant`, `leaseCredentialGrant`, `readCredentialGrant`, `listCredentialGrants`, `putCredentialGrant`, `revokeCredentialGrant` |
 | credentials/clients | `createCredentialClient`, `readCredentialClient`, `listCredentialClients`, `deleteCredentialClient` |
 | credentials/flows | `startCredentialFlow`, `readCredentialFlow` |
@@ -274,6 +274,26 @@ runtime helper, generated or handwritten, to its operation;
 [API reference](https://github.com/smartcomputer-ai/lightspeed/blob/main/crates/api/contract/api-reference.md)
 covers them in full. Types are named by the API, and `OperationResult<"session/read">` and
 `SessionEventKindOf<"runFailed">` cover the common cases.
+
+### Resumable file transfers
+
+Pass a browser `File` or a disk-backed Node `Blob` to `client.uploadFile(file)`.
+It hashes bounded slices, checks which parts exist, retries transient part
+failures, and returns the verified `{ blobRef, bytes }`. Repeating the call
+reuses completed parts. Options include `partBytes` (default 256 MiB),
+`signal` and `onProgress(phase, bytes)`. With `uploadWhileHashing: true`,
+the client can send one batch while hashing the next. It checks for each
+part before sending it. If the complete file is already stored but its parts
+have expired, this mode can resend earlier parts before learning the final
+digest. The workspace UI enables this option in its worker and reports
+byte-level send progress.
+When a compose can take longer than your Node fetch transport's header
+timeout, supply a `fetch` implementation configured to wait for the response.
+
+To resume a download, call `client.openDownload("blobs/read", { blobRef },
+{ offset })` and consume the response stream. Before appending, check that
+the status is 206 and the Content-Range starts at the requested offset. A
+200 response contains the full file.
 
 ## Wait for a run
 

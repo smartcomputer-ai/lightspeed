@@ -3,7 +3,6 @@ import { universeActions, type UniverseRole } from "@lightspeed-ai/platform-shar
 import { Hono } from "hono";
 import { unzipSync } from "fflate";
 import {
-  DEFAULT_WORKSPACE_UPLOAD_LIMITS,
   type WorkspaceUploadLimits,
   workspaceUploadSchema,
 } from "@lightspeed-ai/platform-shared";
@@ -126,7 +125,7 @@ it("enforces and reports the deployment's configured upload limits", async () =>
 });
 
 it("validates the full upload size without recursive regex overflow", () => {
-  const contentBase64 = Buffer.alloc(DEFAULT_WORKSPACE_UPLOAD_LIMITS.maxBytes).toString(
+  const contentBase64 = Buffer.alloc(32 * 1024 ** 2).toString(
     "base64",
   );
   const entry = { kind: "file", path: "large.bin", contentBase64 };
@@ -208,6 +207,15 @@ beforeEach(() => {
               },
             ],
           };
+          break;
+        }
+        case "blobs/compose": {
+          const { blobRef, parts, sizeBytes } = request.params;
+          expect(parts).toEqual([blobRef]);
+          const data = blobs.get(blobRef);
+          if (data === undefined || Buffer.from(data, "base64").length !== sizeBytes)
+            return problemResponse({ type: "about:blank", title: "Invalid reference", detail: "Invalid reference or length", status: 400, kind: "invalidRequest" });
+          result = { blobRef, bytes: sizeBytes };
           break;
         }
         case "vfs/snapshots/commit":
@@ -528,6 +536,19 @@ it("detects stale revisions and path conflicts before writing blobs", async () =
   expect((await upload()).status).toBe(409);
   expect(calls).not.toContain("blobs/put");
   expect((await upload({ replace: true })).status).toBe(200);
+});
+
+it("verifies every staged reference and its length before publishing", async () => {
+  const blobRef = "sha256:" + "a".repeat(64);
+  const file = { kind: "file", path: "data", blobRef, sizeBytes: 4 };
+  expect((await upload({ entries: [file] })).status).toBe(400);
+  blobs.set(blobRef, Buffer.from("data").toString("base64"));
+  expect((await upload({ entries: [file, { ...file, path: "wrong", sizeBytes: 0 }] })).status).toBe(400);
+  expect(calls).not.toContain("vfs/snapshots/commit");
+  expect(revision).toBe(0);
+  expect((await upload({ entries: [file] })).status).toBe(200);
+  expect(manifest.root.entries.data).toMatchObject({ blob_ref: blobRef, size_bytes: 4 });
+  expect(calls).not.toContain("blobs/put");
 });
 
 it("never commits a partial upload after a blob failure", async () => {

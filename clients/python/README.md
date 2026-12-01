@@ -248,7 +248,7 @@ treat differently from an absent field, so pass it only when you mean it.
 | Mcp | `read_mcp_server`, `list_mcp_servers`, `put_mcp_server`, `discover_mcp_server_auth`, `discover_mcp_server_tools`, `delete_mcp_server` |
 | Bots | `read_bot`, `list_bots`, `list_bot_events`, `admit_bot_event`, `create_bot`, `put_bot`, `close_bot`, `delete_bot`, `read_bot_state`, `rotate_bot_session`, `put_bot_trigger`, `read_bot_trigger`, `list_bot_triggers`, `read_bot_trigger_secrets`, `delete_bot_trigger`, `replay_bot_event`, `read_bot_event`, `test_bot_filter` |
 | Transcriptions | `start_transcription`, `read_transcription`, `cancel_transcription` |
-| Blobs | `put_blobs`, `has_blobs`, `read_blob_bytes`, `upload_blob` |
+| Blobs | `put_blobs`, `has_blobs`, `compose_blob`, `read_blob_bytes`, `upload_blob` |
 | Credentials | `import_credential_grant`, `lease_credential_grant`, `read_credential_grant`, `list_credential_grants`, `put_credential_grant`, `revoke_credential_grant`, `create_credential_client`, `read_credential_client`, `list_credential_clients`, `delete_credential_client`, `start_credential_flow`, `read_credential_flow`, `create_credential_provider`, `put_credential_provider`, `read_credential_provider`, `list_credential_providers`, `delete_credential_provider`, `list_github_installations`, `grant_github_installation` |
 | Deployment | `list_deleted_universes`, `list_deleted_sessions`, `purge_session`, `list_deployment_environment_provider_bindings`, `create_universe`, `list_universes`, `read_universe`, `put_universe_configuration`, `put_universe_expiry`, `put_universe_handle`, `delete_universe`, `put_environment_provider`, `list_environment_providers`, `read_environment_provider`, `delete_environment_provider`, `put_universe_environment_provider_binding`, `delete_universe_environment_provider_binding` |
 | Universe | `watch` |
@@ -284,6 +284,19 @@ Each helper's docstring carries the method's documentation and describes its arg
 The
 [API reference](https://github.com/smartcomputer-ai/lightspeed/blob/main/crates/api/contract/api-reference.md)
 covers every method in full.
+
+### Resumable file transfers
+
+`await client.upload_file(path)` streams a local file using 256 MiB parts
+and returns its verified blob reference and length. Pass `part_bytes` to
+adjust the part size. Rerun the same call after an interruption to reuse
+parts already uploaded. The default client waits for storage to finish composing.
+If you supply an HTTPX client, its read timeout must cover that operation.
+
+Use `async with client.open_download("blobs/read", {"blobRef": ref},
+offset=offset) as response` to stream a download from a byte offset.
+Append only after checking for a 206 response with a matching Content-Range.
+A 200 response starts at byte zero.
 
 ## Wait for a run
 

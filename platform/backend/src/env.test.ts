@@ -47,13 +47,13 @@ describe("platform environment", () => {
   test("reads workspace upload limits with today's defaults and refuses nonsense", () => {
     vi.stubEnv("LIGHTSPEED_PLATFORM_DATABASE_URL", "postgres://platform");
     vi.stubEnv("LIGHTSPEED_PLATFORM_AUTH_SECRET", "platform-secret");
-    expect(loadEnv().workspaceUploadLimits).toEqual({ maxBytes: 32 * 1024 * 1024, maxEntries: 10_000 });
+    expect(loadEnv().workspaceUploadLimits).toEqual({ maxBytes: 1024 ** 4, maxEntries: 10_000 });
 
     vi.stubEnv("LIGHTSPEED_PLATFORM_WORKSPACE_UPLOAD_MAX_BYTES", String(200 * 1024 * 1024));
     vi.stubEnv("LIGHTSPEED_PLATFORM_WORKSPACE_UPLOAD_MAX_ENTRIES", "50000");
     expect(loadEnv().workspaceUploadLimits).toEqual({ maxBytes: 200 * 1024 * 1024, maxEntries: 50_000 });
 
-    for (const value of ["0", "1.5", "lots", String(512 * 1024 * 1024)]) {
+    for (const value of ["0", "1.5", "lots", String(1024 ** 4 + 1)]) {
       vi.stubEnv("LIGHTSPEED_PLATFORM_WORKSPACE_UPLOAD_MAX_BYTES", value);
       expect(() => loadEnv(), value).toThrow("LIGHTSPEED_PLATFORM_WORKSPACE_UPLOAD_MAX_BYTES");
     }

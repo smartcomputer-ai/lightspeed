@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button";
 import { MarkdownViewToggle } from "@/components/markdown-view-toggle";
 import { MarkdownContent } from "@/components/session/markdown-content";
 import { formatBytes } from "@/lib/composer-attachments";
+import { blobContentUrl, MAX_PREVIEW_BYTES, readBlobPreview, saveDownload } from "@/lib/blob-preview";
 import { blobView, type BlobView } from "@/lib/blob-view";
 import { useActionPermissions } from "@/lib/permissions";
 import { useActiveUniverse } from "@/lib/universes";
@@ -41,16 +42,11 @@ function BlobDetail({ universeId, handle, digest }: { universeId: string; handle
   const workspace = search.get("workspace")?.trim() || undefined;
   const path = search.get("path") || undefined;
   const blob = useQuery({
-    queryKey: ["blob", universeId, digest],
-    queryFn: () => api<{ bytesBase64: string; bytes: number }>(
-      "GET", `/api/ui/universes/${universeId}/blobs/${encodeURIComponent(`sha256:${digest}`)}`,
-    ),
+    queryKey: ["blob", universeId, digest, hint],
+    queryFn: ({ signal }) => readBlobPreview(universeId, `sha256:${digest}`, signal, head => blobView(head, hint, true).kind !== "binary"),
     staleTime: Infinity,
   });
-  const bytes = useMemo(
-    () => (blob.data ? Uint8Array.from(atob(blob.data.bytesBase64), (char) => char.charCodeAt(0)) : null),
-    [blob.data],
-  );
+  const bytes = blob.data?.bytes;
   const view = useMemo(() => (bytes ? blobView(bytes, hint) : null), [bytes, hint]);
   const title = name ?? `sha256:${digest.slice(0, 12)}…`;
   useDocumentTitle([title]);
@@ -62,7 +58,7 @@ function BlobDetail({ universeId, handle, digest }: { universeId: string; handle
           <div className="flex min-w-0 items-baseline gap-2">
             <h1 className="truncate text-sm font-semibold" title={title}>{title}</h1>
             <span className="shrink-0 text-xs text-muted-foreground">
-              {[view && typeLabel(view), blob.data && formatBytes(blob.data.bytes)].filter(Boolean).join(" · ")}
+              {[view && typeLabel(view), blob.data && formatBytes(blob.data.size)].filter(Boolean).join(" · ")}
             </span>
           </div>
           {session && <LinkedFrom universeId={universeId} handle={handle} sessionId={session} />}
@@ -70,10 +66,11 @@ function BlobDetail({ universeId, handle, digest }: { universeId: string; handle
         </div>
         <CopyLink />
         {view?.kind === "text" && <MarkdownViewToggle preview={preview} onPreviewChange={setPreview} />}
-        {bytes && view && <DownloadLink bytes={bytes} name={name ?? `${digest.slice(0, 12)}${extension(view)}`} />}
+        {blob.data && <Button variant="outline" size="sm" onClick={() => void saveDownload(blobContentUrl(universeId, `sha256:${digest}`), name ?? `${digest.slice(0, 12)}${view ? extension(view) : ""}`)}><DownloadIcon data-icon="inline-start" />Download</Button>}
       </header>
       <div className="min-h-0 flex-1 overflow-auto">
         {blob.isLoading && <LoadingNote />}
+        {blob.data?.bytes === null && <p className="p-6 text-sm text-muted-foreground">{blob.data.size > MAX_PREVIEW_BYTES ? "This file exceeds the preview limit." : "This blob has no preview."} Download it to open it locally.</p>}
         {blob.error && <ReadError error={blob.error} className="p-6" />}
         {bytes && view && <BlobBody bytes={bytes} view={view} name={title} preview={preview} />}
       </div>
@@ -188,19 +185,6 @@ function CopyLink() {
     }}>
       {copied ? <CopiedIcon data-icon="inline-start" /> : <CopyLinkIcon data-icon="inline-start" />}
       {copied ? "Copied" : "Copy link"}
-    </Button>
-  );
-}
-
-/// Downloads always carry a generic type, so the browser saves the bytes
-/// instead of rendering them as a page.
-function DownloadLink({ bytes, name }: { bytes: Uint8Array; name: string }) {
-  const url = useObjectUrl(bytes, "application/octet-stream");
-  if (!url) return null;
-  return (
-    <Button variant="outline" size="sm" nativeButton={false} render={<a href={url} download={name} />}>
-      <DownloadIcon data-icon="inline-start" />
-      Download
     </Button>
   );
 }

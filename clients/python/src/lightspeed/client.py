@@ -16,6 +16,7 @@ from uuid import uuid4
 
 import httpx
 
+from ._file_transfer import upload_file
 from ._platform import PlatformApi, PLATFORM_OPERATIONS
 from ._endpoint import normalize_endpoint
 from ._generated import OPERATION_INFO, GeneratedClient
@@ -314,7 +315,11 @@ class AsyncLightspeedClient(GeneratedClient):
             request_headers["content-type"] = "application/octet-stream"
             request_headers["content-length"] = str(length)
             return self._http_client.build_request(method, url, headers=request_headers, content=body)
-        return self._http_client.build_request(method, url, headers=request_headers, json=data)
+        request = self._http_client.build_request(method, url, headers=request_headers, json=data)
+        if operation == "blobs/compose" and self._owns_client:
+            # Storage responds only after the full digest has been verified.
+            request.extensions["timeout"] = {**request.extensions["timeout"], "read": None}
+        return request
 
     async def _send(self, request: httpx.Request, *, stream: bool = False) -> httpx.Response:
         response = await self._http_client.send(request, stream=stream, follow_redirects=False)
@@ -386,10 +391,15 @@ class AsyncLightspeedClient(GeneratedClient):
         return self._response_json(response)
 
     @asynccontextmanager
-    async def open_download(self, operation: str, params: dict[str, Any], *, headers: HeadersInput | None = None) -> AsyncIterator[httpx.Response]:
+    async def open_download(self, operation: str, params: dict[str, Any], *, offset: int | None = None, headers: HeadersInput | None = None) -> AsyncIterator[httpx.Response]:
         """Stream a binary response; the context manager always closes it."""
         if HTTP_OPERATIONS[operation]["transfer"] != "binaryDownload":
             raise ValueError("open_download requires a binary download operation")
+        if offset is not None:
+            if offset < 0:
+                raise ValueError("offset must be nonnegative")
+            headers = httpx.Headers(headers)
+            headers["range"] = f"bytes={offset}-"
         response = None
         try:
             request = await self._build_request(operation, params, headers)
@@ -403,6 +413,10 @@ class AsyncLightspeedClient(GeneratedClient):
         finally:
             if response is not None:
                 await response.aclose()
+
+    async def upload_file(self, path: str | os.PathLike[str], *, part_bytes: int = 256 * 1024**2, headers: HeadersInput | None = None) -> BlobPutResult:
+        """Upload a local file, retrying missing parts and reusing existing content on rerun."""
+        return await upload_file(self, path, part_bytes, headers)
 
     async def upload_blob(self, blob_ref: str, body: bytes | AsyncIterator[bytes], *, content_length: int | None = None, headers: HeadersInput | None = None) -> BlobPutResult:
         """Upload bytes or a stream with a declared length to the expected digest."""

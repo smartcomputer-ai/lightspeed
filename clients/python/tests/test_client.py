@@ -664,3 +664,36 @@ def test_session_follow_reducer_removes_committed_drafts_and_rejects_gaps():
         apply_session_follow_update(state, {
             "events": [], "through": {"seq": 2}, "drafts": [{**DRAFT_KEY, "type": "append", "text": "x"}],
         })
+
+
+async def test_file_upload_resumes_missing_parts_and_downloads_a_range(tmp_path):
+    import hashlib
+
+    def ref(data):
+        return "sha256:" + hashlib.sha256(data).hexdigest()
+
+    path = tmp_path / "file.bin"
+    path.write_bytes(b"abcdab!")
+    sent = []
+
+    async def handle(request):
+        if request.method == "PUT":
+            sent.append(await request.aread())
+            if len(sent) == 1:
+                return httpx.Response(503)
+            return httpx.Response(200, json={"blobRef": ref(sent[-1]), "bytes": len(sent[-1])})
+        if request.url.path.endswith("/compose"):
+            assert json.loads(request.content) == {"parts": list(map(ref, [b"ab", b"cd", b"ab", b"!"])), "sizeBytes": 7}
+            return httpx.Response(200, json={"blobRef": ref(path.read_bytes()), "bytes": 7})
+        if request.method == "GET" and request.url.path.endswith("/content"):
+            assert request.headers["range"] == "bytes=5-"
+            return httpx.Response(206, content=b"b!", headers={"content-range": "bytes 5-6/7"})
+        return httpx.Response(200, json={"blobs": [{"blobRef": ref(b"ab"), "exists": True}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        async with AsyncLightspeedClient("http://localhost", universe="test", http_client=http) as client:
+            result = await client.upload_file(path, part_bytes=2)
+            assert result == {"blobRef": ref(b"abcdab!"), "bytes": 7}
+            assert sent == [b"cd", b"cd", b"!"]
+            async with client.open_download("blobs/read", {"blobRef": result["blobRef"]}, offset=5) as response:
+                assert await response.aread() == b"b!"

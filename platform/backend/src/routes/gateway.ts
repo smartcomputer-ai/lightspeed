@@ -2192,6 +2192,14 @@ export function gatewayRoutes(ctx: AppContext) {
           body.data,
         );
         for (const { input, entry } of files) {
+          if ("blobRef" in input) {
+            // Idempotent compose validates the declared length in this universe
+            // and retains the existing file until the manifest is published.
+            await client.call("blobs/compose", {
+              blobRef: input.blobRef, parts: [input.blobRef], sizeBytes: input.sizeBytes,
+            });
+            continue;
+          }
           const stored = (
             await client.call("blobs/put", {
               blobs: [{ bytesBase64: input.contentBase64 }],
@@ -2329,16 +2337,16 @@ export function gatewayRoutes(ctx: AppContext) {
         })
       );
       const snapshot = await client.call("vfs/snapshots/read", {
-        snapshotRef: workspace.headSnapshotRef,
+        snapshotRef: c.req.query("snapshotRef") ?? workspace.headSnapshotRef,
       });
       return workspaceDownload(
         asManifest(snapshot.manifest),
         c.req.query("path") ?? "",
         workspace.workspaceId,
-        async (blobRef) => {
-          const blob = await client.call("blobs/read", { blobRef });
-          return new Uint8Array(blob);
-        },
+        (blobRef, range) => client.openDownload("blobs/read", { blobRef }, {
+          signal: c.req.raw.signal, headers: range ? { range } : {}, acceptUnsatisfiableRange: true,
+        }),
+        c.req.header("range"), c.req.raw.signal, c.req.method === "HEAD",
       );
     }),
   );
