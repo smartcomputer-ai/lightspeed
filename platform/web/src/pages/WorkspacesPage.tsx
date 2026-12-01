@@ -53,7 +53,7 @@ import { mediaTypeFor } from "@/components/file-providers/media-types";
 import { textProvider } from "@/components/file-providers/providers/text";
 import { SETTINGS, settings, useSetting } from "@/lib/settings";
 import { forgetWorkspaceFile, lastWorkspaceFile, rememberOpened, rememberWorkspaceFile, reopensLastOpened } from "@/lib/last-opened";
-import { WorkspaceTransfers, WorkspaceActionsMenu, WorkspaceDropArea, WorkspaceSelectButton, WorkspaceSelectionBar, useWorkspaceDownload } from "@/components/workspace-transfers";
+import { WorkspaceTransfers, WorkspaceActionsMenu, WorkspaceDropArea, WorkspaceSelectionBar, useWorkspaceDownload } from "@/components/workspace-transfers";
 
 /// U4b: workspace explorer + functional editor. Pane = workspace picker +
 /// file tree of the head snapshot; detail = the open file, shown by its
@@ -275,7 +275,6 @@ function WorkspacePane({
           </p>
         )}
         </div>
-        {tree.data && <WorkspaceSelectButton />}
         {tree.data && <WorkspaceActionsMenu kind="workspace" fileCount={tree.data.workspace.files} />}
       </ListPaneToolbar>
       <WorkspaceSelectionBar />

@@ -1554,30 +1554,6 @@ export function useWorkspaceSelection(): WorkspaceSelection | null {
   return useContext(Transfers)?.selection ?? null;
 }
 
-/// Turns the files list's selection mode on and off, for those who may
-/// change the workspace.
-export function WorkspaceSelectButton() {
-  const transfers = useContext(Transfers);
-  if (!transfers?.canUpload) return null;
-  const { selecting, start, exit } = transfers.selection;
-  const label = selecting ? "Exit selection" : "Select files and folders";
-  return (
-    <WithTooltip content={label}>
-      <Button
-        variant="ghost"
-        size="icon-sm"
-        className="shrink-0 text-muted-foreground"
-        // On while selecting, drawn like an open menu's button.
-        aria-pressed={selecting}
-        aria-label={label}
-        onClick={selecting ? exit : start}
-      >
-        <SelectModeIcon />
-      </Button>
-    </WithTooltip>
-  );
-}
-
 /// While selecting: how many entries are ticked, what can be done with
 /// them, and the way out (Cancel, or Escape).
 export function WorkspaceSelectionBar() {

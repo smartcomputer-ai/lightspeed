@@ -11,7 +11,6 @@ import {
   WorkspaceTransfers,
   WorkspaceActionsMenu,
   WorkspaceDropArea,
-  WorkspaceSelectButton,
   WorkspaceSelectionBar,
 } from "./workspace-transfers";
 import { WorkspaceFileTree } from "./workspace-file-tree";
@@ -1706,6 +1705,12 @@ it.each(["changed", "deleted"])("preserves a dirty draft when its file is extern
   }
 });
 
+/// Selection mode starts from the workspace actions menu.
+async function startSelecting() {
+  await menu("Workspace actions");
+  await click(item("Select files and folders"));
+}
+
 async function renderSelecting() {
   entries = {
     archive: { kind: "directory", entries: {} },
@@ -1717,7 +1722,6 @@ async function renderSelecting() {
     root.render(
       <QueryClientProvider client={transferClient}>
         <WorkspaceTransfers universeId="u" workspaceId="ws" onRemoved={mocks.removed} onRenamed={mocks.renamed}>
-          <WorkspaceSelectButton />
           <WorkspaceActionsMenu kind="workspace" />
           <WorkspaceSelectionBar />
           <MemoryRouter>
@@ -1731,7 +1735,7 @@ async function renderSelecting() {
   );
   await waitForUi(() => expect(transferClient.getQueryState(["workspace-tree", "u", "ws"])?.status).toBe("success"));
   await expandAllFolders();
-  await menu("Select files and folders");
+  await startSelecting();
 }
 const selectedCount = () =>
   container.querySelector('[role="status"]')?.textContent;
@@ -1741,7 +1745,7 @@ async function tick(...paths: string[]) {
 
 it("enters selection mode from the workspace menu and leaves it by Cancel or Escape", async () => {
   await renderSelecting();
-  await menu("Exit selection");
+  await click(button("Cancel"));
   expect(container.querySelector('[role="checkbox"]')).toBeNull();
   await menu("Workspace actions");
   await click(item("Select files and folders"));
@@ -1749,7 +1753,7 @@ it("enters selection mode from the workspace menu and leaves it by Cancel or Esc
   expect(selectedCount()).toBe("1 selected");
   await click(button("Cancel"));
   expect(selectedCount()).toBeUndefined();
-  await menu("Select files and folders");
+  await startSelecting();
   // Leaving cleared the selection.
   expect(selectedCount()).toBe("0 selected");
   await act(async () => {
@@ -1818,7 +1822,7 @@ it("drags the whole selection from a ticked row, and one entry from any other", 
     "POST", "/api/ui/universes/u/workspaces/ws/entries/move",
     { paths: ["one.txt", "two.txt"], parent: "archive", expectedRevision: 3 },
   ]);
-  await menu("Select files and folders");
+  await startSelecting();
   await tick("one.txt");
   const single = internalTransfer();
   await entryDrag("dragstart", treeEntry("docs/a #?.txt"), single);
