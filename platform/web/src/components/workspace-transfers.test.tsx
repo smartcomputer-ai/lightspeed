@@ -11,6 +11,8 @@ import {
   WorkspaceTransfers,
   WorkspaceActionsMenu,
   WorkspaceDropArea,
+  WorkspaceSelectButton,
+  WorkspaceSelectionBar,
 } from "./workspace-transfers";
 import { WorkspaceFileTree } from "./workspace-file-tree";
 import { waitForUi } from "@/test/wait-for-ui";
@@ -1700,4 +1702,149 @@ it.each(["changed", "deleted"])("preserves a dirty draft when its file is extern
     await click(button("Discard draft and reload"));
     await waitForUi(() => expect(container.querySelector("textarea")!.value).toBe("external"));
   }
+});
+
+async function renderSelecting() {
+  entries = {
+    archive: { kind: "directory", entries: {} },
+    docs: { kind: "directory", entries: { "a #?.txt": file } },
+    "one.txt": file,
+    "two.txt": file,
+  };
+  await act(async () =>
+    root.render(
+      <QueryClientProvider client={transferClient}>
+        <WorkspaceTransfers universeId="u" workspaceId="ws" onRemoved={mocks.removed} onRenamed={mocks.renamed}>
+          <WorkspaceSelectButton />
+          <WorkspaceActionsMenu kind="workspace" />
+          <WorkspaceSelectionBar />
+          <MemoryRouter>
+            <WorkspaceDropArea>
+              <WorkspaceFileTree entries={entries} handle="test" workspaceId="ws" activePath={undefined} />
+            </WorkspaceDropArea>
+          </MemoryRouter>
+        </WorkspaceTransfers>
+      </QueryClientProvider>,
+    ),
+  );
+  await waitForUi(() => expect(transferClient.getQueryState(["workspace-tree", "u", "ws"])?.status).toBe("success"));
+  await expandAllFolders();
+  await menu("Select files and folders");
+}
+const selectedCount = () =>
+  container.querySelector('[role="status"]')?.textContent;
+async function tick(...paths: string[]) {
+  for (const path of paths) await click(treeEntry(path));
+}
+
+it("enters selection mode from the workspace menu and leaves it by Cancel or Escape", async () => {
+  await renderSelecting();
+  await menu("Exit selection");
+  expect(container.querySelector('[role="checkbox"]')).toBeNull();
+  await menu("Workspace actions");
+  await click(item("Select files and folders"));
+  await tick("one.txt");
+  expect(selectedCount()).toBe("1 selected");
+  await click(button("Cancel"));
+  expect(selectedCount()).toBeUndefined();
+  await menu("Select files and folders");
+  // Leaving cleared the selection.
+  expect(selectedCount()).toBe("0 selected");
+  await act(async () => {
+    treeEntry("one.txt").closest('[role="treeitem"]')!.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+    );
+  });
+  expect(container.querySelector('[role="checkbox"]')).toBeNull();
+});
+
+it("deletes the selection after one confirmation, in one request", async () => {
+  await renderSelecting();
+  await tick("one.txt", "two.txt", "docs", "docs/a #?.txt");
+  expect(selectedCount()).toBe("4 selected");
+  // The file inside a ticked folder goes with it.
+  await click(button("Delete 3"));
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain("Delete 3 items?");
+  expect(writes()).toEqual([]);
+  await click(button("Delete 3 items"));
+  expect(writes()).toEqual([[
+    "POST", "/api/ui/universes/u/workspaces/ws/entries/delete",
+    { paths: ["one.txt", "two.txt", "docs"], expectedRevision: 3 },
+  ]]);
+  expect(mocks.removed.mock.calls).toEqual([["one.txt"], ["two.txt"], ["docs"]]);
+  // Done: selection mode is left.
+  await waitForUi(() => expect(container.querySelector('[role="checkbox"]')).toBeNull());
+});
+
+it("moves the selection into the folder picked, in one request", async () => {
+  await renderSelecting();
+  await tick("one.txt", "docs");
+  await click(button("Move 2"));
+  const radio = (name: string) =>
+    document.querySelector<HTMLInputElement>(`[role="dialog"] input[aria-label="${name}"]`)!;
+  // Not into a moving folder; where they all are already moves nothing.
+  expect(radio("/docs").disabled).toBe(true);
+  await click(radio("Workspace root /"));
+  expect(button("Move")?.disabled).toBe(true);
+  await click(radio("/archive"));
+  await click(button("Move"));
+  expect(writes()).toEqual([[
+    "POST", "/api/ui/universes/u/workspaces/ws/entries/move",
+    { paths: ["one.txt", "docs"], parent: "archive", expectedRevision: 3 },
+  ]]);
+  expect(mocks.renamed.mock.calls).toEqual([
+    ["one.txt", "archive/one.txt", { before: 3, after: 3 }],
+    ["docs", "archive/docs", { before: 3, after: 3 }],
+  ]);
+  await waitForUi(() => expect(document.querySelector('[role="dialog"]')).toBeNull());
+  expect(container.querySelector('[role="checkbox"]')).toBeNull();
+});
+
+it("drags the whole selection from a ticked row, and one entry from any other", async () => {
+  await renderSelecting();
+  await tick("one.txt", "two.txt");
+  const transfer = internalTransfer();
+  await entryDrag("dragstart", treeEntry("two.txt"), transfer);
+  // Where they all are already is no target.
+  await entryDrag("dragover", container.querySelector("[data-workspace-root]")!, transfer);
+  expect(transfer.dropEffect).toBe("none");
+  await entryDrag("dragover", treeEntry("archive"), transfer);
+  expect(transfer.dropEffect).toBe("move");
+  await entryDrag("drop", treeEntry("archive"), transfer);
+  await waitForWrites();
+  expect(writes()[0]).toEqual([
+    "POST", "/api/ui/universes/u/workspaces/ws/entries/move",
+    { paths: ["one.txt", "two.txt"], parent: "archive", expectedRevision: 3 },
+  ]);
+  await menu("Select files and folders");
+  await tick("one.txt");
+  const single = internalTransfer();
+  await entryDrag("dragstart", treeEntry("docs/a #?.txt"), single);
+  await entryDrag("drop", treeEntry("archive"), single);
+  await waitForWrites(2);
+  expect(writes()[1]).toEqual([
+    "POST", "/api/ui/universes/u/workspaces/ws/move",
+    { path: "docs/a #?.txt", destination: "archive/a #?.txt", expectedRevision: 3 },
+  ]);
+});
+
+it("keeps the selection and reports a conflict when the workspace changed", async () => {
+  await renderSelecting();
+  mocks.api.mockImplementation(async (method: string) => {
+    if (method === "POST") throw new ApiError(409, { error: "Workspace changed. Review the selection and try again." });
+    return tree();
+  });
+  await tick("one.txt", "two.txt");
+  await click(button("Delete 2"));
+  await click(button("Delete 2 items"));
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain("Workspace changed");
+  expect(mocks.removed).not.toHaveBeenCalled();
+  await click(button("Close"));
+  expect(selectedCount()).toBe("2 selected");
+  await click(button("Move 2"));
+  await click(document.querySelector<HTMLInputElement>('[role="dialog"] input[aria-label="/archive"]'));
+  await click(button("Move"));
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain("Workspace changed");
+  expect(mocks.renamed).not.toHaveBeenCalled();
+  expect(selectedCount()).toBe("2 selected");
 });

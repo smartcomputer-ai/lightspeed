@@ -7,8 +7,28 @@ import type { VfsTreeEntry } from "@/api";
 import { WorkspaceFileTree } from "./workspace-file-tree";
 
 const menuOpened = vi.hoisted(() => vi.fn());
+// Selection mode, when a test turns it on: ticked paths and its calls.
+const selection = vi.hoisted(() => ({
+  on: false,
+  selected: new Set<string>(),
+  toggle: vi.fn(),
+  exit: vi.fn(),
+}));
 vi.mock("./workspace-transfers", () => ({
   useWorkspaceDropTarget: () => null,
+  useWorkspaceSelection: () => selection.on
+    ? {
+        selecting: true,
+        selected: selection.selected,
+        count: selection.selected.size,
+        allSelected: false,
+        start: () => {},
+        exit: selection.exit,
+        toggle: selection.toggle,
+        selectAll: () => {},
+        actions: [],
+      }
+    : null,
   useWorkspaceEntryDrag: () => ({ draggable: false, onDragStart: () => {} }),
   // Says what its menu is for, and counts the right-clicks that open it.
   WorkspaceContextMenu: ({
@@ -57,6 +77,10 @@ async function render(activePath: string | undefined) {
 beforeEach(async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   menuOpened.mockReset();
+  selection.on = false;
+  selection.selected = new Set();
+  selection.toggle.mockReset();
+  selection.exit.mockReset();
   container = document.createElement("div");
   document.body.append(container);
   root = createRoot(container);
@@ -181,4 +205,50 @@ it("opens an item's actions by right-click, Shift+F10 or the context-menu key", 
   await key("ContextMenu");
   expect(menuOpened).toHaveBeenCalledTimes(3);
   expect(target()).toBe("folder:docs");
+});
+
+it("ticks rows while selecting and opens folders by their caret or the arrows", async () => {
+  selection.on = true;
+  selection.selected = new Set(["z.txt"]);
+  await render(undefined);
+  const checkbox = (path: string) =>
+    item(path).querySelector<HTMLElement>('[role="checkbox"]')!;
+  expect(checkbox("z.txt").getAttribute("aria-checked")).toBe("true");
+  expect(checkbox("docs").getAttribute("aria-checked")).toBe("false");
+  // A click on a folder's row ticks it; it does not open.
+  await act(async () =>
+    item("docs").querySelector<HTMLElement>("[data-tree-entry]")!.click(),
+  );
+  expect(selection.toggle.mock.calls).toEqual([["docs"]]);
+  expect(item("docs").getAttribute("aria-expanded")).toBe("false");
+  // Its caret opens it.
+  await act(async () =>
+    item("docs").querySelector<HTMLElement>('[data-slot="list-row-caret"]')!.click(),
+  );
+  expect(item("docs").getAttribute("aria-expanded")).toBe("true");
+  expect(item("docs/one.txt")).toBeDefined();
+  // The arrows still close and open it, without ticking anything.
+  selection.toggle.mockReset();
+  await act(async () => item("docs").focus());
+  await key("ArrowLeft");
+  expect(item("docs").getAttribute("aria-expanded")).toBe("false");
+  await key("ArrowRight");
+  expect(item("docs").getAttribute("aria-expanded")).toBe("true");
+  expect(selection.toggle).not.toHaveBeenCalled();
+  // Space ticks the focused row; a file row does not open its file.
+  await key("ArrowDown");
+  expect(document.activeElement).toBe(item("docs/one.txt"));
+  await key(" ");
+  expect(selection.toggle.mock.calls).toEqual([["docs/one.txt"]]);
+  expect(container.querySelector("output")!.textContent).toBe("/");
+  // As they do from a clicked (focused) row.
+  const folderRow = item("docs").querySelector<HTMLElement>("[data-tree-entry]")!;
+  await act(async () => folderRow.focus());
+  await key("ArrowLeft", folderRow);
+  expect(item("docs").getAttribute("aria-expanded")).toBe("false");
+  await key("ArrowRight", folderRow);
+  expect(item("docs").getAttribute("aria-expanded")).toBe("true");
+  // Escape leaves selection mode.
+  await key("Escape");
+  expect(selection.exit).toHaveBeenCalledOnce();
 });
