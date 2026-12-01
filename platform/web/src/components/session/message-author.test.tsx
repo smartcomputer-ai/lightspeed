@@ -51,8 +51,11 @@ const bubble = () => container.querySelector('[data-slot="bubble"]');
 
 it("heads another member's message with their name and when they sent it", async () => {
   await render(<TranscriptEntryView entry={userMessage("user-priya")} />);
+  // The name arrives with the lookup, which a busy machine can delay.
+  await act(async () => {
+    await vi.waitFor(() => expect(container.textContent).toBe("Priya Example5m agoIs CI slow?"));
+  });
   expect(mocks.api).toHaveBeenCalledWith("GET", "/api/ui/universes/universe-1/people?ids=user-priya");
-  expect(container.textContent).toBe("Priya Example5m agoIs CI slow?");
   expect(container.querySelector("time")?.getAttribute("datetime")).toBe(new Date(sentAtMs).toISOString());
   expect(bubble()?.getAttribute("title")).toBe(resourceTimestamp(sentAtMs));
 });
