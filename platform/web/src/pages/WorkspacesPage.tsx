@@ -292,7 +292,9 @@ function WorkspacePane({
         )}
         {tree.data && (
           <WorkspaceFileTree
+            key={workspaceId}
             entries={tree.data.manifest.root.entries}
+            universeId={universeId}
             handle={handle}
             workspaceId={workspaceId!}
             activePath={filePath}

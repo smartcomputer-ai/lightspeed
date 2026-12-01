@@ -1,5 +1,5 @@
 import { SETTINGS, settings, type Setting } from "@/lib/settings";
-import { RECENT_WORKSPACE_FILES } from "@/lib/settings/registry";
+import { OPEN_WORKSPACE_FOLDERS, RECENT_WORKSPACE_FILES } from "@/lib/settings/registry";
 
 /// Whether a list opened bare reopens the item open last. Phones show the
 /// list first: list and detail share the screen only from the `md`
@@ -49,5 +49,26 @@ export function forgetWorkspaceFile(universeId: string, workspaceId: string, pat
   if (!files.some((entry) => entry.workspaceId === workspaceId && entry.path === path)) return;
   settings.set(setting, files.filter((entry) => entry.workspaceId !== workspaceId)).catch(() => {
     // A stale file is dropped again when it is next found missing.
+  });
+}
+
+/// The folders left open in a workspace's file tree.
+export function openWorkspaceFolders(universeId: string, workspaceId: string): readonly string[] {
+  return settings.get(SETTINGS.workspaceOpenFolders(universeId)).find((entry) => entry.workspaceId === workspaceId)?.paths ?? [];
+}
+
+/// Remembers the folders open in a workspace's file tree, which becomes the
+/// most recent; the least recent workspace beyond the limit is forgotten.
+export function rememberWorkspaceFolders(universeId: string, workspaceId: string, paths: readonly string[]) {
+  const setting = SETTINGS.workspaceOpenFolders(universeId);
+  const all = settings.get(setting);
+  const kept = [...paths].sort().slice(0, OPEN_WORKSPACE_FOLDERS);
+  const current = all.find((entry) => entry.workspaceId === workspaceId);
+  if (!current && !kept.length) return;
+  if (all[0] === current && current && current.paths.length === kept.length && current.paths.every((path, index) => path === kept[index])) return;
+  const others = all.filter((entry) => entry.workspaceId !== workspaceId);
+  const next = kept.length ? [{ workspaceId, paths: kept }, ...others] : others;
+  settings.set(setting, next.slice(0, RECENT_WORKSPACE_FILES)).catch(() => {
+    // The tree reopens with its folders closed instead.
   });
 }

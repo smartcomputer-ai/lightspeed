@@ -10,10 +10,13 @@ import {
   useWorkspaceEntryDrag,
   useWorkspaceSelection,
 } from "@/components/workspace-transfers";
+import { openWorkspaceFolders, rememberWorkspaceFolders } from "@/lib/last-opened";
 import { cn } from "@/lib/utils";
 
 type TreeProps = {
   entries: Record<string, VfsTreeEntry>;
+  /// Keys the folders left open, which the tree reopens on return.
+  universeId: string;
   handle: string;
   workspaceId: string;
   activePath: string | undefined;
@@ -39,12 +42,17 @@ export function WorkspaceFileTree(props: TreeProps) {
   const [focusedPath, setFocusedPath] = useState<string | null>(
     props.activePath ?? null,
   );
-  // Folders start closed, so a large workspace renders only its top level;
-  // the folders holding the file being viewed open so it stays visible, also
-  // when it changes later.
+  // Folders start as they were left (closed the first time, so a large
+  // workspace renders only its top level); the folders holding the file
+  // being viewed open so it stays visible, also when it changes later.
   const [open, setOpen] = useState<Set<string>>(() =>
-    ancestors(props.activePath),
+    new Set([...openWorkspaceFolders(props.universeId, props.workspaceId), ...ancestors(props.activePath)]),
   );
+  // Remember the folders open now, leaving out any that no longer exist.
+  useEffect(() => {
+    const folders = folderPaths(props.entries);
+    rememberWorkspaceFolders(props.universeId, props.workspaceId, [...open].filter((path) => folders.has(path)));
+  }, [open, props.entries, props.universeId, props.workspaceId]);
   useEffect(() => {
     const holding = ancestors(props.activePath);
     if (holding.size === 0) return;
@@ -338,6 +346,16 @@ function folderTotals(entry: VfsTreeEntry): { files: number; bytes: number } {
 }
 
 /// The folders holding a path, outermost first.
+function folderPaths(entries: Record<string, VfsTreeEntry>, parent = "", into = new Set<string>()): Set<string> {
+  for (const [name, entry] of Object.entries(entries)) {
+    if (entry.kind !== "directory") continue;
+    const path = parent ? `${parent}/${name}` : name;
+    into.add(path);
+    folderPaths(entry.entries, path, into);
+  }
+  return into;
+}
+
 function ancestors(path: string | undefined): Set<string> {
   const segments = path?.split("/").slice(0, -1) ?? [];
   return new Set(segments.map((_, index) => segments.slice(0, index + 1).join("/")));

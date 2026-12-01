@@ -136,6 +136,7 @@ const tree = (revision = 3) => ({
   manifest: { root: { entries }, totals: { files: 1, bytes: 1 } },
 });
 beforeEach(() => {
+  localStorage.clear();
   mockBlobPreviewFetch(path => mocks.api("GET", path));
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   notifyManager.setNotifyFunction((notify) => act(notify));
@@ -189,6 +190,7 @@ async function render(withTree = false) {
               <WorkspaceDropArea>
                 <WorkspaceFileTree
                   entries={entries}
+                  universeId="universe"
                   handle="test"
                   workspaceId="ws"
                   activePath={undefined}
@@ -1720,7 +1722,7 @@ async function renderSelecting() {
           <WorkspaceSelectionBar />
           <MemoryRouter>
             <WorkspaceDropArea>
-              <WorkspaceFileTree entries={entries} handle="test" workspaceId="ws" activePath={undefined} />
+              <WorkspaceFileTree entries={entries} universeId="universe" handle="test" workspaceId="ws" activePath={undefined} />
             </WorkspaceDropArea>
           </MemoryRouter>
         </WorkspaceTransfers>

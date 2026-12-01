@@ -113,6 +113,15 @@ export interface WorkspaceFile {
 /// How many workspaces keep the file open last in them, per universe.
 export const RECENT_WORKSPACE_FILES = 20;
 
+/// A workspace and the folders left open in its file tree.
+export interface WorkspaceFolders {
+  workspaceId: string;
+  paths: readonly string[];
+}
+
+/// How many open folders a workspace keeps; the rest reopen closed.
+export const OPEN_WORKSPACE_FOLDERS = 200;
+
 /// Drafts and the choices kept beside them, for sessions since deleted too:
 /// dropped after a month without use.
 export const DRAFT_PREFIX = "lightspeed:sessions:draft:";
@@ -216,6 +225,26 @@ export const SETTINGS = {
       }).slice(0, RECENT_WORKSPACE_FILES);
     },
     isEmpty: (files: readonly WorkspaceFile[]) => files.length === 0,
+  })),
+  /// The folders left open in the file tree of each of a universe's
+  /// workspaces, the workspace used most recently first; only the latest
+  /// few workspaces are kept.
+  workspaceOpenFolders: defineSettingFamily("workspaceOpenFolders", (universeId: string) => ({
+    key: `lightspeed:workspaces:open-folders:${universeId}`,
+    defaultValue: EMPTY_LIST as readonly WorkspaceFolders[],
+    parse: (stored: unknown): readonly WorkspaceFolders[] | undefined => {
+      if (!Array.isArray(stored)) return undefined;
+      return stored.flatMap((value): WorkspaceFolders[] => {
+        const item = record(value);
+        return item && typeof item.workspaceId === "string" && Array.isArray(item.paths)
+          ? [{
+            workspaceId: item.workspaceId,
+            paths: item.paths.filter((path): path is string => typeof path === "string" && path !== "").slice(0, OPEN_WORKSPACE_FOLDERS),
+          }]
+          : [];
+      }).slice(0, RECENT_WORKSPACE_FILES);
+    },
+    isEmpty: (folders: readonly WorkspaceFolders[]) => folders.length === 0,
   })),
   /// The welcome dialog was turned off ("Don't show anymore").
   welcomeDismissed: defineSetting<boolean>("welcomeDismissed", {

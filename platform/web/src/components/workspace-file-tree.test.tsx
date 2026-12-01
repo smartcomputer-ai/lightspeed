@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { VfsTreeEntry } from "@/api";
+import { openWorkspaceFolders, rememberWorkspaceFolders } from "@/lib/last-opened";
 import { WorkspaceFileTree } from "./workspace-file-tree";
 
 const menuOpened = vi.hoisted(() => vi.fn());
@@ -65,6 +66,7 @@ async function render(activePath: string | undefined) {
       <MemoryRouter>
         <WorkspaceFileTree
           entries={entries}
+          universeId="universe"
           handle="u"
           workspaceId="ws"
           activePath={activePath}
@@ -76,6 +78,7 @@ async function render(activePath: string | undefined) {
 }
 beforeEach(async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  localStorage.clear();
   menuOpened.mockReset();
   selection.on = false;
   selection.selected = new Set();
@@ -135,6 +138,25 @@ it("opens the folders holding the file being viewed, also when it changes later"
   await render("docs/one.txt");
   expect(item("docs").getAttribute("aria-expanded")).toBe("true");
   expect(item("docs/one.txt")).toBeDefined();
+});
+
+it("reopens the folders left open, per workspace, and forgets folders that are gone", async () => {
+  await expandDocs();
+  await act(async () => root.unmount());
+  root = createRoot(container);
+  await render(undefined);
+  expect(item("docs").getAttribute("aria-expanded")).toBe("true");
+  expect(openWorkspaceFolders("universe", "ws")).toEqual(["docs"]);
+  expect(openWorkspaceFolders("universe", "other")).toEqual([]);
+  // Closing it is remembered too.
+  await act(async () => item("docs").focus());
+  await key("ArrowLeft");
+  expect(openWorkspaceFolders("universe", "ws")).toEqual([]);
+  rememberWorkspaceFolders("universe", "ws", ["docs", "removed"]);
+  await act(async () => root.unmount());
+  root = createRoot(container);
+  await render(undefined);
+  expect(openWorkspaceFolders("universe", "ws")).toEqual(["docs"]);
 });
 
 it("uses Up and Down to focus visible items instead of scrolling", async () => {
