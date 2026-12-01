@@ -8,6 +8,7 @@ import {
   api,
   type GitHubApp,
   type GitHubIntegration,
+  type McpServer,
   type SecretGrant,
   type SecretsInventory,
 } from "@/api";
@@ -69,6 +70,8 @@ import {
   GitHubAppStatusBadge,
 } from "@/components/credentials/github-app";
 import { useActiveUniverse } from "@/lib/universes";
+import { InfoBox } from "@/components/ui/info-box";
+import { credentialName, credentialNeedsValue, credentialUsers } from "@/lib/credential-value";
 
 type SecretKind = "token" | "environment";
 
@@ -137,6 +140,14 @@ function CredentialList({ universeId, handle }: { universeId: string; handle: st
     .sort((a, b) => b.createdAtMs - a.createdAtMs);
   const revokedCount = reusable.filter((grant) => grant.status === "revoked").length;
   const grants = showRevoked ? reusable : reusable.filter((grant) => grant.status !== "revoked");
+  const needingValue = reusable.filter(credentialNeedsValue);
+  // Only to say where a credential without a value is used; the page works
+  // without it.
+  const mcpServers = useQuery({
+    queryKey: ["mcp-servers", universeId],
+    queryFn: () => api<McpServer[]>("GET", `/api/ui/universes/${universeId}/mcp-servers`),
+    enabled: needingValue.length > 0,
+  });
   const apps = github.data?.apps ?? [];
   const appGrants = (app: GitHubApp) =>
     (github.data?.grants ?? []).filter((grant) => grant.providerId === app.providerId);
@@ -166,6 +177,13 @@ function CredentialList({ universeId, handle }: { universeId: string; handle: st
           </DropdownMenu>
         }
       />
+      {needingValue.length > 0 && (
+        <NeedsValueCallout
+          grants={needingValue}
+          usedBy={(grant) => credentialUsers(grant.grantId, mcpServers.data ?? [], inventory.data)}
+          onSetValue={setReplacing}
+        />
+      )}
       <p className="mb-4 text-sm text-muted-foreground">
         Model keys are managed on{" "}
         <Link to={`/u/${handle}/models`} className="underline underline-offset-2">Models</Link>, MCP
@@ -230,15 +248,18 @@ function CredentialList({ universeId, handle }: { universeId: string; handle: st
                     )}
                   </TableCell>
                   <TableCell>
-                    <GrantStatusBadge status={grant.status} />
+                    <span className="inline-flex flex-wrap items-center gap-1.5">
+                      <GrantStatusBadge status={grant.status} />
+                      {credentialNeedsValue(grant) && <NoValueChip />}
+                    </span>
                   </TableCell>
                   <TableActionsCell>
                     {isReplaceable(grant) && (
                       <Button
                         variant="ghost"
                         size="icon-sm"
-                        aria-label={`Replace value of ${grant.displayName ?? grant.grantId}`}
-                        title="Replace value"
+                        aria-label={`${valueActionLabel(grant)} of ${grant.displayName ?? grant.grantId}`}
+                        title={valueActionLabel(grant)}
                         onClick={() => setReplacing(grant)}
                       >
                         <RotateSecretIcon />
@@ -697,6 +718,59 @@ function PasteCredentialDialog({
   );
 }
 
+/// The quiet row marker for a token credential declared without its value.
+export function NoValueChip() {
+  return (
+    <Badge variant="outline" className="border-warning/40 bg-warning/15 font-normal text-(--note-warning-title)">
+      No value yet
+    </Badge>
+  );
+}
+
+/// The credentials that were declared without a value, each with where it is
+/// used and a way to set it, above the list so nobody has to look for them.
+function NeedsValueCallout({
+  grants,
+  usedBy,
+  onSetValue,
+}: {
+  grants: SecretGrant[];
+  usedBy: (grant: SecretGrant) => string[];
+  onSetValue: (grant: SecretGrant) => void;
+}) {
+  const title = grants.length === 1 ? "1 credential needs a value" : `${grants.length} credentials need a value`;
+  return (
+    <InfoBox tone="warning" title={title} className="mb-4">
+      <p>Anything that uses one fails until its value is set.</p>
+      <ul className="mt-2 grid gap-2">
+        {grants.map((grant) => {
+          const users = usedBy(grant);
+          return (
+            <li key={grant.grantId} className="flex flex-wrap items-center gap-x-3 gap-y-1">
+              <div className="grid min-w-0 flex-1 gap-0.5">
+                <span className="font-medium text-foreground">
+                  {credentialName(grant)}
+                  {grant.displayName && (
+                    <span className="ml-1.5 font-mono font-normal text-muted-foreground">{grant.grantId}</span>
+                  )}
+                </span>
+                {users.length > 0 && <span className="text-muted-foreground">Used by: {users.join(", ")}</span>}
+              </div>
+              <Button size="xs" aria-label={`Set value of ${credentialName(grant)}`} onClick={() => onSetValue(grant)}>
+                Set value
+              </Button>
+            </li>
+          );
+        })}
+      </ul>
+    </InfoBox>
+  );
+}
+
+function valueActionLabel(grant: SecretGrant): string {
+  return credentialNeedsValue(grant) ? "Set value" : "Replace value";
+}
+
 /// Active tokens and environment secrets take a new value in place; OAuth and
 /// GitHub App credentials renew themselves or reconnect instead.
 export function isReplaceable(grant: Pick<SecretGrant, "providerKind" | "status">): boolean {
@@ -717,6 +791,9 @@ function ReplaceValueDialog({
   const [value, setValue] = useState("");
   const [error, setError] = useState<string | null>(null);
   const environment = grant?.providerId === "environment-secret";
+  // A credential declared without a value gets its first one: nothing old is
+  // replaced, and what uses it starts working.
+  const setting = grant !== null && credentialNeedsValue(grant);
   const replace = useMutation<SecretGrant, Error, void>({
     mutationFn: () =>
       api<SecretGrant>(
@@ -734,7 +811,7 @@ function ReplaceValueDialog({
   const submit = (event: FormEvent) => {
     event.preventDefault();
     if (!value) {
-      setError("a new value is required");
+      setError(setting ? "a value is required" : "a new value is required");
       return;
     }
     replace.mutate();
@@ -743,18 +820,27 @@ function ReplaceValueDialog({
     <Dialog open={grant !== null} onOpenChange={onOpenChange}>
       <DialogContent className="max-h-[90vh] overflow-y-auto">
         <DialogHeader>
-          <DialogTitle>Replace value</DialogTitle>
-          <DialogDescription>
-            {grant?.displayName ?? grant?.grantId} keeps its ID{" "}
-            <span className="font-mono text-xs">{grant?.grantId}</span>, so MCP servers, bot
-            triggers and environment variables using it switch to the new value on their next
-            request or process. Processes already running keep the old value. The old value is
-            deleted and the new one is never shown again.
-          </DialogDescription>
+          <DialogTitle>{setting ? "Set value" : "Replace value"}</DialogTitle>
+          {setting ? (
+            <DialogDescription>
+              {grant?.displayName ?? grant?.grantId}{" "}
+              (<span className="font-mono text-xs">{grant?.grantId}</span>) has no value yet. MCP
+              servers, bot triggers and environment variables using it start working on their next
+              request or process. The value is never shown again.
+            </DialogDescription>
+          ) : (
+            <DialogDescription>
+              {grant?.displayName ?? grant?.grantId} keeps its ID{" "}
+              <span className="font-mono text-xs">{grant?.grantId}</span>, so MCP servers, bot
+              triggers and environment variables using it switch to the new value on their next
+              request or process. Processes already running keep the old value. The old value is
+              deleted and the new one is never shown again.
+            </DialogDescription>
+          )}
         </DialogHeader>
         <form onSubmit={submit} className="grid gap-4">
           <Field>
-            <FieldLabel htmlFor="replace-value">New value</FieldLabel>
+            <FieldLabel htmlFor="replace-value">{setting ? "Value" : "New value"}</FieldLabel>
             {environment ? (
               <Textarea
                 id="replace-value"
@@ -791,7 +877,7 @@ function ReplaceValueDialog({
               Cancel
             </Button>
             <Button type="submit" disabled={replace.isPending}>
-              {replace.isPending ? "Encrypting…" : "Replace value"}
+              {replace.isPending ? "Encrypting…" : setting ? "Set value" : "Replace value"}
             </Button>
           </DialogFooter>
         </form>

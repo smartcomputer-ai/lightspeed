@@ -239,6 +239,10 @@ export interface CredentialGrantOption {
   subjectHint?: string | null;
   status: "active" | "needsReauth" | "revoked" | "failed";
   exposure: "brokered" | "retrievable";
+  /// False for a token credential declared without its value: it can be
+  /// referenced, but nothing can use it until a value is set. The runtime
+  /// always sends it; it is optional here so a picker's fixtures may omit it.
+  hasAccessToken?: boolean;
 }
 
 export interface SecretGrant extends CredentialGrantOption {

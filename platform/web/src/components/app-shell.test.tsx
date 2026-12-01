@@ -28,8 +28,10 @@ let root: Root;
 let container: HTMLDivElement;
 let client: QueryClient;
 let personalOrganization = false;
+let secretGrants: unknown[] = [];
 beforeEach(() => {
   personalOrganization = false;
+  secretGrants = [];
   vi.useFakeTimers();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("matchMedia", vi.fn(() => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() })));
@@ -56,6 +58,7 @@ async function sidebarFor(role: string, features = { bots: true }, platformAdmin
       return { organizations: [{ id: "team", name: "Team", personal: personalOrganization, role: organizationRole ?? "member", actions: [...organizationActions(roles)] }], canCreate: false };
     }
     if (path === "/api/ui/universes") return [{ id: "universe", organizationId: "team", handle: "test", name: "Test", status: "active", role: mocks.role, actions: [...universeActions([mocks.role as never])], features }];
+    if (path === "/api/ui/universes/universe/secrets") return { providers: [], grants: secretGrants };
     throw new Error(`Unexpected request: ${path}`);
   });
   await act(async () => root.render(
@@ -89,6 +92,33 @@ it("adds credentials for an Operator", async () => {
     "": WORK,
     Setup: [...SETUP, "Credentials"],
   });
+});
+
+function tokenGrant(grantId: string, hasAccessToken: boolean) {
+  return { grantId, providerId: "static", providerKind: "staticToken", status: "active", exposure: "brokered", hasAccessToken };
+}
+
+it("counts the credentials that need a value beside Credentials for an Operator", async () => {
+  secretGrants = [tokenGrant("tracker", false), tokenGrant("crm", false), tokenGrant("set", true)];
+  await sidebarFor("operator");
+  const badge = container.querySelector<HTMLElement>("[data-credentials-need-value]")!;
+  expect(badge).not.toBeNull();
+  expect(badge.closest("li")?.querySelector("a")?.getAttribute("href")).toBe("/u/test/credentials");
+  expect(badge.querySelector('[aria-hidden="true"]')?.textContent).toBe("2");
+  expect(badge.querySelector(".sr-only")?.textContent).toBe("2 credentials need a value");
+});
+
+it("shows no count when every credential has a value", async () => {
+  secretGrants = [tokenGrant("set", true)];
+  await sidebarFor("operator");
+  expect(container.querySelector("[data-credentials-need-value]")).toBeNull();
+});
+
+it("never reads credentials for a caller who cannot set values", async () => {
+  secretGrants = [tokenGrant("tracker", false)];
+  await sidebarFor("contributor");
+  expect(container.querySelector("[data-credentials-need-value]")).toBeNull();
+  expect(mocks.api.mock.calls.some(([, path]) => String(path).endsWith("/secrets"))).toBe(false);
 });
 
 it("gives an Owner the universe's own settings and members in its menu", async () => {
