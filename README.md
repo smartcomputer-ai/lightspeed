@@ -103,15 +103,18 @@ The current implementation includes:
 
 **Agent capabilities**
 
+- [x] **External agent sessions**: run installed agents such as Codex and
+  Claude on an attached environment through ACP
 - [x] **Virtual file system**: agents read and edit persistent files without an
   OS attached
 - [x] **Web access**: provider-hosted search/fetch for Anthropic Messages,
   hosted search for OpenAI Responses
 - [x] **Environment attachments**: a session attaches the machines it may use
 - [x] **Skills** are sourced from either virtual file system or the attached environment or both
-- [x] **MCP**: connect local or remote servers with API keys
-  or OAuth; you can let the model provider handle the MCP tool calls or let Lightspeed manage them (including progressive discovery through tool search)
-- [x] **Sub-agents**: delegate work to supervised child agents with configurable profiles and limits
+- [x] **MCP**: connect remote servers with API keys or OAuth, or run stdio
+  servers on the active environment. Lightspeed supports tool search and approvals.
+- [x] **Sub-agents**: delegate work to native or external agents, reuse their
+  conversations, and send them follow-up messages
 - [x] **Agent profiles**: reusable session setups, shared across clients and sub-agents
 
 **Bots**
@@ -127,6 +130,8 @@ The current implementation includes:
 
 - [x] **Long-running agents**: sessions last weeks to months and survive restarts
 - [x] **Active-run control**: cancel or steer a run, or queue the next message
+- [x] **Approvals and questions**: respond to permission requests and answer
+  structured questions in the session
 - [x] **Session fork & clone primitives**: share stored history for branches or start from copied configuration
 - [x] **Workflow-backed plugins**: external Temporal workflows can extend session with various tools and custom logic
 - [x] **One backend binary**: run every runtime role in one process or scale them independently across Temporal workers
@@ -153,7 +158,7 @@ The current implementation includes:
 
 ## Design
 
-In Lightspeed, every agent is driven by an event-sourced, deterministic core. The runtime replays the session log, decides the next step, and emits effect _intents_ that adapters execute against LLM providers and tools. The core itself performs no I/O, which makes it a natural fit for durable workflow engines.
+Native Lightspeed sessions use an event-sourced, deterministic core. The runtime replays the session log, decides the next step, and emits effect _intents_ that adapters execute against LLM providers and tools. The core itself performs no I/O, which makes it a natural fit for durable workflow engines.
 
 Two more decisions make this practical inside a workflow engine:
 

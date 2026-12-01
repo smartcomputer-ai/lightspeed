@@ -48,7 +48,7 @@ An external session runs an agent already installed in an execution
 environment. The environment operator sets up the agent's credentials and
 configures the environment daemon to advertise it. Lightspeed supports
 agents that connect through the Agent Client Protocol (ACP). See
-[Configured agents](../reference/environment-protocol.md#configured-agents).
+[Configured servers](../reference/environment-protocol.md#configured-servers).
 
 An Owner can enable **External sessions** for the web session creator under
 **Settings → General → Features**. The switch defaults off. Existing external

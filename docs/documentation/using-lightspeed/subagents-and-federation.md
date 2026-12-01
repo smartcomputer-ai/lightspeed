@@ -109,7 +109,7 @@ object containing the catalog's `environment_id` and `agent_id`.
 An environment operator can advertise `codex-fast` for quick checks and
 `codex-review` for deeper reviews on the same `devbox` environment. Each ID
 can launch the same installed agent with its own model and reasoning defaults.
-See [Configured agents](../reference/environment-protocol.md#configured-agents).
+See [Configured servers](../reference/environment-protocol.md#configured-servers).
 
 For a deeper review, the parent passes this brief to `agent_run` or
 `agent_delegate`.
