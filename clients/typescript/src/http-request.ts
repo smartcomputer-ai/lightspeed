@@ -2,6 +2,9 @@ import { normalizeEndpoint } from "./endpoint.js";
 import { HTTP_OPERATIONS } from "./generated/http.js";
 import type { OperationId, OperationParams } from "./generated/operations.js";
 
+/** Only these verbs carry a JSON body; the runtime refuses a body on any other. */
+const JSON_BODY_METHODS: ReadonlySet<string> = new Set(["POST", "PUT", "PATCH"]);
+
 interface Binding {
   method: string;
   path: string;
@@ -40,8 +43,7 @@ export function prepareHttpRequest<M extends OperationId>(
       default: url.searchParams.set(parameter.name, String(value));
     }
   }
-  const body = binding.method === "GET" || binding.method === "HEAD" || binding.transfer === "binaryUpload"
-    ? undefined : remaining;
+  const body = JSON_BODY_METHODS.has(binding.method) && binding.transfer !== "binaryUpload" ? remaining : undefined;
   if (!body && Object.keys(remaining).length) {
     throw new TypeError(`Unexpected parameters for ${operation}: ${Object.keys(remaining).join(", ")}`);
   }

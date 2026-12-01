@@ -120,6 +120,27 @@
       "expectHeaders": {
         "x-lightspeed-universe": null
       }
+    },
+    {
+      "method": "session/delete",
+      "verb": "DELETE",
+      "path": "/api/v1/universes/fixture-universe/sessions/fixture?cascade=true",
+      "params": {
+        "sessionId": "fixture",
+        "cascade": true
+      },
+      "body": null,
+      "status": 200,
+      "response": {
+        "session": {
+          "id": "fixture"
+        },
+        "deletedSessionCount": 1
+      },
+      "expectHeaders": {
+        "content-type": null,
+        "x-lightspeed-universe": null
+      }
     }
   ],
   "wait": {

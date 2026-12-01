@@ -114,7 +114,8 @@ def _prepare_request(operation: str, params: dict[str, Any], endpoint: str | htt
             query.append((parameter["name"], json.dumps(value, separators=(",", ":"), ensure_ascii=False)))
         else:
             query.append((parameter["name"], str(value).lower() if isinstance(value, bool) else str(value)))
-    body = None if binding["method"] in ("GET", "HEAD") or binding["transfer"] == "binaryUpload" else remaining
+    # Only these verbs carry a JSON body; the runtime refuses a body on any other.
+    body = remaining if binding["method"] in ("POST", "PUT", "PATCH") and binding["transfer"] != "binaryUpload" else None
     if body is None and remaining:
         raise ValueError(f"Unexpected parameters for {operation}: {', '.join(remaining)}")
     url = base + path.removeprefix("/api/v1")
