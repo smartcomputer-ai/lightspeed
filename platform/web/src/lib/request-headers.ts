@@ -74,7 +74,9 @@ export function requestHeadersInput(owner: RequestHeaderOwner, rows: RequestHead
   const seen = new Set<string>();
   for (const row of rows) {
     const name = row.name.trim();
-    const value = row.value.trim();
+    // A select can hand the editor `null` despite the row's type; treat it as
+    // no value rather than failing the whole dialog.
+    const value = (row.value ?? "").trim();
     if (!name && !value) continue;
     if (!name) return { headers, error: "Give every header a name." };
     const lower = name.toLowerCase();
