@@ -2684,7 +2684,7 @@ fn entries_to_repair_line<'a>(entry_ids: impl Iterator<Item = &'a String>) -> Op
 fn run_failure_message(kind: api::RunFailureKindView, message: &str) -> String {
     match kind {
         api::RunFailureKindView::RequestRejected => {
-            format!("The provider rejected the request: {message}")
+            format!("The request was rejected: {message}")
         }
         api::RunFailureKindView::OutputTruncated => {
             format!("The response was cut off: {message}")
@@ -2710,7 +2710,7 @@ mod tests {
                 api::RunFailureKindView::RequestRejected,
                 "prompt is too long"
             ),
-            "The provider rejected the request: prompt is too long"
+            "The request was rejected: prompt is too long"
         );
         assert_eq!(
             run_failure_message(api::RunFailureKindView::OutputTruncated, "at 100"),
@@ -3923,7 +3923,7 @@ mod tests {
                 })
                 .expect("the failure line")
         };
-        const REJECTED: &str = "The provider rejected the request: messages.3.content.1: image \
+        const REJECTED: &str = "The request was rejected: messages.3.content.1: image \
                                 exceeds 5 MB";
         let mut driver = driver_fixture("http://unused", "openai", "openai:responses", "gpt-sol");
 
@@ -3993,7 +3993,7 @@ mod tests {
         assert!(events.iter().any(|event| matches!(
             event,
             ChatEvent::Error(error)
-                if error.message == "The provider rejected the request: images are not supported"
+                if error.message == "The request was rejected: images are not supported"
         )));
         assert_eq!(notices(&events), [INPUT_WITHDRAWN_NOTICE]);
 

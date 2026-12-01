@@ -1475,7 +1475,7 @@ describe("run statistics", () => {
     ]);
     const [summary] = state.entries;
     expect(summary).toMatchObject({ kind: "run-summary", failureKind: "requestRejected", error: message });
-    expect(runFailureText(summary as TranscriptRunSummary)).toBe(`The provider rejected the request: ${message}`);
+    expect(runFailureText(summary as TranscriptRunSummary)).toBe(`The request was rejected: ${message}`);
     expect(runFailureText({ failureKind: "modelFailure", error: "boom" })).toBe("Run failed: boom");
     expect(runFailureText({ failureKind: "outputTruncated", error: "at 100" })).toBe("The response was cut off: at 100");
     expect(runFailureText({ failureKind: "contentFiltered", error: "no" })).toBe("The provider refused the response: no");

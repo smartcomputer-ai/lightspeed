@@ -118,7 +118,7 @@ export interface TranscriptRunSummary {
 }
 
 const RUN_FAILURE_LEADS: Record<string, string> = {
-  requestRejected: "The provider rejected the request",
+  requestRejected: "The request was rejected",
   outputTruncated: "The response was cut off",
   contentFiltered: "The provider refused the response",
 };

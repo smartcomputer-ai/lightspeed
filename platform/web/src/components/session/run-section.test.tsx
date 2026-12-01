@@ -93,7 +93,7 @@ it("names the provider when it rejected the run's request", async () => {
   const section = finished();
   section.summary = { ...section.summary!, failureKind: "requestRejected", error: "prompt is too long" };
   await render(section);
-  expect(container.textContent).toContain("The provider rejected the request: prompt is too long");
+  expect(container.textContent).toContain("The request was rejected: prompt is too long");
   expect(container.textContent).not.toContain("Run failed");
 });
 
