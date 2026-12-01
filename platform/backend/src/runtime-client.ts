@@ -251,6 +251,8 @@ export class UniverseClient extends LightspeedClient {
   /// run as an override.
   private requireModelChoice(method: string, params: Record<string, unknown>, session: SessionView | undefined): Record<string, unknown> {
     if (!session) throw new GateRefusal(404, "session not found");
+    // An environment agent has no core model configuration to choose from.
+    if (session.engine === "external") throw new GateRefusal(403, MODEL_CHOICE_ONLY);
     const creator = session.access.createdBy?.kind === "actor" && session.access.createdBy.id === this.caller.actorId;
     if (!canChooseSessionModel(this.caller.actions, creator)) {
       throw new GateRefusal(403, "only the session's creator may change its model without configureSession");

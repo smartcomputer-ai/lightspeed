@@ -133,6 +133,12 @@ describe("shared resource API admission", () => {
     forwarded = "";
     expect((await put({ model, features: { web: {} } })).status).toBe(403);
     expect(forwarded).toBe("");
+    const runs = (config: unknown) => api.request(path("/sessions/s/runs"), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ source: { type: "input", items: [] }, config }) });
+    expect((await runs({ model: { ...model, model: "gpt-large" }, generation: { reasoningEffort: "high" } })).status).toBe(200);
+    expect(JSON.parse(forwarded)).toMatchObject({ config: { model: { model: "gpt-large" }, generation: { reasoningEffort: "high" } } });
+    forwarded = "";
+    expect((await runs({ limits: { maxTurns: 1 } })).status).toBe(403);
+    expect(forwarded).toBe("");
   });
   it("rejects path-owned body fields and unsafe integers before rewriting", async () => {
     const calls = runtime(); const api = app("contributor");

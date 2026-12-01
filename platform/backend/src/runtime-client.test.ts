@@ -12,7 +12,7 @@ const universe = { lightspeedUniverseId: "11111111-1111-4111-8111-111111111111" 
 const integration = { version: 1, tools: [] };
 afterEach(() => vi.unstubAllGlobals());
 
-type Access = { visibility: "universe" | "restricted"; createdBy?: { kind: "actor"; id: string } };
+type Access = { visibility: "universe" | "restricted"; createdBy?: { kind: "actor"; id: string }; engine?: "external" };
 
 const route = { providerId: "openai", apiKind: "openai:responses" };
 /// The configuration and revision every fixture session reads back with.
@@ -31,11 +31,12 @@ function core(sessions: Record<string, Access> = {}) {
     calls.push({ method: request.method, params: request.params, headers: new Headers(init.headers), universe: request.universe });
     expect(init.redirect).toBe("error");
     if (request.method === "session/read") {
-      const access = sessions[request.params.sessionId];
-      if (!access) {
+      const stored = sessions[request.params.sessionId];
+      if (!stored) {
         return problemResponse({ type: "about:blank", title: "not found", detail: "not found", status: 404, kind: "notFound" });
       }
-      return Response.json({ session: { id: request.params.sessionId, access, config: storedConfig, configRevision: storedRevision } });
+      const { engine, ...access } = stored;
+      return Response.json({ session: { id: request.params.sessionId, access, ...(engine ? { engine } : {}), config: storedConfig, configRevision: storedRevision } });
     }
     if (request.method === "session/events/follow") {
       return new Response("event: session/follow/end\ndata: {}\n\n", { headers: { "content-type": "text/event-stream" } });
@@ -571,6 +572,41 @@ describe("creator model choice", () => {
     calls.length = 0;
     expect(await refusal(as("contributor").call("session/config/put", { sessionId: "s" } as never))).toBeInstanceOf(GateRefusal);
     expect(calls).toHaveLength(0);
+  });
+
+  it("refuses a model choice on an environment agent's session before calling core", async () => {
+    const calls = core({ s: { visibility: "restricted", createdBy: { kind: "actor", id: "alice" }, engine: "external" } });
+    for (const call of [
+      () => as("contributor").call("session/runs/start", run({ generation: { reasoningEffort: "high" } })),
+      () => as("contributor").call("session/config/put", put({ type: "external", generation: { reasoningEffort: "high" } })),
+    ]) {
+      const error = await refusal(call());
+      expect((error as GateRefusal).status).toBe(403);
+    }
+    expect(calls.every((call) => call.method === "session/read")).toBe(true);
+  });
+
+  it("pins down edge cases of what counts as a model choice", async () => {
+    const calls = core(sessions(false));
+    const refused = [
+      // An own `__proto__` key is data, not the prototype, so it is a change.
+      () => as("contributor").call("session/config/put", put(JSON.parse(`{"__proto__":{"limits":{"maxTurns":1}},"model":${JSON.stringify(storedConfig.model)},"generation":${JSON.stringify(storedConfig.generation)},"features":{"vfs":{}}}`))),
+      () => as("contributor").call("session/runs/start", run(JSON.parse(`{"generation":{"reasoningEffort":"high","__proto__":{"maxOutputTokens":1}}}`))),
+      () => as("contributor").call("session/config/put", put(storedConfig, String(storedRevision) as never)),
+    ];
+    for (const attempt of refused) {
+      const error = await refusal(attempt());
+      expect(error, String(attempt)).toBeInstanceOf(GateRefusal);
+    }
+    calls.length = 0;
+    // Leaving the model out keeps the current one; an empty override changes nothing.
+    const { model: _model, ...withoutModel } = storedConfig;
+    await as("contributor").call("session/config/put", put(withoutModel));
+    await as("contributor").call("session/config/put", put({ ...storedConfig, model: null }));
+    await as("contributor").call("session/runs/start", run({}));
+    expect(calls.map((call) => call.method)).toEqual([
+      "session/read", "session/config/put", "session/read", "session/config/put", "session/read", "session/runs/start",
+    ]);
   });
 
   it("leaves other members' sessions to those who may configure them", async () => {
