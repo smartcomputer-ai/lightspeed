@@ -125,6 +125,14 @@ A failing run closes any tool group it left open, so the next request is well fo
 and steering the run had not delivered reaches the next run. Only a requested
 cancellation drops steering.
 
+A run's input enters the active context when the run starts. It counts as delivered
+once a turn whose request carried it ends with a final answer, tool calls, or approval
+requests. A turn that hits the context limit keeps none of the model's output, so the
+retry after compaction is still the first delivery. When a request is rejected, the
+input it was the first to carry, including steering first sent with it, is withdrawn
+from the active context before the run fails, so the next run does not send it again.
+Every other failure leaves the input in place.
+
 `limits.maxTurns` is enforced only when set. It counts turns started, including
 recovery and steering turns, and a run that needs another turn past it fails as
 `limitExceeded` once its tool calls have results. With no limit a run can take as

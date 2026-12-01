@@ -263,8 +263,16 @@ for schemas, secret sources, and adoption of existing resources.
 
 ## Repair rejected context
 
-If a provider repeatedly rejects a user message or tool result, inspect the
-active context after the run has stopped.
+When a request is rejected before the model has answered your message, the message
+is withdrawn from the active context and `lightspeed chat` prints "Your message was
+not added to the conversation." Send it again without what was refused.
+
+Content that stays in the context can keep being rejected: a message the model
+already answered, a tool result, or an image from an earlier run after a model
+switch. When the provider or Lightspeed can tell which entries a rejection is about,
+`lightspeed chat` lists those still in the context under the error, such as
+`Entries: item_12, item_15`. Inspect the active context after the run has stopped,
+then replace or redact them.
 
 ```bash
 lightspeed session context list SESSION_ID
@@ -277,8 +285,9 @@ standard placeholder. Only active user messages and tool results can be
 replaced. List the context again before continuing. Original events and blobs
 remain in retained history. If the problem is the size of the full context
 window, see [Manage long conversations](sessions-and-runs.md#manage-long-conversations).
-In the web session chat, **Repair** below a failed run does the same for the failed
-runs' input and any entry the error names; see [When a run fails](sessions-and-runs.md#when-a-run-fails).
+In the web session chat, **Repair** below a failed run does the same for content
+still in the context, starting with the entries the error names; see
+[When a run fails](sessions-and-runs.md#when-a-run-fails).
 
 ## Provision environments from the CLI
 

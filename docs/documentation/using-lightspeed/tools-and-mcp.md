@@ -271,10 +271,12 @@ When needed, older media is replaced with omission notes that retain its
 retained transcript. The model may therefore remember an attachment's handle
 without receiving its pixels or document bytes on every turn.
 
-The selected model must still support the format. A text-only model receives
-a note instead; provider-specific limits or refusals can still reject a
-request. Test representative documents with the intended model. To withdraw
-a problematic active entry, use [context repair](cli.md#repair-rejected-context).
+The selected model must still support the format. A model Lightspeed knows
+accepts text only, such as DeepSeek over Chat Completions, receives a note
+instead, for tool media and for attachments from earlier runs. With other
+models, provider-specific limits or refusals can still reject a request. Test
+representative documents with the intended model. To withdraw a problematic
+active entry, use [context repair](cli.md#repair-rejected-context).
 
 ## Require approval for tool calls
 
