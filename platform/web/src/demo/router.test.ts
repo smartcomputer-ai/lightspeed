@@ -10,12 +10,16 @@ import type {
   McpToolDiscovery,
   Environment,
   EnvironmentRegistrationKey,
+  SessionEvent,
   SessionEventsPage,
   SessionListPage,
   SessionView,
   ModelDefaults,
 } from "@/api";
+import type { RunView } from "@lightspeed-ai/sdk";
 import { SOFTWARE_FACTORY_UNIVERSE_ID } from "./fixtures/software-factory";
+import { TECHNICAL_SUPPORT_UNIVERSE_ID } from "./fixtures/technical-support";
+import { undeliveredMessage } from "@/lib/sessions/queued-message";
 import { applyEvents, emptyTranscript } from "@/lib/sessions/transcript";
 import { sectionsByRun } from "@/lib/sessions/run-sections";
 import { appendScriptedRun, startRun } from "./engine";
@@ -357,6 +361,96 @@ describe("demo router", () => {
       text: "Summarize this",
       media: [{ blobRef, mime: "application/pdf", kind: "document", name: "offer.pdf" }],
     });
+  });
+
+  it("seeds a message a text-only model refused: withdrawn, shown as not delivered, and readable for a resend", async () => {
+    const { store, call } = await boot();
+    const path = `/api/ui/universes/${TECHNICAL_SUPPORT_UNIVERSE_ID}/sessions/session-ts-latency-alert`;
+    const view = (await call("GET", path)).json as SessionView;
+    const failed = view.runs!.at(-1)!;
+    expect(failed).toMatchObject({
+      status: "failed",
+      failure: { kind: "requestRejected", message: "deepseek-v4-flash accepts text only, so the attached image/png was not sent" },
+    });
+    expect(view.lifecycleStatus).toBe("open");
+
+    // What the transcript loads: the newest page of history.
+    const page = (await call("GET", `${path}/events?direction=backward&limit=500`)).json as SessionEventsPage;
+    const events = page.events!;
+    const ofRun = events.filter((event) => event.joins.runId === failed.id);
+    expect(ofRun.map((event) => event.kind.type)).toEqual([
+      "runAccepted", "runStarted", "contextEntriesApplied",
+      "turnStarted", "turnPlanned", "turnGenerationRequested", "turnGenerationCompleted", "turnCompleted",
+      "contextEntriesRemoved", "runFailed",
+    ]);
+    const kindOf = <T extends SessionEvent["kind"]["type"]>(type: T) =>
+      ofRun.find((event) => event.kind.type === type)! as SessionEvent & { kind: Extract<SessionEvent["kind"], { type: T }> };
+    const applied = kindOf("contextEntriesApplied").kind.entries;
+    expect(applied.map((entry) => entry.source)).toEqual([
+      { type: "runInput", runId: failed.id, inputIndex: 0 },
+      { type: "runInput", runId: failed.id, inputIndex: 1 },
+    ]);
+    const turn = kindOf("turnGenerationCompleted");
+    expect(turn.kind.status).toBe("rejected");
+    const removed = kindOf("contextEntriesRemoved");
+    expect(removed.kind).toMatchObject({ reason: "inputRejected", entryIds: applied.map((entry) => entry.id) });
+    expect(removed.joins).toMatchObject({ runId: failed.id, turnId: turn.kind.turnId });
+    expect(removed.kind.revision).toBe(removed.kind.baseRevision + 1);
+    expect(kindOf("runFailed").kind).toMatchObject({ kind: "requestRejected" });
+
+    // The session's context goes on without the withdrawn input.
+    const session = store.universe(TECHNICAL_SUPPORT_UNIVERSE_ID)!.sessions.get("session-ts-latency-alert")!;
+    const withdrawn = new Set(removed.kind.entryIds);
+    expect(session.activeContext.entries.some((entry) => withdrawn.has(entry.id))).toBe(false);
+    expect(session.activeContext.entries.some((entry) => entry.kind.type === "message" && entry.kind.role === "assistant")).toBe(true);
+
+    const transcript = applyEvents(emptyTranscript(), events);
+    const messages = transcript.entries.filter((entry) => entry.kind === "message" && entry.role === "user");
+    expect(messages).toMatchObject([
+      { text: expect.stringContaining("p95 delivery latency alert") },
+      { runId: failed.id, undelivered: true, text: expect.stringContaining("09:40 deploy"),
+        media: [{ kind: "image", mime: "image/png", name: "delivery-latency-p95.png" }] },
+    ]);
+    expect(messages[0]).not.toHaveProperty("undelivered");
+    expect(transcript.entries.at(-1)).toMatchObject({ kind: "run-summary", status: "failed", failureKind: "requestRejected" });
+
+    // "Edit and resend" reads the run's recorded input; the image still opens.
+    const run = (await call("GET", `${path}/runs/${failed.id}`)).json as RunView;
+    const message = await undeliveredMessage(run, async () => { throw new Error("the seeded text is inline"); });
+    expect(message).toMatchObject({
+      text: "Here is the dashboard for this morning. Does the spike line up with the 09:40 deploy?",
+      attachments: [{ kind: "image", mime: "image/png", name: "delivery-latency-p95.png" }],
+    });
+    expect(atob(store.blobs.get(message.attachments[0]!.blobRef)!.bytesBase64).slice(1, 4)).toBe("PNG");
+  });
+
+  it("refuses an image on a text-only model as it arrives, and answers the same message without it", async ({ onTestFinished }) => {
+    vi.useFakeTimers();
+    onTestFinished(() => { vi.clearAllTimers(); vi.useRealTimers(); });
+    const { store, call } = await boot();
+    const path = `/api/ui/universes/${TECHNICAL_SUPPORT_UNIVERSE_ID}/sessions/session-ts-latency-alert`;
+    const session = store.universe(TECHNICAL_SUPPORT_UNIVERSE_ID)!.sessions.get("session-ts-latency-alert")!;
+    const seeded = (await call("GET", `${path}/runs/${session.view.runs!.at(-1)!.id}`)).json as RunView;
+    const { text, attachments } = await undeliveredMessage(seeded, async () => "");
+    const image = attachments.map(({ blobRef, mime, kind, name }) => ({ blobRef, mime, kind, name }));
+
+    const again = (await call("POST", `${path}/messages`, { text, submissionId: "again", attachments: image })).json as { run: { id: string } };
+    await vi.runAllTimersAsync();
+    expect(session.runs.get(again.run.id)).toMatchObject({ status: "failed", failure: { kind: "requestRejected" } });
+    expect(session.events.slice(-3).map((event) => event.kind.type)).toEqual(["turnCompleted", "contextEntriesRemoved", "runFailed"]);
+    expect(session.events.at(-2)!.kind).toMatchObject({ reason: "inputRejected" });
+
+    const fixed = (await call("POST", `${path}/messages`, { text, submissionId: "fixed" })).json as { run: { id: string } };
+    await vi.runAllTimersAsync();
+    expect(session.runs.get(fixed.run.id)).toMatchObject({ status: "completed" });
+    const transcript = applyEvents(emptyTranscript(), session.events);
+    const sent = transcript.entries.filter((entry) => entry.kind === "message" && entry.role === "user" && entry.text === text);
+    expect(sent.map((entry) => entry.kind === "message" && entry.undelivered)).toEqual([true, true, undefined]);
+    // Text files reach a text-only model as text, so they are sent.
+    const notes = { blobRef: store.putText("# Notes"), mime: "text/markdown", kind: "document", name: "notes.md" };
+    const withNotes = (await call("POST", `${path}/messages`, { text: "And these notes?", submissionId: "notes", attachments: [notes] })).json as { run: { id: string } };
+    await vi.runAllTimersAsync();
+    expect(session.runs.get(withNotes.run.id)).toMatchObject({ status: "completed" });
   });
 
   it("keeps full run output after its entries leave active context", async () => {

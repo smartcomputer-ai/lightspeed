@@ -5,8 +5,9 @@
 /// that files minimal-repro issues, while a status watcher and the on-call
 /// bot it pages keep the helpdesk briefed during incidents — bot federation
 /// end to end, plus the profiles, KB, environment, and integrations behind it.
+import type { ModelConfig } from "@lightspeed-ai/sdk";
 import type { GitHubApp, SecretGrant } from "@/api";
-import { appendScriptedRun, newSession } from "../engine";
+import { appendRejectedRun, appendScriptedRun, newSession } from "../engine";
 import { type DemoResponder, type DemoStore, type DemoToolCall, type DemoTurn, type UniverseState } from "../store";
 import {
   BOT_TOOLS,
@@ -560,6 +561,10 @@ const DIGEST_PROFILE: ProfileInit = {
 
 /// The support profile with the KB link writable, for a session that
 /// drafts an article in place.
+/// A text-only model, for the session that shows what happens when a
+/// message carries an image it cannot take.
+const DEEPSEEK_FLASH: ModelConfig = { providerId: "deepseek", apiKind: "openai:completions", model: "deepseek-v4-flash" };
+
 const KB_AUTHOR_CONFIG: Record<string, unknown> = {
   model: SONNET,
   generation: { reasoningEffort: "medium" },
@@ -895,6 +900,7 @@ function seedIntegrations(universe: UniverseState): void {
     providers: [
       modelProvider("anthropic", "Anthropic", { type: "modelApiKey", endpoint: null }, true, ago(47 * DAY_MS), ago(47 * DAY_MS)),
       modelProvider("openai", "OpenAI", { type: "modelApiKey", endpoint: null }, true, ago(31 * DAY_MS), ago(31 * DAY_MS)),
+      modelProvider("deepseek", "DeepSeek", { type: "modelApiKey", endpoint: { baseUrl: "https://api.deepseek.com", apiKinds: ["openai:completions"] } }, true, ago(9 * DAY_MS), ago(9 * DAY_MS)),
     ],
     grants,
   };
@@ -907,10 +913,12 @@ function seedIntegrations(universe: UniverseState): void {
       modelOption(OPUS, "Claude Opus 5", { maxInputTokens: 200_000, maxOutputTokens: 128_000, parallelToolUse: true, reasoningEfforts: ["none", "low", "medium", "high", "xhigh"] }, fetchedAtMs),
       modelOption(GPT, "GPT-5.4", { maxInputTokens: 272_000, maxOutputTokens: 128_000, parallelToolUse: true, reasoningEfforts: ["none", "low", "medium", "high", "xhigh"] }, fetchedAtMs),
       modelOption({ ...GPT, model: "gpt-5.4-mini" }, "GPT-5.4 mini", { maxInputTokens: 272_000, maxOutputTokens: 128_000, parallelToolUse: true, reasoningEfforts: ["none", "low", "medium", "high"] }, fetchedAtMs),
+      modelOption(DEEPSEEK_FLASH, "DeepSeek V4 Flash", { maxInputTokens: 128_000, maxOutputTokens: 8_000, parallelToolUse: true, reasoningEfforts: [] }, fetchedAtMs),
     ],
     providers: [
       modelDiscovery("anthropic", ["anthropic:messages"], "configured", "universe", fetchedAtMs),
       modelDiscovery("openai", ["openai:responses", "openai:completions"], "configured", "universe", fetchedAtMs),
+      modelDiscovery("deepseek", ["openai:completions"], "configured", "universe", fetchedAtMs),
     ],
   };
 
@@ -1998,6 +2006,18 @@ Item 1 (sign the stored bytes, byte-identical test) is done.
 
 #3 can wait for Sofia's rotation; it depends on nothing above.`;
 
+/// A small line chart with one spike after a marked deploy (PNG, 360×160).
+const LATENCY_CHART_PNG =
+  "iVBORw0KGgoAAAANSUhEUgAAAWgAAACgCAIAAACuS2HvAAAELUlEQVR42u3dS04jMRRAUTYDG2NPWR0jxCwrgBFICMQ3KT//7ROdQXfTpJsq143tRKqbl5dngCQ3DgEgHIBwAMIBCAcgHADCAQgHIByAcPxwOp0cXxAO4QCEAxAOQDgA4QCEQzgo5eHuzkEQDuFAOIRDOBAOhAPhYOhwPD09AjMy4wAsVQDhAIRDOLA5KhzCgXAgHAgHwoFwIByAcDi+IBzCAQgHIBzYHEU4EA6EA4RDOIQD4RAO4QCEAxAOQDgA4RAObI4Kh3AgHAgHK4Tj9v78zhETDjgUjs9qaIdwwHPqXEM7hAMSwvHfbxEOuFKNzz90ZIQDksOhHcKBzdGEagiHcEAkHNqxcjjc8psj3sLx35fe0nDhSxe+irvVs+mM4+qcwozDUgUi4dAO4YC0CYVwCAdEoiAcwgGRcGiHcGBzNG0qIRzCgXBE1iDCIRwIR/I8QjiEA+GIhEM7hAPSJhHCIRwQWX0Ih3CgGmfhEA5oEQ7tEA623hwNJEA4hAPhOMfmKY6kcLBpOMJzB+EQDoSjxc4IwsGmb8QKh3BA1opDOIQDb8QKh3BAk3Boh3Cw3eZo5mUvHMKBcFitCAdcC0eR+YJwCAfCYbUiHFB/siAcwoFwWK0IBzSZKQiHcCAcViv7hcMtvzl4t/qC9513F3t3q2eXd1XKzhHMOCxVEA6rFeEA4RAO4WDMlYVwCAfCIRzCAfWXFVYrwoFwCIdwwPcr/PdNp61WhAO6hUM7hINl1ynCIRzCwSjh0A7hwBuxwiEc0OqqFg7hQDhMOoQD65RV8iQcwkHr6Ua9zVHtEA6EQziEA+uUj1/XDod2CAcLbos2C4d2CAfeTzHpEA5UQzuEQzgYNhzaIRyoRrAd8iEczB2OBpuj2iEcrDbdaBwO+RAOsi6YxpfNUOHoeyiEIysczlyvK+RPvXY3eoXjwsExZoYLx8FB7OTV60X7y2aKc2oQjhiO8CAucv52GxCBn7fqIZrrmCtI53B8vXv4V8fvOf6nnO+NPeEsivxoxQ/OvAc5c7RMPfw6zziKNDs1BOGpzZiriS6vkKWebY1X7CIjcKi1eeZ/pm446k16C56DLnuEswy+zGc++L19N0ernr55h1//cEw6JjpOLkZ7sQr8W0l/f6JwrDT8fI5j6PO3xjbb8VoFfljhqJqPGs8pHBWP9ZI78zUmQcIx3fATjvLnb5N38nwAZ9h8NDgjwlHsNLiE6PuRnJbDTziqbKcb7gz+bo5wmKKjIK1HoHDQn81RHzkXDoRDOIQD4UA4EA6EAxAOQDgcXxAO4QCEA5ujCAfCgXAgHAgHCIdwCAcIh3AAwgEIByAcYHNUOIQD4RAO4UA4EA6Eg3nC4eHhMemjWzgAMw4A4QCEAxAOQDgA4QCEA0A4AOEAhAMQDkA4AIQDEA5AOADhAIQDQDiAfK+OEeU0R1VkDgAAAABJRU5ErkJggg==";
+
+const LATENCY_FIRST_ANSWER = `Start with what changed, then with what is slow:
+
+1. **Deploys in the window.** A p95 jump that starts within a few minutes of a deploy and does not recover on its own is usually that deploy.
+2. **Queue depth against latency.** If depth rises with latency, deliveries are waiting on workers; if depth is flat, the time is spent inside the delivery itself (signing, the customer's endpoint, DNS).
+3. **One region or all.** A single region points at capacity or a noisy neighbour; all regions at once points at code or configuration.
+
+If you tell me when the alerts fired and when the last deploy went out, I can say which of the three to look at first.`;
+
 function seedInteractiveSessions(store: DemoStore, universe: UniverseState): void {
   const digest = newSession(store, universe, {
     id: "session-ts-weekly-digest",
@@ -2041,6 +2061,32 @@ function seedInteractiveSessions(store: DemoStore, universe: UniverseState): voi
     at: at(3, 9, 40),
     user: "Which of the top issues should become KB articles?",
     steps: [{ text: WEEK34_FOLLOW_UP }],
+  });
+
+  // The latest message carried a screenshot to a text-only model: the
+  // request was rejected, so the message was withdrawn as not delivered and
+  // the session carries on from the first exchange.
+  const latency = newSession(store, universe, {
+    id: "session-ts-latency-alert",
+    displayName: "Delivery latency alert",
+    config: { model: { ...DEEPSEEK_FLASH } },
+    createdAtMs: ago(4 * HOUR_MS),
+  });
+  appendScriptedRun(store, latency, {
+    at: ago(4 * HOUR_MS),
+    user: "The p95 delivery latency alert fired twice this morning and cleared by itself both times. What should I check first?",
+    steps: [{ text: LATENCY_FIRST_ANSWER }],
+  });
+  appendRejectedRun(store, latency, {
+    at: ago(4 * HOUR_MS - 6 * MINUTE_MS),
+    user: "Here is the dashboard for this morning. Does the spike line up with the 09:40 deploy?",
+    media: [{
+      blobRef: store.putBytes(Uint8Array.from(atob(LATENCY_CHART_PNG), (char) => char.charCodeAt(0))),
+      mime: "image/png",
+      kind: "image",
+      name: "delivery-latency-p95.png",
+    }],
+    message: "deepseek-v4-flash accepts text only, so the attached image/png was not sent",
   });
 
   const postmortem = newSession(store, universe, {
