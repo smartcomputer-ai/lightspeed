@@ -68,6 +68,7 @@ export default defineConfig({
         { label: 'Environments', collapsed: true, items: [
           { slug: 'environments/overview' },
           { slug: 'environments/bring-your-own-compute' },
+          { slug: 'environments/windows-desktop' },
           { slug: 'environments/registered-daemons' },
           { slug: 'environments/incus-vms' },
           { slug: 'environments/using-environments' },
