@@ -3865,6 +3865,10 @@ export interface CredentialProviderCreateParams {
   config: CredentialProviderConfigInput;
   credential?: string | null;
   displayName?: string | null;
+  /**
+   * For a model provider, `openai` and `model:openai` register the same
+   * credential registry ID, `model:openai`. GitHub App IDs are used as supplied.
+   */
   providerId?: string | null;
 }
 export interface CredentialProviderCreateResponse {
@@ -3879,6 +3883,10 @@ export interface CredentialProviderView {
    * declared without its API key: every use of it fails until one is set.
    */
   hasCredential: boolean;
+  /**
+   * Credential registry ID. Use this exact value for generic provider reads,
+   * deletes, and credential references. Model providers return `model:<id>`.
+   */
   providerId: string;
   providerKind: CredentialProviderKind;
   status: CredentialProviderStatus;
@@ -3938,6 +3946,10 @@ export interface CredentialProviderPutParams {
    * Report what the declaration would do without doing it.
    */
   dryRun?: boolean;
+  /**
+   * For a model provider, `openai` and `model:openai` declare the same
+   * credential registry ID, `model:openai`. GitHub App IDs are used as supplied.
+   */
   providerId: string;
 }
 export interface CredentialProviderPutResponse {

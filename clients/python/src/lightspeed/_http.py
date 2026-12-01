@@ -4530,7 +4530,28 @@ HTTP_OPERATIONS: dict[str, Any] = {'universe/watch': {'access': {'action': 'read
                                               {'in': 'path',
                                                'name': 'providerId',
                                                'required': True,
-                                               'schema': {'type': 'string'}}],
+                                               'schema': {'description': 'For '
+                                                                         'a '
+                                                                         'model '
+                                                                         'provider, '
+                                                                         '`openai` '
+                                                                         'and '
+                                                                         '`model:openai` '
+                                                                         'declare '
+                                                                         'the '
+                                                                         'same\n'
+                                                                         'credential '
+                                                                         'registry '
+                                                                         'ID, '
+                                                                         '`model:openai`. '
+                                                                         'GitHub '
+                                                                         'App '
+                                                                         'IDs '
+                                                                         'are '
+                                                                         'used '
+                                                                         'as '
+                                                                         'supplied.',
+                                                          'type': 'string'}}],
                                'params': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialProviderPutParams'},
                                           'type': 'CredentialProviderPutParams'},
                                'path': '/api/v1/universes/{universe}/credentials/providers/{providerId}',

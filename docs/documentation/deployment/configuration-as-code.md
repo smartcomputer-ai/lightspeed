@@ -72,6 +72,12 @@ to see exact types for each section.
 | `registrationKeys`, `environments` | Registration keys and registered, provisioned, or external environments. |
 | `environmentProviders` | Bindings to deployment providers that are limited to selected universes. |
 
+In `providers[]`, a model provider can use the same ID as its model
+selection, such as `openai`. The spelling `model:openai` also works.
+Both resolve to the same credential record, which plans and exports
+identify as `model:openai`. Use that full ID for an environment's
+`authProviderCredential` reference.
+
 ### Environment provider allocation
 
 A deployment provider serves every universe by default. To use one,
@@ -226,7 +232,7 @@ credentials:
     displayName: Issue tracker
 
 providers:
-  - providerId: model:openai
+  - providerId: openai
     displayName: OpenAI
     config: { type: modelApiKey }
 

@@ -119,7 +119,7 @@ These parameters register a loopback service that needs no credential.
 
 ```json
 {
-  "providerId": "model:local-models",
+  "providerId": "local-models",
   "displayName": "Local models",
   "config": {
     "type": "modelEndpoint",
@@ -131,8 +131,12 @@ These parameters register a loopback service that needs no credential.
 }
 ```
 
-The credential provider record includes the `model:` prefix. A session or
-profile's model configuration uses the provider ID without that prefix.
+Register the provider as `local-models` or `model:local-models`. Both
+spellings address the same credential record. Use the registry ID returned
+by the API, `model:local-models`, for generic provider reads and deletes.
+
+Select the provider in a session or profile with its model provider ID,
+`local-models`.
 
 ```json
 {

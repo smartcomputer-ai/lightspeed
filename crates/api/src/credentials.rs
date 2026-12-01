@@ -583,9 +583,32 @@ pub enum CredentialProviderConfigInput {
     ModelEndpoint { endpoint: ModelEndpointConfig },
 }
 
+impl CredentialProviderConfigInput {
+    /// Resolve the ID in a provider declaration to its credential registry ID.
+    pub fn registry_id(&self, provider_id: &str) -> String {
+        match self {
+            Self::GitHubApp { .. } => provider_id.to_owned(),
+            Self::ModelApiKey { .. } | Self::ModelOAuth { .. } | Self::ModelEndpoint { .. } => {
+                model_provider_registry_id(provider_id)
+            }
+        }
+    }
+}
+
+/// Accept either the model selection's provider ID or its full credential registry ID.
+pub fn model_provider_registry_id(provider_id: &str) -> String {
+    if provider_id.starts_with("model:") {
+        provider_id.to_owned()
+    } else {
+        format!("model:{provider_id}")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CredentialProviderView {
+    /// Credential registry ID. Use this exact value for generic provider reads,
+    /// deletes, and credential references. Model providers return `model:<id>`.
     pub provider_id: String,
     pub provider_kind: CredentialProviderKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -606,6 +629,8 @@ pub struct CredentialProviderView {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CredentialProviderCreateParams {
+    /// For a model provider, `openai` and `model:openai` register the same
+    /// credential registry ID, `model:openai`. GitHub App IDs are used as supplied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -658,6 +683,8 @@ pub struct CredentialProviderCreateResponse {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CredentialProviderPutParams {
+    /// For a model provider, `openai` and `model:openai` declare the same
+    /// credential registry ID, `model:openai`. GitHub App IDs are used as supplied.
     pub provider_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,

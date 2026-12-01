@@ -9873,6 +9873,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           ]
         },
         "providerId": {
+          "description": "For a model provider, `openai` and `model:openai` register the same\ncredential registry ID, `model:openai`. GitHub App IDs are used as supplied.",
           "type": [
             "string",
             "null"
@@ -10087,6 +10088,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           "type": "boolean"
         },
         "providerId": {
+          "description": "For a model provider, `openai` and `model:openai` declare the same\ncredential registry ID, `model:openai`. GitHub App IDs are used as supplied.",
           "type": "string"
         }
       },

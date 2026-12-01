@@ -2550,6 +2550,10 @@ class GeneratedClient:
 
         Creates a model or GitHub credential source. Plaintext API keys/private keys are encrypted
         on receipt and later represented only by configuration plus hasCredential.
+
+        Args:
+            provider_id: For a model provider, `openai` and `model:openai` register the same
+                credential registry ID, `model:openai`. GitHub App IDs are used as supplied.
         """
         params: dict[str, Any] = {}
         params['config'] = config
@@ -2570,6 +2574,8 @@ class GeneratedClient:
         after the new settings validate, atomically. Repeating it changes nothing.
 
         Args:
+            provider_id: For a model provider, `openai` and `model:openai` declare the same
+                credential registry ID, `model:openai`. GitHub App IDs are used as supplied.
             clear_credential: Remove the stored credential, leaving a `modelApiKey` provider without
                 its API key until one is set again. Only for the kinds that take a credential, and
                 refused for a GitHub App, which needs its private key. Excludes `credential`.

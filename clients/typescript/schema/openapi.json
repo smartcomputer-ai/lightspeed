@@ -5439,6 +5439,7 @@
             ]
           },
           "providerId": {
+            "description": "For a model provider, `openai` and `model:openai` register the same\ncredential registry ID, `model:openai`. GitHub App IDs are used as supplied.",
             "type": [
               "string",
               "null"
@@ -5545,6 +5546,7 @@
             "type": "boolean"
           },
           "providerId": {
+            "description": "For a model provider, `openai` and `model:openai` declare the same\ncredential registry ID, `model:openai`. GitHub App IDs are used as supplied.",
             "type": "string"
           }
         },
@@ -5630,6 +5632,7 @@
             "type": "boolean"
           },
           "providerId": {
+            "description": "Credential registry ID. Use this exact value for generic provider reads,\ndeletes, and credential references. Model providers return `model:<id>`.",
             "type": "string"
           },
           "providerKind": {
@@ -27896,6 +27899,7 @@
                     ]
                   },
                   "providerId": {
+                    "description": "For a model provider, `openai` and `model:openai` register the same\ncredential registry ID, `model:openai`. GitHub App IDs are used as supplied.",
                     "type": [
                       "string",
                       "null"
@@ -28452,6 +28456,7 @@
             "name": "providerId",
             "required": true,
             "schema": {
+              "description": "For a model provider, `openai` and `model:openai` declare the same\ncredential registry ID, `model:openai`. GitHub App IDs are used as supplied.",
               "type": "string"
             }
           }

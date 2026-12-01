@@ -1128,6 +1128,26 @@ mod tests {
     }
 
     #[test]
+    fn model_provider_aliases_share_a_registry_id_and_github_app_ids_stay_literal() {
+        let model = json!({ "providerId": "router", "config": { "type": "modelOAuth", "grantId": "login" } });
+        let legacy = json!({ "providerId": "model:router", "config": model["config"] });
+        let github =
+            json!({ "providerId": "router", "config": { "type": "githubApp", "appId": "12345" } });
+        let declared = entries(&Providers, json!([model, github])).unwrap();
+        assert_eq!(declared[0].id, "model:router");
+        assert_eq!(declared[0].body, legacy);
+        assert_eq!(declared[1].id, "router");
+
+        let error = entries(&Providers, json!([model, legacy]))
+            .err()
+            .expect("duplicate provider");
+        assert_eq!(
+            error.to_string(),
+            "providers/model:router is declared twice"
+        );
+    }
+
+    #[test]
     fn a_secret_is_named_by_its_source_and_never_written_in_the_document() {
         let checked = entries(
             &Credentials,
@@ -1604,7 +1624,7 @@ mod tests {
         let declared = entries(
             &Providers,
             json!([{
-                "providerId": "model:openai",
+                "providerId": "openai",
                 "displayName": "OpenAI",
                 "config": { "type": "modelApiKey" },
             }]),
@@ -1651,6 +1671,7 @@ mod tests {
         let (entry, secret) = written(&step);
         assert_eq!(secret, None);
         let params = Providers::params(&entry, None, false);
+        assert_eq!(params["providerId"], "model:openai");
         assert!(params.get("credential").is_none(), "{params}");
         assert!(params.get("clearCredential").is_none(), "{params}");
 

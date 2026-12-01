@@ -406,7 +406,7 @@ credentials:
     exposure: retrievable
     tokenFrom: { env: TRACKER_TOKEN }
 providers:
-  - providerId: model:primary
+  - providerId: primary
     config:
       type: modelApiKey
       endpoint: { baseUrl: "https://models.example.com/v1", apiKinds: ["openai:completions"] }

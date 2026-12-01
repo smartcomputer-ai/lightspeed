@@ -13285,6 +13285,7 @@ export const HTTP_OPERATIONS = {
         "name": "providerId",
         "required": true,
         "schema": {
+          "description": "For a model provider, `openai` and `model:openai` declare the same\ncredential registry ID, `model:openai`. GitHub App IDs are used as supplied.",
           "type": "string"
         }
       }

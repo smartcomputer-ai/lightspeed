@@ -79,7 +79,7 @@ fn credential_provider_draft(
     now_ms: i64,
 ) -> Result<CredentialProviderCreateDraft, AgentApiError> {
     let provider_id = match params.provider_id {
-        Some(provider_id) => parse_credential_provider_id(provider_id)?,
+        Some(provider_id) => parse_credential_provider_id(params.config.registry_id(&provider_id))?,
         None => credentials::CredentialProviderId::try_new(credentials::random_credential_id(
             "authprovider_",
         ))

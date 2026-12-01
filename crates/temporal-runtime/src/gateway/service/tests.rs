@@ -1228,7 +1228,7 @@ fn model_endpoint_draft(
     .expect("provider config input");
     credential_provider_create_draft(
         CredentialProviderCreateParams {
-            provider_id: Some("model:router".to_owned()),
+            provider_id: Some("router".to_owned()),
             display_name: None,
             config,
             credential: None,
@@ -1265,6 +1265,7 @@ fn model_endpoint_headers_normalize_names_and_keep_their_value_source() {
     // Reads return header names, literal values and grant ids, never a token.
     let view = serde_json::to_value(credential_provider_view(draft.provider.into_record()))
         .expect("serialize view");
+    assert_eq!(view["providerId"], "model:router");
     assert_eq!(
         view["config"]["endpoint"]["headers"],
         serde_json::json!({
@@ -4225,12 +4226,16 @@ async fn a_model_provider_is_declared_without_its_key_and_keeps_one_set_later() 
     let same = declare_provider(
         &providers,
         &secrets,
-        router_put(None, "Router", false, false),
+        CredentialProviderPutParams {
+            provider_id: "router".to_owned(),
+            ..router_put(None, "Router", false, false)
+        },
         5_000,
     )
     .await
     .expect("declare again");
     assert!(!same.created && !same.credential_replaced);
+    assert_eq!(same.provider.provider_id, "model:router");
     assert_eq!(same.provider.updated_at_ms, created.provider.updated_at_ms);
     let renamed = declare(router_put(None, "Models", false, false))
         .await

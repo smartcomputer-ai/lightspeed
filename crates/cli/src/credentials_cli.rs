@@ -1107,16 +1107,6 @@ fn resolve_private_key(args: &CredentialGithubAppAddArgs) -> Result<String> {
     Ok(key)
 }
 
-/// Normalize a CLI-supplied model provider id to the `model:<provider_id>` auth
-/// provider row id.
-fn model_provider_row_id(provider_id: &str) -> String {
-    if provider_id.starts_with("model:") {
-        provider_id.to_owned()
-    } else {
-        format!("model:{provider_id}")
-    }
-}
-
 fn resolve_model_api_key(args: &CredentialModelPutArgs) -> Result<String> {
     if let Some(path) = &args.api_key_file {
         let key = std::fs::read_to_string(path)
@@ -1186,7 +1176,7 @@ async fn model_put(args: CredentialModelPutArgs) -> Result<()> {
         .request(
             api::METHOD_CREDENTIALS_PROVIDERS_PUT,
             api::CredentialProviderPutParams {
-                provider_id: model_provider_row_id(&args.provider_id),
+                provider_id: api::model_provider_registry_id(&args.provider_id),
                 display_name: args.display_name.clone(),
                 config,
                 credential,
@@ -1306,7 +1296,7 @@ async fn read_model_provider(
 ) -> Result<api::CredentialProviderView> {
     let provider = client
         .read_credential_provider(api::CredentialProviderReadParams {
-            provider_id: model_provider_row_id(id),
+            provider_id: api::model_provider_registry_id(id),
         })
         .await?
         .provider;
@@ -1327,7 +1317,7 @@ async fn model_remove(args: CredentialModelRemoveArgs) -> Result<()> {
     read_model_provider(&api, &args.provider_id).await?;
     let response = api
         .delete_credential_provider(api::CredentialProviderDeleteParams {
-            provider_id: model_provider_row_id(&args.provider_id),
+            provider_id: api::model_provider_registry_id(&args.provider_id),
         })
         .await
         .map_err(crate::api_client::api_error)?;

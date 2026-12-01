@@ -7064,6 +7064,10 @@ class CredentialProviderCreateParams(TypedDict):
     credential: NotRequired[str | None]
     displayName: NotRequired[str | None]
     providerId: NotRequired[str | None]
+    """
+    For a model provider, `openai` and `model:openai` register the same
+    credential registry ID, `model:openai`. GitHub App IDs are used as supplied.
+    """
 
 
 class CredentialProviderPutParams(TypedDict):
@@ -7112,6 +7116,10 @@ class CredentialProviderPutParams(TypedDict):
     Report what the declaration would do without doing it.
     """
     providerId: str
+    """
+    For a model provider, `openai` and `model:openai` declare the same
+    credential registry ID, `model:openai`. GitHub App IDs are used as supplied.
+    """
 
 
 class CredentialProviderView(TypedDict):
@@ -7124,6 +7132,10 @@ class CredentialProviderView(TypedDict):
     declared without its API key: every use of it fails until one is set.
     """
     providerId: str
+    """
+    Credential registry ID. Use this exact value for generic provider reads,
+    deletes, and credential references. Model providers return `model:<id>`.
+    """
     providerKind: CredentialProviderKind
     status: CredentialProviderStatus
     updatedAtMs: int

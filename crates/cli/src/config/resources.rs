@@ -204,11 +204,15 @@ pub(crate) fn schema_of<P: schemars::JsonSchema>(
 /// Decode an entry into the API's input type and encode it again. Unknown
 /// fields are an error at every level.
 fn strict<P: DeserializeOwned + Serialize>(entry: Value) -> Result<Value> {
+    Ok(serde_json::to_value(decode_strict::<P>(entry)?)?)
+}
+
+fn decode_strict<P: DeserializeOwned>(entry: Value) -> Result<P> {
     let mut unknown = Vec::new();
     let typed: P = serde_ignored::deserialize(entry, |path| unknown.push(path.to_string()))
         .map_err(|error| anyhow!("{error}"))?;
     match unknown.as_slice() {
-        [] => Ok(serde_json::to_value(typed)?),
+        [] => Ok(typed),
         [field] => bail!("unknown field `{field}`"),
         fields => bail!("unknown fields `{}`", fields.join("`, `")),
     }
@@ -481,8 +485,9 @@ impl Resource for Providers {
                 "unknown field `clearCredential`; a document never removes a provider's credential, leaving `credentialFrom` out keeps it"
             );
         }
-        let typed = strict::<api::CredentialProviderPutParams>(entry)?;
-        let mut entry = without(typed, &["credential", "dryRun"]);
+        let mut typed = decode_strict::<api::CredentialProviderPutParams>(entry)?;
+        typed.provider_id = typed.config.registry_id(&typed.provider_id);
+        let mut entry = without(serde_json::to_value(typed)?, &["credential", "dryRun"]);
         normalize_request_headers(
             entry.pointer_mut("/config/endpoint/headers"),
             "endpoint header",
