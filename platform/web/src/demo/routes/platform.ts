@@ -113,6 +113,22 @@ export function platformRoutes(store: DemoStore): Hono {
     return state ? c.json(demoUniverseView(store, state)) : notFound(c);
   });
 
+  // Names the requested actors who are members here, or the demo user;
+  // others are left out, as the real server does.
+  app.get("/universes/:id/people", (c) => {
+    const state = universeFor(store, c);
+    if (!state) return notFound(c);
+    const ids = [...new Set((c.req.query("ids") ?? "").split(",").filter(Boolean))];
+    if (ids.length > 100) return badRequest(c, "name at most 100 people at a time");
+    const members = new Set([store.currentUser.id, ...state.members.map((member) => member.userId)]);
+    return c.json({
+      people: ids.flatMap((id) => {
+        const user = members.has(id) ? store.users.get(id) : undefined;
+        return user ? [{ id, name: user.name, kind: "user" as const }] : [];
+      }),
+    });
+  });
+
   app.put("/universes/:id/handle", async c => {
     const state = universeFor(store, c);
     if (!state) return notFound(c);

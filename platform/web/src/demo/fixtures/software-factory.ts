@@ -1775,6 +1775,7 @@ function seedSessions(store: DemoStore, universe: UniverseState): void {
   });
 
   // Investigate CI: a failed fetch, then recovery through the GitHub tools.
+  // Priya asks; the demo user follows up, so the transcript names her.
   const ci = newSession(store, universe, {
     id: SESSION.ci,
     displayName: "Why is CI slow this week?",
@@ -1785,6 +1786,7 @@ function seedSessions(store: DemoStore, universe: UniverseState): void {
   });
   appendExchange(store, universe, ci, {
     at: at(3, 9, 49),
+    by: "user-priya",
     user: "CI has felt slow all week. Can you tell me what changed? The status board is at https://ci.acme.example/status",
     turn: {
       thinking: "**Checking the status board first**\n\nThe board should have per-job timings for the week; if it does not answer, the GitHub workflow runs carry the same numbers.",

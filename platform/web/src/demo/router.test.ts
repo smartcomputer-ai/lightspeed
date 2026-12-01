@@ -974,3 +974,16 @@ it("clears expiry explicitly before enabling protection in the demo", async () =
   expect((await call("PATCH", path, { protected: true })).status).toBe(200);
   expect((await call("DELETE", `/api/ui/universes/${universe.id}`, { handle: universe.handle })).status).toBe(409);
 });
+
+it("names the members who sent messages in the shared CI investigation", async () => {
+  const { call } = await boot();
+  const base = `/api/ui/universes/${SOFTWARE_FACTORY_UNIVERSE_ID}`;
+  const page = (await call("GET", `${base}/sessions/session-ci-slow/events?direction=backward&limit=500`)).json as SessionEventsPage;
+  const requesters = (page.events ?? []).flatMap((event) => event.kind.type === "runAccepted" && event.kind.requestedBy?.kind === "actor" ? [event.kind.requestedBy.id] : []);
+  expect(requesters).toEqual(["user-priya", "user-ada"]);
+  const people = await call("GET", `${base}/people?ids=user-priya,user-ada,user-jonas,nobody`);
+  expect(people.json).toEqual({ people: [
+    { id: "user-priya", name: "Priya Natarajan", kind: "user" },
+    { id: "user-ada", name: "Ada Demo", kind: "user" },
+  ] });
+});
