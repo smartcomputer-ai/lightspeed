@@ -354,8 +354,11 @@ describe("session lifecycle permissions", () => {
     });
     it(`${role} deletes and configures retention only as admin`, async () => {
       const calls = core({ s: { visibility: "restricted", createdBy: { kind: "actor", id: "alice" } } });
-      for (const method of ["session/delete", "session/retention/put"] as const) {
-        const error = await refusal(as(role).call(method, { sessionId: "s", deleteAfterCloseMs: 1 } as never));
+      for (const [method, params] of [
+        ["session/delete", { sessionId: "s" }],
+        ["session/retention/put", { sessionId: "s", deleteAfterCloseMs: 1 }],
+      ] as const) {
+        const error = await refusal(as(role).call(method, params as never));
         expect(error === null).toBe(role === "owner");
       }
       if (role !== "owner") expect(calls.every((call) => call.method === "session/read")).toBe(true);
