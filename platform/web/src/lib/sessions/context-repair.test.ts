@@ -59,7 +59,7 @@ describe("repairTargets", () => {
   });
 
   it("ignores attributed ids no longer in context", () => {
-    const targets = repairTargets([failed("run_2", "rejected", "requestRejected", ["item_40", "item_3"]), completed("run_1")], [older, reply]);
+    const targets = repairTargets([failed("run_2", "rejected", "requestRejected", ["item_40", "item_41"]), completed("run_1")], [older, reply]);
     expect(targets).toEqual([]);
   });
 
@@ -83,6 +83,12 @@ describe("repairTargets", () => {
     expect(ids(targets)).toEqual([["item_1", "input"], ["item_8", "input"], ["item_7", "candidate"], ["item_6", "candidate"]]);
     expect(targets.find((target) => target.entry.id === "item_6")?.toolName).toBe("read_file");
     expect(Object.values(defaultChoices(targets))).toEqual(Array(4).fill({ action: "keep" }));
+  });
+
+  it("falls back to the possible causes when the rejection names only an entry that takes no replacement", () => {
+    // item_3 is the model's own reply: still in context, not replaceable.
+    const targets = repairTargets([failed("run_2", "rejected", "requestRejected", ["item_3"]), completed("run_1")], context);
+    expect(ids(targets)).toEqual([["item_5", "input"], ["item_6", "input"], ["item_2", "candidate"]]);
   });
 
   it("adds no other candidates when the rejection attributed entries, or for other failures", () => {

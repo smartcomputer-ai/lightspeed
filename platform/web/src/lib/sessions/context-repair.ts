@@ -51,8 +51,8 @@ type RunFacts = Pick<SessionRunView, "id" | "status" | "failure">;
 /// 2. input and steering of every run since the last completed one that is
 ///    still in context: a content filter, for one, leaves the refused input
 ///    there, and every later run sends it again;
-/// 3. for a rejection that attributes nothing, what a rejection is plausibly
-///    about, newest first: entries that carry media, and the tool results of
+/// 3. for a rejection that attributes nothing repairable, what a rejection
+///    is plausibly about, newest first: entries that carry media, and the tool results of
 ///    the failed streak's last tool batch.
 ///
 /// Only active, replaceable entries count, each once. A turn limit or a
@@ -90,13 +90,25 @@ export function repairTargets(
     const source = entry.source;
     if ((source?.type === "runInput" || source?.type === "steering") && streak.includes(source.runId)) offer(entry, "input");
   }
-  if (failure?.kind === "requestRejected" && attributed.size === 0) {
+  if (causeIsOpen(failure, entries)) {
     const batch = lastToolBatch(replaceable, streak);
     for (const entry of [...replaceable].reverse()) {
       if (entry.content.mediaHandle || batch.has(entry.id)) offer(entry, "candidate");
     }
   }
   return targets;
+}
+
+/// Whether a rejection leaves its cause open: it names no entry, or it names
+/// only entries still in the context that take no replacement (a model's own
+/// output, say). Entries it names that have left the context were withdrawn,
+/// which settles it.
+function causeIsOpen(failure: RunFacts["failure"], entries: readonly ContextEntryView[]): boolean {
+  if (failure?.kind !== "requestRejected") return false;
+  const ids = new Set(failure.entryIds ?? []);
+  if (ids.size === 0) return true;
+  const active = entries.filter((entry) => ids.has(entry.id));
+  return active.length > 0 && !active.some(isReplaceable);
 }
 
 /// The tool results the failed streak's last tool batch appended: of the
@@ -161,10 +173,9 @@ export function repairOffer({ canControl, closed, busy, runs, entries, replaced 
   const run = runs?.[0];
   if (!canControl || closed || busy || !run || !replaced) return null;
   const targets = repairTargets(runs, entries).filter((target) => !replaced.has(target.entry.id));
-  // A rejection that attributed nothing offers whatever is left; one that
-  // did is settled once its entries are, like any other failure.
-  const unattributed = run.failure?.kind === "requestRejected" && !run.failure.entryIds?.length;
-  const offered = unattributed ? targets.length > 0 : targets.some(likelyCulprit);
+  // A rejection whose cause is open offers whatever is left; one that named
+  // repairable entries is settled once they are, like any other failure.
+  const offered = causeIsOpen(run.failure, entries ?? []) ? targets.length > 0 : targets.some(likelyCulprit);
   return offered ? { run, targets } : null;
 }
 
