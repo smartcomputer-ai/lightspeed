@@ -10,6 +10,7 @@ import { listDirectoryServiceUsers, listFederatedCredentials, putFederatedCreden
 import { auditAsSubject } from "../identity-audit.js";
 import { effectiveUniverseQuota, listPlatformSettings, platformSettings, putPlatformSetting } from "../platform-settings.js";
 import { deploymentClient, GateRefusal } from "../runtime-client.js";
+import { isUniverseHandleViolation, universeHandleTakenMessage } from "../universe-handles.js";
 import { LightspeedApiError } from "@lightspeed-ai/sdk";
 import { policyBody, problem } from "../runtime-http.js";
 import { activeGrantIds, universeView, adoptManagedUniverse, createManagedUniverse, requireOrganizationPrincipal, listUniverseAccesses, universeForPrincipal, updateUniverseLifecycle, type UniverseAccess, type UniverseReference } from "./universes.js";
@@ -56,6 +57,7 @@ export function platformRoutes(ctx: AppContext) {
   app.onError((error, c) => {
     if (error instanceof HTTPException || error instanceof GateRefusal) return problem(c, error.status, error.status === 404 ? "notFound" : error.status === 409 ? "conflict" : error.status === 400 || error.status === 413 ? "invalidRequest" : "forbidden", error.message);
     if (error instanceof LightspeedApiError) return new Response(JSON.stringify(error.payload), { status: error.status, headers: { "content-type": "application/problem+json" } });
+    if (isUniverseHandleViolation(error)) return problem(c, 409, "conflict", universeHandleTakenMessage());
     if ((error as { cause?: { code?: string } }).cause?.code === "23505") return problem(c, 409, "conflict", "resource already exists");
     console.error("Platform API failed", error); return problem(c, 500, "internal", "Platform request failed");
   });

@@ -1,6 +1,6 @@
 import { LightspeedApiError } from "@lightspeed-ai/sdk";
 import { WorkspaceTransferError } from "@lightspeed-ai/platform-shared";
-import { UniverseHandleCacheConflict } from "./universe-handles.js";
+import { isUniverseHandleViolation, universeHandleTakenMessage } from "./universe-handles.js";
 import { RuntimeUnconfigured, GateRefusal } from "./runtime-client.js";
 import type { Context } from "hono";
 import { HTTPException } from "hono/http-exception";
@@ -43,13 +43,13 @@ export async function withApiErrors(
     // Preserve the framework status and let the app choose its UI/problem shape.
     if (error instanceof HTTPException) throw error;
     if (error instanceof WorkspaceTransferError) return c.json({ error: error.message }, error.status);
-    if (error instanceof UniverseHandleCacheConflict) return c.json({ error: error.message }, 409);
     if (error instanceof RuntimeUnconfigured) {
       return c.json({ error: error.message }, 501);
     }
     if (error instanceof GateRefusal) {
       return c.json({ error: error.status === 404 ? "not found" : error.message }, error.status);
     }
+    if (isUniverseHandleViolation(error)) return c.json({ error: universeHandleTakenMessage() }, 409);
     const code = (error as { cause?: { code?: string } } | null)?.cause?.code;
     if (code === "23505") return c.json({ error: "record already exists" }, 409);
     if (error instanceof LightspeedApiError) {

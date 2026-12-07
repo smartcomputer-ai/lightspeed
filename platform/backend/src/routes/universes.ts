@@ -10,7 +10,7 @@ import { organizationForPrincipal, listOrganizationsForPrincipal, declaredPrinci
 import { auditAsSubject } from "../identity-audit.js";
 import { effectiveUniverseQuota, platformSettings, registrationKeysAdminOnly } from "../platform-settings.js";
 import { deploymentClient, GateRefusal, type UniverseCaller } from "../runtime-client.js";
-import { requireAvailableCachedHandle } from "../universe-handles.js";
+import { requireAvailableCachedHandle, UniverseHandleCacheConflict } from "../universe-handles.js";
 import { parseBody, withApiErrors } from "../http.js";
 import { PEOPLE_LOOKUP_LIMIT, universePeople } from "../universe-people.js";
 
@@ -202,6 +202,25 @@ export async function createManagedUniverse(ctx: AppContext, auth: AuthContext, 
     await auditAsSubject(tx, auth, { action: "universe.create", targetId: runtimeId, universeId: universe!.id, details: { organizationId } });
     return universe!;
   });
+  try {
+    return await finishManagedUniverse(ctx, auth, organizationId, row, runtimeId, client);
+  } catch (error) {
+    if (!(error instanceof RuntimeCreationRefused)) throw error;
+    // The runtime created nothing, so the reservation would only hold the
+    // handle and a quota slot: release it so a retry can choose again.
+    await ctx.db.delete(schema.universes).where(and(eq(schema.universes.id, row.id), eq(schema.universes.status, "provisioning")));
+    const refusal = error.cause;
+    if (refusal.kind === "conflict" && /handle/i.test(refusal.message)) throw new UniverseHandleCacheConflict(row.handle);
+    throw refusal;
+  }
+}
+
+/** The runtime refused to create the universe; nothing exists there. */
+class RuntimeCreationRefused extends Error {
+  constructor(override readonly cause: LightspeedApiError) { super(cause.message); }
+}
+
+async function finishManagedUniverse(ctx: AppContext, auth: AuthContext, organizationId: string, row: UniverseRow, runtimeId: string, client: ReturnType<typeof deploymentClient>) {
   return ctx.db.transaction(async tx => {
     const [organization] = await tx.select().from(schema.organization).where(eq(schema.organization.id, organizationId)).for("update");
     if (!organization) throw new GateRefusal(404, "organization not found");
@@ -216,7 +235,8 @@ export async function createManagedUniverse(ctx: AppContext, auth: AuthContext, 
       const protection = organization.requireProtected || reservation.runtimeConfiguration.protected === true;
       const expiresAtMs = protection ? null : typeof reservation.runtimeConfiguration.expiresAtMs === "number" ? reservation.runtimeConfiguration.expiresAtMs : null;
       const options = { headers: { "x-lightspeed-actor": auth.actorId }, signal: AbortSignal.timeout(30000) };
-      const created = await client.call("deployment/universes/create", { universeId: runtimeId, handle: reservation.handle, metadata: reservation.runtimeConfiguration.metadata as Record<string, string> | undefined, protected: protection, expiresAtMs }, options);
+      const created = await client.call("deployment/universes/create", { universeId: runtimeId, handle: reservation.handle, metadata: reservation.runtimeConfiguration.metadata as Record<string, string> | undefined, protected: protection, expiresAtMs }, options)
+        .catch(error => { throw error instanceof LightspeedApiError && (error.kind === "conflict" || error.kind === "invalidRequest") ? new RuntimeCreationRefused(error) : error; });
       const configured = await client.call("deployment/universes/configuration/put", { universe: runtimeId, displayName: reservation.name, ...(organization.requireProtected ? { protected: true } : {}) }, options);
       await tx.update(schema.universes).set({ status: "active", handle: created.universe.handle, runtimeConfiguration: { ...configured.universe } }).where(eq(schema.universes.id, row.id));
     }
