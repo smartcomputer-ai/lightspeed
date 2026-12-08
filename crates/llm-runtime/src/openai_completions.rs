@@ -621,15 +621,16 @@ async fn materialize_messages_tracked(
             ContextEntryKind::ToolCall { .. } => {
                 require_completions_provider_kind(entry)?;
                 let raw = read_json(blobs, &entry.content.content_ref).await?;
-                let tool_call: oai_c::CompletionToolCall =
-                    serde_json::from_value(raw).map_err(|error| {
-                        LlmAdapterError::InvalidProviderRequest {
-                            message: format!(
-                                "Chat Completions tool-call entry {} is invalid: {error}",
-                                entry.entry_id
-                            ),
-                        }
+                let mut tool_call: oai_c::CompletionToolCall = serde_json::from_value(raw)
+                    .map_err(|error| LlmAdapterError::InvalidProviderRequest {
+                        message: format!(
+                            "Chat Completions tool-call entry {} is invalid: {error}",
+                            entry.entry_id
+                        ),
                     })?;
+                if let Some(function) = tool_call.function.as_mut() {
+                    crate::tool_arguments::replayable(&mut function.arguments);
+                }
                 let can_fold = messages
                     .last()
                     .is_some_and(|message: &oai_c::CompletionMessage| message.role == "assistant")
@@ -1537,10 +1538,13 @@ async fn tool_call_context(
             message: format!("invalid Chat Completions tool name {name:?}: {error}"),
         }
     })?;
-    let raw_arguments = function.arguments.as_deref().unwrap_or("{}");
-    let arguments =
-        serde_json::from_str(raw_arguments).unwrap_or_else(|_| json!({ "__raw": raw_arguments }));
-    let arguments_ref = put_json(blobs, &arguments).await?;
+    let raw_arguments = crate::tool_arguments::observed(function.arguments.as_deref());
+    let arguments_ref = match serde_json::from_str::<Value>(raw_arguments) {
+        Ok(arguments) => put_json(blobs, &arguments).await?,
+        // Kept as the model sent them: the runtime refuses the call before any
+        // tool runs and quotes them back, so the model can correct itself.
+        Err(_) => crate::blob_io::put_bytes(blobs, raw_arguments.as_bytes().to_vec()).await?,
+    };
     let native_call_ref = put_json(blobs, &raw_call).await?;
     Ok((
         ContextEntryInput {
@@ -2615,10 +2619,11 @@ mod tests {
             "tool-call arguments must remain CAS-backed instead of being copied into preview",
         );
         assert_eq!(result.facts.tool_calls.len(), 1);
-        let arguments = read_json(&blobs, &result.facts.tool_calls[0].arguments_ref)
+        // Kept as sent: the runtime refuses the call and quotes them back.
+        let arguments = read_text(&blobs, &result.facts.tool_calls[0].arguments_ref)
             .await
             .expect("arguments");
-        assert_eq!(arguments, json!({ "__raw": "not-json" }));
+        assert_eq!(arguments, "not-json");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2737,6 +2742,125 @@ mod tests {
         )
         .expect("DeepSeek JSON");
         assert_eq!(deepseek_replay[0]["content"], "");
+    }
+
+    // Self-hosted models can emit tool-call arguments that are not a JSON object:
+    // Qwen behind a vLLM XML tool parser produced the first case below in
+    // production. Strict Chat Completions servers (vLLM, CoreWeave, Together) then
+    // refuse every later request that replays the call, typically with
+    // "Expecting value: line 1 column 46 (char 45)" or "must be a valid JSON object
+    // string", so the run fails and so does every later run of the session.
+    #[tokio::test(flavor = "current_thread")]
+    async fn replayed_tool_call_arguments_are_always_json_object_strings() {
+        for arguments in [
+            Some(json!(r#"{"jql\n</parameter": "", "key\n</parameter": "#)),
+            Some(json!("")),
+            Some(json!("[]")),
+            Some(json!("not-json")),
+            None,
+        ] {
+            let blobs = InMemoryBlobStore::new();
+            let mut function = json!({ "name": "mcp_jira__jira_search" });
+            if let Some(arguments) = &arguments {
+                function["arguments"] = arguments.clone();
+            }
+            let raw = json!({
+                "id": "chatcmpl_malformed",
+                "choices": [{
+                    "index": 0,
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [{
+                            "id": "chatcmpl-tool-ad1f8d095b3740d3",
+                            "type": "function",
+                            "function": function
+                        }]
+                    }
+                }]
+            });
+            let response = ApiResponse {
+                parsed: serde_json::from_value(raw.clone()).expect("response"),
+                raw_json: raw,
+                status: 200,
+                headers: HeaderSnapshot::default(),
+            };
+            let result =
+                result_from_response(&blobs, &generation_request(request(Vec::new())), &response)
+                    .await
+                    .expect("a malformed call is still an observed call");
+            assert_eq!(result.facts.tool_calls.len(), 1, "arguments {arguments:?}");
+
+            let mut entries: Vec<ContextEntry> = result
+                .context_entries
+                .into_iter()
+                .enumerate()
+                .map(|(index, input)| ContextEntry {
+                    entry_id: ContextEntryId::new(index as u64 + 1),
+                    key: None,
+                    source: ContextEntrySource::AssistantOutput {
+                        run_id: result.run_id,
+                        turn_id: result.turn_id,
+                    },
+                    kind: input.kind,
+                    content: input.content,
+                    preview: input.preview,
+                    origin: input.origin,
+                    provenance_ref: input.provenance_ref,
+                    token_estimate: input.token_estimate,
+                    supersedes: None,
+                })
+                .collect();
+            let next_id = entries.len() as u64 + 1;
+            entries.push(ContextEntry {
+                entry_id: ContextEntryId::new(next_id),
+                key: None,
+                kind: ContextEntryKind::ToolResult {
+                    call_id: ToolCallId::try_new("chatcmpl-tool-ad1f8d095b3740d3").unwrap(),
+                    is_error: true,
+                },
+                source: ContextEntrySource::Tool {
+                    run_id: result.run_id,
+                    turn_id: result.turn_id,
+                    batch_id: Some(harness::ToolBatchId::new(1)),
+                },
+                content: harness::ContentRef::text(
+                    blobs
+                        .insert_text("2 validation errors for call[search]")
+                        .await,
+                ),
+                preview: None,
+                origin: None,
+                provenance_ref: None,
+                token_estimate: None,
+                supersedes: None,
+            });
+
+            let replay = serde_json::to_value(
+                materialize_create_request(&blobs, &request(entries))
+                    .await
+                    .expect("replay"),
+            )
+            .expect("json");
+            let replayed: Vec<&Value> = replay["messages"]
+                .as_array()
+                .expect("messages")
+                .iter()
+                .filter_map(|message| message["tool_calls"].as_array())
+                .flatten()
+                .collect();
+            assert_eq!(replayed.len(), 1, "arguments {arguments:?}");
+            let sent = &replayed[0]["function"]["arguments"];
+            let parsed = sent
+                .as_str()
+                .and_then(|text| serde_json::from_str::<Value>(text).ok());
+            assert!(
+                parsed.as_ref().is_some_and(Value::is_object),
+                "model emitted arguments {arguments:?}; the next request replays {sent}, \
+                 which strict Chat Completions servers reject"
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
