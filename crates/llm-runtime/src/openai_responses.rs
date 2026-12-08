@@ -731,9 +731,21 @@ async fn materialize_input_item(
             && item.content.provider_kind.as_deref()
                 == Some(OPENAI_RESPONSES_MESSAGE_PROVIDER_KIND))
     {
-        return Ok(oai::ResponseInputItem::Raw(
-            read_json(blobs, &item.content.content_ref).await?,
-        ));
+        let mut raw = read_json(blobs, &item.content.content_ref).await?;
+        if raw.get("type").and_then(Value::as_str) == Some("function_call")
+            && let Some(call) = raw.as_object_mut()
+        {
+            let mut arguments = call
+                .get("arguments")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            crate::tool_arguments::replayable(&mut arguments);
+            call.insert(
+                "arguments".to_owned(),
+                Value::String(arguments.unwrap_or_default()),
+            );
+        }
+        return Ok(oai::ResponseInputItem::Raw(raw));
     }
 
     match &item.kind {
@@ -1624,7 +1636,7 @@ async fn function_call_context(
         item,
         raw_item,
         index,
-        item.arguments.as_deref().unwrap_or("{}"),
+        crate::tool_arguments::observed(item.arguments.as_deref()),
         PROVIDER_KIND_FUNCTION_CALL,
     )
     .await
@@ -3742,6 +3754,80 @@ mod tests {
         let input = serde_json::to_value(input).expect("input JSON");
         assert_eq!(input[0]["role"], "assistant");
         assert_eq!(input[0]["content"], "OpenAI has citations.");
+    }
+
+    // Compatible Responses servers render history through the same chat templates
+    // as Chat Completions ones, and refuse a replayed call whose arguments are not
+    // one JSON object. Valid arguments replay exactly; the stored call keeps the
+    // model's text either way.
+    #[tokio::test(flavor = "current_thread")]
+    async fn function_call_arguments_replay_only_as_json_objects() {
+        for (arguments, stored, replayed) in [
+            (
+                json!(r#"{"jql\n</parameter": "", "key\n</parameter": "#),
+                r#"{"jql\n</parameter": "", "key\n</parameter": "#,
+                "{}",
+            ),
+            (json!(""), "{}", "{}"),
+            (json!("[]"), "[]", "{}"),
+            (
+                json!("{ \"path\": \"/\" }"),
+                "{ \"path\": \"/\" }",
+                "{ \"path\": \"/\" }",
+            ),
+        ] {
+            let blobs = InMemoryBlobStore::new();
+            let raw_item = json!({
+                "id": "fc_1",
+                "type": "function_call",
+                "call_id": "call_1",
+                "name": "lookup",
+                "arguments": arguments,
+                "status": "completed"
+            });
+            let raw_json = json!({
+                "id": "resp_1",
+                "status": "completed",
+                "output": [raw_item.clone()]
+            });
+            let response = ApiResponse {
+                parsed: serde_json::from_value(raw_json.clone()).expect("response"),
+                raw_json,
+                status: 200,
+                headers: HeaderSnapshot::default(),
+            };
+            let request = LlmGenerationRequest {
+                session_id: SessionId::new("session-a"),
+                run_id: RunId::new(1),
+                turn_id: TurnId::new(1),
+                request: intent_request(Vec::new()),
+            };
+            let result = result_from_response(&blobs, &request, &response)
+                .await
+                .expect("a malformed call is still an observed call");
+            assert_eq!(
+                read_text(&blobs, &result.facts.tool_calls[0].arguments_ref)
+                    .await
+                    .expect("arguments"),
+                stored
+            );
+
+            let retained = result
+                .context_entries
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| retained_context_entry(index, entry))
+                .collect::<Vec<_>>();
+            let input = serde_json::to_value(
+                materialize_input_items(&blobs, &retained)
+                    .await
+                    .expect("replay"),
+            )
+            .expect("input JSON");
+            let mut expected = raw_item;
+            expected["arguments"] = json!(replayed);
+            assert_eq!(input, json!([expected]), "arguments {arguments}");
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

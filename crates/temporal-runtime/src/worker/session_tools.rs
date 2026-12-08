@@ -616,6 +616,24 @@ impl SessionTools {
     /// A call's arguments, or its failed result when they do not parse. The model
     /// wrote them, so that is this call's failure and must not touch its siblings.
     /// Only a store that cannot read them is an error.
+    /// A failed result for a call whose arguments are not one JSON object, which
+    /// no tool may run with. Arguments that cannot be read are left to the
+    /// call's own route, which fails only that call.
+    async fn refuse_malformed_arguments(
+        &self,
+        call: &harness::ToolInvocationRequest,
+    ) -> Result<Option<ToolInvocationResult>, CoreAgentIoError> {
+        let Ok(bytes) = self.blobs.read_bytes(&call.arguments_ref).await else {
+            return Ok(None);
+        };
+        match tools::arguments::malformed_arguments_message(&bytes) {
+            Some(message) => failed_result(self.blobs.as_ref(), call.call_id.clone(), message)
+                .await
+                .map(Some),
+            None => Ok(None),
+        }
+    }
+
     async fn read_tool_args<T>(
         &self,
         call: &harness::ToolInvocationRequest,
@@ -1785,6 +1803,10 @@ impl CoreAgentTools for SessionTools {
         let promise_ids = PromiseIdAllocator::new(request.promise_id_base);
         let mut successful_workflow_siblings = BTreeMap::new();
         for call in calls {
+            if let Some(failed) = self.refuse_malformed_arguments(call).await? {
+                results.push(failed);
+                continue;
+            }
             results.push(if call.workflow_tool.is_some() {
                 self.invoke_supplied_workflow_tool_call(
                     &request,
@@ -1805,6 +1827,10 @@ impl CoreAgentTools for SessionTools {
         let Some(call) = await_calls.first() else {
             return Ok(completed(results));
         };
+        if let Some(failed) = self.refuse_malformed_arguments(call).await? {
+            results.push(failed);
+            return Ok(completed(results));
+        }
         // The siblings above have finished, so an error from here on must not take
         // their results with it.
         Ok(match self.prepare_await(call).await {
@@ -6139,6 +6165,50 @@ mod tests {
                 .await
                 .contains("read tool arguments")
         );
+    }
+
+    // Calls that commit together are checked one by one: a call whose arguments
+    // are not one JSON object fails with what the model sent, and its sibling runs.
+    #[tokio::test(flavor = "current_thread")]
+    async fn batch_calls_whose_arguments_are_not_an_object_fail_alone() {
+        let blobs = Arc::new(InMemoryBlobStore::new());
+        let sessions = InMemorySessionStore::new();
+        let (session_id, binding) = workflow_tool_session(blobs.as_ref(), &sessions).await;
+        let tools = SessionTools::new(blobs.clone(), Arc::new(TestCatalog::default()));
+        let valid = blobs
+            .put_bytes(br#"{"status":"complete"}"#.to_vec())
+            .await
+            .unwrap();
+        let cut_off = blobs.put_bytes(br#"{"status":"#.to_vec()).await.unwrap();
+        let array = blobs.put_bytes(b"[]".to_vec()).await.unwrap();
+
+        let results = tools
+            .invoke_batch(batch_request_of(
+                session_id,
+                vec![
+                    workflow_call("call_cut_off", &binding, cut_off),
+                    workflow_call("call_report", &binding, valid),
+                    await_call("call_wait", array),
+                ],
+            ))
+            .await
+            .expect("dispatch")
+            .completed_result()
+            .expect("nothing to wait for")
+            .results;
+
+        assert_eq!(results[0].call_id.as_str(), "call_cut_off");
+        let text = failure_text(blobs.as_ref(), &results[0]).await;
+        assert!(text.contains("not valid JSON"), "{text}");
+        assert!(text.contains(r#"Arguments received: {"status":"#), "{text}");
+        assert_eq!(results[1].status, ToolCallStatus::Succeeded);
+        assert_eq!(
+            results[1].effects[0].kind,
+            harness::WORKFLOW_TOOL_INVOKE_EFFECT_KIND
+        );
+        assert_eq!(results[2].call_id.as_str(), "call_wait");
+        let text = failure_text(blobs.as_ref(), &results[2]).await;
+        assert!(text.contains("these are a JSON array"), "{text}");
     }
 
     #[tokio::test(flavor = "current_thread")]

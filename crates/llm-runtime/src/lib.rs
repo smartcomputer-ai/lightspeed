@@ -51,4 +51,5 @@ pub use secrets::{
     SECRET_NAMESPACE_MCP_SERVER, SECRET_NAMESPACE_MCP_SERVER_HEADER, SecretRef, SecretResolveError,
     SecretResolver, StaticSecretResolver, UnconfiguredSecretResolver,
 };
+mod tool_arguments;
 mod tool_catalog;

@@ -322,6 +322,19 @@ pub(super) async fn invoke_call(
     request: crate::worker::ToolInvokeCallActivityRequest,
 ) -> Result<ToolInvokeCallActivityResult, ActivityError> {
     let request = request.request;
+    // Before routing, so no tool, server or approval sees a call whose
+    // arguments are not one JSON object. Arguments that cannot be read are
+    // left to the route, which reports that as the call's own failure.
+    let arguments = deps.blobs.read_bytes(&request.call.arguments_ref).await;
+    if let Some(message) = arguments
+        .ok()
+        .and_then(|arguments| ::tools::arguments::malformed_arguments_message(&arguments))
+    {
+        return super::common::failed_tool_call_result(deps.blobs.as_ref(), &request, message)
+            .await
+            .map(|result| ToolInvokeCallActivityResult::Completed { result })
+            .map_err(activity_error);
+    }
     if request.call.remote_mcp.is_some() {
         return Ok(match invoke_runtime_mcp_call(deps, &request).await? {
             RuntimeMcpCallOutcome::Completed(result) => {
@@ -1228,6 +1241,64 @@ mod tests {
                 );
             }
         }
+    }
+
+    // A model can send arguments that are not one JSON object; Qwen behind vLLM
+    // sent the first ones below. No tool, MCP server or approval may see such a
+    // call: it fails with what the model sent, so the model can correct itself.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_call_whose_arguments_are_not_an_object_fails_before_routing() {
+        const MALFORMED: &[u8] = br#"{"jql\n</parameter": "", "key\n</parameter": "#;
+        let blobs: Arc<dyn BlobStore> = Arc::new(InMemoryBlobStore::new());
+        let (deps, tools) = deps(
+            RuntimeScript::Complete,
+            blobs.clone(),
+            Some(runtime_mcp_executor()),
+        );
+        for (arguments, problem) in [
+            (
+                MALFORMED,
+                "these are not valid JSON (EOF while parsing a value",
+            ),
+            (&b"[]"[..], "these are a JSON array"),
+        ] {
+            let arguments_ref = blobs
+                .put_bytes(arguments.to_vec())
+                .await
+                .expect("arguments");
+            // An MCP call that would otherwise ask for approval, and an ordinary one.
+            let mut mcp = mcp_call(blobs.as_ref(), "call_mcp", None).await;
+            mcp.arguments_ref = arguments_ref.clone();
+            let mut ordinary = runtime_call("call_tool", "tool_a");
+            ordinary.arguments_ref = arguments_ref;
+            for call in [mcp, ordinary] {
+                let request = batch(vec![call])
+                    .request
+                    .call_request(
+                        0,
+                        ToolExecutionSpec::new(ToolExecutionClass::RemoteInteractive, false),
+                    )
+                    .expect("single call");
+                let outcome = invoke_call(
+                    &deps,
+                    crate::worker::ToolInvokeCallActivityRequest { request },
+                )
+                .await
+                .expect("call activity");
+                let ToolInvokeCallActivityResult::Completed { result } = outcome else {
+                    panic!("expected a failed result, got {outcome:?}");
+                };
+                assert_eq!(result.status, ToolCallStatus::Failed);
+                let text = error_text(blobs.as_ref(), &result).await;
+                assert!(text.contains(problem), "{text}");
+                assert!(text.contains("the tool was not called"), "{text}");
+                assert!(
+                    text.contains(&*String::from_utf8_lossy(arguments)),
+                    "{text}"
+                );
+            }
+        }
+        assert!(received_call_ids(&tools).is_empty());
     }
 
     async fn invoke_runtime_call(

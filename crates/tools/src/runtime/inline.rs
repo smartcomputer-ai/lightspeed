@@ -296,16 +296,12 @@ impl InlineToolRuntime {
         call: &ToolInvocationRequest,
     ) -> ToolResult<Value> {
         let bytes = ctx.blobs().read_bytes(&call.arguments_ref).await?;
-        serde_json::from_slice(&bytes).map_err(|error| ToolError::InvalidRequest {
-            message: format!("invalid JSON tool arguments: {error}"),
-        })
+        object_arguments(&bytes)
     }
 
     async fn read_arguments_from_blobs(&self, call: &ToolInvocationRequest) -> ToolResult<Value> {
         let bytes = self.blobs.read_bytes(&call.arguments_ref).await?;
-        serde_json::from_slice(&bytes).map_err(|error| ToolError::InvalidRequest {
-            message: format!("invalid JSON tool arguments: {error}"),
-        })
+        object_arguments(&bytes)
     }
 
     async fn succeeded_result(
@@ -539,6 +535,17 @@ impl ToolRuntime for InlineToolRuntime {
             .await?;
         output.effects.extend(ctx.drain_tool_effects());
         Ok(output)
+    }
+}
+
+/// A call's arguments, refused before any tool sees them unless they are one
+/// JSON object.
+fn object_arguments(bytes: &[u8]) -> ToolResult<Value> {
+    match serde_json::from_slice(bytes) {
+        Ok(arguments @ Value::Object(_)) => Ok(arguments),
+        _ => Err(ToolError::InvalidRequest {
+            message: crate::arguments::malformed_arguments_message(bytes).unwrap_or_default(),
+        }),
     }
 }
 

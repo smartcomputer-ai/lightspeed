@@ -141,6 +141,15 @@ impl OpenAiCompletionsApi for QwenLiveClient {
 }
 
 fn adapter(blobs: Arc<InMemoryBlobStore>) -> OpenAiCompletionsLlmAdapter {
+    adapter_via(blobs, None)
+}
+
+/// `openrouter_upstream` pins this test's OpenRouter route, overriding
+/// `OPENROUTER_QWEN_PROVIDER`; a direct `QWEN_LIVE_BASE_URL` endpoint ignores it.
+fn adapter_via(
+    blobs: Arc<InMemoryBlobStore>,
+    openrouter_upstream: Option<&str>,
+) -> OpenAiCompletionsLlmAdapter {
     let (providers, upstream) = match env_or_dotenv_var("QWEN_LIVE_BASE_URL") {
         Ok(base_url) => (
             custom_model_provider(
@@ -153,8 +162,10 @@ fn adapter(blobs: Arc<InMemoryBlobStore>) -> OpenAiCompletionsLlmAdapter {
         Err(_) => {
             let key = env_or_dotenv_var("OPENROUTER_API_KEY")
                 .expect("set OPENROUTER_API_KEY in env or root .env");
-            let upstream = env_or_dotenv_var("OPENROUTER_QWEN_PROVIDER")
-                .unwrap_or_else(|_| "parasail/bf16".into());
+            let upstream = openrouter_upstream.map(str::to_owned).unwrap_or_else(|| {
+                env_or_dotenv_var("OPENROUTER_QWEN_PROVIDER")
+                    .unwrap_or_else(|_| "parasail/bf16".into())
+            });
             (
                 custom_model_provider(PROVIDER_ID, "https://openrouter.ai/api/v1", Some(key)),
                 Some(upstream),
@@ -298,7 +309,18 @@ async fn tool_call(
     name: &str,
     args: Value,
 ) -> ContextEntry {
-    let raw = json!({"id": call_id, "type": "function", "function": {"name": name, "arguments": args.to_string()}});
+    raw_tool_call(blobs, id, call_id, name, &args.to_string()).await
+}
+
+/// A call whose arguments are stored exactly as the model emitted them.
+async fn raw_tool_call(
+    blobs: &InMemoryBlobStore,
+    id: u64,
+    call_id: &str,
+    name: &str,
+    arguments: &str,
+) -> ContextEntry {
+    let raw = json!({"id": call_id, "type": "function", "function": {"name": name, "arguments": arguments}});
     let mut call = entry(
         id,
         ContextEntryKind::ToolCall {
@@ -523,4 +545,61 @@ async fn first_turn_after_compaction_with_surviving_catalog() {
         &["MARBLE-73", "violet-cedar"],
     )
     .await;
+}
+
+// Production failure: Qwen 3.6 behind LiteLLM and vLLM emitted these arguments
+// for an MCP call, and the next request of the run was rejected with "Expecting
+// value: line 1 column 46 (char 45)". Not every upstream validates replayed
+// arguments, so on OpenRouter this pins Qwen 3.6 to CoreWeave, which does, as
+// Together does for Qwen 3.5. A direct `QWEN_LIVE_BASE_URL` endpoint uses
+// `QWEN_LIVE_MODEL`, which reproduces the production LiteLLM route.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires a live Qwen endpoint (OpenRouter calls cost money)"]
+async fn run_continues_after_a_call_with_malformed_arguments() {
+    const MALFORMED: &str = r#"{"jql\n</parameter": "", "key\n</parameter": "#;
+    let blobs = Arc::new(InMemoryBlobStore::new());
+    let entries = vec![
+        user_input(
+            &blobs,
+            1,
+            1,
+            "Look up the temperature in Zurich, then report it.",
+        )
+        .await,
+        raw_tool_call(&blobs, 2, "call_malformed", "lookup_temperature", MALFORMED).await,
+        tool_result(
+            &blobs,
+            3,
+            "call_malformed",
+            "Error: the arguments were not valid JSON. Call the tool again.",
+        )
+        .await,
+        tool_call(
+            &blobs,
+            4,
+            "call_zurich",
+            "lookup_temperature",
+            json!({"city":"Zurich"}),
+        )
+        .await,
+        tool_result(&blobs, 5, "call_zurich", "Zurich: 14.3 degrees Celsius").await,
+    ];
+    let mut request = qwen_request(entries, 1);
+    if env_or_dotenv_var("QWEN_LIVE_BASE_URL").is_err() {
+        request.request.model.model = "qwen/qwen3.6-35b-a3b".into();
+    }
+    request.turn_id = TurnId::new(3);
+    request.request.tools = vec![super::weather_tool(&blobs).await];
+    let execution = adapter_via(blobs.clone(), Some("coreweave/fp8"))
+        .generate(request)
+        .await
+        .unwrap_or_else(|error| panic!("Qwen generation: {error}"));
+    assert_eq!(
+        execution.result.status,
+        LlmGenerationStatus::Succeeded,
+        "the provider refused the replayed history: {:?}",
+        execution.result
+    );
+    let answer = assistant_text(&blobs, &execution).await;
+    assert!(answer.contains("14.3"), "expected 14.3 in {answer:?}");
 }
