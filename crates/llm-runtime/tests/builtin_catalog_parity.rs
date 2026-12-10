@@ -92,7 +92,7 @@ async fn fixture(api: ProviderApiKind, case: &str, code_mode: bool) -> Value {
         model: if api == ProviderApiKind::AnthropicMessages {
             "claude-opus-4-8"
         } else {
-            "gpt-5.1"
+            "gpt-6.1-terra"
         }
         .into(),
         api_kind: api.clone(),
@@ -129,6 +129,7 @@ async fn fixture(api: ProviderApiKind, case: &str, code_mode: bool) -> Value {
         processing_tier: None,
         compaction: None,
         params: None,
+        input_types: None,
     };
     match api {
         ProviderApiKind::OpenAiResponses => serde_json::to_value(

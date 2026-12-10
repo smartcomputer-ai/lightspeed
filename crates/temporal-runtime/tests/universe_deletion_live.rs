@@ -1,7 +1,7 @@
 //! Real PostgreSQL, object-store and Temporal teardown, including restartable steps.
 use api::{AgentApiErrorKind, AgentApiService, DeploymentApiService, UniverseDeletionState};
 use bots::{BotStore, BotTriggerStore};
-use credentials::{CredentialGrantStore, SecretStore};
+use credentials::{CredentialStore, SecretStore};
 use environments::EnvironmentStore;
 use futures_util::TryStreamExt;
 use harness::{
@@ -56,6 +56,7 @@ async fn create(
         caller(),
         GatewayDeploymentApi::new(runtime.clone()).create_universe(
             api::DeploymentUniverseCreateParams {
+                vaults: Vec::new(),
                 universe_id: id.to_string(),
                 handle,
                 metadata: Default::default(),
@@ -299,7 +300,7 @@ async fn deletion_fences_then_resumes_every_step_and_removes_all_resource_kinds(
             model: Some(api::ModelConfig {
                 provider_id: "openai".into(),
                 api_kind: "openai:responses".into(),
-                model: "gpt-5".into(),
+                model: "gpt-6.2-sol".into(),
             }),
             expected_revision: None,
         })
@@ -313,11 +314,11 @@ async fn deletion_fences_then_resumes_every_step_and_removes_all_resource_kinds(
         })
         .await?;
     store
-        .create_grant(credentials::CreateCredentialGrantRecord {
-            grant_id: credentials::CredentialGrantId::new("authgrant_deletion"),
+        .create_credential(credentials::CreateCredentialRecord {
+            credential_id: credentials::CredentialId::new("cred_deletion"),
             provider_id: "static".into(),
             provider_kind: credentials::CredentialProviderKind::StaticToken,
-            exposure: credentials::CredentialGrantExposure::Brokered,
+            exposure: credentials::CredentialExposure::Brokered,
             created_by: api::Attribution::Local,
             display_name: None,
             subject_hint: None,
@@ -327,7 +328,7 @@ async fn deletion_fences_then_resumes_every_step_and_removes_all_resource_kinds(
             refresh_token_secret: None,
             oauth_client: None,
             expires_at_ms: None,
-            status: credentials::CredentialGrantStatus::Active,
+            status: credentials::CredentialStatus::Active,
             metadata: serde_json::json!({}),
             created_at_ms: 1,
         })
@@ -348,7 +349,8 @@ async fn deletion_fences_then_resumes_every_step_and_removes_all_resource_kinds(
                 defer_loading: None,
                 allow_private_network: false,
                 auth_policy: mcp::McpServerAuthPolicy::None,
-                auth_grant_id: None,
+                credential_id: None,
+                credential_vault_id: None,
                 headers: credentials::RequestHeaders::new(),
                 status: mcp::McpServerStatus::Active,
                 now_ms: 1,
@@ -447,6 +449,7 @@ async fn deletion_fences_then_resumes_every_step_and_removes_all_resource_kinds(
             caller(),
             GatewayDeploymentApi::new(runtime.clone()).create_universe(
                 api::DeploymentUniverseCreateParams {
+                    vaults: Vec::new(),
                     universe_id: id.to_string(),
                     handle: None,
                     metadata: Default::default(),
@@ -535,6 +538,7 @@ async fn deletion_fences_then_resumes_every_step_and_removes_all_resource_kinds(
             caller(),
             GatewayDeploymentApi::new(runtime.clone()).create_universe(
                 api::DeploymentUniverseCreateParams {
+                    vaults: Vec::new(),
                     universe_id: id.to_string(),
                     handle: None,
                     metadata: Default::default(),

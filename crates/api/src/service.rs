@@ -136,6 +136,13 @@ pub trait AgentApiService: Send + Sync {
         Err(AgentApiError::internal("session sharing is unavailable"))
     }
 
+    async fn unshare_session(
+        &self,
+        _params: SessionUnshareParams,
+    ) -> Result<SessionUnshareResponse, AgentApiError> {
+        Err(AgentApiError::internal("session sharing is unavailable"))
+    }
+
     async fn delete_session(
         &self,
         params: SessionDeleteParams,
@@ -397,11 +404,6 @@ pub trait AgentApiService: Send + Sync {
         params: McpServerPutParams,
     ) -> Result<McpServerPutResponse, AgentApiError>;
 
-    async fn discover_mcp_server_auth(
-        &self,
-        params: McpServerAuthDiscoverParams,
-    ) -> Result<McpServerAuthDiscoverResponse, AgentApiError>;
-
     async fn discover_mcp_server_tools(
         &self,
         params: McpServerToolsDiscoverParams,
@@ -422,100 +424,16 @@ pub trait AgentApiService: Send + Sync {
         params: McpServerDeleteParams,
     ) -> Result<McpServerDeleteResponse, AgentApiError>;
 
-    async fn import_credential_grant(
+    async fn list_universe_vaults(
         &self,
-        params: CredentialGrantImportParams,
-    ) -> Result<CredentialGrantImportResponse, AgentApiError>;
+        params: UniverseVaultListParams,
+    ) -> Result<UniverseVaultListResponse, AgentApiError>;
 
-    async fn lease_credential_grant(
+    async fn lease_credential(
         &self,
-        params: CredentialGrantLeaseParams,
-    ) -> Result<CredentialGrantLeaseResponse, AgentApiError>;
+        params: CredentialLeaseParams,
+    ) -> Result<CredentialLeaseResponse, AgentApiError>;
 
-    async fn list_credential_grants(
-        &self,
-        params: CredentialGrantListParams,
-    ) -> Result<CredentialGrantListResponse, AgentApiError>;
-
-    async fn read_credential_grant(
-        &self,
-        params: CredentialGrantReadParams,
-    ) -> Result<CredentialGrantReadResponse, AgentApiError>;
-
-    async fn put_credential_grant(
-        &self,
-        params: CredentialGrantPutParams,
-    ) -> Result<CredentialGrantPutResponse, AgentApiError>;
-
-    async fn revoke_credential_grant(
-        &self,
-        params: CredentialGrantRevokeParams,
-    ) -> Result<CredentialGrantRevokeResponse, AgentApiError>;
-
-    async fn create_credential_client(
-        &self,
-        params: CredentialClientCreateParams,
-    ) -> Result<CredentialClientCreateResponse, AgentApiError>;
-
-    async fn list_credential_clients(
-        &self,
-        params: CredentialClientListParams,
-    ) -> Result<CredentialClientListResponse, AgentApiError>;
-
-    async fn read_credential_client(
-        &self,
-        params: CredentialClientReadParams,
-    ) -> Result<CredentialClientReadResponse, AgentApiError>;
-
-    async fn delete_credential_client(
-        &self,
-        params: CredentialClientDeleteParams,
-    ) -> Result<CredentialClientDeleteResponse, AgentApiError>;
-
-    async fn start_credential_flow(
-        &self,
-        params: CredentialFlowStartParams,
-    ) -> Result<CredentialFlowStartResponse, AgentApiError>;
-
-    async fn read_credential_flow_status(
-        &self,
-        params: CredentialFlowStatusParams,
-    ) -> Result<CredentialFlowStatusResponse, AgentApiError>;
-
-    async fn create_credential_provider(
-        &self,
-        params: CredentialProviderCreateParams,
-    ) -> Result<CredentialProviderCreateResponse, AgentApiError>;
-
-    async fn put_credential_provider(
-        &self,
-        params: CredentialProviderPutParams,
-    ) -> Result<CredentialProviderPutResponse, AgentApiError>;
-
-    async fn list_credential_providers(
-        &self,
-        params: CredentialProviderListParams,
-    ) -> Result<CredentialProviderListResponse, AgentApiError>;
-
-    async fn read_credential_provider(
-        &self,
-        params: CredentialProviderReadParams,
-    ) -> Result<CredentialProviderReadResponse, AgentApiError>;
-
-    async fn delete_credential_provider(
-        &self,
-        params: CredentialProviderDeleteParams,
-    ) -> Result<CredentialProviderDeleteResponse, AgentApiError>;
-
-    async fn list_github_installations(
-        &self,
-        params: CredentialGitHubInstallationListParams,
-    ) -> Result<CredentialGitHubInstallationListResponse, AgentApiError>;
-
-    async fn grant_github_installation(
-        &self,
-        params: CredentialGitHubInstallationGrantParams,
-    ) -> Result<CredentialGitHubInstallationGrantResponse, AgentApiError>;
     // ── Bots ────────────────────────────────────────────────────────────────
 
     async fn create_bot(&self, params: BotCreateParams)

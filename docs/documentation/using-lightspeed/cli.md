@@ -160,7 +160,7 @@ lightspeed chat --provider openai --api-kind openai:responses --model MODEL_ID
 For a compatible endpoint, also give `model provider put` its `--base-url`
 and one or more `--api-kind` values. Use `--no-auth` for a service that needs
 no primary credential. Without a key source, `model provider put` keeps the
-stored key, and creates a missing provider without one. `--clear-credential`
+stored key, and creates a missing provider without one. `--clear-secret`
 removes the stored key. See [Models and credentials](models-and-credentials.md)
 for choosing providers and configuring headers.
 
@@ -234,7 +234,7 @@ its flags. Many commands support `--json` for scripts.
 | --- | --- |
 | `session`, `chat`, `profile` | Inspect and run sessions, configure their setup, and manage reusable profiles. |
 | `workspace` | Work with persistent VFS files and snapshots. |
-| `model`, `credential`, `mcp` | Connect model providers and MCP servers, and manage credentials for external services. |
+| `model`, `credential`, `mcp` | Connect model providers and MCP servers, and manage credentials for external services. OAuth sign-in to an MCP server happens in the web app. |
 | `environment` | Provision or register compute and manage its lifecycle. |
 | `universe`, `platform`, `config` | Select and administer universes and organizations and reconcile configuration documents. |
 | `api` | Call a generated operation with `api OPERATION --params params.json`. Use dedicated commands for streams and files. |

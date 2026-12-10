@@ -36,6 +36,8 @@ import { MissingCredentialValueNotes } from "@/components/credential-value-note"
 import { referencedCredentialsNeedingValue } from "@/lib/credential-value";
 import { modelProviderNeedsKey } from "@/lib/model-provider-key";
 import { useSecretsInventory } from "@/lib/environment-credentials";
+import { Switch } from "@/components/ui/switch";
+import { removeModelProvider, saveModelProvider, type CredentialStore } from "@/lib/credential-store";
 
 export type ModelKeyProvider = "openai" | "anthropic";
 
@@ -93,7 +95,7 @@ export function compatibleProviderPreset(id: string) {
 /// the details dialog (replace mode). Replacing starts from the provider's
 /// current settings (`initial`), since saving declares the whole row again.
 export function ModelApiKeyForm({
-  universeId,
+  store,
   provider,
   replace,
   initial,
@@ -101,7 +103,7 @@ export function ModelApiKeyForm({
   onCancel,
   cancelLabel = "Back",
 }: {
-  universeId: string;
+  store: CredentialStore;
   provider: ModelKeyProvider;
   replace: boolean;
   initial?: SecretProvider;
@@ -114,8 +116,13 @@ export function ModelApiKeyForm({
   // A provider declared without its key gets its first one: nothing old is
   // replaced, and sessions using it start working.
   const setting = replace && initial !== undefined && modelProviderNeedsKey(initial);
+  const shared = store.kind === "vault";
+  // In a shared vault a provider's settings can be saved without pasting its
+  // key again, so who may use the key can change on its own.
+  const keepsKey = shared && replace && initial?.hasSecret === true;
   const [displayName, setDisplayName] = useState(initial?.displayName ?? "");
   const [key, setKey] = useState("");
+  const [bindable, setBindable] = useState(initial?.bindable ?? false);
   const [baseUrl, setBaseUrl] = useState(initialEndpoint?.baseUrl ?? "");
   const [headerRows, setHeaderRows] = useState<RequestHeaderRow[]>(() => requestHeaderRows(initialEndpoint?.headers));
   const [error, setError] = useState<string | null>(null);
@@ -129,17 +136,14 @@ export function ModelApiKeyForm({
             apiKinds: initialEndpoint?.apiKinds ?? ["openai:responses", "openai:completions"],
           }
         : undefined;
-      return api<SecretProvider>(
-        "POST",
-        `/api/ui/universes/${universeId}/integrations/model-keys`,
-        {
-          provider,
-          credential: key,
-          replace,
-          endpoint,
-          ...(displayName.trim() ? { displayName: displayName.trim() } : {}),
-        },
-      );
+      return saveModelProvider(store, {
+        provider,
+        ...(key ? { secret: key } : {}),
+        replace,
+        endpoint,
+        ...(displayName.trim() ? { displayName: displayName.trim() } : {}),
+        ...(shared ? { bindable } : {}),
+      });
     },
     onSuccess: (saved) => {
       setKey("");
@@ -150,7 +154,7 @@ export function ModelApiKeyForm({
 
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    if (!key.trim()) {
+    if (!key.trim() && !keepsKey) {
       setError("paste the API key first");
       return;
     }
@@ -160,10 +164,20 @@ export function ModelApiKeyForm({
   return (
     <form onSubmit={submit} className="grid gap-4">
       <p className="text-sm text-muted-foreground">
-        Sessions using{" "}
-        <span className="font-mono">model.providerId = {provider}</span> will
-        use this key for model discovery and inference instead of the
-        deployment-wide fallback key.
+        {shared ? (
+          <>
+            Universes that use this vault and have no provider of their own
+            with the ID <span className="font-mono">{provider}</span> use this
+            key for model discovery and inference.
+          </>
+        ) : (
+          <>
+            Sessions using{" "}
+            <span className="font-mono">model.providerId = {provider}</span> will
+            use this key for model discovery and inference, ahead of any provider
+            with this id in a vault shared with this universe.
+          </>
+        )}
         {setting
           ? " This provider has no API key yet; sessions using it fail until one is set."
           : replace && " Saving replaces the current key."}{" "}
@@ -201,7 +215,7 @@ export function ModelApiKeyForm({
             <Field>
               <FieldLabel>Extra headers</FieldLabel>
               <EndpointHeaders
-                universeId={universeId}
+                store={store}
                 rows={headerRows}
                 onChange={(rows) => {
                   setHeaderRows(rows);
@@ -225,13 +239,14 @@ export function ModelApiKeyForm({
           autoComplete="new-password"
           spellCheck={false}
           className="font-mono"
-          placeholder={copy.placeholder}
+          placeholder={keepsKey ? "Leave empty to keep the current key" : copy.placeholder}
           autoFocus
         />
         <FieldDescription>
           Create one at {copy.where}. Whitespace is preserved.
         </FieldDescription>
       </Field>
+      {shared && <EnvironmentUseSwitch checked={bindable} onChange={setBindable} />}
       {error && <p className="text-sm text-destructive">{error}</p>}
       <DialogFooter>
         <Button type="button" variant="outline" onClick={onCancel}>
@@ -242,9 +257,11 @@ export function ModelApiKeyForm({
             ? "Encrypting…"
             : setting
               ? "Set key"
-              : replace
-                ? "Replace key"
-                : "Save key"}
+              : keepsKey && !key
+                ? "Save provider"
+                : replace
+                  ? "Replace key"
+                  : "Save key"}
         </Button>
       </DialogFooter>
     </form>
@@ -254,27 +271,23 @@ export function ModelApiKeyForm({
 /// Details for a connected model API key: status, replace (or set the first
 /// key), remove. `settingKey` opens straight on the key form.
 export function ModelApiKeyDetails({
-  universeId,
+  store,
   provider,
   settingKey = false,
   onChanged,
   onRemoved,
 }: {
-  universeId: string;
+  store: CredentialStore;
   provider: SecretProvider;
   settingKey?: boolean;
   onChanged: () => void;
   onRemoved: () => void;
 }) {
-  const writable = useActionPermissions(universeId).can("configureResource");
+  const writable = useStoreWritable(store);
   const [replacing, setReplacing] = useState(settingKey);
   const needsKey = modelProviderNeedsKey(provider);
   const remove = useMutation({
-    mutationFn: () =>
-      api<SecretProvider>(
-        "DELETE",
-        `/api/ui/universes/${universeId}/secrets/providers/${encodeURIComponent(provider.credentialId)}`,
-      ),
+    mutationFn: () => removeModelProvider(store, provider.providerRowId),
     onSuccess: onRemoved,
   });
   const providerKey: ModelKeyProvider =
@@ -284,7 +297,7 @@ export function ModelApiKeyDetails({
   if (writable && replacing) {
     return (
       <ModelApiKeyForm
-        universeId={universeId}
+        store={store}
         provider={providerKey}
         replace
         initial={provider}
@@ -305,13 +318,17 @@ export function ModelApiKeyDetails({
         <span className="font-mono">
           model.providerId = {provider.providerId}
         </span>
-        . Not injected into environments.
+        {store.kind === "vault"
+          ? " in universes that use this vault and have no provider of their own with this ID."
+          : ". Not injected into environments."}
       </p>
-      {endpoint && <EndpointSummary universeId={universeId} endpoint={endpoint} />}
-      <ProviderModelList
-        universeId={universeId}
-        providerId={provider.providerId}
-      />
+      {endpoint && <EndpointSummary store={store} endpoint={endpoint} />}
+      {store.kind === "universe" && (
+        <ProviderModelList
+          universeId={store.universeId}
+          providerId={provider.providerId}
+        />
+      )}
       {remove.error && (
         <p className="text-sm text-destructive">{remove.error.message}</p>
       )}
@@ -322,18 +339,18 @@ export function ModelApiKeyDetails({
             // key to speak of.
             label={needsKey ? "Remove provider" : "Remove key"}
             title={needsKey ? "Remove this model provider?" : "Remove this API key?"}
-            description={
+            description={store.kind === "vault" ? SHARED_REMOVAL_NOTE : (
               <>
                 Sessions using{" "}
                 <span className="font-mono text-xs">{provider.providerId}</span>{" "}
-                fall back to the deployment-wide key, or fail if none is
-                configured.
+                use a provider with this id from a vault shared with this
+                universe, or fail if none has one.
               </>
-            }
+            )}
             pending={remove.isPending}
             onConfirm={() => remove.mutate()}
           />
-          <Button className="ml-auto" size="sm" onClick={() => setReplacing(true)}>{needsKey ? "Set key" : "Replace key"}</Button>
+          <Button className="ml-auto" size="sm" onClick={() => setReplacing(true)}>{needsKey ? "Set key" : store.kind === "vault" ? "Edit provider" : "Replace key"}</Button>
         </ResourceActions>
       )}
     </div>
@@ -341,13 +358,13 @@ export function ModelApiKeyDetails({
 }
 
 export function OpenAiCompatibleForm({
-  universeId,
+  store,
   replace = false,
   initial,
   onSaved,
   onCancel,
 }: {
-  universeId: string;
+  store: CredentialStore;
   replace?: boolean;
   initial?: SecretProvider;
   onSaved: (provider: SecretProvider) => void;
@@ -383,11 +400,13 @@ export function OpenAiCompatibleForm({
     initialEndpoint?.apiKinds.includes("openai:completions") ?? true,
   );
   const [error, setError] = useState<string | null>(null);
+  const shared = store.kind === "vault";
+  const [bindable, setBindable] = useState(initial?.bindable ?? false);
   // A provider that authenticates with a key keeps it when saved without one;
   // one that has no key yet is being given its first.
   const setting = replace && initial !== undefined && modelProviderNeedsKey(initial);
   const keyRequired = setting;
-  const keepsKey = replace && initial?.hasCredential === true;
+  const keepsKey = replace && initial?.hasSecret === true;
   const changeProvider = (choice: CompatibleProviderChoice) => {
     setProviderChoice(choice);
     setError(null);
@@ -414,21 +433,18 @@ export function OpenAiCompatibleForm({
         ...(transcriptions ? (["openai:audio-transcriptions"] as const) : []),
       ];
       if (!apiKinds.length) throw new Error("select at least one API kind");
-      return api<SecretProvider>(
-        "POST",
-        `/api/ui/universes/${universeId}/integrations/model-keys`,
-        {
-          provider: providerId.trim(),
-          ...(key ? { credential: key } : {}),
-          endpoint: {
-            baseUrl: baseUrl.trim(),
-            headers: checkedEndpointHeaders(headerRows),
-            apiKinds,
-          },
-          replace,
-          ...(displayName.trim() ? { displayName: displayName.trim() } : {}),
+      return saveModelProvider(store, {
+        provider: providerId.trim(),
+        ...(key ? { secret: key } : {}),
+        endpoint: {
+          baseUrl: baseUrl.trim(),
+          headers: checkedEndpointHeaders(headerRows),
+          apiKinds,
         },
-      );
+        replace,
+        ...(displayName.trim() ? { displayName: displayName.trim() } : {}),
+        ...(shared ? { bindable } : {}),
+      });
     },
     onSuccess: onSaved,
     onError: (reason) => setError(reason.message),
@@ -558,7 +574,7 @@ export function OpenAiCompatibleForm({
       <Field>
         <FieldLabel>Extra headers</FieldLabel>
         <EndpointHeaders
-          universeId={universeId}
+          store={store}
           rows={headerRows}
           onChange={(rows) => {
             setHeaderRows(rows);
@@ -566,6 +582,7 @@ export function OpenAiCompatibleForm({
           }}
         />
       </Field>
+      {shared && <EnvironmentUseSwitch checked={bindable} onChange={setBindable} />}
       {error && <p className="text-sm text-destructive">{error}</p>}
       <DialogFooter>
         <Button type="button" variant="outline" onClick={onCancel}>
@@ -583,33 +600,29 @@ export function OpenAiCompatibleForm({
 /// provider row: status, endpoint, authentication, edit, remove.
 /// `settingKey` opens straight on the form, for a provider without its key.
 export function OpenAiCompatibleDetails({
-  universeId,
+  store,
   provider,
   settingKey = false,
   onChanged,
   onRemoved,
 }: {
-  universeId: string;
+  store: CredentialStore;
   provider: SecretProvider;
   settingKey?: boolean;
   onChanged: () => void;
   onRemoved: () => void;
 }) {
-  const writable = useActionPermissions(universeId).can("configureResource");
+  const writable = useStoreWritable(store);
   const [editing, setEditing] = useState(settingKey);
   const remove = useMutation({
-    mutationFn: () =>
-      api(
-        "DELETE",
-        `/api/ui/universes/${universeId}/secrets/providers/${encodeURIComponent(provider.credentialId)}`,
-      ),
+    mutationFn: () => removeModelProvider(store, provider.providerRowId),
     onSuccess: onRemoved,
   });
   const endpoint = providerEndpoint(provider);
   if (writable && editing && endpoint)
     return (
       <OpenAiCompatibleForm
-        universeId={universeId}
+        store={store}
         replace
         initial={provider}
         onSaved={() => {
@@ -621,11 +634,13 @@ export function OpenAiCompatibleDetails({
     );
   return (
     <div className="grid gap-4">
-      {endpoint && <EndpointSummary universeId={universeId} endpoint={endpoint} />}
-      <ProviderModelList
-        universeId={universeId}
-        providerId={provider.providerId}
-      />
+      {endpoint && <EndpointSummary store={store} endpoint={endpoint} />}
+      {store.kind === "universe" && (
+        <ProviderModelList
+          universeId={store.universeId}
+          providerId={provider.providerId}
+        />
+      )}
       {remove.error && (
         <p className="text-sm text-destructive">{remove.error.message}</p>
       )}
@@ -634,7 +649,7 @@ export function OpenAiCompatibleDetails({
           <ConfirmDangerButton
             label="Remove provider"
             title="Remove this model provider?"
-            description="New calls using this provider ID will fail immediately."
+            description={store.kind === "vault" ? SHARED_REMOVAL_NOTE : "New calls using this provider ID will fail immediately."}
             pending={remove.isPending}
             onConfirm={() => remove.mutate()}
           />
@@ -853,21 +868,49 @@ function formatApiKind(apiKind: string): string {
   return apiKind;
 }
 
-function EndpointSummary({ universeId, endpoint }: { universeId: string; endpoint: ModelEndpointConfig }) {
+/// A provider's endpoint, with a note for each of its header credentials
+/// that has no value yet. A shared vault's page lists its credentials beside
+/// its providers, so the note is left to that list.
+export function EndpointSummary({ store, endpoint }: { store: CredentialStore; endpoint: ModelEndpointConfig }) {
   return (
     <>
-      <EndpointHeaderCredentialNotes universeId={universeId} endpoint={endpoint} />
+      {store.kind === "universe" && <EndpointHeaderCredentialNotes universeId={store.universeId} endpoint={endpoint} />}
       <EndpointDetails endpoint={endpoint} />
     </>
+  );
+}
+
+/// Whoever may change the store's providers: a universe's Operators, or, for
+/// a shared vault, the Platform Admin its page is open to.
+function useStoreWritable(store: CredentialStore): boolean {
+  const permissions = useActionPermissions(store.kind === "universe" ? store.universeId : undefined);
+  return store.kind === "vault" || permissions.can("configureResource");
+}
+
+const SHARED_REMOVAL_NOTE = "Universes that use this vault lose this provider. Their sessions that use it fail unless the universe has a provider of its own with this ID.";
+
+/// Shared vaults only: whether universes may hand the provider's key to
+/// their environments. Off unless the vault's admin turns it on.
+function EnvironmentUseSwitch({ checked, onChange }: { checked: boolean; onChange: (checked: boolean) => void }) {
+  return (
+    <div className="flex items-start justify-between gap-4 rounded-lg border bg-muted/15 p-3">
+      <div className="grid gap-0.5">
+        <label htmlFor="model-key-bindable" className="text-sm font-medium">May be assigned to environments</label>
+        <p className="text-xs text-muted-foreground">
+          Universes that use this vault can give the key to their environments, whose processes receive it in plain text.
+        </p>
+      </div>
+      <Switch id="model-key-bindable" checked={checked} onCheckedChange={onChange} />
+    </div>
   );
 }
 
 /// Header credentials still waiting for a value. The credential list is the
 /// one the Models page already holds.
 function EndpointHeaderCredentialNotes({ universeId, endpoint }: { universeId: string; endpoint: ModelEndpointConfig }) {
-  const ids = Object.values(endpoint.headers ?? {}).map((header) => header.type === "credential" ? header.grantId : null);
+  const ids = Object.values(endpoint.headers ?? {}).map((header) => header.type === "credential" ? header.credentialId : null);
   const secrets = useSecretsInventory(universeId, ids.some(Boolean));
-  return <MissingCredentialValueNotes universeId={universeId} grants={referencedCredentialsNeedingValue(ids, secrets.data?.grants ?? [])} />;
+  return <MissingCredentialValueNotes universeId={universeId} credentials={referencedCredentialsNeedingValue(ids, secrets.data?.credentials ?? [])} />;
 }
 
 function EndpointDetails({ endpoint }: { endpoint: ModelEndpointConfig }) {
@@ -898,22 +941,23 @@ function EndpointDetails({ endpoint }: { endpoint: ModelEndpointConfig }) {
 }
 
 /// A model endpoint's extra headers in the shared header editor, with the
-/// universe's token credentials to choose from.
+/// token credentials beside the provider to choose from: a universe's own,
+/// or the shared vault's. A provider's headers cannot name another vault.
 function EndpointHeaders({
-  universeId,
+  store,
   rows,
   onChange,
 }: {
-  universeId: string;
+  store: CredentialStore;
   rows: RequestHeaderRow[];
   onChange: (rows: RequestHeaderRow[]) => void;
 }) {
-  const credentials = useHeaderCredentials(universeId);
+  const credentials = useHeaderCredentials(store);
   return (
     <RequestHeaderEditor
       owner={MODEL_ENDPOINT_HEADER_OWNER}
       rows={rows}
-      grants={credentials.grants}
+      credentials={credentials.credentials}
       loading={credentials.loading}
       onChange={onChange}
       description="Sent with every request to this endpoint, alongside the API key."

@@ -25,7 +25,17 @@ pub fn is_credential_only_header(name: &str) -> bool {
 pub enum RequestHeader {
     /// Sent as written. Not secret: reads return the value.
     Literal { value: String },
-    /// The token of a static-token credential in this universe, resolved at
-    /// each request and sent raw, without a scheme prefix.
-    Credential { grant_id: String },
+    /// The secret of a static-token credential, resolved at each request and
+    /// sent raw, without a scheme prefix.
+    Credential {
+        credential_id: String,
+        /// The vault that holds the credential. On an MCP server header:
+        /// a shared vault's id or handle, or the universe's id for its own
+        /// vault; omit it to have the credential looked up through the
+        /// universe's vaults when the server is written. Reads return the
+        /// vault id. Not accepted on a model provider's endpoint header,
+        /// whose credential is always in the provider's own vault.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vault: Option<String>,
+    },
 }

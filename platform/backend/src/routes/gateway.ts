@@ -7,14 +7,12 @@ import {
   LightspeedClient,
   LightspeedApiError,
   type AgentProfileInput,
-  type CredentialFlowStatusResponse,
-  type CredentialGrantImportParams,
-  type CredentialGrantPutParams,
-  type CredentialGrantView,
-  type CredentialGitHubInstallationGrantParams,
-  type CredentialGitHubInstallationListParams,
-  type CredentialGrantListParams,
+  type CredentialCreateParams,
+  type CredentialPutParams,
+  type CredentialView,
+  type CredentialListParams,
   type CredentialProviderCreateParams,
+  type CredentialProviderView,
   type EnvironmentCreateParams,
   type EnvironmentExternalCreateParams,
   type EnvironmentListParams,
@@ -22,12 +20,11 @@ import {
   type EnvironmentRegistrationKeyCreateParams,
   type EnvironmentRegistrationKeyUpdateParams,
   type McpServerInput,
-  type McpServerAuthDiscoverParams,
   type McpServerToolsDiscoverParams,
-  type McpServerView,
   type ModelListParams,
   type ProfileSource,
   type SessionConfigPutParams,
+  type UniverseVaultView,
 } from "@lightspeed-ai/sdk";
 import { schema } from "@lightspeed-ai/platform-db";
 import {
@@ -122,6 +119,11 @@ export const sessionCreateSchema = z.union([
   sessionCreateFields.extend({ profile: profileSourceSchema }),
   sessionCreateFields.extend({ engine: externalSessionEngineSchema }),
 ]);
+
+/// A session's new name; null clears it, and the session shows its id.
+const sessionRenameSchema = z.strictObject({
+  displayName: z.string().trim().min(1).max(200).nullable(),
+});
 
 /// Put replaces the whole map; an empty map clears it.
 const sessionMetadataPutSchema = z.object({
@@ -219,11 +221,18 @@ const environmentCredentialBindSchema = z.object({
     .string()
     .trim()
     .regex(/^[A-Za-z_][A-Za-z0-9_]{0,127}$/, "invalid environment variable name"),
+  // `vault` names the vault holding the source: a shared vault of the
+  // universe, or absent for the runtime to look the id up when it binds.
   source: z.discriminatedUnion("type", [
-    z.object({ type: z.literal("authGrant"), grantId: z.string().trim().min(1) }),
     z.object({
-      type: z.literal("authProviderCredential"),
+      type: z.literal("credential"),
+      credentialId: z.string().trim().min(1),
+      vault: z.string().trim().min(1).optional(),
+    }),
+    z.object({
+      type: z.literal("providerKey"),
       providerId: z.string().trim().min(1),
+      vault: z.string().trim().min(1).optional(),
     }),
   ]),
 });
@@ -284,7 +293,7 @@ export function externalEnvironmentRequestId(endpoint: string): string {
 /// a plain value under a name that carries a secret.
 const requestHeaderSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("literal"), value: z.string().max(4096) }),
-  z.object({ type: z.literal("credential"), grantId: z.string().trim().min(1).max(200) }),
+  z.object({ type: z.literal("credential"), credentialId: z.string().trim().min(1).max(200) }),
 ]);
 
 export const modelEndpointSchema = z.object({
@@ -296,25 +305,37 @@ export const modelEndpointSchema = z.object({
     .refine((kinds) => new Set(kinds).size === kinds.length, "API kinds must be unique"),
 });
 
-const modelKeyPutSchema = z
-  .object({
-    provider: z.string().trim().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/),
-    credential: z.string().min(1).optional(),
-    endpoint: modelEndpointSchema.optional(),
-    displayName: z.string().trim().min(1).max(200).optional(),
-    replace: z.boolean().optional(),
-  })
+const modelKeyFields = z.object({
+  provider: z.string().trim().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/),
+  secret: z.string().min(1).optional(),
+  endpoint: modelEndpointSchema.optional(),
+  displayName: z.string().trim().min(1).max(200).optional(),
+  replace: z.boolean().optional(),
+});
+type ModelKeyFields = z.infer<typeof modelKeyFields>;
+const customNeedsEndpoint = ({ provider, endpoint }: ModelKeyFields) =>
+  provider === "openai" || provider === "anthropic" || Boolean(endpoint);
+const anthropicHasNoEndpoint = ({ provider, endpoint }: ModelKeyFields) => provider !== "anthropic" || !endpoint;
+
+export const modelKeyPutSchema = modelKeyFields
+  .refine(customNeedsEndpoint, "custom model providers require an endpoint")
+  .refine(anthropicHasNoEndpoint, "Anthropic-compatible endpoint overrides are not supported")
   .refine(
-    ({ provider, endpoint }) => provider === "openai" || provider === "anthropic" || endpoint,
-    "custom model providers require an endpoint",
-  )
+    ({ secret, endpoint }) => Boolean(secret || endpoint),
+    "a model provider requires an API key or endpoint",
+  );
+
+/// A model provider of a shared vault: the same declaration, plus whether
+/// environments may be given its key. Saving a provider again (`replace`)
+/// may leave the key out to keep the stored one, so that setting can change
+/// without the key being pasted again.
+export const vaultModelKeyPutSchema = modelKeyFields
+  .extend({ bindable: z.boolean().optional() })
+  .refine(customNeedsEndpoint, "custom model providers require an endpoint")
+  .refine(anthropicHasNoEndpoint, "Anthropic-compatible endpoint overrides are not supported")
   .refine(
-    ({ provider, endpoint }) => provider !== "anthropic" || !endpoint,
-    "Anthropic-compatible endpoint overrides are not supported",
-  )
-  .refine(
-    ({ credential, endpoint }) => Boolean(credential || endpoint),
-    "a model provider requires a credential or endpoint",
+    ({ secret, endpoint, replace }) => Boolean(secret || endpoint || replace),
+    "a model provider requires an API key or endpoint",
   );
 
 /// Secret values are accepted only on these write-only creation paths. The
@@ -323,35 +344,21 @@ const modelKeyPutSchema = z
 const providerCredentialCreateSchema = z.object({
   providerId: z.enum(["openai", "anthropic"]),
   displayName: z.string().trim().min(1).max(200).optional(),
-  credential: z.string().min(1),
+  secret: z.string().min(1),
 });
 
-const tokenGrantCreateSchema = z.object({
-  grantId: z.string().trim().min(1).optional(),
+export const tokenCredentialCreateSchema = z.object({
+  credentialId: z.string().trim().min(1).optional(),
   displayName: z.string().trim().min(1).max(200).optional(),
   subjectHint: z.string().trim().min(1).max(200).optional(),
   exposure: z.enum(["brokered", "retrievable"]).default("brokered"),
-  token: z.string().min(1),
-});
-
-/// Register an existing GitHub App by its numeric id and private key. The
-/// PEM is forwarded once to the engine, encrypted there, and never read back.
-const gitHubAppCreateSchema = z.object({
-  providerId: z.string().trim().min(1).max(128).optional(),
-  displayName: z.string().trim().min(1).max(200).optional(),
-  appId: z.string().trim().regex(/^[0-9]+$/, "GitHub App ID must be numeric"),
-  apiBaseUrl: z.string().trim().url().optional(),
-  privateKey: z.string().min(1),
-});
-
-const gitHubInstallationGrantSchema = z.object({
-  displayName: z.string().trim().min(1).max(200).optional(),
+  secret: z.string().min(1),
 });
 
 const environmentSecretCreateSchema = z.object({
-  grantId: z.string().trim().min(1).optional(),
+  credentialId: z.string().trim().min(1).optional(),
   displayName: z.string().trim().min(1).max(200).optional(),
-  value: z
+  secret: z
     .string()
     .min(1)
     .max(1_000_000)
@@ -360,29 +367,29 @@ const environmentSecretCreateSchema = z.object({
 
 export const ENVIRONMENT_SECRET_PROVIDER_ID = "environment-secret";
 
-/// A new value for an existing token credential or environment secret; both
-/// are token grants underneath, so environment-secret limits apply to either.
-const credentialReplaceSchema = z.object({
-  value: z
+/// A new secret for an existing token credential or environment secret; both
+/// are token credentials underneath, so environment-secret limits apply to either.
+export const credentialReplaceSchema = z.object({
+  secret: z
     .string()
     .min(1)
     .max(1_000_000)
-    .refine((value) => !value.includes("\0"), "credential values cannot contain NUL bytes"),
+    .refine((value) => !value.includes("\0"), "credential secrets cannot contain NUL bytes"),
   expiresAtMs: z.number().int().nonnegative().optional(),
 });
 
-/// Replacing a credential's value declares the credential again as it is,
-/// with the new token: its settings are carried over, the old token's expiry
-/// is not.
+/// Replacing a credential's secret declares the credential again as it is,
+/// with the new secret: its settings are carried over, the old secret's expiry
+/// is not. The caller names the vault, which `current` came from.
 export function credentialReplaceParams(
-  current: CredentialGrantView,
+  current: CredentialView,
   input: z.infer<typeof credentialReplaceSchema>,
-): CredentialGrantPutParams {
+): Omit<CredentialPutParams, "vault"> {
   return {
-    grantId: current.grantId,
+    credentialId: current.credentialId,
     providerId: current.providerId,
     exposure: current.exposure,
-    token: input.value,
+    secret: input.secret,
     ...(current.displayName == null ? {} : { displayName: current.displayName }),
     ...(current.subjectHint == null ? {} : { subjectHint: current.subjectHint }),
     ...(current.scopes?.length ? { scopes: current.scopes } : {}),
@@ -394,15 +401,15 @@ export function credentialReplaceParams(
 
 /// An environment secret exists to be handed to the processes of a machine in
 /// plain form, which the engine allows only for a retrievable credential.
-export function environmentSecretGrantParams(
+export function environmentSecretCredentialParams(
   input: z.infer<typeof environmentSecretCreateSchema>,
-): CredentialGrantImportParams {
+): Omit<CredentialCreateParams, "vault"> {
   return {
-    grantId: input.grantId,
+    credentialId: input.credentialId,
     providerId: ENVIRONMENT_SECRET_PROVIDER_ID,
     exposure: "retrievable",
     displayName: input.displayName,
-    token: input.value,
+    secret: input.secret,
   };
 }
 
@@ -442,20 +449,6 @@ const mcpServerDocumentSchema = z
   })
   .catchall(z.unknown());
 
-
-const mcpOAuthFlowStartSchema = z.object({
-  scopes: z.array(z.string().trim().min(1)).optional(),
-  audience: z.string().trim().min(1).optional(),
-});
-
-const mcpServerAuthDiscoverSchema = z.object({
-  serverUrl: z.string().trim().url(),
-});
-
-const mcpOAuthFlowCompleteSchema = z.object({
-  expectedRevision: z.number().int().min(0),
-});
-
 export function gatewayRoutes(ctx: AppContext) {
   const app = new Hono<{ Variables: ApiVariables }>();
   // One set of limits for the body cap, the schema, and what the web is told.
@@ -468,7 +461,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return c.json({ error: "not found" }, 404);
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const response = await client.call("profiles/list", {});
       return c.json(response.profiles ?? []);
     });
@@ -480,7 +473,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return c.json({ error: "not found" }, 404);
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const response = await client.call("profiles/read", {
         profileId: c.req.param("profileId"),
       });
@@ -509,7 +502,7 @@ export function gatewayRoutes(ctx: AppContext) {
       updatedAtMs?: number;
     } & Record<string, unknown>;
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const response = await client.call("profiles/put", {
         profile: document as unknown as AgentProfileInput,
         expectedRevision: revision,
@@ -524,7 +517,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return c.json({ error: "not found" }, 404);
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       await client.call("profiles/delete", { profileId: c.req.param("profileId") });
       return c.json({ ok: true });
     });
@@ -548,7 +541,7 @@ export function gatewayRoutes(ctx: AppContext) {
     const parent = c.req.query("parent") || null;
     const metadata = metadataQueryFilter(c.req.queries("metadata"));
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const response = await client.call("session/list", {
         cursor,
         limit,
@@ -571,7 +564,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return c.json({ error: "not found" }, 404);
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const response = await client.call("session/read", {
         sessionId: c.req.param("sessionId"),
       });
@@ -583,7 +576,7 @@ export function gatewayRoutes(ctx: AppContext) {
     const access = await universeForRequest(ctx, c, c.req.param("id"));
     if (!access) return c.json({ error: "not found" }, 404);
     return withApiErrors(c, async () => {
-      const response = await universeClient(ctx.env, access.universe, access.caller).call("session/context/compact", {
+      const response = await universeClient(ctx, access.universe, access.caller).call("session/context/compact", {
         sessionId: c.req.param("sessionId"),
       });
       return c.json(response);
@@ -598,7 +591,7 @@ export function gatewayRoutes(ctx: AppContext) {
     const body = await parseBody(c, sessionContextReplaceSchema);
     if (!body.ok) return body.response;
     return withApiErrors(c, async () => {
-      const response = await universeClient(ctx.env, access.universe, access.caller).call("session/context/replace", {
+      const response = await universeClient(ctx, access.universe, access.caller).call("session/context/replace", {
         sessionId: c.req.param("sessionId"),
         entries: body.data.entries.map(({ entryId, text }) => ({ entryId, item: { type: "text" as const, text } })),
       });
@@ -618,7 +611,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return body.response;
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const response = await client.call("session/close", {
         sessionId: c.req.param("sessionId"),
         force: body.data.force ?? false,
@@ -637,7 +630,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return c.json({ error: "not found" }, 404);
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const response = await client.call("session/restart", {
         sessionId: c.req.param("sessionId"),
       });
@@ -657,7 +650,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return c.json({ error: "not found" }, 404);
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const response = await client.call("session/delete", {
         sessionId: c.req.param("sessionId"),
         softDelete: true,
@@ -676,7 +669,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return c.json({ error: "Invalid event cursor" }, 400);
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       return proxyRuntimeResponse(c.req.raw.signal, true, signal => client.openFollowSession({
         sessionId: c.req.param("sessionId"),
         ...(after === undefined ? {} : { after }),
@@ -709,7 +702,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return c.json({ error: "Invalid event pagination parameters" }, 400);
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const response = await client.call("session/events/read", {
         sessionId: c.req.param("sessionId"),
         direction: direction as "forward" | "backward",
@@ -738,7 +731,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return c.json({ error: "universe permission required to start shared work: configureSession" }, 403);
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const response = await client.call("session/start", {
         ...(input.displayName ? { displayName: input.displayName } : {}),
         ...(input.metadata && Object.keys(input.metadata).length > 0
@@ -765,7 +758,22 @@ export function gatewayRoutes(ctx: AppContext) {
       return c.json({ error: "not found" }, 404);
     }
     return withApiErrors(c, async () => {
-      const response = await universeClient(ctx.env, access.universe, access.caller).call("session/share", {
+      const response = await universeClient(ctx, access.universe, access.caller).call("session/share", {
+        sessionId: c.req.param("sessionId"),
+      });
+      return c.json(response);
+    });
+  });
+
+  /// Makes a shared root session unshared again: its creator and Owners see
+  /// it, no one else. The member gate lets only its creator or an Owner do it.
+  app.post("/:id/sessions/:sessionId/unshare", async (c) => {
+    const access = await universeForRequest(ctx, c, c.req.param("id"));
+    if (!access) {
+      return c.json({ error: "not found" }, 404);
+    }
+    return withApiErrors(c, async () => {
+      const response = await universeClient(ctx, access.universe, access.caller).call("session/unshare", {
         sessionId: c.req.param("sessionId"),
       });
       return c.json(response);
@@ -784,10 +792,34 @@ export function gatewayRoutes(ctx: AppContext) {
       return body.response;
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       await client.call("session/retention/put", {
         sessionId: c.req.param("sessionId"),
         deleteAfterCloseMs: body.data.deleteAfterCloseMs,
+      });
+      const current = await client.call("session/read", {
+        sessionId: c.req.param("sessionId"),
+      });
+      return c.json(current.session);
+    });
+  });
+
+  /// Renames a session the caller may rename (see canRenameSession), of any
+  /// engine and in any lifecycle state.
+  app.put("/:id/sessions/:sessionId/name", async (c) => {
+    const access = await universeForRequest(ctx, c, c.req.param("id"));
+    if (!access) {
+      return c.json({ error: "not found" }, 404);
+    }
+    const body = await parseBody(c, sessionRenameSchema);
+    if (!body.ok) {
+      return body.response;
+    }
+    return withApiErrors(c, async () => {
+      const client = universeClient(ctx, access.universe, access.caller);
+      await client.call("session/rename", {
+        sessionId: c.req.param("sessionId"),
+        ...(body.data.displayName ? { displayName: body.data.displayName } : {}),
       });
       const current = await client.call("session/read", {
         sessionId: c.req.param("sessionId"),
@@ -808,7 +840,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return body.response;
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       await client.call("session/metadata/put", {
         sessionId: c.req.param("sessionId"),
         metadata: body.data.metadata,
@@ -826,7 +858,7 @@ export function gatewayRoutes(ctx: AppContext) {
     const access = await universeForRequest(ctx, c, c.req.param("id"));
     if (!access) return c.json({ error: "not found" }, 404);
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       return c.json(await client.call("session/config/options", { sessionId: c.req.param("sessionId") }));
     });
   });
@@ -842,7 +874,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return body.response;
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const response = await client.call("session/config/put", {
         sessionId: c.req.param("sessionId"),
         config: body.data.config as SessionConfigPutParams["config"],
@@ -865,7 +897,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return c.json({ error: "not found" }, 404);
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const response = await client.call("session/read", {
         sessionId: c.req.param("sessionId"),
       });
@@ -901,7 +933,7 @@ export function gatewayRoutes(ctx: AppContext) {
     }
     const text = body.data.text?.trim() ? body.data.text : null;
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const response = await client.call("session/profiles/apply", {
         sessionId: c.req.param("sessionId"),
         profile: {
@@ -921,7 +953,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return c.json({ error: "not found" }, 404);
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const response = await client.call("session/environments/activate", {
         sessionId: c.req.param("sessionId"),
         environmentId: c.req.param("environmentId"),
@@ -936,7 +968,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return c.json({ error: "not found" }, 404);
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const response = await client.call("session/environments/deactivate", {
         sessionId: c.req.param("sessionId"),
       });
@@ -961,7 +993,7 @@ export function gatewayRoutes(ctx: AppContext) {
     }
     const input = body.data;
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const config = messageRunConfig(input.options);
       const response = await client.call("session/runs/start", {
         sessionId: c.req.param("sessionId"),
@@ -981,7 +1013,7 @@ export function gatewayRoutes(ctx: AppContext) {
     const access = await universeForRequest(ctx, c, c.req.param("id"));
     if (!access) return c.json({ error: "not found" }, 404);
     return withApiErrors(c, async () => {
-      const response = await universeClient(ctx.env, access.universe, access.caller).call("session/runs/read", {
+      const response = await universeClient(ctx, access.universe, access.caller).call("session/runs/read", {
         sessionId: c.req.param("sessionId"),
         runId: c.req.param("runId"),
       });
@@ -998,7 +1030,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return c.json({ error: "not found" }, 404);
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const response = await client.call("session/runs/cancel", {
         sessionId: c.req.param("sessionId"),
         runId: c.req.param("runId"),
@@ -1021,7 +1053,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return body.response;
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const runId = c.req.param("runId");
       try {
         const response = await client.call("session/runs/steer", {
@@ -1060,7 +1092,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return body.response;
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const response = await client.call("session/interactions/respond", {
         sessionId: c.req.param("sessionId"),
         responses: body.data.responses,
@@ -1075,7 +1107,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return c.json({ error: "not found" }, 404);
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const response = await client.call("vfs/workspaces/list", {});
       return c.json(response.workspaces ?? []);
     });
@@ -1088,7 +1120,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return c.json({ error: "not found" }, 404);
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const response = await client.call("mcp/servers/list", {});
       return c.json(response.servers ?? []);
     });
@@ -1102,31 +1134,11 @@ export function gatewayRoutes(ctx: AppContext) {
       return c.json({ error: "not found" }, 404);
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const params: McpServerToolsDiscoverParams = {
         serverId: c.req.param("serverId"),
       };
       const response = await client.call("mcp/servers/tools/discover", params);
-      return c.json(response);
-    });
-  });
-
-  /// Advisory auth discovery for the add-server flow. An empty OAuth result
-  /// does not classify the server as public; it only means the standard
-  /// protected-resource document was not found and the user must choose.
-  app.post("/:id/mcp-servers/discover-auth", async (c) => {
-    const access = await universeForRequest(ctx, c, c.req.param("id"));
-    if (!access) {
-      return c.json({ error: "not found" }, 404);
-    }
-    const body = await parseBody(c, mcpServerAuthDiscoverSchema);
-    if (!body.ok) {
-      return body.response;
-    }
-    return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
-      const params: McpServerAuthDiscoverParams = body.data;
-      const response = await client.call("mcp/servers/auth/discover", params);
       return c.json(response);
     });
   });
@@ -1144,7 +1156,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return c.json({ error: "Attachment exceeds the 10 MiB limit." }, 413);
     }
     return withApiErrors(c, async () => {
-      const response = await universeClient(ctx.env, access.universe, access.caller).call("blobs/put", { blobs: [body.data] });
+      const response = await universeClient(ctx, access.universe, access.caller).call("blobs/put", { blobs: [body.data] });
       return c.json(response);
     });
   });
@@ -1158,7 +1170,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return c.json({ error: "Recording exceeds the 25 MiB limit." }, 413);
     }
     return withApiErrors(c, async () => {
-      const response = await universeClient(ctx.env, access.universe, access.caller).call("blobs/put", { blobs: [body.data] });
+      const response = await universeClient(ctx, access.universe, access.caller).call("blobs/put", { blobs: [body.data] });
       return c.json(response);
     });
   });
@@ -1168,7 +1180,7 @@ export function gatewayRoutes(ctx: AppContext) {
     const body = await parseBody(c, transcriptionStartSchema);
     if (!body.ok) return body.response;
     return withApiErrors(c, async () => {
-      const response = await universeClient(ctx.env, access.universe, access.caller).call("transcriptions/start", body.data);
+      const response = await universeClient(ctx, access.universe, access.caller).call("transcriptions/start", body.data);
       return c.json(response.transcription);
     });
   });
@@ -1176,7 +1188,7 @@ export function gatewayRoutes(ctx: AppContext) {
     const access = await universeForRequest(ctx, c, c.req.param("id"));
     if (!access) return c.json({ error: "not found" }, 404);
     return withApiErrors(c, async () => {
-      const response = await universeClient(ctx.env, access.universe, access.caller).call("transcriptions/read", { transcriptionId: c.req.param("transcriptionId") });
+      const response = await universeClient(ctx, access.universe, access.caller).call("transcriptions/read", { transcriptionId: c.req.param("transcriptionId") });
       return c.json(response.transcription);
     });
   });
@@ -1184,7 +1196,7 @@ export function gatewayRoutes(ctx: AppContext) {
     const access = await universeForRequest(ctx, c, c.req.param("id"));
     if (!access) return c.json({ error: "not found" }, 404);
     return withApiErrors(c, async () => {
-      const response = await universeClient(ctx.env, access.universe, access.caller).call("transcriptions/cancel", { transcriptionId: c.req.param("transcriptionId") });
+      const response = await universeClient(ctx, access.universe, access.caller).call("transcriptions/cancel", { transcriptionId: c.req.param("transcriptionId") });
       return c.json(response.transcription);
     });
   });
@@ -1193,7 +1205,7 @@ export function gatewayRoutes(ctx: AppContext) {
     const access = await universeForRequest(ctx, c, c.req.param("id"));
     if (!access) return c.json({ error: "not found" }, 404);
     return withApiErrors(c, async () => {
-      const response = await universeClient(ctx.env, access.universe, access.caller).call("models/defaults/read", {});
+      const response = await universeClient(ctx, access.universe, access.caller).call("models/defaults/read", {});
       return c.json(response.defaults);
     });
   });
@@ -1204,7 +1216,7 @@ export function gatewayRoutes(ctx: AppContext) {
     const body = await parseBody(c, modelDefaultsPutSchema);
     if (!body.ok) return body.response;
     return withApiErrors(c, async () => {
-      const response = await universeClient(ctx.env, access.universe, access.caller).call("models/defaults/put", body.data);
+      const response = await universeClient(ctx, access.universe, access.caller).call("models/defaults/put", body.data);
       return c.json(response.defaults);
     });
   });
@@ -1217,49 +1229,59 @@ export function gatewayRoutes(ctx: AppContext) {
       return c.json({ error: "not found" }, 404);
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const params: ModelListParams = { selectableOnly: true };
       const response = await client.call("models/list", params);
       return c.json(response);
     });
   });
 
-  /// Non-secret active grant metadata for universe MCP-server credential selection.
-  app.get("/:id/credential-grants", async (c) => {
+  /// Non-secret active credential metadata for credential pickers: the universe's
+  /// own credentials, then those of the shared vaults it uses in lookup
+  /// order, each naming its vault. `?scope=own` leaves the shared ones out,
+  /// for a reference that cannot name another vault (a model provider's
+  /// endpoint headers).
+  app.get("/:id/credentials", async (c) => {
     const access = await universeForRequest(ctx, c, c.req.param("id"));
     if (!access) {
       return c.json({ error: "not found" }, 404);
     }
+    const scope = c.req.query("scope");
+    if (scope !== undefined && scope !== "own") {
+      return c.json({ error: "scope must be own" }, 400);
+    }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
-      const params: CredentialGrantListParams = { status: "active" };
-      const response = await client.call("credentials/grants/list", params);
-      return c.json(response.grants ?? []);
+      const client = universeClient(ctx, access.universe, access.caller);
+      if (scope === "own") {
+        const params: CredentialListParams = { vault: access.universe.lightspeedUniverseId, status: "active" };
+        const response = await client.call("credentials/list", params);
+        return c.json(response.credentials ?? []);
+      }
+      const { vaults } = await universeVaultContents(client);
+      return c.json(vaults.flatMap((vault) => vault.credentials ?? []).filter((credential) => credential.status === "active"));
     });
   });
 
   /// Universe secret inventory. Values are intentionally absent: providers
-  /// expose only `hasCredential`, while grants expose token-presence flags.
+  /// expose only `hasSecret`, while credentials expose token-presence flags.
+  /// `shared` lists what the shared vaults the universe uses hold, in lookup
+  /// order, each entry naming its vault; a universe cannot change those.
   app.get("/:id/secrets", async (c) => {
     const access = await universeForRequest(ctx, c, c.req.param("id"));
     if (!access) {
       return c.json({ error: "not found" }, 404);
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
-      const [providers, grants] = await Promise.all([
-        client.call("credentials/providers/list", {}),
-        client.call("credentials/grants/list", {}),
-      ]);
+      const { own, shared } = await universeVaultContents(universeClient(ctx, access.universe, access.caller));
+      const modelProviders = (vaults: readonly { providers?: CredentialProviderView[] }[]) =>
+        vaults.flatMap((vault) => vault.providers ?? []).filter(isModelProvider).map(modelProviderView);
       return c.json({
-        providers: (providers.providers ?? [])
-          .filter((provider) =>
-            provider.config.type === "modelApiKey" ||
-            provider.config.type === "modelOAuth" ||
-            provider.config.type === "modelEndpoint"
-          )
-          .map(modelProviderCredentialView),
-        grants: grants.grants ?? [],
+        providers: modelProviders(own),
+        credentials: own.flatMap((vault) => vault.credentials ?? []),
+        shared: {
+          providers: modelProviders(shared),
+          credentials: shared.flatMap((vault) => vault.credentials ?? []),
+        },
       });
     });
   });
@@ -1275,14 +1297,15 @@ export function gatewayRoutes(ctx: AppContext) {
     }
     return withApiErrors(c, async () => {
       const params: CredentialProviderCreateParams = {
-        providerId: modelProviderCredentialId(body.data.providerId),
+        vault: access.universe.lightspeedUniverseId,
+        providerId: modelProviderRowId(body.data.providerId),
         displayName: body.data.displayName,
         config: { type: "modelApiKey" },
-        credential: body.data.credential,
+        secret: body.data.secret,
       };
-      const client = universeClient(ctx.env, access.universe, access.caller);
-      const response = await client.call("credentials/providers/create", params);
-      return c.json(modelProviderCredentialView(response.provider), 201);
+      const client = universeClient(ctx, access.universe, access.caller);
+      const response = await client.call("providers/create", params);
+      return c.json(modelProviderView(response.provider), 201);
     });
   });
 
@@ -1292,16 +1315,17 @@ export function gatewayRoutes(ctx: AppContext) {
       return c.json({ error: "not found" }, 404);
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
-      const response = await client.call("credentials/providers/delete", {
+      const client = universeClient(ctx, access.universe, access.caller);
+      const response = await client.call("providers/delete", {
+        vault: access.universe.lightspeedUniverseId,
         providerId: c.req.param("providerId"),
       });
-      return c.json(modelProviderCredentialView(response.provider));
+      return c.json(modelProviderView(response.provider));
     });
   });
 
   /// Model provider API keys for Lightspeed sessions (`model:<provider>` rows).
-  /// `replace` declares the row through `credentials/providers/put`, which swaps an
+  /// `replace` declares the row through `providers/put`, which swaps an
   /// existing one in place: the engine validates first, so a rejected
   /// replacement keeps the old key, and sessions or environment variables
   /// using the provider never see it missing.
@@ -1315,39 +1339,30 @@ export function gatewayRoutes(ctx: AppContext) {
       return body.response;
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
-      const providerId = modelProviderCredentialId(body.data.provider);
+      const client = universeClient(ctx, access.universe, access.caller);
+      const vault = access.universe.lightspeedUniverseId;
+      const providerId = modelProviderRowId(body.data.provider);
       // Without a key, an endpoint needs none, unless it is a provider that
       // authenticates with a key already: saving its settings keeps that key.
-      const keyed = !body.data.credential && body.data.endpoint && body.data.replace
-        && await existingModelApiKeyProvider(client, providerId);
-      const config: CredentialProviderCreateParams["config"] = body.data.endpoint
-        ? body.data.credential || keyed
-          ? { type: "modelApiKey", endpoint: body.data.endpoint }
-          : { type: "modelEndpoint", endpoint: body.data.endpoint }
-        : { type: "modelApiKey" };
-      const params: CredentialProviderCreateParams = {
-        providerId,
-        displayName: body.data.displayName,
-        config,
-        credential: body.data.credential,
-      };
+      const keyed = !body.data.secret && body.data.endpoint && body.data.replace
+        && await existingModelApiKeyProvider(client, vault, providerId);
+      const params = { ...modelKeyProviderParams(body.data, Boolean(keyed)), vault };
       if (body.data.replace) {
         // Creates the row when there is nothing to replace yet.
-        const put = await client.call("credentials/providers/put", { ...params, providerId });
-        return c.json(modelProviderCredentialView(put.provider), put.created ? 201 : 200);
+        const put = await client.call("providers/put", { ...params, providerId });
+        return c.json(modelProviderView(put.provider), put.created ? 201 : 200);
       }
-      const response = await client.call("credentials/providers/create", params);
-      return c.json(modelProviderCredentialView(response.provider), 201);
+      const response = await client.call("providers/create", params);
+      return c.json(modelProviderView(response.provider), 201);
     });
   });
 
   /// Whether `providerId` exists as a provider that authenticates with an API
   /// key, so a save without a key keeps it rather than declaring an endpoint
   /// that needs none.
-  async function existingModelApiKeyProvider(client: ReturnType<typeof universeClient>, providerId: string): Promise<boolean> {
+  async function existingModelApiKeyProvider(client: ReturnType<typeof universeClient>, vault: string, providerId: string): Promise<boolean> {
     try {
-      const { provider } = await client.call("credentials/providers/read", { providerId });
+      const { provider } = await client.call("providers/read", { vault, providerId });
       return provider.config.type === "modelApiKey";
     } catch (error) {
       if (error instanceof LightspeedApiError && error.kind === "notFound") return false;
@@ -1355,138 +1370,53 @@ export function gatewayRoutes(ctx: AppContext) {
     }
   }
 
-  /// GitHub integration inventory: universe-owned GitHub Apps (BYO providers)
-  /// and the installation grants minted through them. No secret material.
+  /// GitHub integration inventory: universe-owned GitHub Apps and the
+  /// installation credentials minted through them. No secret material. Apps
+  /// are registered and installations connected with the CLI.
   app.get("/:id/integrations/github", async (c) => {
     const access = await universeForRequest(ctx, c, c.req.param("id"));
     if (!access) {
       return c.json({ error: "not found" }, 404);
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
-      const [providers, grants] = await Promise.all([
-        client.call("credentials/providers/list", {}),
-        client.call("credentials/grants/list", {}),
+      const client = universeClient(ctx, access.universe, access.caller);
+      const vault = access.universe.lightspeedUniverseId;
+      const [providers, credentials] = await Promise.all([
+        client.call("providers/list", { vault }),
+        client.call("credentials/list", { vault }),
       ]);
       return c.json({
         apps: (providers.providers ?? []).filter(
           (provider) => provider.config.type === "githubApp",
         ),
-        grants: (grants.grants ?? []).filter(
-          (grant) => grant.providerKind === "gitHubApp",
+        credentials: (credentials.credentials ?? []).filter(
+          (credential) => credential.providerKind === "gitHubApp",
         ),
       });
     });
   });
 
-  app.post("/:id/integrations/github/apps", async (c) => {
+  app.post("/:id/secrets/credentials", async (c) => {
     const access = await universeForRequest(ctx, c, c.req.param("id"));
     if (!access) {
       return c.json({ error: "not found" }, 404);
     }
-    const body = await parseBody(c, gitHubAppCreateSchema);
+    const body = await parseBody(c, tokenCredentialCreateSchema);
     if (!body.ok) {
       return body.response;
     }
     return withApiErrors(c, async () => {
-      const params: CredentialProviderCreateParams = {
-        providerId: body.data.providerId ?? gitHubAppProviderId(body.data.appId),
-        displayName: body.data.displayName,
-        config: {
-          type: "githubApp",
-          appId: body.data.appId,
-          apiBaseUrl: body.data.apiBaseUrl,
-        },
-        credential: body.data.privateKey,
-      };
-      const client = universeClient(ctx.env, access.universe, access.caller);
-      const response = await client.call("credentials/providers/create", params);
-      return c.json(response.provider, 201);
-    });
-  });
-
-  app.delete("/:id/integrations/github/apps/:providerId", async (c) => {
-    const access = await universeForRequest(ctx, c, c.req.param("id"));
-    if (!access) {
-      return c.json({ error: "not found" }, 404);
-    }
-    return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
-      const response = await client.call("credentials/providers/delete", {
-        providerId: c.req.param("providerId"),
-      });
-      return c.json(response.provider);
-    });
-  });
-
-  /// Live from GitHub through the App's own JWT: only installations of this
-  /// universe-owned App are visible, so listing is safe to expose to members.
-  app.get("/:id/integrations/github/apps/:providerId/installations", async (c) => {
-    const access = await universeForRequest(ctx, c, c.req.param("id"));
-    if (!access) {
-      return c.json({ error: "not found" }, 404);
-    }
-    return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
-      const params: CredentialGitHubInstallationListParams = {
-        providerId: c.req.param("providerId"),
-      };
-      const response = await client.call("credentials/github/installations/list", params);
-      return c.json(response.installations ?? []);
-    });
-  });
-
-  app.post(
-    "/:id/integrations/github/apps/:providerId/installations/:installationId/grant",
-    async (c) => {
-      const access = await universeForRequest(ctx, c, c.req.param("id"));
-      if (!access) {
-        return c.json({ error: "not found" }, 404);
-      }
-      const installationId = Number(c.req.param("installationId"));
-      if (!Number.isSafeInteger(installationId) || installationId <= 0) {
-        return c.json({ error: "installationId must be a positive integer" }, 400);
-      }
-      const body = await parseBody(c, gitHubInstallationGrantSchema);
-      if (!body.ok) {
-        return body.response;
-      }
-      return withApiErrors(c, async () => {
-        // Retrievable, so the installation's short-lived tokens can be bound
-        // into environments. That is the way a machine gets GitHub access:
-        // the App's private key itself can never be bound.
-        const params: CredentialGitHubInstallationGrantParams = {
-          providerId: c.req.param("providerId"),
-          installationId,
-          exposure: "retrievable",
-          displayName: body.data.displayName,
-        };
-        const client = universeClient(ctx.env, access.universe, access.caller);
-        const response = await client.call("credentials/github/installations/grant", params);
-        return c.json(response.grant, 201);
-      });
-    },
-  );
-
-  app.post("/:id/secrets/grants", async (c) => {
-    const access = await universeForRequest(ctx, c, c.req.param("id"));
-    if (!access) {
-      return c.json({ error: "not found" }, 404);
-    }
-    const body = await parseBody(c, tokenGrantCreateSchema);
-    if (!body.ok) {
-      return body.response;
-    }
-    return withApiErrors(c, async () => {
-      const params: CredentialGrantImportParams = body.data;
-      const client = universeClient(ctx.env, access.universe, access.caller);
-      if (body.data.grantId) {
+      const vault = access.universe.lightspeedUniverseId;
+      const params: CredentialCreateParams = { ...body.data, vault };
+      const client = universeClient(ctx, access.universe, access.caller);
+      if (body.data.credentialId) {
         try {
-          const existing = await client.call("credentials/grants/read", {
-            grantId: body.data.grantId,
+          const existing = await client.call("credentials/read", {
+            vault,
+            credentialId: body.data.credentialId,
           });
           return c.json(
-            { error: credentialIdConflictMessage(body.data.grantId, existing.grant.status) },
+            { error: credentialIdConflictMessage(body.data.credentialId, existing.credential.status) },
             409,
           );
         } catch (error) {
@@ -1496,12 +1426,12 @@ export function gatewayRoutes(ctx: AppContext) {
         }
       }
       try {
-        const response = await client.call("credentials/grants/import", params);
-        return c.json(response.grant, 201);
+        const response = await client.call("credentials/create", params);
+        return c.json(response.credential, 201);
       } catch (error) {
-        if (body.data.grantId && error instanceof LightspeedApiError && error.kind === "conflict") {
+        if (body.data.credentialId && error instanceof LightspeedApiError && error.kind === "conflict") {
           return c.json(
-            { error: credentialIdConflictMessage(body.data.grantId) },
+            { error: credentialIdConflictMessage(body.data.credentialId) },
             409,
           );
         }
@@ -1511,7 +1441,7 @@ export function gatewayRoutes(ctx: AppContext) {
   });
 
   /// Opaque, multiline-safe values for environment-variable injection. The
-  /// engine's static-grant path is the encrypted write-only primitive; the
+  /// engine's static-token path is the encrypted write-only primitive; the
   /// dedicated provider id keeps these distinct from actual bearer tokens.
   app.post("/:id/secrets/environment", async (c) => {
     const access = await universeForRequest(ctx, c, c.req.param("id"));
@@ -1523,14 +1453,16 @@ export function gatewayRoutes(ctx: AppContext) {
       return body.response;
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
-      if (body.data.grantId) {
+      const client = universeClient(ctx, access.universe, access.caller);
+      const vault = access.universe.lightspeedUniverseId;
+      if (body.data.credentialId) {
         try {
-          const existing = await client.call("credentials/grants/read", {
-            grantId: body.data.grantId,
+          const existing = await client.call("credentials/read", {
+            vault,
+            credentialId: body.data.credentialId,
           });
           return c.json(
-            { error: credentialIdConflictMessage(body.data.grantId, existing.grant.status) },
+            { error: credentialIdConflictMessage(body.data.credentialId, existing.credential.status) },
             409,
           );
         } catch (error) {
@@ -1541,14 +1473,14 @@ export function gatewayRoutes(ctx: AppContext) {
       }
       try {
         const response = await client.call(
-          "credentials/grants/import",
-          environmentSecretGrantParams(body.data),
+          "credentials/create",
+          { ...environmentSecretCredentialParams(body.data), vault },
         );
-        return c.json(response.grant, 201);
+        return c.json(response.credential, 201);
       } catch (error) {
-        if (body.data.grantId && error instanceof LightspeedApiError && error.kind === "conflict") {
+        if (body.data.credentialId && error instanceof LightspeedApiError && error.kind === "conflict") {
           return c.json(
-            { error: credentialIdConflictMessage(body.data.grantId) },
+            { error: credentialIdConflictMessage(body.data.credentialId) },
             409,
           );
         }
@@ -1557,10 +1489,10 @@ export function gatewayRoutes(ctx: AppContext) {
     });
   });
 
-  /// Replace a token credential's value in place. The engine keeps the grant
+  /// Replace a token credential's secret in place. The engine keeps the credential
   /// id, so every server, header, poll and environment variable that names
-  /// it picks up the new value without being edited.
-  app.post("/:id/secrets/grants/:grantId/replace", async (c) => {
+  /// it picks up the new secret without being edited.
+  app.post("/:id/secrets/credentials/:credentialId/replace", async (c) => {
     const access = await universeForRequest(ctx, c, c.req.param("id"));
     if (!access) {
       return c.json({ error: "not found" }, 404);
@@ -1570,24 +1502,26 @@ export function gatewayRoutes(ctx: AppContext) {
       return body.response;
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
-      const current = await client.call("credentials/grants/read", { grantId: c.req.param("grantId") });
-      const response = await client.call("credentials/grants/put", credentialReplaceParams(current.grant, body.data));
-      return c.json(response.grant);
+      const client = universeClient(ctx, access.universe, access.caller);
+      const vault = access.universe.lightspeedUniverseId;
+      const current = await client.call("credentials/read", { vault, credentialId: c.req.param("credentialId") });
+      const response = await client.call("credentials/put", { ...credentialReplaceParams(current.credential, body.data), vault });
+      return c.json(response.credential);
     });
   });
 
-  app.delete("/:id/secrets/grants/:grantId", async (c) => {
+  app.delete("/:id/secrets/credentials/:credentialId", async (c) => {
     const access = await universeForRequest(ctx, c, c.req.param("id"));
     if (!access) {
       return c.json({ error: "not found" }, 404);
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
-      const response = await client.call("credentials/grants/revoke", {
-        grantId: c.req.param("grantId"),
+      const client = universeClient(ctx, access.universe, access.caller);
+      const response = await client.call("credentials/revoke", {
+        vault: access.universe.lightspeedUniverseId,
+        credentialId: c.req.param("credentialId"),
       });
-      return c.json(response.grant);
+      return c.json(response.credential);
     });
   });
 
@@ -1602,7 +1536,7 @@ export function gatewayRoutes(ctx: AppContext) {
     }
     const { revision, createdAtMs, updatedAtMs, ...input } = body.data;
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const response = await client.call("mcp/servers/put", {
         server: input as unknown as McpServerInput,
       });
@@ -1626,7 +1560,7 @@ export function gatewayRoutes(ctx: AppContext) {
     }
     const { revision, createdAtMs, updatedAtMs, access: _summary, ...server } = body.data;
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const response = await client.call("mcp/servers/put", {
         server: server as unknown as McpServerInput,
         expectedRevision: revision,
@@ -1641,103 +1575,9 @@ export function gatewayRoutes(ctx: AppContext) {
       return c.json({ error: "not found" }, 404);
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       await client.call("mcp/servers/delete", { serverId: c.req.param("serverId") });
       return c.json({ ok: true });
-    });
-  });
-
-  /// Start the engine-owned MCP OAuth flow. `mcp:<serverId>` is a virtual
-  /// client id: the engine discovers protected-resource and authorization
-  /// server metadata, then reuses CIMD/dynamic client registration as
-  /// appropriate before creating the PKCE flow.
-  app.post("/:id/mcp-servers/:serverId/oauth/start", async (c) => {
-    const access = await universeForRequest(ctx, c, c.req.param("id"));
-    if (!access) {
-      return c.json({ error: "not found" }, 404);
-    }
-    const body = await parseBody(c, mcpOAuthFlowStartSchema);
-    if (!body.ok) {
-      return body.response;
-    }
-    return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
-      const server = await client.call("mcp/servers/read", {
-        serverId: c.req.param("serverId"),
-      });
-      const response = await client.call("credentials/flows/start", {
-        clientId: `mcp:${c.req.param("serverId")}`,
-        exposure: "brokered",
-        scopes: body.data.scopes,
-        audience: body.data.audience,
-      });
-      return c.json({
-        ...response,
-        serverRevision: server.server.revision,
-      }, 201);
-    });
-  });
-
-  app.get("/:id/mcp-servers/:serverId/oauth/flows/:flowId", async (c) => {
-    const access = await universeForRequest(ctx, c, c.req.param("id"));
-    if (!access) {
-      return c.json({ error: "not found" }, 404);
-    }
-    return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
-      const response = await client.call("credentials/flows/read", {
-        flowId: c.req.param("flowId"),
-      });
-      return c.json(response.flow);
-    });
-  });
-
-  /// Bind the grant minted by a completed flow with the revision captured
-  /// when login started. A concurrent catalog or credential edit returns a
-  /// conflict instead of being overwritten after the user comes back.
-  app.post("/:id/mcp-servers/:serverId/oauth/flows/:flowId/complete", async (c) => {
-    const access = await universeForRequest(ctx, c, c.req.param("id"));
-    if (!access) {
-      return c.json({ error: "not found" }, 404);
-    }
-    const body = await parseBody(c, mcpOAuthFlowCompleteSchema);
-    if (!body.ok) {
-      return body.response;
-    }
-    return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
-      const flowResponse = await client.call("credentials/flows/read", {
-        flowId: c.req.param("flowId"),
-      });
-      const flow = flowResponse.flow;
-      const flowError = mcpOAuthFlowCompletionError(flowResponse);
-      if (flowError) {
-        return c.json({ error: flowError }, 409);
-      }
-      const grantId = flow.grantId!;
-      const serverResponse = await client.call("mcp/servers/read", {
-        serverId: c.req.param("serverId"),
-      });
-      const current = serverResponse.server;
-      if (
-        current.authPolicy.type !== "optionalOAuth" &&
-        current.authPolicy.type !== "requiredOAuth"
-      ) {
-        return c.json({ error: "MCP server does not use OAuth" }, 409);
-      }
-      if (current.credential?.grantId === grantId) {
-        return c.json(current);
-      }
-      if (current.revision !== body.data.expectedRevision) {
-        return c.json({
-          error: "MCP server changed while OAuth authorization was in progress; retry the login against the latest server configuration",
-        }, 409);
-      }
-      const response = await client.call("mcp/servers/put", {
-        server: mcpServerInputWithOAuthGrant(current, grantId),
-        expectedRevision: body.data.expectedRevision,
-      });
-      return c.json(response.server);
     });
   });
 
@@ -1750,7 +1590,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return c.json({ error: "not found" }, 404);
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const response = await client.call("environments/providers/list", {});
       return c.json(response.providers);
     });
@@ -1762,7 +1602,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return c.json({ error: "not found" }, 404);
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const providerId = c.req.query("providerId");
       if (providerId) {
         const response = await client.call("environments/templates/list", { providerId });
@@ -1788,7 +1628,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return c.json({ error: "not found" }, 404);
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const query = environmentListQuerySchema.safeParse(c.req.query());
       if (!query.success) {
         return c.json({ error: query.error.issues[0]?.message ?? "invalid query" }, 400);
@@ -1814,7 +1654,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return c.json({ error: "not found" }, 404);
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const response = await client.call("environments/registration-keys/list", {});
       return c.json(response.registrationKeys ?? []);
     });
@@ -1831,7 +1671,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return body.response;
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const { registrationKeyId } = body.data;
       try {
         const response = await client.call(
@@ -1862,7 +1702,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return body.response;
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const response = await client.call("environments/registration-keys/revoke", {
         registrationKeyId: c.req.param("keyId"),
         closeEnvironments: body.data.closeEnvironments ?? false,
@@ -1882,7 +1722,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return body.response;
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const params: EnvironmentRegistrationKeyUpdateParams = {
         registrationKeyId: c.req.param("keyId"),
         ...body.data,
@@ -1900,7 +1740,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return c.json({ error: "not found" }, 404);
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const response = await client.call("environments/registration-keys/rotate", {
         registrationKeyId: c.req.param("keyId"),
       });
@@ -1918,7 +1758,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return body.response;
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const response = await client.call(
         "environments/create",
         body.data as EnvironmentCreateParams,
@@ -1937,7 +1777,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return body.response;
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const response = await client.call("environments/ingress/put", {
         environmentId: c.req.param("environmentId"),
         enabled: body.data.enabled,
@@ -1956,7 +1796,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return body.response;
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const response = await client.call("environments/power/put", {
         environmentId: c.req.param("environmentId"),
         power: body.data.power,
@@ -1976,7 +1816,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return body.response;
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const response = await client.call("environments/update", {
         environmentId: c.req.param("environmentId"),
         ...(body.data.displayName ? { displayName: body.data.displayName } : {}),
@@ -1999,7 +1839,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return body.response;
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const params: EnvironmentExternalCreateParams = {
         requestId: externalEnvironmentRequestId(body.data.endpoint),
         endpoint: body.data.endpoint,
@@ -2023,7 +1863,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return body.response;
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const params: EnvironmentRegisteredPutParams = body.data;
       const response = await client.call("environments/registered/put", params);
       return c.json(response.environment, response.created ? 201 : 200);
@@ -2038,7 +1878,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return c.json({ error: "not found" }, 404);
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const response = await client.call("environments/registered/release", {
         environmentId: c.req.param("environmentId"),
       });
@@ -2061,7 +1901,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return c.json({ error: "not found" }, 404);
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const response = await client.call("environments/credentials/list", {
         environmentId: c.req.param("environmentId"),
       });
@@ -2079,7 +1919,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return body.response;
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const response = await client.call("environments/credentials/bind", {
         environmentId: c.req.param("environmentId"),
         envName: body.data.envName,
@@ -2095,7 +1935,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return c.json({ error: "not found" }, 404);
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const response = await client.call("environments/credentials/unbind", {
         environmentId: c.req.param("environmentId"),
         envName: c.req.param("envName"),
@@ -2108,7 +1948,7 @@ export function gatewayRoutes(ctx: AppContext) {
     const access = await universeForRequest(ctx, c, c.req.param("id"));
     if (!access) return c.json({ error: "not found" }, 404);
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const response = await client.call("environments/agents/list", {
         environmentId: c.req.param("environmentId"),
       });
@@ -2122,7 +1962,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return c.json({ error: "not found" }, 404);
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const response = await client.call("environments/read", {
         environmentId: c.req.param("environmentId"),
       });
@@ -2136,7 +1976,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return c.json({ error: "not found" }, 404);
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const response = await client.call("environments/close", {
         environmentId: c.req.param("environmentId"),
       });
@@ -2152,7 +1992,7 @@ export function gatewayRoutes(ctx: AppContext) {
         throw new GateRefusal(403, "universe permission required: configureResource");
       const body = await parseBody(c, workspaceRenameSchema);
       if (!body.ok) return body.response;
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const workspaceId = c.req.param("workspaceId");
       const { workspace } = (await client.call("vfs/workspaces/read", { workspaceId }));
       if (workspace.revision !== body.data.expectedRevision)
@@ -2173,7 +2013,7 @@ export function gatewayRoutes(ctx: AppContext) {
       if (!access) return c.json({ error: "not found" }, 404);
       if (!access.actions.has("configureResource"))
         throw new GateRefusal(403, "universe permission required: configureResource");
-      const response = await universeClient(ctx.env, access.universe, access.caller).call("vfs/workspaces/delete", {
+      const response = await universeClient(ctx, access.universe, access.caller).call("vfs/workspaces/delete", {
         workspaceId: c.req.param("workspaceId"),
       });
       return c.json(response);
@@ -2187,7 +2027,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return c.json({ error: "not found" }, 404);
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const workspace = await client.call("vfs/workspaces/read", {
         workspaceId: c.req.param("workspaceId"),
       });
@@ -2222,7 +2062,7 @@ export function gatewayRoutes(ctx: AppContext) {
           throw new GateRefusal(403, "universe permission required: useResource");
         const body = await parseBody(c, uploadSchema);
         if (!body.ok) return body.response;
-        const client = universeClient(ctx.env, access.universe, access.caller);
+        const client = universeClient(ctx, access.universe, access.caller);
         const workspaceId = c.req.param("workspaceId");
         const { workspace } = (
           await client.call("vfs/workspaces/read", { workspaceId })
@@ -2276,7 +2116,7 @@ export function gatewayRoutes(ctx: AppContext) {
         throw new GateRefusal(403, "universe permission required: useResource");
       const body = await parseBody(c, workspaceEntryRenameSchema);
       if (!body.ok) return body.response;
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const workspaceId = c.req.param("workspaceId");
       const { workspace } = (
         await client.call("vfs/workspaces/read", { workspaceId })
@@ -2306,7 +2146,7 @@ export function gatewayRoutes(ctx: AppContext) {
         throw new GateRefusal(403, "universe permission required: useResource");
       const body = await parseBody(c, workspaceEntryMoveSchema);
       if (!body.ok) return body.response;
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const workspaceId = c.req.param("workspaceId");
       const { workspace } = (
         await client.call("vfs/workspaces/read", { workspaceId })
@@ -2338,7 +2178,7 @@ export function gatewayRoutes(ctx: AppContext) {
         throw new GateRefusal(403, "universe permission required: useResource");
       const body = await parseBody(c, workspaceEntriesDeleteSchema);
       if (!body.ok) return body.response;
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const workspaceId = c.req.param("workspaceId");
       const { workspace } = await client.call("vfs/workspaces/read", { workspaceId });
       if (workspace.revision !== body.data.expectedRevision)
@@ -2364,7 +2204,7 @@ export function gatewayRoutes(ctx: AppContext) {
         throw new GateRefusal(403, "universe permission required: useResource");
       const body = await parseBody(c, workspaceEntriesMoveSchema);
       if (!body.ok) return body.response;
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const workspaceId = c.req.param("workspaceId");
       const { workspace } = await client.call("vfs/workspaces/read", { workspaceId });
       if (workspace.revision !== body.data.expectedRevision)
@@ -2401,7 +2241,7 @@ export function gatewayRoutes(ctx: AppContext) {
           { error: "A valid path and expectedRevision are required" },
           400,
         );
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const workspaceId = c.req.param("workspaceId");
       const { workspace } = (
         await client.call("vfs/workspaces/read", { workspaceId })
@@ -2435,7 +2275,7 @@ export function gatewayRoutes(ctx: AppContext) {
     withApiErrors(c, async () => {
       const access = await universeForRequest(ctx, c, c.req.param("id"));
       if (!access) return c.json({ error: "not found" }, 404);
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const { workspace } = (
         await client.call("vfs/workspaces/read", {
           workspaceId: c.req.param("workspaceId"),
@@ -2472,7 +2312,7 @@ export function gatewayRoutes(ctx: AppContext) {
       body.data.contentBase64 ??
       Buffer.from(body.data.contentText ?? "", "utf8").toString("base64");
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const manifest = await headManifestAt(
         client,
         c.req.param("workspaceId"),
@@ -2534,7 +2374,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return c.json({ error: "expectedRevision query parameter is required" }, 400);
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       const workspaceId = c.req.param("workspaceId");
       const workspace = await client.call("vfs/workspaces/read", { workspaceId });
       if (workspace.workspace.revision !== expectedRevision) {
@@ -2564,7 +2404,7 @@ export function gatewayRoutes(ctx: AppContext) {
       return body.response;
     }
     return withApiErrors(c, async () => {
-      const client = universeClient(ctx.env, access.universe, access.caller);
+      const client = universeClient(ctx, access.universe, access.caller);
       // No snapshotRef: the engine starts the workspace from the empty
       // snapshot. Friendly id derived from the display name (profile
       // workspace links reference workspaceId — "notes" beats an opaque mint);
@@ -2583,61 +2423,50 @@ export function gatewayRoutes(ctx: AppContext) {
   return app;
 }
 
-/// Default provider id for a universe-owned GitHub App: stable per App so a
-/// re-registration of the same App conflicts instead of duplicating.
-export function gitHubAppProviderId(appId: string): string {
-  return `github-app:${appId.trim()}`;
+/// A universe's vaults in lookup order, its own first, and apart the shared
+/// vaults it uses, each with the non-secret metadata of what it holds.
+async function universeVaultContents(client: ReturnType<typeof universeClient>): Promise<{ vaults: UniverseVaultView[]; own: UniverseVaultView[]; shared: UniverseVaultView[] }> {
+  const { vaults = [] } = await client.call("vaults/list", {});
+  return { vaults, own: vaults.filter((vault) => vault.own), shared: vaults.filter((vault) => !vault.own) };
 }
 
-export function modelProviderCredentialId(providerId: string): string {
+export function modelProviderRowId(providerId: string): string {
   return providerId.startsWith("model:") ? providerId : `model:${providerId}`;
 }
 
-export function mcpOAuthFlowCompletionError(
-  response: CredentialFlowStatusResponse,
-): string | null {
-  switch (response.flow.status) {
-    case "completed":
-      return response.flow.grantId ? null : "completed OAuth flow returned no access grant";
-    case "pending":
-      return "OAuth authorization is still pending";
-    case "failed":
-      return response.flow.error
-        ? `OAuth authorization failed: ${response.flow.error}`
-        : "OAuth authorization failed";
-    case "expired":
-      return "OAuth authorization expired; start a new login";
-  }
+/// Whether a credential provider is a model provider, as the Models pages
+/// list them (a GitHub App is a provider too).
+export function isModelProvider(provider: { config: { type: string } }): boolean {
+  return provider.config.type === "modelApiKey" ||
+    provider.config.type === "modelOAuth" ||
+    provider.config.type === "modelEndpoint";
 }
 
-export function mcpServerInputWithOAuthGrant(
-  server: McpServerView,
-  grantId: string,
-): McpServerInput {
+/// The provider declaration a model key form submits. `keyed` says the
+/// provider already authenticates with a key, which a save without one keeps.
+export function modelKeyProviderParams(
+  input: ModelKeyFields,
+  keyed: boolean,
+): Omit<CredentialProviderCreateParams, "vault"> & { providerId: string } {
+  const config: CredentialProviderCreateParams["config"] = input.endpoint
+    ? input.secret || keyed
+      ? { type: "modelApiKey", endpoint: input.endpoint }
+      : { type: "modelEndpoint", endpoint: input.endpoint }
+    : { type: "modelApiKey" };
   return {
-    serverId: server.serverId,
-    displayName: server.displayName,
-    serverUrl: server.serverUrl,
-    defaultServerLabel: server.defaultServerLabel,
-    description: server.description,
-    allowedTools: server.allowedTools,
-    execution: server.execution,
-    exposure: server.exposure,
-    approval: server.approval,
-    deferLoading: server.deferLoading,
-    allowPrivateNetwork: server.allowPrivateNetwork,
-    authPolicy: server.authPolicy,
-    credential: { type: "authGrant", grantId },
-    status: server.status === "needsAuthConfig" ? "active" : server.status,
+    providerId: modelProviderRowId(input.provider),
+    displayName: input.displayName,
+    config,
+    secret: input.secret,
   };
 }
 
-export function credentialIdConflictMessage(grantId: string, status?: string): string {
+export function credentialIdConflictMessage(credentialId: string, status?: string): string {
   if (status === "revoked") {
-    return `credential ID "${grantId}" belongs to a revoked access credential and cannot be reused; leave it blank to generate a new ID or choose another`;
+    return `credential ID "${credentialId}" belongs to a revoked access credential and cannot be reused; leave it blank to generate a new ID or choose another`;
   }
   const state = status ? `an access credential with status "${status}"` : "another access credential";
-  return `credential ID "${grantId}" already belongs to ${state}; leave it blank to generate a new ID or choose another`;
+  return `credential ID "${credentialId}" already belongs to ${state}; leave it blank to generate a new ID or choose another`;
 }
 
 function isConflict(error: unknown): boolean {
@@ -2647,18 +2476,18 @@ function isConflict(error: unknown): boolean {
 /// The engine deliberately namespaces model credentials as
 /// `model:<ModelSelection.providerId>`. Keep that storage detail out of the UI
 /// while retaining the full row id for unambiguous removal and legacy cleanup.
-export function modelProviderCredentialView<
+export function modelProviderView<
   T extends { providerId: string; config: { type: string } },
 >(provider: T) {
-  const credentialId = provider.providerId;
-  const providerId = credentialId.startsWith("model:")
-    ? credentialId.slice("model:".length)
-    : credentialId;
+  const providerRowId = provider.providerId;
+  const providerId = providerRowId.startsWith("model:")
+    ? providerRowId.slice("model:".length)
+    : providerRowId;
   return {
     ...provider,
     providerId,
-    credentialId,
-    usableForModels: credentialId === modelProviderCredentialId(providerId),
+    providerRowId,
+    usableForModels: providerRowId === modelProviderRowId(providerId),
   };
 }
 

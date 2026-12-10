@@ -1,4 +1,4 @@
-/// Universe secrets and what is built on them: credential grants, model provider
+/// Universe secrets and what is built on them: credentials, model provider
 /// keys, GitHub Apps, model discovery, and setup installation. Secret values
 /// are accepted and dropped; only the non-secret views the real gateway
 /// returns are kept.
@@ -6,49 +6,21 @@ import { Hono } from "hono";
 import { demoOrganizationActions, demoUniverseActions } from "../access";
 import { modelDefaultsPutSchema } from "@lightspeed-ai/platform-shared";
 import type {
-  GitHubApp,
-  GitHubInstallation,
   ModelEndpointConfig,
   ModelListResponse,
   ModelProviderDiscovery,
-  SecretGrant,
+  SecretCredential,
   SecretProvider,
 } from "@/api";
 import { mcpServer } from "../fixtures/builders";
-import type { DemoStore, UniverseState } from "../store";
+import { DEMO_API_KIND_EFFORTS, type DemoStore, type UniverseState } from "../store";
+import { managedBy, managedRefusal } from "../template-lock";
 import { badRequest, conflict, notFound, parseRequestHeaders, readBody, universeFor } from "./common";
+import { sharedInventory } from "./vaults";
 
 const MODEL_PROVIDER_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const ENDPOINT_API_KINDS = new Set<string>(["openai:responses", "openai:completions"]);
 const ENVIRONMENT_SECRET_PROVIDER_ID = "environment-secret";
-const DEFAULT_GITHUB_API_BASE_URL = "https://api.github.com";
-/// Installations GitHub would report for any registered App.
-/// Installations come from the universe's own GitHub App grants (what the
-/// fixtures and the grant route record), plus one ungranted sibling per
-/// account so the "grant" flow has something to pick.
-function installationsFor(universe: UniverseState, providerId: string): GitHubInstallation[] {
-  const granted: GitHubInstallation[] = [];
-  for (const grant of universe.secrets.grants) {
-    if (grant.providerKind !== "gitHubApp" || grant.status === "revoked") continue;
-    if (grant.providerId !== providerId && universe.githubApps.length > 1) continue;
-    const metadata = isRecord(grant.metadata) ? grant.metadata : {};
-    const installationId = Number(metadata.installation_id);
-    if (!Number.isSafeInteger(installationId) || installationId <= 0) continue;
-    granted.push({
-      installationId,
-      accountLogin: optionalString(metadata.account_login) ?? grant.subjectHint ?? null,
-      repositorySelection: optionalString(metadata.repository_selection) ?? null,
-      permissions: isRecord(metadata.permissions) ? metadata.permissions : {},
-    });
-  }
-  const siblings = granted.map((installation) => ({
-    installationId: installation.installationId + 1,
-    accountLogin: installation.accountLogin ? `${installation.accountLogin}-staging` : null,
-    repositorySelection: "all",
-    permissions: { contents: "read", metadata: "read" },
-  }));
-  return [...granted, ...siblings];
-}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -63,34 +35,34 @@ function hex(): string {
 }
 
 /// The engine namespaces model credentials as `model:<providerId>`.
-function credentialIdFor(providerId: string): string {
+function providerRowIdFor(providerId: string): string {
   return providerId.startsWith("model:") ? providerId : `model:${providerId}`;
 }
 
-function findModelProvider(universe: UniverseState, credentialId: string): SecretProvider | undefined {
-  return universe.secrets.providers.find((provider) => provider.credentialId === credentialId);
+function findModelProvider(universe: UniverseState, providerRowId: string): SecretProvider | undefined {
+  return universe.secrets.providers.find((provider) => provider.providerRowId === providerRowId);
 }
 
-function findGrant(universe: UniverseState, grantId: string): SecretGrant | undefined {
-  return universe.secrets.grants.find((grant) => grant.grantId === grantId);
+function findCredential(universe: UniverseState, credentialId: string): SecretCredential | undefined {
+  return universe.secrets.credentials.find((credential) => credential.credentialId === credentialId);
 }
 
-function credentialIdConflictMessage(grantId: string, status?: string): string {
+function credentialIdConflictMessage(credentialId: string, status?: string): string {
   if (status === "revoked") {
-    return `credential ID "${grantId}" belongs to a revoked access credential and cannot be reused; leave it blank to generate a new ID or choose another`;
+    return `credential ID "${credentialId}" belongs to a revoked access credential and cannot be reused; leave it blank to generate a new ID or choose another`;
   }
   const state = status ? `an access credential with status "${status}"` : "another access credential";
-  return `credential ID "${grantId}" already belongs to ${state}; leave it blank to generate a new ID or choose another`;
+  return `credential ID "${credentialId}" already belongs to ${state}; leave it blank to generate a new ID or choose another`;
 }
 
-interface GrantInit {
+interface CredentialInit {
   providerId: string;
-  providerKind: SecretGrant["providerKind"];
-  grantId?: string;
+  providerKind: SecretCredential["providerKind"];
+  credentialId?: string;
   displayName?: string | null;
   subjectHint?: string | null;
-  exposure?: SecretGrant["exposure"];
-  createdBy?: SecretGrant["createdBy"];
+  exposure?: SecretCredential["exposure"];
+  createdBy?: SecretCredential["createdBy"];
   scopes?: string[];
   audience?: string | null;
   expiresAtMs?: number | null;
@@ -98,12 +70,12 @@ interface GrantInit {
   metadata?: Record<string, unknown>;
 }
 
-/// `credentials/grants/import`: the token is dropped on the floor, the metadata
+/// `credentials/create`: the secret is dropped on the floor, the metadata
 /// row is what every read returns.
-function mintGrant(store: DemoStore, universe: UniverseState, init: GrantInit): SecretGrant {
+function mintCredential(store: DemoStore, universe: UniverseState, init: CredentialInit): SecretCredential {
   const now = Date.now();
-  const grant: SecretGrant = {
-    grantId: init.grantId ?? store.nextId("authgrant"),
+  const credential: SecretCredential = {
+    credentialId: init.credentialId ?? store.nextId("cred"),
     providerId: init.providerId,
     providerKind: init.providerKind,
     displayName: init.displayName ?? null,
@@ -113,7 +85,7 @@ function mintGrant(store: DemoStore, universe: UniverseState, init: GrantInit): 
     createdBy: init.createdBy ?? { kind: "actor", id: store.currentUser.id },
     scopes: init.scopes ?? [],
     audience: init.audience ?? null,
-    hasAccessToken: true,
+    hasSecret: true,
     hasRefreshToken: init.hasRefreshToken ?? false,
     expiresAtMs: init.expiresAtMs ?? null,
     lastLeasedAtMs: null,
@@ -122,16 +94,16 @@ function mintGrant(store: DemoStore, universe: UniverseState, init: GrantInit): 
     createdAtMs: now,
     updatedAtMs: now,
   };
-  universe.secrets.grants.push(grant);
-  return grant;
+  universe.secrets.credentials.push(credential);
+  return credential;
 }
 
-function revokeGrant(grant: SecretGrant): SecretGrant {
-  if (grant.status !== "revoked") {
-    grant.status = "revoked";
-    grant.updatedAtMs = Date.now();
+function revokeCredential(credential: SecretCredential): SecretCredential {
+  if (credential.status !== "revoked") {
+    credential.status = "revoked";
+    credential.updatedAtMs = Date.now();
   }
-  return grant;
+  return credential;
 }
 
 function parseEndpoint(value: unknown): ModelEndpointConfig | { error: string } | null {
@@ -160,30 +132,26 @@ function endpointApiKinds(provider: SecretProvider): string[] {
   return endpoint?.apiKinds ?? ["openai:responses"];
 }
 
-/// Credential state as `models/list` would report it: a universe row wins,
-/// built-in providers may fall back to the deployment's own client, and
-/// anything else is missing.
+/// Credential state as `models/list` would report it for a universe with no
+/// shared vaults: its own row decides, and a provider it has no row for,
+/// built-in or not, is missing.
 function credentialStatus(
   universe: UniverseState,
-  provider: Pick<ModelProviderDiscovery, "providerId" | "credentialSource">,
+  provider: Pick<ModelProviderDiscovery, "providerId">,
 ): Pick<ModelProviderDiscovery, "credential" | "credentialSource" | "error"> {
-  const secret = findModelProvider(universe, credentialIdFor(provider.providerId));
+  const secret = findModelProvider(universe, providerRowIdFor(provider.providerId));
   if (secret && (secret.status !== "active" || !secret.usableForModels)) {
     return { credential: "invalid", credentialSource: "universe", error: "Provider is disabled or unusable." };
   }
-  if (secret?.status === "active" && secret.hasCredential) {
+  if (secret?.status === "active" && secret.hasSecret) {
     return { credential: "configured", credentialSource: "universe", error: null };
   }
-  // Declared without its key: the universe row wins over any deployment key.
+  // Declared without its key: the universe row wins over any shared vault.
   if (secret?.status === "active" && secret.config.type === "modelApiKey") {
     return { credential: "missing", credentialSource: "universe", error: null };
   }
   if (secret?.status === "active" && secret.config.type === "modelEndpoint") {
     return { credential: "notRequired", credentialSource: "universe", error: null };
-  }
-  const builtIn = provider.providerId === "openai" || provider.providerId === "anthropic";
-  if (builtIn && provider.credentialSource === "deployment") {
-    return { credential: "configured", credentialSource: "deployment", error: null };
   }
   return { credential: "missing", credentialSource: "none", error: null };
 }
@@ -203,7 +171,7 @@ function modelDiscovery(universe: UniverseState): ModelListResponse {
       providerId: secret.providerId,
       apiKinds: endpointApiKinds(secret),
       fetchedAtMs: Date.now(),
-      ...credentialStatus(universe, { providerId: secret.providerId, credentialSource: "universe" }),
+      ...credentialStatus(universe, { providerId: secret.providerId }),
     });
   }
   // Models discovered through a provider that lost its credential go with
@@ -216,6 +184,7 @@ function modelDiscovery(universe: UniverseState): ModelListResponse {
   return {
     models: (universe.models.models ?? []).filter((model) => !unusable.has(model.providerId)),
     providers,
+    apiKinds: universe.models.apiKinds ?? DEMO_API_KIND_EFFORTS,
   };
 }
 
@@ -225,33 +194,33 @@ export function secretRoutes(store: DemoStore): Hono {
   app.get("/:id/secrets", (c) => {
     const universe = universeFor(store, c);
     if (!universe) return notFound(c);
-    return c.json(universe.secrets);
+    return c.json({ ...universe.secrets, shared: sharedInventory(store, universe) });
   });
 
   app.post("/:id/secrets/providers", async (c) => {
     const universe = universeFor(store, c);
     if (!universe) return notFound(c);
-    const body = await readBody<{ providerId?: unknown; displayName?: unknown; credential?: unknown }>(c);
+    const body = await readBody<{ providerId?: unknown; displayName?: unknown; secret?: unknown }>(c);
     const providerId = body.providerId;
     if (providerId !== "openai" && providerId !== "anthropic") {
       return badRequest(c, "providerId must be openai or anthropic");
     }
-    if (typeof body.credential !== "string" || !body.credential) {
-      return badRequest(c, "credential is required");
+    if (typeof body.secret !== "string" || !body.secret) {
+      return badRequest(c, "secret is required");
     }
-    const credentialId = credentialIdFor(providerId);
-    if (findModelProvider(universe, credentialId)) {
+    const providerRowId = providerRowIdFor(providerId);
+    if (findModelProvider(universe, providerRowId)) {
       return conflict(c, `model provider ${providerId} already has a credential`);
     }
     const now = Date.now();
     const provider: SecretProvider = {
       providerId,
-      credentialId,
+      providerRowId,
       usableForModels: true,
       providerKind: "modelApiKey",
       displayName: optionalString(body.displayName) ?? null,
       config: { type: "modelApiKey" },
-      hasCredential: true,
+      hasSecret: true,
       status: "active",
       createdAtMs: now,
       updatedAtMs: now,
@@ -264,36 +233,36 @@ export function secretRoutes(store: DemoStore): Hono {
     const universe = universeFor(store, c);
     if (!universe) return notFound(c);
     const index = universe.secrets.providers.findIndex(
-      (provider) => provider.credentialId === c.req.param("providerId"),
+      (provider) => provider.providerRowId === c.req.param("providerId"),
     );
     if (index < 0) return notFound(c);
     const [provider] = universe.secrets.providers.splice(index, 1);
     return c.json(provider);
   });
 
-  app.post("/:id/secrets/grants", async (c) => {
+  app.post("/:id/secrets/credentials", async (c) => {
     const universe = universeFor(store, c);
     if (!universe) return notFound(c);
     const body = await readBody<{
-      grantId?: unknown;
+      credentialId?: unknown;
       displayName?: unknown;
       subjectHint?: unknown;
       exposure?: unknown;
-      token?: unknown;
+      secret?: unknown;
     }>(c);
-    if (typeof body.token !== "string" || !body.token) return badRequest(c, "token is required");
-    const grantId = optionalString(body.grantId);
-    const existing = grantId ? findGrant(universe, grantId) : undefined;
-    if (grantId && existing) return conflict(c, credentialIdConflictMessage(grantId, existing.status));
-    const grant = mintGrant(store, universe, {
-      grantId,
+    if (typeof body.secret !== "string" || !body.secret) return badRequest(c, "secret is required");
+    const credentialId = optionalString(body.credentialId);
+    const existing = credentialId ? findCredential(universe, credentialId) : undefined;
+    if (credentialId && existing) return conflict(c, credentialIdConflictMessage(credentialId, existing.status));
+    const credential = mintCredential(store, universe, {
+      credentialId,
       providerId: "static",
       providerKind: "staticToken",
       displayName: optionalString(body.displayName),
       subjectHint: optionalString(body.subjectHint),
       exposure: body.exposure === "retrievable" ? "retrievable" : "brokered",
     });
-    return c.json(grant, 201);
+    return c.json(credential, 201);
   });
 
   /// Opaque, multiline-safe values for environment-variable injection; the
@@ -301,54 +270,61 @@ export function secretRoutes(store: DemoStore): Hono {
   app.post("/:id/secrets/environment", async (c) => {
     const universe = universeFor(store, c);
     if (!universe) return notFound(c);
-    const body = await readBody<{ grantId?: unknown; displayName?: unknown; value?: unknown }>(c);
-    if (typeof body.value !== "string" || !body.value) return badRequest(c, "value is required");
-    if (body.value.includes("\0")) return badRequest(c, "environment secrets cannot contain NUL bytes");
-    const grantId = optionalString(body.grantId);
-    const existing = grantId ? findGrant(universe, grantId) : undefined;
-    if (grantId && existing) return conflict(c, credentialIdConflictMessage(grantId, existing.status));
-    const grant = mintGrant(store, universe, {
-      grantId,
+    const body = await readBody<{ credentialId?: unknown; displayName?: unknown; secret?: unknown }>(c);
+    if (typeof body.secret !== "string" || !body.secret) return badRequest(c, "secret is required");
+    if (body.secret.includes("\0")) return badRequest(c, "environment secrets cannot contain NUL bytes");
+    const credentialId = optionalString(body.credentialId);
+    const existing = credentialId ? findCredential(universe, credentialId) : undefined;
+    if (credentialId && existing) return conflict(c, credentialIdConflictMessage(credentialId, existing.status));
+    const credential = mintCredential(store, universe, {
+      credentialId,
       providerId: ENVIRONMENT_SECRET_PROVIDER_ID,
       providerKind: "staticToken",
       exposure: "retrievable",
       displayName: optionalString(body.displayName),
     });
-    return c.json(grant, 201);
+    return c.json(credential, 201);
   });
 
-  app.delete("/:id/secrets/grants/:grantId", (c) => {
+  app.delete("/:id/secrets/credentials/:credentialId", (c) => {
     const universe = universeFor(store, c);
-    const grant = universe ? findGrant(universe, c.req.param("grantId")) : undefined;
-    if (!grant) return notFound(c);
-    return c.json(revokeGrant(grant));
+    const credential = universe ? findCredential(universe, c.req.param("credentialId")) : undefined;
+    if (!universe || !credential) return notFound(c);
+    // A managed credential keeps its place; setting its value stays open.
+    const owner = managedBy(store, universe, "credential", credential.credentialId);
+    if (owner) return managedRefusal(c, owner, "credential", credential.credentialId);
+    return c.json(revokeCredential(credential));
   });
 
-  /// A new value for an active token or environment secret, kept under the
+  /// A new secret for an active token or environment secret, kept under the
   /// same id like the engine's in-place replacement; a credential declared
-  /// without a value gets its first one. The demo stores no values, so only
-  /// the grant's value flag and timestamps move.
-  app.post("/:id/secrets/grants/:grantId/replace", async (c) => {
+  /// without a secret gets its first one. The demo stores no secrets, so only
+  /// the credential's secret flag and timestamps move.
+  app.post("/:id/secrets/credentials/:credentialId/replace", async (c) => {
     const universe = universeFor(store, c);
-    const grant = universe ? findGrant(universe, c.req.param("grantId")) : undefined;
-    if (!grant) return notFound(c);
+    const credential = universe ? findCredential(universe, c.req.param("credentialId")) : undefined;
+    if (!credential) return notFound(c);
     const body = await readBody(c);
-    if (typeof body.value !== "string" || !body.value) {
-      return badRequest(c, "a new value is required");
+    if (typeof body.secret !== "string" || !body.secret) {
+      return badRequest(c, "a new secret is required");
     }
-    if (grant.providerKind !== "staticToken" || grant.status !== "active") {
-      return badRequest(c, "only active token credentials can have their value replaced");
+    if (credential.providerKind !== "staticToken" || credential.status !== "active") {
+      return badRequest(c, "only active token credentials can have their secret replaced");
     }
-    grant.hasAccessToken = true;
-    grant.updatedAtMs = Date.now();
-    return c.json(grant);
+    credential.hasSecret = true;
+    credential.updatedAtMs = Date.now();
+    return c.json(credential);
   });
 
-  /// Active grants for MCP-server credential selection.
-  app.get("/:id/credential-grants", (c) => {
+  /// Active credentials for credential selection: the universe's own, then those
+  /// of its shared vaults unless only its own are asked for.
+  app.get("/:id/credentials", (c) => {
     const universe = universeFor(store, c);
     if (!universe) return notFound(c);
-    return c.json(universe.secrets.grants.filter((grant) => grant.status === "active"));
+    const credentials = c.req.query("scope") === "own"
+      ? universe.secrets.credentials
+      : [...universe.secrets.credentials, ...sharedInventory(store, universe).credentials];
+    return c.json(credentials.filter((credential) => credential.status === "active"));
   });
 
   app.get("/:id/integrations/github", (c) => {
@@ -356,96 +332,9 @@ export function secretRoutes(store: DemoStore): Hono {
     if (!universe) return notFound(c);
     return c.json({
       apps: universe.githubApps,
-      grants: universe.secrets.grants.filter((grant) => grant.providerKind === "gitHubApp"),
+      credentials: universe.secrets.credentials.filter((credential) => credential.providerKind === "gitHubApp"),
     });
   });
-
-  app.post("/:id/integrations/github/apps", async (c) => {
-    const universe = universeFor(store, c);
-    if (!universe) return notFound(c);
-    const body = await readBody<{
-      providerId?: unknown;
-      displayName?: unknown;
-      appId?: unknown;
-      apiBaseUrl?: unknown;
-      privateKey?: unknown;
-    }>(c);
-    const appId = optionalString(body.appId);
-    if (!appId || !/^[0-9]+$/.test(appId)) return badRequest(c, "GitHub App ID must be numeric");
-    if (typeof body.privateKey !== "string" || !body.privateKey) {
-      return badRequest(c, "privateKey is required");
-    }
-    const providerId = optionalString(body.providerId) ?? `github-app:${appId}`;
-    if (universe.githubApps.some((app) => app.providerId === providerId)) {
-      return conflict(c, `credential provider ${providerId} already exists`);
-    }
-    const now = Date.now();
-    const app: GitHubApp = {
-      providerId,
-      providerKind: "gitHubApp",
-      displayName: optionalString(body.displayName) ?? null,
-      config: {
-        type: "githubApp",
-        appId,
-        apiBaseUrl: optionalString(body.apiBaseUrl) ?? DEFAULT_GITHUB_API_BASE_URL,
-      },
-      hasCredential: true,
-      status: "active",
-      createdAtMs: now,
-      updatedAtMs: now,
-    };
-    universe.githubApps.push(app);
-    return c.json(app, 201);
-  });
-
-  app.delete("/:id/integrations/github/apps/:providerId", (c) => {
-    const universe = universeFor(store, c);
-    if (!universe) return notFound(c);
-    const index = universe.githubApps.findIndex((app) => app.providerId === c.req.param("providerId"));
-    if (index < 0) return notFound(c);
-    const [app] = universe.githubApps.splice(index, 1);
-    return c.json(app);
-  });
-
-  app.get("/:id/integrations/github/apps/:providerId/installations", (c) => {
-    const universe = universeFor(store, c);
-    const app = universe?.githubApps.find((candidate) => candidate.providerId === c.req.param("providerId"));
-    if (!universe || !app) return notFound(c);
-    return c.json(installationsFor(universe, app.providerId));
-  });
-
-  app.post(
-    "/:id/integrations/github/apps/:providerId/installations/:installationId/grant",
-    async (c) => {
-      const universe = universeFor(store, c);
-      const app = universe?.githubApps.find((candidate) => candidate.providerId === c.req.param("providerId"));
-      if (!universe || !app) return notFound(c);
-      const installationId = Number(c.req.param("installationId"));
-      if (!Number.isSafeInteger(installationId) || installationId <= 0) {
-        return badRequest(c, "installationId must be a positive integer");
-      }
-      const body = await readBody<{ displayName?: unknown }>(c);
-      const installation = installationsFor(universe, app.providerId).find(
-        (candidate) => candidate.installationId === installationId,
-      );
-      const login = installation?.accountLogin ?? null;
-      const grant = mintGrant(store, universe, {
-        providerId: app.providerId,
-        providerKind: "gitHubApp",
-        exposure: "retrievable",
-        displayName: optionalString(body.displayName) ?? (login ? `GitHub: ${login}` : null),
-        subjectHint: login,
-        expiresAtMs: Date.now() + 3_600_000,
-        metadata: {
-          installation_id: installationId,
-          account_login: login,
-          repository_selection: installation?.repositorySelection ?? null,
-          permissions: installation?.permissions ?? {},
-        },
-      });
-      return c.json(grant, 201);
-    },
-  );
 
   /// Model provider keys and OpenAI-compatible endpoints (`model:<provider>`
   /// rows). `replace` swaps the row in place.
@@ -454,14 +343,14 @@ export function secretRoutes(store: DemoStore): Hono {
     if (!universe) return notFound(c);
     const body = await readBody<{
       provider?: unknown;
-      credential?: unknown;
+      secret?: unknown;
       endpoint?: unknown;
       displayName?: unknown;
       replace?: unknown;
     }>(c);
     const providerId = optionalString(body.provider) ?? "";
     if (!MODEL_PROVIDER_ID.test(providerId)) return badRequest(c, "provider id is invalid");
-    const credential = typeof body.credential === "string" && body.credential ? body.credential : null;
+    const secret = typeof body.secret === "string" && body.secret ? body.secret : null;
     const endpoint = parseEndpoint(body.endpoint);
     if (endpoint && "error" in endpoint) return badRequest(c, endpoint.error);
     const builtIn = providerId === "openai" || providerId === "anthropic";
@@ -469,26 +358,26 @@ export function secretRoutes(store: DemoStore): Hono {
     if (providerId === "anthropic" && endpoint) {
       return badRequest(c, "Anthropic-compatible endpoint overrides are not supported");
     }
-    if (!credential && !endpoint) return badRequest(c, "a model provider requires a credential or endpoint");
-    const credentialId = credentialIdFor(providerId);
-    const existing = findModelProvider(universe, credentialId);
+    if (!secret && !endpoint) return badRequest(c, "a model provider requires an API key or endpoint");
+    const providerRowId = providerRowIdFor(providerId);
+    const existing = findModelProvider(universe, providerRowId);
     if (existing && body.replace !== true) {
       return conflict(c, `model provider ${providerId} already has a credential; replace it instead`);
     }
     const config: SecretProvider["config"] = endpoint
-      ? credential
+      ? secret
         ? { type: "modelApiKey", endpoint }
         : { type: "modelEndpoint", endpoint }
       : { type: "modelApiKey" };
     const now = Date.now();
     const provider: SecretProvider = {
       providerId,
-      credentialId,
+      providerRowId,
       usableForModels: true,
       providerKind: config.type === "modelEndpoint" ? "modelEndpoint" : "modelApiKey",
       displayName: optionalString(body.displayName) ?? null,
       config,
-      hasCredential: credential !== null,
+      hasSecret: secret !== null,
       status: "active",
       createdAtMs: existing?.createdAtMs ?? now,
       updatedAtMs: now,
@@ -518,6 +407,8 @@ export function secretRoutes(store: DemoStore): Hono {
     if (!demoUniverseActions(store, universe).has("configureResource")) return c.json({ error: "universe permission required: configureResource" }, 403);
     const body = modelDefaultsPutSchema.safeParse(await readBody(c));
     if (!body.success) return badRequest(c, body.error.issues[0]?.message ?? "Invalid defaults update");
+    const owner = managedBy(store, universe, "modelDefault", body.data.slot);
+    if (owner) return managedRefusal(c, owner, "modelDefault", body.data.slot);
     if (body.data.expectedRevision !== universe.modelDefaults.revision) return conflict(c, "Model defaults changed elsewhere.");
     universe.modelDefaults = { ...universe.modelDefaults, [body.data.slot]: body.data.model, revision: universe.modelDefaults.revision + 1 };
     return c.json(universe.modelDefaults);

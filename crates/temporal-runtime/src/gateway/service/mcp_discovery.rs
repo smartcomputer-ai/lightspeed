@@ -438,7 +438,7 @@ impl BoundedReqwestClient {
                 );
             } else if parsed.invalid_token {
                 self.diagnostics.record(failure(
-                    FailureKind::GrantNeedsReauth,
+                    FailureKind::CredentialNeedsReauth,
                     "MCP endpoint rejected the OAuth token; reconnect this server",
                 ));
             }
@@ -1738,7 +1738,8 @@ pub(crate) mod tests {
         headers.insert(
             "x-upstream-token".to_owned(),
             credentials::RequestHeaderValue::Credential {
-                grant_id: credentials::CredentialGrantId::new("authgrant_upstream"),
+                credential_id: credentials::CredentialId::new("cred_upstream"),
+                vault_id: Some(uuid::Uuid::from_u128(1)),
             },
         );
         mcp::McpServerRecord {
@@ -1755,7 +1756,8 @@ pub(crate) mod tests {
             defer_loading: None,
             allow_private_network: false,
             auth_policy: mcp::McpServerAuthPolicy::None,
-            auth_grant_id: None,
+            credential_id: None,
+            credential_vault_id: None,
             headers,
             status: mcp::McpServerStatus::Active,
             revision: 1,

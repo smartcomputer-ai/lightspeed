@@ -219,6 +219,7 @@ pub fn command_rejection_to_api_error(rejection: &CommandRejection) -> api::Agen
             api::AgentApiErrorKind::Conflict
         }
         Kind::Internal => api::AgentApiErrorKind::Internal,
+        Kind::InputTypeUnsupported => api::AgentApiErrorKind::InputTypeUnsupported,
         Kind::SessionLifecycle
         | Kind::ActiveWork
         | Kind::MissingActiveRun
@@ -866,6 +867,19 @@ mod tests {
 
     const STALE_PAYLOAD: &str = "a payload already in Temporal history stopped decoding: give \
         the new field a serde default rather than changing this test";
+
+    #[test]
+    fn unsupported_input_is_its_own_api_kind() {
+        let error = command_rejection_to_api_error(&CommandRejection::new(
+            harness::CommandRejectionKind::InputTypeUnsupported,
+            "m does not accept PDFs, so the attached application/pdf cannot be sent",
+        ));
+        assert_eq!(error.kind, api::AgentApiErrorKind::InputTypeUnsupported);
+        assert_eq!(
+            error.message,
+            "m does not accept PDFs, so the attached application/pdf cannot be sent"
+        );
+    }
 
     #[test]
     fn session_start_args_decode_from_their_identity_alone() {

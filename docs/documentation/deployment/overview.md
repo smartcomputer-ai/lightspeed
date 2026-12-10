@@ -52,7 +52,7 @@ authenticates to it with `LIGHTSPEED_PLATFORM_API_TOKEN` or its `_FILE`
 variant. Trusted components can call the runtime directly with a configured
 runtime token. Each runtime token has authority across the deployment,
 including private sessions. Keep the runtime application listener private
-and publish only the required callback and daemon routes. The
+and publish only the required webhook and daemon routes. The
 [self-hosting guide](self-hosting.md#configure-the-public-edge) shows the
 routing. For access decisions and key types, see
 [Access and security](../access-and-security/overview.md).
@@ -64,7 +64,7 @@ universe without authenticating requests.
 
 | Role | Work it owns |
 | --- | --- |
-| `gateway` | HTTP API, OAuth callbacks, and bot webhook ingress. |
+| `gateway` | HTTP API and bot webhook ingress. |
 | `environment-gateway` | Connections to environments and environment lifecycle reconciliation. |
 | `sessions` | Session workflows and activities, including session and blob retention. |
 | `code` | Code Mode script execution. |

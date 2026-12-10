@@ -126,7 +126,8 @@ agent.
 New standalone sessions are private: through the Platform, only their creator
 and Owners can read them. To share a review with the team, open
 **Session actions**, choose **Share with universe…**, and confirm with **Share**. This
-also shares its sub-agents. Sharing cannot be undone.
+also shares its sub-agents. The creator or an Owner can make it private again
+with **Make private…** in the same menu.
 
 Everyone with universe access can then read the conversation, and Contributors and above can
 continue runs, steer, cancel work, or decide tool approvals. Sharing requires
@@ -353,6 +354,10 @@ Open **Filter sessions** in the session list. Under **Include**, select
 **Closed sessions**, **Sub-agent sessions**, or **Managed sessions** to show
 those conversations. **Metadata filters** accept `key=value` pairs, and
 **Metadata keys to show** adds useful values to the list.
+
+To rename a session, including an external one, open **Session actions** and
+choose **Rename…**; an empty name shows the session by its id. Contributors
+and Operators can rename their own and shared sessions, and Owners any session.
 
 Metadata is a descriptive map, for example `project=acorn` and
 `purpose=release-review`. It does not grant access or instruct the model.

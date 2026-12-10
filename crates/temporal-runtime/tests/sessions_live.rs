@@ -172,6 +172,12 @@ async fn run_compaction_live_client(
 ) -> anyhow::Result<()> {
     let store = pg_store_from_env().await?;
     support::live::seed_agent_default(&store, &model).await?;
+    support::live::provide_model_through_live_tests_vault(
+        &client,
+        store.config().universe_id,
+        &model.provider_id,
+    )
+    .await?;
     let api = GatewayAgentApi::builder(client, store)
         .with_task_queue(queue)
         .build();
@@ -210,6 +216,20 @@ async fn run_compaction_live_client(
         session_id: session_id.to_string(),
     })
     .await?;
+    // The call returns once the compaction is accepted; events report how it ended.
+    let finished = std::cell::Cell::new(None);
+    support::live::wait_for_event(&api, &session_id, |kind| match kind {
+        api::SessionEventKindView::ContextCompactionFinished { status, .. } => {
+            finished.set(Some(*status));
+            true
+        }
+        _ => false,
+    })
+    .await?;
+    assert_eq!(
+        finished.get(),
+        Some(api::ContextCompactionStatus::Succeeded)
+    );
     let view = read_session_view(&api, &session_id).await?;
     assert_eq!(
         view.config
@@ -728,6 +748,202 @@ async fn temporal_live_anthropic_messages_tool_call_round_trip() -> anyhow::Resu
         run_builtin_tool_live_client(client, queue, session_id, model)
     })
     .await
+}
+
+/// A universe whose own vault holds no model provider runs on the OpenAI key
+/// of a shared vault attached to it, through the production wiring: the
+/// vault is filled through its own address, attached at universe creation,
+/// and found through the universe's list at every request.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires ./dev.sh infra, Postgres, Temporal, and OPENAI_API_KEY (costs real money)"]
+async fn temporal_live_openai_run_uses_a_provider_from_an_attached_shared_vault()
+-> anyhow::Result<()> {
+    use api::{DeploymentApiService as _, VaultApiService as _};
+    use std::{sync::Arc, time::Duration};
+    use temporal_runtime::{
+        DeploymentStores, UniverseRuntime,
+        gateway::{
+            GatewayDeploymentApi,
+            request_context::{RequestContext, with_request_context},
+        },
+        worker::{sessions_worker, worker_runtime},
+    };
+    use temporal_workflow::{TemporalConnectionConfig, connect_temporal};
+
+    let _lock = LIVE_TEST_LOCK.lock().await;
+    let _ = dotenvy::dotenv();
+    require_storage_live_env()?;
+    let provider_from_env = |vault: &str| support::live::provider_put_from_env(vault, "openai");
+
+    let task_queue = format!("lightspeed-agent-live-{}", uuid::Uuid::new_v4().simple());
+    let runtime = worker_runtime()?;
+    let client = connect_temporal(&TemporalConnectionConfig::from_env()?).await?;
+    let universes = Arc::new(UniverseRuntime::new(
+        client.clone(),
+        task_queue.clone(),
+        None,
+        DeploymentStores::from_env().await?,
+    )?);
+    let deployment = GatewayDeploymentApi::new(universes.clone());
+    let activities = WorkerActivities::with_runtime(universes.clone());
+    let mut worker = sessions_worker(&runtime, client.clone(), task_queue, activities)?;
+    let shutdown_worker = worker.shutdown_handle();
+    let worker_future = async { worker.run().await.map_err(anyhow::Error::from) };
+    tokio::pin!(worker_future);
+
+    let universe_id = uuid::Uuid::new_v4();
+    let handle = format!(
+        "live-vault-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..12]
+    );
+    let session_id = SessionId::new(format!("shared_vault_{}", uuid::Uuid::new_v4().simple()));
+    let model = openai_live_model();
+    let as_deployment = || RequestContext::local(api::AccessScope::Deployment);
+
+    let client_future = with_request_context(
+        RequestContext::local(api::AccessScope::Universe { universe_id }),
+        async {
+            // Setup fails inside this future, so the cleanup below runs for it
+            // too: a vault holding a real key never outlives the test.
+            let vault_id = with_request_context(as_deployment(), async {
+                let vault = deployment
+                    .create_vault(api::DeploymentVaultCreateParams {
+                        vault_id: None,
+                        handle: handle.clone(),
+                        display_name: Some("Live test vault".to_owned()),
+                        metadata: Default::default(),
+                    })
+                    .await?
+                    .vault;
+                let declared = deployment
+                    .shared_vault_api(&handle)
+                    .await?
+                    .put_credential_provider(provider_from_env(&handle)?)
+                    .await?;
+                anyhow::ensure!(declared.provider.vault == vault.vault_id);
+                anyhow::ensure!(
+                    !declared.provider.bindable,
+                    "a shared key stays off machines"
+                );
+                deployment
+                    .create_universe(api::DeploymentUniverseCreateParams {
+                        universe_id: universe_id.to_string(),
+                        handle: None,
+                        metadata: Default::default(),
+                        protected: false,
+                        expires_at_ms: None,
+                        vaults: vec![handle.clone()],
+                    })
+                    .await?;
+                anyhow::Ok(vault.vault_id)
+            })
+            .await?;
+            let api = universes.state_for(universe_id).await?.api.clone();
+            let own = api
+                .list_credential_providers(api::CredentialProviderListParams {
+                    vault: universe_id.to_string(),
+                })
+                .await?;
+            anyhow::ensure!(
+                own.providers.is_empty(),
+                "the universe's own vault is empty"
+            );
+            let listed = api
+                .list_universe_vaults(api::UniverseVaultListParams {})
+                .await?;
+            anyhow::ensure!(
+                listed.vaults.iter().any(|vault| vault.vault_id == vault_id
+                    && vault
+                        .providers
+                        .iter()
+                        .any(|provider| provider.provider_id == "model:openai")),
+                "the attached vault's provider is listed under its vault: {:?}",
+                listed.vaults
+            );
+            let models = api
+                .list_models(api::ModelListParams {
+                    selectable_only: true,
+                })
+                .await?;
+            let openai = models
+                .providers
+                .iter()
+                .find(|provider| provider.provider_id == "openai")
+                .expect("the built-in provider is listed");
+            anyhow::ensure!(
+                openai.credential_source == api::ModelProviderCredentialSource::Vault
+                    && openai.vault.as_deref() == Some(vault_id.as_str())
+                    && openai.error.is_none(),
+                "openai resolves from the shared vault: {openai:?}"
+            );
+
+            api.start_session(SessionStartParams {
+                engine: None,
+                access: None,
+                metadata: Default::default(),
+                session_id: Some(session_id.as_str().to_owned()),
+                display_name: None,
+                config: Some(
+                    SessionConfig {
+                        model: Some(model_to_api(&model)),
+                        ..SessionConfig::default()
+                    }
+                    .into(),
+                ),
+                profile: None,
+                delete_after_close_ms: None,
+                integration: None,
+            })
+            .await?;
+            let run = start_text_run(&api, &session_id, "Reply with the word vault.").await?;
+            let run = wait_for_terminal_run(&api, &session_id, &run.id).await?;
+            anyhow::ensure!(
+                run.status == api::RunStatus::Completed,
+                "the run completes on the shared vault's key: {run:?}"
+            );
+            anyhow::Ok(())
+        },
+    );
+    tokio::pin!(client_future);
+
+    let mut worker_stopped = false;
+    let client_result = tokio::select! {
+        worker_result = worker_future.as_mut() => {
+            worker_stopped = true;
+            match worker_result {
+                Ok(()) => Err(anyhow::anyhow!("Temporal worker stopped before the live test completed")),
+                Err(error) => Err(error.context("Temporal worker failed")),
+            }
+        }
+        client_result = support::live::bounded_live_test(
+            "shared vault session",
+            support::live::LIVE_TEST_BUDGET,
+            client_future.as_mut(),
+        ) => client_result,
+    };
+
+    let workflow_id = temporal_workflow::compose_workflow_id(universe_id, &session_id);
+    let _ = client
+        .get_workflow_handle::<AgentSessionWorkflow>(workflow_id)
+        .terminate(
+            WorkflowTerminateOptions::builder()
+                .reason("shared vault live test cleanup")
+                .build(),
+        )
+        .await;
+    // Runs whatever failed above, setup included.
+    let cleanup =
+        support::live::remove_test_vault_and_universe(&deployment, universe_id, &handle).await;
+    let shutdown = if worker_stopped {
+        Ok(())
+    } else {
+        shutdown_worker();
+        tokio::time::timeout(Duration::from_secs(10), worker_future.as_mut())
+            .await
+            .map_err(|_| anyhow::anyhow!("Temporal worker did not shut down within 10 seconds"))
+            .and_then(|result| result)
+    };
+    client_result.and(cleanup).and(shutdown)
 }
 
 async fn run_checkpoint_and_bounded_reads_live_client(
@@ -1885,6 +2101,12 @@ async fn run_openai_live_client(
     let instructions = "You are Agent in a live integration test. Do not call tools for this test. Reply with the exact phrase requested by the user.";
     let model = openai_live_model();
     support::live::seed_agent_default(&store, &model).await?;
+    support::live::provide_model_through_live_tests_vault(
+        &client,
+        store.config().universe_id,
+        &model.provider_id,
+    )
+    .await?;
     let api = GatewayAgentApi::builder(client.clone(), store)
         .with_task_queue(task_queue)
         .build();
@@ -2025,6 +2247,12 @@ async fn run_builtin_tool_live_client(
     });
     let store = pg_store_from_env().await?;
     support::live::seed_agent_default(&store, &model).await?;
+    support::live::provide_model_through_live_tests_vault(
+        &client,
+        store.config().universe_id,
+        &model.provider_id,
+    )
+    .await?;
     let api = GatewayAgentApi::builder(client.clone(), store)
         .with_task_queue(task_queue)
         .build();
@@ -2311,6 +2539,12 @@ async fn run_provider_rejection_live_client(
     let store = pg_store_from_env().await?;
     let model = openai_live_model();
     support::live::seed_agent_default(&store, &model).await?;
+    support::live::provide_model_through_live_tests_vault(
+        &client,
+        store.config().universe_id,
+        &model.provider_id,
+    )
+    .await?;
     let api = GatewayAgentApi::builder(client, store)
         .with_task_queue(task_queue)
         .build();
@@ -2524,4 +2758,159 @@ async fn run_provider_rejection_live_client(
     );
     assert_eq!(retried.context_revision, replaced.context_revision);
     Ok(())
+}
+
+/// The model catalog's refusals on the production wiring. None of these runs
+/// reach a provider: each is refused, or only opens a session.
+mod model_catalog_live {
+    use super::*;
+    use support::live::{catalog_with, run_with_catalog_runtimes};
+
+    fn openai(model: &str) -> api::ModelConfig {
+        api::ModelConfig {
+            provider_id: "openai".to_owned(),
+            api_kind: "openai:responses".to_owned(),
+            model: model.to_owned(),
+        }
+    }
+
+    fn start(session_id: &SessionId, model: Option<api::ModelConfig>) -> SessionStartParams {
+        SessionStartParams {
+            engine: None,
+            access: None,
+            metadata: Default::default(),
+            session_id: Some(session_id.as_str().to_owned()),
+            display_name: None,
+            config: Some(
+                SessionConfig {
+                    model,
+                    ..SessionConfig::default()
+                }
+                .into(),
+            ),
+            profile: None,
+            delete_after_close_ms: None,
+            integration: None,
+        }
+    }
+
+    fn text_run(session_id: &SessionId, model: Option<api::ModelConfig>) -> RunStartParams {
+        RunStartParams {
+            notify_on_terminal: None,
+            submission_id: None,
+            session_id: session_id.as_str().to_owned(),
+            source: RunStartSource::Input {
+                items: vec![InputItem::Text {
+                    provenance_ref: None,
+                    origin: None,
+                    text: "Reply with the word one.".to_owned(),
+                }],
+            },
+            config: model.map(|model| api::RunStartConfig {
+                model: Some(model),
+                ..Default::default()
+            }),
+        }
+    }
+
+    fn new_session_id() -> SessionId {
+        SessionId::new(format!("catalog_live_{}", uuid::Uuid::new_v4().simple()))
+    }
+
+    fn assert_refused(error: api::AgentApiError, cause: api::ModelRefusalCause) {
+        assert_eq!(error.kind, AgentApiErrorKind::ModelNotAllowed, "{error:?}");
+        assert_eq!(
+            error.model_refusal.as_ref().map(|refusal| refusal.cause),
+            Some(cause),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "requires ./dev.sh infra or compatible Temporal + Postgres env"]
+    async fn temporal_live_session_start_refuses_a_denied_model() -> anyhow::Result<()> {
+        let _lock = LIVE_TEST_LOCK.lock().await;
+        let _ = dotenvy::dotenv();
+        require_storage_live_env()?;
+        let catalog = catalog_with(
+            "version: 1\nproviders:\n  openai:\n    models:\n      gpt-6-sol: { visibility: denied, reason: \"Retired here.\" }\n",
+        );
+
+        run_with_catalog_runtimes(catalog.clone(), catalog, |api, _client, _| async move {
+            let session_id = new_session_id();
+            let error = api
+                .start_session(start(&session_id, Some(openai("gpt-6-sol"))))
+                .await
+                .expect_err("a denied model opens no session");
+            assert_refused(error.clone(), api::ModelRefusalCause::Denied);
+            assert_eq!(
+                error
+                    .model_refusal
+                    .and_then(|refusal| refusal.reason)
+                    .as_deref(),
+                Some("Retired here.")
+            );
+            let missing = api
+                .read_session(SessionReadParams {
+                    session_id: session_id.as_str().to_owned(),
+                    run_limit: None,
+                })
+                .await
+                .expect_err("no session was created");
+            assert_eq!(missing.kind, AgentApiErrorKind::NotFound);
+            Ok(Vec::new())
+        })
+        .await
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "requires ./dev.sh infra or compatible Temporal + Postgres env"]
+    async fn temporal_live_run_override_outside_the_allow_list_is_refused() -> anyhow::Result<()> {
+        let _lock = LIVE_TEST_LOCK.lock().await;
+        let _ = dotenvy::dotenv();
+        require_storage_live_env()?;
+        let catalog = catalog_with("version: 1\nproviders:\n  openai:\n    allow: [gpt-6-sol]\n");
+
+        run_with_catalog_runtimes(catalog.clone(), catalog, |api, _client, _| async move {
+            let session_id = new_session_id();
+            api.start_session(start(&session_id, Some(openai("gpt-6-sol"))))
+                .await?;
+            let error = api
+                .start_run(text_run(&session_id, Some(openai("gpt-6.1-terra"))))
+                .await
+                .expect_err("the run names a model outside the allow list");
+            assert_refused(error, api::ModelRefusalCause::NotInAllowList);
+            Ok(vec![session_id])
+        })
+        .await
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "requires ./dev.sh infra or compatible Temporal + Postgres env"]
+    async fn temporal_live_a_session_whose_model_becomes_denied_fails_its_next_run()
+    -> anyhow::Result<()> {
+        let _lock = LIVE_TEST_LOCK.lock().await;
+        let _ = dotenvy::dotenv();
+        require_storage_live_env()?;
+        // The gateway admitted the session under the old catalog; the worker
+        // preparing its next run has the new one.
+        let before = llm_catalog::ModelCatalog::builtin();
+        let after = catalog_with("version: 1\nproviders:\n  openai:\n    deny: [gpt-6-*]\n");
+
+        run_with_catalog_runtimes(before, after, |api, _client, _| async move {
+            let session_id = new_session_id();
+            api.start_session(start(&session_id, Some(openai("gpt-6-sol"))))
+                .await?;
+            let error = api
+                .start_run(text_run(&session_id, None))
+                .await
+                .expect_err("run preparation refuses the model");
+            assert_refused(error, api::ModelRefusalCause::InDenyList);
+            // The session stays open and readable.
+            let session = read_session_view(&api, &session_id).await?;
+            assert_eq!(session.lifecycle_status, SessionLifecycleStatus::Open);
+            Ok(vec![session_id])
+        })
+        .await
+    }
 }

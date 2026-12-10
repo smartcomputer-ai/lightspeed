@@ -5,6 +5,9 @@
   "exports": {
     ".": "./src/index.ts"
   },
+  "scripts": {
+    "test": "vitest run"
+  },
   "dependencies": {
     "@zip.js/zip.js": "^2.25.0",
     "fflate": "^0.8.3",

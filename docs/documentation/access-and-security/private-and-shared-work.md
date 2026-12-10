@@ -13,10 +13,12 @@ Suppose you start a session to review Acorn's release. The header shows
 
 ![The sharing confirmation lists who will be able to see the session and its sub-agents.](../images/session-share.png)
 
-Sharing is permanent. It opens the conversation and its existing sub-agents to
-everyone with access to the universe, including people who join later. Viewers
-can read it. Contributors and higher roles can continue it, subject to their
-permissions and the session's lifecycle.
+Sharing opens the conversation and its existing sub-agents to everyone with
+access to the universe, including people who join later. Viewers can read it.
+Contributors and higher roles can continue it, subject to their permissions
+and the session's lifecycle. Its creator or an Owner can make it private again
+with **Make private…**; everyone else then loses access, though not what they
+already saw.
 
 ## What each person may do
 

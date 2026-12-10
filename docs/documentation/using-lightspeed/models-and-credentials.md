@@ -10,9 +10,10 @@ For example, `openai` identifies the built-in OpenAI connection, while
 a model available on that connection. An OpenAI-compatible service can use
 the same wire format under its own provider ID and endpoint.
 
-Provider connections belong to a universe. Use Operator or Owner access
-to configure them on the **Models** page. Once connected, select the model in
-a [profile](profiles-and-instructions.md) or session setup.
+Provider connections belong to a universe or to a shared vault attached to
+it. Use Operator or Owner access to configure a universe's providers on the
+**Models** page. Once connected, select the model in a
+[profile](profiles-and-instructions.md) or session setup.
 
 ## Connect OpenAI or Anthropic
 
@@ -115,8 +116,8 @@ Choose **Set key** in the callout or on the provider, paste the key, and save.
 The provider keeps its display name and endpoint. Until a key is set, model
 pickers do not offer its models, model discovery reports its credential as
 `missing`, and runs that use it fail with
-`model provider ID has no API key yet; set it under Models`. A deployment
-fallback key is not used for such a provider.
+`model provider ID has no API key yet; set it under Models`. A provider with
+the same ID in a shared vault is not used instead.
 
 From the CLI, `lightspeed model provider list` shows such a provider as
 `active (no API key)`. `lightspeed model provider put ID` with an API key
@@ -168,9 +169,15 @@ do not need to appear in discovery. Adding a provider credential alone does
 not choose a default.
 
 For a new session, an explicit session model takes precedence over the
-profile's model, followed by the universe's **Agent runs** default. If all
-three are unset, creation fails with `modelDefaultUnset`; Lightspeed does
-not assume an OpenAI route. An explicit model works without a universe default.
+profile's model, followed by the universe's **Agent runs** default. If none is
+set, creation fails with `modelDefaultUnset`; there is no deployment-wide
+default, and Lightspeed does not assume an OpenAI route. An explicit model
+works without a universe default.
+
+A [template](../deployment/universe-templates.md) can set these defaults for
+many universes. A default it set shows **From template** followed by the
+template's name. You can still change it, but the template writes its own
+choice again the next time it is applied.
 
 The resolved model is saved in the session. Changing or clearing a default
 does not retarget existing sessions or admitted work. Applying
@@ -203,28 +210,63 @@ reports why dictation is unavailable. Check the selected speech route and its
 credential, browser recording support, microphone permission, and a secure
 browser origin.
 
-## Understand deployment credentials
+## Understand shared vaults
 
-An operator can supply deployment-level OpenAI or Anthropic credentials.
-Those are fallback credentials when the universe has no corresponding model
-record. A universe-specific record takes precedence.
+A Platform Admin creates shared vaults under **Admin → Platform → Vaults** and
+sets, on a vault's page under **Where it applies**, which universes it reaches.
+A pipeline can manage them too, as a
+[deployment workload](../deployment/configuration.md#manage-shared-vaults-and-templates-from-a-pipeline)
+with the `manageVaults` permission. Each rule has one of these scopes:
 
-This precedence is intentional. If a universe record exists but is disabled
-or cannot supply a usable credential, the request fails rather than silently
-using the deployment's credential. Removing the built-in provider record
-allows fallback again. Consider that difference when rotating or disabling
-keys.
+| Scope | Reaches |
+| --- | --- |
+| All universes | Every universe the Platform manages. |
+| An organization | The universes of that organization. |
+| Personal organizations | The universes of every personal organization. |
+
+Each rule is **required** or **offered**. A required vault is attached to every
+universe it reaches and cannot be removed there. An offered vault is attached
+only when a universe's Owner chooses it under **Settings → General → Shared
+vaults**, where they also order and remove their choices. When a vault is both
+required and offered for a universe, it is required.
+
+A model provider is looked up by ID in this order, and the first record found
+is used:
+
+1. The universe's own providers.
+2. Vaults the universe chose, in the order chosen.
+3. Required vaults of its organization, then of personal organizations, then
+   of all universes. A rule's position orders vaults of the same scope.
+
+If the first record is disabled or has no usable key, the request fails rather
+than using a later vault. **Models** shows providers from a shared vault as
+read-only.
+
+A universe uses at most seven shared vaults. A change is refused while it would
+remove a vault that one of a universe's MCP servers or environment bindings
+still uses, or give a universe more than seven; the refusal names those
+universes. Deleting a vault removes its rules and detaches it everywhere, with
+the same refusal.
+
+Through the API, each vault's credentials and providers are managed under
+`/api/v1/vaults/{vault}/…`. A universe's own vault is named by the universe's
+UUID, and a shared vault by its UUID or handle.
+`GET /api/v1/universes/{universe}/vaults` lists the vaults a universe uses,
+in lookup order, with what each holds; it never returns a secret. On the
+CLI, `--include-attached` on `credential list` and `model provider list`
+shows the shared vaults' entries beside the universe's own.
 
 `LIGHTSPEED_CHAT_PROVIDER` and `LIGHTSPEED_CHAT_MODEL` are retired. The runtime
 refuses startup if either is set. Remove them and configure each universe's
-model defaults instead. Provider credentials and transport settings remain
-deployment options, as listed in the
+model defaults instead. Provider transport settings remain deployment
+options, as listed in the
 [environment-variable reference](../reference/environment-variables.md).
 
 The API also supports model OAuth records that refer to a suitable stored
-grant and audience. The broker refreshes access tokens for those records.
-There is no general model OAuth setup flow in the current web app; integrations
-that need it should use the authentication types and methods in the
+credential and audience. The broker refreshes access tokens for those records.
+Lightspeed has no model sign-in flow. An integration that obtains the tokens
+itself stores them with `credentials/create`, passing the refresh settings in
+its `oauth` field; see the
 [API reference](../../../crates/api/contract/api-reference.md).
 
 ## Check capability compatibility
@@ -243,11 +285,11 @@ Verify the input types used by your actual tasks.
 
 | Symptom | What to check |
 | --- | --- |
-| Creating a session reports `modelDefaultUnset` | Choose the universe's Agent runs default, or select a model explicitly in the session or profile. |
+| Creating a session reports `modelDefaultUnset` | Choose the universe's Agent runs default, or select a model in the session or profile. |
 | Runtime startup rejects `LIGHTSPEED_CHAT_PROVIDER` or `LIGHTSPEED_CHAT_MODEL` | Remove the retired variables and configure universe defaults through Models or the CLI. |
 | The provider connects but the model is missing | Refresh discovery or enter the exact route manually. Confirm that the credential can access that model. |
 | A run fails with `model provider ID has no API key yet` | The provider was created without its key. Choose **Set key** on **Models**. See [Set a key a provider is waiting for](#set-a-key-a-provider-is-waiting-for). |
-| Authentication fails despite a deployment key | Check for an existing universe provider record. Disabled or unusable records block fallback. |
+| Authentication fails despite a provider in a shared vault | Check for a universe provider record with the same ID. Disabled or unusable records stop the lookup. |
 | A compatible service is unreachable | Test reachability from the gateway and session-worker network, and check the base URL and API path. |
 | A request rejects tools or generation parameters | Reduce the setup to the supported capabilities and leave optional parameters unset. Discovery alone does not establish feature compatibility. Some current Anthropic models refuse a forced tool choice. |
 | The provider refuses a request after a model switch | The run failed with the provider's message and the session is still open. Switch back to the earlier model, or start a new session on the new one. |

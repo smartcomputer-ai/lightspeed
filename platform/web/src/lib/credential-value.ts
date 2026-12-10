@@ -1,40 +1,40 @@
-import type { CredentialGrantOption, McpServer, SecretsInventory } from "@/api";
+import type { CredentialOption, McpServer, SecretsInventory } from "@/api";
 
 /// A token credential can be declared without its value (configuration as
 /// code names it; a person sets the value later). It stays active and can be
 /// referenced, but anything that uses it fails until the value is set.
 export function credentialNeedsValue(
-  grant: Pick<CredentialGrantOption, "providerKind" | "status" | "hasAccessToken">,
+  credential: Pick<CredentialOption, "providerKind" | "status" | "hasSecret">,
 ): boolean {
-  return grant.providerKind === "staticToken" && grant.status === "active" && grant.hasAccessToken === false;
+  return credential.providerKind === "staticToken" && credential.status === "active" && credential.hasSecret === false;
 }
 
 /// Appended to a credential's label wherever one is chosen from a list.
 export const NO_VALUE_SUFFIX = " (no value yet)";
 
 export function credentialValueSuffix(
-  grant: Pick<CredentialGrantOption, "providerKind" | "status" | "hasAccessToken">,
+  credential: Pick<CredentialOption, "providerKind" | "status" | "hasSecret">,
 ): string {
-  return credentialNeedsValue(grant) ? NO_VALUE_SUFFIX : "";
+  return credentialNeedsValue(credential) ? NO_VALUE_SUFFIX : "";
 }
 
-export function credentialName(grant: Pick<CredentialGrantOption, "grantId" | "displayName" | "subjectHint">): string {
-  return grant.displayName || grant.subjectHint || grant.grantId;
+export function credentialName(credential: Pick<CredentialOption, "credentialId" | "displayName" | "subjectHint">): string {
+  return credential.displayName || credential.subjectHint || credential.credentialId;
 }
 
-/// The credentials among `grantIds` that have no value yet, once each, in
+/// The credentials among `credentialIds` that have no value yet, once each, in
 /// the order given. Ids with no matching credential are left out.
-export function referencedCredentialsNeedingValue<T extends CredentialGrantOption>(
-  grantIds: Iterable<string | null | undefined>,
-  grants: readonly T[],
+export function referencedCredentialsNeedingValue<T extends CredentialOption>(
+  credentialIds: Iterable<string | null | undefined>,
+  credentials: readonly T[],
 ): T[] {
   const seen = new Set<string>();
   const result: T[] = [];
-  for (const grantId of grantIds) {
-    if (!grantId || seen.has(grantId)) continue;
-    seen.add(grantId);
-    const grant = grants.find((candidate) => candidate.grantId === grantId);
-    if (grant && credentialNeedsValue(grant)) result.push(grant);
+  for (const credentialId of credentialIds) {
+    if (!credentialId || seen.has(credentialId)) continue;
+    seen.add(credentialId);
+    const credential = credentials.find((candidate) => candidate.credentialId === credentialId);
+    if (credential && credentialNeedsValue(credential)) result.push(credential);
   }
   return result;
 }
@@ -42,9 +42,9 @@ export function referencedCredentialsNeedingValue<T extends CredentialGrantOptio
 /// Every credential an MCP server sends: its bearer credential and the
 /// credentials in its request headers.
 export function mcpServerCredentialIds(server: Pick<McpServer, "credential" | "headers">): string[] {
-  const ids = server.credential?.grantId ? [server.credential.grantId] : [];
+  const ids = server.credential?.credentialId ? [server.credential.credentialId] : [];
   for (const header of Object.values(server.headers ?? {})) {
-    if (header.type === "credential") ids.push(header.grantId);
+    if (header.type === "credential") ids.push(header.credentialId);
   }
   return ids;
 }
@@ -53,20 +53,20 @@ export function mcpServerCredentialIds(server: Pick<McpServer, "credential" | "h
 /// "model provider anthropic". Environment bindings are read per environment
 /// and are not included.
 export function credentialUsers(
-  grantId: string,
+  credentialId: string,
   mcpServers: readonly McpServer[],
   secrets: SecretsInventory | undefined,
 ): string[] {
   const users: string[] = [];
   for (const server of mcpServers) {
-    if (mcpServerCredentialIds(server).includes(grantId)) {
+    if (mcpServerCredentialIds(server).includes(credentialId)) {
       users.push(`MCP server ${server.displayName?.trim() || server.serverId}`);
     }
   }
   for (const provider of secrets?.providers ?? []) {
     const endpoint = provider.config.type === "githubApp" ? undefined : provider.config.endpoint;
     const headers = endpoint?.headers ?? {};
-    if (Object.values(headers).some((header) => header.type === "credential" && header.grantId === grantId)) {
+    if (Object.values(headers).some((header) => header.type === "credential" && header.credentialId === credentialId)) {
       users.push(`model provider ${provider.displayName ?? provider.providerId}`);
     }
   }

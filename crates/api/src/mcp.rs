@@ -22,42 +22,13 @@ pub struct McpServerView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential: Option<McpServerCredential>,
     /// Extra request headers, keyed by lowercased name. Credential headers
-    /// show only the credential id; the token is never returned.
+    /// show only the credential id; the secret is never returned.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, RequestHeader>,
     pub status: McpServerStatus,
     pub revision: u64,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
-}
-
-/// Read-only authentication discovery for a prospective MCP endpoint. A
-/// missing OAuth result is deliberately inconclusive: the server may be
-/// public, use bearer auth, or expose OAuth metadata only through an explicit
-/// URL. No catalog or auth records are created by this probe.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct McpServerAuthDiscoverParams {
-    pub server_url: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct McpOAuthDiscoveryView {
-    pub resource: String,
-    #[serde(default)]
-    pub authorization_servers: Vec<String>,
-    /// Scopes advertised by current protected-resource/authorization-server
-    /// metadata. Advisory only; clients must not silently expand consent.
-    #[serde(default)]
-    pub scopes_supported: Vec<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct McpServerAuthDiscoverResponse {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub oauth: Option<McpOAuthDiscoveryView>,
 }
 
 /// Live, non-persisting tool discovery for a configured MCP server.
@@ -115,8 +86,8 @@ pub struct McpToolAnnotationsView {
 #[serde(rename_all = "camelCase")]
 pub enum McpToolDiscoveryFailureCode {
     CredentialAbsent,
-    GrantNeedsReauth,
-    GrantAudienceMismatch,
+    CredentialNeedsReauth,
+    CredentialAudienceMismatch,
     Unauthorized,
     Forbidden,
     AdditionalConsentRequired,
@@ -185,8 +156,8 @@ pub enum McpServerAuthPolicy {
     },
 }
 
-/// Non-secret universe credential selected by this configured MCP server.
-/// Token material remains in the credentials subsystem and is never returned.
+/// Non-secret credential selected by this configured MCP server. Token
+/// material remains in the credentials subsystem and is never returned.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(
     tag = "type",
@@ -194,8 +165,15 @@ pub enum McpServerAuthPolicy {
     rename_all_fields = "camelCase"
 )]
 pub enum McpServerCredential {
-    #[serde(rename = "authGrant")]
-    CredentialGrant { grant_id: String },
+    Credential {
+        credential_id: String,
+        /// The vault that holds the credential: a shared vault's id or
+        /// handle, or the universe's id for its own vault. Omit it to have
+        /// the credential looked up through the universe's vaults when the
+        /// server is written. Reads return the vault id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vault: Option<String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

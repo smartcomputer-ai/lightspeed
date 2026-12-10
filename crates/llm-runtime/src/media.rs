@@ -17,18 +17,21 @@
 //! provider and model: [`RequestMedia`] omits the oldest media when the
 //! request would carry too many items or too many bytes.
 //!
-//! A route known to accept text only carries no media at all:
-//! [`MediaRoute`] decides, entry by entry, whether media lowers as usual, is
-//! replaced by a note, or fails the request.
+//! A route known to accept only some media, or text only, carries no media
+//! it does not take: [`MediaRoute`] decides, entry by entry, whether media
+//! lowers as usual, is replaced by a note, or fails the request. When nothing
+//! describes the model, the provider judges; a request it rejects while
+//! carrying media the run did not bring is sent once more without that media,
+//! see [`HistoryMedia`].
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::Cursor;
 use std::sync::{Mutex, OnceLock};
 
 use base64::Engine as _;
 use harness::{
-    BlobRef, ContextEntry, ContextEntryId, ContextEntryKind, ContextEntrySource, RunId,
-    storage::BlobStore,
+    BlobRef, ContextEntry, ContextEntryId, ContextEntryKind, ContextEntrySource, ModelInputType,
+    RunId, storage::BlobStore,
 };
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder};
@@ -83,20 +86,112 @@ pub fn binary_media_type(entry: &ContextEntry) -> Option<&str> {
     })
 }
 
-/// How the route of one request takes images and PDFs. An adapter names a
-/// route text-only when it knows that for certain; any other route is
+/// Whether `current_run` brought `entry`, as input or as steering. A request
+/// that belongs to no run brought nothing.
+fn brought_by_run(entry: &ContextEntry, current_run: Option<RunId>) -> bool {
+    let brought_by = match &entry.source {
+        ContextEntrySource::RunInput { run_id, .. }
+        | ContextEntrySource::Steering { run_id, .. } => *run_id,
+        _ => return false,
+    };
+    current_run == Some(brought_by)
+}
+
+/// The binary media a route takes besides text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MediaInputs {
+    pub images: bool,
+    pub pdfs: bool,
+}
+
+impl MediaInputs {
+    /// Images and PDFs.
+    pub const ALL: Self = Self {
+        images: true,
+        pdfs: true,
+    };
+    /// Images, but no PDFs.
+    pub const IMAGES: Self = Self {
+        images: true,
+        pdfs: false,
+    };
+    /// Text only.
+    pub const TEXT_ONLY: Self = Self {
+        images: false,
+        pdfs: false,
+    };
+
+    /// The media a model reads, from the input types recorded for its run.
+    pub fn from_input_types(types: &BTreeSet<ModelInputType>) -> Self {
+        Self {
+            images: types.contains(&ModelInputType::Image),
+            pdfs: types.contains(&ModelInputType::Pdf),
+        }
+    }
+
+    /// Whether binary media of `media_type` is taken: an image type, or
+    /// otherwise a PDF, see [`binary_media_type`].
+    fn takes(self, media_type: &str) -> bool {
+        if crate::blob_io::image_media_type(Some(media_type)).is_some() {
+            self.images
+        } else {
+            self.pdfs
+        }
+    }
+
+    /// What the model does not take, completing "this model ..." or
+    /// "<model> ...".
+    fn limitation(self) -> &'static str {
+        match (self.images, self.pdfs) {
+            (false, false) => "accepts text only",
+            (true, false) => "does not accept PDFs",
+            (false, true) => "does not accept images",
+            (true, true) => "accepts images and PDFs",
+        }
+    }
+}
+
+/// How the route of one request takes images and PDFs. An adapter limits a
+/// route only when it knows the limit for certain; any other route is
 /// `Native`, and the provider stays the judge of what its model reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MediaRoute<'a> {
     /// Media lowers as provider-native blocks.
     Native,
-    /// The route accepts text only. `model` names it in the failure a user
-    /// reads. `current_run` is the run the request generates for; a
-    /// compaction request has none.
-    TextOnly {
+    /// The route takes only the media `accepts` names; all other media is
+    /// omitted or refused, see [`MediaRoute::treatment`]. `model` names it in
+    /// the failure a user reads. `current_run` is the run the request
+    /// generates for; a compaction request has none.
+    Limited {
         model: &'a str,
+        accepts: MediaInputs,
         current_run: Option<RunId>,
     },
+    /// Media the current run did not bring is omitted, whatever its type;
+    /// media the current run brought is treated as on a `Limited` route that
+    /// takes `accepts`. Used to send a request again after the provider
+    /// rejected it while it carried such media, see
+    /// [`HistoryMedia::Withheld`].
+    Withholding {
+        model: &'a str,
+        accepts: MediaInputs,
+        current_run: Option<RunId>,
+    },
+}
+
+/// What a request does with media its current run did not bring as input or
+/// steering: anything a tool produced (a child agent's attachments
+/// included), earlier runs' input and steering, and edits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HistoryMedia {
+    /// Sent as the request's route decides.
+    #[default]
+    Sent,
+    /// Replaced by a note. The runtime sends a request this way once, after
+    /// the provider rejected it carrying such media: a model that reads no
+    /// images or PDFs, and that nothing describes, otherwise fails every
+    /// request of its session for as long as the media is in its context.
+    Withheld,
 }
 
 /// What a route does with one context entry's media.
@@ -104,44 +199,133 @@ pub enum MediaRoute<'a> {
 pub enum MediaTreatment {
     /// Lowered as usual: the route takes it, or the entry is not media.
     Lower,
-    /// Replaced by a text note. The context keeps the media, so a session
-    /// that moves to a model that reads it shows it again.
+    /// Replaced by a text note, see [`MediaRoute::omission_note`]. The
+    /// context keeps the media, so a session that moves to a model that reads
+    /// it shows it again.
     Omit,
     /// The request is refused before it is lowered, see
     /// [`MediaRoute::reject_current_run_media`].
     Reject,
 }
 
-impl MediaRoute<'_> {
-    /// A text-only route refuses media the current run brought, as input or
-    /// as steering, so whoever sent it learns it was not read. All other
-    /// media (earlier runs' input and steering, anything a tool produced,
-    /// edits) is omitted: refusing it would refuse every later request of
-    /// the session too.
-    pub fn treatment(self, entry: &ContextEntry) -> MediaTreatment {
-        let Self::TextOnly { current_run, .. } = self else {
-            return MediaTreatment::Lower;
-        };
-        if binary_media_type(entry).is_none() {
-            return MediaTreatment::Lower;
+impl<'a> MediaRoute<'a> {
+    /// A route that accepts text only.
+    pub fn text_only(model: &'a str, current_run: Option<RunId>) -> Self {
+        MediaRoute::Limited {
+            model,
+            accepts: MediaInputs::TEXT_ONLY,
+            current_run,
         }
-        let brought_by = match &entry.source {
-            ContextEntrySource::RunInput { run_id, .. }
-            | ContextEntrySource::Steering { run_id, .. } => Some(*run_id),
-            _ => None,
+    }
+
+    /// This route as a request on `model` for `current_run` sends it with
+    /// `history`. Withheld media leaves the current run's own media as this
+    /// route treats it.
+    pub fn with_history_media(
+        self,
+        history: HistoryMedia,
+        model: &'a str,
+        current_run: Option<RunId>,
+    ) -> Self {
+        match history {
+            HistoryMedia::Sent => self,
+            HistoryMedia::Withheld => MediaRoute::Withholding {
+                model,
+                accepts: self.accepts(),
+                current_run,
+            },
+        }
+    }
+
+    /// The media this route takes.
+    pub fn accepts(self) -> MediaInputs {
+        match self {
+            Self::Native => MediaInputs::ALL,
+            Self::Limited { accepts, .. } | Self::Withholding { accepts, .. } => accepts,
+        }
+    }
+
+    /// A limited route refuses media it does not take when the current run
+    /// brought it, as input or as steering, so whoever sent it learns it was
+    /// not read. All other media it does not take (earlier runs' input and
+    /// steering, anything a tool produced, edits) is omitted: refusing it
+    /// would refuse every later request of the session too. A withholding
+    /// route also omits that other media when it would take it.
+    pub fn treatment(self, entry: &ContextEntry) -> MediaTreatment {
+        let (accepts, current_run, withholding) = match self {
+            Self::Native => return MediaTreatment::Lower,
+            Self::Limited {
+                accepts,
+                current_run,
+                ..
+            } => (accepts, current_run, false),
+            Self::Withholding {
+                accepts,
+                current_run,
+                ..
+            } => (accepts, current_run, true),
         };
-        if brought_by.is_some() && brought_by == current_run {
+        let Some(media_type) = binary_media_type(entry) else {
+            return MediaTreatment::Lower;
+        };
+        let brought_now = brought_by_run(entry, current_run);
+        if withholding && !brought_now {
+            MediaTreatment::Omit
+        } else if accepts.takes(media_type) {
+            MediaTreatment::Lower
+        } else if brought_now {
             MediaTreatment::Reject
         } else {
             MediaTreatment::Omit
         }
     }
 
+    /// Whether this route, on a request for `current_run`, sends media of
+    /// `entries` that run did not bring, which [`HistoryMedia::Withheld`]
+    /// would leave out. A native route records no run, so it is named here.
+    pub fn sends_history_media(self, entries: &[ContextEntry], current_run: Option<RunId>) -> bool {
+        if matches!(self, Self::Withholding { .. }) {
+            return false;
+        }
+        entries.iter().any(|entry| {
+            binary_media_type(entry).is_some()
+                && !brought_by_run(entry, current_run)
+                && self.treatment(entry) == MediaTreatment::Lower
+        })
+    }
+
+    /// The text sent in place of media this route omits, saying why and that
+    /// loading it again would not help: `[document: a.pdf · media:3f9a2c1d4e7b
+    /// · application/pdf not shown: this model does not accept PDFs. Do not
+    /// load it again.]`. Media a withholding route omits although the model
+    /// may read it is `not shown: the provider rejected a request that
+    /// carried it`. The handle stays, so the model can still name the media,
+    /// and the text is a pure function of the entry and the route, so it
+    /// never changes between requests on one route.
+    pub fn omission_note(self, entry: &ContextEntry) -> String {
+        let announcement = crate::blob_io::media_announcement(entry);
+        let inner = announcement
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+            .unwrap_or(&announcement);
+        let accepts = self.accepts();
+        let withheld = matches!(self, Self::Withholding { .. })
+            && binary_media_type(entry).is_some_and(|media_type| accepts.takes(media_type));
+        let reason = if withheld {
+            "the provider rejected a request that carried it".to_owned()
+        } else {
+            format!("this model {}", accepts.limitation())
+        };
+        format!("[{inner} not shown: {reason}. Do not load it again.]")
+    }
+
     /// Fails with [`LlmAdapterError::InputRejected`] when the current run
     /// brought media this route cannot carry, naming every such entry. Reads
     /// no blob, so a request that cannot be sent fails before any I/O.
     pub fn reject_current_run_media(self, entries: &[ContextEntry]) -> LlmAdapterResult<()> {
-        let Self::TextOnly { model, .. } = self else {
+        let (Self::Limited { model, accepts, .. } | Self::Withholding { model, accepts, .. }) =
+            self
+        else {
             return Ok(());
         };
         let mut entry_ids = Vec::new();
@@ -156,18 +340,43 @@ impl MediaRoute<'_> {
                 media_types.push(media_type);
             }
         }
+        let limitation = accepts.limitation();
         let message = match entry_ids.len() {
             0 => return Ok(()),
             1 => format!(
-                "{model} accepts text only, so the attached {} was not sent",
+                "{model} {limitation}, so the attached {} was not sent",
                 media_types.join(", ")
             ),
             count => format!(
-                "{model} accepts text only, so the {count} attachments ({}) were not sent",
+                "{model} {limitation}, so the {count} attachments ({}) were not sent",
                 media_types.join(", ")
             ),
         };
         Err(LlmAdapterError::InputRejected { entry_ids, message })
+    }
+}
+
+/// The route for a request on `model`: the input types recorded for the run
+/// when known, else `fallback`, the adapter's default for its dialect. Known
+/// input types override the fallback in both directions: a model known to
+/// read PDFs gets them on a dialect that withholds them by default, and a
+/// model known to read text only gets no media on a native dialect.
+pub fn route_for<'a>(
+    model: &'a str,
+    input_types: Option<&BTreeSet<ModelInputType>>,
+    fallback: MediaRoute<'a>,
+    current_run: Option<RunId>,
+) -> MediaRoute<'a> {
+    let Some(types) = input_types else {
+        return fallback;
+    };
+    match MediaInputs::from_input_types(types) {
+        MediaInputs::ALL => MediaRoute::Native,
+        accepts => MediaRoute::Limited {
+            model,
+            accepts,
+            current_run,
+        },
     }
 }
 
@@ -799,8 +1008,15 @@ mod tests {
         );
     }
 
-    const TEXT_ONLY: MediaRoute<'static> = MediaRoute::TextOnly {
+    const TEXT_ONLY: MediaRoute<'static> = MediaRoute::Limited {
         model: "text-model",
+        accepts: MediaInputs::TEXT_ONLY,
+        current_run: Some(harness::RunId::new(2)),
+    };
+
+    const IMAGES_ONLY: MediaRoute<'static> = MediaRoute::Limited {
+        model: "image-model",
+        accepts: MediaInputs::IMAGES,
         current_run: Some(harness::RunId::new(2)),
     };
 
@@ -874,10 +1090,7 @@ mod tests {
 
     #[test]
     fn a_text_only_request_outside_a_run_refuses_nothing() {
-        let route = MediaRoute::TextOnly {
-            model: "text-model",
-            current_run: None,
-        };
+        let route = MediaRoute::text_only("text-model", None);
         let entries = [
             media_entry(1, run_input(2), "image/png", "[image]"),
             media_entry(2, steering(2), "application/pdf", "[document: a.pdf]"),
@@ -950,6 +1163,296 @@ mod tests {
 
         assert!(entries.iter().all(|entry| !media.is_omitted(entry)));
         assert!(media.prepared.is_empty());
+    }
+
+    #[test]
+    fn a_route_without_pdfs_keeps_images_and_omits_or_refuses_pdfs() {
+        let image = |source| media_entry(1, source, "image/png", "[image]");
+        let pdf = |source| media_entry(1, source, "application/pdf", "[document: a.pdf]");
+        let tool = |run| harness::ContextEntrySource::Tool {
+            run_id: harness::RunId::new(run),
+            turn_id: harness::TurnId::new(1),
+            batch_id: None,
+        };
+        for (entry, expected) in [
+            (image(run_input(2)), MediaTreatment::Lower),
+            (image(steering(2)), MediaTreatment::Lower),
+            (image(run_input(1)), MediaTreatment::Lower),
+            (image(tool(2)), MediaTreatment::Lower),
+            (pdf(run_input(2)), MediaTreatment::Reject),
+            (pdf(steering(2)), MediaTreatment::Reject),
+            (pdf(run_input(1)), MediaTreatment::Omit),
+            (pdf(steering(1)), MediaTreatment::Omit),
+            (pdf(tool(2)), MediaTreatment::Omit),
+            (
+                pdf(harness::ContextEntrySource::ContextEdit),
+                MediaTreatment::Omit,
+            ),
+            (
+                media_entry(1, run_input(2), "text/markdown", "[document: notes.md]"),
+                MediaTreatment::Lower,
+            ),
+        ] {
+            assert_eq!(IMAGES_ONLY.treatment(&entry), expected, "{entry:?}");
+        }
+
+        // Outside a run, as in compaction, every PDF is omitted.
+        let no_run = MediaRoute::Limited {
+            model: "image-model",
+            accepts: MediaInputs::IMAGES,
+            current_run: None,
+        };
+        assert_eq!(no_run.treatment(&pdf(run_input(2))), MediaTreatment::Omit);
+        assert_eq!(
+            no_run.treatment(&image(run_input(2))),
+            MediaTreatment::Lower
+        );
+    }
+
+    #[test]
+    fn a_route_without_pdfs_names_what_it_does_not_take() {
+        let image = media_entry(1, run_input(2), "image/png", "[image]");
+        let pdf = media_entry(2, run_input(2), "application/pdf", "[document: a.pdf]");
+        let second_pdf = media_entry(3, steering(2), "application/pdf", "[document: b.pdf]");
+
+        match IMAGES_ONLY.reject_current_run_media(&[image.clone(), pdf.clone()]) {
+            Err(LlmAdapterError::InputRejected { entry_ids, message }) => {
+                assert_eq!(entry_ids, [ContextEntryId::new(2)]);
+                assert_eq!(
+                    message,
+                    "image-model does not accept PDFs, so the attached application/pdf was \
+                     not sent"
+                );
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        match IMAGES_ONLY.reject_current_run_media(&[pdf.clone(), image.clone(), second_pdf]) {
+            Err(LlmAdapterError::InputRejected { entry_ids, message }) => {
+                assert_eq!(entry_ids, [ContextEntryId::new(2), ContextEntryId::new(3)]);
+                assert_eq!(
+                    message,
+                    "image-model does not accept PDFs, so the 2 attachments (application/pdf) \
+                     were not sent"
+                );
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert!(
+            IMAGES_ONLY
+                .reject_current_run_media(std::slice::from_ref(&image))
+                .is_ok()
+        );
+
+        let handle = harness::media::media_handle(&pdf.content.content_ref);
+        assert_eq!(
+            IMAGES_ONLY.omission_note(&pdf),
+            format!(
+                "[document: a.pdf · {handle} · application/pdf not shown: this model does not \
+                 accept PDFs. Do not load it again.]"
+            )
+        );
+        assert_eq!(
+            TEXT_ONLY.omission_note(&pdf),
+            format!(
+                "[document: a.pdf · {handle} · application/pdf not shown: this model accepts \
+                 text only. Do not load it again.]"
+            )
+        );
+    }
+
+    #[test]
+    fn known_input_types_choose_the_route() {
+        use harness::ModelInputType::{Image, Pdf, Text};
+        let run = Some(harness::RunId::new(2));
+        let known = |types: &[ModelInputType]| types.iter().copied().collect::<BTreeSet<_>>();
+        let limited = |accepts| MediaRoute::Limited {
+            model: "m",
+            accepts,
+            current_run: run,
+        };
+        let text_only_fallback = MediaRoute::text_only("m", run);
+
+        // Unknown input types keep the adapter's fallback.
+        assert_eq!(
+            route_for("m", None, MediaRoute::Native, run),
+            MediaRoute::Native
+        );
+        assert_eq!(
+            route_for("m", None, text_only_fallback, run),
+            text_only_fallback
+        );
+        // Known input types replace it in both directions.
+        for fallback in [MediaRoute::Native, text_only_fallback, IMAGES_ONLY] {
+            assert_eq!(
+                route_for("m", Some(&known(&[Text, Image, Pdf])), fallback, run),
+                MediaRoute::Native
+            );
+            assert_eq!(
+                route_for("m", Some(&known(&[Text, Image])), fallback, run),
+                limited(MediaInputs::IMAGES)
+            );
+            assert_eq!(
+                route_for("m", Some(&known(&[Text, Pdf])), fallback, run),
+                limited(MediaInputs {
+                    images: false,
+                    pdfs: true,
+                })
+            );
+            assert_eq!(
+                route_for("m", Some(&known(&[Text])), fallback, run),
+                limited(MediaInputs::TEXT_ONLY)
+            );
+        }
+    }
+
+    #[test]
+    fn omission_note_says_not_to_retry() {
+        let image = media_entry(1, run_input(1), "image/png", "[image]");
+        let handle = harness::media::media_handle(&image.content.content_ref);
+        let pdfs_only = MediaRoute::Limited {
+            model: "pdf-model",
+            accepts: MediaInputs {
+                images: false,
+                pdfs: true,
+            },
+            current_run: None,
+        };
+        assert_eq!(
+            pdfs_only.omission_note(&image),
+            format!(
+                "[image · {handle} · image/png not shown: this model does not accept images. Do \
+                 not load it again.]"
+            )
+        );
+        // The note is a pure function of the entry and the route.
+        assert_eq!(
+            pdfs_only.omission_note(&image),
+            pdfs_only.omission_note(&image)
+        );
+    }
+
+    #[test]
+    fn withheld_history_media_omits_all_but_the_current_runs_own() {
+        let image = |source| media_entry(1, source, "image/png", "[image]");
+        let pdf = |source| media_entry(1, source, "application/pdf", "[document: a.pdf]");
+        let tool = |run| harness::ContextEntrySource::Tool {
+            run_id: harness::RunId::new(run),
+            turn_id: harness::TurnId::new(1),
+            batch_id: None,
+        };
+        let run = Some(harness::RunId::new(2));
+        let native = MediaRoute::Native.with_history_media(HistoryMedia::Withheld, "m", run);
+        let images_only = IMAGES_ONLY.with_history_media(HistoryMedia::Withheld, "m", run);
+        for (entry, on_native, on_images_only) in [
+            // The current run's own media is treated as before.
+            (
+                image(run_input(2)),
+                MediaTreatment::Lower,
+                MediaTreatment::Lower,
+            ),
+            (
+                pdf(steering(2)),
+                MediaTreatment::Lower,
+                MediaTreatment::Reject,
+            ),
+            // Everything else is withheld.
+            (image(tool(2)), MediaTreatment::Omit, MediaTreatment::Omit),
+            (
+                image(run_input(1)),
+                MediaTreatment::Omit,
+                MediaTreatment::Omit,
+            ),
+            (pdf(tool(1)), MediaTreatment::Omit, MediaTreatment::Omit),
+            (
+                image(harness::ContextEntrySource::ContextEdit),
+                MediaTreatment::Omit,
+                MediaTreatment::Omit,
+            ),
+            // Text is never media.
+            (
+                media_entry(1, tool(1), "text/markdown", "[document: notes.md]"),
+                MediaTreatment::Lower,
+                MediaTreatment::Lower,
+            ),
+        ] {
+            assert_eq!(native.treatment(&entry), on_native, "{entry:?}");
+            assert_eq!(images_only.treatment(&entry), on_images_only, "{entry:?}");
+        }
+        assert_eq!(
+            MediaRoute::Native.with_history_media(HistoryMedia::Sent, "m", run),
+            MediaRoute::Native
+        );
+    }
+
+    #[test]
+    fn withheld_media_the_model_may_read_names_the_rejection() {
+        let image = media_entry(1, run_input(1), "image/png", "[image]");
+        let pdf = media_entry(2, run_input(1), "application/pdf", "[document: a.pdf]");
+        let withholding =
+            IMAGES_ONLY.with_history_media(HistoryMedia::Withheld, "m", Some(RunId::new(2)));
+        let handle =
+            |entry: &ContextEntry| harness::media::media_handle(&entry.content.content_ref);
+        assert_eq!(
+            withholding.omission_note(&image),
+            format!(
+                "[image · {} · image/png not shown: the provider rejected a request that \
+                 carried it. Do not load it again.]",
+                handle(&image)
+            )
+        );
+        assert_eq!(
+            withholding.omission_note(&pdf),
+            IMAGES_ONLY.omission_note(&pdf),
+            "media the route never takes keeps its reason"
+        );
+    }
+
+    #[test]
+    fn only_history_media_a_route_sends_can_be_withheld() {
+        let tool = harness::ContextEntrySource::Tool {
+            run_id: harness::RunId::new(2),
+            turn_id: harness::TurnId::new(1),
+            batch_id: None,
+        };
+        let tool_image = media_entry(1, tool.clone(), "image/png", "[image]");
+        let tool_pdf = media_entry(2, tool, "application/pdf", "[document: a.pdf]");
+        let own_image = media_entry(3, run_input(2), "image/png", "[image]");
+        let run = Some(harness::RunId::new(2));
+        let native = MediaRoute::Native;
+
+        assert!(native.sends_history_media(std::slice::from_ref(&tool_image), run));
+        assert!(native.sends_history_media(std::slice::from_ref(&tool_pdf), run));
+        // The run's own media is not history, whatever the route.
+        assert!(!native.sends_history_media(std::slice::from_ref(&own_image), run));
+        // A route that already omits it sends nothing to withhold.
+        assert!(!TEXT_ONLY.sends_history_media(std::slice::from_ref(&tool_image), run));
+        assert!(!IMAGES_ONLY.sends_history_media(std::slice::from_ref(&tool_pdf), run));
+        assert!(IMAGES_ONLY.sends_history_media(&[tool_pdf, tool_image.clone()], run));
+        assert!(
+            !native
+                .with_history_media(HistoryMedia::Withheld, "m", run)
+                .sends_history_media(&[tool_image, own_image], run)
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_route_without_pdfs_prepares_images_and_never_reads_pdfs() {
+        let blobs = harness::storage::InMemoryBlobStore::new();
+        let mut image = image_entry(blobs.put_bytes(png(1, 1)).await.expect("store"));
+        image.source = run_input(1);
+        // Not stored: reading it would fail the preparation.
+        let pdf = media_entry(2, run_input(1), "application/pdf", "[document: a.pdf]");
+
+        let media = RequestMedia::prepare(&blobs, &[image.clone(), pdf.clone()], IMAGES_ONLY)
+            .await
+            .expect("prepare");
+
+        assert!(matches!(
+            media.prepared.get(&image.entry_id),
+            Some(PreparedMedia::Image(_))
+        ));
+        assert!(!media.prepared.contains_key(&pdf.entry_id));
+        assert!(!media.is_omitted(&pdf));
     }
 
     #[test]

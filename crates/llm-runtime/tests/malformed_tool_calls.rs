@@ -215,7 +215,7 @@ async fn run_continues_after_the_model_sends_arguments_that_are_not_an_object() 
                     max_output_tokens: None,
                     tool_choice: None,
                 },
-                input_limit_tokens: None,
+                model_facts: Default::default(),
             }),
             max_steps: Some(64),
         })

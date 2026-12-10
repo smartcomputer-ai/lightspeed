@@ -6,7 +6,7 @@ import { useActionPermissions } from "@/lib/permissions";
 import { LightspeedMark } from "@/components/brand/lightspeed-logo";
 import { useEffect, type ComponentType, type CSSProperties, type ReactNode } from "react";
 import { Link, matchPath, NavLink, Outlet, useLocation, useMatch } from "react-router-dom";
-import { ApiKeyIcon, AppearanceIcon, AuditLogIcon, BackIcon, ResetIcon, ReducedMotionOnIcon, EnvironmentProviderIcon, SignInIcon, SettingsIcon, UniversesIcon, UserAdminIcon, UserIcon } from "@/icons";
+import { ApiKeyIcon, AppearanceIcon, AuditLogIcon, BackIcon, ResetIcon, ReducedMotionOnIcon, EnvironmentProviderIcon, ModelIcon, SignInIcon, SettingsIcon, UniversesIcon, UserAdminIcon, UserIcon, VaultIcon, TemplateIcon } from "@/icons";
 import {
   Sidebar,
   SidebarContent,
@@ -58,9 +58,12 @@ function shellMode(pathname: string): ShellMode {
 const PLATFORM_NAV: Array<{ to: string; icon: ComponentType; label: string; action: DeploymentAction }> = [
   { to: "/admin/platform/organizations", icon: UserIcon, label: "All Organizations", action: "administerOrganizations" },
   { to: "/admin/platform/users", icon: UserAdminIcon, label: "Users", action: "manageUsers" },
-  { to: "/admin/platform/audit", icon: AuditLogIcon, label: "Audit log", action: "readAudit" },
+  { to: "/admin/platform/vaults", icon: VaultIcon, label: "Vaults", action: "manageVaults" },
+  { to: "/admin/platform/templates", icon: TemplateIcon, label: "Templates", action: "manageTemplates" },
   { to: "/admin/platform/environment-providers", icon: EnvironmentProviderIcon, label: "Environment providers", action: "configureDeployment" },
+  { to: "/admin/platform/model-catalog", icon: ModelIcon, label: "Model catalog", action: "configureDeployment" },
   { to: "/admin/platform/unclaimed-universes", icon: UniversesIcon, label: "Unclaimed Universes", action: "manageUnclaimedUniverses" },
+  { to: "/admin/platform/audit", icon: AuditLogIcon, label: "Audit log", action: "readAudit" },
   { to: "/admin/platform/settings", icon: SettingsIcon, label: "Settings", action: "configureDeployment" },
 ];
 

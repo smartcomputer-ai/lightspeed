@@ -39,9 +39,11 @@ export function useAdminAccess() {
         administersUniverseIn(organization.id)),
   );
   const selected = administrable.find((organization) => organization.id === organizationId);
+  // Platform Admins switch between every team organization; others list only
+  // the organizations they belong to, plus the inherited one on screen.
   const manageable = administrable.filter(
     (organization) => isTeamOrOwnOrganization(organization) &&
-      (organization.direct !== false || organization.id === selected?.id),
+      (administersOrganizations || organization.direct !== false || organization.id === selected?.id),
   );
   const deploymentArea = PLATFORM_AREA_ACTIONS.some((action) => deployment.can(action));
   return {
@@ -64,5 +66,5 @@ export function useAdminAccess() {
 
 /// The deployment actions behind the Platform admin pages.
 export const PLATFORM_AREA_ACTIONS: readonly DeploymentAction[] = [
-  "administerOrganizations", "manageUsers", "configureDeployment", "readAudit", "manageUnclaimedUniverses",
+  "administerOrganizations", "manageUsers", "configureDeployment", "manageVaults", "manageTemplates", "readAudit", "manageUnclaimedUniverses",
 ];

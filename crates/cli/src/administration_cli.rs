@@ -54,6 +54,11 @@ enum UniverseCommand {
         /// Human-readable name for Platform provisioning.
         #[arg(long)]
         name: Option<String>,
+        /// A shared vault the universe uses, by handle or UUID. Repeat for
+        /// several, in lookup order after the universe's own vault. Direct
+        /// runtime connections only.
+        #[arg(long = "vault", value_name = "VAULT")]
+        vaults: Vec<String>,
         #[command(flatten)]
         owner: crate::platform_cli::InitialOwnerArgs,
     },
@@ -77,6 +82,28 @@ enum UniverseCommand {
     /// Rename a universe. Requests and URLs that use the previous handle
     /// stop reaching it.
     SetHandle { target: String, handle: String },
+    /// Read or set the vaults a universe uses: its own vault, then the
+    /// shared vaults its credentials and model providers are also looked up
+    /// in. Direct runtime connections only.
+    #[command(visible_alias = "vault")]
+    Vaults {
+        #[command(subcommand)]
+        command: UniverseVaultsCommand,
+    },
+}
+#[derive(Debug, Subcommand)]
+enum UniverseVaultsCommand {
+    /// List the universe's vaults in lookup order.
+    Read { target: String },
+    /// Replace the universe's shared vaults, by handle or UUID, in lookup
+    /// order after its own vault. No vaults detaches every shared vault.
+    /// Refused while one of the universe's MCP servers or environment
+    /// bindings still uses a vault that would be removed.
+    Set {
+        target: String,
+        #[arg(value_name = "VAULT")]
+        vaults: Vec<String>,
+    },
 }
 #[derive(Debug, Subcommand)]
 enum UniverseMetadataCommand {
@@ -87,7 +114,7 @@ enum UniverseMetadataCommand {
         metadata: Vec<(String, String)>,
     },
 }
-fn parse_metadata_pair(raw: &str) -> Result<(String, String), String> {
+pub(crate) fn parse_metadata_pair(raw: &str) -> Result<(String, String), String> {
     raw.split_once('=')
         .filter(|(key, _)| !key.is_empty())
         .map(|(key, value)| (key.into(), value.into()))
@@ -321,12 +348,17 @@ pub async fn universe(args: UniverseArgs) -> Result<()> {
             metadata,
             protected,
             name,
+            vaults,
             owner,
         } => {
             let id = id.unwrap_or_else(uuid::Uuid::new_v4).to_string();
             let metadata: std::collections::BTreeMap<_, _> = metadata.into_iter().collect();
             let expires_at_ms = expires_in.map(expiry_after).transpose()?;
             if active.is_platform() {
+                anyhow::ensure!(
+                    vaults.is_empty(),
+                    "--vault needs a direct runtime connection; through Platform a universe's shared vaults follow the vault rules"
+                );
                 let mut params = serde_json::json!({"organizationId":crate::platform_cli::selected_organization()?,"universeId":id,"name":name.or_else(|| handle.clone()).unwrap_or_else(|| id.clone()),"metadata":metadata});
                 if let Some(handle) = handle {
                     params["handle"] = serde_json::json!(handle);
@@ -359,6 +391,7 @@ pub async fn universe(args: UniverseArgs) -> Result<()> {
                         metadata,
                         protected: protected.unwrap_or(false),
                         expires_at_ms,
+                        vaults,
                     },
                 )
                 .await?;
@@ -464,6 +497,46 @@ pub async fn universe(args: UniverseArgs) -> Result<()> {
                 );
             }
         }
+        UniverseCommand::Vaults { command } => {
+            let response: api::UniverseVaultListResponse = match command {
+                // A universe read: whoever may read the universe may read
+                // its list.
+                UniverseVaultsCommand::Read { target } => {
+                    let connection = crate::connection::ResolvedConnection {
+                        universe: Some(target),
+                        ..active.clone()
+                    };
+                    HttpAgentApi::with_connection(connection)
+                        .request(api::METHOD_VAULTS_LIST, api::UniverseVaultListParams {})
+                        .await?
+                }
+                UniverseVaultsCommand::Set { target, vaults } => {
+                    anyhow::ensure!(
+                        !active.is_platform(),
+                        "through Platform a universe's shared vaults follow the vault rules; choose its offered vaults with `vaults` in a universe document, or in the universe's settings"
+                    );
+                    client
+                        .request(
+                            api::METHOD_DEPLOYMENT_UNIVERSES_VAULTS_PUT,
+                            api::DeploymentUniverseVaultsPutParams {
+                                universe: target,
+                                vaults,
+                            },
+                        )
+                        .await?
+                }
+            };
+            if args.json {
+                print_json(&response)?;
+            } else {
+                let rows: Vec<_> = response.vaults.iter().map(universe_vault_row).collect();
+                crate::output::table(
+                    &rows,
+                    &[("position", "#"), ("vault", "VAULT"), ("vaultId", "UUID")],
+                    "No vaults.",
+                )?;
+            }
+        }
         UniverseCommand::Read { target } => {
             let response: api::DeploymentUniverseReadResponse = client
                 .request(
@@ -475,6 +548,20 @@ pub async fn universe(args: UniverseArgs) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// One vault of a universe's list as a table row: a shared vault by its
+/// handle, the universe's own vault as `(own)`.
+fn universe_vault_row(vault: &api::UniverseVaultView) -> serde_json::Value {
+    serde_json::json!({
+        "position": vault.position,
+        "vault": if vault.own {
+            "(own)".to_owned()
+        } else {
+            vault.handle.clone().unwrap_or_default()
+        },
+        "vaultId": vault.vault_id,
+    })
 }
 
 #[derive(Debug, Args)]
@@ -585,6 +672,60 @@ mod tests {
         assert!(
             CommandLine::try_parse_from(["universe", "delete", "demo", "--wait", "0"]).is_err()
         );
+    }
+
+    #[test]
+    fn universe_vaults_are_read_and_set_in_order() {
+        let args = CommandLine::try_parse_from(["universe", "vaults", "set", "research", "b", "a"])
+            .unwrap();
+        let UniverseCommand::Vaults {
+            command: UniverseVaultsCommand::Set { target, vaults },
+        } = args.universe.command
+        else {
+            panic!("expected vaults set");
+        };
+        assert_eq!(target, "research");
+        assert_eq!(vaults, ["b", "a"]);
+        // No vaults detaches every shared vault.
+        let args = CommandLine::try_parse_from(["universe", "vaults", "set", "research"]).unwrap();
+        assert!(matches!(
+            args.universe.command,
+            UniverseCommand::Vaults {
+                command: UniverseVaultsCommand::Set { ref vaults, .. }
+            } if vaults.is_empty()
+        ));
+        let args =
+            CommandLine::try_parse_from(["universe", "create", "--vault", "b", "--vault", "a"])
+                .unwrap();
+        assert!(matches!(
+            args.universe.command,
+            UniverseCommand::Create { ref vaults, .. } if vaults == &["b", "a"]
+        ));
+    }
+
+    #[test]
+    fn a_universe_vault_row_names_the_own_vault_and_shared_handles() {
+        let own = api::UniverseVaultView {
+            vault_id: "u-1".into(),
+            position: 0,
+            own: true,
+            handle: None,
+            display_name: None,
+            credentials: Vec::new(),
+            providers: Vec::new(),
+        };
+        let shared = api::UniverseVaultView {
+            vault_id: "v-1".into(),
+            position: 1,
+            own: false,
+            handle: Some("research-shared".into()),
+            display_name: None,
+            credentials: Vec::new(),
+            providers: Vec::new(),
+        };
+        assert_eq!(universe_vault_row(&own)["vault"], "(own)");
+        assert_eq!(universe_vault_row(&shared)["vault"], "research-shared");
+        assert_eq!(universe_vault_row(&shared)["position"], 1);
     }
 
     #[test]

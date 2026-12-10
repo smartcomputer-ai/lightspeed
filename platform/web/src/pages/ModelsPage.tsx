@@ -20,6 +20,7 @@ import type { ModelDefaults } from "@/api";
 import { useActiveUniverse } from "@/lib/universes";
 import { InfoBox } from "@/components/ui/info-box";
 import { modelProviderNeedsKey } from "@/lib/model-provider-key";
+import { universeStore } from "@/lib/credential-store";
 
 export function ModelsPage() {
   const { universe, handle, isLoading } = useActiveUniverse();
@@ -52,11 +53,14 @@ function Models({ universeId }: { universeId: string }) {
   // Whether the details dialog opened on the form for a missing key.
   const [settingKey, setSettingKey] = useState(false);
   const detailsTriggerRef = useRef<HTMLElement | null>(null);
-  const { connected, isLoading, hasData, error } = useModelProviders(universeId);
+  const { connected, shared, isLoading, hasData, error } = useModelProviders(universeId);
   const invalidate = useInvalidateModelProviders(universeId);
+  const store = universeStore(universeId);
+  // The universe's own providers, then the ones it uses from shared vaults.
+  const listed = [...connected, ...shared];
 
   // Keep the details dialog on the freshest copy of its provider.
-  const current = connected.find((provider) => provider.id === selectedId) ?? null;
+  const current = listed.find((provider) => provider.id === selectedId) ?? null;
   const legacy = connected.some((entry) => !entry.provider.usableForModels);
   const needingKey = connected.filter((entry) => modelProviderNeedsKey(entry.provider));
   const openDetails = (provider: ConnectedModelProvider, trigger: HTMLElement | null, setKey: boolean) => {
@@ -87,13 +91,18 @@ function Models({ universeId }: { universeId: string }) {
           Remove it and add the provider again.
         </p>
       )}
-      {isLoading && connected.length === 0 && <LoadingNote />}
+      {isLoading && listed.length === 0 && <LoadingNote />}
       {error && <ReadError error={error} loading={!hasData} prefix="Model providers unavailable" />}
-      <ModelProviderList providers={connected} showEmpty={hasData && !error} onSelect={(provider, trigger) => openDetails(provider, trigger, false)} />
+      <ModelProviderList providers={listed} showEmpty={hasData && !error} onSelect={(provider, trigger) => openDetails(provider, trigger, false)} />
+      {shared.length > 0 && (
+        <p className="mt-3 text-sm text-muted-foreground">
+          Shared providers are managed by a Platform Admin. Adding your own provider with the same ID replaces the shared one in this universe.
+        </p>
+      )}
       <ModelDefaultsSection universeId={universeId} writable={writable} onEdit={(defaults, slot) => setEditingDefaults({ defaults, slot })} />
       {writable && (
         <AddModelProviderDialog
-          universeId={universeId}
+          store={store}
           connected={connected}
           open={addOpen}
           initialKind={initialKind}
@@ -107,7 +116,7 @@ function Models({ universeId }: { universeId: string }) {
       )}
       {writable && editingDefaults && <DefaultModelDialog universeId={universeId} initial={editingDefaults.defaults} slot={editingDefaults.slot} onClose={() => setEditingDefaults(null)} />}
       <ModelProviderDetailsDialog
-        universeId={universeId}
+        store={store}
         provider={current}
         settingKey={settingKey}
         finalFocus={detailsTriggerRef}

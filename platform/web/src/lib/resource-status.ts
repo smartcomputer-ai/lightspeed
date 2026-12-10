@@ -1,4 +1,4 @@
-import type { Environment, McpServer, SecretGrant, SecretProvider } from "@/api";
+import type { Environment, McpServer, SecretCredential, SecretProvider } from "@/api";
 import { lifecycleMessage } from "@/lib/environments";
 
 export interface ResourceStatusInfo {
@@ -7,13 +7,13 @@ export interface ResourceStatusInfo {
   description?: string;
 }
 
-export function modelProviderStatus(provider: SecretProvider, grant?: Pick<SecretGrant, "status">): ResourceStatusInfo {
+export function modelProviderStatus(provider: SecretProvider, credential?: Pick<SecretCredential, "status">): ResourceStatusInfo {
   if (provider.status === "disabled") return { label: "Disabled", tone: "neutral" };
   if (!provider.usableForModels) return { label: "Needs attention", tone: "warning", description: "Replace this legacy credential" };
   if (provider.config.type === "modelOAuth") {
-    if (!grant || grant.status === "revoked") return { label: "Needs sign-in", tone: "warning", description: "OAuth connection is missing" };
-    if (grant.status !== "active") return grantStatus(grant);
-  } else if (provider.config.type !== "modelEndpoint" && !provider.hasCredential) {
+    if (!credential || credential.status === "revoked") return { label: "Needs sign-in", tone: "warning", description: "OAuth connection is missing" };
+    if (credential.status !== "active") return credentialStatus(credential);
+  } else if (provider.config.type !== "modelEndpoint" && !provider.hasSecret) {
     // Declared without its key: sessions using it fail until a key is set.
     return { label: "No API key yet", tone: "warning" };
   }
@@ -21,8 +21,8 @@ export function modelProviderStatus(provider: SecretProvider, grant?: Pick<Secre
   return { label: "Active", tone: "positive" };
 }
 
-export function grantStatus(grant: Pick<SecretGrant, "status">): ResourceStatusInfo {
-  switch (grant.status) {
+export function credentialStatus(credential: Pick<SecretCredential, "status">): ResourceStatusInfo {
+  switch (credential.status) {
     case "active": return { label: "Connected", tone: "positive" };
     case "needsReauth": return { label: "Needs sign-in", tone: "warning", description: "Sign in again to reconnect" };
     case "failed": return { label: "Connection failed", tone: "danger" };

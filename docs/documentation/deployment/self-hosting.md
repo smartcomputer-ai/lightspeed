@@ -35,7 +35,11 @@ Before starting the application, provide:
 - A DNS name and an HTTPS reverse proxy on the application host, with a valid
   certificate. This guide uses `lightspeed.example.com` as a placeholder.
 - Outbound access to GitHub Releases, GitHub Container Registry, and the model
-  providers you plan to use.
+  providers you plan to use. If users connect MCP servers with OAuth sign-in,
+  both the Platform and the runtime need outbound HTTPS to those MCP servers
+  and their authorization servers: the Platform for discovery, client
+  registration and the code exchange, the runtime for token refresh and MCP
+  calls.
 
 Use infrastructure addresses that resolve and are reachable inside Docker.
 `localhost` in a container refers to that container. This recipe assumes a
@@ -188,7 +192,7 @@ A database URL has the form
 in credentials. Supply the connection options required by your PostgreSQL
 deployment.
 
-The public base URL generates OAuth callback and bot webhook addresses. The
+The public base URL generates bot webhook addresses. The
 environment public base URL generates daemon addresses and identifies the
 origin daemons sign when registering. The private environment gateway URL
 keeps worker-to-environment traffic on the Docker network. Set all three here
@@ -275,7 +279,7 @@ docker run -d --name lightspeed-runtime \
 ```
 
 The host mappings are loopback-only. The Platform reaches private HTTP API by
-container name on the Docker network. The host proxy reaches public callbacks
+container name on the Docker network. The host proxy reaches public webhooks
 at `127.0.0.1:18082` and daemon connections at `127.0.0.1:18083`. Docker's
 stop signal starts graceful shutdown; the timeout gives it time to finish.
 
@@ -317,17 +321,21 @@ the proxy runs on the application host.
 
 | Public path | Upstream | Purpose |
 | --- | --- | --- |
-| Exact `/ingress/credentials/callback` | `http://127.0.0.1:18082` | Runtime OAuth callback |
-| Exact `/ingress/credentials/client-metadata.json` | `http://127.0.0.1:18082` | Runtime OAuth client metadata |
 | Prefix `/ingress/webhooks/bots/` | `http://127.0.0.1:18082` | Bot webhooks |
 | Exact `/environments/connect` | `http://127.0.0.1:18083` | Daemon control WebSocket |
 | Exact `/environments/data` | `http://127.0.0.1:18083` | Daemon data WebSocket |
 | Prefixes `/environments/routes/` and `/environments/peer/` | Reject at the public edge | Private environment worker and peer routes |
 | All remaining paths | `http://127.0.0.1:3000` | Platform, including `/app/`, `/api/auth/`, and `/api/v1/` |
 
-Use the listed paths when registering OAuth redirects, webhook senders, and
-registered daemons. If you upgrade from an installation with older paths,
-update the proxy and callback settings together.
+Use the listed paths when registering webhook senders and registered daemons.
+MCP sign-in returns to the Platform's own origin at
+`/api/oauth/callback`, which the last row covers. The same row must
+keep `/api/oauth/client-metadata.json` publicly reachable: an authorization
+server that supports client-ID metadata documents fetches the Platform's
+client description from there. If you upgrade from
+an installation with older paths, update the proxy and webhook settings
+together; the runtime no longer serves `/ingress/credentials/…`, so remove
+those routes.
 
 Allow WebSocket upgrades and long-lived connections on the two public daemon
 routes. Forward the original host and scheme through the proxy's forwarded

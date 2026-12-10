@@ -12,18 +12,44 @@ class PlatformApi(TypedDict):
 
 
 class Principal(TypedDict):
-    kind: Literal['user', 'serviceUser']
+    kind: Literal['user', 'serviceUser', 'deploymentWorkload']
+    """
+    A person, an organization's service user, or a deployment workload: a pipeline the federation file names, which holds only the deployment actions the file gives it.
+    """
     id: str
     name: str
     platformAdmin: bool
     """
     Whether the principal is a Platform Admin. Credential restrictions still apply to every operation.
     """
+    deploymentActions: NotRequired[
+        list[
+            Literal[
+                'administerOrganizations',
+                'createOrganization',
+                'setUniverseQuota',
+                'manageUsers',
+                'readAudit',
+                'configureDeployment',
+                'manageVaults',
+                'manageTemplates',
+                'managePersonalUniverses',
+                'manageUnclaimedUniverses',
+                'purgeSessions',
+            ]
+        ]
+    ]
+    """
+    The deployment actions the principal holds: all of them for a Platform Admin, those the federation file gives a deployment workload, none otherwise. Credential restrictions still apply. An older Platform leaves this out; clients then fall back to platformAdmin.
+    """
 
 
 class Credential(TypedDict):
     kind: Literal['session', 'cliSession', 'personalKey', 'serviceUserKey', 'federated']
     id: str
+    """
+    The credential's id; for a deployment workload, its name.
+    """
 
 
 class Organization(TypedDict):
@@ -65,7 +91,10 @@ class PlatformSessionReadParams(TypedDict):
 
 
 class Principal1(TypedDict):
-    kind: Literal['user', 'serviceUser']
+    kind: Literal['user', 'serviceUser', 'deploymentWorkload']
+    """
+    A person, an organization's service user, or a deployment workload: a pipeline the federation file names, which holds only the deployment actions the file gives it.
+    """
     id: str
     name: str
     email: str | None
@@ -576,7 +605,7 @@ class Enrollment(TypedDict):
     subjectPattern: str
 
 
-class Organization1(TypedDict):
+class Organizations(TypedDict):
     id: str
     name: str
     handle: str
@@ -628,8 +657,20 @@ class Organization1(TypedDict):
     createdAt: str
 
 
+class Organizations1(TypedDict):
+    id: str
+    name: str
+    handle: str
+    """
+    The organization's deployment-unique name.
+    """
+
+
 class PlatformOrganizationsListResult(TypedDict):
-    organizations: list[Organization1]
+    organizations: list[Organizations | Organizations1]
+    """
+    The organizations the caller holds a role in, or administers. A deployment workload that manages vaults or templates gets every organization as its id, handle and name only.
+    """
     canCreate: bool
 
 
@@ -677,7 +718,7 @@ class MembershipPolicy1(TypedDict):
     directoryGroupMappings: NotRequired[list[DirectoryGroupMapping]]
 
 
-class Organization2(TypedDict):
+class Organization1(TypedDict):
     id: str
     name: str
     handle: str
@@ -730,7 +771,7 @@ class Organization2(TypedDict):
 
 
 class PlatformOrganizationsCreateResult(TypedDict):
-    organization: Organization2
+    organization: Organization1
 
 
 class PlatformOrganizationsReadParams(TypedDict):
@@ -753,7 +794,7 @@ class MembershipPolicy2(TypedDict):
     directoryGroupMappings: NotRequired[list[DirectoryGroupMapping]]
 
 
-class Organization3(TypedDict):
+class Organization2(TypedDict):
     id: str
     name: str
     handle: str
@@ -806,7 +847,7 @@ class Organization3(TypedDict):
 
 
 class PlatformOrganizationsReadResult(TypedDict):
-    organization: Organization3
+    organization: Organization2
 
 
 class Members6(TypedDict):
@@ -856,7 +897,7 @@ class MembershipPolicy4(TypedDict):
     directoryGroupMappings: NotRequired[list[DirectoryGroupMapping]]
 
 
-class Organization4(TypedDict):
+class Organization3(TypedDict):
     id: str
     name: str
     handle: str
@@ -909,7 +950,7 @@ class Organization4(TypedDict):
 
 
 class PlatformOrganizationsUpdateResult(TypedDict):
-    organization: Organization4
+    organization: Organization3
 
 
 class PlatformOrganizationsMembersListParams(TypedDict):
@@ -1354,3 +1395,1976 @@ class Policy2(TypedDict):
 
 class PlatformUniversesAccessPolicyPutResult(TypedDict):
     policy: Policy2
+
+
+class PlatformVaultsRulesListParams(TypedDict):
+    pass
+
+
+class Rule(TypedDict):
+    vaultId: str
+    scope: Literal['deployment', 'organization', 'personalOrganizations']
+    organizationId: str | None
+    organizationHandle: str | None
+    mode: Literal['required', 'offered']
+    position: int
+
+
+class PlatformVaultsRulesListResult(TypedDict):
+    rules: list[Rule]
+
+
+class PlatformVaultsRulesReadParams(TypedDict):
+    vault: str
+    """
+    Shared vault id or handle
+    """
+
+
+class PlatformVaultsRulesReadResult(TypedDict):
+    vaultId: str
+    rules: list[Rule]
+
+
+class Rule2(TypedDict):
+    scope: Literal['deployment', 'organization', 'personalOrganizations']
+    organization: NotRequired[str]
+    """
+    Organization id or handle; required for, and only for, the organization scope.
+    """
+    mode: Literal['required', 'offered']
+    position: NotRequired[int]
+    """
+    Orders required vaults within one scope; lower first. Default 0.
+    """
+
+
+class PlatformVaultsRulesPutParams(TypedDict):
+    vault: str
+    """
+    Shared vault id or handle
+    """
+    rules: list[Rule2]
+    """
+    Every rule of the vault; an empty list removes them all.
+    """
+    dryRun: NotRequired[bool]
+    """
+    Compute the result and the universes it would change without writing anything.
+    """
+
+
+class Rule3(TypedDict):
+    vaultId: str
+    scope: Literal['deployment', 'organization', 'personalOrganizations']
+    organizationId: str | None
+    organizationHandle: str | None
+    mode: Literal['required', 'offered']
+    position: int
+
+
+class Change(TypedDict):
+    universeId: str
+    """
+    Platform universe id
+    """
+    handle: str
+    organizationId: str
+    before: list[str]
+    """
+    Shared vault ids before, in lookup order
+    """
+    after: list[str]
+    """
+    Shared vault ids after, in lookup order
+    """
+
+
+class PlatformVaultsRulesPutResult(TypedDict):
+    vaultId: str
+    rules: list[Rule3]
+    changes: list[Change]
+    """
+    The universes whose shared vaults change.
+    """
+
+
+class PlatformUniversesVaultsReadParams(TypedDict):
+    universe: str
+
+
+class Template(TypedDict):
+    templateId: str
+    handle: str
+    displayName: str | None
+
+
+class Vault(TypedDict):
+    vaultId: str
+    handle: str
+    displayName: str | None
+    mode: Literal['required', 'offered']
+    scope: Literal['deployment', 'organization', 'personalOrganizations']
+    chosen: bool
+    """
+    For an offered vault: whether the universe chose it. Always false for a required vault.
+    """
+    attached: bool
+    """
+    Whether the vault is in the universe's list.
+    """
+    position: int | None
+    """
+    1-based place in the universe's shared vaults, or null when not attached.
+    """
+    templates: list[Template]
+    """
+    The templates installed in the universe that list the vault, in link order. A vault attached only because of them is attached but not chosen.
+    """
+
+
+class PlatformUniversesVaultsReadResult(TypedDict):
+    vaults: list[Vault]
+    """
+    Attached vaults in lookup order, then offered vaults not chosen, by handle.
+    """
+
+
+Vault1: TypeAlias = str
+
+
+class PlatformUniversesVaultsPutParams(TypedDict):
+    universe: str
+    vaults: list[Vault1]
+    """
+    The chosen offered vaults, by id or handle, in lookup order.
+    """
+    dryRun: NotRequired[bool]
+    """
+    Compute the result and the universes it would change without writing anything.
+    """
+
+
+class Vault2(TypedDict):
+    vaultId: str
+    handle: str
+    displayName: str | None
+    mode: Literal['required', 'offered']
+    scope: Literal['deployment', 'organization', 'personalOrganizations']
+    chosen: bool
+    """
+    For an offered vault: whether the universe chose it. Always false for a required vault.
+    """
+    attached: bool
+    """
+    Whether the vault is in the universe's list.
+    """
+    position: int | None
+    """
+    1-based place in the universe's shared vaults, or null when not attached.
+    """
+    templates: list[Template]
+    """
+    The templates installed in the universe that list the vault, in link order. A vault attached only because of them is attached but not chosen.
+    """
+
+
+class PlatformUniversesVaultsPutResult(TypedDict):
+    vaults: list[Vault2]
+    changes: list[Change]
+    """
+    The universes whose shared vaults change.
+    """
+
+
+class PlatformTemplatesListParams(TypedDict):
+    tag: NotRequired[str]
+    """
+    Only templates with this tag.
+    """
+
+
+class Rule4(TypedDict):
+    scope: Literal['deployment', 'organization', 'personalOrganizations']
+    organizationId: str | None
+    organizationHandle: str | None
+    mode: Literal['required', 'offered']
+    takeOver: bool
+    starter: bool
+
+
+class Template2(TypedDict):
+    id: str
+    handle: str
+    displayName: str | None
+    description: str | None
+    tags: list[str]
+    metadata: dict[str, str]
+    contentHash: str
+    entryCount: int
+    """
+    Entries across all sections: each model default slot and each workspace counts as one; vaults do not.
+    """
+    rules: list[Rule4]
+    linkCount: int
+    pendingCount: int
+    incompleteCount: int
+    updatedBy: str | None
+    """
+    Who last changed the template: a person's or service user's name, or the name of the process that did.
+    """
+    updatedAt: str
+
+
+class PlatformTemplatesListResult(TypedDict):
+    templates: list[Template2]
+
+
+class PlatformTemplatesReadParams(TypedDict):
+    template: str
+    """
+    Template id or handle
+    """
+
+
+Tag: TypeAlias = str
+
+
+class AgentRun(TypedDict):
+    providerId: str
+    apiKind: str
+    model: str
+
+
+class SpeechToText(TypedDict):
+    providerId: str
+    apiKind: str
+    model: str
+
+
+class ModelDefaults(TypedDict):
+    """
+    The universe's model defaults, by slot.
+    """
+
+    agentRun: NotRequired[AgentRun]
+    speechToText: NotRequired[SpeechToText]
+
+
+class Files(TypedDict):
+    path: str
+    content: str
+    """
+    The file's content, as UTF-8 text without a NUL character.
+    """
+    executable: NotRequired[bool]
+    """
+    Whether the file is executable. Default false.
+    """
+
+
+class Files1(TypedDict):
+    path: str
+    contentBase64: str
+    """
+    The file's content, base64 encoded.
+    """
+    executable: NotRequired[bool]
+    """
+    Whether the file is executable. Default false.
+    """
+
+
+class Directory(TypedDict):
+    path: str
+    content: str
+    """
+    The file's content, as UTF-8 text without a NUL character.
+    """
+    executable: NotRequired[bool]
+    """
+    Whether the file is executable. Default false.
+    """
+
+
+class Directory1(TypedDict):
+    path: str
+    contentBase64: str
+    """
+    The file's content, base64 encoded.
+    """
+    executable: NotRequired[bool]
+    """
+    Whether the file is executable. Default false.
+    """
+
+
+class Files2(TypedDict):
+    path: str
+    directory: list[Directory | Directory1]
+    """
+    Every file in the directory, with paths relative to it. The folders their paths imply are created.
+    """
+
+
+class Workspace(TypedDict):
+    workspaceId: str
+    displayName: NotRequired[str]
+    """
+    The workspace's name, set at every apply.
+    """
+    contents: NotRequired[Literal['managed', 'open']]
+    """
+    `managed`: `files` are the whole workspace, which is read-only, attached with `read` only, and deleted when the declaration goes. `open`: `files` seed a missing workspace once; later applies never touch its files, and it is released when the declaration goes. Default `open`.
+    """
+    files: NotRequired[list[Files | Files1 | Files2]]
+    """
+    Files relative to the workspace root, each a file or a directory, given inline. No two overlap. With `managed` they are the whole workspace, and none means an empty one; with `open` they are the seed files.
+    """
+    snapshotRef: NotRequired[str]
+    """
+    The workspace's files as one committed VFS snapshot, in place of `files`: for a template, a snapshot in the template store; for a universe document, one in the universe itself. Uploaded before the put; a dry run accepts one not uploaded yet.
+    """
+
+
+Vault3: TypeAlias = str
+
+
+class Content(TypedDict):
+    displayName: NotRequired[str]
+    description: NotRequired[str]
+    tags: NotRequired[list[Tag]]
+    """
+    Free labels for grouping and filtering; the Platform gives them no meaning.
+    """
+    metadata: NotRequired[dict[str, str]]
+    """
+    Facts about the template that something displays or reads, with the rules of a universe's metadata.
+    """
+    credentials: NotRequired[list[dict[str, Any]]]
+    """
+    Token credentials, as a universe document's `credentials` entries, never with a secret.
+    """
+    modelDefaults: NotRequired[ModelDefaults]
+    """
+    The universe's model defaults, by slot.
+    """
+    mcpServers: NotRequired[list[dict[str, Any]]]
+    """
+    MCP servers, as a universe document's `mcpServers` entries.
+    """
+    profiles: NotRequired[list[dict[str, Any]]]
+    """
+    Profiles, as a universe document's `profiles` entries, with includes already inlined.
+    """
+    workspaces: NotRequired[list[Workspace]]
+    """
+    Workspaces, owned whole, with their files inline or as a snapshot.
+    """
+    vaults: NotRequired[list[Vault3]]
+    """
+    Shared vaults, by handle or id, that the template attaches while it is installed, where a rule of the vault offers or requires it for the universe. A starter copy makes them the universe's own choices.
+    """
+
+
+class Template3(TypedDict):
+    """
+    The template. A Platform Admin sees every rule; anyone else sees only the rules that reach a universe they can see, and no `updatedBy`.
+    """
+
+    id: str
+    handle: str
+    displayName: str | None
+    description: str | None
+    tags: list[str]
+    metadata: dict[str, str]
+    contentHash: str
+    entryCount: int
+    """
+    Entries across all sections: each model default slot and each workspace counts as one; vaults do not.
+    """
+    rules: list[Rule4]
+    linkCount: int
+    pendingCount: int
+    incompleteCount: int
+    updatedBy: str | None
+    """
+    Who last changed the template: a person's or service user's name, or the name of the process that did.
+    """
+    updatedAt: str
+    content: Content
+
+
+class Entry(TypedDict):
+    kind: Literal[
+        'credential', 'modelDefault', 'mcpServer', 'profile', 'workspace', 'vault'
+    ]
+    resourceId: str
+    outcome: Literal[
+        'created',
+        'updated',
+        'unchanged',
+        'takenOver',
+        'skipped',
+        'failed',
+        'removed',
+        'released',
+        'present',
+    ]
+    """
+    `removed`: a resource the template no longer declares, or that an uninstall ends, was removed. `released`: an open workspace the template no longer declares, or that an uninstall ends, stays as an ordinary workspace and is no longer owned. `present`: a starter copy found the id taken and left it alone, which is not a failure.
+    """
+    heldByTemplate: NotRequired[str | None]
+    """
+    For a skipped entry: the handle of the template that owns the id, or null when a resource no template owns holds it.
+    """
+    message: NotRequired[str]
+    """
+    Why an entry was skipped or failed, or that a resource changed outside the Platform was replaced.
+    """
+
+
+class Report(TypedDict):
+    hash: str
+    """
+    The content hash this apply wrote.
+    """
+    startedAt: str
+    finishedAt: str
+    entries: list[Entry]
+    error: NotRequired[str]
+    """
+    A failure that stopped the apply before its entries, such as the runtime being unreachable.
+    """
+
+
+class Link(TypedDict):
+    universeId: str
+    """
+    Platform universe id
+    """
+    universeHandle: str
+    organizationId: str
+    templateId: str
+    templateHandle: str
+    mode: Literal['required', 'offered']
+    """
+    Required by a rule, or chosen by the universe from an offered template.
+    """
+    takeOver: bool
+    starter: bool
+    """
+    Whether the winning rule hands the template out as a copy rather than installing it.
+    """
+    status: Literal['pending', 'applied', 'incomplete', 'copied', 'removing']
+    upToDate: bool
+    """
+    Whether the last apply wrote the template's current content. A copy keeps the content it was made from.
+    """
+    appliedAt: str | None
+    nextAttemptAt: str | None
+    attempts: int
+    report: Report | None
+
+
+class PlatformTemplatesReadResult(TypedDict):
+    template: Template3
+    """
+    The template. A Platform Admin sees every rule; anyone else sees only the rules that reach a universe they can see, and no `updatedBy`.
+    """
+    links: list[Link]
+    """
+    Every link of the template; given to Platform Admins only, empty otherwise.
+    """
+
+
+class ModelDefaults1(TypedDict):
+    """
+    The universe's model defaults, by slot.
+    """
+
+    agentRun: NotRequired[AgentRun]
+    speechToText: NotRequired[SpeechToText]
+
+
+class Files3(TypedDict):
+    path: str
+    content: str
+    """
+    The file's content, as UTF-8 text without a NUL character.
+    """
+    executable: NotRequired[bool]
+    """
+    Whether the file is executable. Default false.
+    """
+
+
+class Files4(TypedDict):
+    path: str
+    contentBase64: str
+    """
+    The file's content, base64 encoded.
+    """
+    executable: NotRequired[bool]
+    """
+    Whether the file is executable. Default false.
+    """
+
+
+class Directory2(TypedDict):
+    path: str
+    content: str
+    """
+    The file's content, as UTF-8 text without a NUL character.
+    """
+    executable: NotRequired[bool]
+    """
+    Whether the file is executable. Default false.
+    """
+
+
+class Directory3(TypedDict):
+    path: str
+    contentBase64: str
+    """
+    The file's content, base64 encoded.
+    """
+    executable: NotRequired[bool]
+    """
+    Whether the file is executable. Default false.
+    """
+
+
+class Files5(TypedDict):
+    path: str
+    directory: list[Directory2 | Directory3]
+    """
+    Every file in the directory, with paths relative to it. The folders their paths imply are created.
+    """
+
+
+class Workspace1(TypedDict):
+    workspaceId: str
+    displayName: NotRequired[str]
+    """
+    The workspace's name, set at every apply.
+    """
+    contents: NotRequired[Literal['managed', 'open']]
+    """
+    `managed`: `files` are the whole workspace, which is read-only, attached with `read` only, and deleted when the declaration goes. `open`: `files` seed a missing workspace once; later applies never touch its files, and it is released when the declaration goes. Default `open`.
+    """
+    files: NotRequired[list[Files3 | Files4 | Files5]]
+    """
+    Files relative to the workspace root, each a file or a directory, given inline. No two overlap. With `managed` they are the whole workspace, and none means an empty one; with `open` they are the seed files.
+    """
+    snapshotRef: NotRequired[str]
+    """
+    The workspace's files as one committed VFS snapshot, in place of `files`: for a template, a snapshot in the template store; for a universe document, one in the universe itself. Uploaded before the put; a dry run accepts one not uploaded yet.
+    """
+
+
+class Content1(TypedDict):
+    """
+    The complete document; replaces the stored one. Required to create a template.
+    """
+
+    displayName: NotRequired[str]
+    description: NotRequired[str]
+    tags: NotRequired[list[Tag]]
+    """
+    Free labels for grouping and filtering; the Platform gives them no meaning.
+    """
+    metadata: NotRequired[dict[str, str]]
+    """
+    Facts about the template that something displays or reads, with the rules of a universe's metadata.
+    """
+    credentials: NotRequired[list[dict[str, Any]]]
+    """
+    Token credentials, as a universe document's `credentials` entries, never with a secret.
+    """
+    modelDefaults: NotRequired[ModelDefaults1]
+    """
+    The universe's model defaults, by slot.
+    """
+    mcpServers: NotRequired[list[dict[str, Any]]]
+    """
+    MCP servers, as a universe document's `mcpServers` entries.
+    """
+    profiles: NotRequired[list[dict[str, Any]]]
+    """
+    Profiles, as a universe document's `profiles` entries, with includes already inlined.
+    """
+    workspaces: NotRequired[list[Workspace1]]
+    """
+    Workspaces, owned whole, with their files inline or as a snapshot.
+    """
+    vaults: NotRequired[list[Vault3]]
+    """
+    Shared vaults, by handle or id, that the template attaches while it is installed, where a rule of the vault offers or requires it for the universe. A starter copy makes them the universe's own choices.
+    """
+
+
+class Rule6(TypedDict):
+    scope: Literal['deployment', 'organization', 'personalOrganizations']
+    organization: NotRequired[str]
+    """
+    Organization id or handle; required for, and only for, the organization scope.
+    """
+    mode: Literal['required', 'offered']
+    takeOver: NotRequired[bool]
+    """
+    Replace a resource that already holds one of the template's ids and that no template owns. Only with mode required, and never with starter. Default false.
+    """
+    starter: NotRequired[bool]
+    """
+    Hand the template out as a copy instead of installing it: the ids that are free are created once, nothing is managed afterwards, and later template changes do not arrive. A required rule copies once per universe; an offered one when the Owner adds it. Default false.
+    """
+
+
+class PlatformTemplatesPutParams(TypedDict):
+    template: str
+    """
+    Template id or handle
+    """
+    content: NotRequired[Content1]
+    """
+    The complete document; replaces the stored one. Required to create a template.
+    """
+    rules: NotRequired[list[Rule6]]
+    """
+    Every rule of the template; an empty list removes them all. Left out, the rules are kept. A rule switched to starter unlinks the installs it reaches; one switched from starter installs over the earlier copies.
+    """
+    unlink: NotRequired[bool]
+    """
+    Unlink the links this change ends instead of uninstalling them: their resources stay as local, editable copies and the vaults the template attached become the universes' own choices. Default false: what the template manages is removed.
+    """
+    dryRun: NotRequired[bool]
+    """
+    Compute the result and the universes it would change without writing anything.
+    """
+
+
+class Rule7(TypedDict):
+    scope: Literal['deployment', 'organization', 'personalOrganizations']
+    organizationId: str | None
+    organizationHandle: str | None
+    mode: Literal['required', 'offered']
+    takeOver: bool
+    starter: bool
+
+
+class ModelDefaults2(TypedDict):
+    """
+    The universe's model defaults, by slot.
+    """
+
+    agentRun: NotRequired[AgentRun]
+    speechToText: NotRequired[SpeechToText]
+
+
+class Files6(TypedDict):
+    path: str
+    content: str
+    """
+    The file's content, as UTF-8 text without a NUL character.
+    """
+    executable: NotRequired[bool]
+    """
+    Whether the file is executable. Default false.
+    """
+
+
+class Files7(TypedDict):
+    path: str
+    contentBase64: str
+    """
+    The file's content, base64 encoded.
+    """
+    executable: NotRequired[bool]
+    """
+    Whether the file is executable. Default false.
+    """
+
+
+class Directory4(TypedDict):
+    path: str
+    content: str
+    """
+    The file's content, as UTF-8 text without a NUL character.
+    """
+    executable: NotRequired[bool]
+    """
+    Whether the file is executable. Default false.
+    """
+
+
+class Directory5(TypedDict):
+    path: str
+    contentBase64: str
+    """
+    The file's content, base64 encoded.
+    """
+    executable: NotRequired[bool]
+    """
+    Whether the file is executable. Default false.
+    """
+
+
+class Files8(TypedDict):
+    path: str
+    directory: list[Directory4 | Directory5]
+    """
+    Every file in the directory, with paths relative to it. The folders their paths imply are created.
+    """
+
+
+class Workspace2(TypedDict):
+    workspaceId: str
+    displayName: NotRequired[str]
+    """
+    The workspace's name, set at every apply.
+    """
+    contents: NotRequired[Literal['managed', 'open']]
+    """
+    `managed`: `files` are the whole workspace, which is read-only, attached with `read` only, and deleted when the declaration goes. `open`: `files` seed a missing workspace once; later applies never touch its files, and it is released when the declaration goes. Default `open`.
+    """
+    files: NotRequired[list[Files6 | Files7 | Files8]]
+    """
+    Files relative to the workspace root, each a file or a directory, given inline. No two overlap. With `managed` they are the whole workspace, and none means an empty one; with `open` they are the seed files.
+    """
+    snapshotRef: NotRequired[str]
+    """
+    The workspace's files as one committed VFS snapshot, in place of `files`: for a template, a snapshot in the template store; for a universe document, one in the universe itself. Uploaded before the put; a dry run accepts one not uploaded yet.
+    """
+
+
+class Content2(TypedDict):
+    displayName: NotRequired[str]
+    description: NotRequired[str]
+    tags: NotRequired[list[Tag]]
+    """
+    Free labels for grouping and filtering; the Platform gives them no meaning.
+    """
+    metadata: NotRequired[dict[str, str]]
+    """
+    Facts about the template that something displays or reads, with the rules of a universe's metadata.
+    """
+    credentials: NotRequired[list[dict[str, Any]]]
+    """
+    Token credentials, as a universe document's `credentials` entries, never with a secret.
+    """
+    modelDefaults: NotRequired[ModelDefaults2]
+    """
+    The universe's model defaults, by slot.
+    """
+    mcpServers: NotRequired[list[dict[str, Any]]]
+    """
+    MCP servers, as a universe document's `mcpServers` entries.
+    """
+    profiles: NotRequired[list[dict[str, Any]]]
+    """
+    Profiles, as a universe document's `profiles` entries, with includes already inlined.
+    """
+    workspaces: NotRequired[list[Workspace2]]
+    """
+    Workspaces, owned whole, with their files inline or as a snapshot.
+    """
+    vaults: NotRequired[list[Vault3]]
+    """
+    Shared vaults, by handle or id, that the template attaches while it is installed, where a rule of the vault offers or requires it for the universe. A starter copy makes them the universe's own choices.
+    """
+
+
+class Template4(TypedDict):
+    """
+    The template as stored; for a dry run that creates, null.
+    """
+
+    id: str
+    handle: str
+    displayName: str | None
+    description: str | None
+    tags: list[str]
+    metadata: dict[str, str]
+    contentHash: str
+    entryCount: int
+    """
+    Entries across all sections: each model default slot and each workspace counts as one; vaults do not.
+    """
+    rules: list[Rule7]
+    linkCount: int
+    pendingCount: int
+    incompleteCount: int
+    updatedBy: str | None
+    """
+    Who last changed the template: a person's or service user's name, or the name of the process that did.
+    """
+    updatedAt: str
+    content: Content2
+
+
+class Entry1(TypedDict):
+    kind: Literal[
+        'credential', 'modelDefault', 'mcpServer', 'profile', 'workspace', 'vault'
+    ]
+    resourceId: str
+    action: Literal[
+        'create',
+        'update',
+        'unchanged',
+        'takeOver',
+        'skip',
+        'remove',
+        'release',
+        'present',
+        'attach',
+    ]
+    """
+    `remove`: a managed resource is removed. `release`: an open workspace stays as an ordinary workspace and is no longer owned. `present`: a starter copy leaves a taken id alone. `attach`: a shared vault the template lists is attached; one the universe does not get (no rule gives it, no vault has the handle, or the limit is reached) is `skip`, with `message` saying which.
+    """
+    heldByTemplate: NotRequired[str | None]
+    message: NotRequired[str]
+    """
+    For a skipped vault: why the universe does not get it.
+    """
+
+
+class DependsOn(TypedDict):
+    kind: Literal['credential', 'modelDefault', 'mcpServer', 'profile', 'workspace']
+    resourceId: str
+
+
+class Dependent(TypedDict):
+    kind: Literal['credential', 'modelDefault', 'mcpServer', 'profile', 'workspace']
+    resourceId: str
+    dependsOn: DependsOn
+
+
+class Change2(TypedDict):
+    universeId: str
+    """
+    Platform universe id
+    """
+    handle: str
+    organizationId: str
+    templateId: str | None
+    """
+    Null when the template does not exist yet.
+    """
+    templateHandle: str
+    link: Literal['added', 'removed', 'kept', 'copied', 'unlinked']
+    """
+    `added` and `kept`: the template is installed. `copied`: a starter copy is made or kept. `removed`: the template is uninstalled and what it manages is removed. `unlinked`: the link ends and its resources stay as local copies.
+    """
+    entries: list[Entry1]
+    dependents: list[Dependent]
+    """
+    Local resources that use something this change removes and stop working with it: MCP servers that use a removed credential, and profiles that attach a removed server or workspace or name a removed profile as a subagent. The removal goes ahead.
+    """
+    missingVaults: list[str]
+    """
+    Shared vaults an entry refers to that the universe will not have after the change: neither the template's vaults nor the universe's provide them.
+    """
+    error: NotRequired[str]
+    """
+    Why the universe's current state could not be read for the plan.
+    """
+
+
+class PlatformTemplatesPutResult(TypedDict):
+    template: Template4 | None
+    """
+    The template as stored; for a dry run that creates, null.
+    """
+    created: bool
+    changes: list[Change2]
+    """
+    The universes the change reaches: links added, kept, copied, uninstalled or unlinked, and for a dry run what each entry would do, removals included, and what depends on them.
+    """
+    truncated: bool
+    """
+    Whether `changes` was cut short; `universeCount` gives the full number.
+    """
+    universeCount: int
+
+
+class PlatformTemplatesDeleteParams(TypedDict):
+    template: str
+    """
+    Template id or handle
+    """
+    unlink: NotRequired[bool]
+    """
+    Unlink the links this change ends instead of uninstalling them: their resources stay as local, editable copies and the vaults the template attached become the universes' own choices. Default false: what the template manages is removed.
+    """
+    dryRun: NotRequired[bool]
+    """
+    Compute the result and the universes it would change without writing anything.
+    """
+
+
+class Dependent1(TypedDict):
+    kind: Literal['credential', 'modelDefault', 'mcpServer', 'profile', 'workspace']
+    resourceId: str
+    dependsOn: DependsOn
+
+
+class Change3(TypedDict):
+    universeId: str
+    """
+    Platform universe id
+    """
+    handle: str
+    organizationId: str
+    templateId: str | None
+    """
+    Null when the template does not exist yet.
+    """
+    templateHandle: str
+    link: Literal['added', 'removed', 'kept', 'copied', 'unlinked']
+    """
+    `added` and `kept`: the template is installed. `copied`: a starter copy is made or kept. `removed`: the template is uninstalled and what it manages is removed. `unlinked`: the link ends and its resources stay as local copies.
+    """
+    entries: list[Entry1]
+    dependents: list[Dependent1]
+    """
+    Local resources that use something this change removes and stop working with it: MCP servers that use a removed credential, and profiles that attach a removed server or workspace or name a removed profile as a subagent. The removal goes ahead.
+    """
+    missingVaults: list[str]
+    """
+    Shared vaults an entry refers to that the universe will not have after the change: neither the template's vaults nor the universe's provide them.
+    """
+    error: NotRequired[str]
+    """
+    Why the universe's current state could not be read for the plan.
+    """
+
+
+class PlatformTemplatesDeleteResult(TypedDict):
+    changes: list[Change3]
+    """
+    The links that end. Each install is uninstalled: what the template manages is removed in the background, and the template's handle is free at once. With `unlink`, the resources stay as local copies instead. Starter copies are local already and stay.
+    """
+
+
+class PlatformTemplatesApplyParams(TypedDict):
+    template: str
+    """
+    Template id or handle
+    """
+
+
+class PlatformTemplatesApplyResult(TypedDict):
+    links: int
+    """
+    Installs set to be applied again. Starter copies are not copied again.
+    """
+
+
+class PlatformUniversesTemplatesReadParams(TypedDict):
+    universe: str
+
+
+class Entry3(TypedDict):
+    kind: Literal[
+        'credential', 'modelDefault', 'mcpServer', 'profile', 'workspace', 'vault'
+    ]
+    resourceId: str
+
+
+class Entry4(TypedDict):
+    kind: Literal[
+        'credential', 'modelDefault', 'mcpServer', 'profile', 'workspace', 'vault'
+    ]
+    resourceId: str
+    outcome: Literal[
+        'created',
+        'updated',
+        'unchanged',
+        'takenOver',
+        'skipped',
+        'failed',
+        'removed',
+        'released',
+        'present',
+    ]
+    """
+    `removed`: a resource the template no longer declares, or that an uninstall ends, was removed. `released`: an open workspace the template no longer declares, or that an uninstall ends, stays as an ordinary workspace and is no longer owned. `present`: a starter copy found the id taken and left it alone, which is not a failure.
+    """
+    heldByTemplate: NotRequired[str | None]
+    """
+    For a skipped entry: the handle of the template that owns the id, or null when a resource no template owns holds it.
+    """
+    message: NotRequired[str]
+    """
+    Why an entry was skipped or failed, or that a resource changed outside the Platform was replaced.
+    """
+
+
+class Report1(TypedDict):
+    hash: str
+    """
+    The content hash this apply wrote.
+    """
+    startedAt: str
+    finishedAt: str
+    entries: list[Entry4]
+    error: NotRequired[str]
+    """
+    A failure that stopped the apply before its entries, such as the runtime being unreachable.
+    """
+
+
+class Link1(TypedDict):
+    universeId: str
+    """
+    Platform universe id
+    """
+    universeHandle: str
+    organizationId: str
+    templateId: str
+    templateHandle: str
+    mode: Literal['required', 'offered']
+    """
+    Required by a rule, or chosen by the universe from an offered template.
+    """
+    takeOver: bool
+    starter: bool
+    """
+    Whether the winning rule hands the template out as a copy rather than installing it.
+    """
+    status: Literal['pending', 'applied', 'incomplete', 'copied', 'removing']
+    upToDate: bool
+    """
+    Whether the last apply wrote the template's current content. A copy keeps the content it was made from.
+    """
+    appliedAt: str | None
+    nextAttemptAt: str | None
+    attempts: int
+    report: Report1 | None
+
+
+class Template5(TypedDict):
+    templateId: str
+    handle: str
+    displayName: str | None
+    description: str | None
+    tags: list[str]
+    metadata: dict[str, str]
+    mode: Literal['required', 'offered']
+    scope: Literal['deployment', 'organization', 'personalOrganizations']
+    linked: bool
+    """
+    Required templates are always linked; an offered one when the universe chose it.
+    """
+    takeOver: bool
+    starter: bool
+    """
+    How the template comes into this universe, from the winning rule: as a copy (starter) or installed and managed.
+    """
+    entries: list[Entry3]
+    """
+    What the template declares, in apply order: each credential, model default slot, MCP server, workspace and profile, then each shared vault it lists, by handle or id.
+    """
+    link: Link1 | None
+
+
+class Resource(TypedDict):
+    kind: Literal['credential', 'modelDefault', 'mcpServer', 'profile', 'workspace']
+    resourceId: str
+    contents: NotRequired[Literal['managed', 'open']]
+    """
+    For a workspace: whether its contents are managed or open.
+    """
+    owner: Literal['template', 'document']
+    """
+    `template`: an installed template manages the resource. `document`: the universe document does; the template fields then name its internal install, which is shown as "the universe document".
+    """
+    templateId: str
+    templateHandle: str
+    templateDisplayName: str | None
+
+
+class PlatformUniversesTemplatesReadResult(TypedDict):
+    templates: list[Template5]
+    """
+    Required templates, then offered ones, by handle.
+    """
+    resources: list[Resource]
+    """
+    The resources in the universe that an installed template manages; they cannot be changed in the universe.
+    """
+
+
+class Template6(TypedDict):
+    template: str
+    """
+    Template id or handle
+    """
+    takeOver: NotRequired[bool]
+
+
+UnlinkItem: TypeAlias = str
+"""
+Template id or handle
+"""
+
+
+class PlatformUniversesTemplatesPutParams(TypedDict):
+    universe: str
+    templates: list[Template6]
+    """
+    Every offered template the universe installs or adds as a copy. Required templates are linked anyway and are not listed. An offered template left out is uninstalled: what it manages is removed.
+    """
+    unlink: NotRequired[list[UnlinkItem]]
+    """
+    Templates the universe chose that `templates` leaves out and that are unlinked instead of uninstalled: their resources stay as local, editable copies. Each must be chosen now and not listed in `templates`.
+    """
+    dryRun: NotRequired[bool]
+    """
+    Compute the result and the universes it would change without writing anything.
+    """
+
+
+class Entry5(TypedDict):
+    kind: Literal[
+        'credential', 'modelDefault', 'mcpServer', 'profile', 'workspace', 'vault'
+    ]
+    resourceId: str
+
+
+class Entry6(TypedDict):
+    kind: Literal[
+        'credential', 'modelDefault', 'mcpServer', 'profile', 'workspace', 'vault'
+    ]
+    resourceId: str
+    outcome: Literal[
+        'created',
+        'updated',
+        'unchanged',
+        'takenOver',
+        'skipped',
+        'failed',
+        'removed',
+        'released',
+        'present',
+    ]
+    """
+    `removed`: a resource the template no longer declares, or that an uninstall ends, was removed. `released`: an open workspace the template no longer declares, or that an uninstall ends, stays as an ordinary workspace and is no longer owned. `present`: a starter copy found the id taken and left it alone, which is not a failure.
+    """
+    heldByTemplate: NotRequired[str | None]
+    """
+    For a skipped entry: the handle of the template that owns the id, or null when a resource no template owns holds it.
+    """
+    message: NotRequired[str]
+    """
+    Why an entry was skipped or failed, or that a resource changed outside the Platform was replaced.
+    """
+
+
+class Report2(TypedDict):
+    hash: str
+    """
+    The content hash this apply wrote.
+    """
+    startedAt: str
+    finishedAt: str
+    entries: list[Entry6]
+    error: NotRequired[str]
+    """
+    A failure that stopped the apply before its entries, such as the runtime being unreachable.
+    """
+
+
+class Link2(TypedDict):
+    universeId: str
+    """
+    Platform universe id
+    """
+    universeHandle: str
+    organizationId: str
+    templateId: str
+    templateHandle: str
+    mode: Literal['required', 'offered']
+    """
+    Required by a rule, or chosen by the universe from an offered template.
+    """
+    takeOver: bool
+    starter: bool
+    """
+    Whether the winning rule hands the template out as a copy rather than installing it.
+    """
+    status: Literal['pending', 'applied', 'incomplete', 'copied', 'removing']
+    upToDate: bool
+    """
+    Whether the last apply wrote the template's current content. A copy keeps the content it was made from.
+    """
+    appliedAt: str | None
+    nextAttemptAt: str | None
+    attempts: int
+    report: Report2 | None
+
+
+class Template7(TypedDict):
+    templateId: str
+    handle: str
+    displayName: str | None
+    description: str | None
+    tags: list[str]
+    metadata: dict[str, str]
+    mode: Literal['required', 'offered']
+    scope: Literal['deployment', 'organization', 'personalOrganizations']
+    linked: bool
+    """
+    Required templates are always linked; an offered one when the universe chose it.
+    """
+    takeOver: bool
+    starter: bool
+    """
+    How the template comes into this universe, from the winning rule: as a copy (starter) or installed and managed.
+    """
+    entries: list[Entry5]
+    """
+    What the template declares, in apply order: each credential, model default slot, MCP server, workspace and profile, then each shared vault it lists, by handle or id.
+    """
+    link: Link2 | None
+
+
+class Entry7(TypedDict):
+    kind: Literal[
+        'credential', 'modelDefault', 'mcpServer', 'profile', 'workspace', 'vault'
+    ]
+    resourceId: str
+    action: Literal[
+        'create',
+        'update',
+        'unchanged',
+        'takeOver',
+        'skip',
+        'remove',
+        'release',
+        'present',
+        'attach',
+    ]
+    """
+    `remove`: a managed resource is removed. `release`: an open workspace stays as an ordinary workspace and is no longer owned. `present`: a starter copy leaves a taken id alone. `attach`: a shared vault the template lists is attached; one the universe does not get (no rule gives it, no vault has the handle, or the limit is reached) is `skip`, with `message` saying which.
+    """
+    heldByTemplate: NotRequired[str | None]
+    message: NotRequired[str]
+    """
+    For a skipped vault: why the universe does not get it.
+    """
+
+
+class Dependent2(TypedDict):
+    kind: Literal['credential', 'modelDefault', 'mcpServer', 'profile', 'workspace']
+    resourceId: str
+    dependsOn: DependsOn
+
+
+class Change4(TypedDict):
+    universeId: str
+    """
+    Platform universe id
+    """
+    handle: str
+    organizationId: str
+    templateId: str | None
+    """
+    Null when the template does not exist yet.
+    """
+    templateHandle: str
+    link: Literal['added', 'removed', 'kept', 'copied', 'unlinked']
+    """
+    `added` and `kept`: the template is installed. `copied`: a starter copy is made or kept. `removed`: the template is uninstalled and what it manages is removed. `unlinked`: the link ends and its resources stay as local copies.
+    """
+    entries: list[Entry7]
+    dependents: list[Dependent2]
+    """
+    Local resources that use something this change removes and stop working with it: MCP servers that use a removed credential, and profiles that attach a removed server or workspace or name a removed profile as a subagent. The removal goes ahead.
+    """
+    missingVaults: list[str]
+    """
+    Shared vaults an entry refers to that the universe will not have after the change: neither the template's vaults nor the universe's provide them.
+    """
+    error: NotRequired[str]
+    """
+    Why the universe's current state could not be read for the plan.
+    """
+
+
+class PlatformUniversesTemplatesPutResult(TypedDict):
+    templates: list[Template7]
+    changes: list[Change4]
+
+
+class PlatformUniversesTemplatesApplyParams(TypedDict):
+    universe: str
+    template: NotRequired[str]
+    """
+    Apply only this linked template; left out, every link. A starter that was copied is copied again, which creates only what is missing.
+    """
+
+
+class Entry8(TypedDict):
+    kind: Literal[
+        'credential', 'modelDefault', 'mcpServer', 'profile', 'workspace', 'vault'
+    ]
+    resourceId: str
+
+
+class Entry9(TypedDict):
+    kind: Literal[
+        'credential', 'modelDefault', 'mcpServer', 'profile', 'workspace', 'vault'
+    ]
+    resourceId: str
+    outcome: Literal[
+        'created',
+        'updated',
+        'unchanged',
+        'takenOver',
+        'skipped',
+        'failed',
+        'removed',
+        'released',
+        'present',
+    ]
+    """
+    `removed`: a resource the template no longer declares, or that an uninstall ends, was removed. `released`: an open workspace the template no longer declares, or that an uninstall ends, stays as an ordinary workspace and is no longer owned. `present`: a starter copy found the id taken and left it alone, which is not a failure.
+    """
+    heldByTemplate: NotRequired[str | None]
+    """
+    For a skipped entry: the handle of the template that owns the id, or null when a resource no template owns holds it.
+    """
+    message: NotRequired[str]
+    """
+    Why an entry was skipped or failed, or that a resource changed outside the Platform was replaced.
+    """
+
+
+class Report3(TypedDict):
+    hash: str
+    """
+    The content hash this apply wrote.
+    """
+    startedAt: str
+    finishedAt: str
+    entries: list[Entry9]
+    error: NotRequired[str]
+    """
+    A failure that stopped the apply before its entries, such as the runtime being unreachable.
+    """
+
+
+class Link3(TypedDict):
+    universeId: str
+    """
+    Platform universe id
+    """
+    universeHandle: str
+    organizationId: str
+    templateId: str
+    templateHandle: str
+    mode: Literal['required', 'offered']
+    """
+    Required by a rule, or chosen by the universe from an offered template.
+    """
+    takeOver: bool
+    starter: bool
+    """
+    Whether the winning rule hands the template out as a copy rather than installing it.
+    """
+    status: Literal['pending', 'applied', 'incomplete', 'copied', 'removing']
+    upToDate: bool
+    """
+    Whether the last apply wrote the template's current content. A copy keeps the content it was made from.
+    """
+    appliedAt: str | None
+    nextAttemptAt: str | None
+    attempts: int
+    report: Report3 | None
+
+
+class Template8(TypedDict):
+    templateId: str
+    handle: str
+    displayName: str | None
+    description: str | None
+    tags: list[str]
+    metadata: dict[str, str]
+    mode: Literal['required', 'offered']
+    scope: Literal['deployment', 'organization', 'personalOrganizations']
+    linked: bool
+    """
+    Required templates are always linked; an offered one when the universe chose it.
+    """
+    takeOver: bool
+    starter: bool
+    """
+    How the template comes into this universe, from the winning rule: as a copy (starter) or installed and managed.
+    """
+    entries: list[Entry8]
+    """
+    What the template declares, in apply order: each credential, model default slot, MCP server, workspace and profile, then each shared vault it lists, by handle or id.
+    """
+    link: Link3 | None
+
+
+class PlatformUniversesTemplatesApplyResult(TypedDict):
+    templates: list[Template8]
+
+
+class PlatformUniversesDocumentReadParams(TypedDict):
+    universe: str
+
+
+class ModelDefaults3(TypedDict):
+    """
+    The universe's model defaults, by slot.
+    """
+
+    agentRun: NotRequired[AgentRun]
+    speechToText: NotRequired[SpeechToText]
+
+
+class Files9(TypedDict):
+    path: str
+    content: str
+    """
+    The file's content, as UTF-8 text without a NUL character.
+    """
+    executable: NotRequired[bool]
+    """
+    Whether the file is executable. Default false.
+    """
+
+
+class Files10(TypedDict):
+    path: str
+    contentBase64: str
+    """
+    The file's content, base64 encoded.
+    """
+    executable: NotRequired[bool]
+    """
+    Whether the file is executable. Default false.
+    """
+
+
+class Directory6(TypedDict):
+    path: str
+    content: str
+    """
+    The file's content, as UTF-8 text without a NUL character.
+    """
+    executable: NotRequired[bool]
+    """
+    Whether the file is executable. Default false.
+    """
+
+
+class Directory7(TypedDict):
+    path: str
+    contentBase64: str
+    """
+    The file's content, base64 encoded.
+    """
+    executable: NotRequired[bool]
+    """
+    Whether the file is executable. Default false.
+    """
+
+
+class Files11(TypedDict):
+    path: str
+    directory: list[Directory6 | Directory7]
+    """
+    Every file in the directory, with paths relative to it. The folders their paths imply are created.
+    """
+
+
+class Workspace3(TypedDict):
+    workspaceId: str
+    displayName: NotRequired[str]
+    """
+    The workspace's name, set at every apply.
+    """
+    contents: NotRequired[Literal['managed', 'open']]
+    """
+    `managed`: `files` are the whole workspace, which is read-only, attached with `read` only, and deleted when the declaration goes. `open`: `files` seed a missing workspace once; later applies never touch its files, and it is released when the declaration goes. Default `open`.
+    """
+    files: NotRequired[list[Files9 | Files10 | Files11]]
+    """
+    Files relative to the workspace root, each a file or a directory, given inline. No two overlap. With `managed` they are the whole workspace, and none means an empty one; with `open` they are the seed files.
+    """
+    snapshotRef: NotRequired[str]
+    """
+    The workspace's files as one committed VFS snapshot, in place of `files`: for a template, a snapshot in the template store; for a universe document, one in the universe itself. Uploaded before the put; a dry run accepts one not uploaded yet.
+    """
+
+
+class Content3(TypedDict):
+    credentials: NotRequired[list[dict[str, Any]]]
+    """
+    Token credentials, as a universe document's `credentials` entries, never with a secret.
+    """
+    modelDefaults: NotRequired[ModelDefaults3]
+    """
+    The universe's model defaults, by slot.
+    """
+    mcpServers: NotRequired[list[dict[str, Any]]]
+    """
+    MCP servers, as a universe document's `mcpServers` entries.
+    """
+    profiles: NotRequired[list[dict[str, Any]]]
+    """
+    Profiles, as a universe document's `profiles` entries, with includes already inlined.
+    """
+    workspaces: NotRequired[list[Workspace3]]
+    """
+    Workspaces, owned whole, with their files inline or as a snapshot.
+    """
+
+
+class Document(TypedDict):
+    """
+    The stored document, or null when the universe has none.
+    """
+
+    content: Content3
+    starter: bool
+    """
+    Whether the document is a starter: copied once, creating only what is missing, and managing nothing afterwards.
+    """
+    contentHash: str
+    updatedAt: str
+
+
+class Report4(TypedDict):
+    hash: str
+    """
+    The content hash this apply wrote.
+    """
+    startedAt: str
+    finishedAt: str
+    entries: list[Entry9]
+    error: NotRequired[str]
+    """
+    A failure that stopped the apply before its entries, such as the runtime being unreachable.
+    """
+
+
+class Link4(TypedDict):
+    """
+    The document's install: its status and last report.
+    """
+
+    universeId: str
+    """
+    Platform universe id
+    """
+    universeHandle: str
+    organizationId: str
+    templateId: str
+    templateHandle: str
+    mode: Literal['required', 'offered']
+    """
+    Required by a rule, or chosen by the universe from an offered template.
+    """
+    takeOver: bool
+    starter: bool
+    """
+    Whether the winning rule hands the template out as a copy rather than installing it.
+    """
+    status: Literal['pending', 'applied', 'incomplete', 'copied', 'removing']
+    upToDate: bool
+    """
+    Whether the last apply wrote the template's current content. A copy keeps the content it was made from.
+    """
+    appliedAt: str | None
+    nextAttemptAt: str | None
+    attempts: int
+    report: Report4 | None
+
+
+class PlatformUniversesDocumentReadResult(TypedDict):
+    document: Document | None
+    """
+    The stored document, or null when the universe has none.
+    """
+    link: Link4 | None
+    """
+    The document's install: its status and last report.
+    """
+
+
+class ModelDefaults4(TypedDict):
+    """
+    The universe's model defaults, by slot.
+    """
+
+    agentRun: NotRequired[AgentRun]
+    speechToText: NotRequired[SpeechToText]
+
+
+class Files12(TypedDict):
+    path: str
+    content: str
+    """
+    The file's content, as UTF-8 text without a NUL character.
+    """
+    executable: NotRequired[bool]
+    """
+    Whether the file is executable. Default false.
+    """
+
+
+class Files13(TypedDict):
+    path: str
+    contentBase64: str
+    """
+    The file's content, base64 encoded.
+    """
+    executable: NotRequired[bool]
+    """
+    Whether the file is executable. Default false.
+    """
+
+
+class Directory8(TypedDict):
+    path: str
+    content: str
+    """
+    The file's content, as UTF-8 text without a NUL character.
+    """
+    executable: NotRequired[bool]
+    """
+    Whether the file is executable. Default false.
+    """
+
+
+class Directory9(TypedDict):
+    path: str
+    contentBase64: str
+    """
+    The file's content, base64 encoded.
+    """
+    executable: NotRequired[bool]
+    """
+    Whether the file is executable. Default false.
+    """
+
+
+class Files14(TypedDict):
+    path: str
+    directory: list[Directory8 | Directory9]
+    """
+    Every file in the directory, with paths relative to it. The folders their paths imply are created.
+    """
+
+
+class Workspace4(TypedDict):
+    workspaceId: str
+    displayName: NotRequired[str]
+    """
+    The workspace's name, set at every apply.
+    """
+    contents: NotRequired[Literal['managed', 'open']]
+    """
+    `managed`: `files` are the whole workspace, which is read-only, attached with `read` only, and deleted when the declaration goes. `open`: `files` seed a missing workspace once; later applies never touch its files, and it is released when the declaration goes. Default `open`.
+    """
+    files: NotRequired[list[Files12 | Files13 | Files14]]
+    """
+    Files relative to the workspace root, each a file or a directory, given inline. No two overlap. With `managed` they are the whole workspace, and none means an empty one; with `open` they are the seed files.
+    """
+    snapshotRef: NotRequired[str]
+    """
+    The workspace's files as one committed VFS snapshot, in place of `files`: for a template, a snapshot in the template store; for a universe document, one in the universe itself. Uploaded before the put; a dry run accepts one not uploaded yet.
+    """
+
+
+class Content4(TypedDict):
+    """
+    The document's managed sections; replaces the stored ones. A section left out is released: its resources stay and are no longer managed.
+    """
+
+    credentials: NotRequired[list[dict[str, Any]]]
+    """
+    Token credentials, as a universe document's `credentials` entries, never with a secret.
+    """
+    modelDefaults: NotRequired[ModelDefaults4]
+    """
+    The universe's model defaults, by slot.
+    """
+    mcpServers: NotRequired[list[dict[str, Any]]]
+    """
+    MCP servers, as a universe document's `mcpServers` entries.
+    """
+    profiles: NotRequired[list[dict[str, Any]]]
+    """
+    Profiles, as a universe document's `profiles` entries, with includes already inlined.
+    """
+    workspaces: NotRequired[list[Workspace4]]
+    """
+    Workspaces, owned whole, with their files inline or as a snapshot.
+    """
+
+
+class PlatformUniversesDocumentPutParams(TypedDict):
+    universe: str
+    content: Content4
+    """
+    The document's managed sections; replaces the stored ones. A section left out is released: its resources stay and are no longer managed.
+    """
+    starter: NotRequired[bool]
+    """
+    Copy the document once instead of managing it: what is missing is created and nothing is locked. Applying again creates only what is still missing. Default false.
+    """
+    stage: NotRequired[Literal['credentials', 'rest']]
+    """
+    Apply only this step: `credentials` writes the credentials and removes nothing; `rest` writes the other sections, then removes dropped entries and releases sections left out. Left out, the whole document is applied.
+    """
+    dryRun: NotRequired[bool]
+    """
+    Compute the result and the universes it would change without writing anything.
+    """
+
+
+class Entry11(TypedDict):
+    kind: Literal[
+        'credential', 'modelDefault', 'mcpServer', 'profile', 'workspace', 'vault'
+    ]
+    resourceId: str
+    action: Literal[
+        'create',
+        'update',
+        'unchanged',
+        'takeOver',
+        'skip',
+        'remove',
+        'release',
+        'present',
+        'attach',
+    ]
+    """
+    `remove`: a managed resource is removed. `release`: an open workspace stays as an ordinary workspace and is no longer owned. `present`: a starter copy leaves a taken id alone. `attach`: a shared vault the template lists is attached; one the universe does not get (no rule gives it, no vault has the handle, or the limit is reached) is `skip`, with `message` saying which.
+    """
+    heldByTemplate: NotRequired[str | None]
+    message: NotRequired[str]
+    """
+    For a skipped vault: why the universe does not get it.
+    """
+
+
+class Dependent3(TypedDict):
+    kind: Literal['credential', 'modelDefault', 'mcpServer', 'profile', 'workspace']
+    resourceId: str
+    dependsOn: DependsOn
+
+
+class Plan(TypedDict):
+    """
+    What the apply does in the universe, entry by entry, with removals and their dependents.
+    """
+
+    universeId: str
+    """
+    Platform universe id
+    """
+    handle: str
+    organizationId: str
+    templateId: str | None
+    """
+    Null when the template does not exist yet.
+    """
+    templateHandle: str
+    link: Literal['added', 'removed', 'kept', 'copied', 'unlinked']
+    """
+    `added` and `kept`: the template is installed. `copied`: a starter copy is made or kept. `removed`: the template is uninstalled and what it manages is removed. `unlinked`: the link ends and its resources stay as local copies.
+    """
+    entries: list[Entry11]
+    dependents: list[Dependent3]
+    """
+    Local resources that use something this change removes and stop working with it: MCP servers that use a removed credential, and profiles that attach a removed server or workspace or name a removed profile as a subagent. The removal goes ahead.
+    """
+    missingVaults: list[str]
+    """
+    Shared vaults an entry refers to that the universe will not have after the change: neither the template's vaults nor the universe's provide them.
+    """
+    error: NotRequired[str]
+    """
+    Why the universe's current state could not be read for the plan.
+    """
+
+
+class Entry12(TypedDict):
+    kind: Literal[
+        'credential', 'modelDefault', 'mcpServer', 'profile', 'workspace', 'vault'
+    ]
+    resourceId: str
+    outcome: Literal[
+        'created',
+        'updated',
+        'unchanged',
+        'takenOver',
+        'skipped',
+        'failed',
+        'removed',
+        'released',
+        'present',
+    ]
+    """
+    `removed`: a resource the template no longer declares, or that an uninstall ends, was removed. `released`: an open workspace the template no longer declares, or that an uninstall ends, stays as an ordinary workspace and is no longer owned. `present`: a starter copy found the id taken and left it alone, which is not a failure.
+    """
+    heldByTemplate: NotRequired[str | None]
+    """
+    For a skipped entry: the handle of the template that owns the id, or null when a resource no template owns holds it.
+    """
+    message: NotRequired[str]
+    """
+    Why an entry was skipped or failed, or that a resource changed outside the Platform was replaced.
+    """
+
+
+class Report5(TypedDict):
+    hash: str
+    """
+    The content hash this apply wrote.
+    """
+    startedAt: str
+    finishedAt: str
+    entries: list[Entry12]
+    error: NotRequired[str]
+    """
+    A failure that stopped the apply before its entries, such as the runtime being unreachable.
+    """
+
+
+class Link5(TypedDict):
+    """
+    The document's install after the apply, with its report; for a dry run, the install as it stands, or null when there is none.
+    """
+
+    universeId: str
+    """
+    Platform universe id
+    """
+    universeHandle: str
+    organizationId: str
+    templateId: str
+    templateHandle: str
+    mode: Literal['required', 'offered']
+    """
+    Required by a rule, or chosen by the universe from an offered template.
+    """
+    takeOver: bool
+    starter: bool
+    """
+    Whether the winning rule hands the template out as a copy rather than installing it.
+    """
+    status: Literal['pending', 'applied', 'incomplete', 'copied', 'removing']
+    upToDate: bool
+    """
+    Whether the last apply wrote the template's current content. A copy keeps the content it was made from.
+    """
+    appliedAt: str | None
+    nextAttemptAt: str | None
+    attempts: int
+    report: Report5 | None
+
+
+class PlatformUniversesDocumentPutResult(TypedDict):
+    plan: Plan
+    """
+    What the apply does in the universe, entry by entry, with removals and their dependents.
+    """
+    link: Link5 | None
+    """
+    The document's install after the apply, with its report; for a dry run, the install as it stands, or null when there is none.
+    """
+
+
+class PlatformUniversesDocumentDeleteParams(TypedDict):
+    universe: str
+    unlink: NotRequired[bool]
+    """
+    End the install and keep its resources as local, editable copies. Default false: what the document manages is removed in the background.
+    """
+    dryRun: NotRequired[bool]
+    """
+    Compute the result and the universes it would change without writing anything.
+    """
+
+
+class Entry13(TypedDict):
+    kind: Literal[
+        'credential', 'modelDefault', 'mcpServer', 'profile', 'workspace', 'vault'
+    ]
+    resourceId: str
+    action: Literal[
+        'create',
+        'update',
+        'unchanged',
+        'takeOver',
+        'skip',
+        'remove',
+        'release',
+        'present',
+        'attach',
+    ]
+    """
+    `remove`: a managed resource is removed. `release`: an open workspace stays as an ordinary workspace and is no longer owned. `present`: a starter copy leaves a taken id alone. `attach`: a shared vault the template lists is attached; one the universe does not get (no rule gives it, no vault has the handle, or the limit is reached) is `skip`, with `message` saying which.
+    """
+    heldByTemplate: NotRequired[str | None]
+    message: NotRequired[str]
+    """
+    For a skipped vault: why the universe does not get it.
+    """
+
+
+class Dependent4(TypedDict):
+    kind: Literal['credential', 'modelDefault', 'mcpServer', 'profile', 'workspace']
+    resourceId: str
+    dependsOn: DependsOn
+
+
+class Plan1(TypedDict):
+    """
+    What ending the install does: `removed` when it uninstalls, `unlinked` when it keeps the resources. A universe without a document is not found.
+    """
+
+    universeId: str
+    """
+    Platform universe id
+    """
+    handle: str
+    organizationId: str
+    templateId: str | None
+    """
+    Null when the template does not exist yet.
+    """
+    templateHandle: str
+    link: Literal['added', 'removed', 'kept', 'copied', 'unlinked']
+    """
+    `added` and `kept`: the template is installed. `copied`: a starter copy is made or kept. `removed`: the template is uninstalled and what it manages is removed. `unlinked`: the link ends and its resources stay as local copies.
+    """
+    entries: list[Entry13]
+    dependents: list[Dependent4]
+    """
+    Local resources that use something this change removes and stop working with it: MCP servers that use a removed credential, and profiles that attach a removed server or workspace or name a removed profile as a subagent. The removal goes ahead.
+    """
+    missingVaults: list[str]
+    """
+    Shared vaults an entry refers to that the universe will not have after the change: neither the template's vaults nor the universe's provide them.
+    """
+    error: NotRequired[str]
+    """
+    Why the universe's current state could not be read for the plan.
+    """
+
+
+class PlatformUniversesDocumentDeleteResult(TypedDict):
+    plan: Plan1
+    """
+    What ending the install does: `removed` when it uninstalls, `unlinked` when it keeps the resources. A universe without a document is not found.
+    """

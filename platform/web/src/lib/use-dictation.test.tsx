@@ -4,7 +4,11 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useDictationAvailability } from "./use-dictation";
 const mocks = vi.hoisted(() => ({ defaults: {} as any, discovery: {} as any, browser: vi.fn() }));
-vi.mock("./model-defaults", () => ({ useModelDefaults: () => mocks.defaults, useModelDiscovery: () => mocks.discovery }));
+vi.mock("./model-defaults", async (importOriginal) => ({
+  ...await importOriginal<typeof import("./model-defaults")>(),
+  useModelDefaults: () => mocks.defaults,
+  useModelDiscovery: () => mocks.discovery,
+}));
 vi.mock("./audio-capture", () => ({ audioCaptureUnavailableReason: mocks.browser }));
 let container: HTMLDivElement;
 let root: ReturnType<typeof createRoot>;

@@ -143,7 +143,7 @@ deliberately repeat an already stored event, use Activity's replay action.
 The other verification choices are **HMAC-SHA256 signature** and **GitHub
 (signed)**. Create a token on **Credentials** with **Retrievable by
 environments and trusted services** enabled, then enter its ID in
-**Credential grant ID**.
+**Credential ID**.
 The GitHub preset uses GitHub's signature format and delivery ID, maps events to kinds such as
 `issues.opened` and `pull_request.opened`, and can route by issue or pull
 request. Configure the sender to use the matching verification scheme.

@@ -12,7 +12,7 @@ import { slugify } from "@lightspeed-ai/platform-shared";
 import { AddIcon, LoadingIcon, McpServerIcon, NewTabIcon, RetryIcon, SignInIcon, SuccessIcon } from "@/icons";
 import {
   api,
-  type CredentialGrantOption,
+  type CredentialOption,
   type McpOAuthFlow,
   type McpOAuthFlowStart,
   type McpServer,
@@ -54,6 +54,19 @@ import { ProgressSteps } from "@/components/ui/progress-steps";
 import { useActiveUniverse } from "@/lib/universes";
 import { credentialValueSuffix, mcpServerCredentialIds, referencedCredentialsNeedingValue } from "@/lib/credential-value";
 import { MissingCredentialValueNotes } from "@/components/credential-value-note";
+import {
+  credentialOptionValue,
+  credentialReferenceInput,
+  credentialSelectValue,
+  matchingCredentialOption,
+  pickCredentialReference,
+  unlistedCredentialLabel,
+  type CredentialReference,
+} from "@/lib/credential-reference";
+import { sharedSuffix, useUniverseVaults, withVaultNames } from "@/lib/vaults";
+import { useTemplateOwnership } from "@/lib/templates";
+import { TemplateOwnedNote, TemplateOwnerBadge } from "@/components/templates/template-owner";
+import type { TemplateOwnedResource } from "@lightspeed-ai/platform-shared";
 
 const MCP_CREATE_STEPS = [
   { id: 1 as const, label: "Server" },
@@ -74,23 +87,34 @@ export function McpServersPage() {
     return <UniverseNotFound handle={handle} />;
   }
 
-  return <ServerList key={universe.id} universeId={universe.id} />;
+  return <ServerList key={universe.id} universeId={universe.id} ownVaultId={universe.lightspeedUniverseId} />;
 }
 
 const APPROVALS = ["always", "never"] as const;
 
-function ServerList({ universeId }: { universeId: string }) {
+/// `ownVaultId` is the id of the universe's own vault, which is the
+/// universe's runtime id: a credential in any other vault is a shared one.
+function ServerList({ universeId, ownVaultId }: { universeId: string; ownVaultId: string }) {
   const writable = useActionPermissions(universeId).can("configureResource");
   const queryClient = useQueryClient();
   const servers = useQuery({
     queryKey: ["mcp-servers", universeId],
     queryFn: () => api<McpServer[]>("GET", `/api/ui/universes/${universeId}/mcp-servers`),
   });
-  const credentialGrants = useQuery({
-    queryKey: ["credential-grants", universeId],
-    queryFn: () => api<CredentialGrantOption[]>("GET", `/api/ui/universes/${universeId}/credential-grants`),
+  const credentialList = useQuery({
+    queryKey: ["credentials", universeId],
+    queryFn: () => api<CredentialOption[]>("GET", `/api/ui/universes/${universeId}/credentials`),
   });
+  // The list includes credentials of the shared vaults this universe uses;
+  // those are labelled with their vault.
+  const hasShared = (credentialList.data ?? []).some((credential) => credential.vault && credential.vault !== ownVaultId);
+  const vaults = useUniverseVaults(universeId, hasShared);
+  const credentials = {
+    ...credentialList,
+    data: credentialList.data && withVaultNames(credentialList.data, vaults.data),
+  };
   const invalidate = () => queryClient.invalidateQueries({ queryKey: ["mcp-servers", universeId] });
+  const ownership = useTemplateOwnership(universeId);
   const [createOpen, setCreateOpen] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const detailsTriggerRef = useRef<HTMLElement | null>(null);
@@ -101,7 +125,7 @@ function ServerList({ universeId }: { universeId: string }) {
   );
   const changed = () => {
     void invalidate();
-    void queryClient.invalidateQueries({ queryKey: ["credential-grants", universeId] });
+    void queryClient.invalidateQueries({ queryKey: ["credentials", universeId] });
   };
 
   return (
@@ -110,7 +134,7 @@ function ServerList({ universeId }: { universeId: string }) {
         actions={writable && <Button onClick={() => setCreateOpen(true)}><AddIcon data-icon="inline-start" />Add server</Button>} />
       {servers.isLoading && <LoadingNote />}
       {servers.error && <ReadError error={servers.error} loading={!servers.data} prefix="MCP servers unavailable" />}
-      {credentialGrants.error && <ReadError error={credentialGrants.error} loading={!credentialGrants.data} prefix="Access credentials unavailable" />}
+      {credentials.error && <ReadError error={credentials.error} loading={!credentials.data} prefix="Access credentials unavailable" />}
       {servers.data && rows.length === 0 && (
         <EmptyState icon={McpServerIcon} title="No MCP servers yet">
           Connect a remote tool server, then make its tools available to profiles and sessions.
@@ -123,7 +147,8 @@ function ServerList({ universeId }: { universeId: string }) {
               detailsTriggerRef.current = trigger;
               setSelectedId(server.serverId);
             }}>
-              <ResourceIdentityCell name={serverName(server)} subtitle={server.serverId} mono compactDescription={server.serverUrl} />
+              <ResourceIdentityCell name={serverName(server)} subtitle={server.serverId} mono compactDescription={server.serverUrl}
+                badge={<TemplateOwnerBadge owner={ownership.owner("mcpServer", server.serverId)} className="mt-0.5" />} />
               <TableCell className="hidden max-w-64 sm:table-cell"><ResourceValue mono>{server.serverUrl}</ResourceValue></TableCell>
               <TableCell className="hidden max-w-56 sm:table-cell"><ResourceValue
                 description={server.authPolicy.type.startsWith("optional") ? "Optional" : server.authPolicy.type.startsWith("required") ? "Required" : undefined}>
@@ -138,13 +163,13 @@ function ServerList({ universeId }: { universeId: string }) {
         onOpenChange={(open) => { if (!open) setSelectedId(null); }}
         title={selected ? serverName(selected) : "MCP server"}
         description={selected?.description || "Connection settings and tool access."} finalFocus={detailsTriggerRef}>
-        {selected && <ServerDetails key={selected.serverId} universeId={universeId} server={selected}
-          credentialGrants={credentialGrants.data ?? []} credentialGrantsLoading={credentialGrants.isLoading}
+        {selected && <ServerDetails key={selected.serverId} universeId={universeId} server={selected} owner={ownership.owner("mcpServer", selected.serverId)}
+          credentials={credentials.data ?? []} credentialsLoading={credentials.isLoading}
           onChanged={changed} onDeleted={() => setSelectedId(null)} />}
       </ResourceDetailsDialog>
       {writable && <ServerDialog key={createOpen ? "create-open" : "create-closed"}
         universeId={universeId} open={createOpen} server={null}
-        credentialGrants={credentialGrants.data ?? []} credentialGrantsLoading={credentialGrants.isLoading}
+        credentials={credentials.data ?? []} credentialsLoading={credentials.isLoading}
         onOpenChange={setCreateOpen} onDone={(server, connectOAuth) => {
           changed();
           if (connectOAuth) setOAuthServer(server);
@@ -159,33 +184,38 @@ function serverName(server: McpServer) {
   return server.displayName?.trim() || server.serverId;
 }
 
-function ServerDetails({ universeId, server, credentialGrants, credentialGrantsLoading, onChanged, onDeleted }: {
+function ServerDetails({ universeId, server, owner, credentials, credentialsLoading, onChanged, onDeleted }: {
   universeId: string;
   server: McpServer;
-  credentialGrants: CredentialGrantOption[];
-  credentialGrantsLoading: boolean;
+  owner?: TemplateOwnedResource;
+  credentials: CredentialOption[];
+  credentialsLoading: boolean;
   onChanged: () => void;
   onDeleted: () => void;
 }) {
   const writable = useActionPermissions(universeId).can("configureResource");
+  // A server a template manages is changed in the template. Signing in
+  // stays possible: it connects a credential and changes nothing else.
+  const editable = writable && !owner;
   const [editing, setEditing] = useState<McpServer | null>(null);
   const [oauthOpen, setOAuthOpen] = useState(false);
   const remove = useMutation({
     mutationFn: () => api("DELETE", `/api/ui/universes/${universeId}/mcp-servers/${encodeURIComponent(server.serverId)}`),
     onSuccess: () => { onChanged(); onDeleted(); },
   });
-  const grant = credentialGrants.find((candidate) => candidate.grantId === server.credential?.grantId);
-  const needingValue = referencedCredentialsNeedingValue(mcpServerCredentialIds(server), credentialGrants);
+  const credential = server.credential ? matchingCredentialOption(credentials, server.credential) : undefined;
+  const needingValue = referencedCredentialsNeedingValue(mcpServerCredentialIds(server), credentials);
   return (
     <>
-      <MissingCredentialValueNotes universeId={universeId} grants={needingValue} />
+      <TemplateOwnedNote owner={owner} />
+      <MissingCredentialValueNotes universeId={universeId} credentials={needingValue} />
       <ResourceDetailsGrid>
         <ResourceDetail label="Server ID" mono>{server.serverId}</ResourceDetail>
         <ResourceDetail label="Status"><ResourceStatus status={mcpServerStatus(server)} /></ResourceDetail>
         <ResourceDetail label="URL" mono>{server.serverUrl}</ResourceDetail>
         <ResourceDetail label="Authentication">{mcpHasCredentialHeader(server.headers) && server.authPolicy.type === "none" ? "Credential in request headers" : authPolicyLabel(server.authPolicy.type)}</ResourceDetail>
         {server.authPolicy.type !== "none" && <ResourceDetail label="Credential">
-          {grant ? credentialGrantLabel(grant) : server.credential?.grantId ?? "No credential connected"}
+          {credential ? credentialLabel(credential) : server.credential?.credentialId ?? "No credential connected"}
         </ResourceDetail>}
         {Object.keys(server.headers ?? {}).length > 0 && <ResourceDetail label="Request headers">
           <ul className="grid gap-1">
@@ -195,7 +225,7 @@ function ServerDetails({ universeId, server, credentialGrants, credentialGrantsL
                 {": "}
                 {header.type === "literal"
                   ? <span className="font-mono">{header.value}</span>
-                  : <span>credential {headerGrantLabel(credentialGrants, header.grantId)}</span>}
+                  : <span>credential {headerReferenceLabel(credentials, header)}</span>}
               </li>
             ))}
           </ul>
@@ -217,20 +247,20 @@ function ServerDetails({ universeId, server, credentialGrants, credentialGrantsL
         </details>
       )}
       {remove.error && <p role="alert" className="text-sm text-destructive">{remove.error.message}</p>}
-      {writable && <ResourceActions>
-        <ConfirmDangerButton label="Delete server" title={`Delete ${serverName(server)}?`}
+      {writable && (editable || isOAuthPolicy(server.authPolicy.type)) && <ResourceActions>
+        {editable && <ConfirmDangerButton label="Delete server" title={`Delete ${serverName(server)}?`}
           description={<>Sessions and profiles attaching <code>{server.serverId}</code> keep working without it: their next run leaves its tools out and tells the model why.</>}
-          pending={remove.isPending} onConfirm={() => remove.mutate()} />
+          pending={remove.isPending} onConfirm={() => remove.mutate()} />}
         <div className="ml-auto flex flex-wrap gap-2">
           {isOAuthPolicy(server.authPolicy.type) && <Button variant="outline" size="sm" onClick={() => setOAuthOpen(true)}>
             <SignInIcon data-icon="inline-start" />{server.credential ? "Reconnect" : "Connect"}
           </Button>}
-          <Button size="sm" onClick={() => setEditing(server)}>Edit server</Button>
+          {editable && <Button size="sm" onClick={() => setEditing(server)}>Edit server</Button>}
         </div>
       </ResourceActions>}
       <ServerDialog key={`edit-${editing?.serverId ?? "closed"}`} universeId={universeId}
-        open={writable && editing !== null} server={writable ? editing : null}
-        credentialGrants={credentialGrants} credentialGrantsLoading={credentialGrantsLoading}
+        open={editable && editing !== null} server={editable ? editing : null}
+        credentials={credentials} credentialsLoading={credentialsLoading}
         onOpenChange={(open) => { if (!open) setEditing(null); }} onDone={(_saved, connectOAuth) => {
           onChanged();
           if (connectOAuth) setOAuthOpen(true);
@@ -279,16 +309,16 @@ function ServerDialog({
   universeId,
   open,
   server,
-  credentialGrants,
-  credentialGrantsLoading,
+  credentials,
+  credentialsLoading,
   onOpenChange,
   onDone,
 }: {
   universeId: string;
   open: boolean;
   server: McpServer | null;
-  credentialGrants: CredentialGrantOption[];
-  credentialGrantsLoading: boolean;
+  credentials: CredentialOption[];
+  credentialsLoading: boolean;
   onOpenChange: (open: boolean) => void;
   onDone: (server: McpServer, connectOAuth: boolean) => void;
 }) {
@@ -322,14 +352,17 @@ function ServerDialog({
     oauthPolicyScopes(server?.authPolicy).join(", "),
   );
   const [oauthMetadataUrl, setOAuthMetadataUrl] = useState(
-    oauthPolicyString(server?.authPolicy, "protectedResourceMetadataUrl"),
+    oauthPolicyString(server?.authPolicy, "protected_resource_metadata_url"),
   );
   const [oauthAuthorizationServer, setOAuthAuthorizationServer] = useState(
-    oauthPolicyString(server?.authPolicy, "authorizationServer"),
+    oauthPolicyString(server?.authPolicy, "authorization_server"),
   );
-  const [credentialGrantId, setCredentialGrantId] = useState(
-    server?.credential?.grantId ?? "",
+  // The whole stored reference, so a save keeps the vault holding the credential
+  // until the user picks a different credential.
+  const [credential, setCredential] = useState<CredentialReference | null>(
+    server?.credential ? { credentialId: server.credential.credentialId, vault: server.credential.vault ?? null } : null,
   );
+  const credentialId = credential?.credentialId ?? "";
   const [headerRows, setHeaderRows] = useState<RequestHeaderRow[]>(() => requestHeaderRows(server?.headers));
   const [status, setStatus] = useState<McpServer["status"]>(server?.status ?? "active");
   const [discovery, setDiscovery] = useState<McpServerAuthDiscovery | null>(null);
@@ -337,28 +370,28 @@ function ServerDialog({
   const [error, setError] = useState<string | null>(null);
 
   const authKind = mcpAuthKind(authPolicy);
-  const compatibleGrants = credentialGrants
-    .filter((grant) => mcpGrantCompatible(authPolicy, grant.providerKind))
+  const compatibleCredentials = credentials
+    .filter((credential) => mcpCredentialCompatible(authPolicy, credential.providerKind))
     .slice()
-    .sort((left, right) => credentialGrantLabel(left).localeCompare(credentialGrantLabel(right)));
-  const boundGrantAvailable = compatibleGrants.some(
-    (grant) => grant.grantId === credentialGrantId,
-  );
+    .sort((left, right) => credentialLabel(left).localeCompare(credentialLabel(right)));
+  const boundCredentialAvailable = credential !== null &&
+    matchingCredentialOption(compatibleCredentials, credential) !== undefined;
   const currentOAuthScopes = oauthScopes.split(",").map((scope) => scope.trim()).filter(Boolean);
-  const headerGrants = headerCredentialOptions(credentialGrants);
+  const headerCredentials = headerCredentialOptions(credentials);
   const headerInput = requestHeadersInput(MCP_SERVER_HEADER_OWNER, headerRows);
   const connectionSettingsDirty = Boolean(server && (
     serverUrl.trim() !== server.serverUrl ||
     authPolicy !== server.authPolicy.type ||
-    credentialGrantId !== (server.credential?.grantId ?? "") ||
+    credentialId !== (server.credential?.credentialId ?? "") ||
+    (credential?.vault ?? null) !== (server.credential?.vault ?? null) ||
     status !== server.status ||
     allowPrivateNetwork !== server.allowPrivateNetwork ||
     JSON.stringify(headerInput.headers) !== JSON.stringify(requestHeadersInput(MCP_SERVER_HEADER_OWNER, requestHeaderRows(server.headers)).headers) ||
     (isOAuthPolicy(authPolicy) && (
       oauthResource.trim() !== oauthPolicyString(server.authPolicy, "resource") ||
       JSON.stringify(currentOAuthScopes) !== JSON.stringify(oauthPolicyScopes(server.authPolicy)) ||
-      oauthMetadataUrl.trim() !== oauthPolicyString(server.authPolicy, "protectedResourceMetadataUrl") ||
-      oauthAuthorizationServer.trim() !== oauthPolicyString(server.authPolicy, "authorizationServer")
+      oauthMetadataUrl.trim() !== oauthPolicyString(server.authPolicy, "protected_resource_metadata_url") ||
+      oauthAuthorizationServer.trim() !== oauthPolicyString(server.authPolicy, "authorization_server")
     ))
   ));
   const parsedTools = [...new Set((allowedTools ?? []).map((tool) => tool.trim()).filter(Boolean))]
@@ -396,13 +429,13 @@ function ServerDialog({
 
   const save = useMutation({
     mutationFn: () => {
-      const credential = authPolicy === "none" || !credentialGrantId
+      const credentialInput = authPolicy === "none" || !credential?.credentialId
         ? null
-        : { type: "authGrant" as const, grantId: credentialGrantId };
+        : { type: "credential" as const, ...credentialReferenceInput(credential) };
       const nextStatus = mcpServerStatusForCredential(
         authPolicy,
         editing ? status : "active",
-        credentialGrantId,
+        credentialId,
       );
       const policy = mcpAuthPolicyInput({
         type: authPolicy,
@@ -422,7 +455,7 @@ function ServerDialog({
           approval: approval,
           allowPrivateNetwork,
           authPolicy: policy,
-          credential,
+          credential: credentialInput,
           headers: headerInput.headers,
           status: nextStatus,
           displayName: displayName.trim(),
@@ -442,7 +475,7 @@ function ServerDialog({
           revision: server.revision,
           approval: approval,
           authPolicy: policy,
-          credential,
+          credential: credentialInput,
           headers: headerInput.headers,
           status: nextStatus,
           displayName: displayName.trim() || null,
@@ -486,7 +519,7 @@ function ServerDialog({
       void continueToConnection();
       return;
     }
-    const credentialError = mcpServerCredentialError(authPolicy, credentialGrantId);
+    const credentialError = mcpServerCredentialError(authPolicy, credentialId);
     if (credentialError) {
       setError(credentialError);
       return;
@@ -505,7 +538,7 @@ function ServerDialog({
 
   const chooseAuth = (kind: McpAuthKind) => {
     setAuthTouched(true);
-    setCredentialGrantId("");
+    setCredential(null);
     setAuthPolicy(kind === "oauth" ? "requiredOAuth" : kind === "bearer" ? "requiredBearer" : "none");
     if (kind === "oauth" && !oauthResource) {
       setOAuthResource(discovery?.oauth?.resource ?? serverUrl.trim());
@@ -636,7 +669,7 @@ function ServerDialog({
         </Select>
         <FieldDescription>
           {authKind === "oauth"
-            ? credentialGrantId
+            ? credentialId
               ? "An existing OAuth connection is selected."
               : "After saving, Lightspeed will open the provider sign-in and finish setup automatically."
             : authKind === "bearer"
@@ -651,21 +684,21 @@ function ServerDialog({
 
       {authKind === "bearer" && (
         <CredentialSelect
-          grants={compatibleGrants}
-          loading={credentialGrantsLoading}
-          value={credentialGrantId}
-          boundAvailable={boundGrantAvailable}
-          onChange={setCredentialGrantId}
+          credentials={compatibleCredentials}
+          loading={credentialsLoading}
+          value={credential}
+          boundAvailable={boundCredentialAvailable}
+          onChange={setCredential}
           emptyCopy="Create a token credential on the Credentials page, then return here."
         />
       )}
       {authKind === "oauth" && (
         <CredentialSelect
-          grants={compatibleGrants}
-          loading={credentialGrantsLoading}
-          value={credentialGrantId}
-          boundAvailable={boundGrantAvailable}
-          onChange={setCredentialGrantId}
+          credentials={compatibleCredentials}
+          loading={credentialsLoading}
+          value={credential}
+          boundAvailable={boundCredentialAvailable}
+          onChange={setCredential}
           emptyCopy="Leave blank to start a new OAuth sign-in after saving."
           optional
         />
@@ -767,8 +800,8 @@ function ServerDialog({
           <RequestHeaderEditor
             owner={MCP_SERVER_HEADER_OWNER}
             rows={headerRows}
-            grants={headerGrants}
-            loading={credentialGrantsLoading}
+            credentials={headerCredentials}
+            loading={credentialsLoading}
             onChange={(rows) => {
               setHeaderRows(rows);
               setError(null);
@@ -926,7 +959,7 @@ function ServerDialog({
                 ? "Saving…"
                 : !editing && step === 1
                   ? probe.isPending ? "Checking…" : "Continue"
-                  : !credentialGrantId && authKind === "oauth"
+                  : !credentialId && authKind === "oauth"
                     ? editing ? "Save and connect" : "Add and connect"
                     : editing ? "Save" : "Add server"}
             </Button>
@@ -976,7 +1009,7 @@ function AuthDiscoveryNote({
 }
 
 function CredentialSelect({
-  grants,
+  credentials,
   loading,
   value,
   boundAvailable,
@@ -984,32 +1017,35 @@ function CredentialSelect({
   emptyCopy,
   optional = false,
 }: {
-  grants: CredentialGrantOption[];
+  credentials: CredentialOption[];
   loading: boolean;
-  value: string;
+  value: CredentialReference | null;
   boundAvailable: boolean;
-  onChange: (value: string) => void;
+  onChange: (value: CredentialReference | null) => void;
   emptyCopy: string;
   optional?: boolean;
 }) {
+  const current = value?.credentialId ? value : null;
   return (
     <Field>
       <FieldLabel>Credential</FieldLabel>
       <Select
-        value={value || "none"}
-        onValueChange={(next) => onChange(next === "none" ? "" : next as string)}
+        value={current ? credentialSelectValue(credentials, current) : "none"}
+        onValueChange={(next) => onChange(
+          next === "none" || !next ? null : pickCredentialReference(credentials, current, next as string),
+        )}
       >
         <SelectTrigger className="w-full" aria-label="Credential">
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
           <SelectItem value="none">{optional ? "Start a new sign-in" : "Choose a credential"}</SelectItem>
-          {value && !boundAvailable && (
-            <SelectItem value={value}>{value} (unavailable)</SelectItem>
+          {current && !boundAvailable && (
+            <SelectItem value={credentialOptionValue(current)}>{unlistedCredentialLabel(credentials, current)}</SelectItem>
           )}
-          {grants.map((grant) => (
-            <SelectItem key={grant.grantId} value={grant.grantId}>
-              {credentialGrantLabel(grant)}{credentialValueSuffix(grant)}
+          {credentials.map((credential) => (
+            <SelectItem key={credentialOptionValue(credential)} value={credentialOptionValue(credential)}>
+              {credentialLabel(credential)}{credentialValueSuffix(credential)}
             </SelectItem>
           ))}
         </SelectContent>
@@ -1017,7 +1053,7 @@ function CredentialSelect({
       <FieldDescription>
         {loading
           ? "Loading credentials…"
-          : grants.length === 0 && !value
+          : credentials.length === 0 && !current
             ? emptyCopy
             : optional
               ? "Reuse a compatible connection, or start a new sign-in."
@@ -1041,7 +1077,8 @@ function OAuthDialog({
   const [attempt, setAttempt] = useState<McpOAuthFlowStart | null>(null);
   const [authorizationOpened, setAuthorizationOpened] = useState(false);
   const started = useRef(false);
-  const finishStarted = useRef<string | null>(null);
+  // The sign-in whose completion has been reported, so `onDone` runs once each.
+  const finished = useRef<string | null>(null);
 
   const start = useMutation({
     mutationFn: () => api<McpOAuthFlowStart>(
@@ -1052,22 +1089,16 @@ function OAuthDialog({
     onSuccess: (nextAttempt) => setAttempt(nextAttempt),
   });
   const flow = useQuery({
-    queryKey: ["mcp-oauth-flow", universeId, server?.serverId, attempt?.flowId],
+    queryKey: ["mcp-oauth-flow", universeId, server?.serverId, attempt?.signInId],
     enabled: Boolean(server && attempt),
     queryFn: () => api<McpOAuthFlow>(
       "GET",
-      `/api/ui/universes/${universeId}/mcp-servers/${server!.serverId}/oauth/flows/${attempt!.flowId}`,
+      `/api/ui/universes/${universeId}/mcp-servers/${server!.serverId}/oauth/sign-ins/${attempt!.signInId}`,
     ),
     refetchInterval: (query) => query.state.data?.status === "pending" ? 1_500 : false,
   });
-  const complete = useMutation({
-    mutationFn: (flowId: string) => api<McpServer>(
-      "POST",
-      `/api/ui/universes/${universeId}/mcp-servers/${server!.serverId}/oauth/flows/${flowId}/complete`,
-      { expectedRevision: attempt!.serverRevision },
-    ),
-    onSuccess: onDone,
-  });
+  // The sign-in callback has already stored the credential and bound it.
+  const connected = flow.data?.status === "completed";
 
   useEffect(() => {
     if (server && !started.current) {
@@ -1078,22 +1109,16 @@ function OAuthDialog({
 
   useEffect(() => {
     const current = flow.data;
-    if (
-      current?.status === "completed" &&
-      current.grantId &&
-      finishStarted.current !== current.flowId
-    ) {
-      finishStarted.current = current.flowId;
-      complete.mutate(current.flowId);
+    if (current?.status === "completed" && finished.current !== current.signInId) {
+      finished.current = current.signInId;
+      onDone();
     }
-  }, [flow.data?.status, flow.data?.flowId, flow.data?.grantId]);
+  }, [flow.data?.status, flow.data?.signInId]);
 
   const retry = () => {
-    finishStarted.current = null;
     setAttempt(null);
     setAuthorizationOpened(false);
     start.reset();
-    complete.reset();
     start.mutate();
   };
 
@@ -1102,6 +1127,11 @@ function OAuthDialog({
     : flow.data?.status === "expired"
       ? "This sign-in attempt expired — start it again."
       : null;
+  // A failed status poll is only fatal before any status arrived. Once a sign-in is
+  // pending, polling continues and the open tab can still complete it, so a retry
+  // would start a competing sign-in.
+  const pollError = flow.data ? null : flow.error;
+  const failure = terminalError || start.error?.message || pollError?.message;
 
   return (
     <Dialog open={server !== null} onOpenChange={onOpenChange}>
@@ -1139,27 +1169,25 @@ function OAuthDialog({
             <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
               <LoadingIcon className="size-3 animate-spin" /> Waiting for you to approve access…
             </p>
+            {flow.error && (
+              <p className="text-xs text-muted-foreground">
+                Could not check the sign-in just now; still trying.
+              </p>
+            )}
           </div>
         )}
-        {flow.data?.status === "completed" && complete.isPending && (
-          <p className="flex items-center gap-2 text-sm text-muted-foreground">
-            <LoadingIcon className="size-4 animate-spin" /> Access approved — connecting the server…
-          </p>
-        )}
-        {complete.data && (
+        {connected && server && (
           <div className="grid gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/5 p-4">
             <p className="text-sm font-medium">Connected</p>
             <p className="text-sm text-muted-foreground">
-              {complete.data.displayName || complete.data.serverId} is signed in; profiles that link it
+              {serverName(server)} is signed in; profiles that link it
               get its tools in their next sessions.
             </p>
           </div>
         )}
-        {(start.error || flow.error || complete.error || terminalError) && (
+        {failure && (
           <div className="grid gap-3">
-            <p className="text-sm text-destructive">
-              {terminalError || start.error?.message || flow.error?.message || complete.error?.message}
-            </p>
+            <p className="text-sm text-destructive">{failure}</p>
             <Button type="button" variant="outline" className="w-fit" onClick={retry}>
               <RetryIcon data-icon="inline-start" />
               Try again
@@ -1167,8 +1195,8 @@ function OAuthDialog({
           </div>
         )}
         <DialogFooter>
-          <Button type="button" variant={complete.data ? "default" : "outline"} onClick={() => onOpenChange(false)}>
-            {complete.data ? "Done" : "Close"}
+          <Button type="button" variant={connected ? "default" : "outline"} onClick={() => onOpenChange(false)}>
+            {connected ? "Done" : "Close"}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -1269,15 +1297,16 @@ export function mcpAuthPolicyInput({
       .map((scope) => scope.trim())
       .filter(Boolean),
   ));
+  // The runtime names the OAuth policy fields in snake_case on the wire.
   return {
     type,
     resource: resource.trim() || serverUrl.trim(),
-    ...(scopesDefault.length > 0 ? { scopesDefault } : {}),
+    ...(scopesDefault.length > 0 ? { scopes_default: scopesDefault } : {}),
     ...(metadataUrl.trim()
-      ? { protectedResourceMetadataUrl: metadataUrl.trim() }
+      ? { protected_resource_metadata_url: metadataUrl.trim() }
       : {}),
     ...(authorizationServer.trim()
-      ? { authorizationServer: authorizationServer.trim() }
+      ? { authorization_server: authorizationServer.trim() }
       : {}),
   };
 }
@@ -1291,11 +1320,11 @@ function oauthPolicyString(
 }
 
 function oauthPolicyScopes(policy: McpServer["authPolicy"] | undefined): string[] {
-  const value = policy?.scopesDefault;
+  const value = policy?.scopes_default;
   return Array.isArray(value) ? value.filter((scope): scope is string => typeof scope === "string") : [];
 }
 
-export function mcpGrantCompatible(authPolicy: string, providerKind: string): boolean {
+export function mcpCredentialCompatible(authPolicy: string, providerKind: string): boolean {
   if (authPolicy === "optionalBearer" || authPolicy === "requiredBearer") {
     return providerKind === "staticToken";
   }
@@ -1307,9 +1336,9 @@ export function mcpGrantCompatible(authPolicy: string, providerKind: string): bo
 
 export function mcpServerCredentialError(
   authPolicy: string,
-  grantId: string,
+  credentialId: string,
 ): string | null {
-  if (authPolicy === "none" && grantId) {
+  if (authPolicy === "none" && credentialId) {
     return "A server with no authentication policy cannot have an access credential.";
   }
   return null;
@@ -1318,19 +1347,19 @@ export function mcpServerCredentialError(
 export function mcpServerStatusForCredential(
   authPolicy: string,
   status: McpServer["status"],
-  grantId: string,
+  credentialId: string,
 ): McpServer["status"] {
   const required = authPolicy === "requiredBearer" || authPolicy === "requiredOAuth";
-  if (grantId && status === "needsAuthConfig") return "active";
-  if (!grantId && required) return "needsAuthConfig";
+  if (credentialId && status === "needsAuthConfig") return "active";
+  if (!credentialId && required) return "needsAuthConfig";
   if (!required && status === "needsAuthConfig") return "active";
   return status;
 }
 
 
-function credentialGrantLabel(grant: CredentialGrantOption): string {
-  const name = grant.displayName || grant.subjectHint || grant.grantId;
-  return `${name} (${grant.providerId})`;
+function credentialLabel(credential: CredentialOption): string {
+  const name = credential.displayName || credential.subjectHint || credential.credentialId;
+  return `${name} (${credential.providerId})${sharedSuffix(credential.vaultName)}`;
 }
 
 export function mcpHeadersExecutionError(
@@ -1343,7 +1372,7 @@ export function mcpHeadersExecutionError(
   return null;
 }
 
-function headerGrantLabel(grants: CredentialGrantOption[], grantId: string): string {
-  const grant = grants.find((candidate) => candidate.grantId === grantId);
-  return grant ? credentialGrantLabel(grant) : grantId;
+function headerReferenceLabel(credentials: CredentialOption[], reference: CredentialReference): string {
+  const credential = matchingCredentialOption(credentials, reference);
+  return credential ? credentialLabel(credential) : reference.credentialId;
 }

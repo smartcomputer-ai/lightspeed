@@ -28,8 +28,8 @@ use crate::chat::protocol::{
     ChatMessageView, ChatProgressStatus, ChatReasoningView, ChatRunStats, ChatRunView,
     ChatSessionLifecycle, ChatSessionSummary, ChatSettingsView, ChatStatus,
     ChatToolCallDisplayView, ChatToolCallView, ChatToolChainView, ChatToolDisplayGroup, ChatTurn,
-    ChatTurnStep, DEFAULT_CHAT_REASONING_EFFORT, GATEWAY_WORLD_ID, ModelPickerPurpose,
-    run_stats_summary, run_status, session_lifecycle, session_lifecycle_text,
+    ChatTurnStep, GATEWAY_WORLD_ID, ModelPickerPurpose, run_stats_summary, run_status,
+    session_lifecycle, session_lifecycle_text,
 };
 use crate::chat::session::{new_session_id, new_submission_id, validate_session_id};
 
@@ -54,7 +54,7 @@ pub(crate) struct ChatArgs {
     #[command(flatten)]
     launch: crate::session_cli::AgentLaunchArgs,
     /// Provider ID for the model adapter. With --api-kind and --model;
-    /// omit all three for the deployment default.
+    /// omit all three for the universe's default model.
     #[arg(long, requires_all = ["api_kind", "model"])]
     provider: Option<String>,
     /// Provider API kind.
@@ -63,7 +63,9 @@ pub(crate) struct ChatArgs {
     /// Model name.
     #[arg(long, requires_all = ["provider", "api_kind"])]
     model: Option<String>,
-    /// Core model reasoning effort: low, medium, high, or none. Defaults to LIGHTSPEED_CHAT_REASONING_EFFORT or high.
+    /// Core model reasoning effort in the model's vocabulary, such as low,
+    /// medium, high or none; `default` sends no effort. Defaults to
+    /// LIGHTSPEED_CHAT_REASONING_EFFORT, else the session's or model's default.
     #[arg(long)]
     effort: Option<String>,
     /// Core model output token limit. Defaults to LIGHTSPEED_CHAT_MAX_TOKENS.
@@ -380,7 +382,7 @@ impl ChatSessionDriver {
             world_id: GATEWAY_WORLD_ID.into(),
             session_id,
             journal_next_from: None,
-            settings: driver.settings_view(),
+            settings: Box::new(driver.settings_view()),
         })];
         events.push(ChatEvent::SessionSelected(summary));
         events.extend(driver.refresh().await?);
@@ -400,7 +402,7 @@ impl ChatSessionDriver {
             session_id: self.session_id.clone(),
             status: status.into(),
             detail: None,
-            settings: self.settings_view(),
+            settings: Box::new(self.settings_view()),
         })
     }
 
@@ -514,7 +516,7 @@ impl ChatSessionDriver {
                 session_id: self.session_id.clone(),
                 status: "shutdown".into(),
                 detail: None,
-                settings: self.settings_view(),
+                settings: Box::new(self.settings_view()),
             })]),
         }
     }
@@ -932,7 +934,7 @@ impl ChatSessionDriver {
             session_id: self.session_id.clone(),
             status: session_lifecycle_text(session_view_lifecycle(&session)).to_string(),
             detail: None,
-            settings: self.settings_view(),
+            settings: Box::new(self.settings_view()),
         }));
         // Emit errors after replacing the transcript so the TUI retains them.
         events.extend(transcript_events);
@@ -1419,7 +1421,7 @@ impl ChatSessionDriver {
             status: run_status(status),
             provider: self.settings.provider.clone(),
             model: self.settings.model.clone(),
-            reasoning_effort: self.settings.reasoning_effort,
+            reasoning_effort: self.settings.reasoning_effort.clone(),
             input_refs: Vec::new(),
             output_ref: None,
             started_at_ns: observed_at_ms.saturating_mul(1_000_000),
@@ -1644,20 +1646,29 @@ impl ChatSessionDriver {
                     purpose,
                     models: outcome.models,
                     providers: outcome.providers,
+                    api_kinds: outcome.api_kinds,
                 });
                 Ok(events)
             }
             Err(error) => Ok(vec![ChatEvent::Error(ChatErrorView {
                 message: format!("model discovery failed: {}", api_error(error)),
-                action: Some("set a model directly with /model <name>".into()),
+                action: Some(
+                    match purpose {
+                        ModelPickerPurpose::Model | ModelPickerPurpose::Provider => {
+                            "set a model directly with /model <name>"
+                        }
+                        ModelPickerPurpose::Effort => "set an effort directly with /effort <value>",
+                        ModelPickerPurpose::MaxTokens => {
+                            "set a limit directly with /max-tokens <tokens>"
+                        }
+                    }
+                    .into(),
+                ),
             })]),
         }
     }
 
-    async fn set_effort(
-        &mut self,
-        effort: Option<crate::chat::protocol::ReasoningEffort>,
-    ) -> Result<Vec<ChatEvent>> {
+    async fn set_effort(&mut self, effort: Option<String>) -> Result<Vec<ChatEvent>> {
         if self.run_active() {
             return Ok(vec![ChatEvent::Error(ChatErrorView {
                 message: "reasoning effort cannot be changed while a run is active".into(),
@@ -1790,7 +1801,7 @@ impl ChatSessionDriver {
                 .session_model
                 .as_ref()
                 .map(|model| model.provider_id.clone().into_boxed_str()),
-            reasoning_effort: self.settings.reasoning_effort,
+            reasoning_effort: self.settings.reasoning_effort.clone(),
             max_tokens: self.settings.max_tokens,
             provider_editable: false,
             model_editable,
@@ -2381,7 +2392,7 @@ fn run_event_from_summary(
         status: run_status(run.status),
         provider: settings.provider.clone(),
         model: settings.model.clone(),
-        reasoning_effort: settings.reasoning_effort,
+        reasoning_effort: settings.reasoning_effort.clone(),
         input_refs: Vec::new(),
         output_ref: None,
         started_at_ns: run.started_at_ms.unwrap_or(0).saturating_mul(1_000_000),
@@ -2438,10 +2449,25 @@ fn session_view_lifecycle(session: &SessionView) -> ChatSessionLifecycle {
 }
 
 fn draft_settings(args: &ChatArgs) -> Result<ChatDraftSettings> {
-    let configured_effort = std::env::var("LIGHTSPEED_CHAT_REASONING_EFFORT").ok();
-    let reasoning_effort = match args.effort.as_deref().or(configured_effort.as_deref()) {
-        Some(value) => crate::chat::protocol::parse_reasoning_effort(value)?,
-        None => Some(DEFAULT_CHAT_REASONING_EFFORT),
+    draft_settings_with_env(
+        args,
+        std::env::var("LIGHTSPEED_CHAT_REASONING_EFFORT").ok(),
+        std::env::var("LIGHTSPEED_CHAT_MAX_TOKENS").ok(),
+    )
+}
+
+/// Flags win over the environment values. With neither, no effort is sent,
+/// so the session's or the model's default applies.
+fn draft_settings_with_env(
+    args: &ChatArgs,
+    env_effort: Option<String>,
+    env_max_tokens: Option<String>,
+) -> Result<ChatDraftSettings> {
+    let reasoning_effort = match (args.effort.as_deref(), env_effort.as_deref()) {
+        (Some(value), _) => crate::chat::protocol::parse_reasoning_effort(value)?,
+        (None, Some(value)) => crate::chat::protocol::parse_reasoning_effort(value)
+            .context("invalid LIGHTSPEED_CHAT_REASONING_EFFORT")?,
+        (None, None) => None,
     };
 
     Ok(ChatDraftSettings {
@@ -2452,8 +2478,7 @@ fn draft_settings(args: &ChatArgs) -> Result<ChatDraftSettings> {
         reasoning_effort,
         max_tokens: match args.max_tokens {
             Some(tokens) => Some(tokens),
-            None => std::env::var("LIGHTSPEED_CHAT_MAX_TOKENS")
-                .ok()
+            None => env_max_tokens
                 .map(|tokens| tokens.parse())
                 .transpose()
                 .context("invalid LIGHTSPEED_CHAT_MAX_TOKENS")?,
@@ -2464,7 +2489,7 @@ fn draft_settings(args: &ChatArgs) -> Result<ChatDraftSettings> {
     })
 }
 
-/// `None` leaves the model to the session, or to the deployment default.
+/// `None` leaves the model to the session, or to the universe's default.
 fn model_config(settings: &ChatDraftSettings) -> Option<ModelConfig> {
     settings.route_requested.then(|| ModelConfig {
         provider_id: settings.provider.clone(),
@@ -2490,7 +2515,7 @@ fn session_start_config(settings: &ChatDraftSettings) -> api::SessionConfig {
 /// profile/session configuration.
 fn dev_features(settings: &ChatDraftSettings) -> FeaturesConfig {
     let web_fetch = settings.web_fetch.unwrap_or(true);
-    // An unknown api kind (deployment default) is left to server validation.
+    // An unknown api kind (the universe's default) is left to server validation.
     let web_search = settings.web_search.unwrap_or(true)
         && matches!(
             settings.api_kind.as_str(),
@@ -2527,29 +2552,11 @@ fn run_start_config(settings: &ChatDraftSettings) -> RunStartConfig {
 fn generation_config(settings: &ChatDraftSettings) -> GenerationConfig {
     GenerationConfig {
         max_output_tokens: settings.max_tokens,
-        reasoning_effort: api_reasoning_effort(settings),
+        reasoning_effort: settings.reasoning_effort.clone(),
         tool_choice: None,
         parallel_tool_use: None,
         processing_tier: None,
     }
-}
-
-fn api_reasoning_effort(settings: &ChatDraftSettings) -> Option<String> {
-    if !matches!(
-        settings.api_kind.as_str(),
-        "openai:responses" | "openai:completions"
-    ) {
-        return None;
-    }
-    Some(
-        match settings.reasoning_effort {
-            None => "none",
-            Some(crate::chat::protocol::ReasoningEffort::Low) => "low",
-            Some(crate::chat::protocol::ReasoningEffort::Medium) => "medium",
-            Some(crate::chat::protocol::ReasoningEffort::High) => "high",
-        }
-        .to_owned(),
-    )
 }
 
 fn print_event(event: &ChatEvent, show_stats: bool) -> Result<()> {
@@ -3359,6 +3366,7 @@ mod tests {
             pending_interactions: Vec::new(),
             failure: None,
             earlier_events_omitted: false,
+            model_facts: None,
         };
 
         let chains = project_tool_chains(&run);
@@ -3437,6 +3445,7 @@ mod tests {
             pending_interactions: Vec::new(),
             failure: None,
             earlier_events_omitted: false,
+            model_facts: None,
         };
 
         let chains = project_tool_chains(&run);
@@ -3523,32 +3532,40 @@ mod tests {
     }
 
     #[test]
-    fn draft_settings_defaults_reasoning_effort_to_high() {
-        let settings = draft_settings(&chat_args_with_effort(None)).expect("draft settings");
-
-        assert_eq!(
-            settings.reasoning_effort,
-            Some(crate::chat::protocol::ReasoningEffort::High)
-        );
-    }
-
-    #[test]
-    fn draft_settings_can_disable_reasoning_effort() {
+    fn draft_settings_leave_reasoning_effort_to_the_model() {
         let settings =
-            draft_settings(&chat_args_with_effort(Some("none"))).expect("draft settings");
+            draft_settings_without_env(&chat_args_with_effort(None)).expect("draft settings");
 
+        assert_eq!(settings.reasoning_effort, None);
+        assert_eq!(
+            run_start_config(&settings)
+                .generation
+                .expect("generation")
+                .reasoning_effort,
+            None
+        );
+        let settings = draft_settings_without_env(&chat_args_with_effort(Some("default")))
+            .expect("draft settings");
         assert_eq!(settings.reasoning_effort, None);
     }
 
     #[test]
+    fn draft_settings_can_disable_reasoning_effort() {
+        let settings = draft_settings_without_env(&chat_args_with_effort(Some("none")))
+            .expect("draft settings");
+
+        assert_eq!(settings.reasoning_effort.as_deref(), Some("none"));
+    }
+
+    #[test]
     fn run_start_config_sends_model_generation_and_disabled_reasoning() {
-        let mut settings =
-            draft_settings(&chat_args_with_effort(Some("none"))).expect("draft settings");
+        let mut settings = draft_settings_without_env(&chat_args_with_effort(Some("none")))
+            .expect("draft settings");
         settings.max_tokens = Some(2048);
 
         let config = run_start_config(&settings);
 
-        assert_eq!(config.model.expect("model").model, "gpt-5.5");
+        assert_eq!(config.model.expect("model").model, "gpt-6.1-terra");
         let generation = config.generation.expect("generation");
         assert_eq!(generation.max_output_tokens, Some(2048));
         assert_eq!(generation.reasoning_effort, Some("none".to_owned()));
@@ -3556,7 +3573,8 @@ mod tests {
 
     #[test]
     fn session_start_config_grants_dev_features_by_default() {
-        let settings = draft_settings(&chat_args_with_effort(None)).expect("draft settings");
+        let settings =
+            draft_settings_without_env(&chat_args_with_effort(None)).expect("draft settings");
 
         let config = session_start_config(&settings);
 
@@ -3575,7 +3593,7 @@ mod tests {
     fn session_start_config_can_disable_web_search() {
         let mut args = chat_args_with_effort(None);
         args.no_web_search = true;
-        let settings = draft_settings(&args).expect("draft settings");
+        let settings = draft_settings_without_env(&args).expect("draft settings");
 
         let config = session_start_config(&settings);
 
@@ -3588,7 +3606,7 @@ mod tests {
     fn session_start_config_can_disable_web_fetch() {
         let mut args = chat_args_with_effort(None);
         args.no_web_fetch = true;
-        let settings = draft_settings(&args).expect("draft settings");
+        let settings = draft_settings_without_env(&args).expect("draft settings");
 
         let config = session_start_config(&settings);
 
@@ -3601,7 +3619,7 @@ mod tests {
     fn session_start_config_bare_sends_no_feature_grants() {
         let mut args = chat_args_with_effort(None);
         args.bare = true;
-        let settings = draft_settings(&args).expect("draft settings");
+        let settings = draft_settings_without_env(&args).expect("draft settings");
 
         let config = session_start_config(&settings);
 
@@ -3609,23 +3627,27 @@ mod tests {
     }
 
     #[test]
-    fn run_start_config_omits_reasoning_for_anthropic() {
-        let mut settings =
-            draft_settings(&chat_args_with_effort(Some("high"))).expect("draft settings");
+    fn anthropic_runs_send_the_chosen_effort() {
+        let mut settings = draft_settings_without_env(&chat_args_with_effort(Some("high")))
+            .expect("draft settings");
         settings.api_kind = "anthropic:messages".to_owned();
 
         let config = run_start_config(&settings);
 
         assert_eq!(
-            config.generation.expect("generation").reasoning_effort,
-            None
+            config
+                .generation
+                .expect("generation")
+                .reasoning_effort
+                .as_deref(),
+            Some("high")
         );
     }
 
     #[test]
     fn completions_draft_round_trips_model_reasoning_and_compatible_features() {
-        let mut settings =
-            draft_settings(&chat_args_with_effort(Some("high"))).expect("draft settings");
+        let mut settings = draft_settings_without_env(&chat_args_with_effort(Some("high")))
+            .expect("draft settings");
         settings.api_kind = "openai:completions".to_owned();
 
         let session = session_start_config(&settings);
@@ -3642,23 +3664,27 @@ mod tests {
     }
 
     #[test]
-    fn omitted_route_leaves_model_to_deployment_default() {
+    fn omitted_route_leaves_model_to_universe_default() {
         let args = ChatArgs {
             provider: None,
             api_kind: None,
             model: None,
             ..chat_args_with_effort(Some("high"))
         };
-        let settings = draft_settings(&args).expect("draft settings");
+        let settings = draft_settings_without_env(&args).expect("draft settings");
         assert!(!settings.route_requested);
 
         let session = session_start_config(&settings);
         assert!(session.model.is_none());
-        // Effort depends on the api kind, which is unknown until the session
-        // resolves the default; runs send it once the session is read.
+        // A chosen effort is sent whatever the route; the server checks it
+        // against the model the universe's default resolves to.
         assert_eq!(
-            session.generation.expect("generation").reasoning_effort,
-            None
+            session
+                .generation
+                .expect("generation")
+                .reasoning_effort
+                .as_deref(),
+            Some("high")
         );
         assert!(
             session
@@ -3678,7 +3704,7 @@ mod tests {
         }
         use clap::Parser;
 
-        let partial = Cli::try_parse_from(["chat", "--model", "gpt-5.4"]);
+        let partial = Cli::try_parse_from(["chat", "--model", "gpt-6.2-sol"]);
         assert!(partial.is_err());
         let full = Cli::try_parse_from([
             "chat",
@@ -3687,9 +3713,39 @@ mod tests {
             "--api-kind",
             "openai:responses",
             "--model",
-            "gpt-5.4",
+            "gpt-6.2-sol",
         ]);
         assert!(full.is_ok());
+    }
+
+    /// Draft settings independent of the developer's environment.
+    fn draft_settings_without_env(args: &ChatArgs) -> Result<ChatDraftSettings> {
+        draft_settings_with_env(args, None, None)
+    }
+
+    #[test]
+    fn draft_settings_take_the_environment_effort_unless_a_flag_wins() {
+        let settings =
+            draft_settings_with_env(&chat_args_with_effort(None), Some("xhigh".into()), None)
+                .expect("draft settings");
+        assert_eq!(settings.reasoning_effort.as_deref(), Some("xhigh"));
+
+        let settings = draft_settings_with_env(
+            &chat_args_with_effort(Some("default")),
+            Some("xhigh".into()),
+            None,
+        )
+        .expect("draft settings");
+        assert_eq!(settings.reasoning_effort, None);
+
+        let error =
+            draft_settings_with_env(&chat_args_with_effort(None), Some("very high".into()), None)
+                .expect_err("invalid environment effort");
+        assert!(
+            error
+                .to_string()
+                .contains("LIGHTSPEED_CHAT_REASONING_EFFORT")
+        );
     }
 
     fn chat_args_with_effort(effort: Option<&str>) -> ChatArgs {
@@ -3701,7 +3757,7 @@ mod tests {
             new: true,
             provider: Some("openai".into()),
             api_kind: Some("openai:responses".into()),
-            model: Some("gpt-5.5".into()),
+            model: Some("gpt-6.1-terra".into()),
             effort: effort.map(str::to_string),
             max_tokens: None,
             no_web_search: false,

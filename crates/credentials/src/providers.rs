@@ -17,7 +17,7 @@ use reqwest::Url;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CredentialGrantId, CredentialProviderId, CredentialProviderKind, CredentialRegistryError,
+    CredentialId, CredentialProviderId, CredentialProviderKind, CredentialRegistryError,
     RequestHeaderError, RequestHeaderPolicy, RequestHeaders, SecretId, validate_audience_url,
     validate_nonempty_optional, validate_nonnegative_i64, validate_token_component,
 };
@@ -67,17 +67,17 @@ pub struct ModelApiKeyConfig {
     pub endpoint: Option<ModelEndpointConfig>,
 }
 
-/// OAuth-grant-backed model provider credential. The referenced
-/// grant's access token (refreshed by the broker as needed) authenticates
+/// Model provider authenticated by an OAuth credential. The referenced
+/// credential's access token (refreshed by the broker as needed) authenticates
 /// provider calls as an OAuth bearer token instead of an API key. The row
 /// carries no credential secret of its own.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct ModelOAuthConfig {
-    /// Grant whose access token authenticates calls to this provider.
-    pub grant_id: CredentialGrantId,
+    /// Credential whose access token authenticates calls to this provider.
+    pub credential_id: CredentialId,
     /// Audience URL requested from the broker, typically the provider API
-    /// base URL. When omitted, only audience-unrestricted grants resolve.
+    /// base URL. When omitted, only audience-unrestricted credentials resolve.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audience: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -86,7 +86,7 @@ pub struct ModelOAuthConfig {
 
 /// An OpenAI-compatible endpoint and its transport metadata. The provider's
 /// own credential remains in the provider row's encrypted secret or OAuth
-/// grant; a header that carries a secret names a credential instead of
+/// credential; a header that carries a secret names a credential instead of
 /// holding the value.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -292,6 +292,19 @@ fn validate_model_endpoint(endpoint: &ModelEndpointConfig) -> Result<(), Credent
         }
     }
     MODEL_ENDPOINT_HEADER_POLICY.validate(&endpoint.headers)?;
+    // A header's credential is always in the vault that holds the provider.
+    if let Some(name) = endpoint
+        .headers
+        .iter()
+        .find_map(|(name, value)| value.vault_id().map(|_| name))
+    {
+        return Err(CredentialRegistryError::InvalidInput {
+            message: format!(
+                "model endpoint header {name} names a vault; a model provider's header uses a \
+                 credential in the provider's own vault"
+            ),
+        });
+    }
     Ok(())
 }
 
@@ -319,6 +332,11 @@ pub struct CredentialProviderRecord {
     /// key), referenced by id — never the value.
     pub credential_secret: Option<SecretId>,
     pub status: CredentialProviderStatus,
+    /// Whether a model API key provider's key may be bound into an
+    /// environment, where its plain value reaches the machine's processes.
+    /// A provider in a universe's own vault is bindable unless set otherwise;
+    /// one in a shared vault is not.
+    pub bindable: bool,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
@@ -363,7 +381,7 @@ impl CredentialProviderRecord {
             && self.credential_secret.is_some()
         {
             return Err(CredentialRegistryError::InvalidInput {
-                message: "model_ocredential providers bind a grant and carry no credential secret"
+                message: "model_oauth providers bind a credential and carry no credential secret"
                     .to_owned(),
             });
         }
@@ -380,6 +398,10 @@ impl CredentialProviderRecord {
     }
 }
 
+/// Whether a provider is bindable when its writer leaves it unset, in a
+/// universe's own vault. A shared vault defaults to false instead.
+pub const OWN_VAULT_PROVIDER_BINDABLE_DEFAULT: bool = true;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateCredentialProviderRecord {
     pub provider_id: CredentialProviderId,
@@ -387,11 +409,25 @@ pub struct CreateCredentialProviderRecord {
     pub config: CredentialProviderConfig,
     pub credential_secret: Option<SecretId>,
     pub status: CredentialProviderStatus,
+    /// See [`CredentialProviderRecord::bindable`]. Unset takes the default of
+    /// the vault the provider is created in.
+    pub bindable: Option<bool>,
     pub created_at_ms: i64,
 }
 
 impl CreateCredentialProviderRecord {
+    /// The record as created in a universe's own vault, where an unset
+    /// `bindable` is true.
     pub fn into_record(self) -> CredentialProviderRecord {
+        self.into_record_with_bindable_default(OWN_VAULT_PROVIDER_BINDABLE_DEFAULT)
+    }
+
+    /// The record as created in a vault whose default for an unset
+    /// `bindable` is `bindable_default`.
+    pub fn into_record_with_bindable_default(
+        self,
+        bindable_default: bool,
+    ) -> CredentialProviderRecord {
         CredentialProviderRecord {
             provider_id: self.provider_id,
             provider_kind: self.config.provider_kind(),
@@ -399,8 +435,72 @@ impl CreateCredentialProviderRecord {
             config: self.config,
             credential_secret: self.credential_secret,
             status: self.status,
+            bindable: self.bindable.unwrap_or(bindable_default),
             created_at_ms: self.created_at_ms,
             updated_at_ms: self.created_at_ms,
+        }
+    }
+
+    /// The same declaration as a replacement of an existing provider, made
+    /// at `created_at_ms`. An unset `bindable` keeps the stored setting.
+    pub fn into_replacement(self) -> ReplaceCredentialProviderRecord {
+        ReplaceCredentialProviderRecord {
+            provider_id: self.provider_id,
+            display_name: self.display_name,
+            config: self.config,
+            credential_secret: self.credential_secret,
+            status: self.status,
+            bindable: self.bindable,
+            updated_at_ms: self.created_at_ms,
+        }
+    }
+}
+
+/// A provider's new settings for
+/// [`CredentialProviderStore::replace_credential_provider`]. The id names the
+/// provider; its creation time stays.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplaceCredentialProviderRecord {
+    pub provider_id: CredentialProviderId,
+    pub display_name: Option<String>,
+    pub config: CredentialProviderConfig,
+    pub credential_secret: Option<SecretId>,
+    pub status: CredentialProviderStatus,
+    /// See [`CredentialProviderRecord::bindable`]. Unset keeps the stored
+    /// setting.
+    pub bindable: Option<bool>,
+    pub updated_at_ms: i64,
+}
+
+impl ReplaceCredentialProviderRecord {
+    /// The replaced record, given what the store holds now: the stored
+    /// creation time, and the stored `bindable` when this leaves it unset.
+    pub fn into_record(self, current: &CredentialProviderRecord) -> CredentialProviderRecord {
+        CredentialProviderRecord {
+            provider_id: self.provider_id,
+            provider_kind: self.config.provider_kind(),
+            display_name: self.display_name,
+            config: self.config,
+            credential_secret: self.credential_secret,
+            status: self.status,
+            bindable: self.bindable.unwrap_or(current.bindable),
+            created_at_ms: current.created_at_ms,
+            updated_at_ms: self.updated_at_ms,
+        }
+    }
+}
+
+impl From<CredentialProviderRecord> for ReplaceCredentialProviderRecord {
+    /// Replace with exactly this record's settings, `bindable` included.
+    fn from(record: CredentialProviderRecord) -> Self {
+        Self {
+            provider_id: record.provider_id,
+            display_name: record.display_name,
+            config: record.config,
+            credential_secret: record.credential_secret,
+            status: record.status,
+            bindable: Some(record.bindable),
+            updated_at_ms: record.updated_at_ms,
         }
     }
 }
@@ -427,13 +527,13 @@ pub trait CredentialProviderStore: Send + Sync {
     ) -> Result<CredentialProviderRecord, CredentialRegistryError>;
 
     /// Rewrite an existing provider in place (kind, display name, config,
-    /// credential secret, status, `updated_at_ms`; the id and `created_at_ms`
-    /// stay), only if it still references `expected_credential`. `Ok(None)`
-    /// means another writer changed it first; the caller still owns any secret
-    /// it stored for the replacement.
+    /// credential secret, status, `bindable` when given, `updated_at_ms`; the
+    /// id and `created_at_ms` stay), only if it still references
+    /// `expected_credential`. `Ok(None)` means another writer changed it
+    /// first; the caller still owns any secret it stored for the replacement.
     async fn replace_credential_provider(
         &self,
-        record: CredentialProviderRecord,
+        record: ReplaceCredentialProviderRecord,
         expected_credential: Option<&SecretId>,
     ) -> Result<Option<CredentialProviderRecord>, CredentialRegistryError>;
 }
@@ -460,6 +560,7 @@ mod tests {
             config: github_config(),
             credential_secret: Some(SecretId::new("authsec_key")),
             status: CredentialProviderStatus::Active,
+            bindable: None,
             created_at_ms: 10,
         }
     }
@@ -470,6 +571,39 @@ mod tests {
 
         record.validate().expect("valid provider record");
         assert_eq!(record.provider_kind, CredentialProviderKind::GitHubApp);
+    }
+
+    #[test]
+    fn bindable_takes_the_vault_default_when_unset_and_replace_keeps_it() {
+        let own = create_request().into_record();
+        assert!(own.bindable, "a universe's own vault binds by default");
+        let shared = create_request().into_record_with_bindable_default(false);
+        assert!(!shared.bindable, "a shared vault does not bind by default");
+        let explicit = CreateCredentialProviderRecord {
+            bindable: Some(true),
+            ..create_request()
+        }
+        .into_record_with_bindable_default(false);
+        assert!(
+            explicit.bindable,
+            "an explicit setting wins over the default"
+        );
+
+        let mut stored = shared.clone();
+        stored.created_at_ms = 5;
+        let mut replacement = ReplaceCredentialProviderRecord::from(own.clone());
+        replacement.bindable = None;
+        replacement.updated_at_ms = 20;
+        let replaced = replacement.into_record(&stored);
+        assert!(!replaced.bindable, "an unset bindable keeps the stored one");
+        assert_eq!(replaced.created_at_ms, 5);
+        assert_eq!(replaced.updated_at_ms, 20);
+
+        let replaced = ReplaceCredentialProviderRecord::from(own).into_record(&stored);
+        assert!(
+            replaced.bindable,
+            "a given bindable replaces the stored one"
+        );
     }
 
     #[test]
@@ -516,6 +650,7 @@ mod tests {
             config: CredentialProviderConfig::ModelApiKey(ModelApiKeyConfig::default()),
             credential_secret: Some(SecretId::new("authsec_key")),
             status: CredentialProviderStatus::Active,
+            bindable: None,
             created_at_ms: 10,
         }
         .into_record();
@@ -533,6 +668,7 @@ mod tests {
             config: CredentialProviderConfig::ModelApiKey(ModelApiKeyConfig::default()),
             credential_secret: None,
             status: CredentialProviderStatus::Active,
+            bindable: None,
             created_at_ms: 10,
         }
         .into_record();
@@ -563,7 +699,7 @@ mod tests {
 
     fn model_oauth_config(audience: Option<&str>) -> CredentialProviderConfig {
         CredentialProviderConfig::ModelOAuth(ModelOAuthConfig {
-            grant_id: CredentialGrantId::new("authgrant_1"),
+            credential_id: CredentialId::new("cred_1"),
             audience: audience.map(str::to_owned),
             endpoint: None,
         })
@@ -577,6 +713,7 @@ mod tests {
             config: model_oauth_config(Some("https://api.anthropic.com")),
             credential_secret: None,
             status: CredentialProviderStatus::Active,
+            bindable: None,
             created_at_ms: 10,
         }
         .into_record();
@@ -593,6 +730,7 @@ mod tests {
             config: model_oauth_config(None),
             credential_secret: Some(SecretId::new("authsec_key")),
             status: CredentialProviderStatus::Active,
+            bindable: None,
             created_at_ms: 10,
         }
         .into_record();
@@ -613,7 +751,7 @@ mod tests {
 
         let json = config.to_json().expect("encode config");
         assert_eq!(json["type"], "model_oauth");
-        assert_eq!(json["grant_id"], "authgrant_1");
+        assert_eq!(json["credential_id"], "cred_1");
 
         let decoded = CredentialProviderConfig::from_json(&json).expect("decode config");
         assert_eq!(decoded, config);
@@ -625,9 +763,10 @@ mod tests {
         }
     }
 
-    fn credential(grant_id: &str) -> RequestHeaderValue {
+    fn credential(credential_id: &str) -> RequestHeaderValue {
         RequestHeaderValue::Credential {
-            grant_id: CredentialGrantId::new(grant_id),
+            credential_id: CredentialId::new(credential_id),
+            vault_id: None,
         }
     }
 
@@ -658,7 +797,7 @@ mod tests {
         }
 
         // Transport-owned names are refused whatever the value source.
-        for value in [literal("secret"), credential("authgrant_1")] {
+        for value in [literal("secret"), credential("cred_1")] {
             let mut reserved = endpoint("https://router.example/v1");
             reserved.headers.insert("authorization".to_owned(), value);
             assert!(matches!(
@@ -666,6 +805,22 @@ mod tests {
                 Err(CredentialRegistryError::InvalidInput { .. })
             ));
         }
+    }
+
+    #[test]
+    fn model_endpoint_headers_take_no_vault() {
+        let mut in_vault = endpoint("https://router.example/v1");
+        in_vault.headers.insert(
+            "x-api-key".to_owned(),
+            RequestHeaderValue::Credential {
+                credential_id: CredentialId::new("cred_1"),
+                vault_id: Some(uuid::Uuid::from_u128(1)),
+            },
+        );
+        assert!(matches!(
+            validate_model_endpoint(&in_vault),
+            Err(CredentialRegistryError::InvalidInput { .. })
+        ));
     }
 
     #[test]
@@ -684,7 +839,7 @@ mod tests {
             let mut referenced = endpoint("https://router.example/v1");
             referenced
                 .headers
-                .insert(name.to_owned(), credential("authgrant_1"));
+                .insert(name.to_owned(), credential("cred_1"));
             validate_model_endpoint(&referenced)
                 .unwrap_or_else(|error| panic!("{name} accepts a credential: {error}"));
         }
@@ -693,7 +848,7 @@ mod tests {
         let mut other = endpoint("https://router.example/v1");
         other
             .headers
-            .insert("x-tenant-token".to_owned(), credential("authgrant_1"));
+            .insert("x-tenant-token".to_owned(), credential("cred_1"));
         validate_model_endpoint(&other).expect("credential under an ordinary name");
     }
 
@@ -768,7 +923,7 @@ mod tests {
         let mut config = endpoint("https://router.example/v1");
         config
             .headers
-            .insert("x-api-key".to_owned(), credential("authgrant_1"));
+            .insert("x-api-key".to_owned(), credential("cred_1"));
 
         let json = serde_json::to_value(&config).expect("encode endpoint");
         assert_eq!(
@@ -777,7 +932,7 @@ mod tests {
         );
         assert_eq!(
             json["headers"]["x-api-key"],
-            serde_json::json!({ "type": "credential", "grant_id": "authgrant_1" })
+            serde_json::json!({ "type": "credential", "credential_id": "cred_1" })
         );
         assert_eq!(
             serde_json::from_value::<ModelEndpointConfig>(json).expect("decode endpoint"),
@@ -793,7 +948,7 @@ mod tests {
                 endpoint: Some(endpoint.clone()),
             }),
             CredentialProviderConfig::ModelOAuth(ModelOAuthConfig {
-                grant_id: CredentialGrantId::new("authgrant_1"),
+                credential_id: CredentialId::new("cred_1"),
                 audience: None,
                 endpoint: Some(endpoint.clone()),
             }),
@@ -841,6 +996,7 @@ mod tests {
             config: config.clone(),
             credential_secret: None,
             status: CredentialProviderStatus::Active,
+            bindable: None,
             created_at_ms: 10,
         }
         .into_record();

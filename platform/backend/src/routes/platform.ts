@@ -1,10 +1,10 @@
 import { Hono, type Context } from "hono";
 import { HTTPException } from "hono/http-exception";
-import { and, count, eq, inArray, ne, sql } from "drizzle-orm";
+import { and, count, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import { schema } from "@lightspeed-ai/platform-db";
-import { ORGANIZATION_ROLES, PLATFORM_OPERATIONS, type OrganizationRole, type PlatformSettings, type PlatformOperationId, type PlatformOperationParams, type PrincipalRef } from "@lightspeed-ai/platform-shared";
+import { ORGANIZATION_ROLES, PLATFORM_OPERATIONS, type OrganizationRole, type PlatformSettings, type PlatformOperationId, type PlatformOperationParams, type PrincipalRef, type UniverseAction, type UniverseDocumentContent } from "@lightspeed-ai/platform-shared";
 import type { AppContext, ApiVariables } from "../context.js";
-import { deploymentAllows, enforceRestrictions, getAuth, type AuthContext } from "../auth-context.js";
+import { administersDeployment, deploymentAllows, enforceRestrictions, getAuth, type AuthContext } from "../auth-context.js";
 import { organizationForPrincipal, listOrganizationsForPrincipal, declaredPrincipalRole, refusePersonalOrganization, requireOrganizationAction, withOwnerNames, type OrganizationAccess } from "../organization-access.js";
 import { listDirectoryServiceUsers, listFederatedCredentials, putFederatedCredential, deleteFederatedCredential } from "../federated-credentials.js";
 import { auditAsSubject } from "../identity-audit.js";
@@ -13,6 +13,8 @@ import { deploymentClient, GateRefusal } from "../runtime-client.js";
 import { isUniverseHandleViolation, universeHandleTakenMessage } from "../universe-handles.js";
 import { LightspeedApiError } from "@lightspeed-ai/sdk";
 import { policyBody, problem } from "../runtime-http.js";
+import { listVaultRules, managedUniverse, putUniverseVaultChoices, putVaultRules, readUniverseVaultChoices, readVaultRules } from "../vault-attachments.js";
+import { applyTemplate, applyUniverseTemplates, deleteTemplate, deleteUniverseDocument, listTemplates, putTemplate, putUniverseDocument, putUniverseTemplates, readTemplate, readUniverseDocument, readUniverseTemplates } from "../templates.js";
 import { activeGrantIds, universeView, adoptManagedUniverse, createManagedUniverse, requireOrganizationPrincipal, listUniverseAccesses, universeForPrincipal, updateUniverseLifecycle, type UniverseAccess, type UniverseReference } from "./universes.js";
 
 type ApiContext = Context<{ Variables: ApiVariables }>;
@@ -68,11 +70,19 @@ export function platformRoutes(ctx: AppContext) {
     app.on(spec.method, path, async c => {
       const auth = getAuth(c);
       let body: Record<string, unknown> = {};
-      if (!["GET", "DELETE"].includes(spec.method)) {
-        try { body = await policyBody(c.req.raw); } catch (error) { if (error instanceof HTTPException) throw error; return problem(c, 400, "invalidRequest", "JSON object required"); }
+      // A DELETE may carry options such as `dryRun` in a JSON body, or no body;
+      // so may a POST whose only input is in its path, such as an apply. Clients
+      // leave out an empty body. A PUT or PATCH replaces something and needs one.
+      if (spec.method !== "GET") {
+        // The operation picks the size limit: a template with inlined files may be larger than other bodies.
+        try { body = await policyBody(c.req.raw, { optional: spec.method === "DELETE" || spec.method === "POST", operation }); } catch (error) { if (error instanceof HTTPException) throw error; return problem(c, 400, "invalidRequest", "JSON object required"); }
         if (!body || typeof body !== "object" || Array.isArray(body)) return problem(c, 400, "invalidRequest", "JSON object required");
       }
       const parameters: Record<string, unknown> = { ...body };
+      // A read's own parameters, such as a filter, come in the query string.
+      if (spec.method === "GET" && "shape" in spec.params) {
+        for (const [name, value] of Object.entries(c.req.query())) if (Object.hasOwn(spec.params.shape, name) && !spec.path.includes(`{${name}}`)) parameters[name] = value;
+      }
       for (const match of spec.path.matchAll(/\{([^}]+)\}/g)) {
         if (Object.hasOwn(body, match[1]!)) return problem(c, 400, "invalidRequest", "path-owned field must not appear in body");
         parameters[match[1]!] = c.req.param(match[1]!);
@@ -87,10 +97,25 @@ export function platformRoutes(ctx: AppContext) {
   return app;
 }
 
-/** Deployment-wide settings: a Platform Admin with a credential not narrowed to some organizations or universes. */
-function requireSettingsAuthority(auth: AuthContext) {
-  if (!deploymentAllows(auth, "configureDeployment")) throw new GateRefusal(403, "deployment permission required: configureDeployment");
+/** Deployment-wide state: settings (configureDeployment), shared vault rules
+ * (manageVaults) or templates (manageTemplates), with a credential not
+ * narrowed to some organizations or universes. */
+function requireDeploymentAuthority(auth: AuthContext, action: "configureDeployment" | "manageVaults" | "manageTemplates") {
+  if (!deploymentAllows(auth, action)) throw new GateRefusal(403, `deployment permission required: ${action}`);
   if (auth.credential.restrictions.organizationIds || auth.credential.restrictions.universeIds) throw new GateRefusal(403, "credential is limited to some organizations or universes");
+}
+
+/** Every shared organization's id, handle and name, and nothing else of them:
+ * what a deployment workload that manages vaults or templates needs to name
+ * the organizations its rules reach. Personal organizations, named after
+ * their owners, are left out: a rule reaches them by the personalOrganizations
+ * scope, not by name, and a workload that manages personal universes gets
+ * them from organization access. Any other deployment workload sees none. */
+async function organizationDirectory(ctx: AppContext, auth: AuthContext) {
+  if (!administersDeployment(auth, "manageVaults") && !administersDeployment(auth, "manageTemplates")) return { organizations: [], canCreate: false };
+  const organizations = await ctx.db.select({ id: schema.organization.id, handle: schema.organization.slug, name: schema.organization.name }).from(schema.organization)
+    .where(isNull(schema.organization.personalUserId)).orderBy(schema.organization.slug);
+  return { organizations, canCreate: false };
 }
 
 async function dispatch(ctx: AppContext, auth: AuthContext, operation: PlatformOperationId, params: Record<string, unknown>): Promise<unknown> {
@@ -100,17 +125,20 @@ async function dispatch(ctx: AppContext, auth: AuthContext, operation: PlatformO
     case "platform/service-users/federated-credentials/put": return putFederatedCredential(ctx, auth, params as PlatformOperationParams<typeof operation>);
     case "platform/service-users/federated-credentials/delete": return deleteFederatedCredential(ctx, auth, params as PlatformOperationParams<typeof operation>);
     case "platform/settings/list": {
-      requireSettingsAuthority(auth);
+      requireDeploymentAuthority(auth, "configureDeployment");
       return { settings: await listPlatformSettings(ctx.db, ctx.env) };
     }
     case "platform/settings/put": {
-      requireSettingsAuthority(auth);
+      requireDeploymentAuthority(auth, "configureDeployment");
       const { key, value } = params as PlatformOperationParams<"platform/settings/put">;
       const setting = await putPlatformSetting(ctx.db, ctx.env, auth.actorId, key, value);
       await auditAsSubject(ctx.db, auth, { action: "platform.setting.put", targetId: key, details: { value: value === null ? null : String(value) } });
       return { setting };
     }
     case "platform/organizations/list": {
+      // A deployment workload sees the shared directory its rules name, and
+      // the personal organizations it administers in full.
+      const directory = auth.principal.kind === "deploymentWorkload" ? (await organizationDirectory(ctx, auth)).organizations : [];
       const accessible = await listOrganizationsForPrincipal(ctx, auth, { includeEnrollment: true });
       const limits = auth.credential.restrictions;
       const canCreate = deploymentAllows(auth, "createOrganization")
@@ -120,7 +148,7 @@ async function dispatch(ctx: AppContext, auth: AuthContext, operation: PlatformO
         withOwnerNames(ctx.db, accessible.map(access => access.organization)),
         platformSettings(ctx.db, ctx.env),
       ]);
-      return { organizations: accessible.map((access, index) => ({ ...organizationView(named[index]!, access, counts.get(access.organization.id) ?? 0, settings), enrollment: access.enrollment })), canCreate };
+      return { organizations: [...directory, ...accessible.map((access, index) => ({ ...organizationView(named[index]!, access, counts.get(access.organization.id) ?? 0, settings), enrollment: access.enrollment }))], canCreate };
     }
     case "platform/organizations/create": {
       if (!deploymentAllows(auth, "createOrganization")) throw new GateRefusal(403, "deployment permission required: createOrganization");
@@ -307,8 +335,129 @@ async function dispatch(ctx: AppContext, auth: AuthContext, operation: PlatformO
       await auditAsSubject(ctx.db, auth, { action: "universe.access-policy.put", universeId: access.universe.id, targetId: access.universe.lightspeedUniverseId });
       return { policy };
     }
+    case "platform/vaults/rules/list": {
+      requireDeploymentAuthority(auth, "manageVaults");
+      return { rules: await listVaultRules(ctx) };
+    }
+    case "platform/vaults/rules/read": {
+      requireDeploymentAuthority(auth, "manageVaults");
+      return readVaultRules(ctx, params.vault as string);
+    }
+    case "platform/vaults/rules/put": {
+      requireDeploymentAuthority(auth, "manageVaults");
+      const { vault, rules, dryRun } = params as PlatformOperationParams<"platform/vaults/rules/put">;
+      return putVaultRules(ctx, auth, vault, rules, dryRun ?? false);
+    }
+    case "platform/universes/vaults/read": {
+      const access = await universeForPrincipal(ctx, auth, params.universe as string);
+      if (!access) throw new GateRefusal(404, "universe not found");
+      enforceRestrictions(auth, { operation, organizationId: access.organization.id, universeId: access.universe.lightspeedUniverseId, write: false });
+      return { vaults: await readUniverseVaultChoices(ctx, managedUniverse({ ...access.universe, handle: access.handle }, access.organization.personalUserId)) };
+    }
+    case "platform/universes/vaults/put": {
+      const access = await ownerAccess(ctx, auth, params.universe as string, operation);
+      const { vaults, dryRun } = params as PlatformOperationParams<"platform/universes/vaults/put">;
+      return putUniverseVaultChoices(ctx, auth, managedUniverse({ ...access.universe, handle: access.handle }, access.organization.personalUserId), vaults, dryRun ?? false);
+    }
+    case "platform/templates/list": {
+      requireDeploymentAuthority(auth, "manageTemplates");
+      return { templates: await listTemplates(ctx, (params as PlatformOperationParams<typeof operation>).tag) };
+    }
+    case "platform/templates/read": {
+      // Whoever manages templates (a Platform Admin, or a deployment workload
+      // given manageTemplates) sees every link; a member of a universe the
+      // template is linked or offered to sees the document and its rules. A
+      // deployment workload reaches no universe, so without manageTemplates it
+      // is refused rather than told the template does not exist.
+      if (auth.principal.kind === "deploymentWorkload") requireDeploymentAuthority(auth, "manageTemplates");
+      const admin = administersDeployment(auth, "manageTemplates");
+      const universes = admin ? "admin" as const : (await listUniverseAccesses(ctx, auth)).map(access => managedUniverse({ ...access.universe, handle: access.handle }, access.organization.personalUserId));
+      return readTemplate(ctx, params.template as string, universes);
+    }
+    case "platform/templates/put": {
+      requireDeploymentAuthority(auth, "manageTemplates");
+      const { template, content, rules, dryRun, unlink } = params as PlatformOperationParams<typeof operation>;
+      return putTemplate(ctx, auth, template, { ...(content ? { content } : {}), ...(rules ? { rules } : {}), dryRun: dryRun ?? false, unlink: unlink ?? false });
+    }
+    case "platform/templates/delete": {
+      requireDeploymentAuthority(auth, "manageTemplates");
+      const { template, dryRun, unlink } = params as PlatformOperationParams<typeof operation>;
+      return deleteTemplate(ctx, auth, template, { dryRun: dryRun ?? false, unlink: unlink ?? false });
+    }
+    case "platform/templates/apply": {
+      requireDeploymentAuthority(auth, "manageTemplates");
+      return applyTemplate(ctx, auth, params.template as string);
+    }
+    case "platform/universes/templates/read": {
+      const access = await universeForPrincipal(ctx, auth, params.universe as string);
+      if (!access) throw new GateRefusal(404, "universe not found");
+      enforceRestrictions(auth, { operation, organizationId: access.organization.id, universeId: access.universe.lightspeedUniverseId, write: false });
+      return readUniverseTemplates(ctx.db, managedUniverse({ ...access.universe, handle: access.handle }, access.organization.personalUserId));
+    }
+    case "platform/universes/templates/put": {
+      const access = await ownerAccess(ctx, auth, params.universe as string, operation);
+      const { templates, dryRun, unlink } = params as PlatformOperationParams<typeof operation>;
+      return putUniverseTemplates(ctx, auth, managedUniverse({ ...access.universe, handle: access.handle }, access.organization.personalUserId), templates, { dryRun: dryRun ?? false, unlink: unlink ?? [] });
+    }
+    case "platform/universes/templates/apply": {
+      const access = await ownerAccess(ctx, auth, params.universe as string, operation);
+      const { template } = params as PlatformOperationParams<typeof operation>;
+      return applyUniverseTemplates(ctx, auth, managedUniverse({ ...access.universe, handle: access.handle }, access.organization.personalUserId), template);
+    }
+    case "platform/universes/document/read": {
+      const access = await universeForPrincipal(ctx, auth, params.universe as string);
+      if (!access) throw new GateRefusal(404, "universe not found");
+      enforceRestrictions(auth, { operation, organizationId: access.organization.id, universeId: access.universe.lightspeedUniverseId, write: false });
+      return readUniverseDocument(ctx.db, managedUniverse({ ...access.universe, handle: access.handle }, access.organization.personalUserId));
+    }
+    case "platform/universes/document/put": {
+      const { access, universe, stored } = await documentAccess(ctx, auth, params.universe as string, operation);
+      const { content, starter, stage, dryRun } = params as PlatformOperationParams<typeof operation>;
+      // The sections it writes, and those it releases or empties.
+      requireDocumentActions(access, [content, stored]);
+      return putUniverseDocument(ctx, auth, universe, { content, ...(starter !== undefined ? { starter } : {}), ...(stage ? { stage } : {}), dryRun: dryRun ?? false });
+    }
+    case "platform/universes/document/delete": {
+      const { access, universe, stored } = await documentAccess(ctx, auth, params.universe as string, operation);
+      const { unlink, dryRun } = params as PlatformOperationParams<typeof operation>;
+      if (!stored) throw new GateRefusal(404, `${universe.handle} has no universe document.`);
+      requireDocumentActions(access, [stored]);
+      return deleteUniverseDocument(ctx, auth, universe, { unlink: unlink ?? false, dryRun: dryRun ?? false });
+    }
     default: throw new GateRefusal(404, "unknown Platform operation");
   }
+}
+
+/** The universe actions a universe document's section needs, as writing its
+ * resources directly does: a credential of the universe's own vault, a model
+ * default and an MCP server are configured resources, a profile is managed,
+ * and a workspace is created and its files written. */
+const DOCUMENT_SECTION_ACTIONS: Readonly<Record<keyof UniverseDocumentContent, readonly UniverseAction[]>> = {
+  credentials: ["configureResource"],
+  modelDefaults: ["configureResource"],
+  mcpServers: ["configureResource"],
+  profiles: ["manageProfile"],
+  workspaces: ["createWorkspace", "useResource"],
+};
+
+/** A universe document write: the universe, admitted as a write on it, and
+ * the document it has stored, if any. Neither `manageTemplates` nor
+ * `administer` is needed: each section needs its own actions. */
+async function documentAccess(ctx: AppContext, auth: AuthContext, reference: string, operation: string) {
+  const access = await universeForPrincipal(ctx, auth, reference);
+  if (!access) throw new GateRefusal(404, "universe not found");
+  enforceRestrictions(auth, { operation, organizationId: access.organization.id, universeId: access.universe.lightspeedUniverseId, write: true });
+  const universe = managedUniverse({ ...access.universe, handle: access.handle }, access.organization.personalUserId);
+  return { access, universe, stored: (await readUniverseDocument(ctx.db, universe)).document?.content ?? null };
+}
+
+/** Refuses a caller without every action the sections of `documents` need.
+ * A document with no section at all still configures the universe. */
+function requireDocumentActions(access: UniverseAccess, documents: ReadonlyArray<UniverseDocumentContent | null>) {
+  const sections = new Set(documents.flatMap(document => document ? (Object.keys(document) as Array<keyof UniverseDocumentContent>).filter(section => document[section] !== undefined) : []));
+  const needed = sections.size ? [...sections].flatMap(section => DOCUMENT_SECTION_ACTIONS[section] ?? []) : ["configureResource" as const];
+  const missing = [...new Set(needed)].find(action => !access.actions.has(action));
+  if (missing) throw new GateRefusal(403, `universe permission required: ${missing}`);
 }
 
 async function ownerAccess(ctx: AppContext, auth: AuthContext, reference: UniverseReference, operation: string) {

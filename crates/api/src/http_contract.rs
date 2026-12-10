@@ -122,6 +122,9 @@ pub struct HttpProblem {
     pub submission_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deleted_universe: Option<Box<DeletedUniverseView>>,
+    /// Present for modelNotAllowed: which model was refused, and why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_refusal: Option<Box<ModelRefusalView>>,
 }
 impl HttpProblem {
     pub fn from_error(error: AgentApiError, status: u16, title: impl Into<String>) -> Self {
@@ -134,6 +137,7 @@ impl HttpProblem {
             model_default_slot: error.model_default_slot,
             submission_id: error.submission_id,
             deleted_universe: error.deleted_universe,
+            model_refusal: error.model_refusal,
         }
     }
 }
@@ -353,6 +357,51 @@ mod tests {
         assert!(http_request("session/list", None, serde_json::json!({})).is_err());
         assert!(http_request("session/list", Some("u"), serde_json::json!({"typo":true})).is_err());
         assert!(http_request("unknown", None, serde_json::json!({})).is_err());
+    }
+
+    #[test]
+    fn model_not_allowed_error_carries_its_refusal() {
+        let error = AgentApiError::model_not_allowed(ModelRefusalView {
+            provider_id: "litellm".into(),
+            api_kind: "openai:completions".into(),
+            model: "acme-x-preview".into(),
+            cause: ModelRefusalCause::InDenyList,
+            reason: Some("*-preview".into()),
+        });
+        assert_eq!(error.kind, AgentApiErrorKind::ModelNotAllowed);
+        assert!(error.message.contains("litellm/acme-x-preview"));
+        assert!(error.message.contains("*-preview"));
+        let json = serde_json::to_value(&error).unwrap();
+        assert_eq!(json["kind"], "modelNotAllowed");
+        assert_eq!(json["modelRefusal"]["cause"], "inDenyList");
+        assert_eq!(
+            serde_json::from_value::<AgentApiError>(json).unwrap(),
+            error
+        );
+
+        let problem = HttpProblem::from_error(error.clone(), 422, "Unprocessable Entity");
+        let value = serde_json::to_value(&problem).unwrap();
+        assert_eq!(value["kind"], "modelNotAllowed");
+        assert_eq!(value["modelRefusal"]["cause"], "inDenyList");
+        assert_eq!(value["modelRefusal"]["reason"], "*-preview");
+        assert_eq!(
+            serde_json::from_value::<HttpProblem>(value)
+                .unwrap()
+                .model_refusal,
+            error.model_refusal
+        );
+    }
+
+    #[test]
+    fn errors_without_a_model_refusal_still_parse() {
+        let error = serde_json::from_value::<AgentApiError>(
+            serde_json::json!({"kind": "rejected", "message": "no"}),
+        )
+        .unwrap();
+        assert_eq!(error.model_refusal, None);
+        let json = serde_json::to_value(AgentApiError::input_type_unsupported("no PDFs")).unwrap();
+        assert_eq!(json["kind"], "inputTypeUnsupported");
+        assert!(json.get("modelRefusal").is_none());
     }
 
     #[test]

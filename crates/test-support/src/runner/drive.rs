@@ -1223,7 +1223,7 @@ mod tests {
                 input: user_input(content_ref),
             },
             run_config: run_config(),
-            input_limit_tokens: None,
+            model_facts: Default::default(),
         })
     }
 
@@ -1559,7 +1559,9 @@ mod tests {
             outcome.state.lifecycle.config,
             source_state.lifecycle.config
         );
-        assert!(matches!(
+        // An unset compaction stays unset in the settings and resolves to the
+        // engine's standalone default.
+        assert_eq!(
             outcome
                 .state
                 .lifecycle
@@ -1568,8 +1570,15 @@ mod tests {
                 .unwrap()
                 .context
                 .compaction,
-            Some(harness::CompactionPolicy::ProviderStandalone { .. })
+            None
+        );
+        let effective =
+            harness::effective_compaction_policy(&outcome.state).expect("effective compaction");
+        assert!(matches!(
+            effective.policy,
+            harness::CompactionPolicy::ProviderStandalone { .. }
         ));
+        assert_eq!(effective.source, harness::CompactionModeSource::Engine);
         assert!(outcome.state.runs.active.is_none());
         assert_eq!(outcome.state.runs.finished.len(), 1);
         assert!(!outcome.state.context.entries.iter().any(|entry| {

@@ -54,25 +54,11 @@ impl Config {
         }
     }
 
-    pub fn from_env() -> Result<Self, LlmApiError> {
-        let api_key = std::env::var("OPENAI_API_KEY").map_err(|_| {
-            ConfigurationError::new("OPENAI_API_KEY must be set for openai:responses")
-        })?;
-        if api_key.trim().is_empty() {
-            return Err(ConfigurationError::new("OPENAI_API_KEY is set but empty").into());
-        }
-        Ok(Self::new(api_key).with_env_overrides())
-    }
-
-    /// Like [`Config::from_env`], but tolerates a missing or empty
-    /// `OPENAI_API_KEY`: requests must then carry a per-request key.
-    pub fn from_env_allow_missing_key() -> Self {
-        let mut config = match std::env::var("OPENAI_API_KEY") {
-            Ok(api_key) if !api_key.trim().is_empty() => Self::new(api_key),
-            _ => Self::without_api_key(),
-        };
-        config = config.with_env_overrides();
-        config
+    /// A keyless config with the process transport overrides applied
+    /// (`OPENAI_BASE_URL`, `OPENAI_ORG_ID`, `OPENAI_PROJECT_ID`). It never
+    /// reads an API key: every request must carry its own.
+    pub fn from_env_transport() -> Self {
+        Self::without_api_key().with_env_overrides()
     }
 
     fn with_env_overrides(mut self) -> Self {
@@ -899,6 +885,12 @@ pub struct Model {
     pub object: Option<String>,
     #[serde(default)]
     pub owned_by: Option<String>,
+    /// Fields an OpenAI-compatible provider adds to its model list, such as
+    /// OpenRouter's limits and prices. Kept untyped so a field of an
+    /// unexpected type cannot fail the whole list; read them with
+    /// [`super::model_facts`].
+    #[serde(flatten, default)]
+    pub extra: serde_json::Map<String, Value>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1276,6 +1268,24 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn model_list_keeps_unknown_fields() {
+        let list: ModelList = serde_json::from_value(json!({
+            "object": "list",
+            "data": [
+                { "id": "gpt-6-sol", "object": "model", "created": 1, "owned_by": "system" },
+                { "id": "router/model", "context_length": "not a number", "pricing": { "prompt": "0.000001" } }
+            ]
+        }))
+        .expect("model list");
+
+        assert_eq!(list.data[0].id, "gpt-6-sol");
+        assert_eq!(list.data[0].created, Some(1));
+        assert!(list.data[0].extra.is_empty());
+        assert_eq!(list.data[1].extra["context_length"], json!("not a number"));
+        assert_eq!(list.data[1].extra["pricing"]["prompt"], json!("0.000001"));
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn stream_accepts_utf8_split_across_transport_chunks() {
         let frame = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"字🌱\"}\n\n";
@@ -1288,6 +1298,17 @@ mod tests {
         let event = stream.next_event().await.unwrap().unwrap();
         assert_eq!(event.parsed.delta.as_deref(), Some("字🌱"));
         assert!(stream.next_event().await.unwrap().is_none());
+    }
+
+    #[test]
+    fn transport_config_never_carries_a_key() {
+        let config = Config::from_env_transport();
+
+        assert_eq!(config.api_key, None);
+        assert_eq!(
+            config.http.request_timeout,
+            DEFAULT_RESPONSES_REQUEST_TIMEOUT
+        );
     }
 
     #[test]
@@ -1307,7 +1328,7 @@ mod tests {
     #[test]
     fn fast_service_tier_round_trips_through_request_and_response() {
         let request = CreateResponseRequest {
-            model: Some("gpt-5.6-sol".to_owned()),
+            model: Some("gpt-6.2-sol".to_owned()),
             input: Some(ResponseInput::Text("hello".to_owned())),
             service_tier: Some("fast".to_owned()),
             ..CreateResponseRequest::default()

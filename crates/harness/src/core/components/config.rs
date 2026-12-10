@@ -1286,18 +1286,31 @@ fn validate_context_config(
             "input_limit_tokens must be positive".into(),
         ));
     }
-    match (&context.compaction, api_kind) {
-        (None | Some(CompactionPolicy::Disabled), _) => Ok(()),
+    match &context.compaction {
+        None => Ok(()),
+        Some(policy) => validate_compaction_for_api_kind(policy, api_kind),
+    }
+}
+
+/// Whether requests of this API kind can carry `policy`. Sessions check their own
+/// policy with it, and run preparation checks a model's default compaction before
+/// recording it for a run.
+pub fn validate_compaction_for_api_kind(
+    policy: &CompactionPolicy,
+    api_kind: &ProviderApiKind,
+) -> Result<(), DomainError> {
+    match (policy, api_kind) {
+        (CompactionPolicy::Disabled, _) => Ok(()),
         (
-            Some(CompactionPolicy::ProviderTriggered {
+            CompactionPolicy::ProviderTriggered {
                 compact_threshold_tokens,
-            }),
+            },
             ProviderApiKind::OpenAiResponses,
         ) => validate_openai_responses_compact_threshold(*compact_threshold_tokens),
         (
-            Some(CompactionPolicy::ProviderTriggered {
+            CompactionPolicy::ProviderTriggered {
                 compact_threshold_tokens,
-            }),
+            },
             ProviderApiKind::AnthropicMessages,
         ) => {
             if compact_threshold_tokens
@@ -1311,15 +1324,15 @@ fn validate_context_config(
             Ok(())
         }
         (
-            Some(CompactionPolicy::ProviderStandalone {
+            CompactionPolicy::ProviderStandalone {
                 compact_threshold_tokens,
                 target_tokens,
-            }),
+            },
             ProviderApiKind::OpenAiResponses
             | ProviderApiKind::OpenAiCompletions
             | ProviderApiKind::AnthropicMessages,
         ) => validate_provider_standalone_compaction(*compact_threshold_tokens, *target_tokens),
-        (Some(CompactionPolicy::ProviderTriggered { .. }), api_kind) => {
+        (CompactionPolicy::ProviderTriggered { .. }, api_kind) => {
             Err(DomainError::ProviderCompatibility(format!(
                 "provider-triggered compaction requires OpenAI Responses or Anthropic Messages api kind, got {:?}",
                 api_kind
@@ -1517,7 +1530,7 @@ mod tests {
                         input: input.clone(),
                     },
                     run_config: run_config.clone(),
-                    input_limit_tokens: None,
+                    model_facts: Default::default(),
                     notify_on_terminal: vec![],
                     requested_by: None,
                 }),
@@ -1536,7 +1549,7 @@ mod tests {
                     submission_id: None,
                     source: RunSource::Input { input },
                     run_config,
-                    input_limit_tokens: None,
+                    model_facts: Default::default(),
                     config_revision: 0,
                     notify_on_terminal: vec![],
                     requested_by: None,

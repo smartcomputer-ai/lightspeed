@@ -1,12 +1,10 @@
 use std::{path::PathBuf, sync::Arc};
 
 use credentials::{
-    CreateCredentialFlowRecord, CreateCredentialGrantRecord, CreateOAuthClientRecord,
-    CredentialFlowId, CredentialFlowStore, CredentialGrantId, CredentialGrantStatus,
-    CredentialGrantStore, CredentialGrantTokenRefresh, CredentialProviderKind,
-    CredentialRegistryError, FinishCredentialFlow, GrantRefreshLock, ListCredentialGrants,
-    OAuthClientId, OAuthClientStore, PutSecretRecord, SECRET_KIND_STATIC_TOKEN, SecretId,
-    SecretStore, SecretValue, TokenEndpointAuthMethod, state_hash,
+    CreateCredentialRecord, CreateOAuthClientRecord, CredentialId, CredentialProviderKind,
+    CredentialRefreshLock, CredentialRegistryError, CredentialStatus, CredentialStore,
+    CredentialTokenRefresh, ListCredentials, OAuthClientId, OAuthClientStore, PutSecretRecord,
+    SECRET_KIND_STATIC_TOKEN, SecretId, SecretStore, SecretValue, TokenEndpointAuthMethod,
 };
 use environment_protocol::{ids::ProviderTargetId, routes::DataRouteBase};
 use environments::{
@@ -109,7 +107,7 @@ async fn pg_live_reusable_assignments_share_one_root_concurrency_limit() {
         submission_id: Some(harness::SubmissionId::new("spawn")),
         source: harness::RunSource::Input { input: vec![] },
         run_config: Default::default(),
-        input_limit_tokens: None,
+        model_facts: Default::default(),
         config_revision: 0,
         notify_on_terminal: vec![],
         requested_by: None,
@@ -2685,11 +2683,11 @@ async fn pg_live_mcp_crud_and_universe_isolation() {
     })
     .await
     .expect("store MCP bearer secret");
-    left.create_grant(CreateCredentialGrantRecord {
-        grant_id: CredentialGrantId::new("authgrant_mcp_crm"),
+    left.create_credential(CreateCredentialRecord {
+        credential_id: CredentialId::new("cred_mcp_crm"),
         provider_id: "static".to_owned(),
         provider_kind: CredentialProviderKind::StaticToken,
-        exposure: credentials::CredentialGrantExposure::Brokered,
+        exposure: credentials::CredentialExposure::Brokered,
         created_by: api::Attribution::Local,
         display_name: Some("CRM MCP".to_owned()),
         subject_hint: None,
@@ -2699,12 +2697,12 @@ async fn pg_live_mcp_crud_and_universe_isolation() {
         refresh_token_secret: None,
         oauth_client: None,
         expires_at_ms: None,
-        status: CredentialGrantStatus::Active,
+        status: CredentialStatus::Active,
         metadata: serde_json::Value::Object(Default::default()),
         created_at_ms: 10,
     })
     .await
-    .expect("create MCP bearer grant");
+    .expect("create MCP bearer credential");
 
     // Existing record: put replaces the whole document and bumps the revision.
     let mut replacement = put_mcp_server("crm", McpServerStatus::Disabled);
@@ -2712,7 +2710,8 @@ async fn pg_live_mcp_crud_and_universe_isolation() {
     replacement.description = None;
     replacement.approval = McpApprovalPolicy::Always;
     replacement.auth_policy = McpServerAuthPolicy::OptionalBearer;
-    replacement.auth_grant_id = Some(CredentialGrantId::new("authgrant_mcp_crm"));
+    replacement.credential_id = Some(CredentialId::new("cred_mcp_crm"));
+    replacement.credential_vault_id = Some(left.config().vault_id);
     replacement.now_ms = created.updated_at_ms + 5;
     let replaced = left
         .put_server(replacement, Some(created.revision))
@@ -2723,8 +2722,8 @@ async fn pg_live_mcp_crud_and_universe_isolation() {
     assert_eq!(replaced.description, None);
     assert_eq!(replaced.approval, McpApprovalPolicy::Always);
     assert_eq!(
-        replaced.auth_grant_id,
-        Some(CredentialGrantId::new("authgrant_mcp_crm"))
+        replaced.credential_id,
+        Some(CredentialId::new("cred_mcp_crm"))
     );
     assert_eq!(replaced.status, McpServerStatus::Disabled);
     assert_eq!(replaced.display_name, created.display_name);
@@ -2746,15 +2745,25 @@ async fn pg_live_mcp_crud_and_universe_isolation() {
         })
     ));
 
-    // The composite FK prevents a server from selecting another universe's
-    // grant even when the grant id is otherwise valid.
+    // A server cannot select another universe's credential: that universe's own
+    // vault is never in this universe's vault list.
     let mut cross_universe = put_mcp_server("foreign", McpServerStatus::Active);
     cross_universe.auth_policy = McpServerAuthPolicy::OptionalBearer;
-    cross_universe.auth_grant_id = Some(CredentialGrantId::new("authgrant_mcp_crm"));
+    cross_universe.credential_id = Some(CredentialId::new("cred_mcp_crm"));
+    cross_universe.credential_vault_id = Some(left.config().vault_id);
     assert!(
-        right.put_server(cross_universe, None).await.is_err(),
-        "MCP grant bindings must remain in the server's universe"
+        matches!(
+            right.put_server(cross_universe.clone(), None).await,
+            Err(McpRegistryError::InvalidInput { message }) if message.contains("not attached")
+        ),
+        "MCP credential bindings must stay within the server's vaults"
     );
+    // In its own vault the id names nothing.
+    cross_universe.credential_vault_id = Some(right.config().vault_id);
+    assert!(matches!(
+        right.put_server(cross_universe, None).await,
+        Err(McpRegistryError::InvalidInput { message }) if message.contains("does not exist")
+    ));
 
     // Universe isolation: the sibling store creates its own record at
     // revision 1 instead of replacing the left store's document.
@@ -2782,7 +2791,7 @@ async fn pg_live_mcp_crud_and_universe_isolation() {
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires ./dev.sh infra or compatible Postgres + MinIO env"]
 async fn pg_live_token_sealed_under_the_pre_rename_kind_still_resolves() {
-    // Migration 15 relabels v0.7 token grants to static_token but leaves their
+    // Migration 15 relabels v0.7 token credentials to static_token but leaves their
     // secrets under the kind they were sealed with, which is part of the AAD.
     use credentials::{CredentialTokenBroker as _, RegistryTokenBroker, TokenAudience};
 
@@ -2797,11 +2806,11 @@ async fn pg_live_token_sealed_under_the_pre_rename_kind_still_resolves() {
         .await
         .expect("store a secret under the pre-rename kind");
     store
-        .create_grant(CreateCredentialGrantRecord {
-            grant_id: CredentialGrantId::new("authgrant_legacy"),
+        .create_credential(CreateCredentialRecord {
+            credential_id: CredentialId::new("cred_legacy"),
             provider_id: "static".to_owned(),
             provider_kind: CredentialProviderKind::StaticToken,
-            exposure: credentials::CredentialGrantExposure::Brokered,
+            exposure: credentials::CredentialExposure::Brokered,
             created_by: api::Attribution::Local,
             display_name: None,
             subject_hint: None,
@@ -2811,16 +2820,16 @@ async fn pg_live_token_sealed_under_the_pre_rename_kind_still_resolves() {
             refresh_token_secret: None,
             oauth_client: None,
             expires_at_ms: None,
-            status: CredentialGrantStatus::Active,
+            status: CredentialStatus::Active,
             metadata: serde_json::Value::Object(Default::default()),
             created_at_ms: 10,
         })
         .await
-        .expect("create the relabelled grant");
+        .expect("create the relabelled credential");
     let broker = RegistryTokenBroker::new(store.clone(), store.clone(), store.clone());
     let token = broker
         .bearer_token(
-            &CredentialGrantId::new("authgrant_legacy"),
+            &CredentialId::new("cred_legacy"),
             &TokenAudience::McpResource("https://mcp.example.com/mcp".to_owned()),
         )
         .await
@@ -2831,7 +2840,7 @@ async fn pg_live_token_sealed_under_the_pre_rename_kind_still_resolves() {
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires ./dev.sh infra or compatible Postgres + MinIO env"]
 async fn pg_live_token_credential_update_writes_only_over_the_expected_value() {
-    let store = live_store("grant-replace", 1024).await;
+    let store = live_store("credential-replace", 1024).await;
     for (secret, value) in [
         ("authsec_replace_old", "old-token"),
         ("authsec_replace_new", "new-token"),
@@ -2847,13 +2856,13 @@ async fn pg_live_token_credential_update_writes_only_over_the_expected_value() {
             .await
             .expect("store secret");
     }
-    let grant_id = CredentialGrantId::new("authgrant_replace");
+    let credential_id = CredentialId::new("cred_replace");
     store
-        .create_grant(CreateCredentialGrantRecord {
-            grant_id: grant_id.clone(),
+        .create_credential(CreateCredentialRecord {
+            credential_id: credential_id.clone(),
             provider_id: "static".to_owned(),
             provider_kind: CredentialProviderKind::StaticToken,
-            exposure: credentials::CredentialGrantExposure::Brokered,
+            exposure: credentials::CredentialExposure::Brokered,
             created_by: api::Attribution::Local,
             display_name: Some("Replaced".to_owned()),
             subject_hint: None,
@@ -2863,12 +2872,12 @@ async fn pg_live_token_credential_update_writes_only_over_the_expected_value() {
             refresh_token_secret: None,
             oauth_client: None,
             expires_at_ms: None,
-            status: CredentialGrantStatus::Active,
+            status: CredentialStatus::Active,
             metadata: serde_json::Value::Object(Default::default()),
             created_at_ms: 10,
         })
         .await
-        .expect("create grant");
+        .expect("create credential");
     let replacement = |secret: &str| credentials::TokenCredentialUpdate {
         access_token_secret: Some(SecretId::new(secret)),
         display_name: Some("Replaced".to_owned()),
@@ -2882,7 +2891,7 @@ async fn pg_live_token_credential_update_writes_only_over_the_expected_value() {
 
     let swapped = store
         .update_token_credential(
-            &grant_id,
+            &credential_id,
             Some(&SecretId::new("authsec_replace_old")),
             replacement("authsec_replace_new"),
         )
@@ -2909,7 +2918,7 @@ async fn pg_live_token_credential_update_writes_only_over_the_expected_value() {
     settings_only.metadata = serde_json::Value::Object(Default::default());
     let kept = store
         .update_token_credential(
-            &grant_id,
+            &credential_id,
             Some(&SecretId::new("authsec_replace_new")),
             settings_only,
         )
@@ -2931,7 +2940,7 @@ async fn pg_live_token_credential_update_writes_only_over_the_expected_value() {
     assert!(
         store
             .update_token_credential(
-                &grant_id,
+                &credential_id,
                 Some(&SecretId::new("authsec_replace_old")),
                 replacement("authsec_replace_late"),
             )
@@ -2939,7 +2948,7 @@ async fn pg_live_token_credential_update_writes_only_over_the_expected_value() {
             .expect("replace")
             .is_none()
     );
-    let current = store.read_grant(&grant_id).await.expect("read");
+    let current = store.read_credential(&credential_id).await.expect("read");
     assert_eq!(
         current.access_token_secret,
         Some(SecretId::new("authsec_replace_new"))
@@ -2956,17 +2965,17 @@ async fn pg_live_token_credential_update_writes_only_over_the_expected_value() {
     assert!(matches!(
         store
             .update_token_credential(
-                &CredentialGrantId::new("authgrant_replace_missing"),
+                &CredentialId::new("cred_replace_missing"),
                 Some(&SecretId::new("authsec_replace_new")),
                 replacement("authsec_replace_late"),
             )
             .await,
-        Err(CredentialRegistryError::GrantNotFound { .. })
+        Err(CredentialRegistryError::CredentialNotFound { .. })
     ));
     // A writer that saw no value loses against a credential that has one.
     assert!(
         store
-            .update_token_credential(&grant_id, None, replacement("authsec_replace_late"))
+            .update_token_credential(&credential_id, None, replacement("authsec_replace_late"))
             .await
             .expect("replace")
             .is_none()
@@ -2975,13 +2984,13 @@ async fn pg_live_token_credential_update_writes_only_over_the_expected_value() {
     // A credential created without a value: its settings change while it
     // has none, its first value is set over none, and a second writer that
     // also saw none then loses.
-    let unset_id = CredentialGrantId::new("authgrant_replace_unset");
+    let unset_id = CredentialId::new("cred_replace_unset");
     store
-        .create_grant(CreateCredentialGrantRecord {
-            grant_id: unset_id.clone(),
+        .create_credential(CreateCredentialRecord {
+            credential_id: unset_id.clone(),
             provider_id: "static".to_owned(),
             provider_kind: CredentialProviderKind::StaticToken,
-            exposure: credentials::CredentialGrantExposure::Brokered,
+            exposure: credentials::CredentialExposure::Brokered,
             created_by: api::Attribution::Local,
             display_name: None,
             subject_hint: None,
@@ -2991,7 +3000,7 @@ async fn pg_live_token_credential_update_writes_only_over_the_expected_value() {
             refresh_token_secret: None,
             oauth_client: None,
             expires_at_ms: None,
-            status: CredentialGrantStatus::Active,
+            status: CredentialStatus::Active,
             metadata: serde_json::Value::Object(Default::default()),
             created_at_ms: 10,
         })
@@ -3044,13 +3053,13 @@ async fn pg_live_mcp_server_headers_round_trip_and_hold_their_credentials() {
         })
         .await
         .expect("store header secret");
-    let grant_id = CredentialGrantId::new("authgrant_upstream");
+    let credential_id = CredentialId::new("cred_upstream");
     store
-        .create_grant(CreateCredentialGrantRecord {
-            grant_id: grant_id.clone(),
+        .create_credential(CreateCredentialRecord {
+            credential_id: credential_id.clone(),
             provider_id: "static".to_owned(),
             provider_kind: CredentialProviderKind::StaticToken,
-            exposure: credentials::CredentialGrantExposure::Brokered,
+            exposure: credentials::CredentialExposure::Brokered,
             created_by: api::Attribution::Local,
             display_name: Some("Upstream".to_owned()),
             subject_hint: None,
@@ -3060,12 +3069,12 @@ async fn pg_live_mcp_server_headers_round_trip_and_hold_their_credentials() {
             refresh_token_secret: None,
             oauth_client: None,
             expires_at_ms: None,
-            status: CredentialGrantStatus::Active,
+            status: CredentialStatus::Active,
             metadata: serde_json::Value::Object(Default::default()),
             created_at_ms: 10,
         })
         .await
-        .expect("create header grant");
+        .expect("create header credential");
 
     let mut input = put_mcp_server("gateway", McpServerStatus::Active);
     input.execution = mcp::McpExecution::Runtime;
@@ -3078,7 +3087,8 @@ async fn pg_live_mcp_server_headers_round_trip_and_hold_their_credentials() {
     input.headers.insert(
         "x-upstream-token".to_owned(),
         credentials::RequestHeaderValue::Credential {
-            grant_id: grant_id.clone(),
+            credential_id: credential_id.clone(),
+            vault_id: Some(store.config().vault_id),
         },
     );
     let created = store
@@ -3095,7 +3105,7 @@ async fn pg_live_mcp_server_headers_round_trip_and_hold_their_credentials() {
 
     // A credential held by a header cannot be deleted.
     assert!(
-        store.delete_grant(&grant_id).await.is_err(),
+        store.delete_credential(&credential_id).await.is_err(),
         "a credential referenced by a header must not be deletable"
     );
 
@@ -3104,7 +3114,8 @@ async fn pg_live_mcp_server_headers_round_trip_and_hold_their_credentials() {
     unknown.headers.insert(
         "x-other-token".to_owned(),
         credentials::RequestHeaderValue::Credential {
-            grant_id: CredentialGrantId::new("authgrant_missing"),
+            credential_id: CredentialId::new("cred_missing"),
+            vault_id: Some(store.config().vault_id),
         },
     );
     assert!(matches!(
@@ -3144,7 +3155,10 @@ async fn pg_live_mcp_server_headers_round_trip_and_hold_their_credentials() {
 
     // With no header holding it, the credential can go; deleting the server
     // removes its headers.
-    store.delete_grant(&grant_id).await.expect("delete grant");
+    store
+        .delete_credential(&credential_id)
+        .await
+        .expect("delete credential");
     let deleted = store.delete_server(&server_id).await.expect("delete");
     assert_eq!(deleted, replaced);
     let remaining: i64 =
@@ -3189,9 +3203,9 @@ async fn pg_live_credentials_secrets_are_encrypted_and_universe_scoped() {
     assert_eq!(value.expose(), token);
 
     let row = sqlx::query(
-        "SELECT ciphertext FROM credentials_secrets WHERE universe_id = $1 AND secret_id = $2",
+        "SELECT ciphertext FROM credentials_secrets WHERE vault_id = $1 AND secret_id = $2",
     )
-    .bind(left.config().universe_id)
+    .bind(left.config().vault_id)
     .bind(secret_id.as_str())
     .fetch_one(left.pool())
     .await
@@ -3230,16 +3244,16 @@ async fn pg_live_credentials_secrets_are_encrypted_and_universe_scoped() {
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires ./dev.sh infra or compatible Postgres + MinIO env"]
-async fn pg_live_credentials_grants_crud_and_status_updates() {
-    let store = live_store("auth-grants", 1024).await;
-    let grant_id = CredentialGrantId::new("authgrant_crm");
+async fn pg_live_credentials_crud_and_status_updates() {
+    let store = live_store("auth-credentials", 1024).await;
+    let credential_id = CredentialId::new("cred_crm");
 
     let created = store
-        .create_grant(CreateCredentialGrantRecord {
-            grant_id: grant_id.clone(),
+        .create_credential(CreateCredentialRecord {
+            credential_id: credential_id.clone(),
             provider_id: "static".to_owned(),
             provider_kind: CredentialProviderKind::StaticToken,
-            exposure: credentials::CredentialGrantExposure::Brokered,
+            exposure: credentials::CredentialExposure::Brokered,
             created_by: api::Attribution::Local,
             display_name: Some("CRM token".to_owned()),
             subject_hint: None,
@@ -3249,23 +3263,23 @@ async fn pg_live_credentials_grants_crud_and_status_updates() {
             refresh_token_secret: None,
             oauth_client: None,
             expires_at_ms: None,
-            status: CredentialGrantStatus::Active,
+            status: CredentialStatus::Active,
             metadata: serde_json::Value::Object(Default::default()),
             created_at_ms: 10,
         })
         .await
-        .expect("create grant");
+        .expect("create credential");
     assert_eq!(created.updated_at_ms, created.created_at_ms);
 
     assert!(matches!(
         store
-            .create_grant(CreateCredentialGrantRecord {
+            .create_credential(CreateCredentialRecord {
                 created_at_ms: 11,
-                ..CreateCredentialGrantRecord {
-                    grant_id: grant_id.clone(),
+                ..CreateCredentialRecord {
+                    credential_id: credential_id.clone(),
                     provider_id: "static".to_owned(),
                     provider_kind: CredentialProviderKind::StaticToken,
-                    exposure: credentials::CredentialGrantExposure::Brokered,
+                    exposure: credentials::CredentialExposure::Brokered,
                     created_by: api::Attribution::Local,
                     display_name: None,
                     subject_hint: None,
@@ -3275,50 +3289,56 @@ async fn pg_live_credentials_grants_crud_and_status_updates() {
                     refresh_token_secret: None,
                     oauth_client: None,
                     expires_at_ms: None,
-                    status: CredentialGrantStatus::Active,
+                    status: CredentialStatus::Active,
                     metadata: serde_json::Value::Object(Default::default()),
                     created_at_ms: 11,
                 }
             })
             .await,
-        Err(CredentialRegistryError::GrantAlreadyExists { .. })
+        Err(CredentialRegistryError::CredentialAlreadyExists { .. })
     ));
 
     assert_eq!(
-        store.read_grant(&grant_id).await.expect("read grant"),
+        store
+            .read_credential(&credential_id)
+            .await
+            .expect("read credential"),
         created
     );
     assert_eq!(
         store
-            .list_grants(ListCredentialGrants {
-                status: Some(CredentialGrantStatus::Active),
+            .list_credentials(ListCredentials {
+                status: Some(CredentialStatus::Active),
             })
             .await
-            .expect("list active grants"),
+            .expect("list active credentials"),
         vec![created.clone()]
     );
 
     let revoked = store
-        .update_grant_status(&grant_id, CredentialGrantStatus::Revoked, 20)
+        .update_credential_status(&credential_id, CredentialStatus::Revoked, 20)
         .await
-        .expect("revoke grant");
-    assert_eq!(revoked.status, CredentialGrantStatus::Revoked);
+        .expect("revoke credential");
+    assert_eq!(revoked.status, CredentialStatus::Revoked);
     assert_eq!(revoked.updated_at_ms, 20);
     assert!(
         store
-            .list_grants(ListCredentialGrants {
-                status: Some(CredentialGrantStatus::Active),
+            .list_credentials(ListCredentials {
+                status: Some(CredentialStatus::Active),
             })
             .await
-            .expect("list active grants after revoke")
+            .expect("list active credentials after revoke")
             .is_empty()
     );
 
-    let deleted = store.delete_grant(&grant_id).await.expect("delete grant");
-    assert_eq!(deleted.grant_id, grant_id);
+    let deleted = store
+        .delete_credential(&credential_id)
+        .await
+        .expect("delete credential");
+    assert_eq!(deleted.credential_id, credential_id);
     assert!(matches!(
-        store.read_grant(&grant_id).await,
-        Err(CredentialRegistryError::GrantNotFound { .. })
+        store.read_credential(&credential_id).await,
+        Err(CredentialRegistryError::CredentialNotFound { .. })
     ));
 }
 
@@ -3373,122 +3393,15 @@ async fn pg_live_oauth_clients_crud() {
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires ./dev.sh infra or compatible Postgres + MinIO env"]
-async fn pg_live_credentials_flows_are_one_time_use() {
-    let store = live_store("auth-flows", 1024).await;
-    let flow_id = CredentialFlowId::new("authflow_live");
-    let state = "state-live-1";
-
-    let created = store
-        .create_flow(CreateCredentialFlowRecord {
-            flow_id: flow_id.clone(),
-            client_id: OAuthClientId::new("crm"),
-            provider_id: "crm".to_owned(),
-            provider_kind: CredentialProviderKind::McpOAuth,
-            grant_exposure: credentials::CredentialGrantExposure::Brokered,
-            created_by: api::Attribution::Local,
-            state_hash: state_hash(state),
-            pkce_verifier_secret: SecretId::new("authsec_pkce_live"),
-            redirect_uri: "https://lightspeed.example.com/ingress/credentials/callback".to_owned(),
-            scopes: vec!["contacts.read".to_owned()],
-            audience: Some("https://crm.example.com/mcp".to_owned()),
-            expected_issuer: Some("https://as.example.com".to_owned()),
-            require_issuer: true,
-            expires_at_ms: 10_000,
-            created_at_ms: 10,
-        })
-        .await
-        .expect("create flow");
-    assert!(created.consumed_at_ms.is_none());
-
-    let by_state = store
-        .read_flow_by_state_hash(&state_hash(state))
-        .await
-        .expect("lookup by state hash")
-        .expect("flow found");
-    assert_eq!(by_state.flow_id, flow_id);
-    assert!(
-        store
-            .read_flow_by_state_hash(&state_hash("forged"))
-            .await
-            .expect("lookup forged state")
-            .is_none()
-    );
-
-    let consumed = store.consume_flow(&flow_id, 100).await.expect("consume");
-    assert_eq!(consumed.consumed_at_ms, Some(100));
-    assert!(matches!(
-        store.consume_flow(&flow_id, 101).await,
-        Err(CredentialRegistryError::FlowAlreadyConsumed { .. })
-    ));
-
-    let finished = store
-        .finish_flow(
-            &flow_id,
-            FinishCredentialFlow {
-                grant_id: Some(CredentialGrantId::new("authgrant_flow_live")),
-                error: None,
-                completed_at_ms: 150,
-            },
-        )
-        .await
-        .expect("finish flow");
-    assert_eq!(
-        finished.grant_id,
-        Some(CredentialGrantId::new("authgrant_flow_live"))
-    );
-    assert!(matches!(
-        store
-            .finish_flow(
-                &flow_id,
-                FinishCredentialFlow {
-                    grant_id: None,
-                    error: Some("late".to_owned()),
-                    completed_at_ms: 160,
-                }
-            )
-            .await,
-        Err(CredentialRegistryError::FlowAlreadyCompleted { .. })
-    ));
-
-    // A separate expired flow cannot be consumed.
-    let expired_id = CredentialFlowId::new("authflow_live_expired");
+async fn pg_live_credential_refresh_updates_token_refs_and_lock_serializes() {
+    let store = Arc::new(live_store("credential-refresh", 1024).await);
+    let credential_id = CredentialId::new("cred_refresh_live");
     store
-        .create_flow(CreateCredentialFlowRecord {
-            flow_id: expired_id.clone(),
-            client_id: OAuthClientId::new("crm"),
+        .create_credential(CreateCredentialRecord {
+            credential_id: credential_id.clone(),
             provider_id: "crm".to_owned(),
             provider_kind: CredentialProviderKind::McpOAuth,
-            grant_exposure: credentials::CredentialGrantExposure::Brokered,
-            created_by: api::Attribution::Local,
-            state_hash: state_hash("state-live-2"),
-            pkce_verifier_secret: SecretId::new("authsec_pkce_live2"),
-            redirect_uri: "https://lightspeed.example.com/ingress/credentials/callback".to_owned(),
-            scopes: Vec::new(),
-            audience: Some("https://crm.example.com/mcp".to_owned()),
-            expected_issuer: None,
-            require_issuer: false,
-            expires_at_ms: 50,
-            created_at_ms: 10,
-        })
-        .await
-        .expect("create expired flow");
-    assert!(matches!(
-        store.consume_flow(&expired_id, 1_000).await,
-        Err(CredentialRegistryError::FlowExpired { .. })
-    ));
-}
-
-#[tokio::test(flavor = "current_thread")]
-#[ignore = "requires ./dev.sh infra or compatible Postgres + MinIO env"]
-async fn pg_live_grant_refresh_updates_token_refs_and_lock_serializes() {
-    let store = Arc::new(live_store("grant-refresh", 1024).await);
-    let grant_id = CredentialGrantId::new("authgrant_refresh_live");
-    store
-        .create_grant(CreateCredentialGrantRecord {
-            grant_id: grant_id.clone(),
-            provider_id: "crm".to_owned(),
-            provider_kind: CredentialProviderKind::McpOAuth,
-            exposure: credentials::CredentialGrantExposure::Brokered,
+            exposure: credentials::CredentialExposure::Brokered,
             created_by: api::Attribution::Local,
             display_name: None,
             subject_hint: None,
@@ -3498,17 +3411,17 @@ async fn pg_live_grant_refresh_updates_token_refs_and_lock_serializes() {
             refresh_token_secret: Some(SecretId::new("authsec_old_refresh")),
             oauth_client: Some(OAuthClientId::new("crm")),
             expires_at_ms: Some(1_000),
-            status: CredentialGrantStatus::Active,
+            status: CredentialStatus::Active,
             metadata: serde_json::Value::Object(Default::default()),
             created_at_ms: 10,
         })
         .await
-        .expect("create ocredential grant");
+        .expect("create oauth credential");
 
     let refreshed = store
-        .record_grant_refresh(
-            &grant_id,
-            CredentialGrantTokenRefresh {
+        .record_credential_refresh(
+            &credential_id,
+            CredentialTokenRefresh {
                 access_token_secret: SecretId::new("authsec_new_access"),
                 refresh_token_secret: None,
                 expires_at_ms: Some(5_000),
@@ -3529,9 +3442,9 @@ async fn pg_live_grant_refresh_updates_token_refs_and_lock_serializes() {
     assert_eq!(refreshed.expires_at_ms, Some(5_000));
 
     let rotated = store
-        .record_grant_refresh(
-            &grant_id,
-            CredentialGrantTokenRefresh {
+        .record_credential_refresh(
+            &credential_id,
+            CredentialTokenRefresh {
                 access_token_secret: SecretId::new("authsec_newer_access"),
                 refresh_token_secret: Some(SecretId::new("authsec_new_refresh")),
                 expires_at_ms: Some(9_000),
@@ -3545,13 +3458,16 @@ async fn pg_live_grant_refresh_updates_token_refs_and_lock_serializes() {
         Some(SecretId::new("authsec_new_refresh"))
     );
 
-    // The advisory lock serializes concurrent holders for the same grant.
-    let guard = store.lock_grant(&grant_id).await.expect("first lock");
+    // The advisory lock serializes concurrent holders for the same credential.
+    let guard = store
+        .lock_credential(&credential_id)
+        .await
+        .expect("first lock");
     let contender_store = store.clone();
-    let contender_grant = grant_id.clone();
+    let contender_credential = credential_id.clone();
     let contender = tokio::spawn(async move {
         contender_store
-            .lock_grant(&contender_grant)
+            .lock_credential(&contender_credential)
             .await
             .map(|_| ())
     });
@@ -3598,6 +3514,7 @@ async fn pg_live_credentials_providers_crud_and_credential_fk() {
             }),
             credential_secret: Some(key_secret.clone()),
             status: CredentialProviderStatus::Active,
+            bindable: None,
             created_at_ms: 10,
         })
         .await
@@ -3615,6 +3532,7 @@ async fn pg_live_credentials_providers_crud_and_credential_fk() {
                 }),
                 credential_secret: Some(key_secret.clone()),
                 status: CredentialProviderStatus::Active,
+                bindable: None,
                 created_at_ms: 11,
             })
             .await,
@@ -3680,13 +3598,13 @@ async fn pg_live_credentials_provider_headers_round_trip_and_hold_their_credenti
         })
         .await
         .expect("store header secret");
-    let grant_id = CredentialGrantId::new("authgrant_router");
+    let credential_id = CredentialId::new("cred_router");
     store
-        .create_grant(CreateCredentialGrantRecord {
-            grant_id: grant_id.clone(),
+        .create_credential(CreateCredentialRecord {
+            credential_id: credential_id.clone(),
             provider_id: "static".to_owned(),
             provider_kind: CredentialProviderKind::StaticToken,
-            exposure: credentials::CredentialGrantExposure::Brokered,
+            exposure: credentials::CredentialExposure::Brokered,
             created_by: api::Attribution::Local,
             display_name: Some("Router".to_owned()),
             subject_hint: None,
@@ -3696,12 +3614,12 @@ async fn pg_live_credentials_provider_headers_round_trip_and_hold_their_credenti
             refresh_token_secret: None,
             oauth_client: None,
             expires_at_ms: None,
-            status: CredentialGrantStatus::Active,
+            status: CredentialStatus::Active,
             metadata: serde_json::Value::Object(Default::default()),
             created_at_ms: 10,
         })
         .await
-        .expect("create header grant");
+        .expect("create header credential");
 
     let endpoint = |headers| {
         CredentialProviderConfig::ModelEndpoint(ModelEndpointOnlyConfig {
@@ -3721,7 +3639,8 @@ async fn pg_live_credentials_provider_headers_round_trip_and_hold_their_credenti
     let credential = (
         "x-api-key".to_owned(),
         RequestHeaderValue::Credential {
-            grant_id: grant_id.clone(),
+            credential_id: credential_id.clone(),
+            vault_id: None,
         },
     );
     let config = endpoint([literal.clone(), credential.clone()].into());
@@ -3732,10 +3651,12 @@ async fn pg_live_credentials_provider_headers_round_trip_and_hold_their_credenti
             config: config.clone(),
             credential_secret: None,
             status: CredentialProviderStatus::Active,
+            bindable: None,
             created_at_ms: 10,
         })
         .await
         .expect("create provider with headers");
+    assert!(created.bindable, "a universe's own vault binds by default");
     assert_eq!(created.config, config);
     assert_eq!(
         store
@@ -3752,9 +3673,9 @@ async fn pg_live_credentials_provider_headers_round_trip_and_hold_their_credenti
     // Headers are rows; the stored document carries none, so a credential
     // reference is always held by the foreign key.
     let document: serde_json::Value = sqlx::query_scalar(
-        "SELECT config_json FROM credentials_providers WHERE universe_id = $1 AND provider_id = $2",
+        "SELECT config_json FROM credentials_providers WHERE vault_id = $1 AND provider_id = $2",
     )
-    .bind(store.config().universe_id)
+    .bind(store.config().vault_id)
     .bind(provider_id.as_str())
     .fetch_one(store.pool())
     .await
@@ -3763,7 +3684,7 @@ async fn pg_live_credentials_provider_headers_round_trip_and_hold_their_credenti
 
     // A credential held by a header cannot be deleted.
     assert!(
-        store.delete_grant(&grant_id).await.is_err(),
+        store.delete_credential(&credential_id).await.is_err(),
         "a credential referenced by a header must not be deletable"
     );
 
@@ -3776,7 +3697,8 @@ async fn pg_live_credentials_provider_headers_round_trip_and_hold_their_credenti
             (
                 "x-other-token".to_owned(),
                 RequestHeaderValue::Credential {
-                    grant_id: CredentialGrantId::new("authgrant_missing"),
+                    credential_id: CredentialId::new("cred_missing"),
+                    vault_id: None,
                 },
             ),
         ]
@@ -3784,7 +3706,28 @@ async fn pg_live_credentials_provider_headers_round_trip_and_hold_their_credenti
     );
     unknown.updated_at_ms = 15;
     assert!(matches!(
-        store.replace_credential_provider(unknown, None).await,
+        store
+            .replace_credential_provider(unknown.clone().into(), None)
+            .await,
+        Err(CredentialRegistryError::InvalidInput { .. })
+    ));
+    // A model endpoint header's credential is always in the provider's vault;
+    // naming a vault is refused.
+    let mut in_vault = unknown;
+    in_vault.config = endpoint(
+        [(
+            "x-api-key".to_owned(),
+            RequestHeaderValue::Credential {
+                credential_id: credential_id.clone(),
+                vault_id: Some(store.config().vault_id),
+            },
+        )]
+        .into(),
+    );
+    assert!(matches!(
+        store
+            .replace_credential_provider(in_vault.into(), None)
+            .await,
         Err(CredentialRegistryError::InvalidInput { .. })
     ));
     assert_eq!(
@@ -3798,10 +3741,10 @@ async fn pg_live_credentials_provider_headers_round_trip_and_hold_their_credenti
     // The table itself refuses a plain value under a name that carries a
     // secret, whatever wrote the row.
     let plain_secret = sqlx::query(
-        "INSERT INTO credentials_provider_headers (universe_id, provider_id, name, literal_value)
+        "INSERT INTO credentials_provider_headers (vault_id, provider_id, name, literal_value)
          VALUES ($1, $2, 'api-key', 'sk-plain')",
     )
-    .bind(store.config().universe_id)
+    .bind(store.config().vault_id)
     .bind(provider_id.as_str())
     .execute(store.pool())
     .await;
@@ -3812,7 +3755,7 @@ async fn pg_live_credentials_provider_headers_round_trip_and_hold_their_credenti
     replacement.config = endpoint([literal].into());
     replacement.updated_at_ms = 20;
     let replaced = store
-        .replace_credential_provider(replacement, None)
+        .replace_credential_provider(replacement.into(), None)
         .await
         .expect("replace headers")
         .expect("guard matches");
@@ -3829,34 +3772,36 @@ async fn pg_live_credentials_provider_headers_round_trip_and_hold_their_credenti
 
     // With no header holding it, the credential can go; deleting the provider
     // removes its headers.
-    store.delete_grant(&grant_id).await.expect("delete grant");
+    store
+        .delete_credential(&credential_id)
+        .await
+        .expect("delete credential");
     let deleted = store
         .delete_credential_provider(&provider_id)
         .await
         .expect("delete");
     assert_eq!(deleted, replaced);
-    let remaining: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM credentials_provider_headers WHERE universe_id = $1",
-    )
-    .bind(store.config().universe_id)
-    .fetch_one(store.pool())
-    .await
-    .expect("count header rows");
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM credentials_provider_headers WHERE vault_id = $1")
+            .bind(store.config().vault_id)
+            .fetch_one(store.pool())
+            .await
+            .expect("count header rows");
     assert_eq!(remaining, 0);
 }
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires ./dev.sh infra or compatible Postgres + MinIO env"]
-async fn pg_live_grant_metadata_round_trips() {
-    let store = live_store("grant-metadata", 1024).await;
-    let grant_id = CredentialGrantId::new("authgrant_install_live");
+async fn pg_live_credential_metadata_round_trips() {
+    let store = live_store("credential-metadata", 1024).await;
+    let credential_id = CredentialId::new("cred_install_live");
 
     let created = store
-        .create_grant(CreateCredentialGrantRecord {
-            grant_id: grant_id.clone(),
+        .create_credential(CreateCredentialRecord {
+            credential_id: credential_id.clone(),
             provider_id: "lightspeed-github".to_owned(),
             provider_kind: CredentialProviderKind::GitHubApp,
-            exposure: credentials::CredentialGrantExposure::Brokered,
+            exposure: credentials::CredentialExposure::Brokered,
             created_by: api::Attribution::Local,
             display_name: None,
             subject_hint: Some("acme".to_owned()),
@@ -3866,7 +3811,7 @@ async fn pg_live_grant_metadata_round_trips() {
             refresh_token_secret: None,
             oauth_client: None,
             expires_at_ms: None,
-            status: CredentialGrantStatus::Active,
+            status: CredentialStatus::Active,
             metadata: serde_json::json!({
                 "installation_id": 678,
                 "account_login": "acme",
@@ -3875,10 +3820,13 @@ async fn pg_live_grant_metadata_round_trips() {
             created_at_ms: 10,
         })
         .await
-        .expect("create installation grant");
+        .expect("create installation credential");
 
     assert_eq!(created.metadata["installation_id"], 678);
-    let read = store.read_grant(&grant_id).await.expect("read grant");
+    let read = store
+        .read_credential(&credential_id)
+        .await
+        .expect("read credential");
     assert_eq!(read.metadata, created.metadata);
 }
 
@@ -3923,49 +3871,50 @@ async fn pg_live_environment_credentials_round_trip() {
         .await
         .expect("create environment");
 
-    // Two stored-secret grants carrying metadata. They are retrievable, as
-    // every grant bound into an environment is.
-    for (grant_id, kind, provider) in [
+    // Two stored-secret credentials carrying metadata. They are retrievable, as
+    // every credential bound into an environment is.
+    for (credential_id, kind, provider) in [
         (
-            "authgrant_registry",
+            "cred_registry",
             CredentialProviderKind::StaticToken,
             "openai",
         ),
         (
-            "authgrant_deploy",
+            "cred_deploy",
             CredentialProviderKind::StaticToken,
             "anthropic",
         ),
     ] {
         store
-            .create_grant(CreateCredentialGrantRecord {
-                grant_id: CredentialGrantId::new(grant_id),
+            .create_credential(CreateCredentialRecord {
+                credential_id: CredentialId::new(credential_id),
                 provider_id: provider.to_owned(),
                 provider_kind: kind,
-                exposure: credentials::CredentialGrantExposure::Retrievable,
+                exposure: credentials::CredentialExposure::Retrievable,
                 created_by: api::Attribution::Local,
                 display_name: None,
                 subject_hint: None,
                 scopes: Vec::new(),
                 audience: None,
-                access_token_secret: Some(SecretId::new(format!("{grant_id}_access"))),
+                access_token_secret: Some(SecretId::new(format!("{credential_id}_access"))),
                 refresh_token_secret: None,
                 oauth_client: None,
                 expires_at_ms: None,
-                status: CredentialGrantStatus::Active,
+                status: CredentialStatus::Active,
                 metadata: serde_json::json!({ "purpose": "ci" }),
                 created_at_ms: 4,
             })
             .await
-            .expect("create grant");
+            .expect("create credential");
     }
 
     let bound = store
         .bind_credential(PutEnvironmentCredential {
             environment_id: environment_id.clone(),
             env_name: "REGISTRY_TOKEN".to_owned(),
-            source: EnvironmentCredentialSource::CredentialGrant {
-                grant_id: CredentialGrantId::new("authgrant_registry"),
+            source: EnvironmentCredentialSource::Credential {
+                credential_id: CredentialId::new("cred_registry"),
+                vault_id: store.config().vault_id,
             },
             created_at_ms: 5,
         })
@@ -3973,16 +3922,18 @@ async fn pg_live_environment_credentials_round_trip() {
         .expect("bind registry credential");
     assert_eq!(
         bound.source,
-        EnvironmentCredentialSource::CredentialGrant {
-            grant_id: CredentialGrantId::new("authgrant_registry"),
+        EnvironmentCredentialSource::Credential {
+            credential_id: CredentialId::new("cred_registry"),
+            vault_id: store.config().vault_id,
         }
     );
     store
         .bind_credential(PutEnvironmentCredential {
             environment_id: environment_id.clone(),
             env_name: "DEPLOY_TOKEN".to_owned(),
-            source: EnvironmentCredentialSource::CredentialGrant {
-                grant_id: CredentialGrantId::new("authgrant_deploy"),
+            source: EnvironmentCredentialSource::Credential {
+                credential_id: CredentialId::new("cred_deploy"),
+                vault_id: store.config().vault_id,
             },
             created_at_ms: 6,
         })
@@ -3994,26 +3945,30 @@ async fn pg_live_environment_credentials_round_trip() {
         .bind_credential(PutEnvironmentCredential {
             environment_id: environment_id.clone(),
             env_name: "REGISTRY_TOKEN".to_owned(),
-            source: EnvironmentCredentialSource::CredentialGrant {
-                grant_id: CredentialGrantId::new("authgrant_deploy"),
+            source: EnvironmentCredentialSource::Credential {
+                credential_id: CredentialId::new("cred_deploy"),
+                vault_id: store.config().vault_id,
             },
             created_at_ms: 7,
         })
         .await
-        .expect("rebind to another grant");
+        .expect("rebind to another credential");
     assert_eq!(
         replaced.source,
-        EnvironmentCredentialSource::CredentialGrant {
-            grant_id: CredentialGrantId::new("authgrant_deploy"),
+        EnvironmentCredentialSource::Credential {
+            credential_id: CredentialId::new("cred_deploy"),
+            vault_id: store.config().vault_id,
         }
     );
 
-    let listed = store
-        .list_credentials(ListEnvironmentCredentials {
+    let listed = EnvironmentCredentialStore::list_credentials(
+        &store,
+        ListEnvironmentCredentials {
             environment_id: environment_id.clone(),
-        })
-        .await
-        .expect("list credentials");
+        },
+    )
+    .await
+    .expect("list credentials");
     assert_eq!(
         listed
             .iter()
@@ -4022,16 +3977,50 @@ async fn pg_live_environment_credentials_round_trip() {
         vec!["DEPLOY_TOKEN", "REGISTRY_TOKEN"]
     );
 
+    // A source must be in the vault it names, and the vault must be one of
+    // the universe's.
+    let refused = |source| PutEnvironmentCredential {
+        environment_id: environment_id.clone(),
+        env_name: "REFUSED".to_owned(),
+        source,
+        created_at_ms: 8,
+    };
+    assert!(matches!(
+        store
+            .bind_credential(refused(EnvironmentCredentialSource::Credential {
+                credential_id: CredentialId::new("cred_missing"),
+                vault_id: store.config().vault_id,
+            }))
+            .await,
+        Err(EnvironmentRegistryError::InvalidInput { message }) if message.contains("does not exist in vault")
+    ));
+    // The other universe holds a credential of that id in its own vault,
+    // which this universe does not have.
+    let other = live_store("environment-credentials-other", 1024).await;
+    retrievable_credential(&other, "cred_registry").await;
+    assert!(matches!(
+        store
+            .bind_credential(refused(EnvironmentCredentialSource::Credential {
+                credential_id: CredentialId::new("cred_registry"),
+                vault_id: other.config().vault_id,
+            }))
+            .await,
+        Err(EnvironmentRegistryError::InvalidInput { message }) if message.contains("not attached")
+    ));
+    delete_fixture_universe(&other).await;
+
     store
         .unbind_credential(&environment_id, "REGISTRY_TOKEN")
         .await
         .expect("unbind");
     assert_eq!(
-        store
-            .list_credentials(ListEnvironmentCredentials { environment_id })
-            .await
-            .expect("list after unbind")
-            .len(),
+        EnvironmentCredentialStore::list_credentials(
+            &store,
+            ListEnvironmentCredentials { environment_id }
+        )
+        .await
+        .expect("list after unbind")
+        .len(),
         1
     );
 }
@@ -4093,13 +4082,13 @@ async fn pg_live_universe_delete_removes_registered_environments_and_credential_
         })
         .await
         .expect("put secret");
-    let grant_id = CredentialGrantId::new("authgrant_pod_token");
+    let credential_id = CredentialId::new("cred_pod_token");
     store
-        .create_grant(CreateCredentialGrantRecord {
-            grant_id: grant_id.clone(),
+        .create_credential(CreateCredentialRecord {
+            credential_id: credential_id.clone(),
             provider_id: "static".to_owned(),
             provider_kind: CredentialProviderKind::StaticToken,
-            exposure: credentials::CredentialGrantExposure::Retrievable,
+            exposure: credentials::CredentialExposure::Retrievable,
             created_by: api::Attribution::Local,
             display_name: None,
             subject_hint: None,
@@ -4109,27 +4098,81 @@ async fn pg_live_universe_delete_removes_registered_environments_and_credential_
             refresh_token_secret: None,
             oauth_client: None,
             expires_at_ms: None,
-            status: CredentialGrantStatus::Active,
+            status: CredentialStatus::Active,
             metadata: serde_json::json!({}),
             created_at_ms: 3,
         })
         .await
-        .expect("create grant");
+        .expect("create credential");
     store
         .bind_credential(PutEnvironmentCredential {
             environment_id: environment_id.clone(),
             env_name: "POD_TOKEN".to_owned(),
-            source: EnvironmentCredentialSource::CredentialGrant {
-                grant_id: grant_id.clone(),
+            source: EnvironmentCredentialSource::Credential {
+                credential_id: credential_id.clone(),
+                vault_id: store.config().vault_id,
             },
             created_at_ms: 4,
         })
         .await
         .expect("bind credential");
+    let provider_id = model_api_key_provider(&store, "model:openai", None).await;
+    store
+        .bind_credential(PutEnvironmentCredential {
+            environment_id: environment_id.clone(),
+            env_name: "OPENAI_API_KEY".to_owned(),
+            source: EnvironmentCredentialSource::ProviderKey {
+                provider_id,
+                vault_id: store.config().vault_id,
+            },
+            created_at_ms: 4,
+        })
+        .await
+        .expect("bind provider key");
+    // An MCP server holds the same credential as its bearer and in a header.
+    let mut server = put_mcp_server("pod-tracker", McpServerStatus::Active);
+    server.execution = mcp::McpExecution::Runtime;
+    server.auth_policy = McpServerAuthPolicy::RequiredBearer;
+    server.credential_id = Some(credential_id.clone());
+    server.credential_vault_id = Some(store.config().vault_id);
+    server.headers.insert(
+        "x-api-key".to_owned(),
+        credentials::RequestHeaderValue::Credential {
+            credential_id: credential_id.clone(),
+            vault_id: Some(store.config().vault_id),
+        },
+    );
+    store
+        .put_server(server, None)
+        .await
+        .expect("MCP server holding the credential");
+    // And a binding to a credential in an attached shared vault, which the
+    // universe delete leaves in place.
+    let shared = shared_vault(&store, "pod-shared").await;
+    store_pg::put_universe_vaults(store.pool(), universe_id, &[shared.config().vault_id])
+        .await
+        .expect("attach shared vault");
+    let shared_credential = retrievable_credential(&shared, "cred_shared_pod").await;
+    store
+        .bind_credential(PutEnvironmentCredential {
+            environment_id: environment_id.clone(),
+            env_name: "SHARED_TOKEN".to_owned(),
+            source: EnvironmentCredentialSource::Credential {
+                credential_id: shared_credential.clone(),
+                vault_id: shared.config().vault_id,
+            },
+            created_at_ms: 4,
+        })
+        .await
+        .expect("bind shared credential");
 
     // Outside a universe delete the references still hold.
     assert!(matches!(
-        store.delete_grant(&grant_id).await,
+        store.delete_credential(&credential_id).await,
+        Err(CredentialRegistryError::Store { .. })
+    ));
+    assert!(matches!(
+        shared.delete_credential(&shared_credential).await,
         Err(CredentialRegistryError::Store { .. })
     ));
     assert_eq!(
@@ -4155,8 +4198,10 @@ async fn pg_live_universe_delete_removes_registered_environments_and_credential_
         "environment_registration_keys",
         "environment_registration_key_secrets",
         "environment_credentials",
-        "credentials_grants",
-        "credentials_secrets",
+        "mcp_servers",
+        "mcp_server_headers",
+        "credentials_universe_vaults",
+        "credentials_vaults",
     ] {
         let remaining: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT count(*) FROM {table} WHERE universe_id = $1"
@@ -4167,6 +4212,37 @@ async fn pg_live_universe_delete_removes_registered_environments_and_credential_
         .expect("count remaining rows");
         assert_eq!(remaining, 0, "{table} cascades with the universe");
     }
+    // The universe's own vault went with it, and its credentials with it.
+    for table in [
+        "credentials",
+        "credentials_secrets",
+        "credentials_providers",
+    ] {
+        let remaining: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT count(*) FROM {table} WHERE vault_id = $1"
+        )))
+        .bind(universe_id)
+        .fetch_one(store.pool())
+        .await
+        .expect("count remaining rows");
+        assert_eq!(remaining, 0, "{table} cascades with the own vault");
+    }
+    // The shared vault and its credential stay, and nothing holds the
+    // credential any more.
+    let kept = store_pg::read_vault(store.pool(), shared.config().vault_id)
+        .await
+        .expect("read shared vault")
+        .expect("the shared vault outlives the universe");
+    assert_eq!(kept.universes, 0);
+    shared
+        .delete_credential(&shared_credential)
+        .await
+        .expect("the shared credential is free once its user is gone");
+    assert!(
+        store_pg::delete_vault(store.pool(), shared.config().vault_id)
+            .await
+            .expect("delete shared vault")
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -4391,7 +4467,8 @@ fn put_mcp_server(server_id: &str, status: McpServerStatus) -> PutMcpServerRecor
         defer_loading: Some(true),
         allow_private_network: false,
         auth_policy: McpServerAuthPolicy::None,
-        auth_grant_id: None,
+        credential_id: None,
+        credential_vault_id: None,
         headers: credentials::RequestHeaders::new(),
         status,
         now_ms: 10,
@@ -7038,4 +7115,903 @@ async fn pg_live_environment_deployment_queries_find_work_and_revoked_routes() {
         .delete_provider(&provider_id)
         .await
         .expect("delete test provider");
+}
+
+// ---------------------------------------------------------------------------
+// Credential vaults
+// ---------------------------------------------------------------------------
+
+/// A unique shared vault handle, so reruns against one database never meet
+/// a vault an earlier run left behind.
+fn vault_handle(prefix: &str) -> String {
+    format!("{prefix}-{}", &Uuid::new_v4().simple().to_string()[..12])
+}
+
+/// A new shared vault, and a store serving its credentials on `store`'s pool
+/// and secrets key.
+async fn shared_vault(store: &PgStore, prefix: &str) -> PgStore {
+    let (vault, created) = store_pg::create_vault(
+        store.pool(),
+        None,
+        &vault_handle(prefix),
+        None,
+        &Default::default(),
+    )
+    .await
+    .expect("create shared vault");
+    assert!(created);
+    store.for_vault(vault.vault_id)
+}
+
+async fn retrievable_credential(store: &PgStore, credential_id: &str) -> CredentialId {
+    let secret_id = SecretId::new(format!("{credential_id}_value"));
+    store
+        .put_secret(PutSecretRecord {
+            secret_id: secret_id.clone(),
+            secret_kind: SECRET_KIND_STATIC_TOKEN.to_owned(),
+            value: SecretValue::new("token"),
+            created_at_ms: 1,
+        })
+        .await
+        .expect("put credential value");
+    store
+        .create_credential(token_credential(
+            credential_id,
+            credentials::CredentialExposure::Retrievable,
+            None,
+            Some(secret_id),
+        ))
+        .await
+        .expect("create retrievable credential")
+        .credential_id
+}
+
+fn token_credential(
+    credential_id: &str,
+    exposure: credentials::CredentialExposure,
+    audience: Option<&str>,
+    access_token_secret: Option<SecretId>,
+) -> CreateCredentialRecord {
+    CreateCredentialRecord {
+        credential_id: CredentialId::new(credential_id),
+        provider_id: "static".to_owned(),
+        provider_kind: CredentialProviderKind::StaticToken,
+        exposure,
+        created_by: api::Attribution::Local,
+        display_name: None,
+        subject_hint: None,
+        scopes: Vec::new(),
+        audience: audience.map(str::to_owned),
+        access_token_secret,
+        refresh_token_secret: None,
+        oauth_client: None,
+        expires_at_ms: None,
+        status: CredentialStatus::Active,
+        metadata: serde_json::json!({}),
+        created_at_ms: 1,
+    }
+}
+
+/// A model API key provider declared without its key.
+async fn model_api_key_provider(
+    store: &PgStore,
+    provider_id: &str,
+    bindable: Option<bool>,
+) -> credentials::CredentialProviderId {
+    use credentials::{
+        CreateCredentialProviderRecord, CredentialProviderConfig, CredentialProviderStatus,
+        CredentialProviderStore as _, ModelApiKeyConfig,
+    };
+    store
+        .create_credential_provider(CreateCredentialProviderRecord {
+            provider_id: credentials::CredentialProviderId::new(provider_id),
+            display_name: None,
+            config: CredentialProviderConfig::ModelApiKey(ModelApiKeyConfig::default()),
+            credential_secret: None,
+            status: CredentialProviderStatus::Active,
+            bindable,
+            created_at_ms: 1,
+        })
+        .await
+        .expect("create model provider")
+        .provider_id
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires ./dev.sh infra or compatible Postgres + MinIO env"]
+async fn pg_live_vault_lists_keep_their_order_and_take_only_shared_vaults() {
+    use store_pg::{PgStoreError, UNIVERSE_VAULTS_MAX};
+
+    let store = live_store("vault-lists", 1024).await;
+    let other = live_store("vault-lists-other", 1024).await;
+    let pool = store.pool();
+    let universe_id = store.config().universe_id;
+
+    // A universe starts with its own vault, which has its id.
+    let own = store_pg::read_universe_vaults(pool, universe_id)
+        .await
+        .expect("read list");
+    assert_eq!(own.len(), 1);
+    assert_eq!(
+        (
+            own[0].vault_id,
+            own[0].position,
+            own[0].own,
+            own[0].handle.as_deref()
+        ),
+        (universe_id, 0, true, None)
+    );
+
+    let metadata = std::collections::BTreeMap::from([("team".to_owned(), "research".to_owned())]);
+    let first_handle = vault_handle("vault-lists-first");
+    let (first, created) = store_pg::create_vault(
+        pool,
+        None,
+        &first_handle,
+        Some("Research shared"),
+        &metadata,
+    )
+    .await
+    .expect("create first vault");
+    assert!(created);
+    assert_eq!(first.display_name.as_deref(), Some("Research shared"));
+    assert_eq!(first.metadata, metadata);
+    let second = shared_vault(&store, "vault-lists-second").await;
+    let third = shared_vault(&store, "vault-lists-third").await;
+    let (second_id, third_id) = (second.config().vault_id, third.config().vault_id);
+
+    // Creating again by handle returns the same vault; another id under the
+    // handle, a universe's id, or a malformed handle is refused.
+    let (again, created) =
+        store_pg::create_vault(pool, None, &first_handle, None, &Default::default())
+            .await
+            .expect("create again");
+    assert!(!created);
+    assert_eq!(again.vault_id, first.vault_id);
+    assert!(matches!(
+        store_pg::create_vault(
+            pool,
+            Some(Uuid::new_v4()),
+            &first_handle,
+            None,
+            &Default::default()
+        )
+        .await,
+        Err(PgStoreError::VaultHandleTaken { .. })
+    ));
+    assert!(matches!(
+        store_pg::create_vault(pool, Some(universe_id), &vault_handle("vault-lists-taken"), None, &Default::default()).await,
+        Err(PgStoreError::VaultIdTaken { vault_id }) if vault_id == universe_id
+    ));
+    assert!(matches!(
+        store_pg::create_vault(pool, None, "Not A Handle", None, &Default::default()).await,
+        Err(PgStoreError::InvalidVault { .. })
+    ));
+    // And a universe cannot take a shared vault's id.
+    assert!(matches!(
+        store_pg::create_universe(pool, first.vault_id).await,
+        Err(PgStoreError::UniverseIdTaken { universe_id }) if universe_id == first.vault_id
+    ));
+
+    // The list keeps the order it is given, and may be reordered.
+    let list = store_pg::put_universe_vaults(pool, universe_id, &[second_id, first.vault_id])
+        .await
+        .expect("attach two vaults");
+    assert_eq!(
+        list.iter()
+            .map(|entry| (entry.vault_id, entry.position, entry.own))
+            .collect::<Vec<_>>(),
+        vec![
+            (universe_id, 0, true),
+            (second_id, 1, false),
+            (first.vault_id, 2, false),
+        ]
+    );
+    assert_eq!(list[2].handle.as_deref(), Some(first_handle.as_str()));
+    let list =
+        store_pg::put_universe_vaults(pool, universe_id, &[first.vault_id, third_id, second_id])
+            .await
+            .expect("reorder and extend");
+    assert_eq!(
+        list.iter().map(|entry| entry.vault_id).collect::<Vec<_>>(),
+        vec![universe_id, first.vault_id, third_id, second_id]
+    );
+    assert_eq!(
+        store_pg::read_universe_vaults(pool, universe_id)
+            .await
+            .expect("read list"),
+        list
+    );
+    assert!(
+        store_pg::vault_attached(pool, universe_id, third_id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store_pg::vault_attached(pool, universe_id, universe_id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store_pg::vault_attached(pool, universe_id, other.config().vault_id)
+            .await
+            .unwrap()
+    );
+
+    // Another universe's own vault is never attached; an unknown vault, a
+    // repeated one, or too many are refused, and the list stays as it was.
+    assert!(matches!(
+        store_pg::put_universe_vaults(pool, universe_id, &[other.config().vault_id]).await,
+        Err(PgStoreError::VaultNotShared { vault_id }) if vault_id == other.config().vault_id
+    ));
+    assert!(matches!(
+        store_pg::put_universe_vaults(pool, universe_id, &[Uuid::new_v4()]).await,
+        Err(PgStoreError::VaultNotFound { .. })
+    ));
+    assert!(matches!(
+        store_pg::put_universe_vaults(pool, universe_id, &[second_id, second_id]).await,
+        Err(PgStoreError::InvalidVault { .. })
+    ));
+    let too_many: Vec<Uuid> = (0..UNIVERSE_VAULTS_MAX).map(|_| Uuid::new_v4()).collect();
+    assert!(matches!(
+        store_pg::put_universe_vaults(pool, universe_id, &too_many).await,
+        Err(PgStoreError::TooManyVaults {
+            max: UNIVERSE_VAULTS_MAX
+        })
+    ));
+    assert!(matches!(
+        store_pg::put_universe_vaults(pool, Uuid::new_v4(), &[]).await,
+        Err(PgStoreError::UniverseNotFound { .. })
+    ));
+    assert_eq!(
+        store_pg::read_universe_vaults(pool, universe_id)
+            .await
+            .expect("read list"),
+        list
+    );
+
+    // References resolve to shared vaults only.
+    assert_eq!(
+        store_pg::resolve_shared_vault(pool, &first_handle)
+            .await
+            .expect("by handle"),
+        first.vault_id
+    );
+    assert_eq!(
+        store_pg::resolve_shared_vault(pool, &first.vault_id.to_string())
+            .await
+            .expect("by id"),
+        first.vault_id
+    );
+    assert!(matches!(
+        store_pg::resolve_shared_vault(pool, &universe_id.to_string()).await,
+        Err(PgStoreError::VaultNotFound { .. })
+    ));
+
+    // Shared vaults list by metadata, read with their universes, and change.
+    let listed = store_pg::list_vaults(pool, &metadata)
+        .await
+        .expect("list by metadata");
+    assert!(listed.iter().any(|vault| vault.vault_id == first.vault_id));
+    assert!(listed.iter().all(|vault| vault.metadata == metadata));
+    assert_eq!(
+        store_pg::read_vault(pool, first.vault_id)
+            .await
+            .expect("read")
+            .expect("shared vault")
+            .universes,
+        1
+    );
+    assert_eq!(
+        store_pg::read_vault(pool, universe_id)
+            .await
+            .expect("read own"),
+        None,
+        "a universe's own vault is not a shared vault"
+    );
+    let renamed_handle = vault_handle("vault-lists-renamed");
+    let renamed = store_pg::put_vault(pool, first.vault_id, Some(&renamed_handle), None, None)
+        .await
+        .expect("rename")
+        .expect("shared vault");
+    assert_eq!(renamed.handle, renamed_handle);
+    assert_eq!(renamed.display_name.as_deref(), Some("Research shared"));
+    assert_eq!(renamed.metadata, metadata);
+    let second_handle = store_pg::read_vault(pool, second_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .handle;
+    assert!(matches!(
+        store_pg::put_vault(pool, first.vault_id, Some(&second_handle), None, None).await,
+        Err(PgStoreError::VaultHandleTaken { .. })
+    ));
+
+    // An attached vault cannot be deleted; a detached one can.
+    assert!(matches!(
+        store_pg::delete_vault(pool, first.vault_id).await,
+        Err(PgStoreError::VaultAttached { universes: 1, .. })
+    ));
+    store_pg::put_universe_vaults(pool, universe_id, &[])
+        .await
+        .expect("detach every shared vault");
+    for vault_id in [first.vault_id, second_id, third_id] {
+        assert!(
+            store_pg::delete_vault(pool, vault_id)
+                .await
+                .expect("delete")
+        );
+        assert_eq!(store_pg::read_vault(pool, vault_id).await.unwrap(), None);
+    }
+    assert!(!store_pg::delete_vault(pool, first.vault_id).await.unwrap());
+
+    // A universe may start with shared vaults attached.
+    let starter = shared_vault(&store, "vault-lists-starter").await;
+    let created_id = Uuid::new_v4();
+    assert!(
+        store_pg::create_universe_with_configuration(
+            pool,
+            created_id,
+            None,
+            &Default::default(),
+            false,
+            None,
+            &[starter.config().vault_id],
+        )
+        .await
+        .expect("create universe with a shared vault")
+    );
+    assert_eq!(
+        store_pg::read_universe_vaults(pool, created_id)
+            .await
+            .unwrap()
+            .iter()
+            .map(|entry| entry.vault_id)
+            .collect::<Vec<_>>(),
+        vec![created_id, starter.config().vault_id]
+    );
+    store_pg::delete_universe(pool, created_id).await.unwrap();
+    assert!(
+        store_pg::delete_vault(pool, starter.config().vault_id)
+            .await
+            .unwrap()
+    );
+
+    delete_fixture_universe(&store).await;
+    delete_fixture_universe(&other).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires ./dev.sh infra or compatible Postgres + MinIO env"]
+async fn pg_live_a_shared_vault_whose_provider_header_names_its_credential_deletes_whole() {
+    use credentials::{
+        CreateCredentialProviderRecord, CredentialProviderConfig, CredentialProviderId,
+        CredentialProviderStatus, CredentialProviderStore, ModelEndpointConfig,
+        ModelEndpointOnlyConfig, RequestHeaderValue,
+    };
+
+    let store = live_store("vault-delete-cascade", 1024).await;
+    let pool = store.pool();
+    let shared = shared_vault(&store, "vault-delete-cascade").await;
+    let vault_id = shared.config().vault_id;
+    let credential_id = retrievable_credential(&shared, "cred_router").await;
+    shared
+        .create_credential_provider(CreateCredentialProviderRecord {
+            provider_id: CredentialProviderId::new("model:router"),
+            display_name: None,
+            config: CredentialProviderConfig::ModelEndpoint(ModelEndpointOnlyConfig {
+                endpoint: ModelEndpointConfig {
+                    base_url: "https://router.example/v1".to_owned(),
+                    headers: [(
+                        "x-api-key".to_owned(),
+                        RequestHeaderValue::Credential {
+                            credential_id,
+                            vault_id: None,
+                        },
+                    )]
+                    .into(),
+                    api_kinds: vec!["openai:completions".to_owned()],
+                },
+            }),
+            credential_secret: None,
+            status: CredentialProviderStatus::Active,
+            bindable: None,
+            created_at_ms: 10,
+        })
+        .await
+        .expect("create provider whose header names the vault's credential");
+
+    assert!(
+        store_pg::delete_vault(pool, vault_id)
+            .await
+            .expect("delete the vault with its provider, header and credential")
+    );
+    for table in [
+        "credentials_provider_headers",
+        "credentials_providers",
+        "credentials",
+        "credentials_secrets",
+    ] {
+        let remaining: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT count(*) FROM {table} WHERE vault_id = $1"
+        )))
+        .bind(vault_id)
+        .fetch_one(pool)
+        .await
+        .expect("count remaining rows");
+        assert_eq!(remaining, 0, "{table} cascades with the vault");
+    }
+    assert_eq!(store_pg::read_vault(pool, vault_id).await.unwrap(), None);
+
+    delete_fixture_universe(&store).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires ./dev.sh infra or compatible Postgres + MinIO env"]
+async fn pg_live_a_vault_attached_while_its_delete_waits_is_reported_attached() {
+    let store = live_store("vault-delete-race", 1024).await;
+    let universe_id = store.config().universe_id;
+    let shared = shared_vault(&store, "vault-delete-race").await;
+    let vault_id = shared.config().vault_id;
+    // The attach, the delete and the watcher below each hold a connection.
+    let database_url = env_or_dotenv_var("LIGHTSPEED_TEST_POSTGRES_URL").unwrap();
+    let pool = PgPoolOptions::new()
+        .max_connections(3)
+        .connect(&database_url)
+        .await
+        .expect("connect to live Postgres");
+
+    // An attach as the store makes one: lock the vault row for key share,
+    // then write the list row. It stays open while the delete starts.
+    let mut attach = pool.begin().await.expect("begin attach");
+    let attach_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *attach)
+        .await
+        .unwrap();
+    sqlx::query("SELECT vault_id FROM credentials_vaults WHERE vault_id = $1 FOR KEY SHARE")
+        .bind(vault_id)
+        .execute(&mut *attach)
+        .await
+        .expect("lock the vault for the attach");
+    sqlx::query(
+        "INSERT INTO credentials_universe_vaults (universe_id, vault_id, position) VALUES ($1, $2, 1)",
+    )
+    .bind(universe_id)
+    .bind(vault_id)
+    .execute(&mut *attach)
+    .await
+    .expect("attach the vault");
+
+    let delete = tokio::spawn({
+        let pool = pool.clone();
+        async move { store_pg::delete_vault(&pool, vault_id).await }
+    });
+    // Commit the attach only once the delete waits on its lock.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+        )
+        .bind(attach_pid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if waiting > 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the delete never waited on the attach"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    attach.commit().await.expect("commit attach");
+
+    assert!(matches!(
+        delete.await.expect("join delete"),
+        Err(store_pg::PgStoreError::VaultAttached { universes: 1, .. })
+    ));
+    assert_eq!(
+        store_pg::read_vault(&pool, vault_id)
+            .await
+            .unwrap()
+            .expect("the attached vault stays")
+            .universes,
+        1
+    );
+
+    store_pg::put_universe_vaults(&pool, universe_id, &[])
+        .await
+        .expect("detach");
+    assert!(store_pg::delete_vault(&pool, vault_id).await.unwrap());
+    delete_fixture_universe(&store).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires ./dev.sh infra or compatible Postgres + MinIO env"]
+async fn pg_live_a_vault_still_named_by_a_record_is_not_detached() {
+    use environments::{
+        EnvironmentCredentialSource, EnvironmentCredentialStore, PutEnvironmentCredential,
+    };
+    use store_pg::PgStoreError;
+
+    let store = live_store("vault-references", 1024).await;
+    let pool = store.pool();
+    let universe_id = store.config().universe_id;
+    let shared = shared_vault(&store, "vault-references").await;
+    let vault_id = shared.config().vault_id;
+    store_pg::put_universe_vaults(pool, universe_id, &[vault_id])
+        .await
+        .expect("attach");
+
+    // The credential is found through the list, first in the shared vault.
+    let credential_id = retrievable_credential(&shared, "cred_tracker").await;
+    assert_eq!(
+        store_pg::find_credential_vault(pool, universe_id, credential_id.as_str())
+            .await
+            .unwrap(),
+        Some(vault_id)
+    );
+    assert_eq!(
+        store_pg::find_credential_vault(pool, universe_id, "cred_missing")
+            .await
+            .unwrap(),
+        None
+    );
+
+    let mut server = put_mcp_server("tracker", McpServerStatus::Active);
+    server.execution = mcp::McpExecution::Runtime;
+    server.auth_policy = McpServerAuthPolicy::RequiredBearer;
+    server.credential_id = Some(credential_id.clone());
+    server.credential_vault_id = Some(vault_id);
+    server.headers.insert(
+        "x-api-key".to_owned(),
+        credentials::RequestHeaderValue::Credential {
+            credential_id: credential_id.clone(),
+            vault_id: Some(vault_id),
+        },
+    );
+    let written = store
+        .put_server(server.clone(), None)
+        .await
+        .expect("server using a shared credential");
+    assert_eq!(written.credential_vault_id, Some(vault_id));
+    assert_eq!(written.headers["x-api-key"].vault_id(), Some(vault_id));
+
+    let provider_id = bound_test_provider(&store, "vault-references").await;
+    store
+        .create_environment(create_environment(
+            &provider_id,
+            "vault-ref-request",
+            "e1",
+            3,
+        ))
+        .await
+        .expect("create environment");
+    store
+        .bind_credential(PutEnvironmentCredential {
+            environment_id: EnvironmentId::new("e1"),
+            env_name: "TOKEN".to_owned(),
+            source: EnvironmentCredentialSource::Credential {
+                credential_id: credential_id.clone(),
+                vault_id,
+            },
+            created_at_ms: 4,
+        })
+        .await
+        .expect("bind a shared credential");
+
+    // A universe's own credential of the same id comes first in the list,
+    // but a stored reference keeps the vault it names.
+    retrievable_credential(&store, credential_id.as_str()).await;
+    assert_eq!(
+        store_pg::find_credential_vault(pool, universe_id, credential_id.as_str())
+            .await
+            .unwrap(),
+        Some(universe_id)
+    );
+    assert_eq!(
+        store
+            .read_server(&McpServerId::new("tracker"))
+            .await
+            .expect("read")
+            .credential_vault_id,
+        Some(vault_id)
+    );
+
+    // The credential cannot be deleted from the shared vault while used.
+    assert!(matches!(
+        shared.delete_credential(&credential_id).await,
+        Err(CredentialRegistryError::Store { .. })
+    ));
+
+    // Detaching is refused and names every record that still uses it.
+    let refused = store_pg::put_universe_vaults(pool, universe_id, &[])
+        .await
+        .expect_err("detach a vault in use");
+    match refused {
+        PgStoreError::VaultStillReferenced {
+            vault_id: refused_vault,
+            references,
+        } => {
+            assert_eq!(refused_vault, vault_id);
+            assert_eq!(
+                references,
+                vec![
+                    "MCP server tracker",
+                    "MCP server tracker header x-api-key",
+                    "environment e1 variable TOKEN",
+                ]
+            );
+        }
+        other => panic!("unexpected refusal: {other}"),
+    }
+    assert!(
+        store_pg::vault_attached(pool, universe_id, vault_id)
+            .await
+            .unwrap()
+    );
+
+    // Once the records move off it, the vault detaches.
+    store
+        .unbind_credential(&EnvironmentId::new("e1"), "TOKEN")
+        .await
+        .expect("unbind");
+    store
+        .delete_server(&McpServerId::new("tracker"))
+        .await
+        .expect("delete server");
+    store_pg::put_universe_vaults(pool, universe_id, &[])
+        .await
+        .expect("detach");
+    // And a record can no longer name it.
+    assert!(matches!(
+        store.put_server(server, None).await,
+        Err(McpRegistryError::InvalidInput { message }) if message.contains("not attached")
+    ));
+    assert!(
+        store_pg::delete_vault(pool, vault_id)
+            .await
+            .expect("delete vault")
+    );
+    delete_fixture_universe(&store).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires ./dev.sh infra or compatible Postgres + MinIO env"]
+async fn pg_live_a_shared_vault_holds_credentials_under_its_own_id() {
+    use credentials::{
+        CredentialProviderId, CredentialProviderStore, ReplaceCredentialProviderRecord,
+        SHARED_VAULT_BROKERED_AUDIENCE_REQUIRED, TokenCredentialUpdate,
+    };
+    use store_pg::VaultKind;
+
+    let store = live_store("vault-contents", 1024).await;
+    let pool = store.pool();
+    let universe_id = store.config().universe_id;
+    let shared = shared_vault(&store, "vault-contents").await;
+    let vault_id = shared.config().vault_id;
+    assert_eq!(shared.config().universe_id, Uuid::nil());
+    assert_eq!(store.require_active_vault().await.unwrap(), VaultKind::Own);
+    assert_eq!(
+        shared.require_active_vault().await.unwrap(),
+        VaultKind::Shared
+    );
+    assert!(matches!(
+        store.for_vault(Uuid::new_v4()).require_active_vault().await,
+        Err(store_pg::PgStoreError::VaultNotFound { .. })
+    ));
+
+    // Values round-trip in the shared vault and stay out of the universe's.
+    shared
+        .put_secret(PutSecretRecord {
+            secret_id: SecretId::new("authsec_shared"),
+            secret_kind: SECRET_KIND_STATIC_TOKEN.to_owned(),
+            value: SecretValue::new("shared-token"),
+            created_at_ms: 1,
+        })
+        .await
+        .expect("put shared secret");
+    assert_eq!(
+        shared
+            .read_secret(&SecretId::new("authsec_shared"))
+            .await
+            .expect("read shared secret")
+            .1
+            .expose(),
+        "shared-token"
+    );
+    assert!(matches!(
+        store.read_secret(&SecretId::new("authsec_shared")).await,
+        Err(CredentialRegistryError::SecretNotFound { .. })
+    ));
+    // The value is sealed under the vault's id: the same row moved to
+    // another vault no longer opens.
+    sqlx::query(
+        "INSERT INTO credentials_secrets (vault_id, secret_id, secret_kind, key_id, nonce, ciphertext, created_at_ms, updated_at_ms)
+         SELECT $1, secret_id, secret_kind, key_id, nonce, ciphertext, created_at_ms, updated_at_ms
+         FROM credentials_secrets WHERE vault_id = $2 AND secret_id = 'authsec_shared'",
+    )
+    .bind(universe_id)
+    .bind(vault_id)
+    .execute(pool)
+    .await
+    .expect("copy the sealed row");
+    assert!(matches!(
+        store.read_secret(&SecretId::new("authsec_shared")).await,
+        Err(CredentialRegistryError::Store { .. })
+    ));
+
+    // A brokered credential in a shared vault needs an audience; a
+    // retrievable one does not, nor does a brokered one in a universe's own
+    // vault.
+    let brokered = credentials::CredentialExposure::Brokered;
+    assert!(matches!(
+        shared.create_credential(token_credential("cred_open", brokered, None, None)).await,
+        Err(CredentialRegistryError::InvalidInput { message })
+            if message == SHARED_VAULT_BROKERED_AUDIENCE_REQUIRED
+    ));
+    store
+        .create_credential(token_credential("cred_open", brokered, None, None))
+        .await
+        .expect("an own vault takes a brokered credential without an audience");
+    shared
+        .create_credential(token_credential(
+            "cred_open",
+            credentials::CredentialExposure::Retrievable,
+            None,
+            None,
+        ))
+        .await
+        .expect("a retrievable credential needs no audience");
+    let audienced = shared
+        .create_credential(token_credential(
+            "cred_tracker",
+            brokered,
+            Some("https://tracker.example.com"),
+            Some(SecretId::new("authsec_shared")),
+        ))
+        .await
+        .expect("a brokered credential with an audience");
+    let update = |audience: Option<&str>| TokenCredentialUpdate {
+        access_token_secret: Some(SecretId::new("authsec_shared")),
+        display_name: None,
+        subject_hint: None,
+        scopes: Vec::new(),
+        audience: audience.map(str::to_owned),
+        metadata: serde_json::json!({}),
+        expires_at_ms: None,
+        updated_at_ms: 2,
+    };
+    assert!(matches!(
+        shared
+            .update_token_credential(
+                &audienced.credential_id,
+                Some(&SecretId::new("authsec_shared")),
+                update(None),
+            )
+            .await,
+        Err(CredentialRegistryError::InvalidInput { .. })
+    ));
+    shared
+        .update_token_credential(
+            &audienced.credential_id,
+            Some(&SecretId::new("authsec_shared")),
+            update(Some("https://tracker.example.com/v2")),
+        )
+        .await
+        .expect("change the audience")
+        .expect("expected value matched");
+
+    // A provider created without `bindable` takes its vault's default, and a
+    // replacement without one keeps the stored setting.
+    let own_provider = model_api_key_provider(&store, "model:own", None).await;
+    assert!(
+        store
+            .read_credential_provider(&own_provider)
+            .await
+            .unwrap()
+            .bindable
+    );
+    let shared_provider = model_api_key_provider(&shared, "model:openai", None).await;
+    let stored = shared
+        .read_credential_provider(&shared_provider)
+        .await
+        .unwrap();
+    assert!(!stored.bindable);
+    let mut allowed = ReplaceCredentialProviderRecord::from(stored.clone());
+    allowed.bindable = Some(true);
+    allowed.updated_at_ms = 5;
+    assert!(
+        shared
+            .replace_credential_provider(allowed, None)
+            .await
+            .unwrap()
+            .expect("replaced")
+            .bindable
+    );
+    let mut kept = ReplaceCredentialProviderRecord::from(stored);
+    kept.bindable = None;
+    kept.display_name = Some("OpenAI".to_owned());
+    kept.updated_at_ms = 6;
+    let kept = shared
+        .replace_credential_provider(kept, None)
+        .await
+        .unwrap()
+        .expect("replaced");
+    assert!(kept.bindable, "an unset bindable keeps the stored one");
+    assert_eq!(kept.display_name.as_deref(), Some("OpenAI"));
+    let explicit = model_api_key_provider(&shared, "model:bindable", Some(true)).await;
+    assert!(
+        shared
+            .read_credential_provider(&explicit)
+            .await
+            .unwrap()
+            .bindable
+    );
+
+    // A provider is found through the list: the shared one until the
+    // universe declares its own.
+    assert_eq!(
+        store_pg::find_provider_vault(pool, universe_id, "model:openai")
+            .await
+            .unwrap(),
+        None,
+        "a vault the universe does not have is not searched"
+    );
+    store_pg::put_universe_vaults(pool, universe_id, &[vault_id])
+        .await
+        .expect("attach");
+    assert_eq!(
+        store_pg::find_provider_vault(pool, universe_id, "model:openai")
+            .await
+            .unwrap(),
+        Some(vault_id)
+    );
+    model_api_key_provider(&store, "model:openai", None).await;
+    assert_eq!(
+        store_pg::find_provider_vault(pool, universe_id, "model:openai")
+            .await
+            .unwrap(),
+        Some(universe_id)
+    );
+    assert_eq!(
+        store
+            .list_credential_providers()
+            .await
+            .unwrap()
+            .iter()
+            .map(|provider| provider.provider_id.clone())
+            .collect::<Vec<_>>(),
+        vec![
+            CredentialProviderId::new("model:openai"),
+            CredentialProviderId::new("model:own"),
+        ],
+        "a store lists its own vault only"
+    );
+
+    store_pg::put_universe_vaults(pool, universe_id, &[])
+        .await
+        .expect("detach");
+    assert!(
+        store_pg::delete_vault(pool, vault_id)
+            .await
+            .expect("delete vault")
+    );
+
+    // A universe being deleted takes no more credentials into its vault.
+    store_pg::begin_universe_deletion(pool, universe_id, &api::Attribution::Local, 1)
+        .await
+        .expect("begin deletion");
+    assert!(matches!(
+        store.require_active_vault().await,
+        Err(store_pg::PgStoreError::UniverseDeleted { .. })
+    ));
+    assert!(matches!(
+        store
+            .create_credential(token_credential("cred_late", brokered, None, None))
+            .await,
+        Err(CredentialRegistryError::Store { .. })
+    ));
+    delete_fixture_universe(&store).await;
 }

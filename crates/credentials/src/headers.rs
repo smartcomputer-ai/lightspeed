@@ -18,32 +18,51 @@ use std::collections::BTreeMap;
 use reqwest::header::HeaderValue;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use uuid::Uuid;
 
 use api::is_credential_only_header;
 
 use crate::{
-    CredentialBrokerError, CredentialGrantId, CredentialGrantRecord, CredentialGrantStatus,
-    CredentialProviderKind, CredentialTokenBroker, TokenAudience, audience_covers,
+    CredentialBrokerError, CredentialId, CredentialProviderKind, CredentialRecord,
+    CredentialStatus, CredentialTokenBroker, TokenAudience, audience_covers,
 };
 
 /// Configured request headers of one owner, keyed by lowercased header name.
 pub type RequestHeaders = BTreeMap<String, RequestHeaderValue>;
 
 /// Value of one configured request header. A literal is configuration and is
-/// returned by reads; a credential names a universe credential grant whose token is
+/// returned by reads; a credential value names a stored credential whose token is
 /// resolved at each request and sent raw.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RequestHeaderValue {
-    Literal { value: String },
-    Credential { grant_id: CredentialGrantId },
+    Literal {
+        value: String,
+    },
+    Credential {
+        credential_id: CredentialId,
+        /// The vault holding the credential. An MCP server's header names it
+        /// once stored, because the server's universe may use credentials of
+        /// several vaults. A model endpoint's header leaves it out: its
+        /// credential is always in the vault that holds the provider.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vault_id: Option<Uuid>,
+    },
 }
 
 impl RequestHeaderValue {
-    pub fn grant_id(&self) -> Option<&CredentialGrantId> {
+    pub fn credential_id(&self) -> Option<&CredentialId> {
         match self {
             Self::Literal { .. } => None,
-            Self::Credential { grant_id } => Some(grant_id),
+            Self::Credential { credential_id, .. } => Some(credential_id),
+        }
+    }
+
+    /// The vault a credential header names, when it names one.
+    pub fn vault_id(&self) -> Option<Uuid> {
+        match self {
+            Self::Literal { .. } => None,
+            Self::Credential { vault_id, .. } => *vault_id,
         }
     }
 }
@@ -112,31 +131,31 @@ pub enum RequestHeaderError {
 /// Why a credential may not be named by a configured header.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum HeaderCredentialError {
-    #[error("credential {grant_id} for {owner} header {header:?} is not active: {status:?}")]
+    #[error("credential {credential_id} for {owner} header {header:?} is not active: {status:?}")]
     NotActive {
         owner: &'static str,
         header: String,
-        grant_id: CredentialGrantId,
-        status: CredentialGrantStatus,
+        credential_id: CredentialId,
+        status: CredentialStatus,
     },
 
     #[error(
-        "credential {grant_id} for {owner} header {header:?} must be a static token, not \
+        "credential {credential_id} for {owner} header {header:?} must be a static token, not \
          {provider_kind:?}"
     )]
     NotStaticToken {
         owner: &'static str,
         header: String,
-        grant_id: CredentialGrantId,
+        credential_id: CredentialId,
         provider_kind: CredentialProviderKind,
     },
 
-    #[error("credential {grant_id} for {owner} header {header:?} does not cover {target}")]
+    #[error("credential {credential_id} for {owner} header {header:?} does not cover {target}")]
     AudienceMismatch {
         owner: &'static str,
         target: &'static str,
         header: String,
-        grant_id: CredentialGrantId,
+        credential_id: CredentialId,
     },
 }
 
@@ -254,41 +273,41 @@ impl RequestHeaderPolicy {
 
     /// The rule a credential meets before a header may name it: an active
     /// static token whose audience, when it has one, covers `target_url`.
-    /// OAuth grants are refused: their access tokens would be sent raw to an
+    /// OAuth credentials are refused: their access tokens would be sent raw to an
     /// arbitrary endpoint, and refresh stays out of header resolution. A
-    /// grant's kind never changes, so only status and audience are checked
+    /// credential's kind never changes, so only status and audience are checked
     /// again when the header is resolved.
     pub fn check_credential(
         &self,
         header: &str,
         target_url: &str,
-        grant: &CredentialGrantRecord,
+        credential: &CredentialRecord,
     ) -> Result<(), HeaderCredentialError> {
         let owner = self.owner;
-        if grant.status != CredentialGrantStatus::Active {
+        if credential.status != CredentialStatus::Active {
             return Err(HeaderCredentialError::NotActive {
                 owner,
                 header: header.to_owned(),
-                grant_id: grant.grant_id.clone(),
-                status: grant.status,
+                credential_id: credential.credential_id.clone(),
+                status: credential.status,
             });
         }
-        if grant.provider_kind != CredentialProviderKind::StaticToken {
+        if credential.provider_kind != CredentialProviderKind::StaticToken {
             return Err(HeaderCredentialError::NotStaticToken {
                 owner,
                 header: header.to_owned(),
-                grant_id: grant.grant_id.clone(),
-                provider_kind: grant.provider_kind,
+                credential_id: credential.credential_id.clone(),
+                provider_kind: credential.provider_kind,
             });
         }
-        if let Some(audience) = &grant.audience
+        if let Some(audience) = &credential.audience
             && !audience_covers(audience, target_url)
         {
             return Err(HeaderCredentialError::AudienceMismatch {
                 owner,
                 target: self.target,
                 header: header.to_owned(),
-                grant_id: grant.grant_id.clone(),
+                credential_id: credential.credential_id.clone(),
             });
         }
         Ok(())
@@ -328,21 +347,21 @@ fn is_sendable_value(value: &str) -> bool {
 /// token, and none names the target URL: the text can reach a model.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum CredentialHeaderError {
-    #[error("credential {grant_id} no longer exists")]
-    NotFound { grant_id: CredentialGrantId },
+    #[error("credential {credential_id} no longer exists")]
+    NotFound { credential_id: CredentialId },
 
-    #[error("credential {grant_id} does not cover the URL the header is sent to")]
-    AudienceMismatch { grant_id: CredentialGrantId },
+    #[error("credential {credential_id} does not cover the URL the header is sent to")]
+    AudienceMismatch { credential_id: CredentialId },
 
     /// The credential was declared without its value, which is set later.
     #[error(
-        "credential {grant_id} has no value yet; set it under Credentials or with lightspeed credential replace"
+        "credential {credential_id} has no value yet; set it under Credentials or with lightspeed credential replace"
     )]
-    ValueNotSet { grant_id: CredentialGrantId },
+    ValueNotSet { credential_id: CredentialId },
 
-    #[error("credential {grant_id} cannot be used: {message}")]
+    #[error("credential {credential_id} cannot be used: {message}")]
     NotUsable {
-        grant_id: CredentialGrantId,
+        credential_id: CredentialId,
         message: String,
     },
 
@@ -353,34 +372,37 @@ pub enum CredentialHeaderError {
     Store { message: String },
 }
 
-/// The value of a header that names credential `grant_id`, for a request to
+/// The value of a header that names credential `credential_id`, for a request to
 /// `audience`. The broker checks the credential's status, expiry and audience
 /// now, so a revoked or rebound credential fails the request instead of
 /// sending a stale value. The value is marked sensitive.
 pub async fn resolve_credential_header(
     broker: &dyn CredentialTokenBroker,
-    grant_id: &CredentialGrantId,
+    credential_id: &CredentialId,
     audience: &TokenAudience,
 ) -> Result<HeaderValue, CredentialHeaderError> {
-    let token = broker
-        .bearer_token(grant_id, audience)
-        .await
-        .map_err(|error| match error {
-            CredentialBrokerError::GrantNotFound { grant_id } => {
-                CredentialHeaderError::NotFound { grant_id }
-            }
-            CredentialBrokerError::AudienceMismatch { grant_id, .. } => {
-                CredentialHeaderError::AudienceMismatch { grant_id }
-            }
-            CredentialBrokerError::ValueNotSet { grant_id } => {
-                CredentialHeaderError::ValueNotSet { grant_id }
-            }
-            CredentialBrokerError::Store { message } => CredentialHeaderError::Store { message },
-            other => CredentialHeaderError::NotUsable {
-                grant_id: grant_id.clone(),
-                message: other.to_string(),
-            },
-        })?;
+    let token =
+        broker
+            .bearer_token(credential_id, audience)
+            .await
+            .map_err(|error| match error {
+                CredentialBrokerError::CredentialNotFound { credential_id } => {
+                    CredentialHeaderError::NotFound { credential_id }
+                }
+                CredentialBrokerError::AudienceMismatch { credential_id, .. } => {
+                    CredentialHeaderError::AudienceMismatch { credential_id }
+                }
+                CredentialBrokerError::ValueNotSet { credential_id } => {
+                    CredentialHeaderError::ValueNotSet { credential_id }
+                }
+                CredentialBrokerError::Store { message } => {
+                    CredentialHeaderError::Store { message }
+                }
+                other => CredentialHeaderError::NotUsable {
+                    credential_id: credential_id.clone(),
+                    message: other.to_string(),
+                },
+            })?;
     credential_header_value(token.expose())
 }
 
@@ -406,9 +428,9 @@ mod tests {
 
     use super::*;
     use crate::{
-        CreateCredentialGrantRecord, CredentialGrantExposure, CredentialGrantStore,
-        InMemoryCredentialGrantStore, InMemoryGrantLocks, InMemorySecretStore, PutSecretRecord,
-        RegistryTokenBroker, SECRET_KIND_STATIC_TOKEN, SecretId, SecretStore, SecretValue,
+        CreateCredentialRecord, CredentialExposure, CredentialStore, InMemoryCredentialLocks,
+        InMemoryCredentialStore, InMemorySecretStore, PutSecretRecord, RegistryTokenBroker,
+        SECRET_KIND_STATIC_TOKEN, SecretId, SecretStore, SecretValue,
     };
 
     const POLICY: RequestHeaderPolicy = RequestHeaderPolicy {
@@ -424,9 +446,10 @@ mod tests {
         }
     }
 
-    fn credential(grant_id: &str) -> RequestHeaderValue {
+    fn credential(credential_id: &str) -> RequestHeaderValue {
         RequestHeaderValue::Credential {
-            grant_id: CredentialGrantId::new(grant_id),
+            credential_id: CredentialId::new(credential_id),
+            vault_id: None,
         }
     }
 
@@ -468,7 +491,7 @@ mod tests {
                 "{name}"
             );
         }
-        for value in [literal("v"), credential("authgrant_1")] {
+        for value in [literal("v"), credential("cred_1")] {
             let headers = RequestHeaders::from([("authorization".to_owned(), value)]);
             assert!(matches!(
                 POLICY.validate(&headers),
@@ -488,7 +511,7 @@ mod tests {
         let normalized = POLICY
             .normalize([
                 ("X-Tenant".to_owned(), literal("acme")),
-                ("x-token".to_owned(), credential("authgrant_1")),
+                ("x-token".to_owned(), credential("cred_1")),
             ])
             .expect("distinct names");
         assert_eq!(
@@ -519,13 +542,12 @@ mod tests {
                     name: (*name).to_owned(),
                 })
             );
-            let referenced =
-                RequestHeaders::from([((*name).to_owned(), credential("authgrant_1"))]);
+            let referenced = RequestHeaders::from([((*name).to_owned(), credential("cred_1"))]);
             assert_eq!(POLICY.validate(&referenced), Ok(()));
         }
         // Any other name takes either source.
         let other = RequestHeaders::from([
-            ("x-tenant-token".to_owned(), credential("authgrant_1")),
+            ("x-tenant-token".to_owned(), credential("cred_1")),
             ("x-tenant".to_owned(), literal("acme")),
         ]);
         assert_eq!(POLICY.validate(&other), Ok(()));
@@ -585,33 +607,55 @@ mod tests {
             serde_json::to_value(literal("acme")).unwrap(),
             serde_json::json!({ "type": "literal", "value": "acme" })
         );
-        let reference = credential("authgrant_1");
+        let reference = credential("cred_1");
         let json = serde_json::to_value(&reference).unwrap();
         assert_eq!(
             json,
-            serde_json::json!({ "type": "credential", "grant_id": "authgrant_1" })
+            serde_json::json!({ "type": "credential", "credential_id": "cred_1" })
         );
         assert_eq!(
             serde_json::from_value::<RequestHeaderValue>(json).unwrap(),
             reference
         );
         assert_eq!(
-            reference.grant_id(),
-            Some(&CredentialGrantId::new("authgrant_1"))
+            reference.credential_id(),
+            Some(&CredentialId::new("cred_1"))
         );
-        assert_eq!(literal("acme").grant_id(), None);
+        assert_eq!(reference.vault_id(), None);
+        assert_eq!(literal("acme").credential_id(), None);
+
+        // A stored MCP header names the vault of its credential.
+        let vault_id = Uuid::from_u128(7);
+        let in_vault = RequestHeaderValue::Credential {
+            credential_id: CredentialId::new("cred_1"),
+            vault_id: Some(vault_id),
+        };
+        let json = serde_json::to_value(&in_vault).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "type": "credential",
+                "credential_id": "cred_1",
+                "vault_id": vault_id.to_string(),
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<RequestHeaderValue>(json).unwrap(),
+            in_vault
+        );
+        assert_eq!(in_vault.vault_id(), Some(vault_id));
     }
 
-    fn grant_draft(
+    fn credential_draft(
         kind: CredentialProviderKind,
-        status: CredentialGrantStatus,
+        status: CredentialStatus,
         audience: Option<&str>,
-    ) -> CreateCredentialGrantRecord {
-        CreateCredentialGrantRecord {
-            grant_id: CredentialGrantId::new("authgrant_header"),
+    ) -> CreateCredentialRecord {
+        CreateCredentialRecord {
+            credential_id: CredentialId::new("cred_header"),
             provider_id: "static".to_owned(),
             provider_kind: kind,
-            exposure: CredentialGrantExposure::default(),
+            exposure: CredentialExposure::default(),
             created_by: Attribution::Local,
             display_name: None,
             subject_hint: None,
@@ -627,44 +671,45 @@ mod tests {
         }
     }
 
-    fn grant(
+    fn credential_record(
         kind: CredentialProviderKind,
-        status: CredentialGrantStatus,
+        status: CredentialStatus,
         audience: Option<&str>,
-    ) -> CredentialGrantRecord {
-        grant_draft(kind, status, audience).into_record()
+    ) -> CredentialRecord {
+        credential_draft(kind, status, audience).into_record()
     }
 
     #[test]
     fn a_header_names_only_an_active_static_token_that_covers_the_target() {
         let target = "https://router.example/v1";
-        let check =
-            |grant: &CredentialGrantRecord| POLICY.check_credential("x-api-key", target, grant);
+        let check = |credential: &CredentialRecord| {
+            POLICY.check_credential("x-api-key", target, credential)
+        };
 
         for audience in [None, Some("https://router.example"), Some(target)] {
-            let grant = grant(
+            let credential = credential_record(
                 CredentialProviderKind::StaticToken,
-                CredentialGrantStatus::Active,
+                CredentialStatus::Active,
                 audience,
             );
-            assert_eq!(check(&grant), Ok(()), "{audience:?}");
+            assert_eq!(check(&credential), Ok(()), "{audience:?}");
         }
 
         assert!(matches!(
-            check(&grant(
+            check(&credential_record(
                 CredentialProviderKind::StaticToken,
-                CredentialGrantStatus::Revoked,
+                CredentialStatus::Revoked,
                 None
             )),
             Err(HeaderCredentialError::NotActive {
-                status: CredentialGrantStatus::Revoked,
+                status: CredentialStatus::Revoked,
                 ..
             })
         ));
         assert!(matches!(
-            check(&grant(
+            check(&credential_record(
                 CredentialProviderKind::McpOAuth,
-                CredentialGrantStatus::Active,
+                CredentialStatus::Active,
                 None
             )),
             Err(HeaderCredentialError::NotStaticToken {
@@ -672,9 +717,9 @@ mod tests {
                 ..
             })
         ));
-        let elsewhere = check(&grant(
+        let elsewhere = check(&credential_record(
             CredentialProviderKind::StaticToken,
-            CredentialGrantStatus::Active,
+            CredentialStatus::Active,
             Some("https://other.example"),
         ))
         .expect_err("another audience");
@@ -710,9 +755,9 @@ mod tests {
     async fn broker_with_token(
         token: &str,
         audience: Option<&str>,
-    ) -> (RegistryTokenBroker, Arc<InMemoryCredentialGrantStore>) {
+    ) -> (RegistryTokenBroker, Arc<InMemoryCredentialStore>) {
         let secrets = Arc::new(InMemorySecretStore::new());
-        let grants = Arc::new(InMemoryCredentialGrantStore::new());
+        let credentials = Arc::new(InMemoryCredentialStore::new());
         secrets
             .put_secret(PutSecretRecord {
                 secret_id: SecretId::new("authsec_header"),
@@ -722,27 +767,30 @@ mod tests {
             })
             .await
             .expect("store token");
-        grants
-            .create_grant(grant_draft(
+        credentials
+            .create_credential(credential_draft(
                 CredentialProviderKind::StaticToken,
-                CredentialGrantStatus::Active,
+                CredentialStatus::Active,
                 audience,
             ))
             .await
-            .expect("create grant");
-        let broker =
-            RegistryTokenBroker::new(grants.clone(), secrets, Arc::new(InMemoryGrantLocks::new()));
-        (broker, grants)
+            .expect("create credential");
+        let broker = RegistryTokenBroker::new(
+            credentials.clone(),
+            secrets,
+            Arc::new(InMemoryCredentialLocks::new()),
+        );
+        (broker, credentials)
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn a_credential_header_resolves_to_its_current_token() {
-        let grant_id = CredentialGrantId::new("authgrant_header");
+        let credential_id = CredentialId::new("cred_header");
         let target = TokenAudience::ModelProvider("https://router.example/v1".to_owned());
 
         for audience in [None, Some("https://router.example")] {
-            let (broker, _grants) = broker_with_token("router-token", audience).await;
-            let value = resolve_credential_header(&broker, &grant_id, &target)
+            let (broker, _credentials) = broker_with_token("router-token", audience).await;
+            let value = resolve_credential_header(&broker, &credential_id, &target)
                 .await
                 .expect("resolve");
             assert!(value.is_sensitive());
@@ -752,42 +800,41 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn an_unusable_credential_fails_with_a_typed_error() {
-        let grant_id = CredentialGrantId::new("authgrant_header");
+        let credential_id = CredentialId::new("cred_header");
         let target = TokenAudience::McpResource("https://crm.example/mcp".to_owned());
 
-        let (broker, grants) = broker_with_token("router-token", None).await;
+        let (broker, credentials) = broker_with_token("router-token", None).await;
         assert_eq!(
-            resolve_credential_header(&broker, &CredentialGrantId::new("authgrant_gone"), &target)
-                .await,
+            resolve_credential_header(&broker, &CredentialId::new("cred_gone"), &target).await,
             Err(CredentialHeaderError::NotFound {
-                grant_id: CredentialGrantId::new("authgrant_gone"),
+                credential_id: CredentialId::new("cred_gone"),
             })
         );
-        grants
-            .update_grant_status(&grant_id, CredentialGrantStatus::Revoked, 2)
+        credentials
+            .update_credential_status(&credential_id, CredentialStatus::Revoked, 2)
             .await
             .expect("revoke");
         assert!(matches!(
-            resolve_credential_header(&broker, &grant_id, &target).await,
+            resolve_credential_header(&broker, &credential_id, &target).await,
             Err(CredentialHeaderError::NotUsable { .. })
         ));
 
-        let (broker, _grants) =
+        let (broker, _credentials) =
             broker_with_token("router-token", Some("https://other.example")).await;
-        let mismatch = resolve_credential_header(&broker, &grant_id, &target)
+        let mismatch = resolve_credential_header(&broker, &credential_id, &target)
             .await
             .expect_err("another audience");
         assert_eq!(
             mismatch,
             CredentialHeaderError::AudienceMismatch {
-                grant_id: grant_id.clone(),
+                credential_id: credential_id.clone(),
             }
         );
         // This text can reach a model: it names the credential, not the URL.
         assert!(!mismatch.to_string().contains("crm.example"));
 
-        let (broker, _grants) = broker_with_token("s3cr3t\nvalue", None).await;
-        let invalid = resolve_credential_header(&broker, &grant_id, &target)
+        let (broker, _credentials) = broker_with_token("s3cr3t\nvalue", None).await;
+        let invalid = resolve_credential_header(&broker, &credential_id, &target)
             .await
             .expect_err("a token that is not a header value");
         assert_eq!(invalid, CredentialHeaderError::InvalidValue);
@@ -797,9 +844,9 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_credential_without_a_value_may_be_named_but_says_so_when_used() {
         let target = "https://crm.example/mcp";
-        let mut draft = grant_draft(
+        let mut draft = credential_draft(
             CredentialProviderKind::StaticToken,
-            CredentialGrantStatus::Active,
+            CredentialStatus::Active,
             None,
         );
         draft.access_token_secret = None;
@@ -810,16 +857,19 @@ mod tests {
             Ok(())
         );
 
-        let grants = Arc::new(InMemoryCredentialGrantStore::new());
-        grants.create_grant(draft).await.expect("create grant");
+        let credentials = Arc::new(InMemoryCredentialStore::new());
+        credentials
+            .create_credential(draft)
+            .await
+            .expect("create credential");
         let broker = RegistryTokenBroker::new(
-            grants,
+            credentials,
             Arc::new(InMemorySecretStore::new()),
-            Arc::new(InMemoryGrantLocks::new()),
+            Arc::new(InMemoryCredentialLocks::new()),
         );
         let error = resolve_credential_header(
             &broker,
-            &CredentialGrantId::new("authgrant_header"),
+            &CredentialId::new("cred_header"),
             &TokenAudience::McpResource(target.to_owned()),
         )
         .await
@@ -827,12 +877,12 @@ mod tests {
         assert_eq!(
             error,
             CredentialHeaderError::ValueNotSet {
-                grant_id: CredentialGrantId::new("authgrant_header"),
+                credential_id: CredentialId::new("cred_header"),
             }
         );
         assert_eq!(
             error.to_string(),
-            "credential authgrant_header has no value yet; set it under Credentials or with lightspeed credential replace"
+            "credential cred_header has no value yet; set it under Credentials or with lightspeed credential replace"
         );
     }
 }

@@ -168,38 +168,38 @@ impl GatewayAgentApi {
         }
     }
 
-    async fn validate_retrievable_grant_id(
+    async fn validate_retrievable_credential_id(
         &self,
-        grant_id: &str,
-    ) -> Result<credentials::CredentialGrantRecord, AgentApiError> {
-        let grant_id = parse_credential_grant_id(grant_id.to_owned())?;
-        let grants: &dyn CredentialGrantStore = self.store().as_ref();
-        let record = grants
-            .read_grant(&grant_id)
+        credential_id: &str,
+    ) -> Result<credentials::CredentialRecord, AgentApiError> {
+        let credential_id = parse_credential_id(credential_id.to_owned())?;
+        let credentials: &dyn CredentialStore = self.store().as_ref();
+        let record = credentials
+            .read_credential(&credential_id)
             .await
             .map_err(map_credential_error)?;
-        if record.status != credentials::CredentialGrantStatus::Active {
+        if record.status != credentials::CredentialStatus::Active {
             return Err(AgentApiError::rejected(format!(
-                "credential grant {grant_id} is not active"
+                "credential {credential_id} is not active"
             )));
         }
-        require_retrievable_grant(&record)?;
+        require_retrievable_credential(&record)?;
         Ok(record)
     }
 
     /// A poll sends its leased credential to the poll URL, so the URL must
-    /// lie within the grant's audience. A grant bound to no audience would
+    /// lie within the credential's audience. A credential bound to no audience would
     /// follow any URL; attaching one is universe configuration, not bot use.
-    async fn validate_trigger_grants(
+    async fn validate_trigger_credentials(
         &self,
         document: &BotTriggerDocument,
     ) -> Result<(), AgentApiError> {
         match &document.spec {
             BotTriggerSpec::Webhook {
-                verification: WebhookVerification::HmacSha256 { grant_id, .. },
+                verification: WebhookVerification::HmacSha256 { credential_id, .. },
                 ..
             } => self
-                .validate_retrievable_grant_id(grant_id)
+                .validate_retrievable_credential_id(credential_id)
                 .await
                 .map(|_| ()),
             BotTriggerSpec::Poll {
@@ -211,12 +211,14 @@ impl GatewayAgentApi {
                     },
                 ..
             } => {
-                let grant = self.validate_retrievable_grant_id(&auth.grant_id).await?;
-                match &grant.audience {
+                let credential = self
+                    .validate_retrievable_credential_id(&auth.credential_id)
+                    .await?;
+                match &credential.audience {
                     Some(audience) if credentials::audience_covers(audience, url) => Ok(()),
                     Some(audience) => Err(AgentApiError::rejected(format!(
-                        "credential grant {} is bound to {audience}, which does not cover the poll URL",
-                        grant.grant_id
+                        "credential {} is bound to {audience}, which does not cover the poll URL",
+                        credential.credential_id
                     ))),
                     None => {
                         if self
@@ -238,7 +240,7 @@ impl GatewayAgentApi {
     }
 
     /// Create or replace a trigger: validation, one inbox per bot,
-    /// grant checks, secret minting, poll cursor reset,
+    /// credential checks, secret minting, poll cursor reset,
     /// then the row and its Schedule.
     pub(crate) async fn put_bot_trigger_record(
         &self,
@@ -288,7 +290,7 @@ impl GatewayAgentApi {
                 )));
             }
         }
-        self.validate_trigger_grants(&input.document).await?;
+        self.validate_trigger_credentials(&input.document).await?;
         let mut secrets = existing
             .as_ref()
             .map(|existing| existing.secrets.clone())

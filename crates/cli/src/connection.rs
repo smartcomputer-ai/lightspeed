@@ -38,6 +38,9 @@ pub enum ServerKind {
     Platform,
 }
 
+/// Who a Platform connection acts as, as connection discovery reports it.
+/// `kind` is `user`, `serviceUser` or `deploymentWorkload`; it stays a
+/// string so a newer Platform's kind is shown rather than refused.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlatformPrincipal {
@@ -45,6 +48,58 @@ pub struct PlatformPrincipal {
     pub id: String,
     pub name: String,
     pub platform_admin: bool,
+    /// The deployment permissions the principal holds. `None` where the
+    /// Platform predates the field; there only a Platform Admin holds any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_actions: Option<Vec<String>>,
+}
+
+/// A pipeline identity the Platform's federation file declares. It holds
+/// only the deployment permissions the file gives it, and no organization
+/// or universe access except in personal organizations, when it manages
+/// personal universes.
+pub const DEPLOYMENT_WORKLOAD: &str = "deploymentWorkload";
+
+/// The deployment permissions the CLI plans from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeploymentAction {
+    /// Shared vaults, their contents and their rules.
+    Vaults,
+    /// Universe templates and their rules.
+    Templates,
+    /// The universes of every personal organization, as its Admin.
+    PersonalUniverses,
+}
+
+impl DeploymentAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Vaults => "manageVaults",
+            Self::Templates => "manageTemplates",
+            Self::PersonalUniverses => "managePersonalUniverses",
+        }
+    }
+}
+
+impl std::fmt::Display for DeploymentAction {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl PlatformPrincipal {
+    pub fn is_deployment_workload(&self) -> bool {
+        self.kind == DEPLOYMENT_WORKLOAD
+    }
+
+    /// Whether the principal holds `action`. An older Platform reports no
+    /// list; there a Platform Admin holds every deployment permission.
+    pub fn holds(&self, action: DeploymentAction) -> bool {
+        match &self.deployment_actions {
+            Some(actions) => actions.iter().any(|held| held == action.as_str()),
+            None => self.platform_admin,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -118,6 +173,22 @@ impl ResolvedConnection {
     }
     pub fn selected_organization(&self) -> Option<&str> {
         self.organization_id.as_deref()
+    }
+
+    /// Whether this Platform connection holds the deployment permission.
+    /// A direct runtime connection has no principal and holds none.
+    pub fn holds(&self, action: DeploymentAction) -> bool {
+        self.principal
+            .as_ref()
+            .is_some_and(|principal| principal.holds(action))
+    }
+
+    /// Whether this connection acts as a deployment workload, which has no
+    /// organization or universe access outside personal organizations.
+    pub fn is_deployment_workload(&self) -> bool {
+        self.principal
+            .as_ref()
+            .is_some_and(PlatformPrincipal::is_deployment_workload)
     }
 
     /// Authentication is shared by runtime resources and native Platform operations.
@@ -211,9 +282,11 @@ impl ResolvedConnection {
         let scope = api::method_access(method)
             .context("unknown runtime method")?
             .scope();
+        // A vault method names its vault, as a deployment method names
+        // what it acts on: neither needs a selected universe.
         if matches!(
             scope,
-            api::MethodScope::Connection | api::MethodScope::Deployment
+            api::MethodScope::Connection | api::MethodScope::Deployment | api::MethodScope::Vault
         ) {
             return Ok(headers);
         }
@@ -545,8 +618,10 @@ pub async fn verify(mut connection: ResolvedConnection) -> Result<ResolvedConnec
     }
     // A deployment-wide suggestion cannot undo an explicit organization selection:
     // discovery does not identify the suggested universe's containing organization.
+    // A deployment workload reaches no universe, so it adopts none.
     if connection.universe.is_none()
         && (!connection.is_platform() || connection.organization_id.is_none())
+        && !connection.is_deployment_workload()
     {
         connection.universe = response.default_universe;
     }
@@ -944,6 +1019,13 @@ pub async fn handle(
                         "  Principal: {} ({}, {})",
                         principal.name, principal.kind, principal.id
                     );
+                    if let Some(actions) = principal
+                        .deployment_actions
+                        .as_ref()
+                        .filter(|actions| !actions.is_empty())
+                    {
+                        println!("  Deployment permissions: {}", actions.join(", "));
+                    }
                 }
                 if let Some(name) = &caller.token_name {
                     println!("  Runtime token: {name}");
@@ -1125,6 +1207,43 @@ pub async fn wait_for_startup<T, F: Future<Output = Result<T>>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn principal(value: serde_json::Value) -> PlatformPrincipal {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn deployment_permissions_come_from_discovery_and_fall_back_to_platform_admin() {
+        let workload = principal(serde_json::json!({
+            "kind": "deploymentWorkload", "id": "config-pipeline", "name": "config-pipeline",
+            "platformAdmin": false, "deploymentActions": ["manageTemplates"],
+        }));
+        assert!(workload.is_deployment_workload());
+        assert!(workload.holds(DeploymentAction::Templates));
+        assert!(!workload.holds(DeploymentAction::Vaults));
+
+        // A Platform that predates the list: a Platform Admin holds both.
+        for admin in [true, false] {
+            let person = principal(serde_json::json!({
+                "kind": "user", "id": "ada", "name": "Ada", "platformAdmin": admin,
+            }));
+            assert!(!person.is_deployment_workload());
+            assert_eq!(person.holds(DeploymentAction::Vaults), admin);
+            assert_eq!(person.holds(DeploymentAction::Templates), admin);
+        }
+
+        // The list, once reported, decides even for a Platform Admin.
+        let reported = principal(serde_json::json!({
+            "kind": "user", "id": "ada", "name": "Ada", "platformAdmin": true,
+            "deploymentActions": [],
+        }));
+        assert!(!reported.holds(DeploymentAction::Vaults));
+
+        // A direct runtime connection has no principal and holds nothing.
+        let runtime = ResolvedConnection::default();
+        assert!(!runtime.holds(DeploymentAction::Vaults));
+        assert!(!runtime.is_deployment_workload());
+    }
 
     #[test]
     fn token_mount_is_read_again_for_each_request_and_never_falls_back() {

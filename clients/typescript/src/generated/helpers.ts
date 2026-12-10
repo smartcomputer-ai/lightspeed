@@ -17,6 +17,7 @@ export const CLIENT_HELPERS = {
   getSessionConfigOptions: "session/config/options",
   putSessionConfig: "session/config/put",
   shareSession: "session/share",
+  unshareSession: "session/unshare",
   restartSession: "session/restart",
   closeSession: "session/close",
   deleteSession: "session/delete",
@@ -90,28 +91,22 @@ export const CLIENT_HELPERS = {
   readSnapshot: "vfs/snapshots/read",
   updateWorkspace: "vfs/workspaces/update",
   putMcpServer: "mcp/servers/put",
-  discoverMcpServerAuth: "mcp/servers/auth/discover",
   discoverMcpServerTools: "mcp/servers/tools/discover",
   deleteMcpServer: "mcp/servers/delete",
-  importCredentialGrant: "credentials/grants/import",
-  leaseCredentialGrant: "credentials/grants/lease",
-  readCredentialGrant: "credentials/grants/read",
-  listCredentialGrants: "credentials/grants/list",
-  putCredentialGrant: "credentials/grants/put",
-  revokeCredentialGrant: "credentials/grants/revoke",
-  createCredentialClient: "credentials/clients/create",
-  readCredentialClient: "credentials/clients/read",
-  listCredentialClients: "credentials/clients/list",
-  deleteCredentialClient: "credentials/clients/delete",
-  startCredentialFlow: "credentials/flows/start",
-  readCredentialFlow: "credentials/flows/read",
-  createCredentialProvider: "credentials/providers/create",
-  putCredentialProvider: "credentials/providers/put",
-  readCredentialProvider: "credentials/providers/read",
-  listCredentialProviders: "credentials/providers/list",
-  deleteCredentialProvider: "credentials/providers/delete",
-  listGithubInstallations: "credentials/github/installations/list",
-  grantGithubInstallation: "credentials/github/installations/grant",
+  listUniverseVaults: "vaults/list",
+  leaseCredential: "credentials/lease",
+  createCredential: "credentials/create",
+  listCredentials: "credentials/list",
+  readCredential: "credentials/read",
+  putCredential: "credentials/put",
+  revokeCredential: "credentials/revoke",
+  createProvider: "providers/create",
+  listProviders: "providers/list",
+  readProvider: "providers/read",
+  putProvider: "providers/put",
+  deleteProvider: "providers/delete",
+  listProviderInstallations: "providers/installations/list",
+  connectProviderInstallation: "providers/installations/connect",
   createBot: "bots/create",
   putBot: "bots/put",
   closeBot: "bots/close",
@@ -137,12 +132,19 @@ export const CLIENT_HELPERS = {
   putUniverseExpiry: "deployment/universes/expiry/put",
   putUniverseHandle: "deployment/universes/handle/put",
   deleteUniverse: "deployment/universes/delete",
+  putUniverseVaults: "deployment/universes/vaults/put",
+  createVault: "deployment/vaults/create",
+  listVaults: "deployment/vaults/list",
+  readVault: "deployment/vaults/read",
+  putVault: "deployment/vaults/put",
+  deleteVault: "deployment/vaults/delete",
   putEnvironmentProvider: "deployment/environment-providers/put",
   listEnvironmentProviders: "deployment/environment-providers/list",
   readEnvironmentProvider: "deployment/environment-providers/read",
   deleteEnvironmentProvider: "deployment/environment-providers/delete",
   putUniverseEnvironmentProviderBinding: "deployment/environment-providers/bindings/put",
   deleteUniverseEnvironmentProviderBinding: "deployment/environment-providers/bindings/delete",
+  readModelCatalog: "deployment/model-catalog/read",
   watch: "universe/watch",
   followSession: "session/events/follow",
   startRun: "session/runs/start",
@@ -251,10 +253,19 @@ export abstract class LightspeedHelpers {
   /**
    * Share a session with the universe
    *
-   * Moves an unshared root session to universe visibility, one way; its delegated children follow it. Refused on a bot's session, a delegated child, and a session already shared. Core applies it for any caller of the method; who may share is the caller's gate's decision.
+   * Moves an unshared root session to universe visibility; its delegated children follow it. session/unshare moves it back. Refused on a bot's session, a delegated child, and a session already shared. Core applies it for any caller of the method; who may share is the caller's gate's decision.
    */
   shareSession(sessionId: Api.SessionShareParams["sessionId"], options: Omit<Api.SessionShareParams, "sessionId"> & CallOptions = {}): Promise<Api.SessionShareResponse> {
     return this.invoke("session/share", { sessionId }, options);
+  }
+
+  /**
+   * Make a shared session unshared
+   *
+   * Moves a shared root session back to restricted visibility; its delegated children follow it. Open event streams are not cut off. Refused on a bot's session, a delegated child, and a session that is not shared. Core applies it for any caller of the method; who may unshare is the caller's gate's decision.
+   */
+  unshareSession(sessionId: Api.SessionUnshareParams["sessionId"], options: Omit<Api.SessionUnshareParams, "sessionId"> & CallOptions = {}): Promise<Api.SessionUnshareResponse> {
+    return this.invoke("session/unshare", { sessionId }, options);
   }
 
   /**
@@ -332,7 +343,7 @@ export abstract class LightspeedHelpers {
   /**
    * Compact session context
    *
-   * Performs one standalone compaction in any automatic mode, including Disabled, and waits for its outcome. Active work queues it until a safe turn boundary. A failed compaction leaves the context unchanged and fails the call with its reason. A wait that runs out fails with operationPending while it can still complete; session events report the outcome.
+   * Requests one standalone compaction in any automatic mode, including Disabled. Returns once it is accepted, running or queued until a safe turn boundary, not when it finishes. A refusal, such as one already pending, fails the call. Session events report the outcome; a failed one leaves the context unchanged. A wait that runs out fails with operationPending.
    */
   compactContext(sessionId: Api.ContextCompactParams["sessionId"], options: Omit<Api.ContextCompactParams, "sessionId"> & CallOptions = {}): Promise<Api.ContextCompactResponse> {
     return this.invoke("session/context/compact", { sessionId }, options);
@@ -422,7 +433,7 @@ export abstract class LightspeedHelpers {
   /**
    * Discover available models
    *
-   * Queries supported providers directly, with a brief process-local burst cache, and returns best-effort selectable routes. One provider failure does not discard successful results from others.
+   * Queries each provider directly, with a brief process-local cache, and merges the model facts of built-in data, the provider and the deployment's catalog files. Denied and disallowed models, and on agent APIs models without tool support, are never listed. Each provider names the vault it resolved from; one provider failure does not discard the others.
    */
   listModels(options: Api.ModelListParams & CallOptions = {}): Promise<Api.ModelListResponse> {
     return this.invoke("models/list", {  }, options);
@@ -431,7 +442,7 @@ export abstract class LightspeedHelpers {
   /**
    * Read universe model defaults
    *
-   * Returns the revision and independent agentRun and speechToText selections. Revision zero means no update has been made. Does not contact model providers.
+   * Returns the revision and the universe's agentRun and speechToText selections; an unset slot is null. Revision zero means no update has been made. Does not contact model providers.
    */
   readModelDefaults(options: Api.ModelDefaultsReadParams & CallOptions = {}): Promise<Api.ModelDefaultsResponse> {
     return this.invoke("models/defaults/read", {  }, options);
@@ -539,7 +550,7 @@ export abstract class LightspeedHelpers {
   /**
    * Read an MCP server record
    *
-   * Returns one catalog document with defaults, auth policy, non-secret grant binding, status, and revision; no credential value is exposed.
+   * Returns one catalog document with defaults, auth policy, non-secret credential binding, status, and revision; no credential value is exposed.
    */
   readMcpServer(serverId: Api.McpServerReadParams["serverId"], options: Omit<Api.McpServerReadParams, "serverId"> & CallOptions = {}): Promise<Api.McpServerReadResponse> {
     return this.invoke("mcp/servers/read", { serverId }, options);
@@ -620,7 +631,7 @@ export abstract class LightspeedHelpers {
   /**
    * Bind a credential into an environment
    *
-   * Maps an environment variable name to a retrievable credential grant or to a model API key provider's stored key. Commands in the environment receive the plain value, so a brokered grant and any other provider credential are refused. Requires configuring resources in the universe. The response exposes only the source handle, never secret material.
+   * Maps an environment variable name to a retrievable credential or to a bindable model API key provider's stored key, from one of the universe's vaults. Commands in the environment receive the plain value, so a brokered credential and any other provider credential are refused. The response names the source and its vault, never secret material.
    */
   bindEnvironmentCredential(environmentId: Api.EnvironmentCredentialBindParams["environmentId"], envName: Api.EnvironmentCredentialBindParams["envName"], options: Omit<Api.EnvironmentCredentialBindParams, "environmentId" | "envName"> & CallOptions): Promise<Api.EnvironmentCredentialBindResponse> {
     return this.invoke("environments/credentials/bind", { environmentId, envName }, options);
@@ -638,7 +649,7 @@ export abstract class LightspeedHelpers {
   /**
    * Unbind an environment credential
    *
-   * Removes one variable-to-credential mapping without deleting the underlying grant or provider credential.
+   * Removes one variable-to-credential mapping without deleting the credential or provider it names.
    */
   unbindEnvironmentCredential(environmentId: Api.EnvironmentCredentialUnbindParams["environmentId"], envName: Api.EnvironmentCredentialUnbindParams["envName"], options: Omit<Api.EnvironmentCredentialUnbindParams, "environmentId" | "envName"> & CallOptions = {}): Promise<Api.EnvironmentCredentialUnbindResponse> {
     return this.invoke("environments/credentials/unbind", { environmentId, envName }, options);
@@ -845,7 +856,7 @@ export abstract class LightspeedHelpers {
   /**
    * Set a universe model default
    *
-   * Sets or explicitly clears one purpose slot. With expectedRevision the write is refused if the defaults changed since. Existing sessions and admitted work keep their model. Validates the purpose and protocol without contacting provider discovery.
+   * Sets or explicitly clears one purpose slot; once cleared, a session naming no model is refused with modelDefaultUnset. With expectedRevision the write is refused if the defaults changed since. Existing sessions and admitted work keep their model. A model the deployment does not allow is refused with modelNotAllowed. Does not contact provider discovery.
    */
   putModelDefaults(options: Api.ModelDefaultsPutParams & CallOptions): Promise<Api.ModelDefaultsResponse> {
     return this.invoke("models/defaults/put", {  }, options);
@@ -908,19 +919,10 @@ export abstract class LightspeedHelpers {
   /**
    * Create or replace an MCP server record
    *
-   * Stores the complete catalog document with its optional credential grant. A new server is attributed to the caller. Use expectedRevision when replacing; token material is never accepted or returned, but serverUrl is stored and shown as written, so keep secrets out of it.
+   * Stores the complete catalog document with its optional credential from one of the universe's vaults. A new server is attributed to the caller. Use expectedRevision when replacing; token material is never accepted or returned, but serverUrl is stored and shown as written, so keep secrets out of it.
    */
   putMcpServer(options: Api.McpServerPutParams & CallOptions): Promise<Api.McpServerPutResponse> {
     return this.invoke("mcp/servers/put", {  }, options);
-  }
-
-  /**
-   * Discover MCP server authentication
-   *
-   * Looks for standards-based OAuth protected-resource metadata without creating a server, OAuth client, flow, or grant. An absent OAuth result is inconclusive and callers must allow manual auth selection.
-   */
-  discoverMcpServerAuth(options: Api.McpServerAuthDiscoverParams & CallOptions): Promise<Api.McpServerAuthDiscoverResponse> {
-    return this.invoke("mcp/servers/auth/discover", {  }, options);
   }
 
   /**
@@ -942,174 +944,129 @@ export abstract class LightspeedHelpers {
   }
 
   /**
-   * Import a token credential
+   * List the universe's vaults
    *
-   * Accepts a plaintext token, encrypts it immediately, and returns only grant metadata/token-presence flags. Brokered is the default; exposure is immutable, and only a retrievable credential can be leased to a service or bound into an environment.
+   * Returns the vaults the universe uses in lookup order, its own first and then its shared vaults, each with the non-secret metadata of its credentials and providers. A model provider is looked up in this order and the first record with its id is used whole. Values are never returned. Each vault's contents are managed through the vault methods.
    */
-  importCredentialGrant(options: Api.CredentialGrantImportParams & CallOptions): Promise<Api.CredentialGrantImportResponse> {
-    return this.invoke("credentials/grants/import", {  }, options);
+  listUniverseVaults(options: Api.UniverseVaultListParams & CallOptions = {}): Promise<Api.UniverseVaultListResponse> {
+    return this.invoke("vaults/list", {  }, options);
   }
 
   /**
-   * Lease a retrievable credential grant
+   * Lease a retrievable credential
    *
-   * Service callers only. Resolves the current access token through the broker, records the lease, and returns it once. Cache only in memory until expiry minus margin (or at most five minutes without expiry), re-lease after target 401/403, and never persist or place the token in workflow payloads.
+   * Service callers only. Resolves the current access token of a credential in the universe's own vault through the broker, records the lease, and returns it once. Cache only in memory until expiry minus margin (or at most five minutes without expiry), re-lease after target 401/403, and never persist or place the token in workflow payloads.
    */
-  leaseCredentialGrant(grantId: Api.CredentialGrantLeaseParams["grantId"], options: Omit<Api.CredentialGrantLeaseParams, "grantId"> & CallOptions = {}): Promise<Api.CredentialGrantLeaseResponse> {
-    return this.invoke("credentials/grants/lease", { grantId }, options);
+  leaseCredential(credentialId: Api.CredentialLeaseParams["credentialId"], options: Omit<Api.CredentialLeaseParams, "credentialId"> & CallOptions = {}): Promise<Api.CredentialLeaseResponse> {
+    return this.invoke("credentials/lease", { credentialId }, options);
   }
 
   /**
-   * Read credential grant metadata
+   * Create a credential
    *
-   * Returns creator attribution, provider binding, scopes, audience, expiry, status, and token-presence flags; access and refresh token values are never returned.
+   * Encrypts the secret on receipt and returns only metadata; an id in use is a conflict. With oauth, the secret is an access token the runtime refreshes through the given token endpoint. Brokered is the default and exposure is immutable; only a retrievable credential can be leased or bound. In a shared vault a brokered credential needs an audience.
    */
-  readCredentialGrant(grantId: Api.CredentialGrantReadParams["grantId"], options: Omit<Api.CredentialGrantReadParams, "grantId"> & CallOptions = {}): Promise<Api.CredentialGrantReadResponse> {
-    return this.invoke("credentials/grants/read", { grantId }, options);
+  createCredential(vault: Api.CredentialCreateParams["vault"], options: Omit<Api.CredentialCreateParams, "vault"> & CallOptions): Promise<Api.CredentialCreateResponse> {
+    return this.invoke("credentials/create", { vault }, options);
   }
 
   /**
-   * List credential grants
+   * List credentials
    *
-   * Lists non-secret grant metadata for the universe, optionally filtered by status.
+   * Lists non-secret metadata of the vault's credentials, optionally filtered by status.
    */
-  listCredentialGrants(options: Api.CredentialGrantListParams & CallOptions = {}): Promise<Api.CredentialGrantListResponse> {
-    return this.invoke("credentials/grants/list", {  }, options);
+  listCredentials(vault: Api.CredentialListParams["vault"], options: Omit<Api.CredentialListParams, "vault"> & CallOptions = {}): Promise<Api.CredentialListResponse> {
+    return this.invoke("credentials/list", { vault }, options);
+  }
+
+  /**
+   * Read credential metadata
+   *
+   * Returns creator attribution, provider binding, scopes, audience, expiry, status, and secret-presence flags; the secret and any refresh token are never returned.
+   */
+  readCredential(vault: Api.CredentialReadParams["vault"], credentialId: Api.CredentialReadParams["credentialId"], options: Omit<Api.CredentialReadParams, "vault" | "credentialId"> & CallOptions = {}): Promise<Api.CredentialReadResponse> {
+    return this.invoke("credentials/read", { vault, credentialId }, options);
   }
 
   /**
    * Declare a token credential
    *
-   * Makes the token credential of this id exist with these settings. A supplied token is encrypted and replaces a different stored one; without one the value is kept, or a missing credential is created without one and fails every use until it is set. Repeating it changes nothing. Conflict: another kind of grant, a revoked one, or changed exposure.
+   * Makes the token credential of this id exist with these settings. A supplied secret replaces a different stored one; without one the stored secret is kept, or a new credential has none and fails every use until set. In a shared vault a brokered credential needs an audience. Conflict: another kind of credential, a revoked one, or changed exposure.
    */
-  putCredentialGrant(grantId: Api.CredentialGrantPutParams["grantId"], options: Omit<Api.CredentialGrantPutParams, "grantId"> & CallOptions = {}): Promise<Api.CredentialGrantPutResponse> {
-    return this.invoke("credentials/grants/put", { grantId }, options);
+  putCredential(vault: Api.CredentialPutParams["vault"], credentialId: Api.CredentialPutParams["credentialId"], options: Omit<Api.CredentialPutParams, "vault" | "credentialId"> & CallOptions = {}): Promise<Api.CredentialPutResponse> {
+    return this.invoke("credentials/put", { vault, credentialId }, options);
   }
 
   /**
-   * Revoke a credential grant
+   * Revoke a credential
    *
-   * Marks the grant unusable by token consumers while retaining non-secret audit metadata.
+   * Marks the credential unusable by token consumers while retaining non-secret audit metadata. In a shared vault this applies to every universe that has the vault, from its next request.
    */
-  revokeCredentialGrant(grantId: Api.CredentialGrantRevokeParams["grantId"], options: Omit<Api.CredentialGrantRevokeParams, "grantId"> & CallOptions = {}): Promise<Api.CredentialGrantRevokeResponse> {
-    return this.invoke("credentials/grants/revoke", { grantId }, options);
-  }
-
-  /**
-   * Register an OAuth client
-   *
-   * Stores provider endpoints and client identity; an optional plaintext client secret is encrypted and represented thereafter only by hasClientSecret.
-   */
-  createCredentialClient(options: Api.CredentialClientCreateParams & CallOptions): Promise<Api.CredentialClientCreateResponse> {
-    return this.invoke("credentials/clients/create", {  }, options);
-  }
-
-  /**
-   * Read OAuth client metadata
-   *
-   * Returns endpoints, public client identity, defaults, and secret-presence state; the client secret is never returned.
-   */
-  readCredentialClient(clientId: Api.CredentialClientReadParams["clientId"], options: Omit<Api.CredentialClientReadParams, "clientId"> & CallOptions = {}): Promise<Api.CredentialClientReadResponse> {
-    return this.invoke("credentials/clients/read", { clientId }, options);
-  }
-
-  /**
-   * List OAuth clients
-   *
-   * Lists non-secret OAuth client registrations in the universe.
-   */
-  listCredentialClients(options: Api.CredentialClientListParams & CallOptions = {}): Promise<Api.CredentialClientListResponse> {
-    return this.invoke("credentials/clients/list", {  }, options);
-  }
-
-  /**
-   * Delete an OAuth client
-   *
-   * Deletes the client registration and its stored client secret; grants already created from it remain separate records.
-   */
-  deleteCredentialClient(clientId: Api.CredentialClientDeleteParams["clientId"], options: Omit<Api.CredentialClientDeleteParams, "clientId"> & CallOptions = {}): Promise<Api.CredentialClientDeleteResponse> {
-    return this.invoke("credentials/clients/delete", { clientId }, options);
-  }
-
-  /**
-   * Start an OAuth authorization flow
-   *
-   * Creates a short-lived PKCE flow carrying the immutable grant exposure choice and returns a browser authorization URL containing one-time state. Treat the URL as sensitive and poll credentials/flows/read for completion.
-   */
-  startCredentialFlow(clientId: Api.CredentialFlowStartParams["clientId"], options: Omit<Api.CredentialFlowStartParams, "clientId"> & CallOptions = {}): Promise<Api.CredentialFlowStartResponse> {
-    return this.invoke("credentials/flows/start", { clientId }, options);
-  }
-
-  /**
-   * Read OAuth flow status
-   *
-   * Polls a flow's pending/completed/failed/expired state and returns the resulting grant id when authorization succeeds; no token value is exposed.
-   */
-  readCredentialFlow(flowId: Api.CredentialFlowStatusParams["flowId"], options: Omit<Api.CredentialFlowStatusParams, "flowId"> & CallOptions = {}): Promise<Api.CredentialFlowStatusResponse> {
-    return this.invoke("credentials/flows/read", { flowId }, options);
+  revokeCredential(vault: Api.CredentialRevokeParams["vault"], credentialId: Api.CredentialRevokeParams["credentialId"], options: Omit<Api.CredentialRevokeParams, "vault" | "credentialId"> & CallOptions = {}): Promise<Api.CredentialRevokeResponse> {
+    return this.invoke("credentials/revoke", { vault, credentialId }, options);
   }
 
   /**
    * Register a credential provider
    *
-   * Creates a model or GitHub credential source. Plaintext API keys/private keys are encrypted on receipt and later represented only by configuration plus hasCredential.
+   * Creates a model provider or GitHub App under the given id or an allocated one; an id in use is a conflict. API keys and private keys are encrypted on receipt and later shown only as hasSecret. A shared vault refuses a model provider that authenticates with a sign-in credential, and a new provider there is not bindable unless set.
    */
-  createCredentialProvider(options: Api.CredentialProviderCreateParams & CallOptions): Promise<Api.CredentialProviderCreateResponse> {
-    return this.invoke("credentials/providers/create", {  }, options);
-  }
-
-  /**
-   * Declare a credential provider
-   *
-   * Makes the provider of this id exist with this configuration and, if given, this credential; one left out is kept, removed only by clearCredential. A missing provider is created, a model API key provider possibly without its key; one that differs is rewritten in place after the new settings validate, atomically. Repeating it changes nothing.
-   */
-  putCredentialProvider(providerId: Api.CredentialProviderPutParams["providerId"], options: Omit<Api.CredentialProviderPutParams, "providerId"> & CallOptions): Promise<Api.CredentialProviderPutResponse> {
-    return this.invoke("credentials/providers/put", { providerId }, options);
-  }
-
-  /**
-   * Read credential provider metadata
-   *
-   * Returns provider kind, non-secret configuration, credential-presence state, and status; stored credentials are never returned.
-   */
-  readCredentialProvider(providerId: Api.CredentialProviderReadParams["providerId"], options: Omit<Api.CredentialProviderReadParams, "providerId"> & CallOptions = {}): Promise<Api.CredentialProviderReadResponse> {
-    return this.invoke("credentials/providers/read", { providerId }, options);
+  createProvider(vault: Api.CredentialProviderCreateParams["vault"], options: Omit<Api.CredentialProviderCreateParams, "vault"> & CallOptions): Promise<Api.CredentialProviderCreateResponse> {
+    return this.invoke("providers/create", { vault }, options);
   }
 
   /**
    * List credential providers
    *
-   * Lists non-secret model/GitHub provider registrations for the universe.
+   * Lists non-secret model provider and GitHub App records of the vault.
    */
-  listCredentialProviders(options: Api.CredentialProviderListParams & CallOptions = {}): Promise<Api.CredentialProviderListResponse> {
-    return this.invoke("credentials/providers/list", {  }, options);
+  listProviders(vault: Api.CredentialProviderListParams["vault"], options: Omit<Api.CredentialProviderListParams, "vault"> & CallOptions = {}): Promise<Api.CredentialProviderListResponse> {
+    return this.invoke("providers/list", { vault }, options);
+  }
+
+  /**
+   * Read credential provider metadata
+   *
+   * Returns provider kind, non-secret configuration, secret-presence state, bindable setting and status; stored secrets are never returned.
+   */
+  readProvider(vault: Api.CredentialProviderReadParams["vault"], providerId: Api.CredentialProviderReadParams["providerId"], options: Omit<Api.CredentialProviderReadParams, "vault" | "providerId"> & CallOptions = {}): Promise<Api.CredentialProviderReadResponse> {
+    return this.invoke("providers/read", { vault, providerId }, options);
+  }
+
+  /**
+   * Declare a credential provider
+   *
+   * Makes the provider of this id exist with this configuration and, if given, this secret; one left out is kept, removed only by clearSecret. One that differs is rewritten in place after validation. Endpoint header credentials come from the same vault. A shared vault refuses a model provider that signs in, and a new provider there is not bindable unless set.
+   */
+  putProvider(vault: Api.CredentialProviderPutParams["vault"], providerId: Api.CredentialProviderPutParams["providerId"], options: Omit<Api.CredentialProviderPutParams, "vault" | "providerId"> & CallOptions): Promise<Api.CredentialProviderPutResponse> {
+    return this.invoke("providers/put", { vault, providerId }, options);
   }
 
   /**
    * Delete a credential provider
    *
-   * Deletes the provider registration and its directly stored credential; separately stored grants remain independent records.
+   * Deletes the provider record and its directly stored secret; separately stored credentials remain independent records. Universes that use the provider stop finding it from their next request.
    */
-  deleteCredentialProvider(providerId: Api.CredentialProviderDeleteParams["providerId"], options: Omit<Api.CredentialProviderDeleteParams, "providerId"> & CallOptions = {}): Promise<Api.CredentialProviderDeleteResponse> {
-    return this.invoke("credentials/providers/delete", { providerId }, options);
+  deleteProvider(vault: Api.CredentialProviderDeleteParams["vault"], providerId: Api.CredentialProviderDeleteParams["providerId"], options: Omit<Api.CredentialProviderDeleteParams, "vault" | "providerId"> & CallOptions = {}): Promise<Api.CredentialProviderDeleteResponse> {
+    return this.invoke("providers/delete", { vault, providerId }, options);
   }
 
   /**
    * List GitHub App installations
    *
-   * Uses the registered GitHub App provider credential to query accessible installations and returns account/permission metadata without tokens.
+   * Uses the private key of a GitHub App registered in the vault to query the installations it can reach and returns their account and permission metadata without tokens.
    */
-  listGithubInstallations(providerId: Api.CredentialGitHubInstallationListParams["providerId"], options: Omit<Api.CredentialGitHubInstallationListParams, "providerId"> & CallOptions = {}): Promise<Api.CredentialGitHubInstallationListResponse> {
-    return this.invoke("credentials/github/installations/list", { providerId }, options);
+  listProviderInstallations(vault: Api.ProviderInstallationListParams["vault"], providerId: Api.ProviderInstallationListParams["providerId"], options: Omit<Api.ProviderInstallationListParams, "vault" | "providerId"> & CallOptions = {}): Promise<Api.ProviderInstallationListResponse> {
+    return this.invoke("providers/installations/list", { vault, providerId }, options);
   }
 
   /**
-   * Grant access to a GitHub App installation
+   * Connect a GitHub App installation
    *
-   * Creates or refreshes a universe credential grant for one accessible installation. This method never returns a token: the broker mints short-lived installation tokens when the grant is used. Brokered is the default; only a grant created retrievable can be bound into an environment or leased to a service.
+   * Creates or refreshes a vault credential for one installation of a GitHub App in the vault: the one named by id or account, else its only one. No token is returned; the broker mints short-lived ones on use. Only a retrievable credential can be bound or leased. In a shared vault every universe that has the vault gets tokens with the installation's full reach.
    */
-  grantGithubInstallation(providerId: Api.CredentialGitHubInstallationGrantParams["providerId"], options: Omit<Api.CredentialGitHubInstallationGrantParams, "providerId"> & CallOptions): Promise<Api.CredentialGitHubInstallationGrantResponse> {
-    return this.invoke("credentials/github/installations/grant", { providerId }, options);
+  connectProviderInstallation(vault: Api.ProviderInstallationConnectParams["vault"], providerId: Api.ProviderInstallationConnectParams["providerId"], options: Omit<Api.ProviderInstallationConnectParams, "vault" | "providerId"> & CallOptions = {}): Promise<Api.ProviderInstallationConnectResponse> {
+    return this.invoke("providers/installations/connect", { vault, providerId }, options);
   }
 
   /**
@@ -1169,7 +1126,7 @@ export abstract class LightspeedHelpers {
   /**
    * Create or replace a trigger
    *
-   * Validates the trigger document (CEL parses, grants exist, one inbox per bot), reconciles its Temporal Schedule, and stores it. A poll spec edit resets the cursor; a webhook keeps its URL token. Returns a webhook's ingest path beside the view.
+   * Validates the trigger document (CEL parses, credentials exist, one inbox per bot), reconciles its Temporal Schedule, and stores it. A poll spec edit resets the cursor; a webhook keeps its URL token. Returns a webhook's ingest path beside the view.
    */
   putBotTrigger(botId: Api.BotTriggerPutParams["botId"], options: Omit<Api.BotTriggerPutParams, "botId"> & CallOptions): Promise<Api.BotTriggerPutResponse> {
     return this.invoke("bots/triggers/put", { botId }, options);
@@ -1277,7 +1234,7 @@ export abstract class LightspeedHelpers {
   /**
    * Create a universe
    *
-   * Creates a universe for an explicit UUID with optional handle, metadata, protection and future expiry. Protection and expiry are mutually exclusive. Idempotent: existing universes retain all settings. A claimed handle or deleting/deleted UUID returns conflict.
+   * Creates a universe for an explicit UUID with optional handle, metadata, protection, future expiry and shared vaults. Protection and expiry are mutually exclusive. Idempotent: existing universes retain all settings. A claimed handle or deleting/deleted UUID returns conflict.
    */
   createUniverse(universeId: Api.DeploymentUniverseCreateParams["universeId"], options: Omit<Api.DeploymentUniverseCreateParams, "universeId"> & CallOptions = {}): Promise<Api.DeploymentUniverseCreateResponse> {
     return this.invoke("deployment/universes/create", { universeId }, options);
@@ -1338,6 +1295,60 @@ export abstract class LightspeedHelpers {
   }
 
   /**
+   * Set a universe's shared vaults
+   *
+   * Replaces the shared vaults a universe uses, by UUID or handle, in lookup order after its own vault, which is never listed. At most seven. Refused when it would remove a vault that one of the universe's MCP servers or environment bindings still refers to; the error names them. Applies from the next request. Returns the universe's list as vaults/list does.
+   */
+  putUniverseVaults(universe: Api.DeploymentUniverseVaultsPutParams["universe"], options: Omit<Api.DeploymentUniverseVaultsPutParams, "universe"> & CallOptions = {}): Promise<Api.UniverseVaultListResponse> {
+    return this.invoke("deployment/universes/vaults/put", { universe }, options);
+  }
+
+  /**
+   * Create a shared vault
+   *
+   * Creates a vault of credentials and model providers that universes can be given, under a deployment-unique handle, with optional UUID, display name and metadata. Idempotent by handle: an existing vault with the handle is returned unchanged with created false. A UUID that belongs to a universe or another vault returns conflict.
+   */
+  createVault(options: Api.DeploymentVaultCreateParams & CallOptions): Promise<Api.DeploymentVaultCreateResponse> {
+    return this.invoke("deployment/vaults/create", {  }, options);
+  }
+
+  /**
+   * List shared vaults
+   *
+   * Returns every shared vault ordered by handle, with how many universes have it. The metadata filter requires every supplied key/value pair. A universe's own vault is not listed.
+   */
+  listVaults(options: Api.DeploymentVaultListParams & CallOptions = {}): Promise<Api.DeploymentVaultListResponse> {
+    return this.invoke("deployment/vaults/list", {  }, options);
+  }
+
+  /**
+   * Read a shared vault
+   *
+   * Returns one shared vault, addressed by UUID or handle, with how many universes have it. A universe's own vault is not addressed here; the vault methods reach it by the universe's id.
+   */
+  readVault(vault: Api.DeploymentVaultReadParams["vault"], options: Omit<Api.DeploymentVaultReadParams, "vault"> & CallOptions = {}): Promise<Api.DeploymentVaultReadResponse> {
+    return this.invoke("deployment/vaults/read", { vault }, options);
+  }
+
+  /**
+   * Update a shared vault
+   *
+   * Updates the supplied handle, displayName and metadata. Omitted fields keep their values; metadata replaces the complete map. A new handle releases the previous one, so requests using it stop reaching the vault. Claiming another vault's handle returns conflict.
+   */
+  putVault(vault: Api.DeploymentVaultPutParams["vault"], options: Omit<Api.DeploymentVaultPutParams, "vault"> & CallOptions = {}): Promise<Api.DeploymentVaultReadResponse> {
+    return this.invoke("deployment/vaults/put", { vault }, options);
+  }
+
+  /**
+   * Delete a shared vault
+   *
+   * Deletes a shared vault with every provider and credential it holds. Refused while any universe has the vault; remove it from their vault lists first.
+   */
+  deleteVault(vault: Api.DeploymentVaultDeleteParams["vault"], options: Omit<Api.DeploymentVaultDeleteParams, "vault"> & CallOptions = {}): Promise<Api.DeploymentVaultDeleteResponse> {
+    return this.invoke("deployment/vaults/delete", { vault }, options);
+  }
+
+  /**
    * Put an environment provider
    *
    * Sets the controller endpoint, optional data route base and optional write-only bearer credential (kept when omitted, removed by clearCredential). Availability defaults to all universes on creation and is preserved when omitted on update. The controller is probed: a definitive refusal is invalidRequest, unreachable is accepted.
@@ -1389,5 +1400,14 @@ export abstract class LightspeedHelpers {
    */
   deleteUniverseEnvironmentProviderBinding(universe: Api.DeploymentProviderBindingDeleteParams["universe"], providerId: Api.DeploymentProviderBindingDeleteParams["providerId"], options: Omit<Api.DeploymentProviderBindingDeleteParams, "universe" | "providerId"> & CallOptions = {}): Promise<Api.DeploymentProviderBindingDeleteResponse> {
     return this.invoke("deployment/environment-providers/bindings/delete", { universe, providerId }, options);
+  }
+
+  /**
+   * Read the model catalog
+   *
+   * Returns the built-in model catalog merged with the deployment's catalog files: the files in the order they apply, default models, provider allow and deny lists, and every entry with the file that set each field. Reads the files only and never contacts a provider, so it shows no listed models or reported facts.
+   */
+  readModelCatalog(options: Api.DeploymentModelCatalogReadParams & CallOptions = {}): Promise<Api.DeploymentModelCatalogReadResponse> {
+    return this.invoke("deployment/model-catalog/read", {  }, options);
   }
 }

@@ -381,9 +381,19 @@ class AsyncLightspeedClient(GeneratedClient):
                 raise ValueError(f"Invalid path parameter {match.group(1)}")
             return quote(value, safe="")
         path = re.sub(r"\{([^}]+)\}", segment, spec["path"])
-        if spec["method"] == "GET" and body:
-            raise ValueError("Unexpected query parameters")
         url = str(self._endpoint).rstrip("/") + path.removeprefix("/api/v1")
+        # A read takes its other parameters, such as a filter, in the query string.
+        if spec["method"] == "GET":
+            query: list[tuple[str, str]] = []
+            for name, value in body.items():
+                if value is None:
+                    continue
+                if not isinstance(value, (str, int, float)):
+                    raise ValueError(f"Invalid query parameter {name}")
+                query.append((name, str(value).lower() if isinstance(value, bool) else str(value)))
+            body = {}
+            if query:
+                url += "?" + urlencode(query)
         try:
             request = self._http_client.build_request(spec["method"], url, headers=await self._request_headers(headers), json=body if body else None)
             response = await self._send(request)

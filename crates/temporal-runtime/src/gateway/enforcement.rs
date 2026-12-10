@@ -26,6 +26,7 @@ mod tests {
         api::method_manifest()
             .into_iter()
             .chain(api::deployment_method_manifest())
+            .chain(api::vault_method_manifest())
             .filter(|spec| {
                 api::method_access(spec.method)
                     .expect("manifest operation has access metadata")
@@ -58,6 +59,7 @@ mod tests {
                 format!("authorize_method({constant},"),
                 format!("authorize_method({constant})"),
                 format!("authorize_method(api::{constant},"),
+                format!("authorize_vault_method({constant},"),
                 format!("authorize_view({constant},"),
                 format!("authorize_client_change({constant},"),
                 format!("admitted({constant},"),

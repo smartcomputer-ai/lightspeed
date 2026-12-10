@@ -783,7 +783,9 @@ function Wizard({
                       workspaces={options.workspaces}
                       workspacesLoading={options.workspacesLoading}
                       models={options.models}
+                      apiKinds={options.apiKinds}
                       defaultModelLabel={options.defaultModelLabel}
+                      defaultModel={options.defaultModel}
                       profiles={options.profiles}
                       environments={options.environments}
                       mcpToolDiscovery={options.mcpToolDiscovery}

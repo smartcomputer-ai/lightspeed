@@ -5,7 +5,7 @@ from lightspeed import types as Api
 from lightspeed import AsyncLightspeedClient, ClientConnectionResponse
 from lightspeed import platform_types as Platform
 from lightspeed.types import (
-    CredentialGrantPutResponse,
+    CredentialPutResponse,
     McpServerPutResponse,
     RunReadResponse,
     SessionEventKindViewRunFailed,
@@ -28,15 +28,15 @@ async def configure_mcp_server(client: AsyncLightspeedClient) -> None:
                 "defaultServerLabel": "Example",
                 "headers": {
                     "X-Workspace": {"type": "literal", "value": "demo"},
-                    "Authorization": {"type": "credential", "grantId": "grant"},
+                    "Authorization": {"type": "credential", "credentialId": "credential"},
                 },
             },
         }),
         McpServerPutResponse,
     )
     assert_type(
-        await client.call("credentials/grants/put", {"grantId": "grant", "token": "fixture-token"}),
-        CredentialGrantPutResponse,
+        await client.call("credentials/put", {"vault": "vault", "credentialId": "credential", "secret": "fixture-token"}),
+        CredentialPutResponse,
     )
 
 
@@ -80,10 +80,11 @@ async def complete_named_helper_types(
     assert_type(await client.put_universe_expiry("uuid", expires_at_ms=None), Api.DeploymentUniverseReadResponse)
     assert_type(await client.put_environment_provider("provider", controller_endpoint="https://controller.example"), Api.DeploymentEnvironmentProviderPutResponse)
     assert_type(await client.list_environment_registration_keys(), Api.EnvironmentRegistrationKeyListResponse)
-    assert_type(await client.put_credential_grant("grant", token="token", expires_at_ms=None), Api.CredentialGrantPutResponse)
-    assert_type(await client.put_credential_provider("provider", config=provider), Api.CredentialProviderPutResponse)
+    assert_type(await client.put_credential("vault", "credential", secret="token", expires_at_ms=None), Api.CredentialPutResponse)
+    assert_type(await client.put_provider("vault", "provider", config=provider), Api.CredentialProviderPutResponse)
     assert_type(await client.create_bot(bot=bot), Api.BotCreateResponse)
     assert_type(await client.read_bot_event("bot", seq=4), Api.BotEventReadResponse)
+    assert_type(await client.list_universe_vaults(), Api.UniverseVaultListResponse)
     assert_type(await client.start_run("session", source, notify_on_terminal={"token": "terminal"}), Api.RunStartResponse)
     assert_type(await client.read_events("session", direction="backward", before={"seq": 5}), Api.SessionEventsReadResponse)
     assert_type(await client.upload_blob("sha256:blob", stream, content_length=3), Api.BlobPutResult)

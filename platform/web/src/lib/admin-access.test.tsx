@@ -42,8 +42,8 @@ function Listed() {
   if (access.isLoading) return null;
   return <p>{access.selected?.id ?? "none"}: {access.manageable.map(organization => organization.id).join(",")}</p>;
 }
-async function show(path: string) {
-  await act(async () => root.render(<QueryClientProvider client={client}><PermissionIdentityProvider userId="admin" platformAdmin>
+async function show(path: string, platformAdmin = true) {
+  await act(async () => root.render(<QueryClientProvider client={client}><PermissionIdentityProvider userId="admin" platformAdmin={platformAdmin}>
     <MemoryRouter initialEntries={[path]}><Routes>
       <Route path="/admin/organizations/:organizationId/*" element={<Listed />} />
       <Route path="*" element={<Listed />} />
@@ -51,19 +51,24 @@ async function show(path: string) {
   </PermissionIdentityProvider></QueryClientProvider>));
 }
 
-it("lists only a Platform Admin's own organizations in the switcher", async () => {
+it("lists every team organization and only their own personal one in a Platform Admin's switcher", async () => {
   await show("/admin");
-  await waitForUi(() => expect(container.textContent).toBe("none: team,mine"));
+  await waitForUi(() => expect(container.textContent).toBe("none: team,elsewhere,mine"));
+});
+
+it("lists only the team organizations a non-admin belongs to", async () => {
+  await show("/admin", false);
+  await waitForUi(() => expect(container.textContent).toBe("none: team"));
 });
 
 it("keeps an inherited team organization selected and listed while it is on screen", async () => {
-  await show("/admin/organizations/elsewhere/universes");
-  await waitForUi(() => expect(container.textContent).toBe("elsewhere: team,elsewhere,mine"));
+  await show("/admin/organizations/elsewhere/universes", false);
+  await waitForUi(() => expect(container.textContent).toBe("elsewhere: team,elsewhere"));
 });
 
 it("opens another user's personal organization without adding it to the switcher", async () => {
   await show("/admin/organizations/someone/universes");
-  await waitForUi(() => expect(container.textContent).toBe("someone: team,mine"));
+  await waitForUi(() => expect(container.textContent).toBe("someone: team,elsewhere,mine"));
 });
 
 it("leaves universes reached only through platform administration out of navigation", () => {

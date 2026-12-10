@@ -42,19 +42,24 @@ export function ModelPicker({ choice, stored, runActive, canSaveDefault, onChang
       setSaving(false);
     }
   };
-  const summary = `${choice.modelLabel}, ${effortLabel(choice.reasoningEffort).toLowerCase()} effort`;
+  // Nothing chosen and nothing in the session: the model's catalog default
+  // applies when it has one, else the provider's.
+  const modelEffort = choice.modelDefaults.reasoningEffort ?? undefined;
+  const defaultEffortLabel = modelEffort ? `Model default · ${effortLabel(modelEffort)}` : "Provider default";
+  const shownEffort = choice.reasoningEffort ?? modelEffort;
+  const summary = `${choice.modelLabel}, ${effortLabel(shownEffort).toLowerCase()} effort`;
 
   return (
     <ComposerModelMenu open={open} onOpenChange={setOpen} label={choice.modelLabel}
       ariaLabel={`Model: ${summary}${overridden ? " (differs from the session)" : ""}. Change model or effort`}
-      effortLabel={effortShortLabel(choice.reasoningEffort)} overridden={overridden}
+      effortLabel={effortShortLabel(shownEffort)} overridden={overridden}
       searchPlaceholder={`Search ${choice.route.providerId} models`} onCustomModel={(model) => pick({ model })}
-      models={choice.models.map(({ model, displayName }) => ({
-        value: model, label: displayName, selected: model === choice.model, sessionDefault: model === choice.session.model,
+      models={choice.models.map(({ model, displayName, description }) => ({
+        value: model, label: displayName, description, selected: model === choice.model, sessionDefault: model === choice.session.model,
         onSelect: () => pick({ model }),
       }))}
       efforts={effortOptions.map((effort) => ({
-        value: effort ?? "", label: effort ? effortLabel(effort) : "Provider default",
+        value: effort ?? "", label: effort ? effortLabel(effort) : defaultEffortLabel,
         selected: effort === choice.reasoningEffort, sessionDefault: Boolean(effort && effort === choice.session.reasoningEffort),
         onSelect: () => pick({ reasoningEffort: effort }),
       }))}

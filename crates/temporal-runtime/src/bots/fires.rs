@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use api::AgentApiService as _;
 use api::{
     AgentApiError, AgentApiErrorKind, BotEventDocument, BotTriggerDisabledReason, BotTriggerId,
-    BotTriggerKind, BotTriggerSpec, CredentialGrantLeaseParams, EnvironmentJobCancelParams,
+    BotTriggerKind, BotTriggerSpec, CredentialLeaseParams, EnvironmentJobCancelParams,
     EnvironmentJobCreateParams, EnvironmentJobReadParams, PollCursorSpec, PollCursorState,
     PollHttpAuth, PollHttpMethod, PollSource, ProfileId, ProfileReadParams,
     SessionJobCancelScopeView, SessionJobHandleInput, SessionJobOutputStreamView,
@@ -582,8 +582,8 @@ async fn lease_poll_credential(
     api: &GatewayAgentApi,
     auth: &PollHttpAuth,
 ) -> Result<String, PollFetchError> {
-    api.lease_bot_poll_grant(CredentialGrantLeaseParams {
-        grant_id: auth.grant_id.clone(),
+    api.lease_bot_poll_credential(CredentialLeaseParams {
+        credential_id: auth.credential_id.clone(),
         audience: auth.audience.clone(),
     })
     .await
@@ -591,7 +591,7 @@ async fn lease_poll_credential(
     .map_err(|error| {
         PollFetchError::Failed(format!(
             "lease credential {}: {}",
-            auth.grant_id, error.message
+            auth.credential_id, error.message
         ))
     })
 }
@@ -1069,7 +1069,7 @@ mod tests {
     #[test]
     fn credential_headers_default_to_a_bearer_authorization() {
         let auth = |header: Option<&str>, scheme: Option<&str>| PollHttpAuth {
-            grant_id: "grant_1".to_owned(),
+            credential_id: "cred_1".to_owned(),
             header: header.map(str::to_owned),
             scheme: scheme.map(str::to_owned),
             audience: None,

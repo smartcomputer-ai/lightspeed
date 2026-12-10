@@ -369,6 +369,166 @@
       "path": "/api/v1/platform/universes/{universe}/access-policy",
       "params": "PlatformUniversesAccessPolicyPutParams",
       "result": "PlatformUniversesAccessPolicyPutResult"
+    },
+    {
+      "operationId": "platform/vaults/rules/list",
+      "helper": {
+        "name": "listVaultRules"
+      },
+      "method": "GET",
+      "path": "/api/v1/platform/vault-rules",
+      "params": "PlatformVaultsRulesListParams",
+      "result": "PlatformVaultsRulesListResult"
+    },
+    {
+      "operationId": "platform/vaults/rules/read",
+      "helper": {
+        "name": "readVaultRules"
+      },
+      "method": "GET",
+      "path": "/api/v1/platform/vaults/{vault}/rules",
+      "params": "PlatformVaultsRulesReadParams",
+      "result": "PlatformVaultsRulesReadResult"
+    },
+    {
+      "operationId": "platform/vaults/rules/put",
+      "helper": {
+        "name": "putVaultRules"
+      },
+      "method": "PUT",
+      "path": "/api/v1/platform/vaults/{vault}/rules",
+      "params": "PlatformVaultsRulesPutParams",
+      "result": "PlatformVaultsRulesPutResult"
+    },
+    {
+      "operationId": "platform/universes/vaults/read",
+      "helper": {
+        "name": "readUniverseVaultChoices"
+      },
+      "method": "GET",
+      "path": "/api/v1/platform/universes/{universe}/vaults",
+      "params": "PlatformUniversesVaultsReadParams",
+      "result": "PlatformUniversesVaultsReadResult"
+    },
+    {
+      "operationId": "platform/universes/vaults/put",
+      "helper": {
+        "name": "putUniverseVaultChoices"
+      },
+      "method": "PUT",
+      "path": "/api/v1/platform/universes/{universe}/vaults",
+      "params": "PlatformUniversesVaultsPutParams",
+      "result": "PlatformUniversesVaultsPutResult"
+    },
+    {
+      "operationId": "platform/templates/list",
+      "helper": {
+        "name": "listTemplates"
+      },
+      "method": "GET",
+      "path": "/api/v1/platform/templates",
+      "params": "PlatformTemplatesListParams",
+      "result": "PlatformTemplatesListResult"
+    },
+    {
+      "operationId": "platform/templates/read",
+      "helper": {
+        "name": "readTemplate"
+      },
+      "method": "GET",
+      "path": "/api/v1/platform/templates/{template}",
+      "params": "PlatformTemplatesReadParams",
+      "result": "PlatformTemplatesReadResult"
+    },
+    {
+      "operationId": "platform/templates/put",
+      "helper": {
+        "name": "putTemplate"
+      },
+      "method": "PUT",
+      "path": "/api/v1/platform/templates/{template}",
+      "params": "PlatformTemplatesPutParams",
+      "result": "PlatformTemplatesPutResult"
+    },
+    {
+      "operationId": "platform/templates/delete",
+      "helper": {
+        "name": "deleteTemplate"
+      },
+      "method": "DELETE",
+      "path": "/api/v1/platform/templates/{template}",
+      "params": "PlatformTemplatesDeleteParams",
+      "result": "PlatformTemplatesDeleteResult"
+    },
+    {
+      "operationId": "platform/templates/apply",
+      "helper": {
+        "name": "applyTemplate"
+      },
+      "method": "POST",
+      "path": "/api/v1/platform/templates/{template}/apply",
+      "params": "PlatformTemplatesApplyParams",
+      "result": "PlatformTemplatesApplyResult"
+    },
+    {
+      "operationId": "platform/universes/templates/read",
+      "helper": {
+        "name": "readUniverseTemplates"
+      },
+      "method": "GET",
+      "path": "/api/v1/platform/universes/{universe}/templates",
+      "params": "PlatformUniversesTemplatesReadParams",
+      "result": "PlatformUniversesTemplatesReadResult"
+    },
+    {
+      "operationId": "platform/universes/templates/put",
+      "helper": {
+        "name": "putUniverseTemplates"
+      },
+      "method": "PUT",
+      "path": "/api/v1/platform/universes/{universe}/templates",
+      "params": "PlatformUniversesTemplatesPutParams",
+      "result": "PlatformUniversesTemplatesPutResult"
+    },
+    {
+      "operationId": "platform/universes/templates/apply",
+      "helper": {
+        "name": "applyUniverseTemplates"
+      },
+      "method": "POST",
+      "path": "/api/v1/platform/universes/{universe}/templates/apply",
+      "params": "PlatformUniversesTemplatesApplyParams",
+      "result": "PlatformUniversesTemplatesApplyResult"
+    },
+    {
+      "operationId": "platform/universes/document/read",
+      "helper": {
+        "name": "readUniverseDocument"
+      },
+      "method": "GET",
+      "path": "/api/v1/platform/universes/{universe}/document",
+      "params": "PlatformUniversesDocumentReadParams",
+      "result": "PlatformUniversesDocumentReadResult"
+    },
+    {
+      "operationId": "platform/universes/document/put",
+      "helper": {
+        "name": "putUniverseDocument"
+      },
+      "method": "PUT",
+      "path": "/api/v1/platform/universes/{universe}/document",
+      "params": "PlatformUniversesDocumentPutParams",
+      "result": "PlatformUniversesDocumentPutResult"
+    },
+    {
+      "operationId": "platform/universes/document/delete",
+      "helper": {
+        "name": "deleteUniverseDocument"
+      },
+      "method": "DELETE",
+      "path": "/api/v1/platform/universes/{universe}/document",
+      "params": "PlatformUniversesDocumentDeleteParams",
+      "result": "PlatformUniversesDocumentDeleteResult"
     }
   ]
 }

@@ -4,7 +4,7 @@
 //! Unlike OAuth there is no flow and no stored access token: the app's
 //! private key (in the secret store) signs a short-lived RS256 JWT, which is
 //! exchanged at GitHub's API for a ~1 hour installation token, minted on
-//! demand by the broker. A grant with kind `github_app` represents the
+//! demand by the broker. A credential with kind `github_app` represents the
 //! installation; its non-secret metadata carries the installation id,
 //! account, permissions, and repository selection.
 
@@ -16,10 +16,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
-    CredentialBrokerError, CredentialGrantId, CredentialGrantRecord, CredentialGrantStatus,
-    CredentialGrantStore, CredentialProviderConfig, CredentialProviderId, CredentialProviderStatus,
-    CredentialProviderStore, CredentialRegistryError, DEFAULT_REFRESH_EXPIRY_MARGIN_MS,
-    GrantTokenSource, SecretStore, SecretValue,
+    CredentialBrokerError, CredentialId, CredentialProviderConfig, CredentialProviderId,
+    CredentialProviderStatus, CredentialProviderStore, CredentialRecord, CredentialRegistryError,
+    CredentialStatus, CredentialStore, CredentialTokenSource, DEFAULT_REFRESH_EXPIRY_MARGIN_MS,
+    SecretStore, SecretValue,
 };
 
 pub const SECRET_KIND_GITHUB_APP_PRIVATE_KEY: &str = "auth.github_app.private_key";
@@ -136,11 +136,11 @@ pub fn sign_github_app_jwt(
         })
 }
 
-/// Non-secret metadata stored on a GitHub App installation grant
-/// (`CredentialGrantRecord.metadata`).
+/// Non-secret metadata stored on a GitHub App installation credential
+/// (`CredentialRecord.metadata`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub struct GitHubInstallationGrantMetadata {
+pub struct GitHubInstallationCredentialMetadata {
     pub installation_id: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_login: Option<String>,
@@ -150,7 +150,7 @@ pub struct GitHubInstallationGrantMetadata {
     pub permissions: serde_json::Value,
 }
 
-impl GitHubInstallationGrantMetadata {
+impl GitHubInstallationCredentialMetadata {
     pub fn from_installation(installation: &GitHubInstallation) -> Self {
         Self {
             installation_id: installation.installation_id,
@@ -166,23 +166,24 @@ impl GitHubInstallationGrantMetadata {
         })
     }
 
-    /// Parse the typed metadata off a grant. The installation id is
+    /// Parse the typed metadata off a credential. The installation id is
     /// load-bearing (the broker mints against it), so this is validated at
-    /// grant creation and re-validated here.
-    pub fn from_grant(grant: &CredentialGrantRecord) -> Result<Self, CredentialRegistryError> {
-        let metadata: Self = serde_json::from_value(grant.metadata.clone()).map_err(|error| {
-            CredentialRegistryError::InvalidInput {
-                message: format!(
-                    "grant {} has invalid github installation metadata: {error}",
-                    grant.grant_id
-                ),
-            }
-        })?;
+    /// credential creation and re-validated here.
+    pub fn from_credential(credential: &CredentialRecord) -> Result<Self, CredentialRegistryError> {
+        let metadata: Self =
+            serde_json::from_value(credential.metadata.clone()).map_err(|error| {
+                CredentialRegistryError::InvalidInput {
+                    message: format!(
+                        "credential {} has invalid github installation metadata: {error}",
+                        credential.credential_id
+                    ),
+                }
+            })?;
         if metadata.installation_id <= 0 {
             return Err(CredentialRegistryError::InvalidInput {
                 message: format!(
-                    "grant {} has invalid github installation id {}",
-                    grant.grant_id, metadata.installation_id
+                    "credential {} has invalid github installation id {}",
+                    credential.credential_id, metadata.installation_id
                 ),
             });
         }
@@ -194,29 +195,29 @@ impl GitHubInstallationGrantMetadata {
 /// stored durably: each is minted on demand (app JWT -> installation token)
 /// and cached only in process memory until its expiry margin. Register under
 /// [`crate::CredentialProviderKind::GitHubApp`] via
-/// `RegistryTokenBroker::with_token_source`; the broker holds the per-grant
+/// `RegistryTokenBroker::with_token_source`; the broker holds the per-credential
 /// lock around minting.
 #[derive(Clone)]
 pub struct GitHubAppRuntime {
     providers: Arc<dyn CredentialProviderStore>,
     api: Arc<dyn GitHubApiClient>,
-    grants: Arc<dyn CredentialGrantStore>,
+    credentials: Arc<dyn CredentialStore>,
     secrets: Arc<dyn SecretStore>,
     expiry_margin_ms: i64,
-    cache: Arc<Mutex<BTreeMap<CredentialGrantId, GitHubInstallationToken>>>,
+    cache: Arc<Mutex<BTreeMap<CredentialId, GitHubInstallationToken>>>,
 }
 
 impl GitHubAppRuntime {
     pub fn new(
         providers: Arc<dyn CredentialProviderStore>,
         api: Arc<dyn GitHubApiClient>,
-        grants: Arc<dyn CredentialGrantStore>,
+        credentials: Arc<dyn CredentialStore>,
         secrets: Arc<dyn SecretStore>,
     ) -> Self {
         Self {
             providers,
             api,
-            grants,
+            credentials,
             secrets,
             expiry_margin_ms: DEFAULT_REFRESH_EXPIRY_MARGIN_MS,
             cache: Arc::new(Mutex::new(BTreeMap::new())),
@@ -228,36 +229,36 @@ impl GitHubAppRuntime {
         self
     }
 
-    fn cached_token(&self, grant_id: &CredentialGrantId, now_ms: i64) -> Option<SecretValue> {
+    fn cached_token(&self, credential_id: &CredentialId, now_ms: i64) -> Option<SecretValue> {
         let cache = self.cache.lock().ok()?;
-        cache.get(grant_id).and_then(|token| {
+        cache.get(credential_id).and_then(|token| {
             (now_ms < token.expires_at_ms.saturating_sub(self.expiry_margin_ms))
                 .then(|| token.token.clone())
         })
     }
 
-    fn store_token(&self, grant_id: &CredentialGrantId, token: GitHubInstallationToken) {
+    fn store_token(&self, credential_id: &CredentialId, token: GitHubInstallationToken) {
         if let Ok(mut cache) = self.cache.lock() {
-            cache.insert(grant_id.clone(), token);
+            cache.insert(credential_id.clone(), token);
         }
     }
 
-    /// Mint an installation token for the grant. The broker holds the
-    /// per-grant lock and has re-checked the cache.
+    /// Mint an installation token for the credential. The broker holds the
+    /// per-credential lock and has re-checked the cache.
     async fn mint(
         &self,
-        grant: &CredentialGrantRecord,
+        credential: &CredentialRecord,
         now_ms: i64,
     ) -> Result<SecretValue, CredentialBrokerError> {
-        let grant_id = grant.grant_id.clone();
+        let credential_id = credential.credential_id.clone();
         let mint_error = |message: String| CredentialBrokerError::MintFailed {
-            grant_id: grant_id.clone(),
+            credential_id: credential_id.clone(),
             message,
         };
 
-        let metadata = GitHubInstallationGrantMetadata::from_grant(grant)
+        let metadata = GitHubInstallationCredentialMetadata::from_credential(credential)
             .map_err(|error| mint_error(error.to_string()))?;
-        let provider_id = CredentialProviderId::try_new(grant.provider_id.clone())
+        let provider_id = CredentialProviderId::try_new(credential.provider_id.clone())
             .map_err(|error| mint_error(format!("invalid provider id: {error}")))?;
         let provider = self
             .providers
@@ -301,36 +302,36 @@ impl GitHubAppRuntime {
         {
             Ok(token) => {
                 let value = token.token.clone();
-                self.grants
-                    .record_grant_mint_expiry(&grant_id, token.expires_at_ms, now_ms)
+                self.credentials
+                    .record_credential_mint_expiry(&credential_id, token.expires_at_ms, now_ms)
                     .await
                     .map_err(|error| CredentialBrokerError::Store {
                         message: format!("record github app token expiry: {error}"),
                     })?;
-                self.store_token(&grant_id, token);
+                self.store_token(&credential_id, token);
                 Ok(value)
             }
             Err(GitHubAppError::CredentialsRejected { .. }) => {
                 // The app key was revoked or rotated; minting cannot succeed
                 // until the provider credential is fixed.
                 let _ = self
-                    .grants
-                    .update_grant_status(&grant_id, CredentialGrantStatus::Failed, now_ms)
+                    .credentials
+                    .update_credential_status(&credential_id, CredentialStatus::Failed, now_ms)
                     .await;
-                Err(CredentialBrokerError::GrantNotActive {
-                    grant_id,
-                    status: CredentialGrantStatus::Failed,
+                Err(CredentialBrokerError::CredentialNotActive {
+                    credential_id,
+                    status: CredentialStatus::Failed,
                 })
             }
             Err(GitHubAppError::InstallationNotFound { .. }) => {
-                // The app was uninstalled; reinstalling produces a new grant.
+                // The app was uninstalled; reinstalling produces a new credential.
                 let _ = self
-                    .grants
-                    .update_grant_status(&grant_id, CredentialGrantStatus::NeedsReauth, now_ms)
+                    .credentials
+                    .update_credential_status(&credential_id, CredentialStatus::NeedsReauth, now_ms)
                     .await;
-                Err(CredentialBrokerError::GrantNotActive {
-                    grant_id,
-                    status: CredentialGrantStatus::NeedsReauth,
+                Err(CredentialBrokerError::CredentialNotActive {
+                    credential_id,
+                    status: CredentialStatus::NeedsReauth,
                 })
             }
             Err(other) => Err(mint_error(other.to_string())),
@@ -339,21 +340,21 @@ impl GitHubAppRuntime {
 }
 
 #[async_trait]
-impl GrantTokenSource for GitHubAppRuntime {
+impl CredentialTokenSource for GitHubAppRuntime {
     async fn current_token(
         &self,
-        grant: &CredentialGrantRecord,
+        credential: &CredentialRecord,
         now_ms: i64,
     ) -> Result<Option<SecretValue>, CredentialBrokerError> {
-        Ok(self.cached_token(&grant.grant_id, now_ms))
+        Ok(self.cached_token(&credential.credential_id, now_ms))
     }
 
     async fn renew_token(
         &self,
-        grant: &CredentialGrantRecord,
+        credential: &CredentialRecord,
         now_ms: i64,
     ) -> Result<SecretValue, CredentialBrokerError> {
-        self.mint(grant, now_ms).await
+        self.mint(credential, now_ms).await
     }
 }
 
@@ -619,7 +620,7 @@ mod tests {
     }
 
     #[test]
-    fn installation_metadata_round_trips_through_grant_json() {
+    fn installation_metadata_round_trips_through_credential_json() {
         let installation = GitHubInstallation {
             installation_id: 678,
             account_login: Some("acme".to_owned()),
@@ -627,12 +628,12 @@ mod tests {
             permissions: serde_json::json!({"contents": "read"}),
         };
 
-        let metadata = GitHubInstallationGrantMetadata::from_installation(&installation);
+        let metadata = GitHubInstallationCredentialMetadata::from_installation(&installation);
         let json = metadata.to_json().expect("encode metadata");
 
         assert_eq!(json["installation_id"], 678);
         assert_eq!(json["account_login"], "acme");
-        let decoded: GitHubInstallationGrantMetadata =
+        let decoded: GitHubInstallationCredentialMetadata =
             serde_json::from_value(json).expect("decode metadata");
         assert_eq!(decoded, metadata);
     }
@@ -640,10 +641,10 @@ mod tests {
     use std::sync::atomic::{AtomicI64, Ordering};
 
     use crate::{
-        CreateCredentialGrantRecord, CreateCredentialProviderRecord, CredentialProviderKind,
-        CredentialTokenBroker, GitHubAppConfig, InMemoryCredentialGrantStore,
-        InMemoryCredentialProviderStore, InMemoryGrantLocks, InMemorySecretStore, PutSecretRecord,
-        RegistryTokenBroker, SecretId, TokenAudience,
+        CreateCredentialProviderRecord, CreateCredentialRecord, CredentialProviderKind,
+        CredentialTokenBroker, GitHubAppConfig, InMemoryCredentialLocks,
+        InMemoryCredentialProviderStore, InMemoryCredentialStore, InMemorySecretStore,
+        PutSecretRecord, RegistryTokenBroker, SecretId, TokenAudience,
     };
 
     struct CountingGitHubApi {
@@ -676,7 +677,7 @@ mod tests {
 
     struct GitHubHarness {
         broker: RegistryTokenBroker,
-        grants: Arc<InMemoryCredentialGrantStore>,
+        credentials: Arc<InMemoryCredentialStore>,
         api: Arc<CountingGitHubApi>,
         now: Arc<AtomicI64>,
     }
@@ -684,7 +685,7 @@ mod tests {
     async fn github_harness(
         responses: Vec<Result<GitHubInstallationToken, GitHubAppError>>,
     ) -> GitHubHarness {
-        let grants = Arc::new(InMemoryCredentialGrantStore::new());
+        let credentials = Arc::new(InMemoryCredentialStore::new());
         let secrets = Arc::new(InMemorySecretStore::new());
         let providers = Arc::new(InMemoryCredentialProviderStore::new());
         secrets
@@ -706,16 +707,17 @@ mod tests {
                 }),
                 credential_secret: Some(SecretId::new("authsec_appkey")),
                 status: CredentialProviderStatus::Active,
+                bindable: None,
                 created_at_ms: 10,
             })
             .await
             .expect("create provider");
-        grants
-            .create_grant(CreateCredentialGrantRecord {
-                grant_id: CredentialGrantId::new("authgrant_install"),
+        credentials
+            .create_credential(CreateCredentialRecord {
+                credential_id: CredentialId::new("cred_install"),
                 provider_id: "lightspeed-github".to_owned(),
                 provider_kind: CredentialProviderKind::GitHubApp,
-                exposure: crate::CredentialGrantExposure::Brokered,
+                exposure: crate::CredentialExposure::Brokered,
                 created_by: api::Attribution::Local,
                 display_name: None,
                 subject_hint: Some("acme".to_owned()),
@@ -725,7 +727,7 @@ mod tests {
                 refresh_token_secret: None,
                 oauth_client: None,
                 expires_at_ms: None,
-                status: CredentialGrantStatus::Active,
+                status: CredentialStatus::Active,
                 metadata: serde_json::json!({
                     "installation_id": 678,
                     "account_login": "acme",
@@ -733,7 +735,7 @@ mod tests {
                 created_at_ms: 10,
             })
             .await
-            .expect("create installation grant");
+            .expect("create installation credential");
         let api = Arc::new(CountingGitHubApi {
             responses: Mutex::new(responses),
             calls: AtomicI64::new(0),
@@ -741,21 +743,21 @@ mod tests {
         let now = Arc::new(AtomicI64::new(1_000_000));
         let now_for_fn = now.clone();
         let broker = RegistryTokenBroker::new(
-            grants.clone(),
+            credentials.clone(),
             secrets.clone(),
-            Arc::new(InMemoryGrantLocks::new()),
+            Arc::new(InMemoryCredentialLocks::new()),
         )
         .with_token_source(
             CredentialProviderKind::GitHubApp,
             Arc::new(
-                GitHubAppRuntime::new(providers, api.clone(), grants.clone(), secrets)
+                GitHubAppRuntime::new(providers, api.clone(), credentials.clone(), secrets)
                     .with_expiry_margin_ms(100),
             ),
         )
         .with_now_fn(Arc::new(move || now_for_fn.load(Ordering::SeqCst)));
         GitHubHarness {
             broker,
-            grants,
+            credentials,
             api,
             now,
         }
@@ -768,8 +770,8 @@ mod tests {
         }
     }
 
-    fn install_grant_id() -> CredentialGrantId {
-        CredentialGrantId::new("authgrant_install")
+    fn install_credential_id() -> CredentialId {
+        CredentialId::new("cred_install")
     }
 
     fn github_audience() -> TokenAudience {
@@ -777,7 +779,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn github_grants_mint_installation_tokens_and_cache_them() {
+    async fn github_credentials_mint_installation_tokens_and_cache_them() {
         let harness = github_harness(vec![
             Ok(minted("ghs_one", 1_000_000 + 3_600_000)),
             Ok(minted("ghs_two", 1_000_000 + 7_200_000)),
@@ -786,12 +788,12 @@ mod tests {
 
         let first = harness
             .broker
-            .bearer_token(&install_grant_id(), &github_audience())
+            .bearer_token(&install_credential_id(), &github_audience())
             .await
             .expect("mint token");
         let second = harness
             .broker
-            .bearer_token(&install_grant_id(), &github_audience())
+            .bearer_token(&install_credential_id(), &github_audience())
             .await
             .expect("cached token");
 
@@ -803,7 +805,7 @@ mod tests {
         harness.now.store(1_000_000 + 3_600_000, Ordering::SeqCst);
         let third = harness
             .broker
-            .bearer_token(&install_grant_id(), &github_audience())
+            .bearer_token(&install_credential_id(), &github_audience())
             .await
             .expect("re-mint token");
         assert_eq!(third.expose(), "ghs_two");
@@ -811,13 +813,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn github_grants_enforce_audience() {
+    async fn github_credentials_enforce_audience() {
         let harness = github_harness(Vec::new()).await;
 
         let error = harness
             .broker
             .bearer_token(
-                &install_grant_id(),
+                &install_credential_id(),
                 &TokenAudience::GitHubApi("https://api.evil.example.com".to_owned()),
             )
             .await
@@ -830,7 +832,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejected_app_credentials_mark_the_grant_failed() {
+    async fn rejected_app_credentials_mark_the_credential_failed() {
         let harness = github_harness(vec![Err(GitHubAppError::CredentialsRejected {
             message: "bad credentials".to_owned(),
         })])
@@ -838,27 +840,27 @@ mod tests {
 
         let error = harness
             .broker
-            .bearer_token(&install_grant_id(), &github_audience())
+            .bearer_token(&install_credential_id(), &github_audience())
             .await
             .expect_err("rejected credentials must fail");
 
         assert!(matches!(
             error,
-            CredentialBrokerError::GrantNotActive {
-                status: CredentialGrantStatus::Failed,
+            CredentialBrokerError::CredentialNotActive {
+                status: CredentialStatus::Failed,
                 ..
             }
         ));
-        let grant = harness
-            .grants
-            .read_grant(&install_grant_id())
+        let credential = harness
+            .credentials
+            .read_credential(&install_credential_id())
             .await
-            .expect("grant");
-        assert_eq!(grant.status, CredentialGrantStatus::Failed);
+            .expect("credential");
+        assert_eq!(credential.status, CredentialStatus::Failed);
     }
 
     #[tokio::test]
-    async fn uninstalled_apps_mark_the_grant_needs_reauth() {
+    async fn uninstalled_apps_mark_the_credential_needs_reauth() {
         let harness = github_harness(vec![Err(GitHubAppError::InstallationNotFound {
             installation_id: 678,
         })])
@@ -866,21 +868,21 @@ mod tests {
 
         let error = harness
             .broker
-            .bearer_token(&install_grant_id(), &github_audience())
+            .bearer_token(&install_credential_id(), &github_audience())
             .await
             .expect_err("uninstalled app must fail");
 
         assert!(matches!(
             error,
-            CredentialBrokerError::GrantNotActive {
-                status: CredentialGrantStatus::NeedsReauth,
+            CredentialBrokerError::CredentialNotActive {
+                status: CredentialStatus::NeedsReauth,
                 ..
             }
         ));
     }
 
     #[tokio::test]
-    async fn transient_github_failures_do_not_poison_the_grant() {
+    async fn transient_github_failures_do_not_poison_the_credential() {
         let harness = github_harness(vec![Err(GitHubAppError::Http {
             status: Some(503),
             message: "unavailable".to_owned(),
@@ -889,16 +891,16 @@ mod tests {
 
         let error = harness
             .broker
-            .bearer_token(&install_grant_id(), &github_audience())
+            .bearer_token(&install_credential_id(), &github_audience())
             .await
             .expect_err("transient failure surfaces");
 
         assert!(matches!(error, CredentialBrokerError::MintFailed { .. }));
-        let grant = harness
-            .grants
-            .read_grant(&install_grant_id())
+        let credential = harness
+            .credentials
+            .read_credential(&install_credential_id())
             .await
-            .expect("grant");
-        assert_eq!(grant.status, CredentialGrantStatus::Active);
+            .expect("credential");
+        assert_eq!(credential.status, CredentialStatus::Active);
     }
 }

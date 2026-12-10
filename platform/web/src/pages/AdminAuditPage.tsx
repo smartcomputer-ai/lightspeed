@@ -34,7 +34,7 @@ export function AdminAuditPage() {
       return result.data.users;
     },
   });
-  const label = (id: string | null, fallback: string) => users.data?.find((user) => user.id === id)?.email ?? id ?? fallback;
+  const label = (id: string | null, fallback: string) => users.data?.find((user) => user.id === id)?.email ?? workloadLabel(id) ?? id ?? fallback;
 
   return <>
     <PageHeader title="Audit log" description="Recorded access changes and permanent session deletions, newest first. Records survive user and session deletion."
@@ -84,6 +84,11 @@ export function AdminAuditPage() {
   </>;
 }
 
+/** A deployment workload acts as `deploymentWorkload:<name>`; it has no user record to look up. */
+function workloadLabel(id: string | null): string | undefined {
+  return id?.startsWith("deploymentWorkload:") ? `${id.slice("deploymentWorkload:".length)} (deployment workload)` : undefined;
+}
+
 function auditAction(action: string): string {
   const labels: Record<string, string> = {
     "universe.delete": "Universe deletion requested",
@@ -95,6 +100,7 @@ function auditAction(action: string): string {
     "member.role": "Universe role changed", "member.remove": "Universe member removed",
     "create_user": "User created", "update_user": "User updated", "set_user_password": "Password reset",
     "emergency.designate": "Emergency admin designated", "emergency.create": "Emergency admin created",
+    "deploymentWorkload.authenticate": "Deployment workload authenticated",
   };
   return labels[action] ?? action;
 }

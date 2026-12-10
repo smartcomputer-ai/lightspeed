@@ -26,6 +26,8 @@ beforeEach(() => {
   };
   mocks.api.mockReset().mockImplementation(async (method: string, path: string, body?: Record<string, unknown>) => {
     if (method === "GET" && path === "/api/ui/universes") return [universe];
+    if (method === "GET" && path === "/api/v1/platform/universes/platform-id/vaults") return { vaults: [] };
+    if (method === "GET" && path === "/api/v1/platform/universes/platform-id/templates") return { templates: [], resources: [] };
     if (method === "PATCH" && path === "/api/ui/universes/platform-id") return { ...universe, ...body };
     if (method === "PUT" && path === "/api/ui/universes/platform-id/handle") return { ...universe, ...body };
     throw new Error(`Unexpected request: ${method} ${path}`);

@@ -30,8 +30,12 @@ pub(crate) fn request_headers_from_args(
             anyhow::bail!("{flag} needs a header name: {entry:?}");
         }
         let header = if credential {
+            // No vault: an MCP server's header credential is looked up
+            // through the universe's vaults when the server is written, and
+            // a model endpoint's is always in the provider's own vault.
             api::RequestHeader::Credential {
-                grant_id: value.trim().to_owned(),
+                credential_id: value.trim().to_owned(),
+                vault: None,
             }
         } else {
             // The value is never echoed: it is the secret being steered away.
@@ -39,7 +43,7 @@ pub(crate) fn request_headers_from_args(
                 anyhow::bail!(
                     "header {name:?} carries a secret, and a plain value is shown to everyone \
                      who can read this configuration: save the value as a token credential and \
-                     pass --header-credential {name}=GRANT_ID"
+                     pass --header-credential {name}=CREDENTIAL_ID"
                 );
             }
             api::RequestHeader::Literal {
@@ -69,7 +73,7 @@ mod tests {
     fn flags_build_literal_and_credential_headers() {
         let headers = request_headers_from_args(
             &args(&["X-Upstream-Url=https://tracker.example.com/?a=b"]),
-            &args(&["X-Upstream-Token= authgrant_upstream "]),
+            &args(&["X-Upstream-Token= cred_upstream "]),
         )
         .expect("headers");
         // A literal value keeps everything after the first `=`.
@@ -82,7 +86,8 @@ mod tests {
         assert_eq!(
             headers.get("X-Upstream-Token"),
             Some(&api::RequestHeader::Credential {
-                grant_id: "authgrant_upstream".to_owned()
+                credential_id: "cred_upstream".to_owned(),
+                vault: None,
             })
         );
     }
@@ -92,8 +97,7 @@ mod tests {
         assert!(request_headers_from_args(&args(&["no-equals"]), &[]).is_err());
         assert!(request_headers_from_args(&args(&["=value"]), &[]).is_err());
         assert!(
-            request_headers_from_args(&args(&["X-Tenant=a"]), &args(&["x-tenant=authgrant_1"]))
-                .is_err(),
+            request_headers_from_args(&args(&["X-Tenant=a"]), &args(&["x-tenant=cred_1"])).is_err(),
             "one header cannot have two value sources"
         );
     }
@@ -107,7 +111,7 @@ mod tests {
             assert!(error.contains("--header-credential"), "{error}");
             assert!(!error.contains("sk-plain"), "{error}");
 
-            request_headers_from_args(&[], &[format!("{name}=authgrant_1")])
+            request_headers_from_args(&[], &[format!("{name}=cred_1")])
                 .expect("a credential under the same name");
         }
     }

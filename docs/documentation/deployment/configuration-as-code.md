@@ -8,9 +8,13 @@ Temporal, see [Configure a deployment](configuration.md).
 ## Before you start
 
 Use a [Platform CLI connection](../using-lightspeed/cli.md#connect-to-platform)
-for organizations, memberships, and universe grants. For a pipeline, use a
-Platform service-user key. A direct runtime connection can apply universe
-resources. Keep the runtime token in your infrastructure secret store.
+for organizations, memberships, universe grants, and templates. For a
+pipeline, use a Platform service-user key. A pipeline that applies only
+shared vault and template documents can instead run as a
+[deployment workload](configuration.md#manage-shared-vaults-and-templates-from-a-pipeline),
+with no stored key. A direct runtime connection can
+apply universe resources. Keep the runtime token in your infrastructure
+secret store.
 
 ### Platform permissions
 
@@ -20,6 +24,10 @@ resources. Keep the runtime token in your infrastructure secret store.
 | Set organization policy or manage service users and their keys | Organization Admin |
 | Create a universe in an organization | Organization Creator or Admin |
 | Change universe settings or access | Universe Owner |
+| Choose the offered templates a universe installs | Universe Owner |
+| Create or change a shared vault | Platform Admin, or a deployment workload with `manageVaults` |
+| Create or change a template | Platform Admin, or a deployment workload with `manageTemplates` |
+| Create or configure a personal organization's universes | Its person, a Platform Admin, or a deployment workload with `managePersonalUniverses` |
 | Write ordinary universe resources such as profiles, credentials, or MCP servers | Universe Operator or Owner |
 | Bind a deployment provider limited to selected universes | Platform Admin |
 
@@ -71,12 +79,103 @@ to see exact types for each section.
 | `profiles` | Agent profiles. Write instructions as text or include an entry with `file: profiles/reviewer.json`, relative to the document. |
 | `registrationKeys`, `environments` | Registration keys and registered, provisioned, or external environments. |
 | `environmentProviders` | Bindings to deployment providers that are limited to selected universes. |
+| `workspaces` | Workspaces the document owns, each with `contents` (`managed` or `open`) and its `files`, written inline or read from disk with `from`. The CLI uploads the files straight into the universe. See [Add workspaces and files](universe-templates.md#add-workspaces-and-files). |
+| `vaults` | Through Platform, the offered shared vaults the universe chooses, in order; required vaults are not listed. On a direct runtime connection, the universe's complete list of shared vaults. See [Declare a shared vault](#declare-a-shared-vault). |
+| `templates` | Platform only. The offered templates the universe installs, by handle or ID, at most 16; required templates are always installed and are not listed. Removing one uninstalls it and keeps what it added. See [Declare a template](#declare-a-template). |
+
+A template owns the resources it writes in a universe. A `credentials`,
+`modelDefaults`, `mcpServers`, or `profiles` entry whose ID a template owns
+in that universe is reported as a conflict, and nothing is written. Leave the
+entry out of the document, or remove it from the template.
 
 In `providers[]`, a model provider can use the same ID as its model
 selection, such as `openai`. The spelling `model:openai` also works.
 Both resolve to the same credential record, which plans and exports
 identify as `model:openai`. Use that full ID for an environment's
-`authProviderCredential` reference.
+`providerKey` reference.
+
+### Declare a shared vault
+
+A `vault` document declares a shared vault's credentials and providers, in the
+same entry shapes as a universe document, and through Platform where it
+applies. Applying it through Platform needs a Platform Admin or a deployment
+workload with `manageVaults`.
+
+```yaml
+schemaVersion: 1
+kind: vault
+handle: research-keys
+displayName: Research keys
+appliesTo:
+  - { scope: organization, organization: research-team, mode: required }
+  - { scope: personalOrganizations, mode: offered }
+providers:
+  - providerId: openai
+    config: { type: modelApiKey }
+    secretFrom: { env: OPENAI_API_KEY }
+```
+
+`appliesTo` replaces the vault's rules when given and keeps them when left
+out. Each rule has a `scope` (`deployment`, `organization` with its handle or
+ID, or `personalOrganizations`), a `mode` (`required` or `offered`), and an
+optional `position`. The plan names the universes that gain or lose the vault.
+A direct runtime connection has no rules and refuses `appliesTo`.
+
+A universe document's `vaults` lists the offered vaults it chooses:
+
+```yaml
+kind: universe
+handle: release-review
+organization: research-team
+vaults: [design-tools]
+```
+
+`apply` processes organization documents, then vault documents, then template
+documents, then universe documents, so a vault and the universes that use it
+can live in one directory.
+
+### Declare a template
+
+A `template` document declares universe resources that the Platform writes
+into every universe the template is installed in. It has a universe document's
+`credentials`, `modelDefaults`, `mcpServers`, `profiles`, and `workspaces`
+sections, in the same entry shapes, and never a secret.
+
+```yaml
+schemaVersion: 1
+kind: template
+handle: triage-tools
+displayName: Triage tools
+description: A shared profile for sorting new issues.
+appliesTo:
+  - { scope: organization, organization: research-team, mode: offered }
+profiles:
+  - profileId: triage
+    displayName: Triage
+    instructions: { type: text, text: "Sort new issues by severity." }
+```
+
+Templates exist only in the Platform. Applying a template document needs a
+Platform connection and a Platform Admin or a deployment workload with
+`manageTemplates`; for anyone else the plan reports a conflict. `appliesTo` works as a vault's does, without `position`; a
+required rule can also set `takeOver: true`. The plan lists each universe
+that would change and what the template would write there.
+
+A universe document's `templates` lists the offered templates the universe
+installs:
+
+```yaml
+kind: universe
+handle: release-review
+organization: research-team
+templates: [triage-tools]
+```
+
+When `apply` creates a universe, the Platform applies its required templates
+first. If they own entries of the document, `apply` stops after creating the
+universe. Remove those entries and run `apply` again. See
+[Universe templates](universe-templates.md) for what a template can hold, how
+it reaches universes, and what it writes.
 
 ### Environment provider allocation
 
@@ -109,16 +208,16 @@ credential for secret values.
 
 ```yaml
 credentials:
-  - grantId: tracker-token
+  - credentialId: tracker-token
     displayName: Issue tracker
-    tokenFrom: { env: TRACKER_TOKEN }
+    secretFrom: { env: TRACKER_TOKEN }
 
 mcpServers:
   - serverId: tracker
     serverUrl: https://tracker.example.com/mcp
     defaultServerLabel: tracker
     headers:
-      x-api-key: { type: credential, grantId: tracker-token }
+      x-api-key: { type: credential, credentialId: tracker-token }
 ```
 
 The default `brokered` exposure keeps the token available to runtime
@@ -146,7 +245,7 @@ universes. Save this example as `config/research-team.yaml`.
 schemaVersion: 1
 kind: organization
 handle: research-team
-name: Research
+displayName: Research
 baseUniverseRole: viewer
 defaultProtected: true
 membershipPolicy:
@@ -161,8 +260,10 @@ serviceUsers:
         expiresAt: "2027-12-31T00:00:00Z"
 ```
 
-An organization document can set the default universe role for people
-(`baseUniverseRole: null` means grants only), deletion protection defaults
+Earlier documents spell `displayName` as `name`; that spelling still works,
+and export writes `displayName`. An organization document can set the
+default universe role for people (`baseUniverseRole: null` means grants
+only), deletion protection defaults
 (`defaultProtected`, `requireProtected`), and an organization quota
 (`universeQuota: null` follows the deployment default). Its
 `membershipPolicy` can name verified emails, company issuer and subject
@@ -211,8 +312,8 @@ entries, so keep declared keys in the source documents you maintain.
 ## Supply secrets
 
 Use `{ env: NAME }` or `{ file: PATH }` in a secret source. The CLI reads
-the value, resolving relative paths from the document. For example, a
-credential uses `tokenFrom` and a registration key uses `secretFrom`.
+the value, resolving relative paths from the document. Credentials,
+providers, and registration keys use `secretFrom`.
 When a key is shared with a daemon, supply the same value on both sides.
 
 Check that the pipeline can read each mounted secret. A missing source stops
@@ -221,14 +322,14 @@ in the diff. The report never prints the value.
 
 ### Leave a value to the UI
 
-A token credential may leave out `tokenFrom`, and a `modelApiKey` provider
-may leave out `credentialFrom`. The document then sets up everything except
-the value, and someone sets the value later. One apply can prepare a new
-universe whose secrets are not in your pipeline:
+A token credential or a `modelApiKey` provider may leave out `secretFrom`.
+The document then sets up everything except the value, and someone sets the
+value later. One apply can prepare a new universe whose secrets are not in
+your pipeline:
 
 ```yaml
 credentials:
-  - grantId: tracker-token
+  - credentialId: tracker-token
     displayName: Issue tracker
 
 providers:
@@ -241,7 +342,7 @@ mcpServers:
     serverUrl: https://tracker.example.com/mcp
     defaultServerLabel: tracker
     headers:
-      x-api-key: { type: credential, grantId: tracker-token }
+      x-api-key: { type: credential, credentialId: tracker-token }
 ```
 
 The plan names what still needs a value:
@@ -257,7 +358,7 @@ fails until the value is set:
 
 - An Operator or Owner sets the credential's value with **Set value** on
   **Credentials**, or with `lightspeed credential replace tracker-token
-  --token-stdin`.
+  --secret-stdin`.
 - An Operator or Owner sets the provider's key with **Set key** on
   **Models**.
 
@@ -266,10 +367,10 @@ A credential's `exposure` is fixed when it is created, so declare
 the value. A provider that needs no key at all is a `modelEndpoint`
 provider, not a `modelApiKey` provider without a key.
 
-Choose one owner for each value. With `tokenFrom` or `credentialFrom`, apply
+Choose one owner for each value. With `secretFrom`, apply
 replaces a value set in the UI whenever it differs. Without them, apply
 never writes or removes the value. A document cannot clear a provider's key;
-use `lightspeed model provider put ID --clear-credential` for that.
+use `lightspeed model provider put ID --clear-secret` for that.
 
 ## Check and apply
 
@@ -284,6 +385,16 @@ YAML and JSON files with a `kind`, skipping hidden files and directories.
 or conflicts. Run it again after applying to check that the deployment
 matches your files.
 
+A name that does not resolve does not stop the run. A vault in `vaults` or a
+template in `templates` that does not exist or is not offered to the
+universe, a template in `templates` that is required there and so always
+installed, and a rule naming an organization that does not exist are skipped
+with a warning step that names them; everything else applies. A reference to
+a credential in a skipped vault is still an error, because the record would
+point at nothing. Add `--strict`
+to `diff` or `apply` to treat warnings as conflicts, for example in a
+pipeline.
+
 The CLI checks all documents for conflicts before making any writes, then
 applies changes in dependency order. If a write fails midway, fix the
 cause and rerun. Earlier successful changes are already in place. If universe
@@ -296,9 +407,19 @@ creation was interrupted, reuse the provisioning UUID in the report with
 in the UI to those resources. Unlisted resources stay in place. When you
 supply an environment's `credentials` list, it replaces that environment's
 bindings. Omit the list to leave those bindings unmanaged. A credential
-without `tokenFrom` and a provider without `credentialFrom` keep their
-stored values: apply updates their other settings and never writes or
-removes the value. See [Leave a value to the UI](#leave-a-value-to-the-ui).
+or provider without `secretFrom` keeps its stored value: apply updates its
+other settings and never writes or removes the value. See
+[Leave a value to the UI](#leave-a-value-to-the-ui).
+
+Through Platform, a universe document manages its `credentials`,
+`modelDefaults`, `mcpServers`, `workspaces`, and `profiles` as an installed
+[template](universe-templates.md#what-an-apply-does) does: they show
+**Managed by the universe document** and cannot be edited in the universe,
+and an entry dropped from one of these sections is removed at the next
+apply. An empty section removes everything the document managed there; a
+section left out stops managing it and leaves its resources in place. A
+document with `starter: true` only creates what is missing and manages
+nothing.
 
 Some values are fixed after creation, including an environment's source, a
 registration key's identity mode, and a credential's exposure. Use a new ID
@@ -317,7 +438,15 @@ clear it through Platform, an Organization Admin or Platform Admin must set
 ```bash
 lightspeed --universe release-review config export -o config/release-review.yaml
 lightspeed --organization research-team config export --kind organization -o config/research-team.yaml
+lightspeed config export --kind template --template triage-tools -o config/triage-tools.yaml
 ```
+
+Exporting a template needs a Platform connection. Export it as a Platform
+Admin to get all of its rules; anyone else can export only a template installed
+in or offered to their universes, with the rules that reach those. A template
+holds no secrets, so its export has no secret sources to bind.
+Through Platform, a universe export lists the offered templates the universe
+installs under `templates` and leaves out the resources templates own there.
 
 Review the export before applying it to another deployment. It records
 secret sources as placeholders, which you must bind in the target. A
@@ -326,7 +455,10 @@ source, so applying the export leaves it waiting for its value. A
 Platform export can include declared access and service-user grants when
 the caller can read them. Manually granted roles for people, issued keys,
 and credentials created through sign-in stay out of the export. Use
-`--profiles-dir` to write profiles as separate files.
+`--profiles-dir` to write profiles as separate files. A managed workspace's
+files, and a template's workspace files, need `--files-dir`: each
+workspace's files are written to a folder of that directory and named in
+the document with `from`.
 
 ## Run it from a pipeline
 
@@ -347,7 +479,8 @@ daemon processes. See [Run registered daemons](../environments/registered-daemon
 
 ## Limits
 
-Shared organization and universe documents cover configuration and access
-policy. Manage personal organizations, deployment settings, provider
-registration, bots, workspaces, and session retention
-through their own tools or APIs.
+Organization, vault, template, and universe documents cover configuration
+and access policy. Manage personal organizations, deployment settings,
+provider registration, bots, and session retention through their own tools
+or APIs. A document declares workspaces and their files; what agents and
+people write into an open workspace stays outside it.

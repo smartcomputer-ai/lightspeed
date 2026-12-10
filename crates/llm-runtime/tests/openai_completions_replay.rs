@@ -104,7 +104,7 @@ async fn start_run(
                 submission_id: None,
                 notify_on_terminal: Vec::new(),
                 run_config: Default::default(),
-                input_limit_tokens: None,
+                model_facts: Default::default(),
                 source: harness::RunRequestSource::Input {
                     input: vec![ContextEntryInput {
                         kind: ContextEntryKind::Message {
@@ -145,7 +145,7 @@ async fn harness_completion_history_reconstructs_one_message_and_preserves_reque
         ModelSelection {
             api_kind: ProviderApiKind::OpenAiCompletions,
             provider_id: "openai".into(),
-            model: "gpt-5.1".into(),
+            model: "gpt-6.1-terra".into(),
         },
         vec![],
     )
@@ -320,14 +320,14 @@ async fn a_note_recorded_during_a_tool_call_follows_its_result_on_every_provider
         (
             ProviderApiKind::OpenAiCompletions,
             "openai",
-            "gpt-5.1",
+            "gpt-6.1-terra",
             llm_runtime::openai_completions::OPENAI_COMPLETIONS_TOOL_CALL_PROVIDER_KIND,
             json!({"type":"function","id":"call_1","function":{"name":"agent_run","arguments":"{}"}}),
         ),
         (
             ProviderApiKind::OpenAiResponses,
             "openai",
-            "gpt-5.1",
+            "gpt-6.1-terra",
             "openai.responses.function_call",
             json!({"type":"function_call", "call_id":"call_1","name":"agent_run","arguments":"{}"}),
         ),

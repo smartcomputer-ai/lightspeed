@@ -321,17 +321,30 @@ pub fn openai_completions_params(
     parse_params_body(&params.body)
 }
 
-/// Reasoning effort tiers accepted by the OpenAI Responses adapter.
+/// Reasoning effort tiers the OpenAI Responses adapter can send: the union
+/// over the API's models, not a claim about any one model. Which tiers a
+/// model accepts is a model catalog fact.
 pub const OPENAI_REASONING_EFFORT_TIERS: &[&str] =
-    &["none", "minimal", "low", "medium", "high", "xhigh"];
+    &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
-/// Reasoning effort tiers accepted by current Chat Completions models.
+/// Reasoning effort tiers the Chat Completions adapter can send: the union
+/// over the API's models, not a claim about any one model.
 pub const OPENAI_COMPLETIONS_REASONING_EFFORT_TIERS: &[&str] =
     &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
-/// Reasoning effort tiers accepted by the Anthropic Messages adapter.
+/// Reasoning effort tiers the Anthropic Messages adapter can send: the
+/// union over the API's models, not a claim about any one model.
 pub const ANTHROPIC_REASONING_EFFORT_TIERS: &[&str] =
     &["none", "low", "medium", "high", "xhigh", "max"];
+
+/// The reasoning effort tiers the adapter of `api_kind` can send.
+pub fn reasoning_effort_tiers(api_kind: &ProviderApiKind) -> &'static [&'static str] {
+    match api_kind {
+        ProviderApiKind::OpenAiResponses => OPENAI_REASONING_EFFORT_TIERS,
+        ProviderApiKind::OpenAiCompletions => OPENAI_COMPLETIONS_REASONING_EFFORT_TIERS,
+        ProviderApiKind::AnthropicMessages => ANTHROPIC_REASONING_EFFORT_TIERS,
+    }
+}
 
 /// Thinking display mode the adapter requests unless params set one: the
 /// summarized reasoning text lands in the session log's reasoning entries.
@@ -717,7 +730,7 @@ mod tests {
             openai_reasoning_from_effort("none").expect("none tier"),
             None
         );
-        for tier in ["minimal", "low", "medium", "high", "xhigh"] {
+        for tier in ["minimal", "low", "medium", "high", "xhigh", "max"] {
             let reasoning = openai_reasoning_from_effort(tier)
                 .expect("known tier")
                 .expect("non-none tier derives reasoning");

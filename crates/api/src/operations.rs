@@ -17,8 +17,17 @@ pub enum AgentApiErrorKind {
     Unauthenticated,
     /// The authenticated caller lacks permission for this operation or target.
     Forbidden,
-    /// No model was supplied and this universe has no default for the requested use.
+    /// No model was supplied by the request or its profile, and this universe
+    /// has no default for the requested use.
     ModelDefaultUnset,
+    /// The deployment does not allow this model: it is denied, outside its
+    /// provider's allow list or inside its deny list, or, for an agent run,
+    /// declares no tool support. `modelRefusal` says which and why.
+    ModelNotAllowed,
+    /// The model this run uses is known not to read an attached input type,
+    /// such as an image or a PDF. A model whose input types are unknown is not
+    /// refused here.
+    InputTypeUnsupported,
     /// The session engine does not support the requested control or input.
     SessionCapabilityUnavailable,
     AudioBlobTooLarge,
@@ -67,6 +76,37 @@ pub struct AgentApiError {
     pub submission_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deleted_universe: Option<Box<DeletedUniverseView>>,
+    /// Present for modelNotAllowed: which model was refused, and why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_refusal: Option<Box<ModelRefusalView>>,
+}
+
+/// A model the deployment's catalog does not allow for the requested use.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelRefusalView {
+    pub provider_id: String,
+    pub api_kind: String,
+    pub model: String,
+    pub cause: ModelRefusalCause,
+    /// For `denied`, the operator's reason from the catalog, when given; for
+    /// `inDenyList`, the deny pattern the model matched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Why the deployment refuses a model, in the order checked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum ModelRefusalCause {
+    /// The catalog marks the model denied.
+    Denied,
+    /// The model matches the provider's deny list.
+    InDenyList,
+    /// The provider has an allow list and the model matches none of it.
+    NotInAllowList,
+    /// The model declares no tool support, which an agent run needs.
+    NoToolSupport,
 }
 
 impl AgentApiError {
@@ -77,6 +117,7 @@ impl AgentApiError {
             model_default_slot: None,
             submission_id: None,
             deleted_universe: None,
+            model_refusal: None,
         }
     }
 
@@ -84,13 +125,49 @@ impl AgentApiError {
         Self {
             kind: AgentApiErrorKind::ModelDefaultUnset,
             message: format!(
-                "no universe model default is configured for {}; choose a model or set it with models/defaults/put",
+                "no model default is configured for {} in this universe; choose a model or set one with models/defaults/put",
                 slot.as_str()
             ),
             model_default_slot: Some(slot),
             submission_id: None,
             deleted_universe: None,
+            model_refusal: None,
         }
+    }
+
+    pub fn model_not_allowed(refusal: ModelRefusalView) -> Self {
+        let route = format!("{}/{}", refusal.provider_id, refusal.model);
+        let message = match (refusal.cause, refusal.reason.as_deref()) {
+            (ModelRefusalCause::Denied, Some(reason)) => {
+                format!("model {route} is denied by this deployment: {reason}")
+            }
+            (ModelRefusalCause::Denied, None) => {
+                format!("model {route} is denied by this deployment")
+            }
+            (ModelRefusalCause::InDenyList, Some(pattern)) => format!(
+                "model {route} matches {pattern:?} in the deny list this deployment sets for provider {}",
+                refusal.provider_id
+            ),
+            (ModelRefusalCause::InDenyList, None) => format!(
+                "model {route} is in the deny list this deployment sets for provider {}",
+                refusal.provider_id
+            ),
+            (ModelRefusalCause::NotInAllowList, _) => format!(
+                "model {route} is not in the allow list this deployment sets for provider {}",
+                refusal.provider_id
+            ),
+            (ModelRefusalCause::NoToolSupport, _) => format!(
+                "model {route} does not support tool calling, which agent runs need ({})",
+                refusal.api_kind
+            ),
+        };
+        let mut error = Self::new(AgentApiErrorKind::ModelNotAllowed, message);
+        error.model_refusal = Some(Box::new(refusal));
+        error
+    }
+
+    pub fn input_type_unsupported(message: impl Into<String>) -> Self {
+        Self::new(AgentApiErrorKind::InputTypeUnsupported, message)
     }
 
     pub fn invalid_request(message: impl Into<String>) -> Self {
@@ -161,6 +238,9 @@ pub enum MethodScope {
     Universe,
     Service,
     Deployment,
+    /// Addresses one vault, named by the `vault` path parameter: a
+    /// universe's own vault by the universe's id, or a shared vault.
+    Vault,
 }
 
 pub fn is_service_method(method: &str) -> bool {
@@ -174,6 +254,7 @@ impl MethodScope {
             Self::Universe => "universe",
             Self::Service => "service",
             Self::Deployment => "deployment",
+            Self::Vault => "vault",
         }
     }
 }
@@ -296,8 +377,11 @@ macro_rules! for_each_universe_operation {
         ["Delete closed sessions", "Permanently deletes a closed retention-tree leaf, or its closed delegated-child subtree when cascade is true. Set softDelete to true to hide sessions while retaining records and history until a deployment administrator purges them. Prior soft deletion is not required for permanent deletion."], access: $crate::MethodAccess::Universe($crate::UniverseAction::DeleteSession),
         http: (DELETE, "/api/v1/universes/{universe}/sessions/{sessionId}", [("sessionId", "sessionId")], ["cascade", "sharedOnly", "softDelete"], Json, Ok),
     $crate::METHOD_SESSION_SHARE => share_session($crate::SessionShareParams) -> $crate::SessionShareResponse =>
-        ["Share a session with the universe", "Moves an unshared root session to universe visibility, one way; its delegated children follow it. Refused on a bot's session, a delegated child, and a session already shared. Core applies it for any caller of the method; who may share is the caller's gate's decision."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ShareSession),
+        ["Share a session with the universe", "Moves an unshared root session to universe visibility; its delegated children follow it. session/unshare moves it back. Refused on a bot's session, a delegated child, and a session already shared. Core applies it for any caller of the method; who may share is the caller's gate's decision."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ShareSession),
         http: (POST, "/api/v1/universes/{universe}/sessions/{sessionId}/share", [("sessionId", "sessionId")], [], Json, Ok),
+    $crate::METHOD_SESSION_UNSHARE => unshare_session($crate::SessionUnshareParams) -> $crate::SessionUnshareResponse =>
+        ["Make a shared session unshared", "Moves a shared root session back to restricted visibility; its delegated children follow it. Open event streams are not cut off. Refused on a bot's session, a delegated child, and a session that is not shared. Core applies it for any caller of the method; who may unshare is the caller's gate's decision."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ShareSession),
+        http: (POST, "/api/v1/universes/{universe}/sessions/{sessionId}/unshare", [("sessionId", "sessionId")], [], Json, Ok),
     $crate::METHOD_SESSION_EVENTS_FOLLOW => follow_session($crate::SessionFollowParams) -> () =>
         ["Follow one session transcript", "Requires Accept: text/event-stream. Apply durable events and then draft changes before rendering. A frame that commits an item removes its draft. On disconnect, reconnect after the last applied sequence and rebuild drafts from the new stream. Streams rotate after 15 minutes."], streaming: $crate::SESSION_FOLLOW_NOTIFICATIONS, access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
         http: (GET, "/api/v1/universes/{universe}/sessions/{sessionId}/follow", [("sessionId", "sessionId")], ["after"], Sse, Ok),
@@ -314,7 +398,7 @@ macro_rules! for_each_universe_operation {
         ["Replace session context entries", "Replaces active tool results and user messages in place by entry id, with per-entry results, e.g. to withdraw content the provider rejects. Entries keep their ids, positions, and kinds, so a tool result takes only text and its call stays answered. Refused while a run is active; ids no longer in context report absent."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ControlSession),
         http: (POST, "/api/v1/universes/{universe}/sessions/{sessionId}/context/replace", [("sessionId", "sessionId")], [], Json, Ok),
     $crate::METHOD_SESSION_CONTEXT_COMPACT => compact_context($crate::ContextCompactParams) -> $crate::ContextCompactResponse =>
-        ["Compact session context", "Performs one standalone compaction in any automatic mode, including Disabled, and waits for its outcome. Active work queues it until a safe turn boundary. A failed compaction leaves the context unchanged and fails the call with its reason. A wait that runs out fails with operationPending while it can still complete; session events report the outcome."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ControlSession),
+        ["Compact session context", "Requests one standalone compaction in any automatic mode, including Disabled. Returns once it is accepted, running or queued until a safe turn boundary, not when it finishes. A refusal, such as one already pending, fails the call. Session events report the outcome; a failed one leaves the context unchanged. A wait that runs out fails with operationPending."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ControlSession),
         http: (POST, "/api/v1/universes/{universe}/sessions/{sessionId}/context/compact", [("sessionId", "sessionId")], [], Json, Ok),
     $crate::METHOD_SESSION_RUNS_START => start_run($crate::RunStartParams) -> $crate::RunStartResponse =>
         ["Start an agent run", "Returns once the run is accepted — queued behind an active run, or running — not when it finishes. A compacting session holds the request; if the wait runs out the call fails with operationPending and the submission id, and the run still starts later. Retrying with that id cannot start a second run. Follow session events or reread the session."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ControlSession),
@@ -347,13 +431,13 @@ macro_rules! for_each_universe_operation {
         ["Deactivate the session environment", "Clears active environment selection without changing or closing the universe environment."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureSession),
         http: (DELETE, "/api/v1/universes/{universe}/sessions/{sessionId}/active-environment", [("sessionId", "sessionId")], [], Json, Ok),
     $crate::METHOD_ENVIRONMENTS_CREDENTIALS_BIND => bind_environment_credential($crate::EnvironmentCredentialBindParams) -> $crate::EnvironmentCredentialBindResponse =>
-        ["Bind a credential into an environment", "Maps an environment variable name to a retrievable credential grant or to a model API key provider's stored key. Commands in the environment receive the plain value, so a brokered grant and any other provider credential are refused. Requires configuring resources in the universe. The response exposes only the source handle, never secret material."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
+        ["Bind a credential into an environment", "Maps an environment variable name to a retrievable credential or to a bindable model API key provider's stored key, from one of the universe's vaults. Commands in the environment receive the plain value, so a brokered credential and any other provider credential are refused. The response names the source and its vault, never secret material."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
         http: (PUT, "/api/v1/universes/{universe}/environments/{environmentId}/credentials/{envName}", [("environmentId", "environmentId"), ("envName", "envName")], [], Json, Ok),
     $crate::METHOD_ENVIRONMENTS_CREDENTIALS_LIST => list_environment_credentials($crate::EnvironmentCredentialListParams) -> $crate::EnvironmentCredentialListResponse =>
         ["List environment credential bindings", "Returns variable names and credential source handles for a universe environment; resolved secret values are never returned."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
         http: (GET, "/api/v1/universes/{universe}/environments/{environmentId}/credentials", [("environmentId", "environmentId")], [], Json, Ok),
     $crate::METHOD_ENVIRONMENTS_CREDENTIALS_UNBIND => unbind_environment_credential($crate::EnvironmentCredentialUnbindParams) -> $crate::EnvironmentCredentialUnbindResponse =>
-        ["Unbind an environment credential", "Removes one variable-to-credential mapping without deleting the underlying grant or provider credential."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
+        ["Unbind an environment credential", "Removes one variable-to-credential mapping without deleting the credential or provider it names."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
         http: (DELETE, "/api/v1/universes/{universe}/environments/{environmentId}/credentials/{envName}", [("environmentId", "environmentId"), ("envName", "envName")], [], Json, Ok),
     $crate::METHOD_ENVIRONMENTS_CREATE => create_environment($crate::EnvironmentCreateParams) -> $crate::EnvironmentCreateResponse =>
         ["Create an environment", "Creates a provisioned environment, attributed to the caller, from a template of a provider enabled for the universe. Idempotent per requestId: same inputs, same environment; others conflict. Provisioning until the target's first envd handshake, then open; idle overrides the template default."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
@@ -440,13 +524,13 @@ macro_rules! for_each_universe_operation {
         ["Cancel transcription", "Cancel unfinished transcription. Repeated cancellation is safe; completed results remain unchanged. Caller ownership is enforced by the external gate."], access: $crate::MethodAccess::Universe($crate::UniverseAction::UseResource),
         http: (POST, "/api/v1/universes/{universe}/transcriptions/{transcriptionId}/cancel", [("transcriptionId", "transcriptionId")], [], Json, Ok),
     $crate::METHOD_MODELS_DEFAULTS_READ => read_model_defaults($crate::ModelDefaultsReadParams) -> $crate::ModelDefaultsResponse =>
-        ["Read universe model defaults", "Returns the revision and independent agentRun and speechToText selections. Revision zero means no update has been made. Does not contact model providers."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
+        ["Read universe model defaults", "Returns the revision and the universe's agentRun and speechToText selections; an unset slot is null. Revision zero means no update has been made. Does not contact model providers."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
         http: (GET, "/api/v1/universes/{universe}/model-defaults", [], [], Json, Ok),
     $crate::METHOD_MODELS_DEFAULTS_PUT => put_model_defaults($crate::ModelDefaultsPutParams) -> $crate::ModelDefaultsResponse =>
-        ["Set a universe model default", "Sets or explicitly clears one purpose slot. With expectedRevision the write is refused if the defaults changed since. Existing sessions and admitted work keep their model. Validates the purpose and protocol without contacting provider discovery."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
+        ["Set a universe model default", "Sets or explicitly clears one purpose slot; once cleared, a session naming no model is refused with modelDefaultUnset. With expectedRevision the write is refused if the defaults changed since. Existing sessions and admitted work keep their model. A model the deployment does not allow is refused with modelNotAllowed. Does not contact provider discovery."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
         http: (PUT, "/api/v1/universes/{universe}/model-defaults/{slot}", [("slot", "slot")], [], Json, Ok),
     $crate::METHOD_MODELS_LIST => list_models($crate::ModelListParams) -> $crate::ModelListResponse =>
-        ["Discover available models", "Queries supported providers directly, with a brief process-local burst cache, and returns best-effort selectable routes. One provider failure does not discard successful results from others."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
+        ["Discover available models", "Queries each provider directly, with a brief process-local cache, and merges the model facts of built-in data, the provider and the deployment's catalog files. Denied and disallowed models, and on agent APIs models without tool support, are never listed. Each provider names the vault it resolved from; one provider failure does not discard the others."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
         http: (GET, "/api/v1/universes/{universe}/models", [], ["selectableOnly"], Json, Ok),
     $crate::METHOD_PROFILES_CREATE => create_profile($crate::ProfileCreateParams) -> $crate::ProfileCreateResponse =>
         ["Create an agent profile", "Creates a new universe-scoped reusable profile document; use profiles/put for create-or-replace revision semantics."], access: $crate::MethodAccess::Universe($crate::UniverseAction::CreateProfile),
@@ -497,16 +581,13 @@ macro_rules! for_each_universe_operation {
         ["Delete a VFS workspace", "Deletes the mutable workspace record; immutable snapshots and blobs remain content-addressed resources."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
         http: (DELETE, "/api/v1/universes/{universe}/vfs/workspaces/{workspaceId}", [("workspaceId", "workspaceId")], [], Json, Ok),
     $crate::METHOD_MCP_SERVERS_PUT => put_mcp_server($crate::McpServerPutParams) -> $crate::McpServerPutResponse =>
-        ["Create or replace an MCP server record", "Stores the complete catalog document with its optional credential grant. A new server is attributed to the caller. Use expectedRevision when replacing; token material is never accepted or returned, but serverUrl is stored and shown as written, so keep secrets out of it."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
+        ["Create or replace an MCP server record", "Stores the complete catalog document with its optional credential from one of the universe's vaults. A new server is attributed to the caller. Use expectedRevision when replacing; token material is never accepted or returned, but serverUrl is stored and shown as written, so keep secrets out of it."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
         http: (PUT, "/api/v1/universes/{universe}/mcp/servers/{serverId}", [("serverId", "server.serverId")], [], Json, Ok),
-    $crate::METHOD_MCP_SERVERS_AUTH_DISCOVER => discover_mcp_server_auth($crate::McpServerAuthDiscoverParams) -> $crate::McpServerAuthDiscoverResponse =>
-        ["Discover MCP server authentication", "Looks for standards-based OAuth protected-resource metadata without creating a server, OAuth client, flow, or grant. An absent OAuth result is inconclusive and callers must allow manual auth selection."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
-        http: (POST, "/api/v1/universes/{universe}/mcp/auth/discover", [], [], Json, Ok),
     $crate::METHOD_MCP_SERVERS_TOOLS_DISCOVER => discover_mcp_server_tools($crate::McpServerToolsDiscoverParams) -> $crate::McpServerToolsDiscoverResponse =>
         ["Discover MCP server tools", "Connects directly to the configured MCP server with its current universe credential and returns one bounded live tools/list result. The inventory is never persisted or cached and no tool is invoked."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
         http: (POST, "/api/v1/universes/{universe}/mcp/servers/{serverId}/tools/discover", [("serverId", "serverId")], [], Json, Ok),
     $crate::METHOD_MCP_SERVERS_READ => read_mcp_server($crate::McpServerReadParams) -> $crate::McpServerReadResponse =>
-        ["Read an MCP server record", "Returns one catalog document with defaults, auth policy, non-secret grant binding, status, and revision; no credential value is exposed."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
+        ["Read an MCP server record", "Returns one catalog document with defaults, auth policy, non-secret credential binding, status, and revision; no credential value is exposed."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
         http: (GET, "/api/v1/universes/{universe}/mcp/servers/{serverId}", [("serverId", "serverId")], [], Json, Ok),
     $crate::METHOD_MCP_SERVERS_LIST => list_mcp_servers($crate::McpServerListParams) -> $crate::McpServerListResponse =>
         ["List MCP server records", "Lists the universe catalog entries, optionally filtered by lifecycle/configuration status."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
@@ -514,63 +595,12 @@ macro_rules! for_each_universe_operation {
     $crate::METHOD_MCP_SERVERS_DELETE => delete_mcp_server($crate::McpServerDeleteParams) -> $crate::McpServerDeleteResponse =>
         ["Delete an MCP server record", "Deletes the catalog document. Existing session configs that reference it are not silently rewritten and may need explicit reconfiguration."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
         http: (DELETE, "/api/v1/universes/{universe}/mcp/servers/{serverId}", [("serverId", "serverId")], [], Json, Ok),
-    $crate::METHOD_CREDENTIALS_GRANTS_IMPORT => import_credential_grant($crate::CredentialGrantImportParams) -> $crate::CredentialGrantImportResponse =>
-        ["Import a token credential", "Accepts a plaintext token, encrypts it immediately, and returns only grant metadata/token-presence flags. Brokered is the default; exposure is immutable, and only a retrievable credential can be leased to a service or bound into an environment."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
-        http: (POST, "/api/v1/universes/{universe}/credentials/grants/actions/import", [], [], Json, Ok),
-    $crate::METHOD_CREDENTIALS_GRANTS_LEASE => lease_credential_grant($crate::CredentialGrantLeaseParams) -> $crate::CredentialGrantLeaseResponse =>
-        ["Lease a retrievable credential grant", "Service callers only. Resolves the current access token through the broker, records the lease, and returns it once. Cache only in memory until expiry minus margin (or at most five minutes without expiry), re-lease after target 401/403, and never persist or place the token in workflow payloads."], access: $crate::MethodAccess::Service,
-        http: (POST, "/api/v1/universes/{universe}/credentials/grants/{grantId}/lease", [("grantId", "grantId")], [], Json, Ok),
-    $crate::METHOD_CREDENTIALS_GRANTS_READ => read_credential_grant($crate::CredentialGrantReadParams) -> $crate::CredentialGrantReadResponse =>
-        ["Read credential grant metadata", "Returns creator attribution, provider binding, scopes, audience, expiry, status, and token-presence flags; access and refresh token values are never returned."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
-        http: (GET, "/api/v1/universes/{universe}/credentials/grants/{grantId}", [("grantId", "grantId")], [], Json, Ok),
-    $crate::METHOD_CREDENTIALS_GRANTS_LIST => list_credential_grants($crate::CredentialGrantListParams) -> $crate::CredentialGrantListResponse =>
-        ["List credential grants", "Lists non-secret grant metadata for the universe, optionally filtered by status."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
-        http: (GET, "/api/v1/universes/{universe}/credentials/grants", [], ["status"], Json, Ok),
-    $crate::METHOD_CREDENTIALS_GRANTS_PUT => put_credential_grant($crate::CredentialGrantPutParams) -> $crate::CredentialGrantPutResponse =>
-        ["Declare a token credential", "Makes the token credential of this id exist with these settings. A supplied token is encrypted and replaces a different stored one; without one the value is kept, or a missing credential is created without one and fails every use until it is set. Repeating it changes nothing. Conflict: another kind of grant, a revoked one, or changed exposure."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
-        http: (PUT, "/api/v1/universes/{universe}/credentials/grants/{grantId}", [("grantId", "grantId")], [], Json, Ok),
-    $crate::METHOD_CREDENTIALS_GRANTS_REVOKE => revoke_credential_grant($crate::CredentialGrantRevokeParams) -> $crate::CredentialGrantRevokeResponse =>
-        ["Revoke a credential grant", "Marks the grant unusable by token consumers while retaining non-secret audit metadata."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
-        http: (POST, "/api/v1/universes/{universe}/credentials/grants/{grantId}/revoke", [("grantId", "grantId")], [], Json, Ok),
-    $crate::METHOD_CREDENTIALS_CLIENTS_CREATE => create_credential_client($crate::CredentialClientCreateParams) -> $crate::CredentialClientCreateResponse =>
-        ["Register an OAuth client", "Stores provider endpoints and client identity; an optional plaintext client secret is encrypted and represented thereafter only by hasClientSecret."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
-        http: (POST, "/api/v1/universes/{universe}/credentials/clients", [], [], Json, Ok),
-    $crate::METHOD_CREDENTIALS_CLIENTS_READ => read_credential_client($crate::CredentialClientReadParams) -> $crate::CredentialClientReadResponse =>
-        ["Read OAuth client metadata", "Returns endpoints, public client identity, defaults, and secret-presence state; the client secret is never returned."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
-        http: (GET, "/api/v1/universes/{universe}/credentials/clients/{clientId}", [("clientId", "clientId")], [], Json, Ok),
-    $crate::METHOD_CREDENTIALS_CLIENTS_LIST => list_credential_clients($crate::CredentialClientListParams) -> $crate::CredentialClientListResponse =>
-        ["List OAuth clients", "Lists non-secret OAuth client registrations in the universe."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
-        http: (GET, "/api/v1/universes/{universe}/credentials/clients", [], [], Json, Ok),
-    $crate::METHOD_CREDENTIALS_CLIENTS_DELETE => delete_credential_client($crate::CredentialClientDeleteParams) -> $crate::CredentialClientDeleteResponse =>
-        ["Delete an OAuth client", "Deletes the client registration and its stored client secret; grants already created from it remain separate records."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
-        http: (DELETE, "/api/v1/universes/{universe}/credentials/clients/{clientId}", [("clientId", "clientId")], [], Json, Ok),
-    $crate::METHOD_CREDENTIALS_FLOWS_START => start_credential_flow($crate::CredentialFlowStartParams) -> $crate::CredentialFlowStartResponse =>
-        ["Start an OAuth authorization flow", "Creates a short-lived PKCE flow carrying the immutable grant exposure choice and returns a browser authorization URL containing one-time state. Treat the URL as sensitive and poll credentials/flows/read for completion."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
-        http: (POST, "/api/v1/universes/{universe}/credentials/flows", [], [], Json, Ok),
-    $crate::METHOD_CREDENTIALS_FLOWS_READ => read_credential_flow_status($crate::CredentialFlowStatusParams) -> $crate::CredentialFlowStatusResponse =>
-        ["Read OAuth flow status", "Polls a flow's pending/completed/failed/expired state and returns the resulting grant id when authorization succeeds; no token value is exposed."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
-        http: (GET, "/api/v1/universes/{universe}/credentials/flows/{flowId}", [("flowId", "flowId")], [], Json, Ok),
-    $crate::METHOD_CREDENTIALS_PROVIDERS_CREATE => create_credential_provider($crate::CredentialProviderCreateParams) -> $crate::CredentialProviderCreateResponse =>
-        ["Register a credential provider", "Creates a model or GitHub credential source. Plaintext API keys/private keys are encrypted on receipt and later represented only by configuration plus hasCredential."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
-        http: (POST, "/api/v1/universes/{universe}/credentials/providers", [], [], Json, Ok),
-    $crate::METHOD_CREDENTIALS_PROVIDERS_PUT => put_credential_provider($crate::CredentialProviderPutParams) -> $crate::CredentialProviderPutResponse =>
-        ["Declare a credential provider", "Makes the provider of this id exist with this configuration and, if given, this credential; one left out is kept, removed only by clearCredential. A missing provider is created, a model API key provider possibly without its key; one that differs is rewritten in place after the new settings validate, atomically. Repeating it changes nothing."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
-        http: (PUT, "/api/v1/universes/{universe}/credentials/providers/{providerId}", [("providerId", "providerId")], [], Json, Ok),
-    $crate::METHOD_CREDENTIALS_PROVIDERS_READ => read_credential_provider($crate::CredentialProviderReadParams) -> $crate::CredentialProviderReadResponse =>
-        ["Read credential provider metadata", "Returns provider kind, non-secret configuration, credential-presence state, and status; stored credentials are never returned."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
-        http: (GET, "/api/v1/universes/{universe}/credentials/providers/{providerId}", [("providerId", "providerId")], [], Json, Ok),
-    $crate::METHOD_CREDENTIALS_PROVIDERS_LIST => list_credential_providers($crate::CredentialProviderListParams) -> $crate::CredentialProviderListResponse =>
-        ["List credential providers", "Lists non-secret model/GitHub provider registrations for the universe."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
-        http: (GET, "/api/v1/universes/{universe}/credentials/providers", [], [], Json, Ok),
-    $crate::METHOD_CREDENTIALS_PROVIDERS_DELETE => delete_credential_provider($crate::CredentialProviderDeleteParams) -> $crate::CredentialProviderDeleteResponse =>
-        ["Delete a credential provider", "Deletes the provider registration and its directly stored credential; separately stored grants remain independent records."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
-        http: (DELETE, "/api/v1/universes/{universe}/credentials/providers/{providerId}", [("providerId", "providerId")], [], Json, Ok),
-    $crate::METHOD_CREDENTIALS_GITHUB_INSTALLATIONS_LIST => list_github_installations($crate::CredentialGitHubInstallationListParams) -> $crate::CredentialGitHubInstallationListResponse =>
-        ["List GitHub App installations", "Uses the registered GitHub App provider credential to query accessible installations and returns account/permission metadata without tokens."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
-        http: (GET, "/api/v1/universes/{universe}/credentials/providers/{providerId}/github/installations", [("providerId", "providerId")], [], Json, Ok),
-    $crate::METHOD_CREDENTIALS_GITHUB_INSTALLATIONS_GRANT => grant_github_installation($crate::CredentialGitHubInstallationGrantParams) -> $crate::CredentialGitHubInstallationGrantResponse =>
-        ["Grant access to a GitHub App installation", "Creates or refreshes a universe credential grant for one accessible installation. This method never returns a token: the broker mints short-lived installation tokens when the grant is used. Brokered is the default; only a grant created retrievable can be bound into an environment or leased to a service."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
-        http: (POST, "/api/v1/universes/{universe}/credentials/providers/{providerId}/github/installations/{installationId}/grant", [("providerId", "providerId"), ("installationId", "installationId")], [], Json, Ok),
+    $crate::METHOD_VAULTS_LIST => list_universe_vaults($crate::UniverseVaultListParams) -> $crate::UniverseVaultListResponse =>
+        ["List the universe's vaults", "Returns the vaults the universe uses in lookup order, its own first and then its shared vaults, each with the non-secret metadata of its credentials and providers. A model provider is looked up in this order and the first record with its id is used whole. Values are never returned. Each vault's contents are managed through the vault methods."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
+        http: (GET, "/api/v1/universes/{universe}/vaults", [], [], Json, Ok),
+    $crate::METHOD_CREDENTIALS_LEASE => lease_credential($crate::CredentialLeaseParams) -> $crate::CredentialLeaseResponse =>
+        ["Lease a retrievable credential", "Service callers only. Resolves the current access token of a credential in the universe's own vault through the broker, records the lease, and returns it once. Cache only in memory until expiry minus margin (or at most five minutes without expiry), re-lease after target 401/403, and never persist or place the token in workflow payloads."], access: $crate::MethodAccess::Service,
+        http: (POST, "/api/v1/universes/{universe}/credential-leases", [], [], Json, Ok),
     $crate::METHOD_BOTS_CREATE => create_bot($crate::BotCreateParams) -> $crate::BotCreateResponse =>
         ["Create a bot", "Creates the bot record, optionally with its triggers, and starts its controller. Fails if the bot id exists; a trigger failure rolls the bot back. Returns the created webhook triggers' ingest paths by trigger id."], access: $crate::MethodAccess::Universe($crate::UniverseAction::CreateBot),
         http: (POST, "/api/v1/universes/{universe}/bots", [], [], Json, Ok),
@@ -596,7 +626,7 @@ macro_rules! for_each_universe_operation {
         ["Rotate a bot session", "Asks the controller to close one of the bot's sessions at its next idle boundary and continue on a fresh generation; queued deliveries follow."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ManageBot),
         http: (POST, "/api/v1/universes/{universe}/bots/{botId}/sessions/rotate", [("botId", "botId")], [], Json, Ok),
     $crate::METHOD_BOTS_TRIGGERS_PUT => put_bot_trigger($crate::BotTriggerPutParams) -> $crate::BotTriggerPutResponse =>
-        ["Create or replace a trigger", "Validates the trigger document (CEL parses, grants exist, one inbox per bot), reconciles its Temporal Schedule, and stores it. A poll spec edit resets the cursor; a webhook keeps its URL token. Returns a webhook's ingest path beside the view."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ManageBot),
+        ["Create or replace a trigger", "Validates the trigger document (CEL parses, credentials exist, one inbox per bot), reconciles its Temporal Schedule, and stores it. A poll spec edit resets the cursor; a webhook keeps its URL token. Returns a webhook's ingest path beside the view."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ManageBot),
         http: (PUT, "/api/v1/universes/{universe}/bots/{botId}/triggers/{triggerId}", [("botId", "botId"), ("triggerId", "trigger.triggerId")], [], Json, Ok),
     $crate::METHOD_BOTS_TRIGGERS_READ => read_bot_trigger($crate::BotTriggerReadParams) -> $crate::BotTriggerReadResponse =>
         ["Read a trigger", "Returns one trigger with its incidents and cursor. Read a webhook's ingest path through bots/triggers/secrets/read."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),

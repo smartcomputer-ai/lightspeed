@@ -34,6 +34,13 @@ export function formatUploadBytes(bytes: number): string {
   return `${bytes} bytes`;
 }
 
+/// A workspace id the Platform creates: stricter than the runtime's rule, so
+/// an id made anywhere can also be made through the web.
+export const workspaceIdSchema = z
+  .string()
+  .regex(/^[a-z0-9][a-z0-9._-]*$/)
+  .max(80);
+
 export function validWorkspaceTransferPath(path: string): boolean {
   return (
     path.length > 0 &&

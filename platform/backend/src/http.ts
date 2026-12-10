@@ -1,7 +1,7 @@
 import { LightspeedApiError } from "@lightspeed-ai/sdk";
 import { WorkspaceTransferError } from "@lightspeed-ai/platform-shared";
 import { isUniverseHandleViolation, universeHandleTakenMessage } from "./universe-handles.js";
-import { RuntimeUnconfigured, GateRefusal } from "./runtime-client.js";
+import { RuntimeUnconfigured, GateRefusal, TemplateLockRefusal } from "./runtime-client.js";
 import type { Context } from "hono";
 import { HTTPException } from "hono/http-exception";
 import type { ZodType } from "zod";
@@ -46,6 +46,10 @@ export async function withApiErrors(
     if (error instanceof RuntimeUnconfigured) {
       return c.json({ error: error.message }, 501);
     }
+    // The web app tells a managed resource from a stale one by the code.
+    if (error instanceof TemplateLockRefusal) {
+      return c.json({ error: error.message, code: "managedByTemplate", templateId: error.templateId, templateHandle: error.templateHandle, owner: error.owner }, 409);
+    }
     if (error instanceof GateRefusal) {
       return c.json({ error: error.status === 404 ? "not found" : error.message }, error.status);
     }
@@ -54,6 +58,10 @@ export async function withApiErrors(
     if (code === "23505") return c.json({ error: "record already exists" }, 409);
     if (error instanceof LightspeedApiError) {
       if (error.kind === "modelDefaultUnset") return c.json({ error: error.message, kind: error.kind, modelDefaultSlot: error.data?.modelDefaultSlot }, 400);
+      // The runtime answers 422 for both; this API's error union has no 422,
+      // and the caller must change the model or the attachment either way.
+      if (error.kind === "modelNotAllowed") return c.json({ error: error.message, kind: error.kind, modelRefusal: error.data?.modelRefusal ?? undefined }, 400);
+      if (error.kind === "inputTypeUnsupported") return c.json({ error: error.message, kind: error.kind }, 400);
       if (error.kind === "operationPending") return c.json({ error: error.message, kind: error.kind, submissionId: error.data?.submissionId }, 409);
       if (error.kind === "invalidRequest" || error.kind === "audioBlobTooLarge") return c.json({ error: error.message }, 400);
       // Core refusing the Platform means its own runtime token or gate is wrong: the
@@ -63,9 +71,9 @@ export async function withApiErrors(
       if (error.kind === "rejected") return c.json({ error: error.message }, 409);
       if (error.kind === "sessionExecutionStopped") return c.json({ error: error.message, kind: error.kind }, 409);
       if (error.kind === "gone") return c.json({ error: error.message, kind: error.kind }, 410);
-      if (error.kind === "notFound") {
-        return c.json({ error: "not found in runtime" }, 404);
-      }
+      // The runtime's text names only the resource kind and the id the
+      // caller supplied, which tells the caller what to fix.
+      if (error.kind === "notFound") return c.json({ error: error.message }, 404);
       if (error.kind === "conflict") {
         return c.json({ error: `runtime conflict: ${error.message}` }, 409);
       }

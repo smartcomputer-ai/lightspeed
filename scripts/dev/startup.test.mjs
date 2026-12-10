@@ -130,6 +130,30 @@ test("failed runtime readiness never spawns Platform", { timeout: 5_000 }, async
   assert.deepEqual(started, ["runtime"]);
 });
 
+test("setup before a process runs after its dependency is ready and can change its environment", async () => {
+  const events = [];
+  await startProcesses([
+    { name: "runtime" },
+    {
+      name: "platform", env: { PATH: "/bin" }, startAfter: { name: "runtime gateway" },
+      beforeStart: async (process) => { events.push("setup"); process.env.SEEDED = "true"; },
+    },
+  ], {
+    start: (process) => events.push(`start ${process.name} ${process.env?.SEEDED ?? ""}`.trim()),
+    wait: async (service) => { events.push(`ready ${service.name}`); },
+  });
+  assert.deepEqual(events, ["start runtime", "ready runtime gateway", "setup", "start platform true"]);
+});
+
+test("failed setup never starts its process", async () => {
+  const started = [];
+  await assert.rejects(startProcesses([
+    { name: "runtime" },
+    { name: "platform", beforeStart: async () => { throw new Error("vault setup failed"); } },
+  ], { start: (process) => started.push(process.name), wait: async () => {} }), /vault setup failed/);
+  assert.deepEqual(started, ["runtime"]);
+});
+
 test("stopping a dependency wait does not start the waiting process or report a timeout", async () => {
   let stopping = false;
   const started = [];
@@ -159,6 +183,26 @@ test("readiness distinguishes a refused connection from an HTTP failure", { time
 });
 
 
+for (const profile of ["full", "platform"]) {
+  test(`${profile} ${profile === "full" ? "lets" : "does not let"} Platform sign-in reach loopback servers`, () => {
+    const env = { ...process.env };
+    delete env.LIGHTSPEED_PLATFORM_OAUTH_PRIVATE_NETWORKS;
+    const output = execFileSync(process.execPath, ["scripts/dev/stack.mjs", "--plan", "--no-envd", profile], {
+      cwd: repoRoot, encoding: "utf8", env,
+    });
+    const expected = profile === "full" ? "localhost,127\\.0\\.0\\.1,::1" : "none";
+    assert.match(output, new RegExp(`^platform OAuth private networks: ${expected}$`, "m"));
+  });
+}
+
+test("an explicit Platform OAuth private-network list remains authoritative", () => {
+  const output = execFileSync(process.execPath, ["scripts/dev/stack.mjs", "--plan", "--no-envd", "full"], {
+    cwd: repoRoot, encoding: "utf8",
+    env: { ...process.env, LIGHTSPEED_PLATFORM_OAUTH_PRIVATE_NETWORKS: "10.0.0.0/8" },
+  });
+  assert.match(output, /^platform OAuth private networks: 10\.0\.0\.0\/8$/m);
+});
+
 test("full profile routes Configurator through Platform", () => {
   const output = execFileSync(process.execPath, ["scripts/dev/stack.mjs", "--plan", "--no-envd", "full"], {
     cwd: repoRoot, encoding: "utf8", env: { ...process.env },
@@ -167,12 +211,26 @@ test("full profile routes Configurator through Platform", () => {
 });
 
 for (const profile of ["runtime", "full"]) {
-  test(`${profile} preflights and waits for private HTTP API, public callbacks, and environment routes separately`, () => {
+  test(`${profile} preflights and waits for private HTTP API, public webhooks, and environment routes separately`, () => {
     const output = execFileSync(process.execPath, ["scripts/dev/stack.mjs", "--plan", "--no-envd", profile], {
       cwd: repoRoot, encoding: "utf8", env: { ...process.env, LIGHTSPEED_GATEWAY_BIND: "127.0.0.1:28080", LIGHTSPEED_PUBLIC_BIND: "127.0.0.1:28082", LIGHTSPEED_ENVIRONMENT_GATEWAY_BIND: "127.0.0.1:28083" },
     });
     assert.match(output, /^ready: runtime gateway -> http:\/\/127\.0\.0\.1:28080\/health$/m);
     assert.match(output, /^ready: runtime public -> http:\/\/127\.0\.0\.1:28082\/health$/m);
     assert.match(output, /^ready: environment gateway -> http:\/\/127\.0\.0\.1:28083\/health$/m);
+  });
+}
+
+for (const profile of ["runtime", "full"]) {
+  test(`${profile} plans the shared development vault from .env keys without printing them`, () => {
+    const plan = (env) => execFileSync(process.execPath, ["scripts/dev/stack.mjs", "--plan", "--no-envd", profile], {
+      cwd: repoRoot, encoding: "utf8", env: { ...process.env, ...env },
+    });
+    const configured = plan({ OPENAI_API_KEY: "sk-plan-secret", ANTHROPIC_API_KEY: "set_your_anthropic_key" });
+    assert.match(configured, /^development vault: development \(openai from \.env; startup removes any stored anthropic key\)$/m);
+    assert.doesNotMatch(configured, /sk-plan-secret/);
+    assert.match(plan({ OPENAI_API_KEY: "sk-a", ANTHROPIC_API_KEY: "sk-b" }), /^development vault: development \(openai, anthropic from \.env\)$/m);
+    // Keys an earlier run stored are deleted, not left in use.
+    assert.match(plan({ OPENAI_API_KEY: "", ANTHROPIC_API_KEY: "" }), /^development vault: development \(no keys from \.env; startup removes any stored openai or anthropic key\)$/m);
   });
 }

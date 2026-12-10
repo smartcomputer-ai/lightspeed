@@ -5,10 +5,10 @@ import type { ModelListResponse, SecretProvider, SecretsInventory } from "@/api"
 /// and model discovery that use it fail until the key is set. Disabled and
 /// legacy rows say so on their own and are left out.
 export function modelProviderNeedsKey(
-  provider: Pick<SecretProvider, "config" | "hasCredential" | "status" | "usableForModels">,
+  provider: Pick<SecretProvider, "config" | "hasSecret" | "status" | "usableForModels">,
 ): boolean {
   return provider.config.type === "modelApiKey"
-    && !provider.hasCredential
+    && !provider.hasSecret
     && provider.status !== "disabled"
     && provider.usableForModels;
 }

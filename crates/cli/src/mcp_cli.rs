@@ -25,9 +25,20 @@ enum McpServerCommand {
     /// Bind or clear the universe credential for a configured server.
     #[command(name = "credential", visible_alias = "credentials")]
     Credential(McpServerCredentialArgs),
-    /// Run MCP OAuth login and bind the resulting grant to this server.
+    /// Not available: OAuth sign-in to an MCP server happens in the Platform.
     Login(McpServerLoginArgs),
 }
+
+impl McpArgs {
+    /// Whether the command runs without a connection.
+    pub(crate) fn offline(&self) -> bool {
+        matches!(self.command, McpServerCommand::Login(_))
+    }
+}
+
+/// Where `mcp login` sends the user instead; the CLI has no sign-in flow.
+const MCP_LOGIN_IN_PLATFORM: &str =
+    "Sign-in happens in the Platform: open the MCP server in the web app and choose Connect.";
 
 #[derive(Args, Debug, Clone)]
 struct McpServerCredentialArgs {
@@ -37,9 +48,9 @@ struct McpServerCredentialArgs {
 
 #[derive(Subcommand, Debug, Clone)]
 enum McpServerCredentialCommand {
-    /// Bind an existing universe credential grant.
+    /// Bind an existing credential.
     Set(McpServerCredentialSetArgs),
-    /// Remove the server's current grant binding.
+    /// Remove the server's current credential binding.
     Clear(McpServerCredentialClearArgs),
 }
 
@@ -49,9 +60,14 @@ struct McpServerCredentialSetArgs {
     json: bool,
     /// Configured MCP server id.
     server_id: String,
-    /// Existing universe credential grant id.
-    #[arg(long = "grant")]
-    grant_id: String,
+    /// Existing credential id.
+    #[arg(long = "credential")]
+    credential_id: String,
+    /// The vault that holds the credential: a shared vault of the universe, by
+    /// handle or UUID, or the universe's UUID for its own vault. Omitted,
+    /// the credential is looked up through the universe's vaults.
+    #[arg(long = "credential-vault", value_name = "VAULT")]
+    credential_vault: Option<String>,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -62,18 +78,17 @@ struct McpServerCredentialClearArgs {
     server_id: String,
 }
 
+/// Takes and ignores what the former sign-in command took, so every old
+/// invocation reaches the pointer to the Platform instead of a parse error.
 #[derive(Args, Debug, Clone)]
 struct McpServerLoginArgs {
-    #[arg(long)]
-    json: bool,
-    /// Configured OAuth MCP server id.
-    server_id: String,
-    /// Scope override. Repeat to request multiple.
-    #[arg(long = "scope")]
-    scopes: Vec<String>,
-    /// Audience override. Defaults to the server OAuth resource.
-    #[arg(long)]
-    audience: Option<String>,
+    #[arg(
+        hide = true,
+        num_args = 0..,
+        trailing_var_arg = true,
+        allow_hyphen_values = true
+    )]
+    ignored: Vec<String>,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -124,9 +139,18 @@ struct McpServerPutArgs {
     /// Auth requirement for this server.
     #[arg(long = "auth-policy", default_value_t = McpAuthPolicyArg::None)]
     auth_policy: McpAuthPolicyArg,
-    /// Universe credential grant bound to this configured server.
-    #[arg(long = "auth-grant-id")]
-    credential_grant_id: Option<String>,
+    /// Credential bound to this configured server.
+    #[arg(long = "credential")]
+    credential_id: Option<String>,
+    /// The vault that holds the --credential: a shared vault of the
+    /// universe, by handle or UUID, or the universe's UUID for its own
+    /// vault. Omitted, the credential is looked up through the universe's vaults.
+    #[arg(
+        long = "credential-vault",
+        value_name = "VAULT",
+        requires = "credential_id"
+    )]
+    credential_vault: Option<String>,
     /// Canonical OAuth resource URL (RFC 8707). Defaults to the server URL.
     /// Only valid with an OAuth auth policy.
     #[arg(long = "oauth-resource")]
@@ -148,11 +172,11 @@ struct McpServerPutArgs {
     /// Requires runtime execution.
     #[arg(long = "header", value_name = "NAME=VALUE")]
     headers: Vec<String>,
-    /// Extra request header carrying a saved static-token credential's token,
-    /// sent raw, as NAME=GRANT_ID. Repeat for several. Names that carry a
+    /// Extra request header carrying a saved static-token credential's secret,
+    /// sent raw, as NAME=CREDENTIAL_ID. Repeat for several. Names that carry a
     /// secret (`api-key`, `x-api-key`) are accepted only this way. Requires
     /// runtime execution.
-    #[arg(long = "header-credential", value_name = "NAME=GRANT_ID")]
+    #[arg(long = "header-credential", value_name = "NAME=CREDENTIAL_ID")]
     header_credentials: Vec<String>,
     /// Remote MCP endpoint URL.
     #[arg(long = "url")]
@@ -371,14 +395,18 @@ pub(crate) async fn handle(args: McpArgs) -> Result<()> {
         McpServerCommand::Read(args) => server_read(args).await,
         McpServerCommand::Delete(args) => server_delete(args).await,
         McpServerCommand::Credential(args) => server_credential(args).await,
-        McpServerCommand::Login(args) => server_login(args).await,
+        McpServerCommand::Login(_) => anyhow::bail!(MCP_LOGIN_IN_PLATFORM),
     }
 }
 
 async fn server_credential(args: McpServerCredentialArgs) -> Result<()> {
     match args.command {
         McpServerCredentialCommand::Set(args) => {
-            replace_server_credential(args.server_id, Some(args.grant_id), args.json).await
+            let credential = api::McpServerCredential::Credential {
+                credential_id: args.credential_id,
+                vault: args.credential_vault,
+            };
+            replace_server_credential(args.server_id, Some(credential), args.json).await
         }
         McpServerCredentialCommand::Clear(args) => {
             replace_server_credential(args.server_id, None, args.json).await
@@ -388,7 +416,7 @@ async fn server_credential(args: McpServerCredentialArgs) -> Result<()> {
 
 async fn replace_server_credential(
     server_id: String,
-    grant_id: Option<String>,
+    credential: Option<api::McpServerCredential>,
     json: bool,
 ) -> Result<()> {
     let api = HttpAgentApi::from_active();
@@ -399,18 +427,17 @@ async fn replace_server_credential(
         .await
         .map_err(crate::api_client::api_error)?
         .server;
-    put_server_credential(&api, current, grant_id, json).await
+    put_server_credential(&api, current, credential, json).await
 }
 
 async fn put_server_credential(
     api: &HttpAgentApi,
     current: api::McpServerView,
-    grant_id: Option<String>,
+    credential: Option<api::McpServerCredential>,
     json: bool,
 ) -> Result<()> {
     let mut server = server_input_from_view(&current);
-    server.credential =
-        grant_id.map(|grant_id| api::McpServerCredential::CredentialGrant { grant_id });
+    server.credential = credential;
     let required = matches!(
         server.auth_policy,
         api::McpServerAuthPolicy::RequiredBearer | api::McpServerAuthPolicy::RequiredOAuth { .. }
@@ -455,63 +482,6 @@ fn server_input_from_view(server: &api::McpServerView) -> api::McpServerInput {
     }
 }
 
-async fn server_login(args: McpServerLoginArgs) -> Result<()> {
-    let api = HttpAgentApi::from_active();
-    let current = api
-        .read_mcp_server(api::McpServerReadParams {
-            server_id: args.server_id.clone(),
-        })
-        .await
-        .map_err(crate::api_client::api_error)?
-        .server;
-    if !matches!(
-        &current.auth_policy,
-        api::McpServerAuthPolicy::OptionalOAuth { .. }
-            | api::McpServerAuthPolicy::RequiredOAuth { .. }
-    ) {
-        anyhow::bail!("MCP server {} does not use OAuth", current.server_id);
-    }
-    let started = api
-        .start_credential_flow(api::CredentialFlowStartParams {
-            exposure: api::CredentialGrantExposure::Brokered,
-            client_id: format!("mcp:{}", args.server_id),
-            scopes: (!args.scopes.is_empty()).then_some(args.scopes),
-            audience: args.audience,
-        })
-        .await
-        .map_err(crate::api_client::api_error)?;
-    eprintln!("Open this URL in your browser to authorize:");
-    eprintln!("{}", started.authorize_url);
-    eprintln!("flowId {}", started.flow_id);
-    eprintln!("Waiting for the authorization callback (ctrl-c to stop waiting)...");
-    loop {
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        let response = api
-            .read_credential_flow_status(api::CredentialFlowStatusParams {
-                flow_id: started.flow_id.clone(),
-            })
-            .await
-            .map_err(crate::api_client::api_error)?;
-        match response.flow.status {
-            api::CredentialFlowStatus::Pending => continue,
-            api::CredentialFlowStatus::Completed => {
-                let grant_id = response
-                    .flow
-                    .grant_id
-                    .ok_or_else(|| anyhow::anyhow!("completed MCP login returned no grant id"))?;
-                return put_server_credential(&api, current, Some(grant_id), args.json).await;
-            }
-            api::CredentialFlowStatus::Failed => anyhow::bail!(
-                "authorization failed: {}",
-                response.flow.error.as_deref().unwrap_or("unknown error")
-            ),
-            api::CredentialFlowStatus::Expired => {
-                anyhow::bail!("authorization flow expired before the callback completed")
-            }
-        }
-    }
-}
-
 async fn server_put(args: McpServerPutArgs) -> Result<()> {
     let auth_policy = auth_policy_from_args(&args)?;
     let headers = request_headers_from_args(&args.headers, &args.header_credentials)?;
@@ -520,8 +490,7 @@ async fn server_put(args: McpServerPutArgs) -> Result<()> {
         api::McpServerAuthPolicy::RequiredBearer | api::McpServerAuthPolicy::RequiredOAuth { .. }
     );
     let mut status: api::McpServerStatus = args.status.into();
-    if required_auth && args.credential_grant_id.is_none() && status == api::McpServerStatus::Active
-    {
+    if required_auth && args.credential_id.is_none() && status == api::McpServerStatus::Active {
         status = api::McpServerStatus::NeedsAuthConfig;
     }
     let api = HttpAgentApi::from_active();
@@ -540,9 +509,12 @@ async fn server_put(args: McpServerPutArgs) -> Result<()> {
                 defer_loading: defer_loading_arg(args.defer_loading, args.no_defer_loading),
                 allow_private_network: args.allow_private_network,
                 auth_policy,
-                credential: args
-                    .credential_grant_id
-                    .map(|grant_id| api::McpServerCredential::CredentialGrant { grant_id }),
+                credential: args.credential_id.map(|credential_id| {
+                    api::McpServerCredential::Credential {
+                        credential_id,
+                        vault: args.credential_vault,
+                    }
+                }),
                 headers,
                 status,
             },
@@ -703,7 +675,7 @@ mod tests {
             "--header",
             "X-Upstream-Url=https://tracker.example.com/?a=b",
             "--header-credential",
-            "X-Upstream-Token=authgrant_upstream",
+            "X-Upstream-Token=cred_upstream",
             "--url",
             "https://gateway.example.com/mcp",
         ])
@@ -720,7 +692,8 @@ mod tests {
         assert_eq!(
             headers.get("X-Upstream-Token"),
             Some(&api::RequestHeader::Credential {
-                grant_id: "authgrant_upstream".to_owned()
+                credential_id: "cred_upstream".to_owned(),
+                vault: None,
             })
         );
     }

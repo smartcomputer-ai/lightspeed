@@ -536,7 +536,7 @@ async def test_named_administration_helpers_preserve_targets_nulls_and_query_map
         client = AsyncLightspeedClient("https://runtime.test/base", universe="u", http_client=http)
         await client.list_universes(metadata={"team": "build"})
         await client.put_universe_configuration("target", protected=False, display_name=None)
-        await client.put_credential_grant("grant/one", token="secret", expires_at_ms=None)
+        await client.put_credential("vault/one", "credential/one", secret="secret", expires_at_ms=None)
         await client.put_bot(bot=bot, expected_revision=7)
         await client.read_bot_event("bot/one", seq=12)
         await client.put_environment_provider("provider/one", controller_endpoint="https://controller.test", credential=None, clear_credential=True)
@@ -544,8 +544,8 @@ async def test_named_administration_helpers_preserve_targets_nulls_and_query_map
     assert requests[0].url.path == "/base/api/v1/universes"
     assert requests[1].url.path == "/base/api/v1/universes/target/configuration"
     assert json.loads(requests[1].content) == {"protected": False, "displayName": None}
-    assert requests[2].url.raw_path == b"/base/api/v1/universes/u/credentials/grants/grant%2Fone"
-    assert json.loads(requests[2].content) == {"token": "secret", "expiresAtMs": None}
+    assert requests[2].url.raw_path == b"/base/api/v1/vaults/vault%2Fone/credentials/credential%2Fone"
+    assert json.loads(requests[2].content) == {"secret": "secret", "expiresAtMs": None}
     assert requests[3].url.raw_path == b"/base/api/v1/universes/u/bots/bot%2Fone"
     assert json.loads(requests[3].content) == {"bot": {key: value for key, value in bot.items() if key != "botId"}, "expectedRevision": 7}
     assert bot["botId"] == "bot/one", "helper must not mutate caller-owned nested input"

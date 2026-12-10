@@ -10,20 +10,127 @@ pub(super) fn map_store_error(error: store_pg::ModelDefaultsStoreError) -> Agent
     }
 }
 
-/// An explicit (already profile-merged) model never consults universe policy.
+/// The model a new session uses: the explicit (already profile-merged)
+/// selection, else the universe's default. An explicit model never consults
+/// the universe's defaults.
 pub(super) async fn creation_model(
     explicit: Option<ModelConfig>,
-    defaults: impl std::future::Future<Output = Result<api::ModelDefaults, AgentApiError>>,
+    universe: impl std::future::Future<Output = Result<api::ModelDefaults, AgentApiError>>,
 ) -> Result<ModelSelection, AgentApiError> {
     let model = match explicit {
         Some(model) => model,
-        None => defaults
-            .await?
-            .agent_run
-            .ok_or_else(|| AgentApiError::model_default_unset(api::ModelDefaultSlot::AgentRun))?,
+        None => default_model(api::ModelDefaultSlot::AgentRun, universe).await?,
     };
     api::ModelDefaultSlot::AgentRun.validate_model(&model)?;
     api_config::model_selection_from_api(model)
+}
+
+/// The universe's default for `slot`, else `modelDefaultUnset`.
+pub(super) async fn default_model(
+    slot: api::ModelDefaultSlot,
+    universe: impl std::future::Future<Output = Result<api::ModelDefaults, AgentApiError>>,
+) -> Result<ModelConfig, AgentApiError> {
+    universe
+        .await?
+        .model(slot)
+        .cloned()
+        .ok_or_else(|| AgentApiError::model_default_unset(slot))
+}
+
+impl GatewayAgentApi {
+    /// Admit a model a session or run is about to use: refused with
+    /// `modelNotAllowed` when the catalog does not allow it, and `effort`
+    /// checked against the API kind's vocabulary and the model's own efforts
+    /// when they are known. Reads the static catalog layers and provider
+    /// facts already cached, never the provider; run preparation checks
+    /// again with fresh facts.
+    pub(super) async fn admit_model(
+        &self,
+        model: &ModelSelection,
+        effort: Option<&str>,
+    ) -> Result<(), AgentApiError> {
+        let resolved = self
+            .model_discovery
+            .model_facts(model, FactsLookup::CachedOnly)
+            .await?;
+        match effort {
+            Some(effort) => {
+                api_config::validate_reasoning_effort(&model.api_kind, effort)?;
+                api_config::validate_model_reasoning_effort(
+                    model,
+                    effort,
+                    resolved.facts.reasoning_efforts.as_deref(),
+                )
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// `effort` against the API kind's vocabulary and the model's own efforts
+    /// when they are known, for a model already in use: the catalog's refusal
+    /// is left to run preparation.
+    pub(super) async fn validate_model_effort(
+        &self,
+        model: &ModelSelection,
+        effort: Option<&str>,
+    ) -> Result<(), AgentApiError> {
+        let Some(effort) = effort else {
+            return Ok(());
+        };
+        api_config::validate_reasoning_effort(&model.api_kind, effort)?;
+        let resolved = self
+            .model_discovery
+            .known_facts(&model.provider_id, &model.model, FactsLookup::CachedOnly)
+            .await;
+        api_config::validate_model_reasoning_effort(
+            model,
+            effort,
+            resolved.facts.reasoning_efforts.as_deref(),
+        )
+    }
+
+    /// Admit a model selection named by its API kind string, the
+    /// transcription kind included: refused when the catalog does not allow
+    /// it for that use.
+    pub(super) async fn admit_model_config(
+        &self,
+        model: &ModelConfig,
+    ) -> Result<(), AgentApiError> {
+        self.model_discovery
+            .resolve_route(
+                &model.provider_id,
+                &model.api_kind,
+                &model.model,
+                FactsLookup::CachedOnly,
+            )
+            .await
+            .map(drop)
+    }
+
+    /// A profile that names a model and an effort: the effort must suit the
+    /// model.
+    pub(super) async fn validate_profile_model_effort(
+        &self,
+        document: &api::ProfileDocument,
+    ) -> Result<(), AgentApiError> {
+        let Some(config) = &document.config else {
+            return Ok(());
+        };
+        let (Some(model), Some(effort)) = (
+            &config.model,
+            config
+                .generation
+                .as_ref()
+                .and_then(|generation| generation.reasoning_effort.as_deref()),
+        ) else {
+            return Ok(());
+        };
+        // A model the profile store refuses is reported by its own checks.
+        let Ok(model) = api_config::model_selection_from_api(model.clone()) else {
+            return Ok(());
+        };
+        self.validate_model_effort(&model, Some(effort)).await
+    }
 }
 
 pub(super) fn current_session_model(
@@ -149,5 +256,37 @@ mod tests {
             harness_session_config_from_api(api::SessionConfig::default(), existing.model.clone())
                 .unwrap();
         assert_eq!(replaced.model, existing.model);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn each_slot_resolves_to_the_universe_default_or_is_unset() {
+        let universe = api::ModelDefaults {
+            revision: 1,
+            agent_run: None,
+            speech_to_text: Some(route(
+                "openai",
+                "openai:audio-transcriptions",
+                "universe-stt",
+            )),
+        };
+        let speech = default_model(api::ModelDefaultSlot::SpeechToText, async {
+            Ok(universe.clone())
+        })
+        .await
+        .unwrap();
+        assert_eq!(speech.model, "universe-stt");
+        let error = default_model(api::ModelDefaultSlot::AgentRun, async { Ok(universe) })
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, AgentApiErrorKind::ModelDefaultUnset);
+        assert_eq!(
+            error.model_default_slot,
+            Some(api::ModelDefaultSlot::AgentRun)
+        );
+        // A universe read failure is reported as it is.
+        let error = creation_model(None, async { Err(AgentApiError::internal("store down")) })
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, AgentApiErrorKind::Internal);
     }
 }

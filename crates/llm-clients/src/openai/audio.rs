@@ -19,7 +19,7 @@ use std::time::Duration;
 pub const API_KIND: &str = "openai:audio-transcriptions";
 const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 pub const DEFAULT_AUDIO_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
-pub const DEFAULT_TRANSCRIPTION_MODEL: &str = "gpt-4o-transcribe";
+pub const DEFAULT_TRANSCRIPTION_MODEL: &str = "gpt-transcribe";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
@@ -51,23 +51,11 @@ impl Config {
         }
     }
 
-    pub fn from_env() -> Result<Self, LlmApiError> {
-        let api_key = std::env::var("OPENAI_API_KEY").map_err(|_| {
-            ConfigurationError::new("OPENAI_API_KEY must be set for openai:audio-transcriptions")
-        })?;
-        if api_key.trim().is_empty() {
-            return Err(ConfigurationError::new("OPENAI_API_KEY is set but empty").into());
-        }
-        Ok(Self::new(api_key).with_env_overrides())
-    }
-
-    pub fn from_env_allow_missing_key() -> Self {
-        let mut config = match std::env::var("OPENAI_API_KEY") {
-            Ok(api_key) if !api_key.trim().is_empty() => Self::new(api_key),
-            _ => Self::without_api_key(),
-        };
-        config = config.with_env_overrides();
-        config
+    /// A keyless config with the process transport overrides applied
+    /// (`OPENAI_BASE_URL`, `OPENAI_ORG_ID`, `OPENAI_PROJECT_ID`). It never
+    /// reads an API key: every request must carry its own.
+    pub fn from_env_transport() -> Self {
+        Self::without_api_key().with_env_overrides()
     }
 
     fn with_env_overrides(mut self) -> Self {
@@ -326,6 +314,14 @@ fn parse_provider_http_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transport_config_never_carries_a_key() {
+        let config = Config::from_env_transport();
+
+        assert_eq!(config.api_key, None);
+        assert_eq!(config.http.request_timeout, DEFAULT_AUDIO_REQUEST_TIMEOUT);
+    }
 
     #[test]
     fn config_new_uses_extended_audio_timeout() {

@@ -23,7 +23,10 @@ discovery. Restrict the key to the universe and the operations the client
 needs; the key's restrictions and its holder's role decide what each call may
 do. A key scoped to one accessible universe gets that universe as its
 default. Otherwise, supply its UUID in the MCP client's
-`x-lightspeed-universe` header.
+`x-lightspeed-universe` header. Credential and model provider tools manage
+that universe's own vault. Shared vaults are managed by Platform Admins, or
+from a pipeline by a
+[deployment workload](../deployment/configuration.md#manage-shared-vaults-and-templates-from-a-pipeline).
 
 An infrastructure operator can instead point a standalone Configurator at
 a private runtime and authenticate with a runtime token and universe UUID.

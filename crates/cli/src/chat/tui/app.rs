@@ -247,12 +247,20 @@ impl ChatTuiApp {
                         purpose,
                         models,
                         providers,
+                        api_kinds,
                     } => {
-                        self.bottom_pane
-                            .set_model_catalog(models.clone(), providers.clone());
+                        self.bottom_pane.set_model_catalog(
+                            models.clone(),
+                            providers.clone(),
+                            api_kinds.clone(),
+                        );
                         match purpose {
                             ModelPickerPurpose::Model => self.bottom_pane.open_model_picker(),
                             ModelPickerPurpose::Provider => self.bottom_pane.open_provider_picker(),
+                            ModelPickerPurpose::Effort => self.bottom_pane.open_effort_picker(),
+                            ModelPickerPurpose::MaxTokens => {
+                                self.bottom_pane.open_max_tokens_picker()
+                            }
                         }
                     }
                     ChatEvent::HistoryReset { session_id } => {
@@ -453,16 +461,20 @@ impl ChatTuiApp {
                     purpose: ModelPickerPurpose::Provider,
                 });
             }
+            // Effort and token pickers list models first, so their choices
+            // follow the current model's efforts, limits and defaults.
             SlashCommand::Effort(SlashEffort::Pick) => {
-                self.bottom_pane.open_effort_picker();
-                self.app_event_tx.send(UiEvent::ComposerChanged);
+                self.send_chat_command(ChatCommand::ListModels {
+                    purpose: ModelPickerPurpose::Effort,
+                });
             }
             SlashCommand::Effort(SlashEffort::Set(effort)) => {
                 self.send_chat_command(ChatCommand::SetDraftReasoningEffort { effort });
             }
             SlashCommand::MaxTokens(SlashMaxTokens::Pick) => {
-                self.bottom_pane.open_max_tokens_picker();
-                self.app_event_tx.send(UiEvent::ComposerChanged);
+                self.send_chat_command(ChatCommand::ListModels {
+                    purpose: ModelPickerPurpose::MaxTokens,
+                });
             }
             SlashCommand::MaxTokens(SlashMaxTokens::Set(max_tokens)) => {
                 self.send_chat_command(ChatCommand::SetDraftMaxTokens { max_tokens });
@@ -656,7 +668,7 @@ mod tests {
 
     use crate::chat::protocol::{
         ChatConnectionInfo, ChatRunView, ChatSessionSummary, ChatSettingsView, ChatStatus,
-        ChatTurn, ReasoningEffort, run_status,
+        ChatTurn, run_status,
     };
 
     #[test]
@@ -774,7 +786,7 @@ mod tests {
             pad(""),
             pad("> "),
             pad(""),
-            pad("P3a shell · 018f2a66… · gpt-5.5 · effort none"),
+            pad("TUI shell · 018f2a66… · gpt-6.2-sol · effort default"),
         ]);
 
         assert_eq!(rendered, expected);
@@ -835,7 +847,7 @@ mod tests {
         assert_eq!(
             command_rx.try_recv().expect("setting command"),
             ChatCommand::SetDraftReasoningEffort {
-                effort: Some(ReasoningEffort::High)
+                effort: Some("high".into())
             }
         );
     }
@@ -927,6 +939,7 @@ mod tests {
                 purpose: ModelPickerPurpose::Provider,
                 models,
                 providers,
+                api_kinds: Vec::new(),
             }),
             &FrameRequester::test_dummy(),
         );
@@ -1119,10 +1132,47 @@ mod tests {
         }
 
         app.submit_local_text("/effort".into());
-        app.handle_terminal_event(
-            Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+        assert_eq!(
+            command_rx.try_recv().expect("list command"),
+            ChatCommand::ListModels {
+                purpose: ModelPickerPurpose::Effort,
+            }
+        );
+        let models = serde_json::from_value(serde_json::json!([{
+            "providerId": "openai-responses",
+            "apiKind": "openai:responses",
+            "model": "gpt-6.2-sol",
+            "displayName": "gpt-6.2-sol",
+            "capabilities": {},
+            "defaults": { "reasoningEffort": "medium" },
+            "source": "provider",
+            "fetchedAtMs": 0,
+        }]))
+        .expect("models");
+        // The model's efforts are unknown, so the API kind's vocabulary applies.
+        app.handle_ui_event(
+            UiEvent::Chat(ChatEvent::ModelsListed {
+                purpose: ModelPickerPurpose::Effort,
+                models,
+                providers: Vec::new(),
+                api_kinds: vec![api::ModelApiKindView {
+                    api_kind: "openai:responses".into(),
+                    reasoning_efforts: vec!["none".into(), "low".into(), "high".into()],
+                }],
+            }),
             &FrameRequester::test_dummy(),
         );
+        let backend = TestBackend::new(80, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| app.render(frame)).unwrap();
+        let rendered = format!("{}", terminal.backend());
+        assert!(rendered.contains("model default: medium"));
+        for _ in 0..2 {
+            app.handle_terminal_event(
+                Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+                &FrameRequester::test_dummy(),
+            );
+        }
         app.handle_terminal_event(
             Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
             &FrameRequester::test_dummy(),
@@ -1131,7 +1181,79 @@ mod tests {
         assert_eq!(
             command_rx.try_recv().expect("picker command"),
             ChatCommand::SetDraftReasoningEffort {
-                effort: Some(ReasoningEffort::Low)
+                effort: Some("low".into())
+            }
+        );
+    }
+
+    #[test]
+    fn slash_max_tokens_lists_models_and_offers_the_model_limit() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let app_event_tx = AppEventSender::new(tx);
+        let (command_tx, mut command_rx) = mpsc::unbounded_channel();
+        let mut app = ChatTuiApp::new(
+            ChatTuiViewOptions {
+                world_id: "018f2a66-31cc-7b25-a4f7-37e3310fdc6a".into(),
+                session_id: "018f2a66-31cc-7b25-a4f7-37e3310fdc6b".into(),
+                show_tool_details: false,
+                show_stats: false,
+            },
+            app_event_tx,
+            command_tx,
+        );
+        for event in fixture_events(&app.options) {
+            app.handle_ui_event(UiEvent::Chat(event), &FrameRequester::test_dummy());
+        }
+
+        app.submit_local_text("/max-tokens".into());
+        assert_eq!(
+            command_rx.try_recv().expect("list command"),
+            ChatCommand::ListModels {
+                purpose: ModelPickerPurpose::MaxTokens,
+            }
+        );
+        let models = serde_json::from_value(serde_json::json!([{
+            "providerId": "openai-responses",
+            "apiKind": "openai:responses",
+            "model": "gpt-6.2-sol",
+            "displayName": "gpt-6.2-sol",
+            "capabilities": { "maxOutputTokens": 4096 },
+            "defaults": { "maxOutputTokens": 2048 },
+            "source": "provider",
+            "fetchedAtMs": 0,
+        }]))
+        .expect("models");
+        app.handle_ui_event(
+            UiEvent::Chat(ChatEvent::ModelsListed {
+                purpose: ModelPickerPurpose::MaxTokens,
+                models,
+                providers: Vec::new(),
+                api_kinds: Vec::new(),
+            }),
+            &FrameRequester::test_dummy(),
+        );
+        let backend = TestBackend::new(80, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| app.render(frame)).unwrap();
+        let rendered = format!("{}", terminal.backend());
+        assert!(rendered.contains("model default: 2048"));
+        assert!(!rendered.contains("8192"));
+        // default, 1024, 2048, then the model's 4096 limit.
+        for _ in 0..3 {
+            app.handle_terminal_event(
+                Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+                &FrameRequester::test_dummy(),
+            );
+        }
+        app.handle_terminal_event(
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            &FrameRequester::test_dummy(),
+        );
+
+        assert_eq!(
+            command_rx.try_recv().expect("picker command"),
+            ChatCommand::SetDraftMaxTokens {
+                max_tokens: Some(4096)
             }
         );
     }
@@ -1185,6 +1307,7 @@ mod tests {
                 purpose: ModelPickerPurpose::Model,
                 models: Vec::new(),
                 providers: Vec::new(),
+                api_kinds: Vec::new(),
             }),
             &FrameRequester::test_dummy(),
         );
@@ -1194,7 +1317,7 @@ mod tests {
         terminal.draw(|frame| app.render(frame)).unwrap();
         let rendered = format!("{}", terminal.backend());
         assert!(rendered.contains("current model (not listed by provider)"));
-        assert!(!rendered.contains("gpt-5.4"));
+        assert!(!rendered.contains("gpt-6.1-terra"));
     }
 
     #[test]
@@ -1224,7 +1347,7 @@ mod tests {
                         updated_at_ns: Some(2),
                         run_count: 1,
                         provider: Some("openai-responses".into()),
-                        model: Some("gpt-5.5".into()),
+                        model: Some("gpt-6.2-sol".into()),
                         active_run: None,
                     },
                     ChatSessionSummary {
@@ -1270,10 +1393,10 @@ mod tests {
     }
 
     fn fixture_events(options: &ChatTuiViewOptions) -> Vec<ChatEvent> {
-        let settings = ChatSettingsView {
+        let settings = Box::new(ChatSettingsView {
             provider: "openai-responses".into(),
             api_kind: "openai:responses".into(),
-            model: "gpt-5.5".into(),
+            model: "gpt-6.2-sol".into(),
             session_api_kind: None,
             session_provider: None,
             reasoning_effort: None,
@@ -1282,7 +1405,7 @@ mod tests {
             model_editable: true,
             effort_editable: true,
             max_tokens_editable: true,
-        };
+        });
         vec![
             ChatEvent::Connected(ChatConnectionInfo {
                 world_id: options.world_id.clone(),
@@ -1294,28 +1417,28 @@ mod tests {
                 session_id: options.session_id.clone(),
                 turns: vec![ChatTurn {
                     steps: vec![],
-                    turn_id: "p3a-shell".into(),
+                    turn_id: "tui-shell".into(),
                     user: Some(ChatMessageView {
-                        id: "p3a-user".into(),
+                        id: "tui-user".into(),
                         role: "user".into(),
                         content: "Hello from Lightspeed Chat.".into(),
                         ref_: None,
                     }),
                     assistant_reasoning: None,
                     assistant: Some(ChatMessageView {
-                        id: "p3a-assistant".into(),
+                        id: "tui-assistant".into(),
                         role: "assistant".into(),
                         content: "Simulated assistant response. Live engine wiring comes next."
                             .into(),
                         ref_: None,
                     }),
                     run: Some(ChatRunView {
-                        id: "p3a-run".into(),
+                        id: "tui-run".into(),
                         run_seq: 0,
                         lifecycle: RunStatus::Running,
                         status: run_status(RunStatus::Running),
                         provider: "openai-responses".into(),
-                        model: "gpt-5.5".into(),
+                        model: "gpt-6.2-sol".into(),
                         reasoning_effort: None,
                         input_refs: Vec::new(),
                         output_ref: None,
@@ -1328,7 +1451,7 @@ mod tests {
             }),
             ChatEvent::StatusChanged(ChatStatus {
                 session_id: options.session_id.clone(),
-                status: "P3a shell".into(),
+                status: "TUI shell".into(),
                 detail: None,
                 settings,
             }),

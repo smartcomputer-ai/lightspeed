@@ -13,5 +13,8 @@ export interface GeneratedToolDescriptor {
   description: string;
   paramsType: string;
   resultType: string;
+  /// A vault method: its `vault` param is bound to the universe's own vault
+  /// rather than taken from the caller.
+  ownVault?: true;
   inputSchema: JsonSchema;
 }

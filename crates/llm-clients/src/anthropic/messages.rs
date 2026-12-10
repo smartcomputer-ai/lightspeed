@@ -61,24 +61,11 @@ impl Config {
         }
     }
 
-    pub fn from_env() -> Result<Self, LlmApiError> {
-        let api_key = std::env::var("ANTHROPIC_API_KEY").map_err(|_| {
-            ConfigurationError::new("ANTHROPIC_API_KEY must be set for anthropic:messages")
-        })?;
-        if api_key.trim().is_empty() {
-            return Err(ConfigurationError::new("ANTHROPIC_API_KEY is set but empty").into());
-        }
-        Ok(Self::new(api_key).with_env_overrides())
-    }
-
-    /// Like [`Config::from_env`], but tolerates a missing or empty
-    /// `ANTHROPIC_API_KEY`: requests must then carry a per-request key.
-    pub fn from_env_allow_missing_key() -> Self {
-        let config = match std::env::var("ANTHROPIC_API_KEY") {
-            Ok(api_key) if !api_key.trim().is_empty() => Self::new(api_key),
-            _ => Self::without_api_key(),
-        };
-        config.with_env_overrides()
+    /// A keyless config with the process transport overrides applied
+    /// (`ANTHROPIC_BASE_URL`, `ANTHROPIC_VERSION`, `ANTHROPIC_BETA`). It
+    /// never reads an API key: every request must carry its own.
+    pub fn from_env_transport() -> Self {
+        Self::without_api_key().with_env_overrides()
     }
 
     fn with_env_overrides(mut self) -> Self {
@@ -439,6 +426,12 @@ pub struct ModelInfo {
 pub struct ModelCapabilities {
     #[serde(default)]
     pub effort: Option<EffortCapability>,
+    /// Whether the model reads image content blocks.
+    #[serde(default)]
+    pub image_input: Option<CapabilitySupport>,
+    /// Whether the model reads PDF document blocks.
+    #[serde(default)]
+    pub pdf_input: Option<CapabilitySupport>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1526,6 +1519,46 @@ mod tests {
             "request_id": "req_test",
         });
         parse_provider_http_error(status, HeaderSnapshot::default(), body.to_string())
+    }
+
+    #[test]
+    fn transport_config_never_carries_a_key() {
+        assert_eq!(Config::from_env_transport().api_key, None);
+    }
+
+    #[test]
+    fn model_info_reads_image_and_pdf_input() {
+        let info: ModelInfo = serde_json::from_value(json!({
+            "id": "claude-sonnet-5",
+            "type": "model",
+            "display_name": "Claude Sonnet 5",
+            "created_at": "2026-02-17T00:00:00Z",
+            "max_input_tokens": 1_000_000,
+            "max_tokens": 128_000,
+            "capabilities": {
+                "image_input": { "supported": true },
+                "pdf_input": { "supported": false },
+                "effort": { "high": { "supported": true } },
+                "citations": { "supported": true }
+            }
+        }))
+        .expect("model info");
+        let capabilities = info.capabilities.expect("capabilities");
+
+        assert_eq!(
+            capabilities.image_input,
+            Some(CapabilitySupport { supported: true })
+        );
+        assert_eq!(
+            capabilities.pdf_input,
+            Some(CapabilitySupport { supported: false })
+        );
+
+        let bare: ModelInfo =
+            serde_json::from_value(json!({ "id": "claude", "capabilities": {} })).expect("bare");
+        let bare = bare.capabilities.expect("capabilities");
+        assert_eq!(bare.image_input, None);
+        assert_eq!(bare.pdf_input, None);
     }
 
     #[test]

@@ -140,8 +140,8 @@ impl McpPrivateNetworkPolicy {
         }
     }
 
-    /// The HTTP client for MCP OAuth metadata, registration, exchange and
-    /// refresh. It judges each URL against the list on its own, because an
+    /// The HTTP client for MCP OAuth token refresh. It judges each URL
+    /// against the list on its own, because an
     /// authorization server is a different host from the MCP server it
     /// protects and neither is known when the client is built.
     pub fn oauth_http_client(&self) -> credentials::HttpOAuthMetadataClient {
@@ -254,8 +254,8 @@ impl RuntimeMcpInventoryResolver {
                     Forbidden => "tools/list failed: HTTP 403 (forbidden)",
                     AdditionalConsentRequired => "tools/list failed: additional consent required",
                     CredentialAbsent => "tools/list failed: missing credential",
-                    GrantNeedsReauth => "tools/list failed: reconnect the credential",
-                    GrantAudienceMismatch => "tools/list failed: credential audience mismatch",
+                    CredentialNeedsReauth => "tools/list failed: reconnect the credential",
+                    CredentialAudienceMismatch => "tools/list failed: credential audience mismatch",
                     RemoteRateLimited => "tools/list failed: HTTP 429 (rate limited)",
                     Unreachable => "tools/list failed: server unreachable",
                     InvalidResponse => "tools/list failed: invalid response",
@@ -1506,7 +1506,8 @@ mod tests {
             defer_loading: None,
             allow_private_network,
             auth_policy: mcp::McpServerAuthPolicy::None,
-            auth_grant_id: None,
+            credential_id: None,
+            credential_vault_id: None,
             headers: Default::default(),
             status: mcp::McpServerStatus::Active,
             now_ms: 1,

@@ -9,12 +9,13 @@ import { SessionDetail, SessionsPage } from "./SessionsPage";
 import { PermissionIdentityProvider } from "@/lib/permissions";
 import type { ModelDefaults } from "@/api";
 import { settleQueries } from "@/test/settle-queries";
+import { SETTINGS, settings } from "@/lib/settings";
 
-const mocks = vi.hoisted(() => ({ api: vi.fn(), role: "contributor", externalSessions: false }));
+const mocks = vi.hoisted(() => ({ api: vi.fn(), role: "contributor", externalSessions: false, defaultProfileId: null as string | null }));
 vi.mock("@/api", async (original) => ({ ...await original<typeof import("@/api")>(), api: mocks.api }));
 vi.mock("@/lib/universes", () => ({
   useFeature: (key: string) => key === "externalSessions" && mocks.externalSessions,
-  useActiveUniverse: () => ({ universe: { id: "universe", role: mocks.role, actions: [...universeActions([mocks.role as never])] }, handle: "universe", isLoading: false }),
+  useActiveUniverse: () => ({ universe: { id: "universe", role: mocks.role, actions: [...universeActions([mocks.role as never])], defaultProfileId: mocks.defaultProfileId }, handle: "universe", isLoading: false }),
 }));
 vi.mock("@/components/provider-readiness-banner", () => ({ ProviderReadinessBanner: () => null }));
 vi.mock("@/components/ui/select", () => {
@@ -44,6 +45,7 @@ beforeEach(() => {
   window.localStorage.clear();
   mocks.role = "contributor";
   mocks.externalSessions = false;
+  mocks.defaultProfileId = null;
   defaults = { revision: 1, agentRun: { providerId: "openai", apiKind: "openai:responses", model: "gpt-6-sol" }, speechToText: null };
   mocks.api.mockReset().mockImplementation(async (method: string, path: string) => {
     if (path.includes("/sessions?")) return { sessions };
@@ -60,6 +62,7 @@ beforeEach(() => {
 });
 afterEach(async () => {
   await act(async () => root.unmount());
+  await settings.set(SETTINGS.defaultSessionProfile("universe"), null);
   client.clear();
   container.remove();
   vi.useRealTimers();
@@ -131,6 +134,31 @@ it("blocks creation without a default but allows a profile's own model", async (
   expect(mocks.api.mock.calls.find(([method]) => method === "POST")?.[2]).toEqual({ profile: { kind: "named", profileId: "custom" } });
 });
 
+it("starts from the universe's default profile and lets a member choose their own over it", async () => {
+  mocks.defaultProfileId = "custom";
+  const dialog = await openCreate();
+  const select = dialog.querySelector("select")!;
+  expect(select.value).toBe("custom");
+  expect(dialog.textContent).toContain("This universe's default for new sessions.");
+  await act(async () => {
+    select.value = "";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await act(async () => [...dialog.querySelectorAll("button")].find((button) => button.textContent === "Make this my default")!.click());
+  expect(settings.get(SETTINGS.defaultSessionProfile("universe"))).toEqual({ profileId: null });
+  expect(dialog.textContent).toContain("Your default for new sessions.");
+  await act(async () => [...dialog.querySelectorAll("button")].find((button) => button.textContent === "Create")!.click());
+  expect(mocks.api.mock.calls.find(([method]) => method === "POST")?.[2]).toEqual({ profile: { kind: "inline", profile: {} } });
+});
+
+it("starts without a profile when the default one was deleted", async () => {
+  mocks.defaultProfileId = "gone";
+  const dialog = await openCreate();
+  expect(dialog.querySelector("select")!.value).toBe("");
+  expect(dialog.textContent).not.toContain("default for new sessions");
+  await act(async () => [...dialog.querySelectorAll("button")].find((button) => button.textContent === "Create")!.click());
+  expect(mocks.api.mock.calls.find(([method]) => method === "POST")?.[2]).toEqual({ profile: { kind: "inline", profile: {} } });
+});
 
 it("offers contributors only default or saved-profile creation", async () => {
   mocks.externalSessions = true;

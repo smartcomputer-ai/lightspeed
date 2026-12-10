@@ -305,10 +305,13 @@ pub struct SessionConfig {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GenerationConfig {
+    /// Omitted, the model's default applies, else the adapter's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u32>,
     /// Reasoning effort tier as a provider-native string (e.g. "none",
-    /// "high", "xhigh", "max"); validated against the session's provider.
+    /// "high", "xhigh", "max"); validated against the model's
+    /// `reasoningEfforts` when known, else the API kind's vocabulary. Omitted,
+    /// the model's default applies, else the provider's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -358,10 +361,10 @@ pub struct LimitsConfig {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ContextConfig {
-    /// Optional input capacity override for this model route. Omission uses reported capacity where available; unknown limits recover from context-length errors. Where a limit is known, a run start or steering holding one text entry over it is refused with `invalidRequest`.
+    /// Optional input capacity override for this model route. Omission uses the limit known for the run's model (built-in data, the provider, or the deployment); unknown limits recover from context-length errors. Where a limit is known, a run start or steering holding one text entry over it is refused with `invalidRequest`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_limit_tokens: Option<u32>,
-    /// Omitted policies resolve to harness-managed standalone compaction. Disabled permits explicit API compaction but never automatic compaction or context-limit recovery.
+    /// Omitted, the run's model default applies, else harness-managed standalone compaction, resolved for each run. Disabled permits explicit API compaction but never automatic compaction or context-limit recovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction: Option<CompactionPolicy>,
 }

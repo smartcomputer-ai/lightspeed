@@ -121,6 +121,14 @@ credential in the MCP form. Lightspeed sends it as
 For **OAuth sign-in**, choose **Add and connect**, then **Open the sign-in**.
 Complete the external service's consent flow and return until the connection
 shows **Connected**. The next step selects which profiles can use it.
+Sign-in happens only in the web app; `lightspeed mcp login` only points you
+there. The Platform stores the resulting tokens as a credential in the
+universe's own vault, and the runtime refreshes them when they near expiry.
+Without the Platform, an integration that obtains the tokens itself stores
+them with `credentials/create`, passing the refresh settings in its `oauth`
+field (see the
+[API reference](../../../crates/api/contract/api-reference.md)), and binds the
+credential with `lightspeed mcp credential set <server> --credential <id>`.
 
 ## Authenticate with custom request headers
 
@@ -169,7 +177,7 @@ marks such a token **No value yet** and lists it in a callout at the top,
 "N credentials need a value", with what uses it: MCP servers and model
 provider headers. For Operators and Owners, the **Credentials** item in the
 sidebar shows the count. Choose **Set value** and paste the value, or run
-`lightspeed credential replace ID --token-stdin`.
+`lightspeed credential replace ID --secret-stdin`.
 
 Until then, credential pickers show the token with "(no value yet)", and the
 details of an MCP server, model provider, or environment that uses it say
@@ -253,10 +261,12 @@ For a private endpoint under runtime execution, enable **Advanced options →
 Allow private-network egress** on the server and have the operator include
 the destination in `LIGHTSPEED_MCP_PRIVATE_NETWORKS`. Both controls must
 permit the connection.
-An OAuth sign-in follows the same list. The server's metadata, client
-registration, and token endpoints are each checked by their own host, so an
-internal authorization server must be listed as well as the MCP server it
-protects. See the
+Token refresh follows the same list, and the token endpoint is checked by its
+own host, so an internal authorization server must be listed as well as the
+MCP server it protects. The sign-in itself runs in the Platform, which checks
+the server's metadata, client registration, and token endpoints against
+`LIGHTSPEED_PLATFORM_OAUTH_PRIVATE_NETWORKS` instead; an internal
+authorization server must be listed there too. See the
 [environment-variable reference](../reference/environment-variables.md) for operator settings.
 
 ## See images and documents from tools
@@ -287,12 +297,17 @@ When needed, older media is replaced with omission notes that retain its
 retained transcript. The model may therefore remember an attachment's handle
 without receiving its pixels or document bytes on every turn.
 
-The selected model must still support the format. A model Lightspeed knows
-accepts text only, such as DeepSeek over Chat Completions, receives a note
-instead, for tool media and for attachments from earlier runs. With other
-models, provider-specific limits or refusals can still reject a request. Test
-representative documents with the intended model. To withdraw a problematic
-active entry, use [context repair](cli.md#repair-rejected-context).
+The selected model must still support the format. A model the model catalog
+describes as reading text only, or no PDFs, receives a note instead of that
+media, for tool media and for attachments from earlier runs. If nothing
+describes the model and its provider rejects a request that carries such
+media, Lightspeed sends the request once more without it and logs a warning;
+describe the model in a
+[model catalog file](../deployment/configuration.md#describe-models) to avoid
+the extra request. Media attached to the current run is never withheld: the
+run fails with the provider's message. Test representative documents with the
+intended model. To withdraw a problematic active entry, use
+[context repair](cli.md#repair-rejected-context).
 
 ## Require approval for tool calls
 

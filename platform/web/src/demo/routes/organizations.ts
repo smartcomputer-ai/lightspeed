@@ -3,6 +3,7 @@ import { Hono } from "hono";
 import { demoDeploymentAllows, demoOrganizationActions, demoUniverseQuota, demoUniverseView } from "../access";
 import { PLATFORM_SETTINGS, platformSettingPutSchema, type PlatformSettingKey, organizationCreateSchema, organizationUpdateSchema, organizationMemberPutSchema, serviceUserCreateSchema, serviceUserUpdateSchema, organizationUniverseCreateSchema, universeGrantPutSchema, universeLifecycleUpdateSchema, type PlatformOperationResult } from "@lightspeed-ai/platform-shared";
 import type { DemoStore } from "../store";
+import { syncLinks } from "../templates";
 type Organization = PlatformOperationResult<"platform/organizations/read">["organization"];
 type ServiceUser = PlatformOperationResult<"platform/organizations/service-users/list">["serviceUsers"][number];
 type Grant = PlatformOperationResult<"platform/universes/grants/list">["grants"][number];
@@ -97,6 +98,7 @@ export function organizationRoutes(store: DemoStore) {
     const createdAt = new Date().toISOString(); const id = store.nextId("grant");
     if (owner.kind === "user") state.members.push({ id, userId: owner.id, name: ownerUser!.name, role: "owner", createdAt });
     else serviceUserGrants.set(state.universe.id, [{ id, principal: owner, universeId: state.universe.id, name: ownerApp!.name, role: "owner", active: true, createdAt }]);
+    syncLinks(store, state);
     return c.json({ universe: demoUniverseView(store, state) }, 201);
   });
   app.patch("/universes/:universe", async c => {

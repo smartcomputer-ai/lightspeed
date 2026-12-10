@@ -58,10 +58,10 @@ impl GatewayAgentApi {
 
     /// A bot's poll trigger leases exactly the credential its admitted
     /// configuration names, under the bot's own controller authority.
-    pub(crate) async fn lease_bot_poll_grant(
+    pub(crate) async fn lease_bot_poll_credential(
         &self,
-        params: CredentialGrantLeaseParams,
-    ) -> Result<CredentialGrantLeaseResponse, AgentApiError> {
+        params: CredentialLeaseParams,
+    ) -> Result<CredentialLeaseResponse, AgentApiError> {
         use ::bots::BotTriggerStore as _;
         let authority = CONTROLLER.try_with(Clone::clone).map_err(|_| denied())?;
         let ResourceRef::Bot(ref id) = authority.actor else {
@@ -79,12 +79,12 @@ impl GatewayAgentApi {
         let configured = triggers.iter().any(|trigger| {
             matches!(&trigger.document.spec,
             BotTriggerSpec::Poll { source: PollSource::Http { auth: Some(auth), .. }, .. }
-            if auth.grant_id == params.grant_id && auth.audience == params.audience)
+            if auth.credential_id == params.credential_id && auth.audience == params.audience)
         });
         if !configured {
             return Err(denied());
         }
-        self.lease_grant_token(params).await
+        self.lease_credential_token(params).await
     }
 
     /// A controller context for an actor that exists: a bot is its own
@@ -287,6 +287,19 @@ impl GatewayAgentApi {
         resource: Option<ResourceRef>,
     ) -> Result<(), AgentApiError> {
         let requirement = api::method_access(method).ok_or_else(denied)?;
+        self.authorize_requirement(method, requirement, resource)
+            .await
+    }
+
+    /// Admit a request to this universe for `method` under `requirement`,
+    /// which a vault method on the universe's own vault derives from its
+    /// vault action.
+    pub(crate) async fn authorize_requirement(
+        &self,
+        method: &str,
+        requirement: MethodAccess,
+        resource: Option<ResourceRef>,
+    ) -> Result<(), AgentApiError> {
         let Some(controller) = self.current_controller() else {
             self.caller()?;
             return Ok(());

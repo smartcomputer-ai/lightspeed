@@ -3,7 +3,8 @@ import { DeleteSessionDialog } from "@/components/session/delete-session-dialog"
 import { useSessionCompaction } from "@/lib/sessions/compaction";
 import { useRepairOffer } from "@/lib/sessions/context-repair";
 import { useDictationAvailability } from "@/lib/use-dictation";
-import { ShareSessionDialog, useCanShareSession, useSessionOwner } from "@/components/session/sharing";
+import { ShareSessionDialog, UnshareSessionDialog, useCanShareSession, useCanUnshareSession, useSessionOwner } from "@/components/session/sharing";
+import { RenameSessionDialog } from "@/components/session/rename-session-dialog";
 import { EnvironmentAgentForm, type EnvironmentAgentSelection } from "@/components/session/environment-agent-form";
 import { SessionDot } from "@/components/activity-dot";
 import { SessionActionsMenu } from "@/components/session/session-actions-menu";
@@ -148,8 +149,9 @@ import {
 } from "@/lib/sessions/resource-features";
 import { ProviderReadinessBanner } from "@/components/provider-readiness-banner";
 import { modelFromConfig, modelLabel, resolveCreationModel, useModelDefaults, useModelDiscovery } from "@/lib/model-defaults";
-import { useActionPermissions, useSessionClosePermission, useSessionDeletePermission, useSessionModelPermission } from "@/lib/permissions";
+import { useActionPermissions, useSessionClosePermission, useSessionDeletePermission, useSessionModelPermission, useSessionRenamePermission } from "@/lib/permissions";
 import { useActiveUniverse, useFeature } from "@/lib/universes";
+import { resolveDefaultProfile, useDefaultSessionProfile } from "@/lib/sessions/default-profile";
 import { cn } from "@/lib/utils";
 import {
   metadataFilterFromSearchParams,
@@ -1075,7 +1077,8 @@ function NewSessionDialog({
   const [engine, setEngine] = useState<"core" | "external">("core");
   const external = canStartAgent && engine === "external";
   const [displayName, setDisplayName] = useState("");
-  const [profileId, setProfileId] = useState("");
+  // Null until the member picks one: the dialog starts from the default.
+  const [profileChoice, setProfileChoice] = useState<string | null>(null);
   const [step, setStep] = useState<"basics" | "setup">("basics");
   const [inlineProfile, setInlineProfile] = useState<InlineProfile | null>(null);
   const [configError, setConfigError] = useState<string | null>(null);
@@ -1089,6 +1092,18 @@ function NewSessionDialog({
     queryFn: () => api<ProfileSummary[]>("GET", `/api/ui/universes/${universeId}/profiles`),
     enabled: open && !external,
   });
+  const { universe } = useActiveUniverse();
+  const profileDefaults = useDefaultSessionProfile(universe);
+  const defaultProfile = resolveDefaultProfile(
+    profileDefaults.universeDefault,
+    profileDefaults.personal,
+    profiles.data?.map((profile) => profile.profileId),
+  );
+  const defaultProfileId = defaultProfile.profileId ?? "";
+  const profileId = profileChoice ?? defaultProfileId;
+  // The default is checked against the profiles first: one deleted since
+  // it was chosen is skipped.
+  const defaultPending = profileChoice === null && profiles.isLoading;
   const selectedProfile = useQuery({
     queryKey: ["profile", universeId, profileId],
     queryFn: () =>
@@ -1103,7 +1118,7 @@ function NewSessionDialog({
     creationProfile.kind === "named" ? modelFromConfig(selectedProfile.data?.config) : null,
     defaults.data,
   );
-  const modelPending = Boolean(profileId && !inlineProfile && selectedProfile.isLoading)
+  const modelPending = defaultPending || Boolean(profileId && !inlineProfile && selectedProfile.isLoading)
     || (!effectiveModel.model && defaults.isLoading);
   const modelMissing = !modelPending && Boolean(defaults.data) && !effectiveModel.model;
   const modelSummary = (
@@ -1136,7 +1151,7 @@ function NewSessionDialog({
       await queryClient.invalidateQueries({ queryKey: ["sessions", universeId] });
       const target = session.id;
       setDisplayName("");
-      setProfileId("");
+      setProfileChoice(null);
       setEngine("core");
       setStep("basics");
       setInlineProfile(null);
@@ -1187,7 +1202,7 @@ function NewSessionDialog({
     onOpenChange(next);
     if (!next && !create.isPending) {
       setDisplayName("");
-      setProfileId("");
+      setProfileChoice(null);
       setEngine("core");
       setStep("basics");
       setInlineProfile(null);
@@ -1270,7 +1285,7 @@ function NewSessionDialog({
                   <Select
                     value={profileId}
                     onValueChange={(value) => {
-                      setProfileId(value as string);
+                      setProfileChoice(value as string);
                       setInlineProfile(null);
                       setConfigError(null);
                       setRetentionError(null);
@@ -1282,19 +1297,34 @@ function NewSessionDialog({
                         {(value: string) =>
                           value
                             ? (profiles.data?.find((p) => p.profileId === value)?.displayName ?? value)
-                            : "No profile (universe default)"
+                            : "No profile"
                         }
                       </SelectValue>
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="">No profile (universe default)</SelectItem>
+                      <SelectItem value="">
+                        No profile{defaultProfileId === "" && <DefaultMark />}
+                      </SelectItem>
                       {(profiles.data ?? []).map((profile) => (
                         <SelectItem key={profile.profileId} value={profile.profileId}>
                           {profile.displayName ?? profile.profileId}
+                          {profile.profileId === defaultProfileId && <DefaultMark />}
                         </SelectItem>
                       ))}
                     </SelectContent>
                   </Select>
+                  {profiles.data && (profileId !== defaultProfileId ? (
+                    <FieldDescription>
+                      <Button type="button" variant="link" size="xs" className="h-auto px-0"
+                        onClick={() => profileDefaults.setPersonalDefault(profileId || null)}>
+                        Make this my default
+                      </Button>
+                    </FieldDescription>
+                  ) : defaultProfile.source !== "none" && (
+                    <FieldDescription>
+                      {defaultProfile.source === "personal" ? "Your default for new sessions." : "This universe's default for new sessions."}
+                    </FieldDescription>
+                  ))}
                 </Field>
                 {modelSummary}
                 {canConfigure && <Button
@@ -1378,6 +1408,11 @@ function NewSessionDialog({
   );
 }
 
+/// Marks the default choice in the profile picker.
+function DefaultMark() {
+  return <span className="ml-1.5 text-xs text-muted-foreground">Default</span>;
+}
+
 function InlineSetupEditor({
   canSetRetention,
   value,
@@ -1420,7 +1455,7 @@ function InlineSetupEditor({
       </SetupEditorSection>
       <SetupEditorSection
         title="Model configuration"
-        description="Choose a model or inherit the universe default. Unset reasoning uses the provider default."
+        description="Choose a model or inherit the universe default. Unset reasoning uses the model's default."
       >
         <SessionConfigEditor
           value={value.config}
@@ -1428,7 +1463,9 @@ function InlineSetupEditor({
           workspaces={options.workspaces}
           workspacesLoading={options.workspacesLoading}
           models={options.models}
+          apiKinds={options.apiKinds}
           defaultModelLabel={options.defaultModelLabel}
+          defaultModel={options.defaultModel}
           profiles={options.profiles}
           environments={options.environments}
           mcpToolDiscovery={options.mcpToolDiscovery}
@@ -1557,6 +1594,7 @@ export function SessionDetail({
   const compaction = useSessionCompaction(universeId, sessionId, session.data);
   const owner = useSessionOwner(universeId, session.data?.access);
   const canShare = useCanShareSession(universeId, session.data?.access, Boolean(session.data?.origin));
+  const mayUnshare = useCanUnshareSession(universeId, session.data?.access, Boolean(session.data?.origin));
   const [submissions, updateSubmission] = useReducer(submissionReducer, []);
   const submissionScope = JSON.stringify([universeId, sessionId]);
   const currentScope = useRef<string | null>(submissionScope);
@@ -1580,10 +1618,13 @@ export function SessionDetail({
   const [closeError, setCloseError] = useState<string | null>(null);
   const [closeOpen, setCloseOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
+  const [renameOpen, setRenameOpen] = useState(false);
+  const [unshareOpen, setUnshareOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const permissions = useActionPermissions(universeId);
   const mayClose = useSessionClosePermission(universeId);
   const mayDelete = useSessionDeletePermission(universeId);
+  const mayRename = useSessionRenamePermission(universeId);
   const mayChooseModel = useSessionModelPermission(universeId);
   const canControl = permissions.can("controlSession");
   const coreSession = session.data?.engine !== "external";
@@ -1594,9 +1635,15 @@ export function SessionDetail({
   const canConfigureCore = coreSession && canConfigure;
   // A creator may switch its own session's model without configuring it.
   const canChooseModel = coreSession && mayChooseModel(session.data?.access);
+  // The session's model as discovery lists it, for what it reads.
+  const sessionRoute = modelFromConfig(session.data?.config);
+  const sessionModel = sessionRoute ? modelDiscovery.data?.models?.find((option) =>
+    option.providerId === sessionRoute.providerId && option.apiKind === sessionRoute.apiKind && option.model === sessionRoute.model) : undefined;
   const canStop = permissions.can("stopSession");
   const canClose = mayClose(session.data?.access);
   const canDelete = mayDelete(session.data?.access);
+  // Of any engine and in any state: the name is a label on the record.
+  const canRename = mayRename(session.data?.access);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [responding, setResponding] = useState<InteractionResponding | null>(null);
   const [interactionError, setInteractionError] = useState<{
@@ -1724,6 +1771,8 @@ export function SessionDetail({
   // With bots switched off, a bot's session reads as controlled, with no way
   // into the hidden bot page and no roster to name its peers.
   const botsOn = useFeature("bots");
+  // A bot's sessions stay shared with the universe, like the bot.
+  const canUnshare = mayUnshare && !owningBotId;
   const owningBotHref = owningBotId && botsOn
     ? `/u/${handle}/bots/${encodeURIComponent(owningBotId)}/chat/${encodeURIComponent(sessionId)}`
     : null;
@@ -2296,9 +2345,11 @@ export function SessionDetail({
               metadata={session.data?.metadata}
               open={owningBotHref ? { label: "Open in bot", href: owningBotHref, icon: <BotIcon /> } : undefined}
               onSettings={canViewSettings ? () => setSettingsOpen(true) : undefined}
+              onRename={canRename ? () => setRenameOpen(true) : undefined}
               onCompact={coreSession && canControl && session.data && !closed ? compaction.compact : undefined}
               compactionLabel={compaction.label}
               onShare={canShare ? () => setShareOpen(true) : undefined}
+              onUnshare={canUnshare ? () => setUnshareOpen(true) : undefined}
               lifecycle={((!controlled || permissions.can("administer")) && canClose && !closed) || (canDelete && closed) ? (
                 closed ? (
                   <DropdownMenuItem
@@ -2328,6 +2379,21 @@ export function SessionDetail({
           sessionId={sessionId}
           open={shareOpen && canShare}
           onOpenChange={setShareOpen}
+        />
+
+        <UnshareSessionDialog
+          universeId={universeId}
+          sessionId={sessionId}
+          open={unshareOpen && canUnshare}
+          onOpenChange={setUnshareOpen}
+        />
+
+        <RenameSessionDialog
+          universeId={universeId}
+          sessionId={sessionId}
+          currentName={session.data?.displayName}
+          open={renameOpen && canRename}
+          onOpenChange={setRenameOpen}
         />
 
         <AlertDialog
@@ -2552,7 +2618,7 @@ export function SessionDetail({
             </span>
           </div>
         ) : undefined}
-        attachments={coreSession ? { universeId, apiKind: modelFromConfig(session.data?.config)?.apiKind } : undefined}
+        attachments={coreSession ? { universeId, apiKind: sessionRoute?.apiKind, inputTypes: sessionModel?.inputTypes ?? undefined, modelLabel: sessionModel?.displayName ?? sessionRoute?.model } : undefined}
         externalSettings={session.data?.engine === "external" && !closed && canConfigure ? {
           universeId, sessionId, idle: externalAgentSettingsIdle(session.data, runActive),
           onOpenSettings: () => setSettingsOpen(true),
@@ -2560,6 +2626,7 @@ export function SessionDetail({
         model={canChooseModel && session.data?.config ? {
           config: session.data.config,
           models: modelDiscovery.data?.models,
+          apiKinds: modelDiscovery.data?.apiKinds,
           canSaveDefault: !closed,
           onSaveDefault: saveModelDefault,
         } : undefined}

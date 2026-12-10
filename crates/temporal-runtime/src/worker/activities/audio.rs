@@ -10,9 +10,9 @@ use std::{
 use async_trait::async_trait;
 use llm_clients::{LlmApiError, openai::audio as oai};
 use llm_runtime::ModelProviderResolver;
+
 pub(super) const MAX_AUDIO_BYTES: u64 = 25 * 1024 * 1024;
 pub(super) const MAX_AUDIO_DURATION_MS: u64 = 10 * 60 * 1000;
-const OPENAI_PROVIDER_ID: &str = "openai";
 pub(super) const PROVIDER_ACCEPTED_AUDIO_MIMES: &[&str] = &[
     "audio/mpeg",
     "audio/mp4",
@@ -238,29 +238,29 @@ impl AudioTranscriber for OpenAiAudioTranscriber {
                 retryable: false,
                 configuration: true,
             })?;
-        let stored = llm_runtime::resolve_provider_route(
+        let provider = llm_runtime::resolve_provider_route(
             self.provider_keys.as_ref(),
             &request.model.provider_id,
             &request.model.api_kind,
         )
         .await
-        .map_err(|error| {
-            let retryable = matches!(error, llm_runtime::ProviderKeyError::Backend { .. });
-            AudioTranscriptionError {
-                message: "Transcription provider configuration is missing or unusable.".into(),
-                retryable,
-                configuration: !retryable,
-            }
-        })?;
-        if request.model.provider_id != OPENAI_PROVIDER_ID
-            && stored.as_ref().and_then(|p| p.endpoint.as_ref()).is_none()
-        {
-            return Err(AudioTranscriptionError {
-                message: "Transcription provider requires an explicit endpoint.".into(),
+        .map_err(|error| match error {
+            // Name the provider and where to set it up; holds no secret.
+            llm_runtime::ProviderKeyError::NotConfigured { message, .. }
+            | llm_runtime::ProviderKeyError::KeyNotSet { message, .. } => AudioTranscriptionError {
+                message,
                 retryable: false,
                 configuration: true,
-            });
-        }
+            },
+            error => {
+                let retryable = matches!(error, llm_runtime::ProviderKeyError::Backend { .. });
+                AudioTranscriptionError {
+                    message: "Transcription provider configuration is missing or unusable.".into(),
+                    retryable,
+                    configuration: !retryable,
+                }
+            }
+        })?;
         let mut input = oai::CreateTranscriptionRequest::new(oai::AudioFile {
             bytes: request.bytes,
             filename: request.name,
@@ -273,10 +273,10 @@ impl AudioTranscriber for OpenAiAudioTranscriber {
             .client
             .create_transcription_with_transport(
                 input,
-                stored.as_ref().map(|provider| provider.as_request_auth()),
-                stored
+                Some(provider.as_request_auth()),
+                provider
+                    .endpoint
                     .as_ref()
-                    .and_then(|provider| provider.endpoint.as_ref())
                     .map(|endpoint| &endpoint.transport),
             )
             .await
@@ -521,7 +521,7 @@ fn map_openai_error(error: LlmApiError) -> AudioTranscriptionError {
 pub(super) fn default_openai_audio_transcriber(
     provider_keys: Arc<dyn ModelProviderResolver>,
 ) -> Result<Arc<dyn AudioTranscriber>, anyhow::Error> {
-    let client = oai::Client::new(oai::Config::from_env_allow_missing_key())
+    let client = oai::Client::new(oai::Config::from_env_transport())
         .map_err(|error| anyhow::anyhow!("construct OpenAI audio client: {error}"))?;
     Ok(Arc::new(OpenAiAudioTranscriber::new(
         Arc::new(client),
@@ -583,6 +583,56 @@ mod tests {
                 .push(request);
             self.result.clone()
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn another_providers_key_is_never_sent_to_the_default_transcription_service() {
+        // Stands in for the process's default OpenAI service: counts every
+        // connection and closes it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = connections.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        let mut config = oai::Config::without_api_key();
+        config.base_url = format!("http://{address}/v1");
+        let transcriber = OpenAiAudioTranscriber::new(
+            Arc::new(oai::Client::new(config).expect("client")),
+            Arc::new(
+                llm_runtime::StaticModelProviders::new().with_key("anthropic", "anthropic-key"),
+            ),
+        );
+
+        let error = transcriber
+            .transcribe(AudioTranscriptionRequest {
+                bytes: tiny_wav_bytes(),
+                mime: "audio/wav".to_owned(),
+                name: "clip.wav".to_owned(),
+                model: api::ModelConfig {
+                    provider_id: "anthropic".to_owned(),
+                    api_kind: "openai:audio-transcriptions".to_owned(),
+                    model: "whisper-1".to_owned(),
+                },
+                language: None,
+                prompt: None,
+            })
+            .await
+            .expect_err("an Anthropic record has no transcription service");
+        assert!(error.configuration && !error.retryable, "{error:?}");
+        tokio::task::yield_now().await;
+        assert_eq!(
+            connections.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no request was sent"
+        );
+        server.abort();
     }
 
     #[tokio::test(flavor = "current_thread")]

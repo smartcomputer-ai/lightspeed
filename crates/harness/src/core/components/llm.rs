@@ -81,10 +81,16 @@ pub struct LlmRequest {
     /// Neutral provider processing class inherited from the session/profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub processing_tier: Option<crate::ModelProcessingTier>,
-    /// Session compaction policy at planning time, so adapters can lower
-    /// provider-managed compaction (e.g. OpenAI `context_management`).
+    /// The compaction policy that applies at planning time (the session's, else the
+    /// model's default, else standalone), so adapters can lower provider-managed
+    /// compaction (e.g. OpenAI `context_management`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction: Option<CompactionPolicy>,
+    /// What the run's model reads, as recorded on the run; `None` when unknown.
+    /// Adapters choose the media route and fit tool descriptions from it. Fixed for
+    /// the run, so it is not part of the request fingerprint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_types: Option<BTreeSet<crate::ModelInputType>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub params: Option<ProviderParams>,
 }
@@ -133,6 +139,10 @@ pub struct ContextCompactionTask {
     pub tools: Vec<ToolSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_limit_tokens: Option<u32>,
+    /// What the compacting model reads: the active run's record, else the last
+    /// generation's; `None` when unknown. Not part of the request fingerprint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_types: Option<BTreeSet<crate::ModelInputType>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,12 +174,16 @@ pub(crate) fn build_llm_request(
         .model_override
         .clone()
         .unwrap_or_else(|| config.model.clone());
-    let generation = effective_generation(&config.generation, &active_run.run_config);
+    let generation = effective_generation(
+        &config.generation,
+        &active_run.run_config,
+        &active_run.model_facts.model_defaults,
+    );
     let context =
         crate::core::components::context::planned_context_snapshot(state, model.api_kind.clone())?;
     let tools = active_tools(state, &model.api_kind)?;
     crate::validate_tool_choice_for_tools(&state.tooling.tools, generation.tool_choice.as_ref())?;
-    let compaction = config.context.compaction.clone();
+    let compaction = crate::effective_compaction_policy(state).map(|effective| effective.policy);
     let code_mode = code_mode_presentation(state, &tools);
     let request_fingerprint = request_fingerprint(
         &model,
@@ -202,6 +216,7 @@ pub(crate) fn build_llm_request(
         parallel_tool_use: generation.parallel_tool_use,
         processing_tier: generation.processing_tier,
         compaction,
+        input_types: active_run.model_facts.input_types.clone(),
         params: None,
     })
 }
@@ -295,9 +310,17 @@ pub(crate) fn build_context_compaction_task(
         })
         .or_else(|| state.context.last_generation_model().cloned())
         .unwrap_or_else(|| config.model.clone());
-    let target_tokens = match config.context.compaction {
+    let target_tokens = match crate::effective_compaction_policy(state).map(|e| e.policy) {
         Some(CompactionPolicy::ProviderStandalone { target_tokens, .. }) => target_tokens,
         _ => None,
+    };
+    let input_types = match state.runs.active.as_ref() {
+        Some(run) => run.model_facts.input_types.clone(),
+        None => state
+            .context
+            .last_generation
+            .as_ref()
+            .and_then(|generation| generation.input_types.clone()),
     };
     let covered_entry_ids = plan.covered_entry_ids.clone();
     let mut ids = crate::core::components::context::planned_context_entry_ids(state);
@@ -335,17 +358,27 @@ pub(crate) fn build_context_compaction_task(
         covered_entry_ids,
         tools,
         input_limit_tokens,
+        input_types,
     })
 }
 
-/// Session generation defaults overlaid with the run's overrides.
-fn effective_generation(base: &GenerationConfig, run_config: &RunConfig) -> GenerationConfig {
+/// Session generation settings overlaid with the run's overrides, with the model's
+/// recorded defaults below both for what neither sets.
+fn effective_generation(
+    base: &GenerationConfig,
+    run_config: &RunConfig,
+    model_defaults: &crate::ModelSettingDefaults,
+) -> GenerationConfig {
     GenerationConfig {
-        max_output_tokens: run_config.max_output_tokens.or(base.max_output_tokens),
+        max_output_tokens: run_config
+            .max_output_tokens
+            .or(base.max_output_tokens)
+            .or(model_defaults.max_output_tokens),
         reasoning_effort: run_config
             .reasoning_effort
             .clone()
-            .or_else(|| base.reasoning_effort.clone()),
+            .or_else(|| base.reasoning_effort.clone())
+            .or_else(|| model_defaults.reasoning_effort.clone()),
         tool_choice: run_config
             .tool_choice
             .clone()
@@ -589,7 +622,7 @@ mod tests {
             ..RunConfig::default()
         };
 
-        let resolved = effective_generation(&base, &run_config);
+        let resolved = effective_generation(&base, &run_config, &Default::default());
 
         assert_eq!(resolved.max_output_tokens, Some(2048));
         assert_eq!(resolved.reasoning_effort, Some("high".to_owned()));
@@ -611,9 +644,65 @@ mod tests {
             processing_tier: Some(crate::ModelProcessingTier::Flex),
         };
 
-        let resolved = effective_generation(&base, &RunConfig::default());
+        let resolved = effective_generation(&base, &RunConfig::default(), &Default::default());
 
         assert_eq!(resolved, base);
+    }
+
+    #[test]
+    fn model_defaults_apply_below_run_and_session_settings() {
+        let defaults = crate::ModelSettingDefaults {
+            reasoning_effort: Some("low".to_owned()),
+            max_output_tokens: Some(4096),
+            compaction: None,
+        };
+        let session = |effort: Option<&str>, max: Option<u32>| GenerationConfig {
+            reasoning_effort: effort.map(str::to_owned),
+            max_output_tokens: max,
+            ..GenerationConfig::default()
+        };
+        let run = |effort: Option<&str>, max: Option<u32>| RunConfig {
+            reasoning_effort: effort.map(str::to_owned),
+            max_output_tokens: max,
+            ..RunConfig::default()
+        };
+        for (session, run, expected_effort, expected_max) in [
+            (session(None, None), run(None, None), "low", 4096),
+            (
+                session(Some("medium"), Some(2048)),
+                run(None, None),
+                "medium",
+                2048,
+            ),
+            (
+                session(None, None),
+                run(Some("high"), Some(1024)),
+                "high",
+                1024,
+            ),
+            (
+                session(Some("medium"), Some(2048)),
+                run(Some("high"), Some(1024)),
+                "high",
+                1024,
+            ),
+            (
+                session(Some("medium"), None),
+                run(None, Some(1024)),
+                "medium",
+                1024,
+            ),
+        ] {
+            let resolved = effective_generation(&session, &run, &defaults);
+            assert_eq!(resolved.reasoning_effort.as_deref(), Some(expected_effort));
+            assert_eq!(resolved.max_output_tokens, Some(expected_max));
+        }
+        let resolved = effective_generation(
+            &GenerationConfig::default(),
+            &RunConfig::default(),
+            &crate::ModelSettingDefaults::default(),
+        );
+        assert_eq!(resolved, GenerationConfig::default());
     }
 
     #[test]

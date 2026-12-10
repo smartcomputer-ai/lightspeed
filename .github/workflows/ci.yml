@@ -1,21 +1,48 @@
 name: ci
 
 on:
-  pull_request: {}
+  pull_request:
+    # Closing or merging a pull request starts a run that checks nothing. It
+    # joins the pull request's concurrency group, so it cancels the checks still
+    # running for it: once merged, the run on main checks the change.
+    types: [opened, synchronize, reopened, closed]
   push:
     branches: [main]
   workflow_dispatch: {}
+  # An internal release checks the commit it ships against the last release.
+  workflow_call:
+    inputs:
+      base:
+        description: Commit to compare with; 40 zeros checks everything.
+        required: true
+        type: string
+      head:
+        description: Commit to check out and test.
+        required: true
+        type: string
 
 permissions:
   contents: read
+  # Reads earlier runs to find the last commit on main that passed.
+  actions: read
 
+# A newer push replaces the running checks of the same pull request, and of
+# main. A run on main therefore checks everything since the last commit on main
+# that passed, so nothing a cancelled run skipped goes unchecked. Releases and
+# runs by hand are never cancelled.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main' || github.run_id }}
   cancel-in-progress: true
 
+# The private development repository runs CI on the hz01 build VM, where
+# minutes are free; the public repository uses GitHub-hosted runners. In the
+# private repository the latest push to main is checked as an early warning; the
+# internal release checks the commit it ships again. In the public repository every
+# publish is checked, which proves the published tree builds alone.
 jobs:
   changes:
-    runs-on: ubuntu-latest
+    if: github.event.action != 'closed'
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted","linux","x64","hz01","protected"]') || 'ubuntu-latest' }}
     outputs:
       rust: ${{ steps.classify.outputs.rust }}
       consumers: ${{ steps.classify.outputs.consumers }}
@@ -23,23 +50,50 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.head }}
           fetch-depth: 0
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 24.21.0
       - run: node --test scripts/ci/*.test.mjs
+      - name: Find the last commit on main that passed
+        id: last_passed
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          passed="$(node --input-type=module -e '
+            const url = `${process.env.GITHUB_API_URL}/repos/${process.env.GITHUB_REPOSITORY}`
+              + "/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1";
+            const response = await fetch(url, { headers: {
+              authorization: `Bearer ${process.env.GH_TOKEN}`,
+              accept: "application/vnd.github+json",
+            } });
+            if (!response.ok) throw new Error(`${url}: ${response.status}`);
+            process.stdout.write((await response.json()).workflow_runs[0]?.head_sha ?? "");
+          ')"
+          # Without one, or after history was rewritten, everything is checked.
+          if [[ -n "$passed" ]] && git merge-base --is-ancestor "$passed" "$GITHUB_SHA" 2>/dev/null; then
+            echo "Checking everything since $passed, the last commit on main that passed."
+            echo "base=$passed" >> "$GITHUB_OUTPUT"
+          else
+            echo "No earlier commit on main passed; checking everything."
+            echo "base=0000000000000000000000000000000000000000" >> "$GITHUB_OUTPUT"
+          fi
       - name: Classify changed paths
         id: classify
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          # A release compares a range, as a push does.
+          EVENT_NAME: ${{ inputs.head && 'push' || github.event_name }}
+          BASE_SHA: ${{ inputs.base || steps.last_passed.outputs.base || github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ inputs.head || github.event.pull_request.head.sha || github.sha }}
         run: node scripts/ci/classify-changes.mjs
 
   rust:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted","linux","x64","hz01","protected"]') || 'ubuntu-latest' }}
     services:
       postgres:
         image: postgres:17-bookworm@sha256:84560e3b9c6874893fc4e2854f5dc3e7c1a37bc9d1dfd7a8c641310ae22ba5ad
@@ -48,7 +102,7 @@ jobs:
           POSTGRES_PASSWORD: lightspeed
           POSTGRES_DB: lightspeed
         ports:
-          - 55432:5432
+          - 5432
         options: >-
           --health-cmd "pg_isready -U lightspeed"
           --health-interval 2s
@@ -56,13 +110,27 @@ jobs:
           --health-retries 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.head }}
+      # protoc ships only as a zip on the protobuf releases page, which publishes
+      # no checksum: the SHA-256 below was taken from the release asset.
       - name: Install Protocol Buffers compiler
+        env:
+          PROTOC_VERSION: "29.3"
+          PROTOC_SHA256: 3e866620c5be27664f3d2fa2d656b5f3e09b5152b42f1bedbf427b333e90021a
         run: |
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends \
-            libprotobuf-dev protobuf-compiler
-          test -f /usr/include/google/protobuf/duration.proto
-          echo "PROTOC_INCLUDE=/usr/include" >> "$GITHUB_ENV"
+          set -euo pipefail
+          archive="$RUNNER_TEMP/protoc.zip"
+          root="$RUNNER_TEMP/protoc"
+          curl --fail --silent --show-error --location --retry 3 -o "$archive" \
+            "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-linux-x86_64.zip"
+          echo "$PROTOC_SHA256  $archive" | sha256sum --check --strict
+          rm -rf "$root"
+          unzip -q "$archive" -d "$root"
+          "$root/bin/protoc" --version | grep -Fx "libprotoc $PROTOC_VERSION"
+          test -f "$root/include/google/protobuf/duration.proto"
+          echo "$root/bin" >> "$GITHUB_PATH"
+          echo "PROTOC_INCLUDE=$root/include" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
         with:
           toolchain: 1.99.0
@@ -76,7 +144,7 @@ jobs:
           node-version: 24.21.0
       - name: Exercise embedded migration ledger
         env:
-          LIGHTSPEED_TEST_POSTGRES_URL: postgres://lightspeed:lightspeed@127.0.0.1:55432/lightspeed
+          LIGHTSPEED_TEST_POSTGRES_URL: postgres://lightspeed:lightspeed@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/lightspeed
         run: >-
           cargo test --locked -p store-pg --test migrations_live
           embedded_migrations_are_locked_idempotent_and_checksum_guarded
@@ -86,7 +154,7 @@ jobs:
   consumers:
     needs: changes
     if: needs.changes.outputs.consumers == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted","linux","x64","hz01","protected"]') || 'ubuntu-latest' }}
     services:
       postgres:
         image: postgres:17-bookworm@sha256:84560e3b9c6874893fc4e2854f5dc3e7c1a37bc9d1dfd7a8c641310ae22ba5ad
@@ -95,7 +163,7 @@ jobs:
           POSTGRES_PASSWORD: lightspeed
           POSTGRES_DB: lightspeed
         ports:
-          - 55432:5432
+          - 5432
         options: >-
           --health-cmd "pg_isready -U lightspeed"
           --health-interval 2s
@@ -103,6 +171,8 @@ jobs:
           --health-retries 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.head }}
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 24.21.0
@@ -113,6 +183,11 @@ jobs:
           version: 0.13.8
           python-version: "3.12"
           cache-dependency-glob: clients/python/uv.lock
+      # The development launcher's checks look for cargo before anything else.
+      # GitHub-hosted runners ship with it; the hz01 build VM does not.
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        with:
+          toolchain: 1.99.0
       - name: Check the Python client against the API contract
         working-directory: clients/python
         run: |
@@ -125,7 +200,7 @@ jobs:
       - run: npm ci
       - name: Check every Node consumer and integration boundary
         env:
-          LIGHTSPEED_PLATFORM_MIGRATION_TEST_URL: postgres://lightspeed:lightspeed@127.0.0.1:55432/lightspeed
+          LIGHTSPEED_PLATFORM_MIGRATION_TEST_URL: postgres://lightspeed:lightspeed@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/lightspeed
         run: npm run check:ci
       - name: Run the Python and TypeScript README quickstarts
         run: node scripts/ci/check-sdk-quickstarts.mjs
@@ -133,9 +208,11 @@ jobs:
   docs:
     needs: changes
     if: needs.changes.outputs.docs == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted","linux","x64","hz01","protected"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.head }}
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 24.21.0
@@ -145,9 +222,9 @@ jobs:
       - run: npm run check:docs
 
   required:
-    if: always()
+    if: always() && github.event.action != 'closed'
     needs: [changes, rust, consumers, docs]
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted","linux","x64","hz01","protected"]') || 'ubuntu-latest' }}
     steps:
       - name: Require every selected check to pass
         env:

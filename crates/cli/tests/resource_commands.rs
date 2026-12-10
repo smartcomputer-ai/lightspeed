@@ -518,8 +518,11 @@ fn chat_upload_and_workspace_flags_preserve_other_attachments_and_plain_resume()
     );
 }
 
+/// The universe every fixture command addresses, whose own vault has its id.
+const UNIVERSE: &str = "00000000-0000-0000-0000-000000000001";
+
 fn provider(id: &str, kind: &str, config: Value) -> Value {
-    json!({"providerId":id,"providerKind":kind,"config":config,"hasCredential":true,"status":"active","createdAtMs":0,"updatedAtMs":0})
+    json!({"providerId":id,"vault":UNIVERSE,"providerKind":kind,"config":config,"hasSecret":true,"bindable":true,"status":"active","createdAtMs":0,"updatedAtMs":0})
 }
 #[test]
 fn github_commands_filter_providers_and_refuse_to_delete_model_connections() {
@@ -530,8 +533,8 @@ fn github_commands_filter_providers_and_refuse_to_delete_model_connections() {
     );
     let model = provider("model:openai", "modelApiKey", json!({"type":"modelApiKey"}));
     let runtime = Runtime::start(move |method, _| match method {
-        "credentials/providers/list" => json!({"providers":[github,model]}),
-        "credentials/providers/read" => json!({"provider":model}),
+        "providers/list" => json!({"providers":[github,model]}),
+        "providers/read" => json!({"provider":model}),
         _ => panic!("unexpected request: {method}"),
     });
     let listed = runtime.json(&["credentials", "github", "app", "list", "--json"]);
@@ -549,7 +552,7 @@ fn github_commands_filter_providers_and_refuse_to_delete_model_connections() {
             .lock()
             .unwrap()
             .iter()
-            .any(|r| r["method"] == "credentials/providers/delete")
+            .any(|r| r["method"] == "providers/delete")
     );
     assert_eq!(
         runtime.json(&["models", "providers", "list", "--json"])[0]["providerId"],
@@ -599,13 +602,13 @@ fn environment_provider_put_only_changes_availability_when_requested() {
 #[test]
 fn model_provider_put_sends_each_header_with_its_value_source() {
     let runtime = Runtime::start(|method, params| {
-        assert_eq!(method, "credentials/providers/put");
+        assert_eq!(method, "providers/put");
         assert_eq!(params["providerId"], "model:router");
         assert_eq!(params["config"]["type"], "modelEndpoint");
         assert_eq!(
             params["config"]["endpoint"]["headers"],
             json!({
-                "X-Api-Key": { "type": "credential", "grantId": "gateway-key" },
+                "X-Api-Key": { "type": "credential", "credentialId": "gateway-key" },
                 "X-Title": { "type": "literal", "value": "Lightspeed" },
             })
         );
@@ -616,14 +619,14 @@ fn model_provider_put_sends_each_header_with_its_value_source() {
                 "baseUrl": "https://router.example/v1",
                 "apiKinds": ["openai:completions"],
                 "headers": {
-                    "x-api-key": { "type": "credential", "grantId": "gateway-key" },
+                    "x-api-key": { "type": "credential", "credentialId": "gateway-key" },
                     "x-title": { "type": "literal", "value": "Lightspeed" },
                 },
             },
         });
         let mut provider = provider("model:router", "modelEndpoint", stored);
-        provider["hasCredential"] = json!(false);
-        json!({"provider": provider, "created": true, "credentialReplaced": false})
+        provider["hasSecret"] = json!(false);
+        json!({"provider": provider, "created": true, "secretReplaced": false})
     });
     let put = runtime.json(&[
         "model",
@@ -643,18 +646,18 @@ fn model_provider_put_sends_each_header_with_its_value_source() {
     ]);
     assert_eq!(
         put["provider"]["config"]["endpoint"]["headers"]["x-api-key"],
-        json!({ "type": "credential", "grantId": "gateway-key" })
+        json!({ "type": "credential", "credentialId": "gateway-key" })
     );
 }
 
 #[test]
 fn model_provider_put_keeps_the_key_unless_told_to_clear_it() {
     let runtime = Runtime::start(|method, params| {
-        assert_eq!(method, "credentials/providers/put");
+        assert_eq!(method, "providers/put");
         assert_eq!(params["config"]["type"], "modelApiKey");
         let mut provider = provider("model:openai", "modelApiKey", json!({"type":"modelApiKey"}));
-        provider["hasCredential"] = json!(params["clearCredential"] != json!(true));
-        json!({"provider": provider, "created": false, "credentialReplaced": params["clearCredential"] == json!(true)})
+        provider["hasSecret"] = json!(params["clearSecret"] != json!(true));
+        json!({"provider": provider, "created": false, "secretReplaced": params["clearSecret"] == json!(true)})
     });
     let sent = |args: &[&str]| {
         runtime.success(args);
@@ -662,20 +665,20 @@ fn model_provider_put_keeps_the_key_unless_told_to_clear_it() {
         requests.last().unwrap()["params"].clone()
     };
 
-    // No key source: no credential is sent, so the stored key is kept.
+    // No key source: no secret is sent, so the stored key is kept.
     let params = sent(&["models", "provider", "put", "openai"]);
     assert_eq!(params["providerId"], "model:openai");
-    assert!(params.get("credential").is_none(), "{params}");
-    assert!(params.get("clearCredential").is_none(), "{params}");
+    assert!(params.get("secret").is_none(), "{params}");
+    assert!(params.get("clearSecret").is_none(), "{params}");
 
-    // --clear-credential removes it, and the output says the provider has
+    // --clear-secret removes it, and the output says the provider has
     // no key now.
-    let output = runtime.success(&["models", "provider", "put", "openai", "--clear-credential"]);
+    let output = runtime.success(&["models", "provider", "put", "openai", "--clear-secret"]);
     let params = runtime.requests.lock().unwrap().last().unwrap()["params"].clone();
-    assert_eq!(params["clearCredential"], true);
-    assert!(params.get("credential").is_none(), "{params}");
+    assert_eq!(params["clearSecret"], true);
+    assert!(params.get("secret").is_none(), "{params}");
     assert!(
-        output.contains("the stored credential was removed"),
+        output.contains("the stored API key was removed"),
         "{output}"
     );
     assert!(output.contains("No API key yet"), "{output}");
@@ -689,7 +692,7 @@ fn model_provider_put_keeps_the_key_unless_told_to_clear_it() {
                 "provider",
                 "put",
                 "openai",
-                "--clear-credential",
+                "--clear-secret",
                 "--api-key-env",
                 "OPENAI_API_KEY",
             ])
@@ -700,20 +703,50 @@ fn model_provider_put_keeps_the_key_unless_told_to_clear_it() {
 }
 
 #[test]
-fn oauth_no_wait_and_empty_lists_have_useful_output_and_clean_json() {
+fn sign_in_commands_point_to_the_platform_without_any_request() {
+    let runtime = Runtime::start(|method, _| panic!("unexpected request {method}"));
+    let mcp =
+        "Sign-in happens in the Platform: open the MCP server in the web app and choose Connect.";
+    let credential = "Sign-in happens in the Platform: open Credentials in the web app.";
+    for (args, pointer) in [
+        (vec!["mcp", "login", "crm"], mcp),
+        (
+            vec!["mcp", "login", "crm", "--scope", "read", "--json"],
+            mcp,
+        ),
+        (
+            vec!["credential", "login", "client1", "--no-wait", "--json"],
+            credential,
+        ),
+        (
+            vec![
+                "credential",
+                "login",
+                "mcp:crm",
+                "--vault",
+                "research-shared",
+            ],
+            credential,
+        ),
+    ] {
+        let output = runtime.run(&args);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(pointer), "{args:?}: {error}");
+    }
+    // Not even the connection handshake was sent.
+    assert!(runtime.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn empty_lists_have_useful_output() {
     let runtime = Runtime::start(|method, _| match method {
-        "credentials/flows/start" => {
-            json!({"flowId":"flow1","authorizeUrl":"https://auth.example/authorize","expiresAtMs":9999999999999_i64})
-        }
         "vfs/workspaces/list" => json!({"workspaces":[]}),
         "mcp/servers/list" => json!({"servers":[]}),
         "profiles/list" => json!({"profiles":[]}),
         _ => panic!("unexpected request: {method}"),
     });
-    assert_eq!(
-        runtime.json(&["credential", "login", "client1", "--no-wait", "--json"])["flowId"],
-        "flow1"
-    );
     assert!(
         runtime
             .success(&["workspaces", "list"])
@@ -1105,37 +1138,42 @@ fn model_defaults_conflict_is_not_retried_with_a_new_revision() {
 
 #[test]
 fn a_credential_is_declared_and_its_value_replaced_with_its_settings_kept() {
-    let grant = |token_marker: &str| json!({"grantId":"tracker-token","providerId":"static","providerKind":"staticToken","exposure":"brokered","createdBy":{"kind":"local"},"displayName":"Tracker","subjectHint":"ci","scopes":["read"],"audience":"https://tracker.example.com/mcp","hasAccessToken":true,"hasRefreshToken":false,"expiresAtMs":99,"status":"active","metadata":{"owner":token_marker},"leaseCount":0,"createdAtMs":1,"updatedAtMs":2});
+    let credential_view = |token_marker: &str| json!({"credentialId":"tracker-token","vault":UNIVERSE,"providerId":"static","providerKind":"staticToken","exposure":"brokered","createdBy":{"kind":"local"},"displayName":"Tracker","subjectHint":"ci","scopes":["read"],"audience":"https://tracker.example.com/mcp","hasSecret":true,"hasRefreshToken":false,"expiresAtMs":99,"status":"active","metadata":{"owner":token_marker},"leaseCount":0,"createdAtMs":1,"updatedAtMs":2});
     let runtime = Runtime::start(move |method, params| match method {
-        "credentials/grants/read" => {
-            assert_eq!(*params, json!({"grantId":"tracker-token"}));
-            json!({"grant": grant("ops")})
+        "credentials/read" => {
+            assert_eq!(
+                *params,
+                json!({"vault":UNIVERSE,"credentialId":"tracker-token"})
+            );
+            json!({"credential": credential_view("ops")})
         }
-        "credentials/grants/put" => {
+        "credentials/put" => {
             if params["dryRun"] == true {
                 // A declaration: exactly the settings given, nothing carried over.
                 assert_eq!(
                     *params,
                     json!({
-                        "grantId": "tracker-token",
+                        "vault": UNIVERSE,
+                        "credentialId": "tracker-token",
                         "exposure": "brokered",
-                        "token": "declared-token",
+                        "secret": "declared-token",
                         "displayName": "Tracker",
                         "audience": "https://tracker.example.com/mcp",
                         "dryRun": true,
                     })
                 );
-                json!({"grant": grant("ops"), "created": false, "tokenReplaced": true})
+                json!({"credential": credential_view("ops"), "created": false, "secretReplaced": true})
             } else {
                 // A replacement: the settings the credential has, the new
                 // token, and not the old token's expiry.
                 assert_eq!(
                     *params,
                     json!({
-                        "grantId": "tracker-token",
+                        "vault": UNIVERSE,
+                        "credentialId": "tracker-token",
                         "providerId": "static",
                         "exposure": "brokered",
-                        "token": "replaced-token",
+                        "secret": "replaced-token",
                         "displayName": "Tracker",
                         "subjectHint": "ci",
                         "scopes": ["read"],
@@ -1143,7 +1181,7 @@ fn a_credential_is_declared_and_its_value_replaced_with_its_settings_kept() {
                         "metadata": {"owner": "ops"},
                     })
                 );
-                json!({"grant": grant("ops"), "created": false, "tokenReplaced": true})
+                json!({"credential": credential_view("ops"), "created": false, "secretReplaced": true})
             }
         }
         _ => panic!("unexpected request {method}"),
@@ -1172,7 +1210,7 @@ fn a_credential_is_declared_and_its_value_replaced_with_its_settings_kept() {
             "credential",
             "put",
             "tracker-token",
-            "--token-env",
+            "--secret-env",
             "TRACKER_TOKEN",
             "--display-name",
             "Tracker",
@@ -1188,7 +1226,7 @@ fn a_credential_is_declared_and_its_value_replaced_with_its_settings_kept() {
         String::from_utf8_lossy(&declared.stderr)
     );
     let stdout = String::from_utf8(declared.stdout).unwrap();
-    assert!(stdout.contains("Would replace the credential's token."));
+    assert!(stdout.contains("Would replace the credential's secret."));
     assert!(!stdout.contains("declared-token"));
 
     let replaced = with_token(
@@ -1196,7 +1234,7 @@ fn a_credential_is_declared_and_its_value_replaced_with_its_settings_kept() {
             "credential",
             "replace",
             "tracker-token",
-            "--token-env",
+            "--secret-env",
             "TRACKER_TOKEN",
         ],
         "replaced-token",
@@ -1221,11 +1259,7 @@ fn a_credential_is_declared_and_its_value_replaced_with_its_settings_kept() {
         .collect();
     assert_eq!(
         methods,
-        [
-            "credentials/grants/put",
-            "credentials/grants/read",
-            "credentials/grants/put"
-        ]
+        ["credentials/put", "credentials/read", "credentials/put"]
     );
 }
 
@@ -1233,6 +1267,12 @@ fn a_credential_is_declared_and_its_value_replaced_with_its_settings_kept() {
 /// universe that exists once created, token credentials whose token it
 /// compares itself, MCP servers with revisions, and registration keys that
 /// list the prefix of their secret.
+fn universe_id(universe: &Option<Value>) -> Value {
+    universe
+        .as_ref()
+        .map_or(Value::Null, |universe| universe["universeId"].clone())
+}
+
 fn document_runtime() -> Runtime {
     let mut universe: Option<Value> = None;
     let mut tokens = std::collections::BTreeMap::<String, (Value, String)>::new();
@@ -1253,28 +1293,28 @@ fn document_runtime() -> Runtime {
                 );
                 json!({ "universe": universe, "created": true })
             }
-            "credentials/grants/list" => json!({
-                "grants": tokens.values().map(|(view, _)| view.clone()).collect::<Vec<_>>()
+            "credentials/list" => json!({
+                "credentials": tokens.values().map(|(view, _)| view.clone()).collect::<Vec<_>>()
             }),
-            "credentials/grants/put" => {
-                let id = params["grantId"].as_str().unwrap().to_owned();
-                let token = params["token"].as_str().unwrap().to_owned();
+            "credentials/put" => {
+                let id = params["credentialId"].as_str().unwrap().to_owned();
+                let token = params["secret"].as_str().unwrap().to_owned();
                 assert!(!token.is_empty(), "a put carries the resolved token");
                 let existing = tokens.get(&id).map(|(_, stored)| stored.clone());
                 let view = json!({
-                    "grantId": id, "providerId": "static", "providerKind": "staticToken",
+                    "credentialId": id, "vault": universe_id(&universe), "providerId": "static", "providerKind": "staticToken",
                     "exposure": "brokered", "createdBy": {"kind": "local"},
                     "displayName": params["displayName"],
-                    "hasAccessToken": true, "hasRefreshToken": false, "status": "active",
+                    "hasSecret": true, "hasRefreshToken": false, "status": "active",
                     "leaseCount": 0, "createdAtMs": 1, "updatedAtMs": 1,
                 });
                 if params["dryRun"] != json!(true) {
                     tokens.insert(id, (view.clone(), token.clone()));
                 }
                 json!({
-                    "grant": view,
+                    "credential": view,
                     "created": existing.is_none(),
-                    "tokenReplaced": existing.is_some_and(|stored| stored != token),
+                    "secretReplaced": existing.is_some_and(|stored| stored != token),
                 })
             }
             "mcp/servers/list" => json!({ "servers": servers.values().collect::<Vec<_>>() }),
@@ -1360,15 +1400,15 @@ schemaVersion: 1
 kind: universe
 handle: research
 credentials:
-  - grantId: tracker-token
+  - credentialId: tracker-token
     displayName: Issue tracker
-    tokenFrom: { env: TRACKER_TOKEN }
+    secretFrom: { env: TRACKER_TOKEN }
 mcpServers:
   - serverId: tracker
     serverUrl: https://tracker.example.com/mcp
     defaultServerLabel: tracker
     headers:
-      x-upstream-token: { type: credential, grantId: tracker-token }
+      x-upstream-token: { type: credential, credentialId: tracker-token }
 registrationKeys:
   - registrationKeyId: runners
     displayName: Runners
@@ -1661,4 +1701,1454 @@ fn configuration_does_not_treat_a_malformed_successful_read_as_a_missing_univers
                 Some("initialize" | "deployment/universes/read")
             ))
     );
+}
+
+const SHARED_VAULT: &str = "00000000-0000-0000-0000-0000000000aa";
+
+fn vault_view(handle: &str, universes: u64) -> Value {
+    json!({"vaultId":SHARED_VAULT,"handle":handle,"displayName":"Research shared","metadata":{"team":"research"},"universes":universes,"createdAtMs":1,"updatedAtMs":2})
+}
+
+#[test]
+fn vault_commands_manage_shared_vaults_by_handle() {
+    let runtime = Runtime::start(|method, params| match method {
+        "deployment/vaults/create" => {
+            json!({"vault": vault_view(params["handle"].as_str().unwrap(), 0), "created": true})
+        }
+        "deployment/vaults/list" => json!({"vaults": [vault_view("research-shared", 2)]}),
+        "deployment/vaults/read" => json!({"vault": vault_view("research-shared", 0)}),
+        "deployment/vaults/put" => json!({"vault": vault_view("research-team", 0)}),
+        "deployment/vaults/delete" => json!({"vaultId": SHARED_VAULT, "deleted": true}),
+        _ => panic!("unexpected request {method}"),
+    });
+    let last = |runtime: &Runtime| runtime.requests.lock().unwrap().last().unwrap().clone();
+
+    let created = runtime.json(&[
+        "vault",
+        "create",
+        "research-shared",
+        "--display-name",
+        "Research shared",
+        "--metadata",
+        "team=research",
+        "--json",
+    ]);
+    assert_eq!(created["vault"]["vaultId"], SHARED_VAULT);
+    assert_eq!(
+        last(&runtime)["params"],
+        json!({"handle":"research-shared","displayName":"Research shared","metadata":{"team":"research"}})
+    );
+
+    let table = runtime.success(&["vaults", "list", "--metadata", "team=research"]);
+    for value in ["HANDLE", "UNIVERSES", "research-shared", "2", SHARED_VAULT] {
+        assert!(table.contains(value), "{table}");
+    }
+    assert_eq!(
+        last(&runtime)["params"]["metadata"],
+        json!({"team":"research"})
+    );
+
+    let read = runtime.json(&["vault", "read", "research-shared", "--json"]);
+    assert_eq!(read["handle"], "research-shared");
+    assert_eq!(last(&runtime)["params"], json!({"vault":"research-shared"}));
+
+    runtime.success(&[
+        "vault",
+        "put",
+        "research-shared",
+        "--handle",
+        "research-team",
+    ]);
+    assert_eq!(
+        last(&runtime)["params"],
+        json!({"vault":"research-shared","handle":"research-team"})
+    );
+    runtime.success(&["vault", "put", "research-team", "--clear-metadata"]);
+    assert_eq!(last(&runtime)["params"]["metadata"], json!({}));
+
+    // Deletion is confirmed by name unless --yes is given; without a
+    // terminal it is refused before anything is deleted.
+    assert!(
+        !runtime
+            .run(&["vault", "delete", "research-shared"])
+            .status
+            .success()
+    );
+    assert!(
+        !runtime
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|request| request["method"] == "deployment/vaults/delete")
+    );
+    let deleted = runtime.success(&["vault", "delete", "research-shared", "--yes"]);
+    assert!(
+        deleted.contains("Deleted vault research-shared."),
+        "{deleted}"
+    );
+    assert_eq!(last(&runtime)["params"], json!({"vault": SHARED_VAULT}));
+}
+
+#[test]
+fn credential_and_model_provider_commands_address_a_shared_vault() {
+    let runtime = Runtime::start(|method, params| match method {
+        "credentials/put" => {
+            json!({"credential": {"credentialId":params["credentialId"],"vault":SHARED_VAULT,"providerId":"static","providerKind":"staticToken","exposure":"brokered","createdBy":{"kind":"local"},"audience":params["audience"],"hasSecret":false,"hasRefreshToken":false,"status":"active","leaseCount":0,"createdAtMs":1,"updatedAtMs":1}, "created": true, "secretReplaced": false})
+        }
+        "providers/put" => {
+            let mut provider =
+                provider("model:openai", "modelApiKey", json!({"type":"modelApiKey"}));
+            provider["vault"] = json!(SHARED_VAULT);
+            provider["hasSecret"] = json!(false);
+            provider["bindable"] = params.get("bindable").cloned().unwrap_or(json!(false));
+            json!({"provider": provider, "created": true, "secretReplaced": false})
+        }
+        "providers/list" => json!({"providers": []}),
+        // The universe's vaults, each with what it holds.
+        "vaults/list" => {
+            let credential_view = |id: &str, vault: &str| json!({"credentialId":id,"vault":vault,"providerId":"static","providerKind":"staticToken","exposure":"brokered","createdBy":{"kind":"local"},"hasSecret":true,"hasRefreshToken":false,"status":"active","leaseCount":0,"createdAtMs":1,"updatedAtMs":1});
+            json!({"vaults": [
+                {"vaultId": UNIVERSE, "position": 0, "own": true, "credentials": [credential_view("own-token", UNIVERSE)], "providers": []},
+                {"vaultId": SHARED_VAULT, "position": 1, "own": false, "handle": "research-shared", "credentials": [credential_view("tracker-token", SHARED_VAULT)], "providers": []},
+            ]})
+        }
+        _ => panic!("unexpected request {method}"),
+    });
+    let last = |runtime: &Runtime| runtime.requests.lock().unwrap().last().unwrap().clone();
+
+    // A credential put into a shared vault: the vault is the address, not
+    // the selected universe, and the notice says how to set its value there.
+    std::fs::write(runtime.directory.path().join("token"), "tracker-secret\n").unwrap();
+    let declared = runtime.success(&[
+        "credential",
+        "put",
+        "tracker-token",
+        "--secret-file",
+        "token",
+        "--audience",
+        "https://tracker.example.com",
+        "--vault",
+        "research-shared",
+    ]);
+    let request = last(&runtime);
+    assert_eq!(request["method"], "credentials/put");
+    assert_eq!(request["vault"], "research-shared");
+    assert_eq!(request["universe"], Value::Null);
+    assert_eq!(request["params"]["audience"], "https://tracker.example.com");
+    assert!(
+        declared.contains("`lightspeed credential replace tracker-token --vault research-shared`"),
+        "{declared}"
+    );
+
+    // A model provider, with --vault anywhere in the command, and binding
+    // allowed explicitly.
+    let put = runtime.success(&[
+        "models",
+        "provider",
+        "--vault",
+        "research-shared",
+        "put",
+        "openai",
+        "--bindable",
+    ]);
+    let request = last(&runtime);
+    assert_eq!(request["method"], "providers/put");
+    assert_eq!(request["params"]["vault"], "research-shared");
+    assert_eq!(request["params"]["bindable"], true);
+    assert!(
+        put.contains("`lightspeed models provider put openai --vault research-shared`"),
+        "{put}"
+    );
+    // Without a bindable flag the setting is left to the vault.
+    runtime.success(&[
+        "model",
+        "provider",
+        "put",
+        "openai",
+        "--vault",
+        "research-shared",
+    ]);
+    assert!(last(&runtime)["params"].get("bindable").is_none());
+
+    runtime.success(&["model", "provider", "list", "--vault", "research-shared"]);
+    assert_eq!(last(&runtime)["method"], "providers/list");
+
+    // A shared vault lists its own credentials; only a universe has
+    // attached vaults. Refused before anything but the handshake is sent.
+    let calls = |runtime: &Runtime| {
+        runtime
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request["method"] != "initialize")
+            .count()
+    };
+    let before = calls(&runtime);
+    assert!(
+        !runtime
+            .run(&[
+                "credential",
+                "list",
+                "--include-attached",
+                "--vault",
+                "research-shared"
+            ])
+            .status
+            .success()
+    );
+    assert_eq!(calls(&runtime), before);
+
+    // The universe's list includes its shared vaults' credentials, each
+    // with its vault by name.
+    let table = runtime.success(&["credential", "list", "--include-attached"]);
+    assert!(table.contains("VAULT"), "{table}");
+    let row = |id: &str| {
+        table
+            .lines()
+            .find(|line| line.starts_with(id))
+            .unwrap_or_else(|| panic!("no row {id} in {table}"))
+            .to_owned()
+    };
+    assert!(row("own-token").contains("(own)"), "{table}");
+    assert!(row("tracker-token").contains("research-shared"), "{table}");
+}
+
+/// The methods a shared vault takes that the commands use.
+const VAULT_METHODS: [&str; 11] = [
+    "providers/create",
+    "providers/list",
+    "providers/read",
+    "providers/put",
+    "providers/delete",
+    "credentials/list",
+    "credentials/read",
+    "credentials/put",
+    "credentials/revoke",
+    "providers/installations/list",
+    "providers/installations/connect",
+];
+
+#[test]
+fn every_command_a_shared_vault_supports_uses_its_vault_method() {
+    let credential_view = |id: &Value| json!({"credentialId":id,"vault":SHARED_VAULT,"providerId":"static","providerKind":"staticToken","exposure":"brokered","createdBy":{"kind":"local"},"audience":"https://tracker.example.com","hasSecret":true,"hasRefreshToken":false,"status":"active","leaseCount":0,"createdAtMs":1,"updatedAtMs":1});
+    let in_vault = |mut provider: Value| {
+        provider["vault"] = json!(SHARED_VAULT);
+        provider["bindable"] = json!(false);
+        provider
+    };
+    let app = in_vault(provider(
+        "github-app",
+        "gitHubApp",
+        json!({"type":"githubApp","appId":"12345","apiBaseUrl":"https://api.github.com"}),
+    ));
+    let model = in_vault(provider(
+        "model:openai",
+        "modelApiKey",
+        json!({"type":"modelApiKey"}),
+    ));
+    let runtime = Runtime::start(move |method, params| {
+        assert!(
+            VAULT_METHODS.contains(&method),
+            "unexpected request {method}"
+        );
+        assert_eq!(params["vault"], "research-shared", "{method}");
+        let by_id = || {
+            if params["providerId"] == "github-app" {
+                app.clone()
+            } else {
+                model.clone()
+            }
+        };
+        match method {
+            "providers/list" => json!({"providers": [app, model]}),
+            "providers/read" => json!({"provider": by_id()}),
+            "providers/delete" => json!({"provider": by_id()}),
+            "providers/put" => {
+                json!({"provider": by_id(), "created": true, "secretReplaced": false})
+            }
+            "providers/create" => json!({"provider": by_id()}),
+            "credentials/list" => {
+                json!({"credentials": [credential_view(&json!("tracker-token"))]})
+            }
+            "credentials/read" | "credentials/revoke" | "providers/installations/connect" => {
+                json!({"credential": credential_view(&params["credentialId"])})
+            }
+            "credentials/put" => {
+                json!({"credential": credential_view(&params["credentialId"]), "created": false, "secretReplaced": true})
+            }
+            "providers/installations/list" => json!({"installations": [
+                {"installationId": 7, "accountLogin": "research", "repositorySelection": "all"},
+            ]}),
+            _ => unreachable!(),
+        }
+    });
+    let sent = |runtime: &Runtime, from: usize| -> Vec<String> {
+        runtime.requests.lock().unwrap()[from..]
+            .iter()
+            .filter(|request| request["method"] != "initialize")
+            .map(|request| {
+                assert_eq!(request["vault"], "research-shared", "{request}");
+                assert_eq!(request["universe"], Value::Null, "{request}");
+                request["method"].as_str().unwrap().to_owned()
+            })
+            .collect()
+    };
+    std::fs::write(runtime.directory.path().join("token"), "tracker-secret\n").unwrap();
+    std::fs::write(runtime.directory.path().join("app.pem"), "private-key\n").unwrap();
+    let cases: Vec<(Vec<&str>, Vec<&str>)> = vec![
+        (vec!["credential", "list"], vec!["credentials/list"]),
+        (
+            vec!["credential", "list", "--status", "active"],
+            vec!["credentials/list"],
+        ),
+        (
+            vec!["credential", "read", "tracker-token"],
+            vec!["credentials/read"],
+        ),
+        (
+            vec![
+                "credential",
+                "put",
+                "tracker-token",
+                "--secret-file",
+                "token",
+                "--audience",
+                "https://tracker.example.com",
+            ],
+            vec!["credentials/put"],
+        ),
+        (
+            vec![
+                "credential",
+                "replace",
+                "tracker-token",
+                "--secret-file",
+                "token",
+            ],
+            vec!["credentials/read", "credentials/put"],
+        ),
+        (
+            vec!["credential", "revoke", "tracker-token"],
+            vec!["credentials/revoke"],
+        ),
+        (
+            vec!["model", "provider", "put", "openai"],
+            vec!["providers/put"],
+        ),
+        (vec!["model", "provider", "list"], vec!["providers/list"]),
+        (
+            vec!["model", "provider", "read", "openai"],
+            vec!["providers/read"],
+        ),
+        (
+            vec!["model", "provider", "delete", "openai"],
+            vec!["providers/read", "providers/delete"],
+        ),
+        // A GitHub App is created in a shared vault as in a universe's.
+        (
+            vec![
+                "credential",
+                "github",
+                "app",
+                "create",
+                "--id",
+                "github-app",
+                "--app-id",
+                "12345",
+                "--private-key-file",
+                "app.pem",
+            ],
+            vec!["providers/create"],
+        ),
+        (
+            vec!["credential", "github", "app", "list"],
+            vec!["providers/list"],
+        ),
+        (
+            vec!["credential", "github", "app", "read", "github-app"],
+            vec!["providers/read", "providers/read"],
+        ),
+        (
+            vec!["credential", "github", "app", "delete", "github-app"],
+            vec!["providers/read", "providers/delete"],
+        ),
+        (
+            vec![
+                "credential",
+                "github",
+                "installation",
+                "list",
+                "--app",
+                "github-app",
+            ],
+            vec!["providers/installations/list"],
+        ),
+        (
+            vec![
+                "credential",
+                "github",
+                "installation",
+                "connect",
+                "--app",
+                "github-app",
+                "--account",
+                "research",
+                "--credential-id",
+                "research-repos",
+            ],
+            vec!["providers/installations/connect"],
+        ),
+    ];
+    let mut used = std::collections::BTreeSet::new();
+    for (args, methods) in cases {
+        let from = runtime.requests.lock().unwrap().len();
+        let mut command = args.clone();
+        command.extend(["--vault", "research-shared"]);
+        runtime.success(&command);
+        let sent = sent(&runtime, from);
+        assert_eq!(sent, methods, "{args:?}");
+        used.extend(sent);
+    }
+    // Between them the commands reach every method a shared vault has.
+    assert_eq!(
+        used,
+        VAULT_METHODS
+            .iter()
+            .map(|method| (*method).to_owned())
+            .collect()
+    );
+
+    // The App is created whole: its id and the key in the body.
+    let requests = runtime.requests.lock().unwrap();
+    let declared = requests
+        .iter()
+        .find(|request| {
+            request["method"] == "providers/create"
+                && request["params"]["providerId"] == "github-app"
+        })
+        .expect("the GitHub App create");
+    assert_eq!(
+        declared["params"]["config"],
+        json!({"type":"githubApp","appId":"12345"})
+    );
+    assert_eq!(declared["params"]["secret"], "private-key\n");
+    let connected = requests
+        .iter()
+        .find(|request| request["method"] == "providers/installations/connect")
+        .unwrap();
+    assert_eq!(connected["params"]["providerId"], "github-app");
+    assert_eq!(connected["params"]["account"], "research");
+    assert!(connected["params"].get("installationId").is_none());
+    assert_eq!(connected["params"]["credentialId"], "research-repos");
+}
+
+#[test]
+fn what_a_shared_vault_lacks_is_refused_under_vault_before_any_request() {
+    let runtime = Runtime::start(|method, _| panic!("unexpected request {method}"));
+    let cases: Vec<(Vec<&str>, &str)> = vec![
+        // A provider that takes its credential from a sign-in.
+        (
+            vec![
+                "model",
+                "provider",
+                "put",
+                "router",
+                "--credential",
+                "router-login",
+            ],
+            "a model provider in a shared vault takes an API key or no authentication",
+        ),
+    ];
+    for (args, refusal) in cases {
+        let mut command = args.clone();
+        command.extend(["--vault", "research-shared"]);
+        let output = runtime.run(&command);
+        assert!(!output.status.success(), "{args:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(refusal), "{args:?}: {error}");
+    }
+    // Nothing but the handshake of each command was sent.
+    assert!(
+        runtime
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|request| request["method"] == "initialize")
+    );
+}
+
+#[test]
+fn a_universe_starts_with_and_changes_its_shared_vaults() {
+    let runtime = Runtime::start(|method, params| match method {
+        "deployment/universes/create" => {
+            json!({"universe": {"universeId":params["universeId"],"handle":"research","createdAtMs":1,"sessions":0,"workspaces":0,"profiles":0,"blobBytes":0}, "created": true})
+        }
+        "deployment/universes/vaults/put" | "vaults/list" => {
+            json!({"vaults": [
+                {"vaultId": UNIVERSE, "position": 0, "own": true},
+                {"vaultId": SHARED_VAULT, "position": 1, "own": false, "handle": "research-shared"},
+            ]})
+        }
+        _ => panic!("unexpected request {method}"),
+    });
+    let last = |runtime: &Runtime| runtime.requests.lock().unwrap().last().unwrap().clone();
+    runtime.success(&[
+        "universe",
+        "create",
+        "--handle",
+        "research",
+        "--vault",
+        "research-shared",
+        "--vault",
+        "other",
+    ]);
+    assert_eq!(
+        last(&runtime)["params"]["vaults"],
+        json!(["research-shared", "other"])
+    );
+
+    let table = runtime.success(&["universe", "vaults", "set", "research", "research-shared"]);
+    assert!(
+        table.contains("(own)") && table.contains("research-shared"),
+        "{table}"
+    );
+    assert_eq!(
+        last(&runtime)["params"],
+        json!({"universe":"research","vaults":["research-shared"]})
+    );
+    // No vaults detaches every shared vault.
+    runtime.success(&["universe", "vaults", "set", "research"]);
+    assert_eq!(last(&runtime)["params"]["vaults"], json!([]));
+    let read = runtime.json(&["universe", "vaults", "read", "research", "--json"]);
+    assert_eq!(read["vaults"][1]["handle"], "research-shared");
+    assert_eq!(last(&runtime)["universe"], "research");
+}
+
+#[test]
+fn references_may_name_the_vault_that_holds_their_credential() {
+    let runtime = Runtime::start(move |method, params| match method {
+        "mcp/servers/put" => {
+            let mut server = params["server"].clone();
+            server["revision"] = json!(1);
+            server["createdAtMs"] = json!(1);
+            server["updatedAtMs"] = json!(1);
+            json!({ "server": server })
+        }
+        "environments/credentials/bind" => {
+            json!({"credential": {"environmentId":params["environmentId"],"envName":params["envName"],"source":params["source"],"createdAtMs":1,"updatedAtMs":1}})
+        }
+        _ => panic!("unexpected request {method}"),
+    });
+    let last = |runtime: &Runtime| runtime.requests.lock().unwrap().last().unwrap().clone();
+    runtime.success(&[
+        "mcp",
+        "put",
+        "tracker",
+        "--label",
+        "tracker",
+        "--url",
+        "https://tracker.example.com/mcp",
+        "--auth-policy",
+        "required-bearer",
+        "--credential",
+        "tracker-token",
+        "--credential-vault",
+        "research-shared",
+    ]);
+    assert_eq!(
+        last(&runtime)["params"]["server"]["credential"],
+        json!({"type":"credential","credentialId":"tracker-token","vault":"research-shared"})
+    );
+    runtime.success(&[
+        "env",
+        "credentials",
+        "bind",
+        "build-box",
+        "--env-name",
+        "OPENAI_API_KEY",
+        "--provider-id",
+        "model:openai",
+        "--vault",
+        "research-shared",
+    ]);
+    assert_eq!(
+        last(&runtime)["params"]["source"],
+        json!({"type":"providerKey","providerId":"model:openai","vault":"research-shared"})
+    );
+    // Left out, the runtime looks the source up through the universe's
+    // vaults; nothing names a vault.
+    runtime.success(&[
+        "env",
+        "credentials",
+        "bind",
+        "build-box",
+        "--env-name",
+        "TOKEN",
+        "--credential",
+        "repo-token",
+    ]);
+    assert_eq!(
+        last(&runtime)["params"]["source"],
+        json!({"type":"credential","credentialId":"repo-token"})
+    );
+}
+
+/// A runtime with shared vaults, for the document commands: a vault with
+/// its own credentials and providers, a universe that uses it, and MCP
+/// servers whose header credentials are looked up through the universe's
+/// vaults when they are written and read back with the vault they were
+/// found in.
+fn vault_runtime() -> Runtime {
+    #[derive(Default)]
+    struct State {
+        universe: Option<Value>,
+        shared: Vec<String>,
+        vault: Option<Value>,
+        credentials: std::collections::BTreeMap<String, (Value, String)>,
+        providers: std::collections::BTreeMap<String, (Value, String)>,
+        servers: std::collections::BTreeMap<String, Value>,
+    }
+    let mut state = State::default();
+    let not_found =
+        |what: &str| Err(json!({"kind":"notFound","message":format!("unknown {what}")}));
+    Runtime::start_api(move |method, params| {
+        let vault_named = |state: &State, name: &Value| {
+            state
+                .vault
+                .as_ref()
+                .is_some_and(|vault| vault["handle"] == *name || vault["vaultId"] == *name)
+        };
+        Ok(match method {
+            "deployment/universes/read" => match &state.universe {
+                Some(universe) => json!({ "universe": universe }),
+                None => return not_found("universe"),
+            },
+            "deployment/universes/create" => {
+                assert_eq!(params["handle"], "research");
+                state.shared = params["vaults"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|name| {
+                        assert!(vault_named(&state, name), "{name} is created first");
+                        SHARED_VAULT.to_owned()
+                    })
+                    .collect();
+                state.universe = Some(
+                    json!({"universeId":params["universeId"],"handle":"research","createdAtMs":1,"sessions":0,"workspaces":0,"profiles":0,"blobBytes":0}),
+                );
+                json!({ "universe": state.universe, "created": true })
+            }
+            "vaults/list" => {
+                let mut vaults = vec![
+                    json!({"vaultId": universe_id(&state.universe), "position": 0, "own": true}),
+                ];
+                for (index, id) in state.shared.iter().enumerate() {
+                    vaults.push(json!({"vaultId": id, "position": index + 1, "own": false, "handle": state.vault.as_ref().unwrap()["handle"]}));
+                }
+                json!({ "vaults": vaults })
+            }
+            "deployment/vaults/read" => {
+                if !vault_named(&state, &params["vault"]) {
+                    return not_found("vault");
+                }
+                json!({ "vault": state.vault })
+            }
+            "deployment/vaults/create" => {
+                let mut vault = vault_view(params["handle"].as_str().unwrap(), 0);
+                vault["displayName"] = params["displayName"].clone();
+                vault["metadata"] = json!({});
+                state.vault = Some(vault);
+                json!({ "vault": state.vault, "created": true })
+            }
+            // The universe has nothing of its own.
+            "credentials/list" if params["vault"] == universe_id(&state.universe) => {
+                json!({ "credentials": [] })
+            }
+            "providers/list" if params["vault"] == universe_id(&state.universe) => {
+                json!({ "providers": [] })
+            }
+            "credentials/list" | "providers/list" | "credentials/put" | "providers/put"
+                if !vault_named(&state, &params["vault"]) =>
+            {
+                return not_found("vault");
+            }
+            "credentials/list" => json!({
+                "credentials": state.credentials.values().map(|(view, _)| view.clone()).collect::<Vec<_>>()
+            }),
+            "credentials/put" => {
+                // The runtime refuses a brokered credential without an
+                // audience in a shared vault.
+                assert!(params["audience"].is_string(), "{params}");
+                let id = params["credentialId"].as_str().unwrap().to_owned();
+                let token = params["secret"].as_str().unwrap().to_owned();
+                let existing = state.credentials.get(&id).map(|(_, stored)| stored.clone());
+                let view = json!({
+                    "credentialId": id, "vault": SHARED_VAULT, "providerId": "static",
+                    "providerKind": "staticToken", "exposure": "brokered",
+                    "createdBy": {"kind": "local"}, "audience": params["audience"],
+                    "hasSecret": true, "hasRefreshToken": false, "status": "active",
+                    "leaseCount": 0, "createdAtMs": 1, "updatedAtMs": 1,
+                });
+                if params["dryRun"] != json!(true) {
+                    state.credentials.insert(id, (view.clone(), token.clone()));
+                }
+                json!({"credential": view, "created": existing.is_none(), "secretReplaced": existing.is_some_and(|stored| stored != token)})
+            }
+            "providers/list" => json!({
+                "providers": state.providers.values().map(|(view, _)| view.clone()).collect::<Vec<_>>()
+            }),
+            "providers/put" => {
+                let id = params["providerId"].as_str().unwrap().to_owned();
+                let key = params["secret"].as_str().unwrap().to_owned();
+                let existing = state.providers.get(&id).map(|(_, stored)| stored.clone());
+                let mut view = provider(&id, "modelApiKey", params["config"].clone());
+                view["vault"] = json!(SHARED_VAULT);
+                // A shared vault's provider is not bindable unless it says so.
+                view["bindable"] = params.get("bindable").cloned().unwrap_or(json!(false));
+                if params["dryRun"] != json!(true) {
+                    state.providers.insert(id, (view.clone(), key.clone()));
+                }
+                json!({"provider": view, "created": existing.is_none(), "secretReplaced": existing.is_some_and(|stored| stored != key)})
+            }
+            "models/defaults/read" => json!({ "defaults": {} }),
+            "environments/providers/list" => json!({ "providers": [] }),
+            "environments/registration-keys/list" => json!({ "registrationKeys": [] }),
+            "environments/list" => json!({ "environments": [] }),
+            "profiles/list" => json!({ "profiles": [] }),
+            "vfs/workspaces/list" => json!({ "workspaces": [] }),
+            "mcp/servers/list" => json!({ "servers": state.servers.values().collect::<Vec<_>>() }),
+            "mcp/servers/put" => {
+                let id = params["server"]["serverId"].as_str().unwrap().to_owned();
+                let revision = state
+                    .servers
+                    .get(&id)
+                    .map_or(0, |server| server["revision"].as_u64().unwrap());
+                let mut view = json!({
+                    "execution": "runtime", "exposure": "inject", "approval": "never",
+                    "allowPrivateNetwork": false, "authPolicy": "none", "status": "active",
+                    "headers": {},
+                });
+                for (field, value) in params["server"].as_object().unwrap() {
+                    view[field] = value.clone();
+                }
+                // Each header credential is looked up through the
+                // universe's vaults and stored with the vault it is in.
+                for header in view["headers"].as_object_mut().unwrap().values_mut() {
+                    if header["type"] == "credential" && header.get("vault").is_none() {
+                        let credential_id = header["credentialId"].as_str().unwrap();
+                        assert!(
+                            state.credentials.contains_key(credential_id),
+                            "{credential_id} is not in a vault"
+                        );
+                        assert!(!state.shared.is_empty(), "the universe uses no vault");
+                        header["vault"] = json!(SHARED_VAULT);
+                    }
+                }
+                view["revision"] = json!(revision + 1);
+                view["createdAtMs"] = json!(1);
+                view["updatedAtMs"] = json!(1);
+                state.servers.insert(id, view.clone());
+                json!({ "server": view })
+            }
+            _ => panic!("unexpected request {method}"),
+        })
+    })
+}
+
+#[test]
+fn a_vault_document_and_a_universe_that_uses_it_are_applied_and_applied_again_without_a_write() {
+    let runtime = vault_runtime();
+    let directory = runtime.directory.path();
+    std::fs::write(
+        directory.join("vault.yaml"),
+        r#"
+schemaVersion: 1
+kind: vault
+handle: research-shared
+displayName: Research shared
+providers:
+  - providerId: openai
+    config: { type: modelApiKey }
+    secretFrom: { env: OPENAI_KEY }
+credentials:
+  - credentialId: tracker-token
+    audience: https://tracker.example.com
+    secretFrom: { env: TRACKER_TOKEN }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("universe.yaml"),
+        r#"
+schemaVersion: 1
+kind: universe
+handle: research
+vaults: [research-shared]
+mcpServers:
+  - serverId: tracker
+    serverUrl: https://tracker.example.com/mcp
+    defaultServerLabel: tracker
+    headers:
+      x-api-key: { type: credential, credentialId: tracker-token }
+"#,
+    )
+    .unwrap();
+    let secrets = [
+        ("TRACKER_TOKEN", "tracker-secret"),
+        ("OPENAI_KEY", "sk-secret"),
+    ];
+    let text = |output: &Output| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    };
+    let writes = |runtime: &Runtime| {
+        runtime
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| {
+                let method = request["method"].as_str().unwrap();
+                (method.ends_with("/put") || method.ends_with("/create"))
+                    && request["params"]["dryRun"] != json!(true)
+            })
+            .map(|request| request["method"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    // The universe document comes first on the command line; the vault
+    // document is still planned and applied first.
+    let documents = ["config", "apply", "-f", "universe.yaml", "-f", "vault.yaml"];
+
+    let planned = run_documents(
+        &runtime,
+        &["config", "diff", "-f", "universe.yaml", "-f", "vault.yaml"],
+        &secrets,
+    );
+    assert_eq!(planned.status.code(), Some(2), "{}", text(&planned));
+    let plan = text(&planned);
+    for line in [
+        "vault research-shared",
+        "create      vault/research-shared",
+        "create      credentials/tracker-token",
+        "create      providers/model:openai",
+        "create      universe/research",
+        "create      mcpServers/tracker: credentials/tracker-token from vault research-shared",
+    ] {
+        assert!(plan.contains(line), "missing {line:?} in:\n{plan}");
+    }
+    assert!(
+        plan.find("vault research-shared").unwrap() < plan.find("universe research").unwrap(),
+        "{plan}"
+    );
+    assert!(writes(&runtime).is_empty());
+
+    let applied = run_documents(&runtime, &documents, &secrets);
+    assert!(applied.status.success(), "{}", text(&applied));
+    assert_eq!(
+        writes(&runtime),
+        [
+            "deployment/vaults/create",
+            "credentials/put",
+            "providers/put",
+            "deployment/universes/create",
+            "mcp/servers/put",
+        ]
+    );
+    // The vault's contents are written to the vault, by its UUID once it
+    // exists. A document only ever lists and declares them.
+    for request in runtime.requests.lock().unwrap().iter() {
+        let method = request["method"].as_str().unwrap();
+        if method.starts_with("vault/") {
+            assert!(
+                [
+                    "credentials/list",
+                    "credentials/put",
+                    "providers/list",
+                    "providers/put",
+                ]
+                .contains(&method),
+                "{method}"
+            );
+        }
+        if method.starts_with("vault/")
+            && method.ends_with("/put")
+            && request["params"]["dryRun"] != json!(true)
+        {
+            assert_eq!(request["vault"], SHARED_VAULT, "{request}");
+            assert_eq!(request["universe"], Value::Null, "{request}");
+        }
+    }
+    let report = text(&applied);
+    assert!(!report.contains("tracker-secret") && !report.contains("sk-secret"));
+
+    // Applying again changes nothing: the server's header took over the
+    // vault the runtime found, and the vault provider keeps its default.
+    let again = run_documents(&runtime, &documents, &secrets);
+    assert!(again.status.success(), "{}", text(&again));
+    assert_eq!(writes(&runtime).len(), 5, "{}", text(&again));
+    let quiet = run_documents(
+        &runtime,
+        &["config", "diff", "-f", "universe.yaml", "-f", "vault.yaml"],
+        &secrets,
+    );
+    assert_eq!(quiet.status.code(), Some(0), "{}", text(&quiet));
+
+    // The exports name the vault by handle and leave the own vault out.
+    let exported = run_documents(
+        &runtime,
+        &[
+            "--universe",
+            "research",
+            "config",
+            "export",
+            "--format",
+            "json",
+        ],
+        &[],
+    );
+    assert!(exported.status.success(), "{}", text(&exported));
+    let exported: Value = serde_json::from_slice(&exported.stdout).unwrap();
+    assert_eq!(exported["vaults"], json!(["research-shared"]));
+    assert_eq!(
+        exported["mcpServers"][0]["headers"]["x-api-key"],
+        json!({"type":"credential","credentialId":"tracker-token","vault":"research-shared"})
+    );
+    let exported = run_documents(
+        &runtime,
+        &[
+            "config",
+            "export",
+            "--kind",
+            "vault",
+            "--vault",
+            "research-shared",
+            "--format",
+            "json",
+        ],
+        &[],
+    );
+    assert!(exported.status.success(), "{}", text(&exported));
+    let exported: Value = serde_json::from_slice(&exported.stdout).unwrap();
+    assert_eq!(exported["kind"], "vault");
+    assert_eq!(exported["handle"], "research-shared");
+    assert_eq!(exported["credentials"][0]["credentialId"], "tracker-token");
+    assert_eq!(exported["providers"][0]["providerId"], "model:openai");
+    assert!(
+        exported["providers"][0].get("bindable").is_none(),
+        "a shared vault's default is not written: {exported}"
+    );
+}
+
+#[test]
+fn a_vault_document_refuses_a_brokered_credential_without_an_audience_before_any_call() {
+    let runtime = vault_runtime();
+    std::fs::write(
+        runtime.directory.path().join("vault.yaml"),
+        "schemaVersion: 1\nkind: vault\nhandle: research-shared\ncredentials:\n  - credentialId: tracker-token\n",
+    )
+    .unwrap();
+    let refused = run_documents(&runtime, &["config", "diff", "-f", "vault.yaml"], &[]);
+    assert!(!refused.status.success());
+    let message = String::from_utf8_lossy(&refused.stderr);
+    assert!(message.contains("credentials/tracker-token"), "{message}");
+    assert!(message.contains("`audience`"), "{message}");
+    assert!(
+        runtime
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|request| request["method"] == "initialize")
+    );
+}
+
+const OTHER_VAULT: &str = "00000000-0000-0000-0000-0000000000bb";
+
+/// A universe that uses shared vaults, both of which hold `tracker-token`,
+/// and an MCP server whose header was stored with the first vault. The
+/// runtime refuses to detach a vault a header still refers to, and to store
+/// a reference to a vault the universe does not use.
+fn two_vault_runtime(attached: &[&str]) -> Runtime {
+    let vaults = [
+        (SHARED_VAULT, "research-shared"),
+        (OTHER_VAULT, "other-shared"),
+    ];
+    let vault_id = move |name: &Value| {
+        vaults
+            .iter()
+            .find(|(id, handle)| name == id || name == handle)
+            .map(|(id, _)| (*id).to_owned())
+    };
+    let handle_of = move |id: &str| vaults.iter().find(|(vault, _)| *vault == id).unwrap().1;
+    let mut attached: Vec<String> = attached.iter().map(|id| (*id).to_owned()).collect();
+    let mut server = json!({
+        "serverId": "tracker", "serverUrl": "https://tracker.example.com/mcp",
+        "defaultServerLabel": "tracker", "execution": "runtime", "exposure": "inject",
+        "approval": "never", "allowPrivateNetwork": false, "authPolicy": {"type": "none"},
+        "status": "active",
+        "headers": {"x-api-key": {"type": "credential", "credentialId": "tracker-token", "vault": SHARED_VAULT}},
+        "revision": 1, "createdAtMs": 1, "updatedAtMs": 1,
+    });
+    let credential_view = |vault: &str| json!({"credentialId":"tracker-token","vault":vault,"providerId":"static","providerKind":"staticToken","exposure":"brokered","createdBy":{"kind":"local"},"audience":"https://tracker.example.com","hasSecret":true,"hasRefreshToken":false,"status":"active","leaseCount":0,"createdAtMs":1,"updatedAtMs":1});
+    Runtime::start_api(move |method, params| {
+        Ok(match method {
+            "deployment/universes/read" => {
+                json!({"universe": {"universeId":UNIVERSE,"handle":"research","createdAtMs":1,"sessions":0,"workspaces":0,"profiles":0,"blobBytes":0}})
+            }
+            "vaults/list" => {
+                let mut listed = vec![
+                    json!({"vaultId": UNIVERSE, "position": 0, "own": true, "credentials": [], "providers": []}),
+                ];
+                for (index, id) in attached.iter().enumerate() {
+                    listed.push(json!({"vaultId": id, "position": index + 1, "own": false, "handle": handle_of(id), "credentials": [credential_view(id)], "providers": []}));
+                }
+                json!({ "vaults": listed })
+            }
+            "deployment/universes/vaults/put" => {
+                let wanted: Vec<String> = params["vaults"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|name| vault_id(name).expect("a known vault"))
+                    .collect();
+                let used = server["headers"]["x-api-key"]["vault"].as_str().unwrap();
+                if used != UNIVERSE && !wanted.iter().any(|id| id == used) {
+                    return Err(
+                        json!({"kind":"conflict","message":format!("vault {used} is still referenced by MCP server tracker")}),
+                    );
+                }
+                attached = wanted;
+                json!({ "vaults": [] })
+            }
+            "deployment/vaults/read" => match vault_id(&params["vault"]) {
+                Some(id) => {
+                    json!({"vault": {"vaultId": id, "handle": handle_of(&id), "metadata": {}, "universes": 1, "createdAtMs": 1, "updatedAtMs": 1}})
+                }
+                None => return Err(json!({"kind":"notFound","message":"unknown vault"})),
+            },
+            // The universe has nothing of its own; each shared vault holds
+            // the credential.
+            "credentials/list" if params["vault"] == UNIVERSE => json!({ "credentials": [] }),
+            "credentials/list" => {
+                json!({"credentials": [credential_view(&vault_id(&params["vault"]).unwrap())]})
+            }
+            "providers/list" => json!({ "providers": [] }),
+            "mcp/servers/list" => json!({ "servers": [server] }),
+            "mcp/servers/put" => {
+                let mut header = params["server"]["headers"]["x-api-key"].clone();
+                let vault = match header.get("vault") {
+                    Some(name) => vault_id(name).unwrap(),
+                    None => attached.first().cloned().unwrap(),
+                };
+                if !attached.contains(&vault) {
+                    return Err(
+                        json!({"kind":"invalidRequest","message":format!("vault {vault} is not attached")}),
+                    );
+                }
+                header["vault"] = json!(vault);
+                server["headers"]["x-api-key"] = header;
+                server["revision"] = json!(server["revision"].as_u64().unwrap() + 1);
+                json!({ "server": server })
+            }
+            _ => panic!("unexpected request {method}"),
+        })
+    })
+}
+
+fn tracker_document(vaults: Option<&str>, header_vault: Option<&str>) -> String {
+    let mut document = "schemaVersion: 1\nkind: universe\nhandle: research\n".to_owned();
+    if let Some(vaults) = vaults {
+        document.push_str(&format!("vaults: {vaults}\n"));
+    }
+    let vault = header_vault.map_or(String::new(), |vault| format!(", vault: {vault}"));
+    document.push_str(&format!(
+        "mcpServers:\n  - serverId: tracker\n    serverUrl: https://tracker.example.com/mcp\n    defaultServerLabel: tracker\n    headers:\n      x-api-key: {{ type: credential, credentialId: tracker-token{vault} }}\n"
+    ));
+    document
+}
+
+fn output_text(output: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+#[test]
+fn a_vault_is_dropped_together_with_moving_its_last_reference_elsewhere() {
+    let runtime = two_vault_runtime(&[SHARED_VAULT]);
+    std::fs::write(
+        runtime.directory.path().join("universe.yaml"),
+        tracker_document(Some("[other-shared]"), Some("other-shared")),
+    )
+    .unwrap();
+    let writes = |runtime: &Runtime| {
+        runtime
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request["method"].as_str().unwrap().ends_with("/put"))
+            .map(|request| (request["method"].clone(), request["params"].clone()))
+            .collect::<Vec<_>>()
+    };
+
+    let planned = run_documents(&runtime, &["config", "diff", "-f", "universe.yaml"], &[]);
+    assert_eq!(planned.status.code(), Some(2), "{}", output_text(&planned));
+    let plan = output_text(&planned);
+    let before = plan
+        .find("update      universeVaults/research: other-shared, keeping research-shared")
+        .unwrap_or_else(|| panic!("{plan}"));
+    let server = plan
+        .find("update      mcpServers/tracker")
+        .unwrap_or_else(|| panic!("{plan}"));
+    let after = plan
+        .find("update      universeVaults/research: other-shared; detaches research-shared")
+        .unwrap_or_else(|| panic!("{plan}"));
+    assert!(before < server && server < after, "{plan}");
+
+    // The new vault is attached before the header moves to it, and the old
+    // one detached once nothing refers to it.
+    let applied = run_documents(&runtime, &["config", "apply", "-f", "universe.yaml"], &[]);
+    assert!(applied.status.success(), "{}", output_text(&applied));
+    let written = writes(&runtime);
+    assert_eq!(
+        written
+            .iter()
+            .map(|(method, _)| method.as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "deployment/universes/vaults/put",
+            "mcp/servers/put",
+            "deployment/universes/vaults/put"
+        ],
+        "{written:?}"
+    );
+    assert_eq!(
+        written[0].1["vaults"],
+        json!(["other-shared", SHARED_VAULT])
+    );
+    assert_eq!(written[2].1["vaults"], json!(["other-shared"]));
+
+    // Applied again, nothing changes.
+    let quiet = run_documents(&runtime, &["config", "diff", "-f", "universe.yaml"], &[]);
+    assert_eq!(quiet.status.code(), Some(0), "{}", output_text(&quiet));
+}
+
+#[test]
+fn a_reference_that_keeps_its_stored_vault_is_shown_with_that_vault() {
+    // Both vaults hold the credential, and the lookup order now finds it
+    // in the other vault first. A header that leaves its vault out keeps the
+    // one it was stored with until it is written again, and the plan says
+    // which.
+    let runtime = two_vault_runtime(&[OTHER_VAULT, SHARED_VAULT]);
+    std::fs::write(
+        runtime.directory.path().join("universe.yaml"),
+        tracker_document(None, None),
+    )
+    .unwrap();
+    let planned = run_documents(
+        &runtime,
+        &["config", "diff", "--json", "-f", "universe.yaml"],
+        &[],
+    );
+    assert_eq!(planned.status.code(), Some(0), "{}", output_text(&planned));
+    let steps: Value = serde_json::from_slice(&planned.stdout).unwrap();
+    let server = steps
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|step| step["section"] == "mcpServers")
+        .unwrap();
+    assert_eq!(server["action"], "unchanged", "{steps}");
+    assert_eq!(
+        server["message"], "credentials/tracker-token from vault research-shared",
+        "{steps}"
+    );
+}
+
+#[test]
+fn a_direct_runtime_connection_refuses_templates() {
+    let runtime = document_runtime();
+    let directory = runtime.directory.path();
+    std::fs::write(
+        directory.join("template.yaml"),
+        "schemaVersion: 1\nkind: template\nhandle: analyst-tools\nmcpServers:\n  - { serverId: runbooks, serverUrl: \"https://runbooks.example.com/mcp\", defaultServerLabel: runbooks }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.join("research.yaml"),
+        "schemaVersion: 1\nkind: universe\nhandle: research\ntemplates: [analyst-tools]\n",
+    )
+    .unwrap();
+    for (file, expected) in [
+        ("template.yaml", "templates exist only in the Platform"),
+        (
+            "research.yaml",
+            "universe research: `templates` is Platform configuration",
+        ),
+    ] {
+        let output = run_documents(&runtime, &["config", "diff", "-f", file], &[]);
+        assert!(!output.status.success());
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(message.contains(expected), "{message}");
+    }
+    // Nothing of either document was read or written.
+    let requests = runtime.requests.lock().unwrap();
+    assert!(
+        requests
+            .iter()
+            .all(|request| request["method"] == "initialize"),
+        "{requests:?}"
+    );
+}
+
+/// A workspace held by the workspace fixture: its view and the manifests
+/// of its snapshots.
+#[derive(Default)]
+struct WorkspaceFixture {
+    views: std::collections::BTreeMap<String, Value>,
+    snapshots: std::collections::BTreeMap<String, Value>,
+    blobs: std::collections::BTreeSet<String>,
+    created: Vec<Value>,
+    commits: usize,
+    /// Moves of a head refused because another writer moved it first.
+    conflicts: usize,
+}
+
+fn blob_ref(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    format!("sha256:{}", hex::encode(sha2::Sha256::digest(bytes)))
+}
+
+fn workspace_view(id: &str, name: &str, head: &str, revision: u64) -> Value {
+    json!({
+        "workspaceId": id, "displayName": name, "headSnapshotRef": head,
+        "files": 0, "bytes": 0, "revision": revision, "createdAtMs": 1, "updatedAtMs": 1,
+    })
+}
+
+/// A universe document declares workspaces: a missing one is created with
+/// its files and an existing one keeps its name. A managed workspace's head
+/// is replaced by its files, retried when another writer moved the head
+/// first, and an existing open workspace is never touched.
+#[test]
+fn a_document_replaces_a_managed_workspace_and_seeds_an_open_one_once() {
+    use base64::Engine as _;
+    let outside = blob_ref(b"kept");
+    let empty = blob_ref(b"empty manifest");
+    let first_head = blob_ref(b"first head");
+    let state = Arc::new(Mutex::new(WorkspaceFixture::default()));
+    {
+        let mut state = state.lock().unwrap();
+        state.blobs.insert(outside.clone());
+        state.snapshots.insert(
+            empty.clone(),
+            json!({ "schema_version": "lightspeed.vfs.snapshot.v1", "root": { "entries": {} }, "totals": { "files": 0, "bytes": 0 } }),
+        );
+        state.snapshots.insert(
+            first_head.clone(),
+            json!({
+                "schema_version": "lightspeed.vfs.snapshot.v1",
+                "root": { "entries": { "outside.md": { "kind": "file", "blob_ref": outside, "size_bytes": 4, "executable": false } } },
+                "totals": { "files": 1, "bytes": 4 },
+            }),
+        );
+        state.views.insert(
+            "team-docs".to_owned(),
+            workspace_view("team-docs", "Docs", &first_head, 3),
+        );
+        state.views.insert(
+            "notes".to_owned(),
+            workspace_view("notes", "Notes", &first_head, 7),
+        );
+    }
+    let fixture = state.clone();
+    let runtime = Runtime::start_api(move |method, params| {
+        let mut guard = fixture.lock().unwrap();
+        let state = &mut *guard;
+        let workspace_id = params["workspaceId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        Ok(match method {
+            "deployment/universes/read" => json!({
+                "universe": {"universeId": "00000000-0000-0000-0000-000000000001", "handle": "research", "createdAtMs": 1, "sessions": 0, "workspaces": 1, "profiles": 0, "blobBytes": 0},
+            }),
+            "vfs/workspaces/read" => match state.views.get(&workspace_id) {
+                Some(view) => json!({ "workspace": view }),
+                None => {
+                    return Err(json!({ "kind": "notFound", "message": "no such workspace" }));
+                }
+            },
+            "vfs/workspaces/create" => {
+                state.created.push(params.clone());
+                let view = workspace_view(
+                    &workspace_id,
+                    params["displayName"].as_str().unwrap_or(&workspace_id),
+                    params["snapshotRef"].as_str().unwrap_or(&empty),
+                    0,
+                );
+                state.views.insert(workspace_id, view.clone());
+                json!({ "workspace": view })
+            }
+            "vfs/snapshots/read" => {
+                let reference = params["snapshotRef"].as_str().unwrap();
+                let manifest = state.snapshots[reference].clone();
+                json!({ "snapshotRef": reference, "manifest": manifest, "files": manifest["totals"]["files"], "bytes": manifest["totals"]["bytes"] })
+            }
+            "blobs/has" => {
+                let refs: Vec<String> = match &params["blobRefs"] {
+                    Value::Array(refs) => refs
+                        .iter()
+                        .map(|r| r.as_str().unwrap().to_owned())
+                        .collect(),
+                    Value::String(single) => vec![single.clone()],
+                    other => panic!("blobRefs {other}"),
+                };
+                json!({ "blobs": refs.iter().map(|r| json!({ "blobRef": r, "exists": state.blobs.contains(r) })).collect::<Vec<_>>() })
+            }
+            "blobs/put" => {
+                let mut stored = Vec::new();
+                for blob in params["blobs"].as_array().unwrap() {
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(blob["bytesBase64"].as_str().unwrap())
+                        .unwrap();
+                    let reference = blob_ref(&bytes);
+                    state.blobs.insert(reference.clone());
+                    stored.push(json!({ "blobRef": reference, "bytes": bytes.len() }));
+                }
+                json!({ "blobs": stored })
+            }
+            "vfs/snapshots/commit" => {
+                let manifest = params["manifest"].clone();
+                let text = manifest.to_string();
+                // Every file's blob is uploaded before the commit.
+                for (index, _) in text.match_indices("\"blob_ref\":\"") {
+                    let reference = &text[index + 12..index + 12 + 71];
+                    assert!(
+                        state.blobs.contains(reference),
+                        "{reference} is not uploaded"
+                    );
+                }
+                state.commits += 1;
+                let reference = blob_ref(text.as_bytes());
+                state.snapshots.insert(reference.clone(), manifest.clone());
+                json!({ "snapshotRef": reference, "files": manifest["totals"]["files"], "bytes": manifest["totals"]["bytes"] })
+            }
+            "vfs/workspaces/update" => {
+                let view = state.views.get_mut(&workspace_id).unwrap();
+                let revision = view["revision"].as_u64().unwrap();
+                // Another writer moves the head first, once.
+                if state.conflicts == 0 {
+                    view["revision"] = json!(revision + 1);
+                    state.conflicts += 1;
+                    return Err(json!({ "kind": "conflict", "message": "the workspace moved" }));
+                }
+                assert_eq!(params["expectedRevision"], json!(revision));
+                view["headSnapshotRef"] = params["snapshotRef"].clone();
+                view["revision"] = json!(revision + 1);
+                json!({ "workspace": view })
+            }
+            _ => panic!("unexpected request {method}"),
+        })
+    });
+    let directory = runtime.directory.path();
+    std::fs::create_dir_all(directory.join("guides")).unwrap();
+    std::fs::write(directory.join("guides/start.md"), "hello\n").unwrap();
+    std::fs::write(
+        directory.join("research.yaml"),
+        r#"
+schemaVersion: 1
+kind: universe
+handle: research
+workspaces:
+  - workspaceId: team-docs
+    displayName: Team docs
+    contents: managed
+    files:
+      - { path: README.md, content: "hello\n" }
+      - { path: docs/guides, from: guides }
+  - workspaceId: notes
+    files:
+      - { path: README.md, content: "seed\n" }
+  - workspaceId: fresh
+    displayName: Fresh
+    files:
+      - { path: README.md, content: "seed\n" }
+  - workspaceId: bare
+"#,
+    )
+    .unwrap();
+    let text = |output: &Output| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    };
+    let diff = run_documents(&runtime, &["config", "diff", "-f", "research.yaml"], &[]);
+    assert_eq!(diff.status.code(), Some(2), "{}", text(&diff));
+    // An existing open workspace is unchanged, which the diff counts and does not list.
+    for line in [
+        "1 unchanged",
+        "update      workspaces/team-docs (files)",
+        "create      workspaces/fresh",
+        "create      workspaces/bare",
+    ] {
+        assert!(text(&diff).contains(line), "{line}: {}", text(&diff));
+    }
+    assert!(!text(&diff).contains("workspaces/notes"), "{}", text(&diff));
+    let applied = run_documents(&runtime, &["config", "apply", "-f", "research.yaml"], &[]);
+    assert!(applied.status.success(), "{}", text(&applied));
+    {
+        let state = state.lock().unwrap();
+        // A missing workspace is created with its seed files, or empty.
+        assert_eq!(state.created.len(), 2, "{:?}", state.created);
+        let fresh = &state.created[0];
+        assert_eq!(
+            (&fresh["workspaceId"], &fresh["displayName"]),
+            (&json!("fresh"), &json!("Fresh"))
+        );
+        let seeded = fresh["snapshotRef"].as_str().unwrap();
+        assert_eq!(
+            state.snapshots[seeded]["root"]["entries"]["README.md"]["blob_ref"],
+            json!(blob_ref(b"seed\n"))
+        );
+        assert_eq!(state.created[1], json!({ "workspaceId": "bare" }));
+        // The open workspace keeps its head, and the managed one its name.
+        assert_eq!(state.views["notes"]["headSnapshotRef"], json!(first_head));
+        assert_eq!(state.views["team-docs"]["displayName"], "Docs");
+        // One head replaced, read again after the conflict; two commits.
+        assert_eq!((state.conflicts, state.commits), (1, 2));
+        let head = state.views["team-docs"]["headSnapshotRef"]
+            .as_str()
+            .unwrap();
+        let entries = &state.snapshots[head]["root"]["entries"];
+        // The files are the whole workspace: what else it held is gone.
+        assert!(entries.get("outside.md").is_none(), "{entries}");
+        assert_eq!(
+            entries["README.md"]["blob_ref"],
+            json!(blob_ref(b"hello\n"))
+        );
+        assert_eq!(
+            entries["docs"]["entries"]["guides"]["entries"]["start.md"]["size_bytes"],
+            6
+        );
+        assert_eq!(state.snapshots[head]["totals"]["files"], 2);
+    }
+    // Applied again, nothing is written.
+    let again = run_documents(&runtime, &["config", "diff", "-f", "research.yaml"], &[]);
+    assert_eq!(again.status.code(), Some(0), "{}", text(&again));
+    let again = run_documents(&runtime, &["config", "apply", "-f", "research.yaml"], &[]);
+    assert!(again.status.success(), "{}", text(&again));
+    assert_eq!(state.lock().unwrap().commits, 2);
 }

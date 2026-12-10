@@ -2,7 +2,7 @@
 //! and `config export` writes.
 //!
 //! A document is an envelope around the API's own inputs. The envelope says
-//! which universe the entries belong to and groups them
+//! which universe or shared vault the entries belong to and groups them
 //! by resource; an entry is the payload of the method that writes the
 //! resource, with a secret replaced by where it comes from.
 
@@ -23,8 +23,16 @@ pub(crate) const SCHEMA_VERSION: u32 = 1;
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Kind {
     Universe,
+    Vault,
     Organization,
+    Template,
 }
+
+/// The most shared vaults a universe uses besides its own vault.
+pub(crate) const MAX_SHARED_VAULTS: usize = 7;
+
+/// The most offered templates a universe links.
+pub(crate) const MAX_UNIVERSE_TEMPLATES: usize = 16;
 
 /// A field where `null` is a value of its own: present `null` becomes
 /// `Some(Value::Null)`, while a field left out stays `None`.
@@ -42,8 +50,11 @@ pub(crate) struct OrganizationDocument {
     pub kind: Kind,
     /// The organization's deployment-unique handle.
     pub handle: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
+    /// The name people see, as universe and vault documents spell it. `name`
+    /// is the earlier spelling and is still read; export writes
+    /// `displayName`.
+    #[serde(default, alias = "name", skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     /// The universe role every member person holds in every universe;
     /// `null` gives members only what they are granted.
     #[serde(
@@ -158,6 +169,23 @@ pub(crate) struct UniverseDocument {
     pub metadata: Option<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protected: Option<bool>,
+    /// The shared vaults the universe uses, by handle or UUID, in lookup
+    /// order after its own vault. Through Platform these are the offered
+    /// vaults the universe chooses; its required vaults are attached
+    /// anyway. Left out, the universe's list is not managed by the document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vaults: Option<Vec<String>>,
+    /// Platform only. The offered templates the universe links, by handle or
+    /// id. Its required templates are linked anyway. Left out, the
+    /// universe's links are not managed by the document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub templates: Option<Vec<String>>,
+    /// Platform only. Whether the document is a starter: what its
+    /// credentials, model defaults, MCP servers, workspaces and profiles
+    /// declare is created where it is missing, and nothing is managed
+    /// afterwards. Left out, the document manages them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starter: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credentials: Option<Vec<Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -174,14 +202,426 @@ pub(crate) struct UniverseDocument {
     pub environments: Option<Vec<Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profiles: Option<Vec<Value>>,
+    /// Workspaces the universe has, created when missing, with their files:
+    /// the whole content of a managed workspace, or the seed files of an
+    /// open one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspaces: Option<Vec<WorkspaceEntry>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<UniverseAccess>,
+}
+
+/// A workspace a universe document or a template declares, owned whole by
+/// it: created when missing, with this name. `contents` says what `files`
+/// are: the whole content (`managed`), or seed files written once when the
+/// workspace is created (`open`, the default).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct WorkspaceEntry {
+    pub workspace_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contents: Option<WorkspaceContents>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<WorkspaceFileEntry>>,
+}
+
+impl WorkspaceEntry {
+    /// Whether the files are the workspace's whole content.
+    pub(crate) fn managed(&self) -> bool {
+        self.contents == Some(WorkspaceContents::Managed)
+    }
+}
+
+/// What a declared workspace's files are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum WorkspaceContents {
+    /// The files are the whole workspace: replaced at every apply, and
+    /// attached with `read` only.
+    Managed,
+    /// The files seed a missing workspace; what is written into it later
+    /// belongs to the universe.
+    Open,
+}
+
+/// One file or directory of a workspace entry, relative to the workspace
+/// root: a file with its content written inline (`content`,
+/// `contentBase64`), a file or directory read from disk (`from`, relative to
+/// the document), or a directory listed inline (`directory`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct WorkspaceFileEntry {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory: Option<Vec<WorkspaceDirectoryFile>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable: Option<bool>,
+}
+
+/// One file of a directory listed inline, its path relative to the
+/// directory.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct WorkspaceDirectoryFile {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable: Option<bool>,
+}
+
+/// One shared vault and the credentials and model providers in it. Every
+/// section is optional; an absent section is not managed by the document.
+/// Through Platform it needs a Platform Admin.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct VaultDocument {
+    pub schema_version: u32,
+    pub kind: Kind,
+    /// The vault's deployment-unique handle.
+    pub handle: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credentials: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub providers: Option<Vec<Value>>,
+    /// Where the vault applies: every rule it has. Platform only. Left out,
+    /// the vault's rules are kept; an empty list removes them all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applies_to: Option<Vec<VaultRuleEntry>>,
+}
+
+/// The most rules one vault has.
+pub(crate) const MAX_VAULT_RULES: usize = 50;
+
+/// The highest position a rule takes.
+const MAX_RULE_POSITION: u32 = 1000;
+
+/// Which Platform universes a rule reaches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum VaultRuleScope {
+    /// Every Platform universe.
+    Deployment,
+    /// The universes of one organization.
+    Organization,
+    /// The universes of every personal organization.
+    PersonalOrganizations,
+}
+
+/// Whether a rule attaches the vault, or lets a universe's admin choose it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum VaultRuleMode {
+    Required,
+    Offered,
+}
+
+/// One rule of a vault, as the Platform's rule input states it. The
+/// organization is named by handle or id.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct VaultRuleEntry {
+    pub scope: VaultRuleScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization: Option<String>,
+    pub mode: VaultRuleMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<u32>,
+}
+
+impl VaultRuleEntry {
+    /// Whether the rule reaches a universe of this organization, given by
+    /// its id and handle and whether it is personal.
+    pub(crate) fn reaches(
+        &self,
+        organization_id: &str,
+        handle: Option<&str>,
+        personal: bool,
+    ) -> bool {
+        match self.scope {
+            VaultRuleScope::Deployment => true,
+            VaultRuleScope::Organization => self
+                .organization
+                .as_deref()
+                .is_some_and(|named| named == organization_id || Some(named) == handle),
+            VaultRuleScope::PersonalOrganizations => personal,
+        }
+    }
+}
+
+/// A vault's rules: an organization named by, and only by, the organization
+/// scope; each scope and organization once; at most fifty.
+pub(crate) fn check_rules(rules: &[VaultRuleEntry]) -> Result<()> {
+    check_rule_targets(
+        "a vault",
+        rules
+            .iter()
+            .map(|rule| (rule.scope, rule.organization.as_deref())),
+    )?;
+    if rules.iter().any(|rule| {
+        rule.position
+            .is_some_and(|position| position > MAX_RULE_POSITION)
+    }) {
+        bail!("appliesTo: a position is at most {MAX_RULE_POSITION}");
+    }
+    Ok(())
+}
+
+/// What the rules of a vault and of a template share: an organization named
+/// by, and only by, the organization scope; each scope and organization
+/// once; at most fifty.
+fn check_rule_targets<'a>(
+    what: &str,
+    rules: impl ExactSizeIterator<Item = (VaultRuleScope, Option<&'a str>)>,
+) -> Result<()> {
+    if rules.len() > MAX_VAULT_RULES {
+        bail!(
+            "appliesTo lists {} rules; {what} has at most {MAX_VAULT_RULES}",
+            rules.len()
+        );
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for (scope, organization) in rules {
+        match (scope, organization) {
+            (VaultRuleScope::Organization, None) => {
+                bail!("appliesTo: the organization scope names an organization")
+            }
+            (VaultRuleScope::Organization, Some(organization))
+                if organization.trim().is_empty() =>
+            {
+                bail!("appliesTo: an organization is empty")
+            }
+            (VaultRuleScope::Organization, Some(_)) => {}
+            (_, Some(_)) => bail!("appliesTo: only the organization scope names an organization"),
+            (_, None) => {}
+        }
+        if !seen.insert((scope, organization)) {
+            bail!(
+                "appliesTo lists {} twice",
+                organization.map_or_else(
+                    || format!("the {} scope", scope_name(scope)),
+                    |organization| format!("organization {organization}")
+                )
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A scope as documents write it.
+pub(crate) fn scope_name(scope: VaultRuleScope) -> &'static str {
+    match scope {
+        VaultRuleScope::Deployment => "deployment",
+        VaultRuleScope::Organization => "organization",
+        VaultRuleScope::PersonalOrganizations => "personalOrganizations",
+    }
+}
+
+/// One stored template: universe resources that the Platform writes into
+/// every universe the template is installed in and keeps equal to the
+/// template, or copies once where a rule hands it out as a starter.
+/// Platform only. Its sections are those of a universe document, in the
+/// same entry shapes, and never hold a secret; `vaults` are the shared
+/// vaults it attaches while installed.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct TemplateDocument {
+    pub schema_version: u32,
+    pub kind: Kind,
+    /// The template's deployment-unique handle.
+    pub handle: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Free labels for grouping and filtering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<BTreeMap<String, String>>,
+    /// Where the template applies: every rule it has. Left out, the
+    /// template's rules are kept; an empty list removes them all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applies_to: Option<Vec<TemplateRuleEntry>>,
+    /// Shared vaults, by handle or id, attached to a universe while the
+    /// template is installed there, where the vault's rules offer or require
+    /// it for the universe. A starter copy makes them the universe's own
+    /// choices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vaults: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credentials: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_defaults: Option<BTreeMap<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_servers: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profiles: Option<Vec<Value>>,
+    /// Workspaces the template owns, with their files. `from` is read by the
+    /// CLI and stored inline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspaces: Option<Vec<WorkspaceEntry>>,
+}
+
+/// The most tags a template has, and the longest tag.
+pub(crate) const MAX_TEMPLATE_TAGS: usize = 16;
+const MAX_TAG_CHARACTERS: usize = 32;
+/// The longest description of a template.
+const MAX_DESCRIPTION_CHARACTERS: usize = 2000;
+
+/// One rule of a template. A template rule has no position: templates are
+/// applied in a fixed order. `takeOver` lets a required template replace a
+/// resource that already holds one of its ids; for an offered template the
+/// universe's Owner chooses it when linking. `starter` hands the template
+/// out as a copy instead of installing it: the free ids are created once
+/// and nothing is managed afterwards. A starter never takes over.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct TemplateRuleEntry {
+    pub scope: VaultRuleScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization: Option<String>,
+    pub mode: VaultRuleMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub take_over: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starter: Option<bool>,
+}
+
+impl TemplateRuleEntry {
+    /// The rule as a vault rule states where it reaches and how.
+    pub(crate) fn reach(&self) -> VaultRuleEntry {
+        VaultRuleEntry {
+            scope: self.scope,
+            organization: self.organization.clone(),
+            mode: self.mode,
+            position: None,
+        }
+    }
+}
+
+/// A template's envelope: its rules, as a vault's are checked, with
+/// `takeOver` only on required rules and never with `starter`; its tags,
+/// description, display name and metadata within the Platform's limits; its
+/// vault list and workspace declarations. The entries of the other sections
+/// are checked when the document is planned.
+pub(crate) fn check_template(document: &TemplateDocument) -> Result<()> {
+    if let Some(rules) = &document.applies_to {
+        check_rule_targets(
+            "a template",
+            rules
+                .iter()
+                .map(|rule| (rule.scope, rule.organization.as_deref())),
+        )?;
+        if rules
+            .iter()
+            .any(|rule| rule.take_over.is_some() && rule.mode != VaultRuleMode::Required)
+        {
+            bail!(
+                "appliesTo: only a required rule takes over; for an offered template the universe's Owner chooses takeover when linking it"
+            );
+        }
+        if rules
+            .iter()
+            .any(|rule| rule.starter == Some(true) && rule.take_over == Some(true))
+        {
+            bail!(
+                "appliesTo: a starter rule never takes over; a copy leaves an id that is taken alone"
+            );
+        }
+    }
+    if let Some(vaults) = &document.vaults {
+        check_vault_list(vaults)?;
+    }
+    if let Some(workspaces) = &document.workspaces {
+        super::workspaces::check_workspaces(workspaces)?;
+        super::workspaces::check_edit_attachments(
+            workspaces,
+            document.profiles.as_deref().unwrap_or_default(),
+        )?;
+    }
+    api::UniverseConfiguration {
+        display_name: document.display_name.clone(),
+        metadata: None,
+        protected: None,
+    }
+    .validate()
+    .map_err(anyhow::Error::msg)?;
+    if let Some(description) = &document.description
+        && (description.trim().is_empty()
+            || description.chars().count() > MAX_DESCRIPTION_CHARACTERS)
+    {
+        bail!("description must be 1-{MAX_DESCRIPTION_CHARACTERS} characters");
+    }
+    if let Some(tags) = &document.tags {
+        if tags.len() > MAX_TEMPLATE_TAGS {
+            bail!(
+                "tags lists {} tags; a template has at most {MAX_TEMPLATE_TAGS}",
+                tags.len()
+            );
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for tag in tags {
+            if tag.trim().is_empty()
+                || tag.trim() != tag
+                || tag.chars().count() > MAX_TAG_CHARACTERS
+            {
+                bail!(
+                    "tag `{tag}` must be 1-{MAX_TAG_CHARACTERS} characters without surrounding whitespace"
+                );
+            }
+            if !seen.insert(tag) {
+                bail!("tags lists {tag} twice");
+            }
+        }
+    }
+    if let Some(metadata) = &document.metadata {
+        check_metadata(metadata)?;
+    }
+    Ok(())
+}
+
+/// Metadata with the limits a universe's and a vault's have: at most 32
+/// entries, keys of 1 to 64 bytes outside the reserved `lightspeed.` prefix,
+/// values of 1 to 256 bytes, no control characters.
+fn check_metadata(metadata: &BTreeMap<String, String>) -> Result<()> {
+    if metadata.len() > 32 {
+        bail!("metadata holds {} entries; at most 32", metadata.len());
+    }
+    for (key, value) in metadata {
+        if !(1..=64).contains(&key.len()) || !(1..=256).contains(&value.len()) {
+            bail!("metadata `{key}`: a key is 1 to 64 bytes and a value 1 to 256");
+        }
+        if key.chars().chain(value.chars()).any(char::is_control) {
+            bail!("metadata `{key}` holds a control character");
+        }
+        if key.starts_with("lightspeed.") {
+            bail!("metadata `{key}`: the `lightspeed.` prefix is reserved");
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
 pub(crate) enum Document {
     Universe(Box<UniverseDocument>),
+    Vault(Box<VaultDocument>),
     Organization(Box<OrganizationDocument>),
+    Template(Box<TemplateDocument>),
 }
 
 /// A document and the file it came from. Relative paths inside it (includes
@@ -201,14 +641,43 @@ impl LoadedDocument {
     pub(crate) fn subject(&self) -> String {
         match &self.document {
             Document::Universe(universe) => format!("universe {}", universe.handle),
+            Document::Vault(vault) => format!("vault {}", vault.handle),
             Document::Organization(organization) => format!("organization {}", organization.handle),
+            Document::Template(template) => format!("template {}", template.handle),
         }
     }
+
+    /// The files and directories the document's workspace files are read
+    /// from (`from`), as paths from where the command runs.
+    pub(crate) fn file_sources(&self) -> Vec<PathBuf> {
+        let workspaces = match &self.document {
+            Document::Universe(universe) => universe.workspaces.as_deref(),
+            Document::Template(template) => template.workspaces.as_deref(),
+            Document::Vault(_) | Document::Organization(_) => None,
+        };
+        workspaces
+            .into_iter()
+            .flatten()
+            .flat_map(|workspace| workspace.files.iter().flatten())
+            .filter_map(|file| file.from.as_ref())
+            .map(|from| self.directory().join(from))
+            .collect()
+    }
+}
+
+/// Whether `file` is `source` or lies inside it, compared as the paths the
+/// file system resolves them to.
+fn within(file: &Path, source: &Path) -> bool {
+    let resolved = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    resolved(file).starts_with(resolved(source))
 }
 
 /// Load every document under the given files and directories. A directory is
 /// read recursively; a file in it is a document when it is YAML or JSON and
 /// has a `kind`, so included entry files can live beside the documents.
+/// What a document's workspace files are read from (`from`) is content, not
+/// configuration: files there are never loaded as documents, and one that
+/// does not parse is no error.
 pub(crate) fn load(paths: &[PathBuf]) -> Result<Vec<LoadedDocument>> {
     let mut documents = Vec::new();
     for path in paths {
@@ -216,12 +685,30 @@ pub(crate) fn load(paths: &[PathBuf]) -> Result<Vec<LoadedDocument>> {
             let mut files = Vec::new();
             collect_files(path, &mut files)?;
             files.sort();
-            for file in files {
-                let value = read_value(&file)?;
-                // Entry files included from a document have no envelope.
-                if value.get("kind").is_some() {
-                    documents.push(parse(&file, value)?);
+            let read: Vec<(PathBuf, Result<Option<LoadedDocument>>)> = files
+                .into_iter()
+                .map(|file| {
+                    let parsed = read_value(&file).and_then(|value| {
+                        // Entry files included from a document have no envelope.
+                        if value.get("kind").is_some() {
+                            parse(&file, value).map(Some)
+                        } else {
+                            Ok(None)
+                        }
+                    });
+                    (file, parsed)
+                })
+                .collect();
+            let sources: Vec<PathBuf> = read
+                .iter()
+                .filter_map(|(_, parsed)| parsed.as_ref().ok()?.as_ref())
+                .flat_map(LoadedDocument::file_sources)
+                .collect();
+            for (file, parsed) in read {
+                if sources.iter().any(|source| within(&file, source)) {
+                    continue;
                 }
+                documents.extend(parsed?);
             }
         } else {
             documents.push(parse(path, read_value(path)?)?);
@@ -299,14 +786,51 @@ fn parse(path: &Path, mut value: Value) -> Result<LoadedDocument> {
     }
     resolve_includes(path, &mut value)?;
     let kind: Kind = serde_json::from_value(value.get("kind").cloned().unwrap_or(Value::Null))
-        .with_context(|| format!("kind must be universe or organization {}", located()))?;
+        .with_context(|| {
+            format!(
+                "kind must be universe, vault, organization or template {}",
+                located()
+            )
+        })?;
     let document = match kind {
         Kind::Universe => {
             let document: UniverseDocument = serde_json::from_value(value).with_context(located)?;
             if document.handle.trim().is_empty() {
                 bail!("handle is empty {}", located());
             }
+            if let Some(vaults) = &document.vaults {
+                check_vault_list(vaults).with_context(located)?;
+            }
+            if let Some(templates) = &document.templates {
+                check_template_list(templates).with_context(located)?;
+            }
+            if let Some(workspaces) = &document.workspaces {
+                super::workspaces::check_workspaces(workspaces).with_context(located)?;
+                super::workspaces::check_edit_attachments(
+                    workspaces,
+                    document.profiles.as_deref().unwrap_or_default(),
+                )
+                .with_context(located)?;
+            }
             Document::Universe(Box::new(document))
+        }
+        Kind::Template => {
+            let document: TemplateDocument = serde_json::from_value(value).with_context(located)?;
+            if document.handle.trim().is_empty() {
+                bail!("handle is empty {}", located());
+            }
+            check_template(&document).with_context(located)?;
+            Document::Template(Box::new(document))
+        }
+        Kind::Vault => {
+            let document: VaultDocument = serde_json::from_value(value).with_context(located)?;
+            if document.handle.trim().is_empty() {
+                bail!("handle is empty {}", located());
+            }
+            if let Some(rules) = &document.applies_to {
+                check_rules(rules).with_context(located)?;
+            }
+            Document::Vault(Box::new(document))
         }
         Kind::Organization => {
             let document: OrganizationDocument =
@@ -359,8 +883,51 @@ fn parse(path: &Path, mut value: Value) -> Result<LoadedDocument> {
     })
 }
 
+/// A universe's or a template's shared vaults: each named once, and at most
+/// seven.
+pub(crate) fn check_vault_list(vaults: &[String]) -> Result<()> {
+    if vaults.len() > MAX_SHARED_VAULTS {
+        bail!(
+            "vaults lists {} vaults; a universe uses at most {MAX_SHARED_VAULTS} besides its own",
+            vaults.len()
+        );
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for vault in vaults {
+        if vault.trim().is_empty() {
+            bail!("vaults has an empty entry");
+        }
+        if !seen.insert(vault) {
+            bail!("vaults lists {vault} twice");
+        }
+    }
+    Ok(())
+}
+
+/// A universe's offered templates: each named once, and at most sixteen.
+pub(crate) fn check_template_list(templates: &[String]) -> Result<()> {
+    if templates.len() > MAX_UNIVERSE_TEMPLATES {
+        bail!(
+            "templates lists {} templates; a universe links at most {MAX_UNIVERSE_TEMPLATES}",
+            templates.len()
+        );
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for template in templates {
+        if template.trim().is_empty() {
+            bail!("templates has an empty entry");
+        }
+        if !seen.insert(template) {
+            bail!("templates lists {template} twice");
+        }
+    }
+    Ok(())
+}
+
 /// Replace every list entry of the form `{ file: PATH }` with the entry that
-/// file holds. Paths are relative to the including file.
+/// file holds. Paths are relative to the including file. A workspace entry
+/// read so keeps the meaning of its files' `from`, which is relative to the
+/// file that holds it: each is rewritten relative to the including file.
 fn resolve_includes(path: &Path, document: &mut Value) -> Result<()> {
     let directory = path.parent().unwrap_or(Path::new("."));
     let Some(sections) = document.as_object_mut() else {
@@ -374,11 +941,26 @@ fn resolve_includes(path: &Path, document: &mut Value) -> Result<()> {
             let Some(include) = include_path(entry) else {
                 continue;
             };
-            let file = directory.join(include);
-            let included = read_value(&file)
+            let include = PathBuf::from(include);
+            let file = directory.join(&include);
+            let mut included = read_value(&file)
                 .with_context(|| format!("{section} entry included from {}", path.display()))?;
             if !included.is_object() {
                 bail!("{} must hold one {section} entry", file.display());
+            }
+            if section == "workspaces" {
+                let base = include.parent().unwrap_or(Path::new(""));
+                for file in included
+                    .get_mut("files")
+                    .and_then(Value::as_array_mut)
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(from) = file.get("from").and_then(Value::as_str) {
+                        file["from"] =
+                            Value::String(base.join(from).to_string_lossy().into_owned());
+                    }
+                }
             }
             *entry = included;
         }
@@ -434,7 +1016,7 @@ impl SecretSource {
 }
 
 /// The document field that names the source of the wire field `secret`:
-/// `token` is declared as `tokenFrom`.
+/// `secret` is declared as `secretFrom`.
 pub(crate) fn source_field(secret: &str) -> String {
     format!("{secret}From")
 }
@@ -577,6 +1159,459 @@ mod tests {
     }
 
     #[test]
+    fn a_vault_and_a_universe_may_share_a_handle_and_a_universe_lists_its_vaults() {
+        let directory = tempfile::tempdir().unwrap();
+        let vault = write(
+            directory.path(),
+            "vault.yaml",
+            "schemaVersion: 1\nkind: vault\nhandle: research\ndisplayName: Research shared\ncredentials:\n  - credentialId: tracker-token\n    audience: https://tracker.example.com\n",
+        );
+        let universe = write(
+            directory.path(),
+            "universe.yaml",
+            "schemaVersion: 1\nkind: universe\nhandle: research\nvaults: [research, other]\n",
+        );
+        let documents = load(&[vault, universe]).unwrap();
+        let subjects: Vec<String> = documents.iter().map(LoadedDocument::subject).collect();
+        assert_eq!(subjects, ["vault research", "universe research"]);
+        let Document::Vault(vault) = &documents[0].document else {
+            panic!("a vault document");
+        };
+        assert_eq!(vault.display_name.as_deref(), Some("Research shared"));
+        assert_eq!(vault.credentials.as_ref().unwrap().len(), 1);
+        assert!(vault.providers.is_none(), "absent sections stay absent");
+        let Document::Universe(universe) = &documents[1].document else {
+            panic!("a universe document");
+        };
+        assert_eq!(
+            universe.vaults.as_deref(),
+            Some(&["research".to_owned(), "other".to_owned()][..])
+        );
+    }
+
+    #[test]
+    fn an_organization_document_names_itself_with_display_name_and_still_reads_name() {
+        let directory = tempfile::tempdir().unwrap();
+        let organization = |name: &str, text: &str| {
+            let path = write(directory.path(), name, text);
+            load(&[path]).map(|documents| match &documents[0].document {
+                Document::Organization(organization) => organization.clone(),
+                _ => panic!("an organization document"),
+            })
+        };
+        let current = organization(
+            "a.yaml",
+            "schemaVersion: 1\nkind: organization\nhandle: research\ndisplayName: Research\n",
+        )
+        .unwrap();
+        assert_eq!(current.display_name.as_deref(), Some("Research"));
+        let earlier = organization(
+            "b.yaml",
+            "schemaVersion: 1\nkind: organization\nhandle: research\nname: Research\n",
+        )
+        .unwrap();
+        assert_eq!(earlier.display_name.as_deref(), Some("Research"));
+        // Whichever spelling was read, the document is written with the
+        // current one.
+        let written = serde_json::to_value(&earlier).unwrap();
+        assert_eq!(written["displayName"], "Research");
+        assert!(written.get("name").is_none());
+        let error = format!(
+            "{:#}",
+            organization(
+                "c.yaml",
+                "schemaVersion: 1\nkind: organization\nhandle: research\nname: Research\ndisplayName: Research\n",
+            )
+            .unwrap_err()
+        );
+        assert!(error.contains("duplicate field `displayName`"), "{error}");
+    }
+
+    #[test]
+    fn a_vault_document_holds_only_credentials_and_providers_and_a_list_is_bounded() {
+        let directory = tempfile::tempdir().unwrap();
+        let refused = |name: &str, text: &str| {
+            let path = write(directory.path(), name, text);
+            format!("{:#}", load(&[path]).unwrap_err())
+        };
+        let error = refused(
+            "a.yaml",
+            "schemaVersion: 1\nkind: vault\nhandle: shared\nmcpServers: []\n",
+        );
+        assert!(error.contains("unknown field `mcpServers`"), "{error}");
+        let error = refused("b.yaml", "schemaVersion: 1\nkind: vault\nhandle: ' '\n");
+        assert!(error.contains("handle is empty"), "{error}");
+        let error = refused(
+            "c.yaml",
+            "schemaVersion: 1\nkind: universe\nhandle: u\nvaults: [a, a]\n",
+        );
+        assert!(error.contains("lists a twice"), "{error}");
+        let error = refused(
+            "d.yaml",
+            "schemaVersion: 1\nkind: universe\nhandle: u\nvaults: [a, b, c, d, e, f, g, h]\n",
+        );
+        assert!(error.contains("at most 7"), "{error}");
+        let error = refused("e.yaml", "schemaVersion: 1\nkind: cluster\nhandle: u\n");
+        assert!(
+            error.contains("kind must be universe, vault, organization or template"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_vault_document_says_where_the_vault_applies() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = write(
+            directory.path(),
+            "vault.yaml",
+            "schemaVersion: 1\nkind: vault\nhandle: shared\nappliesTo:\n  - { scope: deployment, mode: offered }\n  - { scope: organization, organization: research, mode: required, position: 2 }\n  - { scope: personalOrganizations, mode: required }\n",
+        );
+        let documents = load(&[path]).unwrap();
+        let Document::Vault(vault) = &documents[0].document else {
+            panic!("a vault document");
+        };
+        let rules = vault.applies_to.as_ref().unwrap();
+        assert_eq!(
+            rules[1],
+            VaultRuleEntry {
+                scope: VaultRuleScope::Organization,
+                organization: Some("research".to_owned()),
+                mode: VaultRuleMode::Required,
+                position: Some(2),
+            }
+        );
+        assert!(rules[0].reaches("org-1", Some("other"), false));
+        assert!(rules[1].reaches("org-1", Some("research"), false));
+        assert!(rules[1].reaches("research", None, false), "by id");
+        assert!(!rules[1].reaches("org-1", Some("other"), false));
+        assert!(rules[2].reaches("org-1", None, true));
+        assert!(!rules[2].reaches("org-1", None, false));
+        // Left out, the rules are not managed; empty, there are none.
+        let kept = write(
+            directory.path(),
+            "kept.yaml",
+            "schemaVersion: 1\nkind: vault\nhandle: kept\n",
+        );
+        let Document::Vault(kept) = &load(&[kept]).unwrap()[0].document else {
+            panic!("a vault document");
+        };
+        assert!(kept.applies_to.is_none());
+        let none = write(
+            directory.path(),
+            "none.yaml",
+            "schemaVersion: 1\nkind: vault\nhandle: none\nappliesTo: []\n",
+        );
+        let Document::Vault(none) = &load(&[none]).unwrap()[0].document else {
+            panic!("a vault document");
+        };
+        assert_eq!(none.applies_to.as_deref(), Some(&[][..]));
+    }
+
+    #[test]
+    fn a_vault_rule_names_an_organization_only_for_its_scope_and_each_scope_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let refused = |name: &str, rules: &str| {
+            let path = write(
+                directory.path(),
+                name,
+                &format!("schemaVersion: 1\nkind: vault\nhandle: shared\nappliesTo:\n{rules}"),
+            );
+            format!("{:#}", load(&[path]).unwrap_err())
+        };
+        let error = refused("a.yaml", "  - { scope: organization, mode: offered }\n");
+        assert!(
+            error.contains("the organization scope names an organization"),
+            "{error}"
+        );
+        let error = refused(
+            "b.yaml",
+            "  - { scope: deployment, organization: research, mode: offered }\n",
+        );
+        assert!(
+            error.contains("only the organization scope names an organization"),
+            "{error}"
+        );
+        let error = refused(
+            "c.yaml",
+            "  - { scope: organization, organization: research, mode: offered }\n  - { scope: organization, organization: research, mode: required }\n",
+        );
+        assert!(
+            error.contains("lists organization research twice"),
+            "{error}"
+        );
+        let error = refused(
+            "d.yaml",
+            "  - { scope: deployment, mode: offered }\n  - { scope: deployment, mode: required }\n",
+        );
+        assert!(
+            error.contains("lists the deployment scope twice"),
+            "{error}"
+        );
+        let error = refused(
+            "e.yaml",
+            "  - { scope: deployment, mode: offered, position: 1001 }\n",
+        );
+        assert!(error.contains("at most 1000"), "{error}");
+        let error = refused("f.yaml", "  - { scope: everywhere, mode: offered }\n");
+        assert!(error.contains("unknown variant `everywhere`"), "{error}");
+        let error = refused(
+            "g.yaml",
+            "  - { scope: deployment, mode: offered, why: x }\n",
+        );
+        assert!(error.contains("unknown field `why`"), "{error}");
+        let many: String = (0..51)
+            .map(|index| {
+                format!("  - {{ scope: organization, organization: o{index}, mode: offered }}\n")
+            })
+            .collect();
+        let error = refused("h.yaml", &many);
+        assert!(error.contains("at most 50"), "{error}");
+        // Two organizations, and the same organization under different
+        // scopes, are distinct.
+        assert!(
+            check_rules(&[
+                VaultRuleEntry {
+                    scope: VaultRuleScope::Organization,
+                    organization: Some("a".to_owned()),
+                    mode: VaultRuleMode::Offered,
+                    position: None,
+                },
+                VaultRuleEntry {
+                    scope: VaultRuleScope::Organization,
+                    organization: Some("b".to_owned()),
+                    mode: VaultRuleMode::Required,
+                    position: None,
+                },
+                VaultRuleEntry {
+                    scope: VaultRuleScope::PersonalOrganizations,
+                    organization: None,
+                    mode: VaultRuleMode::Required,
+                    position: Some(1000),
+                },
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_template_document_inlines_its_includes_and_says_where_it_applies() {
+        let directory = tempfile::tempdir().unwrap();
+        write(
+            directory.path(),
+            "profiles/reviewer.json",
+            r#"{"profileId":"reviewer","displayName":"Reviewer"}"#,
+        );
+        let path = write(
+            directory.path(),
+            "template.yaml",
+            "schemaVersion: 1\nkind: template\nhandle: analyst-tools\ntags: [mcp]\nappliesTo:\n  - { scope: organization, organization: data-team, mode: required, takeOver: true }\n  - { scope: deployment, mode: offered }\nprofiles:\n  - file: profiles/reviewer.json\n",
+        );
+        let documents = load(std::slice::from_ref(&path)).unwrap();
+        assert_eq!(documents[0].subject(), "template analyst-tools");
+        let Document::Template(template) = &documents[0].document else {
+            panic!("a template document");
+        };
+        assert_eq!(
+            template.profiles.as_ref().unwrap()[0]["displayName"],
+            "Reviewer"
+        );
+        let rules = template.applies_to.as_ref().unwrap();
+        assert_eq!(rules[0].take_over, Some(true));
+        assert!(rules[1].reach().reaches("org-1", None, false));
+        // A template and a universe may share a handle; two templates may not.
+        let universe = write(
+            directory.path(),
+            "universe.yaml",
+            "schemaVersion: 1\nkind: universe\nhandle: analyst-tools\ntemplates: [analyst-tools]\n",
+        );
+        assert_eq!(load(&[path.clone(), universe]).unwrap().len(), 2);
+        let error = format!("{:#}", load(&[path.clone(), path]).unwrap_err());
+        assert!(error.contains("configured by both"), "{error}");
+    }
+
+    #[test]
+    fn a_template_document_is_refused_with_what_it_gets_wrong() {
+        let directory = tempfile::tempdir().unwrap();
+        let refused = |name: &str, rest: &str| {
+            let path = write(
+                directory.path(),
+                name,
+                &format!("schemaVersion: 1\nkind: template\nhandle: t\n{rest}"),
+            );
+            format!("{:#}", load(&[path]).unwrap_err())
+        };
+        let cases = [
+            (
+                "appliesTo:\n  - { scope: deployment, mode: offered, takeOver: true }\n",
+                "only a required rule takes over",
+            ),
+            (
+                "appliesTo:\n  - { scope: deployment, mode: required, position: 2 }\n",
+                "unknown field `position`",
+            ),
+            (
+                "appliesTo:\n  - { scope: organization, mode: required }\n",
+                "the organization scope names an organization",
+            ),
+            (
+                "appliesTo:\n  - { scope: deployment, mode: offered }\n  - { scope: deployment, mode: required }\n",
+                "lists the deployment scope twice",
+            ),
+            ("tags: [mcp, mcp]\n", "tags lists mcp twice"),
+            (
+                "tags: [a-tag-that-is-far-too-long-to-be-a-tag]\n",
+                "1-32 characters",
+            ),
+            ("description: ' '\n", "description must be"),
+            (
+                "metadata: { lightspeed.kind: x }\n",
+                "`lightspeed.` prefix is reserved",
+            ),
+            (
+                "appliesTo:\n  - { scope: deployment, mode: required, starter: true, takeOver: true }\n",
+                "a starter rule never takes over",
+            ),
+            ("vaults: [shared, shared]\n", "vaults lists shared twice"),
+            (
+                "workspaces:\n  - { workspaceId: Docs }\n",
+                "is not a workspace id",
+            ),
+            (
+                "workspaces:\n  - workspaceId: docs\n    files:\n      - { path: ../a, content: x }\n",
+                "is not a valid path",
+            ),
+            (
+                "workspaces:\n  - { workspaceId: docs, contents: shared }\n",
+                "unknown variant `shared`",
+            ),
+            (
+                "workspaces:\n  - { workspaceId: docs, contents: managed }\nprofiles:\n  - profileId: writer\n    config: { features: { vfs: { version: 1, workspaces: [{ path: /docs, workspaceId: docs, access: edit }] } } }\n",
+                "profiles/writer: attaches the managed workspace docs with edit",
+            ),
+            ("environments: []\n", "unknown field `environments`"),
+            ("organization: research\n", "unknown field `organization`"),
+        ];
+        for (index, (rest, expected)) in cases.into_iter().enumerate() {
+            let error = refused(&format!("{index}.yaml"), rest);
+            assert!(error.contains(expected), "{rest}: {error}");
+        }
+        let error = format!(
+            "{:#}",
+            load(&[write(
+                directory.path(),
+                "u.yaml",
+                "schemaVersion: 1\nkind: universe\nhandle: u\ntemplates: [a, a]\n",
+            )])
+            .unwrap_err()
+        );
+        assert!(error.contains("templates lists a twice"), "{error}");
+        // A universe document's profiles attach its managed workspaces with
+        // `read` only, too.
+        let error = format!(
+            "{:#}",
+            load(&[write(
+                directory.path(),
+                "managed.yaml",
+                "schemaVersion: 1\nkind: universe\nhandle: u\nworkspaces:\n  - { workspaceId: docs, contents: managed }\nprofiles:\n  - profileId: writer\n    config: { features: { vfs: { version: 1, workspaces: [{ path: /docs, workspaceId: docs, access: edit }] } } }\n",
+            )])
+            .unwrap_err()
+        );
+        assert!(
+            error.contains("attaches the managed workspace docs with edit"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_template_lists_vaults_and_workspaces_and_hands_out_starter_copies() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = write(
+            directory.path(),
+            "template.yaml",
+            "schemaVersion: 1\nkind: template\nhandle: starter-kit\nappliesTo:\n  - { scope: personalOrganizations, mode: required, starter: true }\n  - { scope: deployment, mode: offered, starter: true }\nvaults: [analyst-keys]\nworkspaces:\n  - workspaceId: acme-skills\n    displayName: Acme skills\n    files:\n      - { path: .agents/prompts/style.md, content: Plain English. }\n",
+        );
+        let Document::Template(template) = &load(&[path]).unwrap()[0].document else {
+            panic!("a template document");
+        };
+        let rules = template.applies_to.as_ref().unwrap();
+        assert!(rules.iter().all(|rule| rule.starter == Some(true)));
+        assert_eq!(
+            template.vaults.as_deref(),
+            Some(&["analyst-keys".to_owned()][..])
+        );
+        let workspaces = template.workspaces.as_ref().unwrap();
+        assert_eq!(workspaces[0].workspace_id, "acme-skills");
+        assert_eq!(
+            workspaces[0].files.as_ref().unwrap()[0].path,
+            ".agents/prompts/style.md"
+        );
+    }
+
+    #[test]
+    fn an_included_workspace_reads_its_files_from_beside_the_include() {
+        let directory = tempfile::tempdir().unwrap();
+        write(
+            directory.path(),
+            "shared/skills.yaml",
+            "workspaceId: acme-skills\nfiles:\n  - { path: .agents/skills/review, from: skills/review }\n  - { path: notes.md, content: notes }\n",
+        );
+        let path = write(
+            directory.path(),
+            "universe.yaml",
+            "schemaVersion: 1\nkind: universe\nhandle: research\nworkspaces:\n  - file: shared/skills.yaml\n  - { workspaceId: team-docs, files: [{ path: README.md, from: docs/README.md }] }\n",
+        );
+        let loaded = load(&[path]).unwrap().remove(0);
+        let Document::Universe(universe) = &loaded.document else {
+            panic!("a universe document");
+        };
+        let workspaces = universe.workspaces.as_ref().unwrap();
+        let from = |workspace: usize| {
+            workspaces[workspace].files.as_ref().unwrap()[0]
+                .from
+                .clone()
+        };
+        assert_eq!(from(0), Some(PathBuf::from("shared/skills/review")));
+        assert_eq!(from(1), Some(PathBuf::from("docs/README.md")));
+        assert_eq!(
+            loaded.file_sources(),
+            [
+                directory.path().join("shared/skills/review"),
+                directory.path().join("docs/README.md"),
+            ]
+        );
+    }
+
+    #[test]
+    fn what_a_document_reads_files_from_is_never_loaded_as_documents() {
+        let directory = tempfile::tempdir().unwrap();
+        write(
+            directory.path(),
+            "universe.yaml",
+            "schemaVersion: 1\nkind: universe\nhandle: research\nworkspaces:\n  - { workspaceId: team-docs, files: [{ path: config, from: content }, { path: one.yaml, from: one.yaml }] }\n",
+        );
+        // Files kept as workspace content may look like documents, or not
+        // parse at all.
+        write(
+            directory.path(),
+            "content/example.yaml",
+            "schemaVersion: 1\nkind: universe\nhandle: example\n",
+        );
+        write(directory.path(), "content/broken.json", "{ not json");
+        write(
+            directory.path(),
+            "one.yaml",
+            "schemaVersion: 1\nkind: universe\nhandle: one\n",
+        );
+        let documents = load(&[directory.path().to_path_buf()]).unwrap();
+        let subjects: Vec<String> = documents.iter().map(LoadedDocument::subject).collect();
+        assert_eq!(subjects, ["universe research"]);
+        // Outside what a document reads from, a file that does not parse is
+        // still an error.
+        write(directory.path(), "other/broken.json", "{ not json");
+        assert!(load(&[directory.path().to_path_buf()]).is_err());
+    }
+
+    #[test]
     fn secret_sources_resolve_from_files_and_refuse_missing_or_empty_values() {
         let directory = tempfile::tempdir().unwrap();
         write(directory.path(), "token", "s3cret\n");
@@ -599,7 +1634,7 @@ mod tests {
             placeholder_source("tracker-token"),
             SecretSource::Env("TRACKER_TOKEN".to_owned())
         );
-        assert_eq!(source_field("token"), "tokenFrom");
+        assert_eq!(source_field("secret"), "secretFrom");
     }
     #[test]
     fn yaml_and_json_documents_load_alike_and_includes_are_resolved() {
@@ -625,7 +1660,7 @@ mod tests {
             .iter()
             .find_map(|loaded| match &loaded.document {
                 Document::Universe(universe) => (universe.handle == "research").then_some(universe),
-                Document::Organization(_) => None,
+                _ => None,
             })
             .expect("universe document");
         assert_eq!(universe.handle, "research");

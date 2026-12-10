@@ -1,14 +1,16 @@
 import { decodeHttpRequest, problemResponse } from "../../test/http-fixture.js";
+import { unmanagedDb } from "../test/unmanaged-db.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { LightspeedApiError, OPERATIONS } from "@lightspeed-ai/sdk";
 import { readFileSync } from "node:fs";
 import { UNIVERSE_ROLES, universeActions, universeRoleAllows, type UniverseRole } from "@lightspeed-ai/platform-shared";
 import { deploymentClient, GateRefusal, universeClient } from "./runtime-client.js";
-import { METHOD_ACTIONS, UNMEMBERED_OPERATIONS } from "./routes/method-actions.js";
+import { METHOD_ACTIONS, UNMEMBERED_OPERATIONS, VAULT_METHOD_ACTIONS } from "./routes/method-actions.js";
 import type { ServerEnv } from "./env.js";
 
 const env = { lightspeedApiUrl: "https://core.example/api/v1", lightspeedApiToken: "lsr_fixture" } as ServerEnv;
-const universe = { lightspeedUniverseId: "11111111-1111-4111-8111-111111111111" };
+const universe = { id: "platform-universe", lightspeedUniverseId: "11111111-1111-4111-8111-111111111111" };
+const ctx = { env, db: unmanagedDb };
 const integration = { version: 1, tools: [] };
 afterEach(() => vi.unstubAllGlobals());
 
@@ -38,6 +40,9 @@ function core(sessions: Record<string, Access> = {}) {
       const { engine, ...access } = stored;
       return Response.json({ session: { id: request.params.sessionId, access, ...(engine ? { engine } : {}), config: storedConfig, configRevision: storedRevision } });
     }
+    if (request.method === "vfs/workspaces/read") {
+      return Response.json({ workspace: { workspaceId: request.params.workspaceId, revision: 7, headSnapshotRef: `sha256:${"b".repeat(64)}` } });
+    }
     if (request.method === "session/events/follow") {
       return new Response("event: session/follow/end\ndata: {}\n\n", { headers: { "content-type": "text/event-stream" } });
     }
@@ -46,14 +51,13 @@ function core(sessions: Record<string, Access> = {}) {
   return calls;
 }
 
-const as = (role: UniverseRole, actorId = "alice") => universeClient(env, universe, { actorId, actions: universeActions([role]), mintsRegistrationKeys: true });
+const as = (role: UniverseRole, actorId = "alice") => universeClient(ctx, universe, { actorId, actions: universeActions([role]), mintsRegistrationKeys: true });
 const refusal = (promise: Promise<unknown>) => promise.then(() => null, (error: unknown) => error);
 
 describe("method actions", () => {
   it("classify every core method exactly once", () => {
     for (const method of OPERATIONS) {
-      expect([method in METHOD_ACTIONS, UNMEMBERED_OPERATIONS.has(method)], method).toContain(true);
-      expect(method in METHOD_ACTIONS && UNMEMBERED_OPERATIONS.has(method), method).toBe(false);
+      expect([method in METHOD_ACTIONS, method in VAULT_METHOD_ACTIONS, UNMEMBERED_OPERATIONS.has(method)].filter(Boolean), method).toHaveLength(1);
     }
   });
 
@@ -65,6 +69,26 @@ describe("method actions", () => {
     const contributor = await refusal(as("contributor").call("profiles/put", { profile: { profileId: "p" } } as never));
     expect((contributor as GateRefusal).status).toBe(403);
     expect(calls).toHaveLength(0);
+  });
+
+  it("reach only the universe's own vault, under the universe action each vault action maps to", async () => {
+    const calls = core();
+    const own = universe.lightspeedUniverseId;
+    for (const vault of ["team", "acme", "22222222-2222-4222-8222-222222222222", undefined]) {
+      const error = await refusal(as("owner").call("credentials/list", { vault } as never));
+      expect((error as GateRefusal).status, String(vault)).toBe(403);
+    }
+    expect(calls).toHaveLength(0);
+    await as("viewer").call("credentials/list", { vault: own });
+    await as("viewer").call("providers/read", { vault: own.toUpperCase(), providerId: "model:openai" });
+    const viewer = await refusal(as("viewer").call("credentials/create", { vault: own, secret: "t" }));
+    expect((viewer as GateRefusal).message).toBe("universe permission required: configureResource");
+    // Listing a GitHub App's installations asks GitHub on the App's behalf.
+    expect(await refusal(as("contributor").call("providers/installations/list", { vault: own, providerId: "github" }))).toBeInstanceOf(GateRefusal);
+    await as("operator").call("credentials/create", { vault: own, secret: "t" });
+    expect(calls.map((call) => [call.method, call.params.vault])).toEqual([
+      ["credentials/list", own], ["providers/read", own.toUpperCase()], ["credentials/create", own],
+    ]);
   });
 
   it("never call a deployment method on a member's behalf", async () => {
@@ -103,7 +127,7 @@ describe("method actions", () => {
   });
 
   describe("when only Organization Admins may mint registration keys", () => {
-    const operator = (mintsRegistrationKeys: boolean) => universeClient(env, universe, { actorId: "alice", actions: universeActions(["operator"]), mintsRegistrationKeys });
+    const operator = (mintsRegistrationKeys: boolean) => universeClient(ctx, universe, { actorId: "alice", actions: universeActions(["operator"]), mintsRegistrationKeys });
     const minting = [
       ["environments/registration-keys/create", { identityMode: "persistent" }],
       ["environments/registration-keys/rotate", { registrationKeyId: "rk" }],
@@ -138,7 +162,7 @@ describe("method actions", () => {
 
     it("still requires configureResource of a caller who may mint", async () => {
       const calls = core();
-      const error = await refusal(universeClient(env, universe, { actorId: "alice", actions: universeActions(["contributor"]), mintsRegistrationKeys: true }).call("environments/registration-keys/create", { identityMode: "persistent" } as never));
+      const error = await refusal(universeClient(ctx, universe, { actorId: "alice", actions: universeActions(["contributor"]), mintsRegistrationKeys: true }).call("environments/registration-keys/create", { identityMode: "persistent" } as never));
       expect((error as GateRefusal).status).toBe(403);
       expect(calls).toHaveLength(0);
     });
@@ -147,7 +171,14 @@ describe("method actions", () => {
   it("still allows contributors to update workspace contents", async () => {
     const calls = core();
     await expect(as("contributor").call("vfs/workspaces/update", { workspaceId: "docs", snapshotRef: `sha256:${"a".repeat(64)}` })).resolves.toBeDefined();
+    // A move without a revision is pinned to the head read before the owner is.
+    expect(calls.map((call) => call.method)).toEqual(["vfs/workspaces/read", "vfs/workspaces/update"]);
+    expect(calls[1]!.params).toMatchObject({ expectedRevision: 7 });
+    calls.length = 0;
+    // A revision the caller pins is the pin.
+    await as("contributor").call("vfs/workspaces/update", { workspaceId: "docs", snapshotRef: `sha256:${"a".repeat(64)}`, expectedRevision: 3 });
     expect(calls.map((call) => call.method)).toEqual(["vfs/workspaces/update"]);
+    expect(calls[0]!.params).toMatchObject({ expectedRevision: 3 });
   });
 });
 
@@ -188,6 +219,18 @@ describe("session targets", () => {
     await expect(as("contributor", "bob").call("session/share", { sessionId: "team" })).resolves.toBeDefined();
   });
 
+  it("let only the creator or an Owner make a shared session private again", async () => {
+    core({ team: { visibility: "universe", createdBy: { kind: "actor", id: "bob" } } });
+    for (const role of ["contributor", "operator"] as const) {
+      const error = await refusal(as(role).call("session/unshare", { sessionId: "team" }));
+      expect((error as GateRefusal).status).toBe(404);
+    }
+    const viewer = await refusal(as("viewer", "bob").call("session/unshare", { sessionId: "team" }));
+    expect((viewer as GateRefusal).status).toBe(403);
+    await expect(as("contributor", "bob").call("session/unshare", { sessionId: "team" })).resolves.toBeDefined();
+    await expect(as("owner", "carol").call("session/unshare", { sessionId: "team" })).resolves.toBeDefined();
+  });
+
   it("let a start name a session that does not exist yet, but not someone else's", async () => {
     core({ theirs: { visibility: "restricted", createdBy: { kind: "actor", id: "bob" } } });
     await expect(as("contributor").call("session/start", { sessionId: "fresh" })).resolves.toBeDefined();
@@ -222,7 +265,7 @@ describe("lists and transport", () => {
   it("requires a configured runtime token and refuses credentials in its URL", () => {
     expect(() => deploymentClient({ ...env, lightspeedApiUrl: "https://user:password@core.example/api/v1" })).toThrow("runtime endpoint");
     expect(() => deploymentClient({ ...env, lightspeedApiToken: null })).toThrow("runtime endpoint");
-    expect(() => universeClient({ ...env, lightspeedApiToken: null }, universe, { actorId: "alice", actions: universeActions(["owner"]), mintsRegistrationKeys: true })).toThrow("runtime endpoint");
+    expect(() => universeClient({ ...ctx, env: { ...env, lightspeedApiToken: null } }, universe, { actorId: "alice", actions: universeActions(["owner"]), mintsRegistrationKeys: true })).toThrow("runtime endpoint");
   });
 
 });
@@ -233,7 +276,7 @@ describe("prepared contributor sessions", () => {
     const calls = core();
     const actions = new Set(universeActions(["operator"]));
     actions.delete("useResource");
-    const client = universeClient(env, universe, { actorId: "alice", actions, mintsRegistrationKeys: true });
+    const client = universeClient(ctx, universe, { actorId: "alice", actions, mintsRegistrationKeys: true });
     const params = { engine: { type: "external", environmentId: "devbox", agentId: "codex" } } as const;
     expect(client.needsPolicyBody("session/start")).toBe(true);
     await expect(client.call("session/start", params)).rejects.toThrow("useResource");
@@ -333,6 +376,14 @@ describe("prepared contributor sessions", () => {
 });
 
 
+describe("session renames", () => {
+  it("rename an external session like any other", async () => {
+    const calls = core({ agent: { visibility: "restricted", createdBy: { kind: "actor", id: "alice" }, engine: "external" } });
+    await expect(as("contributor").call("session/rename", { sessionId: "agent", displayName: "Agent run" })).resolves.toBeDefined();
+    expect(calls.at(-1)).toMatchObject({ method: "session/rename", params: { sessionId: "agent", displayName: "Agent run" } });
+  });
+});
+
 describe("session lifecycle permissions", () => {
   for (const role of ["viewer", "contributor", "operator", "owner"] as const) {
     for (const creator of [true, false]) for (const shared of [true, false]) {
@@ -343,6 +394,15 @@ describe("session lifecycle permissions", () => {
           const error = await refusal(as(role).call("session/close", { sessionId: "s", force }));
           expect(error === null).toBe(allowed);
         }
+      });
+    }
+    for (const creator of [true, false]) for (const shared of [true, false]) {
+      it(`${role} renames creator=${creator} shared=${shared} only when permitted`, async () => {
+        const calls = core({ s: { visibility: shared ? "universe" : "restricted", createdBy: { kind: "actor", id: creator ? "alice" : "bob" } } });
+        const allowed = role === "owner" || (role !== "viewer" && (creator || shared));
+        const error = await refusal(as(role).call("session/rename", { sessionId: "s", displayName: "Release review" }));
+        expect(error === null).toBe(allowed);
+        expect(calls.some((call) => call.method === "session/rename")).toBe(allowed);
       });
     }
     for (const shared of [true, false]) it(`${role} soft deletes shared=${shared} only when permitted`, async () => {
@@ -380,7 +440,7 @@ describe("session lifecycle permissions", () => {
 
 describe("feature switches", () => {
   const within = (features: unknown, role: UniverseRole = "owner") =>
-    universeClient(env, { ...universe, features }, { actorId: "alice", actions: universeActions([role]), mintsRegistrationKeys: true });
+    universeClient(ctx, { ...universe, features }, { actorId: "alice", actions: universeActions([role]), mintsRegistrationKeys: true });
   const featureMethods = (prefix: string) =>
     (Object.keys(METHOD_ACTIONS) as (typeof OPERATIONS)[number][]).filter((method) => method.startsWith(prefix));
 
@@ -435,7 +495,7 @@ describe("feature switches", () => {
 
 describe("trigger secrets", () => {
   const within = (role: UniverseRole) =>
-    universeClient(env, { ...universe, features: { bots: true } }, { actorId: "alice", actions: universeActions([role]), mintsRegistrationKeys: true });
+    universeClient(ctx, { ...universe, features: { bots: true } }, { actorId: "alice", actions: universeActions([role]), mintsRegistrationKeys: true });
   const target = { botId: "triage", triggerId: "github" };
 
   it("let every member read a trigger and only operators read its secrets", async () => {
@@ -481,9 +541,9 @@ it("gates watch collections and forces the member's session visibility", async (
     calls.push({ params: decodeHttpRequest(_url as string | Request | URL, init).params, headers: new Headers(init.headers) });
     return new Response("event: watch/reset\ndata: {}\n\n", { headers: { "content-type": "text/event-stream" } });
   }));
-  const viewer = universeClient(env, { ...universe, features: { bots: false } }, { actorId: "alice", actions: universeActions(["viewer"]), mintsRegistrationKeys: true });
+  const viewer = universeClient(ctx, { ...universe, features: { bots: false } }, { actorId: "alice", actions: universeActions(["viewer"]), mintsRegistrationKeys: true });
   await (await viewer.openWatch({ visibleTo: "bob" })).body!.cancel();
-  await (await universeClient(env, { ...universe, features: { bots: true } }, { actorId: "carol", actions: universeActions(["owner"]), mintsRegistrationKeys: true }).openWatch()).body!.cancel();
+  await (await universeClient(ctx, { ...universe, features: { bots: true } }, { actorId: "carol", actions: universeActions(["owner"]), mintsRegistrationKeys: true }).openWatch()).body!.cancel();
   expect(calls[0]!.params).toEqual({ kinds: ["session", "environment", "workspace"], visibleTo: "alice" });
   expect(calls[1]!.params).toEqual({ kinds: ["session", "bot", "environment", "workspace"] });
   expect(calls[0]!.headers.get("x-lightspeed-actor")).toBe("alice");
@@ -635,6 +695,7 @@ describe("creator model choice", () => {
 
   it("asks the HTTP proxy for the body of a contributor's configuration change", () => {
     expect(as("contributor").needsPolicyBody("session/config/put")).toBe(true);
-    expect(as("operator").needsPolicyBody("session/config/put")).toBe(false);
+    // An operator's too: the template lock refuses attaching a managed workspace with edit.
+    expect(as("operator").needsPolicyBody("session/config/put")).toBe(true);
   });
 });

@@ -6,7 +6,9 @@ import type { EnvironmentProviderBinding, EnvironmentTemplate } from "@/api";
 import type {
   DeploymentEnvironmentProviderView,
 } from "@lightspeed-ai/sdk";
+import { demoDeploymentAllows } from "../access";
 import { DEMO_POWER_STATES } from "../fixtures/builders";
+import { demoModelCatalog } from "../fixtures/model-catalog";
 import { type DemoStore, type UniverseState } from "../store";
 import { badRequest, conflict, notFound, readBody } from "./common";
 
@@ -76,6 +78,11 @@ export function adminRoutes(store: DemoStore): Hono {
   const app = new Hono();
 
   app.get("/admin/environment-providers", (c) => c.json([...store.environmentProviders.values()]));
+
+  app.get("/admin/model-catalog", (c) => {
+    if (!demoDeploymentAllows(store, "configureDeployment")) return c.json({ error: "deployment permission required: configureDeployment" }, 403);
+    return c.json(demoModelCatalog());
+  });
 
   app.put("/admin/environment-providers/:providerId", async (c) => {
     const providerId = c.req.param("providerId").trim();

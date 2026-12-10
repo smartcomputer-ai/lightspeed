@@ -1,19 +1,22 @@
 //! Generic credential provider configurations.
 //!
-//! One table serves every provider kind. Non-secret config is stored as
-//! tagged JSON and decoded into the typed `CredentialProviderConfig` enum on read;
-//! the credential reference is a typed column with a foreign key into
-//! `credentials_secrets` (ON DELETE RESTRICT), so a provider's private key cannot
-//! be deleted out from under it. A model endpoint's extra request headers are
-//! rows of `credentials_provider_headers`, not part of the JSON, so a credential a
-//! header names is held by a foreign key too.
+//! Providers belong to the store's vault. One table serves every provider
+//! kind. Non-secret config is stored as tagged JSON and decoded into the typed
+//! `CredentialProviderConfig` enum on read; the credential reference is a
+//! typed column with a foreign key into `credentials_secrets` (ON DELETE
+//! RESTRICT), so a provider's private key cannot be deleted out from under
+//! it. A model endpoint's extra request headers are rows of
+//! `credentials_provider_headers`, not part of the JSON, so a credential a
+//! header names is held by a foreign key too; it is always in the provider's
+//! vault.
 
 // Formatted SQL uses internal schema fragments; request values use bind parameters.
 use async_trait::async_trait;
 use credentials::{
     CreateCredentialProviderRecord, CredentialProviderConfig, CredentialProviderId,
     CredentialProviderRecord, CredentialProviderStatus, CredentialProviderStore,
-    CredentialRegistryError, RequestHeaderValue, RequestHeaders, SecretId,
+    CredentialRegistryError, ReplaceCredentialProviderRecord, RequestHeaderValue, RequestHeaders,
+    SecretId,
 };
 use sqlx::Row;
 
@@ -30,6 +33,7 @@ const CREDENTIAL_PROVIDER_COLUMNS: &str = r#"
     p.config_json,
     p.credential_secret_id,
     p.status,
+    p.bindable,
     p.created_at_ms,
     p.updated_at_ms,
     COALESCE(
@@ -38,18 +42,18 @@ const CREDENTIAL_PROVIDER_COLUMNS: &str = r#"
                 jsonb_build_object(
                     'name', h.name,
                     'literal_value', h.literal_value,
-                    'grant_id', h.grant_id
+                    'credential_id', h.credential_id
                 )
                 ORDER BY h.name
             )
             FROM credentials_provider_headers AS h
-            WHERE h.universe_id = p.universe_id AND h.provider_id = p.provider_id
+            WHERE h.vault_id = p.vault_id AND h.provider_id = p.provider_id
         ),
         '[]'::jsonb
     ) AS headers_json
 "#;
 
-const HEADER_GRANT_FK: &str = "credentials_provider_headers_grant_fk";
+const HEADER_CREDENTIAL_FK: &str = "credentials_provider_headers_credential_fk";
 
 #[async_trait]
 impl CredentialProviderStore for PgStore {
@@ -57,10 +61,11 @@ impl CredentialProviderStore for PgStore {
         &self,
         record: CreateCredentialProviderRecord,
     ) -> Result<CredentialProviderRecord, CredentialRegistryError> {
-        self.require_active_universe()
+        let vault = self
+            .require_active_vault()
             .await
-            .map_err(|error| credential_store_error("ensure universe", error))?;
-        let record = record.into_record();
+            .map_err(|error| credential_store_error("ensure vault", error))?;
+        let record = record.into_record_with_bindable_default(vault.provider_bindable_default());
         record.validate()?;
         let (config_json, headers) = stored_config(&record.config)?;
         let mut tx = self
@@ -71,28 +76,30 @@ impl CredentialProviderStore for PgStore {
         let inserted = sqlx::query(
             r#"
             INSERT INTO credentials_providers (
-                universe_id,
+                vault_id,
                 provider_id,
                 provider_kind,
                 display_name,
                 config_json,
                 credential_secret_id,
                 status,
+                bindable,
                 created_at_ms,
                 updated_at_ms
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)
-            ON CONFLICT (universe_id, provider_id) DO NOTHING
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)
+            ON CONFLICT (vault_id, provider_id) DO NOTHING
             RETURNING provider_id
             "#,
         )
-        .bind(self.config.universe_id)
+        .bind(self.config.vault_id)
         .bind(record.provider_id.as_str())
         .bind(provider_kind_to_str(record.provider_kind))
         .bind(record.display_name.as_deref())
         .bind(&config_json)
         .bind(record.credential_secret.as_ref().map(SecretId::as_str))
         .bind(provider_status_to_str(record.status))
+        .bind(record.bindable)
         .bind(record.created_at_ms)
         .fetch_optional(&mut *tx)
         .await
@@ -110,7 +117,7 @@ impl CredentialProviderStore for PgStore {
         &self,
         provider_id: &CredentialProviderId,
     ) -> Result<CredentialProviderRecord, CredentialRegistryError> {
-        select_provider(&self.pool, self.config.universe_id, provider_id, false)
+        select_provider(&self.pool, self.config.vault_id, provider_id, false)
             .await?
             .ok_or_else(|| CredentialRegistryError::ProviderNotFound {
                 provider_id: provider_id.clone(),
@@ -124,12 +131,12 @@ impl CredentialProviderStore for PgStore {
             r#"
             SELECT {CREDENTIAL_PROVIDER_COLUMNS}
             FROM credentials_providers AS p
-            WHERE p.universe_id = $1
+            WHERE p.vault_id = $1
             ORDER BY p.provider_id
             "#
         );
         let rows = sqlx::query(sqlx::AssertSqlSafe(query))
-            .bind(self.config.universe_id)
+            .bind(self.config.vault_id)
             .fetch_all(&self.pool)
             .await
             .map_err(|error| credential_sql_error("list credential providers", error))?;
@@ -146,21 +153,19 @@ impl CredentialProviderStore for PgStore {
             .await
             .map_err(|error| credential_sql_error("begin credential provider delete", error))?;
         let Some(record) =
-            select_provider(&mut *tx, self.config.universe_id, provider_id, true).await?
+            select_provider(&mut *tx, self.config.vault_id, provider_id, true).await?
         else {
             return Err(CredentialRegistryError::ProviderNotFound {
                 provider_id: provider_id.clone(),
             });
         };
         // Header rows cascade with the provider.
-        sqlx::query(
-            "DELETE FROM credentials_providers WHERE universe_id = $1 AND provider_id = $2",
-        )
-        .bind(self.config.universe_id)
-        .bind(provider_id.as_str())
-        .execute(&mut *tx)
-        .await
-        .map_err(|error| credential_sql_error("delete credential provider", error))?;
+        sqlx::query("DELETE FROM credentials_providers WHERE vault_id = $1 AND provider_id = $2")
+            .bind(self.config.vault_id)
+            .bind(provider_id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| credential_sql_error("delete credential provider", error))?;
         tx.commit()
             .await
             .map_err(|error| credential_sql_error("commit credential provider delete", error))?;
@@ -169,16 +174,28 @@ impl CredentialProviderStore for PgStore {
 
     async fn replace_credential_provider(
         &self,
-        record: CredentialProviderRecord,
+        record: ReplaceCredentialProviderRecord,
         expected_credential: Option<&SecretId>,
     ) -> Result<Option<CredentialProviderRecord>, CredentialRegistryError> {
-        record.validate()?;
-        let (config_json, headers) = stored_config(&record.config)?;
         let mut tx =
             self.pool.begin().await.map_err(|error| {
                 credential_sql_error("begin credential provider replace", error)
             })?;
-        let updated = sqlx::query(
+        let Some(current) =
+            select_provider(&mut *tx, self.config.vault_id, &record.provider_id, true).await?
+        else {
+            return Err(CredentialRegistryError::ProviderNotFound {
+                provider_id: record.provider_id,
+            });
+        };
+        if current.credential_secret.as_ref() != expected_credential {
+            // Another writer changed the credential first.
+            return Ok(None);
+        }
+        let record = record.into_record(&current);
+        record.validate()?;
+        let (config_json, headers) = stored_config(&record.config)?;
+        sqlx::query(
             r#"
             UPDATE credentials_providers
             SET provider_kind = $3,
@@ -186,30 +203,23 @@ impl CredentialProviderStore for PgStore {
                 config_json = $5,
                 credential_secret_id = $6,
                 status = $7,
-                updated_at_ms = GREATEST(updated_at_ms, $8)
-            WHERE universe_id = $1 AND provider_id = $2
-              AND credential_secret_id IS NOT DISTINCT FROM $9
-            RETURNING provider_id
+                bindable = $8,
+                updated_at_ms = GREATEST(updated_at_ms, $9)
+            WHERE vault_id = $1 AND provider_id = $2
             "#,
         )
-        .bind(self.config.universe_id)
+        .bind(self.config.vault_id)
         .bind(record.provider_id.as_str())
         .bind(provider_kind_to_str(record.provider_kind))
         .bind(record.display_name.as_deref())
         .bind(&config_json)
         .bind(record.credential_secret.as_ref().map(SecretId::as_str))
         .bind(provider_status_to_str(record.status))
+        .bind(record.bindable)
         .bind(record.updated_at_ms)
-        .bind(expected_credential.map(SecretId::as_str))
-        .fetch_optional(&mut *tx)
+        .execute(&mut *tx)
         .await
         .map_err(|error| credential_sql_error("replace credential provider", error))?;
-        if updated.is_none() {
-            drop(tx);
-            // Distinguish a lost race from a missing provider.
-            self.read_credential_provider(&record.provider_id).await?;
-            return Ok(None);
-        }
         self.finish_provider_write(tx, &record.provider_id, &headers)
             .await
             .map(Some)
@@ -225,11 +235,11 @@ impl PgStore {
         provider_id: &CredentialProviderId,
         headers: &RequestHeaders,
     ) -> Result<CredentialProviderRecord, CredentialRegistryError> {
-        let universe_id = self.config.universe_id;
+        let vault_id = self.config.vault_id;
         sqlx::query(
-            "DELETE FROM credentials_provider_headers WHERE universe_id = $1 AND provider_id = $2",
+            "DELETE FROM credentials_provider_headers WHERE vault_id = $1 AND provider_id = $2",
         )
-        .bind(universe_id)
+        .bind(vault_id)
         .bind(provider_id.as_str())
         .execute(&mut *tx)
         .await
@@ -237,42 +247,44 @@ impl PgStore {
         if !headers.is_empty() {
             let mut names = Vec::with_capacity(headers.len());
             let mut literals = Vec::with_capacity(headers.len());
-            let mut grants = Vec::with_capacity(headers.len());
+            let mut credentials = Vec::with_capacity(headers.len());
             for (name, value) in headers {
                 names.push(name.clone());
                 match value {
                     RequestHeaderValue::Literal { value } => {
                         literals.push(Some(value.clone()));
-                        grants.push(None);
+                        credentials.push(None);
                     }
-                    RequestHeaderValue::Credential { grant_id } => {
+                    // A model endpoint header's credential is in the
+                    // provider's vault; validation refuses one naming a vault.
+                    RequestHeaderValue::Credential { credential_id, .. } => {
                         literals.push(None);
-                        grants.push(Some(grant_id.as_str().to_owned()));
+                        credentials.push(Some(credential_id.as_str().to_owned()));
                     }
                 }
             }
             sqlx::query(
                 r#"
                 INSERT INTO credentials_provider_headers (
-                    universe_id, provider_id, name, literal_value, grant_id
+                    vault_id, provider_id, name, literal_value, credential_id
                 )
-                SELECT $1, $2, header.name, header.literal_value, header.grant_id
+                SELECT $1, $2, header.name, header.literal_value, header.credential_id
                 FROM UNNEST($3::text[], $4::text[], $5::text[])
-                    AS header (name, literal_value, grant_id)
+                    AS header (name, literal_value, credential_id)
                 "#,
             )
-            .bind(universe_id)
+            .bind(vault_id)
             .bind(provider_id.as_str())
             .bind(&names)
             .bind(&literals)
-            .bind(&grants)
+            .bind(&credentials)
             .execute(&mut *tx)
             .await
             .map_err(|error| {
-                if foreign_key_constraint(&error) == Some(HEADER_GRANT_FK) {
+                if foreign_key_constraint(&error) == Some(HEADER_CREDENTIAL_FK) {
                     CredentialRegistryError::InvalidInput {
                         message: "a model endpoint header references a credential that does \
-                                  not exist"
+                                  not exist in the provider's vault"
                             .to_owned(),
                     }
                 } else {
@@ -280,7 +292,7 @@ impl PgStore {
                 }
             })?;
         }
-        let written = select_provider(&mut *tx, universe_id, provider_id, false)
+        let written = select_provider(&mut *tx, vault_id, provider_id, false)
             .await?
             .ok_or_else(|| CredentialRegistryError::Store {
                 message: format!("credential provider {provider_id} vanished during write"),
@@ -307,7 +319,7 @@ fn stored_config(
 
 async fn select_provider<'e, E>(
     executor: E,
-    universe_id: uuid::Uuid,
+    vault_id: uuid::Uuid,
     provider_id: &CredentialProviderId,
     for_update: bool,
 ) -> Result<Option<CredentialProviderRecord>, CredentialRegistryError>
@@ -319,12 +331,12 @@ where
         r#"
         SELECT {CREDENTIAL_PROVIDER_COLUMNS}
         FROM credentials_providers AS p
-        WHERE p.universe_id = $1 AND p.provider_id = $2
+        WHERE p.vault_id = $1 AND p.provider_id = $2
         {lock}
         "#
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(query))
-        .bind(universe_id)
+        .bind(vault_id)
         .bind(provider_id.as_str())
         .fetch_optional(executor)
         .await
@@ -344,7 +356,7 @@ fn foreign_key_constraint(error: &sqlx::Error) -> Option<&str> {
 struct HeaderRow {
     name: String,
     literal_value: Option<String>,
-    grant_id: Option<String>,
+    credential_id: Option<String>,
 }
 
 fn headers_from_json(value: serde_json::Value) -> Result<RequestHeaders, CredentialRegistryError> {
@@ -354,14 +366,15 @@ fn headers_from_json(value: serde_json::Value) -> Result<RequestHeaders, Credent
         })?;
     rows.into_iter()
         .map(|row| {
-            let value = match (row.literal_value, row.grant_id) {
+            let value = match (row.literal_value, row.credential_id) {
                 (Some(value), None) => RequestHeaderValue::Literal { value },
-                (None, Some(grant_id)) => RequestHeaderValue::Credential {
-                    grant_id: credentials::CredentialGrantId::try_new(grant_id).map_err(
+                (None, Some(credential_id)) => RequestHeaderValue::Credential {
+                    credential_id: credentials::CredentialId::try_new(credential_id).map_err(
                         |error| CredentialRegistryError::Store {
-                            message: format!("decode model endpoint header grant id: {error}"),
+                            message: format!("decode model endpoint header credential id: {error}"),
                         },
                     )?,
+                    vault_id: None,
                 },
                 _ => {
                     return Err(CredentialRegistryError::Store {
@@ -449,6 +462,9 @@ fn credential_provider_from_row(
                 message: format!("decode credential provider credential id: {error}"),
             })?,
         status: provider_status_from_str(&status)?,
+        bindable: row
+            .try_get("bindable")
+            .map_err(|error| credential_sql_error("decode credential provider bindable", error))?,
         created_at_ms: row.try_get("created_at_ms").map_err(|error| {
             credential_sql_error("decode credential provider created_at_ms", error)
         })?,
@@ -464,7 +480,7 @@ fn credential_provider_from_row(
 mod tests {
     use std::collections::BTreeMap;
 
-    use credentials::{CredentialGrantId, ModelEndpointConfig, ModelEndpointOnlyConfig};
+    use credentials::{CredentialId, ModelEndpointConfig, ModelEndpointOnlyConfig};
 
     use super::*;
 
@@ -480,7 +496,8 @@ mod tests {
             (
                 "x-api-key".to_owned(),
                 RequestHeaderValue::Credential {
-                    grant_id: CredentialGrantId::new("authgrant_router"),
+                    credential_id: CredentialId::new("cred_router"),
+                    vault_id: None,
                 },
             ),
         ]);
@@ -522,14 +539,15 @@ mod tests {
     #[test]
     fn header_rows_decode_to_one_value_source_each() {
         let decoded = headers_from_json(serde_json::json!([
-            { "name": "x-api-key", "literal_value": null, "grant_id": "authgrant_router" },
-            { "name": "x-title", "literal_value": "Lightspeed", "grant_id": null },
+            { "name": "x-api-key", "literal_value": null, "credential_id": "cred_router" },
+            { "name": "x-title", "literal_value": "Lightspeed", "credential_id": null },
         ]))
         .expect("decode rows");
         assert_eq!(
             decoded.get("x-api-key"),
             Some(&RequestHeaderValue::Credential {
-                grant_id: CredentialGrantId::new("authgrant_router"),
+                credential_id: CredentialId::new("cred_router"),
+                vault_id: None,
             })
         );
         assert_eq!(
@@ -540,8 +558,8 @@ mod tests {
         );
 
         for invalid in [
-            serde_json::json!([{ "name": "x-a", "literal_value": null, "grant_id": null }]),
-            serde_json::json!([{ "name": "x-a", "literal_value": "v", "grant_id": "authgrant_1" }]),
+            serde_json::json!([{ "name": "x-a", "literal_value": null, "credential_id": null }]),
+            serde_json::json!([{ "name": "x-a", "literal_value": "v", "credential_id": "cred_1" }]),
         ] {
             assert!(matches!(
                 headers_from_json(invalid),

@@ -1,5 +1,6 @@
 import { expect, it, vi } from "vitest";
 import { Hono } from "hono";
+import { LightspeedApiError } from "@lightspeed-ai/sdk";
 import { HTTPException } from "hono/http-exception";
 import { AuthorizationRefusal } from "./auth-context.js";
 import { withApiErrors } from "./http.js";
@@ -24,4 +25,14 @@ it("keeps untyped database diagnostics out of API responses", async () => {
     expect(response.status).toBe(502);
     expect(await response.json()).toEqual({ error: "internal error" });
   } finally { log.mockRestore(); }
+});
+
+it("passes the runtime's not-found message through so the caller sees what is missing", async () => {
+  const app = new Hono();
+  app.get("/", c => withApiErrors(c, async () => {
+    throw new LightspeedApiError({ status: 404, kind: "notFound", detail: "workspace not found: team-docs", title: "not found", type: "about:blank" } as never);
+  }));
+  const response = await app.request("/");
+  expect(response.status).toBe(404);
+  expect(await response.json()).toEqual({ error: "workspace not found: team-docs" });
 });

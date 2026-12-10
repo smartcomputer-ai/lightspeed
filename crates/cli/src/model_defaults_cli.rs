@@ -57,7 +57,7 @@ impl From<Slot> for api::ModelDefaultSlot {
 
 pub async fn run(args: ModelDefaultsArgs) -> Result<()> {
     let client = HttpAgentApi::from_active();
-    let defaults = match args.command {
+    let response = match args.command {
         ModelDefaultsCommand::Read => read(&client).await?,
         ModelDefaultsCommand::Set {
             slot,
@@ -81,36 +81,43 @@ pub async fn run(args: ModelDefaultsArgs) -> Result<()> {
         } => put(&client, slot.into(), None, expected_revision).await?,
     };
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&defaults)?);
+        println!("{}", serde_json::to_string_pretty(&response.defaults)?);
     } else {
-        println!("Model defaults (revision {})", defaults.revision);
-        for slot in [
-            api::ModelDefaultSlot::AgentRun,
-            api::ModelDefaultSlot::SpeechToText,
-        ] {
-            match defaults.model(slot) {
-                Some(model) => println!(
-                    "{}: {} / {} / {}",
-                    slot.as_str(),
-                    model.provider_id,
-                    model.api_kind,
-                    model.model
-                ),
-                None => println!("{}: unset", slot.as_str()),
-            }
-        }
+        print!("{}", render(&response));
     }
     Ok(())
 }
 
-async fn read(client: &HttpAgentApi) -> Result<api::ModelDefaults> {
-    let response: api::ModelDefaultsResponse = client
+/// Text output: each slot's universe selection, or `unset`.
+fn render(response: &api::ModelDefaultsResponse) -> String {
+    let mut out = format!("Model defaults (revision {})\n", response.defaults.revision);
+    for slot in [
+        api::ModelDefaultSlot::AgentRun,
+        api::ModelDefaultSlot::SpeechToText,
+    ] {
+        let line = response
+            .defaults
+            .model(slot)
+            .map_or_else(|| "unset".to_string(), route);
+        out.push_str(&format!("{}: {line}\n", slot.as_str()));
+    }
+    out
+}
+
+fn route(model: &api::ModelConfig) -> String {
+    format!(
+        "{} / {} / {}",
+        model.provider_id, model.api_kind, model.model
+    )
+}
+
+async fn read(client: &HttpAgentApi) -> Result<api::ModelDefaultsResponse> {
+    Ok(client
         .request(
             api::METHOD_MODELS_DEFAULTS_READ,
             api::ModelDefaultsReadParams {},
         )
-        .await?;
-    Ok(response.defaults)
+        .await?)
 }
 
 async fn put(
@@ -118,7 +125,7 @@ async fn put(
     slot: api::ModelDefaultSlot,
     model: Option<api::ModelConfig>,
     revision: Option<u64>,
-) -> Result<api::ModelDefaults> {
+) -> Result<api::ModelDefaultsResponse> {
     let response: api::ModelDefaultsResponse = client
         .request(
             api::METHOD_MODELS_DEFAULTS_PUT,
@@ -132,13 +139,56 @@ async fn put(
     // With a revision, a concurrent change is returned to the caller; never
     // retry a write against a newer revision without the caller reviewing
     // that state. Without one the write is unconditional.
-    Ok(response.defaults)
+    Ok(response)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::render;
     use crate::Cli;
     use clap::Parser;
+
+    fn config(provider: &str, api_kind: &str, model: &str) -> api::ModelConfig {
+        api::ModelConfig {
+            provider_id: provider.into(),
+            api_kind: api_kind.into(),
+            model: model.into(),
+        }
+    }
+
+    #[test]
+    fn read_renders_each_slot_or_unset() {
+        let response = api::ModelDefaultsResponse {
+            defaults: api::ModelDefaults {
+                revision: 3,
+                agent_run: None,
+                speech_to_text: Some(config(
+                    "openai",
+                    "openai:audio-transcriptions",
+                    "gpt-transcribe",
+                )),
+            },
+        };
+
+        assert_eq!(
+            render(&response),
+            "Model defaults (revision 3)\n\
+             agentRun: unset\n\
+             speechToText: openai / openai:audio-transcriptions / gpt-transcribe\n"
+        );
+
+        let response = api::ModelDefaultsResponse {
+            defaults: api::ModelDefaults {
+                revision: 0,
+                agent_run: None,
+                speech_to_text: None,
+            },
+        };
+        assert_eq!(
+            render(&response),
+            "Model defaults (revision 0)\nagentRun: unset\nspeechToText: unset\n"
+        );
+    }
 
     #[test]
     fn defaults_commands_require_complete_routes_and_accept_revision_guards() {

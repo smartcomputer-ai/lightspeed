@@ -2,6 +2,8 @@
 //!
 //! `PgStore` is scoped to one universe. Within that universe, sessions share a
 //! CAS catalog; across universes, both metadata and object keys are isolated.
+//! Its credential traits serve one credential vault: the universe's own by
+//! default, or any vault through [`PgStore::for_vault`].
 
 mod access;
 mod azure;
@@ -27,6 +29,7 @@ mod s3;
 mod session;
 pub use session::PurgeSessionError;
 mod shared;
+mod vaults;
 mod vfs;
 
 use std::fmt;
@@ -62,6 +65,10 @@ pub const MCP_SCHEMA_SQL: &str = include_str!("../migrations/004_mcp.sql");
 pub const ENVIRONMENT_SCHEMA_SQL: &str = include_str!("../migrations/005_environments.sql");
 pub const PROFILE_SCHEMA_SQL: &str = include_str!("../migrations/006_agent_profiles.sql");
 pub const BOTS_SCHEMA_SQL: &str = include_str!("../migrations/007_bots.sql");
+pub const CREDENTIAL_VAULTS_SCHEMA_SQL: &str =
+    include_str!("../migrations/011_credential_vaults.sql");
+pub const CREDENTIAL_NAMES_SCHEMA_SQL: &str =
+    include_str!("../migrations/012_credential_names.sql");
 
 pub const DEFAULT_INLINE_THRESHOLD_BYTES: usize = 64 * 1024;
 
@@ -107,6 +114,10 @@ impl fmt::Debug for SecretsMasterKey {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PgStoreConfig {
     pub universe_id: Uuid,
+    /// The credential vault the credential, provider and OAuth traits serve:
+    /// the universe's own vault, which has the universe's id, unless set
+    /// otherwise.
+    pub vault_id: Uuid,
     pub universe_handle: Option<String>,
     pub inline_threshold_bytes: usize,
     pub object_prefix: String,
@@ -117,11 +128,17 @@ impl PgStoreConfig {
     pub fn new(universe_id: Uuid) -> Self {
         Self {
             universe_id,
+            vault_id: universe_id,
             universe_handle: None,
             inline_threshold_bytes: DEFAULT_INLINE_THRESHOLD_BYTES,
             object_prefix: String::new(),
             secrets_master_key: None,
         }
+    }
+
+    pub fn with_vault_id(mut self, vault_id: Uuid) -> Self {
+        self.vault_id = vault_id;
+        self
     }
 
     pub fn with_universe_handle(mut self, handle: impl Into<String>) -> Self {
@@ -220,6 +237,46 @@ pub enum PgStoreError {
 
     #[error("migration ledger is not a contiguous prefix: revision {missing_version} is missing")]
     MigrationLedgerGap { missing_version: i64 },
+
+    #[error("universe {universe_id} does not exist")]
+    UniverseNotFound { universe_id: Uuid },
+
+    #[error("universe id {universe_id} is the id of a shared credential vault")]
+    UniverseIdTaken { universe_id: Uuid },
+
+    #[error("invalid credential vault: {message}")]
+    InvalidVault { message: String },
+
+    #[error("credential vault {vault} does not exist")]
+    VaultNotFound { vault: String },
+
+    #[error("credential vault handle {handle} is taken")]
+    VaultHandleTaken { handle: String },
+
+    #[error("vault id {vault_id} is taken by a universe or another vault")]
+    VaultIdTaken { vault_id: Uuid },
+
+    #[error(
+        "credential vault {vault_id} is attached to {universes} universe(s); detach it before deleting it"
+    )]
+    VaultAttached { vault_id: Uuid, universes: u64 },
+
+    #[error(
+        "credential vault {vault_id} is still used by {}; change those first",
+        if references.is_empty() { "a record of this universe".to_owned() } else { references.join(", ") }
+    )]
+    VaultStillReferenced {
+        vault_id: Uuid,
+        references: Vec<String>,
+    },
+
+    #[error(
+        "credential vault {vault_id} is a universe's own vault; only shared vaults are attached"
+    )]
+    VaultNotShared { vault_id: Uuid },
+
+    #[error("a universe has at most {max} credential vaults, its own included")]
+    TooManyVaults { max: usize },
 }
 
 impl PgStore {
@@ -310,6 +367,28 @@ impl PgStore {
         Ok(())
     }
 
+    /// A store serving the credentials of another vault, on the same pool
+    /// and secrets master key. It is bound to no universe: only its
+    /// credential, provider, OAuth and refresh-lock traits are meant to be
+    /// used, and it has no object store or blob cache.
+    pub fn for_vault(&self, vault_id: Uuid) -> PgStore {
+        let mut config = PgStoreConfig::new(Uuid::nil()).with_vault_id(vault_id);
+        config.secrets_master_key = self.config.secrets_master_key.clone();
+        Self {
+            pool: self.pool.clone(),
+            object_store: None,
+            config,
+            blob_cache: None,
+            changes: Arc::new(changes::ChangeBus::default()),
+        }
+    }
+
+    /// Credential writes require their vault to exist and, for a universe's
+    /// own vault, the universe not to be deleting. Returns the vault's kind.
+    pub async fn require_active_vault(&self) -> Result<VaultKind, PgStoreError> {
+        vaults::active_vault_kind(&self.pool, self.config.vault_id).await
+    }
+
     /// Ordinary store writes validate admission without ever creating a universe.
     async fn require_active_universe(&self) -> Result<(), PgStoreError> {
         if universe_exists(&self.pool, self.config.universe_id).await? {
@@ -370,6 +449,12 @@ pub use runtime_instances::{
     read_registered_connection_owner, read_registered_connection_owners, register_runtime_instance,
     renew_runtime_instance, sweep_expired_registered_connections,
 };
+pub use vaults::{
+    UNIVERSE_VAULTS_MAX, UniverseVaultEntry, VAULT_DISPLAY_NAME_MAX_CHARS, VaultKind, VaultRecord,
+    create_vault, delete_vault, find_credential_vault, find_provider_vault, list_vaults,
+    put_universe_vaults, put_vault, read_universe_vaults, read_vault, resolve_shared_vault,
+    vault_attached,
+};
 
 /// Deployment-level universe listing for admin surfaces.
 pub async fn list_universes(pool: &PgPool) -> Result<Vec<(Uuid, String)>, PgStoreError> {
@@ -391,24 +476,4 @@ pub async fn universe_exists(pool: &PgPool, universe_id: Uuid) -> Result<bool, P
     .fetch_optional(pool)
     .await?;
     Ok(row.is_some())
-}
-
-/// Deployment-level reverse lookup from an OAuth authorization callback's
-/// hashed `state` parameter to the universe that owns the flow.
-///
-/// The OAuth callback is hit by external authorization servers and carries no
-/// tenant header; its universe must be resolved from server-side state. Flow
-/// rows are universe-scoped, so this is the one query that intentionally
-/// searches across universes — `state_hash` values are high-entropy and
-/// unique per flow.
-pub async fn find_credential_flow_universe(
-    pool: &PgPool,
-    state_hash: &str,
-) -> Result<Option<Uuid>, PgStoreError> {
-    let row: Option<(Uuid,)> =
-        sqlx::query_as("SELECT universe_id FROM credentials_flows WHERE state_hash = $1")
-            .bind(state_hash)
-            .fetch_optional(pool)
-            .await?;
-    Ok(row.map(|(universe_id,)| universe_id))
 }

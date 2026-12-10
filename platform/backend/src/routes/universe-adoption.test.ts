@@ -8,17 +8,36 @@ let fixture: Awaited<ReturnType<typeof organizationFixture>>;
 let inventory: Map<string, Record<string, unknown>>;
 let failConfiguration = false;
 let requests: Array<ReturnType<typeof decodeHttpRequest>>;
+/// Each runtime universe's shared vaults, and a refusal of any change to them.
+let sharedVaults: Map<string, string[]>;
+let listRefusal: string | undefined;
+/// Shared vaults something in a universe uses: removing one is refused.
+let usedVaults: Set<string>;
+/// The runtime's shared vaults, by handle.
+let listedVaults: Record<string, string>;
 const newId = "22222222-2222-4222-8222-222222222222";
+const vaultIds = { deployment: "aaaaaaaa-0000-4000-8000-000000000001", organization: "aaaaaaaa-0000-4000-8000-000000000002", other: "aaaaaaaa-0000-4000-8000-000000000003", offered: "aaaaaaaa-0000-4000-8000-000000000004" };
 beforeEach(async () => {
-  fixture = await organizationFixture(); failConfiguration = false; requests = [];
+  fixture = await organizationFixture(); failConfiguration = false; requests = []; sharedVaults = new Map(); listRefusal = undefined; usedVaults = new Set(); listedVaults = { ...vaultIds };
   inventory = new Map([[fixture.universe.lightspeedUniverseId, runtimeView(fixture.universe.lightspeedUniverseId, "work")]]);
   vi.stubGlobal("fetch", vi.fn(async (url: string | Request | URL, init?: RequestInit) => {
     const request = decodeHttpRequest(url, init); requests.push(request);
     if (request.operation === "initialize") return Response.json({ runtime: "runtime", contractRevision: "1", caller: { single: false }, serverInfo: { name: "Runtime", version: "1" } });
+    if (request.operation === "deployment/vaults/list") return Response.json({ vaults: Object.entries(listedVaults).map(([handle, vaultId]) => ({ vaultId, handle, universes: 0, createdAtMs: 1, updatedAtMs: 1 })) });
+    if (request.operation === "vaults/list") {
+      return Response.json({ vaults: [{ vaultId: request.universe, own: true, position: 0 }, ...(sharedVaults.get(request.universe!) ?? []).map((vaultId, index) => ({ vaultId, own: false, position: index + 1 }))] });
+    }
+    if (request.operation === "deployment/universes/vaults/put") {
+      if (listRefusal) return problemResponse({ status: 409, kind: "conflict", detail: listRefusal });
+      const removed = (sharedVaults.get(request.params.universe) ?? []).find(vaultId => usedVaults.has(vaultId) && !request.params.vaults.includes(vaultId));
+      if (removed) return problemResponse({ status: 409, kind: "conflict", detail: `credential vault ${removed} is still used` });
+      sharedVaults.set(request.params.universe, request.params.vaults); return Response.json({ vaults: [] });
+    }
     const id = String(request.params.universeId ?? request.params.universe);
     if (request.operation === "deployment/universes/create") {
       const prior = inventory.get(id);
       const universe = prior ?? { ...runtimeView(id, String(request.params.handle)), metadata: request.params.metadata ?? {}, protected: request.params.protected ?? false, expiresAtMs: request.params.expiresAtMs ?? null };
+      if (!prior) sharedVaults.set(id, request.params.vaults ?? []);
       inventory.set(id, universe); return Response.json({ created: !prior, universe });
     }
     if (request.operation === "deployment/universes/list") return Response.json({ universes: [...inventory.values()] });
@@ -43,6 +62,100 @@ it("creates into an explicit organization, reserves its quota and grants the cur
   const [created] = await fixture.db.select().from(schema.universes).where(eq(schema.universes.lightspeedUniverseId, newId));
   expect(await fixture.db.select().from(schema.universeGrants).where(eq(schema.universeGrants.universeId, created!.id))).toMatchObject([{ userId: "creator", role: "owner" }]);
   expect((await fixture.request("/organizations/organization-a/universes", "POST", { name: "Over quota" })).status).toBe(409);
+});
+/** Rules giving organization A's universes a required vault of the
+ * deployment and one of their own, and offering another; organization B's
+ * required vault does not reach them. */
+async function seedRules() {
+  await fixture.db.insert(schema.vaultRules).values([
+    { vaultId: vaultIds.deployment, scope: "deployment", mode: "required" },
+    { vaultId: vaultIds.organization, scope: "organization", organizationId: "organization-a", mode: "required" },
+    { vaultId: vaultIds.other, scope: "organization", organizationId: "organization-b", mode: "required" },
+    { vaultId: vaultIds.offered, scope: "deployment", mode: "offered" },
+  ]);
+}
+it("creates a universe with the shared vaults its rules require, most specific first", async () => {
+  await seedRules();
+  await fixture.asUser("creator");
+  expect((await fixture.request("/organizations/organization-a/universes", "POST", { universeId: newId, name: "New" })).status).toBe(200);
+  expect(requests.find(request => request.operation === "deployment/universes/create")?.params.vaults).toEqual([vaultIds.organization, vaultIds.deployment]);
+  expect(requests.some(request => request.operation === "deployment/universes/vaults/put")).toBe(false);
+});
+it("writes the list of a universe the runtime already created when its creation is retried", async () => {
+  await fixture.asUser("creator"); failConfiguration = true;
+  await fixture.request("/organizations/organization-a/universes", "POST", { universeId: newId, name: "Retried" });
+  expect(sharedVaults.get(newId)).toEqual([]);
+  await seedRules(); failConfiguration = false; requests = [];
+  expect((await fixture.request("/organizations/organization-a/universes", "POST", { universeId: newId, name: "Retried" })).status).toBe(200);
+  expect(requests.find(request => request.operation === "deployment/universes/create")?.params.vaults).toEqual([vaultIds.organization, vaultIds.deployment]);
+  expect(sharedVaults.get(newId)).toEqual([vaultIds.organization, vaultIds.deployment]);
+});
+it("refuses a creation whose rules would give the universe more than seven shared vaults, and releases its reservation", async () => {
+  await fixture.db.insert(schema.vaultRules).values(Array.from({ length: 8 }, (_, index) => ({ vaultId: `bbbbbbbb-0000-4000-8000-00000000000${index}`, scope: "deployment" as const, mode: "required" as const })));
+  for (let index = 0; index < 8; index++) listedVaults[`v${index}`] = `bbbbbbbb-0000-4000-8000-00000000000${index}`;
+  await fixture.asUser("creator");
+  const response = await fixture.request("/organizations/organization-a/universes", "POST", { universeId: newId, name: "Crowded" });
+  expect(response.status).toBe(409);
+  expect(await response.text()).toContain("more than 7 shared vaults");
+  expect(requests.some(request => request.operation === "deployment/universes/create")).toBe(false);
+  expect(await fixture.db.select().from(schema.universes).where(eq(schema.universes.lightspeedUniverseId, newId))).toHaveLength(0);
+});
+it("keeps the reservation of a universe the runtime already created when its retry has too many shared vaults", async () => {
+  await fixture.asUser("creator"); failConfiguration = true;
+  await fixture.request("/organizations/organization-a/universes", "POST", { universeId: newId, name: "Crowded later" });
+  await fixture.db.insert(schema.vaultRules).values(Array.from({ length: 8 }, (_, index) => ({ vaultId: `bbbbbbbb-0000-4000-8000-00000000000${index}`, scope: "deployment" as const, mode: "required" as const })));
+  for (let index = 0; index < 8; index++) listedVaults[`v${index}`] = `bbbbbbbb-0000-4000-8000-00000000000${index}`;
+  failConfiguration = false;
+  const response = await fixture.request("/organizations/organization-a/universes", "POST", { universeId: newId, name: "Crowded later" });
+  expect(response.status).toBe(409);
+  expect(await response.text()).toContain("more than 7 shared vaults");
+  expect((await fixture.db.select().from(schema.universes).where(eq(schema.universes.lightspeedUniverseId, newId)))[0]?.status).toBe("provisioning");
+});
+it("repairs a universe with its computed shared vaults, and rewrites those of one the runtime still has", async () => {
+  await seedRules();
+  await fixture.asUser("owner", true);
+  inventory.delete(fixture.universe.lightspeedUniverseId);
+  expect((await fixture.request(`/api/ui/universes/${fixture.universe.id}/engine`, "POST")).status).toBe(200);
+  expect(requests.find(request => request.operation === "deployment/universes/create")?.params.vaults).toEqual([vaultIds.organization, vaultIds.deployment]);
+
+  sharedVaults.set(fixture.universe.lightspeedUniverseId, [vaultIds.other]);
+  requests = [];
+  expect(await (await fixture.request(`/api/ui/universes/${fixture.universe.id}/engine`, "POST")).json()).toEqual({ created: false });
+  expect(sharedVaults.get(fixture.universe.lightspeedUniverseId)).toEqual([vaultIds.organization, vaultIds.deployment]);
+});
+it("gives an adopted universe the shared vaults its rules give it", async () => {
+  await seedRules();
+  inventory.set(newId, runtimeView(newId, "orphan"));
+  sharedVaults.set(newId, [vaultIds.other]);
+  await fixture.asUser("owner", true);
+  const response = await fixture.request("/organizations/organization-a/universes/adopt", "POST", { lightspeedUniverseId: newId, name: "Adopted", initialOwner: { kind: "user", id: "creator" } });
+  expect(response.status).toBe(200);
+  expect(sharedVaults.get(newId)).toEqual([vaultIds.organization, vaultIds.deployment]);
+});
+it("keeps an offered vault an adopted universe uses, recorded as chosen", async () => {
+  await seedRules();
+  inventory.set(newId, runtimeView(newId, "orphan"));
+  sharedVaults.set(newId, [vaultIds.deployment, vaultIds.offered]);
+  usedVaults.add(vaultIds.offered);
+  await fixture.asUser("owner", true);
+  const response = await fixture.request("/organizations/organization-a/universes/adopt", "POST", { lightspeedUniverseId: newId, name: "Adopted", initialOwner: { kind: "user", id: "creator" } });
+  expect(response.status).toBe(200);
+  expect(sharedVaults.get(newId)).toEqual([vaultIds.offered, vaultIds.organization, vaultIds.deployment]);
+  const [adopted] = await fixture.db.select().from(schema.universes).where(eq(schema.universes.lightspeedUniverseId, newId));
+  expect(await fixture.db.select({ vaultId: schema.universeVaultChoices.vaultId, position: schema.universeVaultChoices.position }).from(schema.universeVaultChoices).where(eq(schema.universeVaultChoices.universeId, adopted!.id))).toEqual([{ vaultId: vaultIds.offered, position: 0 }]);
+});
+it("refuses an adoption that would detach a shared vault the universe still uses", async () => {
+  inventory.set(newId, runtimeView(newId, "orphan"));
+  sharedVaults.set(newId, [vaultIds.other]);
+  listRefusal = `credential vault ${vaultIds.other} is still used by MCP server tracker; change those first`;
+  await fixture.asUser("owner", true);
+  const response = await fixture.request("/organizations/organization-a/universes/adopt", "POST", { lightspeedUniverseId: newId, name: "Adopted", initialOwner: { kind: "user", id: "creator" } });
+  expect(response.status).toBe(409);
+  const detail = (await response.json() as { detail: string }).detail;
+  expect(detail).toContain("Offer or require the vault for this universe first");
+  expect(detail).toContain("MCP server tracker");
+  expect(await fixture.db.select().from(schema.universes).where(eq(schema.universes.lightspeedUniverseId, newId))).toHaveLength(0);
+  expect(sharedVaults.get(newId)).toEqual([vaultIds.other]);
 });
 it("does not let an Owner who is only an organization Member create another universe", async () => {
   expect((await fixture.request("/organizations/organization-a/universes", "POST", { universeId: newId, name: "No" })).status).toBe(403);

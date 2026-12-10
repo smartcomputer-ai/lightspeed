@@ -125,7 +125,7 @@ export function uuidLike(seed: string): string {
 
 export const OPUS: ModelConfig = DEFAULT_MODEL;
 export const SONNET: ModelConfig = { providerId: "anthropic", apiKind: "anthropic:messages", model: "claude-sonnet-5" };
-export const GPT: ModelConfig = { providerId: "openai", apiKind: "openai:responses", model: "gpt-5.4" };
+export const GPT: ModelConfig = { providerId: "openai", apiKind: "openai:responses", model: "gpt-6.2-sol" };
 
 // ---------------------------------------------------------------------------
 // Tool calls as the transcript shows them
@@ -625,7 +625,7 @@ export function modelProvider(
   providerId: string,
   displayName: string,
   config: SecretProvider["config"],
-  hasCredential: boolean,
+  hasSecret: boolean,
   createdAtMs: number,
   updatedAtMs: number,
 ): SecretProvider {
@@ -633,27 +633,70 @@ export function modelProvider(
     config.type === "modelApiKey" ? "modelApiKey" : config.type === "modelEndpoint" ? "modelEndpoint" : "modelOAuth";
   return {
     providerId,
-    credentialId: `model:${providerId}`,
+    providerRowId: `model:${providerId}`,
     usableForModels: true,
     providerKind,
     displayName,
     config,
-    hasCredential,
+    hasSecret,
     status: "active",
     createdAtMs,
     updatedAtMs,
   };
 }
 
-/// One discovered model, as `models/list` reports it.
+/// Facts the runtime's built-in model catalog holds for the demo's models,
+/// copied from crates/model-catalog/builtin. A listed model the catalog
+/// knows carries them; the others carry only what their provider reports.
+const BUILTIN_MODEL_FACTS: Readonly<Record<string, Partial<ModelOption>>> = {
+  "claude-opus-5": {
+    inputTypes: ["text", "image", "pdf"], tools: true, releasedAt: "2026-07-24",
+    pricing: { input: "5", output: "25", cacheRead: "0.5", cacheWrite: "6.25" },
+  },
+  "claude-sonnet-5": {
+    inputTypes: ["text", "image", "pdf"], tools: true, releasedAt: "2026-06-29",
+    pricing: { input: "2", output: "10", cacheRead: "0.2", cacheWrite: "2.5" },
+  },
+  "gpt-6.2-sol": {
+    inputTypes: ["text", "image", "pdf"], tools: true, releasedAt: "2026-11-17",
+    pricing: { input: "2", output: "10", cacheRead: "0.1", cacheWrite: "2.5" }, defaults: { reasoningEffort: "medium" },
+  },
+  "gpt-6.1-terra": {
+    inputTypes: ["text", "image", "pdf"], tools: true, releasedAt: "2026-10-26",
+    pricing: { input: "1", output: "5", cacheRead: "0.05", cacheWrite: "1.25" }, defaults: { reasoningEffort: "medium" },
+  },
+  "gpt-4o-mini-transcribe": {
+    inputTypes: ["text"], tools: false, releasedAt: "2025-03-20", pricing: { input: "1.25", output: "5" },
+  },
+  "deepseek-v4-flash": {
+    inputTypes: ["text", "image"], tools: true, releasedAt: "2026-10-17",
+    pricing: { input: "0.15", output: "0.6", cacheRead: "0.003" },
+  },
+  "deepseek-v4-pro": {
+    inputTypes: ["text"], tools: true, releasedAt: "2026-08-13",
+    pricing: { input: "0.66", output: "1.98", cacheRead: "0.022" },
+  },
+};
+
+/// One discovered model, as `models/list` reports it, with the built-in
+/// catalog's facts when it has some. `extra` sets facts a deployment file
+/// would.
 export function modelOption(
   config: ModelConfig,
   displayName: string,
   capabilities: ModelOption["capabilities"],
   fetchedAtMs: number,
+  extra: Partial<ModelOption> = {},
 ): ModelOption {
-  return { ...config, displayName, capabilities, source: "provider", fetchedAtMs };
+  const builtIn = BUILTIN_MODEL_FACTS[config.model];
+  return {
+    ...config, displayName, capabilities, source: "provider", fetchedAtMs,
+    ...builtIn,
+    factSources: builtIn ? ["builtIn", "provider"] : ["provider"],
+    ...extra,
+  };
 }
+
 
 export function modelDiscovery(
   providerId: string,

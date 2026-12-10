@@ -1,7 +1,10 @@
 import { decodeJwt, decodeProtectedHeader, jwtVerify } from "jose";
 import type { z } from "zod";
-import type { federationConfig } from "./federation-config.js";
+import type { DeploymentWorkload, federationConfig } from "./federation-config.js";
 import { IssuerKeys } from "./federation-keys.js";
+
+/** Issuer identifiers are URLs and subjects are text without NUL, so a NUL separates them unambiguously. */
+function workloadKey(issuer: string, subject: string) { return `${issuer}\u0000${subject}`; }
 
 export interface WorkloadIdentity {
   issuer: string;
@@ -14,8 +17,19 @@ export const compactJws = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
 
 export class WorkloadFederation {
   private readonly issuers;
+  private readonly workloads;
   constructor(readonly config: z.infer<typeof federationConfig>) {
     this.issuers = new Map(config.issuers.map(issuer => [issuer.issuer, { issuer, keys: new IssuerKeys(issuer) }]));
+    const identifiers = new Map(config.issuers.map(issuer => [issuer.name, issuer.issuer]));
+    this.workloads = new Map(config.deploymentWorkloads.map(workload =>
+      [workloadKey(identifiers.get(workload.issuer)!, workload.subject), workload]));
+  }
+
+  /** The deployment workload the file declares for this issuer and subject,
+   * whatever the token's ServiceAccount UID. A declared subject is never an
+   * organization's pipeline: it cannot enroll or be bound to a service user. */
+  declaredWorkload(identity: Pick<WorkloadIdentity, "issuer" | "subject">): DeploymentWorkload | undefined {
+    return this.workloads.get(workloadKey(identity.issuer, identity.subject));
   }
 
   async verify(token: string): Promise<WorkloadIdentity | null> {

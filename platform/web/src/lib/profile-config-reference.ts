@@ -6,12 +6,12 @@ export const PROFILE_CONFIG_REFERENCE = `// Every field is optional — omit any
 // Union values are written a | b — pick one.
 {
   "context": {
-    // Omitted policies resolve to harness-managed standalone compaction. Disabled permits explicit API compaction but never automatic compaction or context-limit recovery.
+    // Omitted, the run's model default applies, else harness-managed standalone compaction, resolved for each run. Disabled permits explicit API compaction but never automatic compaction or context-limit recovery.
     "compaction": // one of:
       { "mode": "disabled" } |
       { "compactThresholdTokens": 0, "mode": "providerTriggered" } |
       { "compactThresholdTokens": 0, "mode": "providerStandalone", "targetTokens": 0 },
-    // Optional input capacity override for this model route. Omission uses reported capacity where available; unknown limits recover from context-length errors. Where a limit is known, a run start or steering holding one text entry over it is refused with \`invalidRequest\`.
+    // Optional input capacity override for this model route. Omission uses the limit known for the run's model (built-in data, the provider, or the deployment); unknown limits recover from context-length errors. Where a limit is known, a run start or steering holding one text entry over it is refused with \`invalidRequest\`.
     "inputLimitTokens": 0,
   },
   // Capability grants. An absent feature is not granted; \`{}\` grants it with defaults. Every block carries a behavior \`version\` that pins semantics.
@@ -149,12 +149,13 @@ export const PROFILE_CONFIG_REFERENCE = `// Every field is optional — omit any
   },
   // Turn-shaping defaults applied to every LLM generation. Per-run overrides ride \`session/runs/start\`.
   "generation": {
+    // Omitted, the model's default applies, else the adapter's.
     "maxOutputTokens": 0,
     // Whether the model may call several tools in one turn; absent leaves the provider default.
     "parallelToolUse": true | false,
     // Provider processing class. In session/profile config this becomes the default for every run; in run config it overrides that run. Currently supported only by the built-in OpenAI provider.
     "processingTier": "standard" | "fast" | "flex",
-    // Reasoning effort tier as a provider-native string (e.g. "none", "high", "xhigh", "max"); validated against the session's provider.
+    // Reasoning effort tier as a provider-native string (e.g. "none", "high", "xhigh", "max"); validated against the model's \`reasoningEfforts\` when known, else the API kind's vocabulary. Omitted, the model's default applies, else the provider's.
     "reasoningEffort": "string",
     "toolChoice": // one of:
       { "type": "auto" } |

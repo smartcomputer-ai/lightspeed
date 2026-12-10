@@ -1,6 +1,7 @@
 import { WorkloadFederation } from "./federation.js";
 import { readFederationConfig } from "./federation-config.js";
 import { readFileSync } from "node:fs";
+import { parsePrivateNetworks, type PrivateNetworks } from "./outbound-fetch.js";
 import { databaseWorkloadIdentityFromEnv, type DatabaseWorkloadIdentity } from "@lightspeed-ai/platform-db";
 import {
   DEFAULT_WORKSPACE_UPLOAD_LIMITS,
@@ -63,6 +64,9 @@ export interface ServerEnv {
   /// The Content-Security-Policy header on the web UI's pages: unset uses
   /// the built-in policy, null sends none.
   contentSecurityPolicy?: string | null;
+  /// Private hosts and ranges the MCP sign-in may reach; unset reaches
+  /// public addresses only.
+  oauthPrivateNetworks?: PrivateNetworks;
   /// Workspace upload limits for the web UI and the upload route.
   requestTimeoutMs?: number;
   workspaceUploadLimits?: WorkspaceUploadLimits;
@@ -133,6 +137,7 @@ export function loadEnv(): ServerEnv {
     // An empty value turns the policy off.
     contentSecurityPolicy: process.env.LIGHTSPEED_PLATFORM_CONTENT_SECURITY_POLICY === undefined
       ? undefined : process.env.LIGHTSPEED_PLATFORM_CONTENT_SECURITY_POLICY.trim() || null,
+    oauthPrivateNetworks: parsePrivateNetworks(process.env.LIGHTSPEED_PLATFORM_OAUTH_PRIVATE_NETWORKS),
     requestTimeoutMs: integerEnv("LIGHTSPEED_PLATFORM_REQUEST_TIMEOUT_MS", 30 * 60_000, 1, 2_147_483_647),
     workspaceUploadLimits: {
       maxBytes: integerEnv(

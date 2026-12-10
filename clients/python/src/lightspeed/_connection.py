@@ -229,7 +229,7 @@ class ImportedConnection:
             platform = discovery.get("platform")
             credential = platform.get("credential") if isinstance(platform, dict) else None
             principal = platform.get("principal") if isinstance(platform, dict) else None
-            if not isinstance(principal, dict) or principal.get("kind") not in ("user", "serviceUser") or not isinstance(principal.get("id"), str):
+            if not isinstance(principal, dict) or principal.get("kind") not in ("user", "serviceUser", "deploymentWorkload") or not isinstance(principal.get("id"), str):
                 raise ValueError("Platform discovery omitted its authenticated principal")
             expected = {"cliSession"} if self.credential_kind == "platformSession" else {"personalKey", "serviceUserKey"}
             if not isinstance(credential, dict) or credential.get("kind") not in expected or not isinstance(credential.get("id"), str):

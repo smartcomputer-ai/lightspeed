@@ -42,7 +42,7 @@ function fixture({ failMutation = false, purgedIds = ["s1", "child"] }: { failMu
   app.route("/universes", gatewayRoutes(ctx));
   app.route("/admin", sessionAdminRoutes(ctx));
   const call = (path: string, method = "POST", body: unknown = {}) => app.request(path, { method,
-    headers: { "content-type": "application/json" }, ...(method === "POST" ? { body: JSON.stringify(body) } : {}),
+    headers: { "content-type": "application/json" }, ...(method === "POST" || method === "PUT" ? { body: JSON.stringify(body) } : {}),
   });
   return { call, audits, operationCalls, operationParams };
 }
@@ -64,6 +64,35 @@ it("applies the session configuration gate to external launches from the web", a
   });
   expect(response.status).toBe(403);
   expect(f.operationCalls).not.toContain("session/start");
+});
+
+it("renames a session through the runtime and clears the name with null", async () => {
+  auth.role = "contributor";
+  const f = fixture();
+  expect((await f.call("/universes/universe/sessions/s1/name", "PUT", { displayName: "  Release review " })).status).toBe(200);
+  expect(f.operationParams[f.operationCalls.indexOf("session/rename")]).toEqual({ sessionId: "s1", displayName: "Release review" });
+  const cleared = fixture();
+  expect((await cleared.call("/universes/universe/sessions/s1/name", "PUT", { displayName: null })).status).toBe(200);
+  expect(cleared.operationParams[cleared.operationCalls.indexOf("session/rename")]).toEqual({ sessionId: "s1" });
+});
+
+it.each([{}, { displayName: "" }, { displayName: "x".repeat(201) }, { displayName: "ok", extra: true }])("refuses a malformed rename (%j)", async (body) => {
+  const f = fixture();
+  expect((await f.call("/universes/universe/sessions/s1/name", "PUT", body)).status).toBe(400);
+  expect(f.operationCalls).not.toContain("session/rename");
+});
+
+it("refuses renames by a viewer", async () => {
+  auth.role = "viewer";
+  const f = fixture();
+  expect((await f.call("/universes/universe/sessions/s1/name", "PUT", { displayName: "Mine" })).status).toBe(403);
+  expect(f.operationCalls).not.toContain("session/rename");
+});
+
+it("makes a session private again through the runtime", async () => {
+  const f = fixture();
+  expect((await f.call("/universes/universe/sessions/s1/unshare", "POST")).status).toBe(200);
+  expect(f.operationParams[f.operationCalls.indexOf("session/unshare")]).toEqual({ sessionId: "s1" });
 });
 
 it.each([false, true])("closes with force=%s without writing an audit record", async (force) => {

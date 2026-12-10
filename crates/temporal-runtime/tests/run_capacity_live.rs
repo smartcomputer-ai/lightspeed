@@ -26,7 +26,7 @@ use temporalio_client::WorkflowTerminateOptions;
 const RUN_BUDGET: Duration = Duration::from_secs(120);
 
 /// A session on the Anthropic route learns its capacity from the provider's model list
-/// when a run is prepared, with nothing declared. A run can then name another model on
+/// when a run is prepared, with nothing declared but the provider and its key. A run can then name another model on
 /// the route, and the next one go back to the session's own.
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires ./dev.sh infra, Postgres, Temporal, and ANTHROPIC_API_KEY (costs real money)"]
@@ -67,6 +67,12 @@ async fn temporal_live_anthropic_run_learns_capacity_and_switches_models() -> an
         async {
             store_pg::create_universe(universes.stores().pool(), universe_id).await?;
             let api = universes.state_for(universe_id).await?.api.clone();
+            support::live::provide_model_through_live_tests_vault(
+                &client,
+                universe_id,
+                "anthropic",
+            )
+            .await?;
             api.start_session(SessionStartParams {
                 engine: None,
                 access: None,
@@ -162,4 +168,78 @@ async fn temporal_live_anthropic_run_learns_capacity_and_switches_models() -> an
         .await
         .map_err(|_| anyhow::anyhow!("Temporal worker did not shut down within 10 seconds"))??;
     client_result
+}
+
+/// OpenAI's model list reports no limits: a run on it learns its input capacity
+/// from the built-in model catalog when it is prepared.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires ./dev.sh infra, Postgres, Temporal, and OPENAI_API_KEY (costs real money)"]
+async fn temporal_live_openai_run_learns_capacity_from_the_catalog() -> anyhow::Result<()> {
+    let _lock = LIVE_TEST_LOCK.lock().await;
+    let _ = dotenvy::dotenv();
+    require_storage_live_env()?;
+    anyhow::ensure!(
+        env::var("OPENAI_API_KEY").is_ok_and(|key| !key.trim().is_empty()),
+        "OPENAI_API_KEY must be set"
+    );
+    let model = support::live::openai_live_model();
+    let catalog = llm_catalog::ModelCatalog::builtin();
+    let expected = catalog
+        .resolve(&model.provider_id, &model.model, None)
+        .input_limit_tokens();
+    anyhow::ensure!(
+        expected.is_some(),
+        "the built-in model catalog must give {} an input limit",
+        model.model
+    );
+
+    support::live::run_with_catalog_runtimes(
+        catalog.clone(),
+        catalog,
+        |api, client, universe_id| async move {
+            support::live::provide_model_through_live_tests_vault(
+                &client,
+                universe_id,
+                &model.provider_id,
+            )
+            .await?;
+            let session_id =
+                SessionId::new(format!("run_capacity_{}", uuid::Uuid::new_v4().simple()));
+            api.start_session(SessionStartParams {
+                engine: None,
+                access: None,
+                metadata: Default::default(),
+                session_id: Some(session_id.as_str().to_owned()),
+                display_name: None,
+                config: Some(
+                    SessionConfig {
+                        model: Some(api_projection::model_to_api(&model)),
+                        ..SessionConfig::default()
+                    }
+                    .into(),
+                ),
+                profile: None,
+                delete_after_close_ms: None,
+                integration: None,
+            })
+            .await?;
+
+            let run = start_text_run(&api, &session_id, "Reply with the word one.").await?;
+            let run =
+                wait_for_terminal_run_with_timeout(&api, &session_id, &run.id, RUN_BUDGET).await?;
+            assert_eq!(run.status, RunStatus::Completed);
+            let recorded = read_session_view(&api, &session_id)
+                .await?
+                .active_context
+                .compaction
+                .expect("an open session reports compaction")
+                .input_limit_tokens;
+            assert_eq!(
+                recorded, expected,
+                "the run should carry the catalog's limit"
+            );
+            Ok(vec![session_id])
+        },
+    )
+    .await
 }

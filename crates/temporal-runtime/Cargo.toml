@@ -37,6 +37,7 @@ http-body-util = "0.1"
 llm-clients = { path = "../llm-clients" }
 llm-runtime = { path = "../llm-runtime" }
 mcp = { path = "../mcp" }
+llm-catalog = { path = "../llm-catalog" }
 object_store = "0.14"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-native-roots", "postgres", "uuid"] }
 profiles = { path = "../profiles" }

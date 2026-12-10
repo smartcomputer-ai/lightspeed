@@ -35,7 +35,7 @@ pub const MAX_INBOX_FROM: usize = 100;
 /// A one-shot `atMs` must lie at least this far in the future.
 pub const MIN_ONE_SHOT_LEAD_MS: i64 = 30_000;
 
-/// Header names that carry credentials and must come from a grant instead.
+/// Header names that carry secrets and must come from a credential instead.
 pub const CREDENTIAL_HEADER_NAMES: [&str; 6] = [
     "authorization",
     "proxy-authorization",
@@ -217,7 +217,7 @@ fn validate_poll_source(source: &PollSource) -> Result<(), BotError> {
                 let lower = name.to_ascii_lowercase();
                 if CREDENTIAL_HEADER_NAMES.contains(&lower.as_str()) {
                     return Err(invalid(format!(
-                        "credential header {name} must use source.auth.grantId"
+                        "credential header {name} must use source.auth.credentialId"
                     )));
                 }
                 if auth.is_some() && lower == leased_header {
@@ -227,7 +227,7 @@ fn validate_poll_source(source: &PollSource) -> Result<(), BotError> {
                 }
             }
             if let Some(auth) = auth {
-                nonempty("source.auth.grantId", &auth.grant_id, 300)?;
+                nonempty("source.auth.credentialId", &auth.credential_id, 300)?;
                 if let Some(header) = &auth.header {
                     validate_header_name("source.auth.header", header)?;
                 }
@@ -315,13 +315,13 @@ pub fn validate_trigger_document(
         }
         BotTriggerSpec::Webhook { verification, .. } => {
             if let WebhookVerification::HmacSha256 {
-                grant_id,
+                credential_id,
                 header,
                 prefix,
                 audience,
             } = verification
             {
-                nonempty("verification.grantId", grant_id, 300)?;
+                nonempty("verification.credentialId", credential_id, 300)?;
                 validate_header_name("verification.header", header)?;
                 if let Some(prefix) = prefix
                     && prefix.len() > 20
@@ -453,7 +453,7 @@ mod tests {
             enabled: true,
         };
         let error = validate_trigger_document(&document, 0).unwrap_err();
-        assert!(error.to_string().contains("grantId"), "{error}");
+        assert!(error.to_string().contains("credentialId"), "{error}");
     }
 
     #[test]

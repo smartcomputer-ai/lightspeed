@@ -1,362 +1,445 @@
-use std::{collections::HashMap, env, sync::Arc};
+//! A token set obtained outside the runtime, handed over through
+//! `credentials/create` and bound to an OAuth-protected MCP server: the
+//! runtime uses it, refreshes it bound to the server's resource, persists the
+//! rotated refresh token, and marks it for reconnection when the
+//! authorization server rejects the grant.
 
+use std::{collections::HashMap, sync::Arc, time::Duration};
+
+use api::{
+    AgentApiService as _, McpServerCredential, McpServerDeleteParams, McpServerInput,
+    McpServerPutParams, McpServerStatus, McpServerToolsDiscoverParams,
+    McpServerToolsDiscoverResponse, McpToolDiscoveryFailureCode, RemoteMcpApprovalPolicy,
+    RemoteMcpExecution, RemoteMcpExposure, VaultApiService as _,
+};
 use axum::{
     Form, Json, Router,
     extract::State,
     http::{HeaderMap, HeaderValue, StatusCode, header::WWW_AUTHENTICATE},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::post,
 };
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use credentials::{
-    CredentialBrokerError, CredentialCallback, CredentialFlowStatus, CredentialGrantExposure,
-    CredentialGrantStatus, CredentialGrantStore, CredentialRegistryError, CredentialTokenBroker,
-    HttpOAuthMetadataClient, HttpOAuthTokenClient, McpOAuthDriver, McpOAuthTarget,
-    OAuthFlowService, OAuthRefreshRuntime, PrivateNetworkList, RegistryTokenBroker, SecretStore,
-    StartCredentialFlow, TokenAudience, parse_mcp_oauth_challenge,
+    CredentialStatus, CredentialStore as _, HttpOAuthMetadataClient, HttpOAuthTokenClient,
+    PrivateNetworkList, SecretStore as _,
 };
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use sqlx::postgres::PgPoolOptions;
-use store_pg::{PgStore, PgStoreConfig, SecretsMasterKey};
+use temporal_runtime::{
+    DeploymentStores,
+    gateway::{
+        GatewayAgentApi,
+        request_context::{RequestContext, with_request_context},
+    },
+};
+use temporal_workflow::{TemporalConnectionConfig, connect_temporal};
 use tokio::sync::Mutex;
-use url::Url;
 use uuid::Uuid;
 
+/// The client id the authorization server issued to the Platform.
+const CLIENT_ID: &str = "lightspeed-live-client";
+
+/// An authorization server's token endpoint and the MCP server it protects.
+/// Every refresh rotates the refresh token and issues a short-lived access
+/// token, so each use inside the refresh margin refreshes again.
 #[derive(Default)]
 struct OAuthMcpFixtureState {
-    issuer: String,
     resource: String,
-    registration_documents: Vec<Value>,
-    token_forms: Vec<HashMap<String, String>>,
-    refresh_count: usize,
+    /// Refresh grants answered so far; the latest tokens carry this number.
+    issued: usize,
     reject_refresh: bool,
-    require_additional_scope: bool,
+    refresh_forms: Vec<HashMap<String, String>>,
     mcp_authorizations: Vec<String>,
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "requires ./dev.sh infra or compatible Postgres env"]
-async fn mcp_oauth_live_round_trip_restart_refresh_scope_and_reauth() -> anyhow::Result<()> {
+#[ignore = "requires ./dev.sh infra and LIGHTSPEED_MCP_PRIVATE_NETWORKS allowing loopback"]
+async fn mcp_oauth_live_token_set_is_used_refreshed_and_marked_for_reauth() -> anyhow::Result<()> {
     let _ = dotenvy::dotenv();
-    let store = live_store().await?;
+    let client = connect_temporal(&TemporalConnectionConfig::from_env()?).await?;
+    let universe_id = Uuid::new_v4();
+    let store = DeploymentStores::from_env().await?.store_for(universe_id);
+    store.ensure_universe().await?;
     let (fixture, endpoint, fixture_task) = start_oauth_mcp_fixture().await?;
-    let redirect_uri = "http://127.0.0.1:18999/ingress/credentials/callback";
+    let token_endpoint = endpoint.replace("/mcp", "/token");
 
     // The fixture is a loopback HTTP server, reachable only because the
-    // private-network list names it; the suite sets the list itself so it does
-    // not depend on the caller's environment.
-    let oauth_http = Arc::new(HttpOAuthMetadataClient::with_private_networks(
-        PrivateNetworkList::parse("localhost,127.0.0.1,::1")?,
-    ));
-    let driver = McpOAuthDriver::new(store.clone(), store.clone(), oauth_http.clone());
-    let client = driver
-        .ensure_client(
-            &McpOAuthTarget {
-                server_id: "oauth-live".to_owned(),
-                server_url: endpoint.clone(),
-                scopes_default: vec!["tools.read".to_owned(), "offline_access".to_owned()],
-                protected_resource_metadata_url: None,
-                authorization_server_hint: None,
-            },
-            redirect_uri,
-            None,
-        )
-        .await?;
-    let issuer = fixture.lock().await.issuer.clone();
-    assert_eq!(
-        client.authorization_server_issuer.as_deref(),
-        Some(issuer.as_str())
-    );
-    assert!(client.authorization_response_iss_parameter_supported);
-    assert_eq!(
-        client.authorization_server_scopes_supported,
-        ["tools.read", "tools.write", "offline_access"]
-    );
-    assert_eq!(client.remote_client_id, "lightspeed-live-client");
-    assert!(client.client_secret.is_none());
+    // private-network list names it; the suite sets the list for the refresh
+    // client itself so it does not depend on the caller's environment.
+    let token_client = Arc::new(HttpOAuthTokenClient::new_with_mcp_http(Arc::new(
+        HttpOAuthMetadataClient::with_private_networks(PrivateNetworkList::parse(
+            "localhost,127.0.0.1,::1",
+        )?),
+    ))?);
+    let api = GatewayAgentApi::builder(client, store.clone())
+        .with_oauth_token_client(token_client)
+        .build();
+    let suffix = Uuid::new_v4().simple().to_string();
+    let credential_id = format!("cred_oauth_{suffix}");
+    let server_id = format!("oauth_{suffix}");
 
-    let registration_documents = fixture.lock().await.registration_documents.clone();
-    assert_eq!(registration_documents.len(), 1);
-    assert_eq!(registration_documents[0]["application_type"], "web");
-    assert_eq!(
-        registration_documents[0]["token_endpoint_auth_method"],
-        "none"
-    );
+    let outcome = with_request_context(
+        RequestContext::local(api::AccessScope::Universe { universe_id }),
+        async {
+            // The token set as the Platform hands it over after a sign-in:
+            // an access token inside the refresh margin, so its first use
+            // refreshes.
+            let now_ms = i64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_millis(),
+            )?;
+            let created = api
+                .create_credential(serde_json::from_value(json!({
+                    "vault": universe_id.to_string(),
+                    "credentialId": credential_id,
+                    "providerId": format!("mcp:{server_id}"),
+                    "secret": "access-0",
+                    "scopes": ["tools.read"],
+                    "audience": endpoint,
+                    "expiresAtMs": now_ms + 30_000,
+                    "displayName": "OAuth live",
+                    "oauth": {
+                        "kind": "mcp",
+                        "refreshToken": "refresh-0",
+                        "tokenEndpoint": token_endpoint,
+                        "authorizationEndpoint": endpoint.replace("/mcp", "/authorize"),
+                        "clientId": CLIENT_ID,
+                        "scopesSupported": ["tools.read", "offline_access"]
+                    }
+                }))?)
+                .await?
+                .credential;
+            anyhow::ensure!(
+                created.provider_kind == api::CredentialProviderKind::McpOAuth
+                    && created.has_secret
+                    && created.has_refresh_token
+                    && created.status == api::CredentialStatus::Active,
+                "unexpected token-set credential: {created:?}"
+            );
 
-    let token_client = Arc::new(HttpOAuthTokenClient::new_with_mcp_http(oauth_http)?);
-
-    // An issuer failure is terminal and consumes the one-time callback state.
-    let wrong_issuer_service = flow_service(store.clone(), token_client.clone(), 1_000);
-    let wrong_issuer = wrong_issuer_service
-        .start_flow(start_request(&client.client_id, redirect_uri))
-        .await?;
-    let wrong_state = authorization_parameter(&wrong_issuer.authorize_url, "state")?;
-    assert_authorization_request(&wrong_issuer.authorize_url, &endpoint)?;
-    let failed = wrong_issuer_service
-        .complete_callback(CredentialCallback {
-            state: wrong_state.clone(),
-            code: Some(credentials::SecretValue::new("valid-code")),
-            issuer: Some("http://wrong-issuer.invalid".to_owned()),
-            error: None,
-            error_description: None,
-        })
-        .await?;
-    assert_eq!(failed.status(1_001), CredentialFlowStatus::Failed);
-    assert!(
-        failed
-            .error
-            .as_deref()
-            .is_some_and(|error| error.contains("issuer"))
-    );
-    assert!(matches!(
-        wrong_issuer_service
-            .complete_callback(CredentialCallback {
-                state: wrong_state,
-                code: Some(credentials::SecretValue::new("valid-code")),
-                issuer: Some(issuer.clone()),
-                error: None,
-                error_description: None,
+            api.put_mcp_server(McpServerPutParams {
+                server: McpServerInput {
+                    server_id: server_id.clone(),
+                    display_name: Some("OAuth live".to_owned()),
+                    server_url: endpoint.clone(),
+                    default_server_label: "oauth_live".to_owned(),
+                    description: None,
+                    allowed_tools: None,
+                    execution: RemoteMcpExecution::Runtime,
+                    exposure: RemoteMcpExposure::Inject,
+                    approval: RemoteMcpApprovalPolicy::Never,
+                    defer_loading: None,
+                    allow_private_network: true,
+                    auth_policy: api::McpServerAuthPolicy::RequiredOAuth {
+                        resource: endpoint.clone(),
+                        scopes_default: vec!["tools.read".to_owned()],
+                        protected_resource_metadata_url: None,
+                        authorization_server: None,
+                    },
+                    credential: Some(McpServerCredential::Credential {
+                        credential_id: credential_id.clone(),
+                        vault: None,
+                    }),
+                    headers: Default::default(),
+                    status: McpServerStatus::Active,
+                },
+                expected_revision: None,
             })
-            .await,
-        Err(CredentialRegistryError::FlowAlreadyConsumed { .. })
-    ));
+            .await?;
 
-    // Start on one service instance, then reconstruct and finish on another.
-    let starter = flow_service(store.clone(), token_client.clone(), 2_000);
-    let started = starter
-        .start_flow(start_request(&client.client_id, redirect_uri))
-        .await?;
-    let state = authorization_parameter(&started.authorize_url, "state")?;
-    let challenge = authorization_parameter(&started.authorize_url, "code_challenge")?;
-    assert_eq!(
-        authorization_parameter(&started.authorize_url, "resource")?,
-        endpoint
-    );
-    drop(starter);
+            // The first use refreshes: the MCP server only accepts a
+            // refreshed token, and the refresh is bound to its resource.
+            let tools = discover(&api, &server_id).await?;
+            anyhow::ensure!(tools == ["lookup"], "unexpected tools: {tools:?}");
+            {
+                let fixture = fixture.lock().await;
+                anyhow::ensure!(fixture.issued == 1, "one refresh: {}", fixture.issued);
+                let form = &fixture.refresh_forms[0];
+                anyhow::ensure!(
+                    form.get("grant_type").map(String::as_str) == Some("refresh_token")
+                        && form.get("refresh_token").map(String::as_str) == Some("refresh-0")
+                        && form.get("resource") == Some(&endpoint)
+                        && form.get("client_id").map(String::as_str) == Some(CLIENT_ID),
+                    "unexpected refresh request: {form:?}"
+                );
+                anyhow::ensure!(
+                    fixture.mcp_authorizations.last().map(String::as_str)
+                        == Some("Bearer access-1"),
+                    "the MCP server saw {:?}",
+                    fixture.mcp_authorizations
+                );
+            }
+            let stored = store
+                .read_credential(&credentials::CredentialId::new(&credential_id))
+                .await?;
+            let refresh_secret = stored
+                .refresh_token_secret
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("the refresh token is kept"))?;
+            anyhow::ensure!(
+                store.read_secret(&refresh_secret).await?.1.expose() == "refresh-1",
+                "the rotated refresh token is persisted"
+            );
 
-    let finisher = flow_service(store.clone(), token_client.clone(), 2_100);
-    let completed = finisher
-        .complete_callback(CredentialCallback {
-            state: state.clone(),
-            code: Some(credentials::SecretValue::new("valid-code")),
-            issuer: Some(issuer.clone()),
-            error: None,
-            error_description: None,
-        })
-        .await?;
-    assert_eq!(
-        completed.status(2_100),
-        CredentialFlowStatus::Completed,
-        "callback failed: {:?}",
-        completed.error
-    );
-    let grant_id = completed.grant_id.clone().expect("completed grant id");
+            // The next use refreshes with the rotated token. Discovery of one
+            // server is rate-limited to one attempt every two seconds.
+            tokio::time::sleep(Duration::from_millis(2_100)).await;
+            discover(&api, &server_id).await?;
+            {
+                let fixture = fixture.lock().await;
+                anyhow::ensure!(fixture.issued == 2, "two refreshes: {}", fixture.issued);
+                anyhow::ensure!(
+                    fixture.refresh_forms[1]
+                        .get("refresh_token")
+                        .map(String::as_str)
+                        == Some("refresh-1"),
+                    "the second refresh sends the rotated token: {:?}",
+                    fixture.refresh_forms[1]
+                );
+            }
 
-    let code_form = fixture
-        .lock()
-        .await
-        .token_forms
-        .first()
-        .cloned()
-        .expect("authorization-code token request");
-    assert_eq!(code_form.get("resource"), Some(&endpoint));
-    assert_eq!(
-        code_form.get("client_id").map(String::as_str),
-        Some("lightspeed-live-client")
-    );
-    let verifier = code_form.get("code_verifier").expect("PKCE verifier");
-    assert_eq!(
-        URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())),
-        challenge
-    );
-
-    assert!(matches!(
-        finisher
-            .complete_callback(CredentialCallback {
-                state,
-                code: Some(credentials::SecretValue::new("valid-code")),
-                issuer: Some(issuer.clone()),
-                error: None,
-                error_description: None,
-            })
-            .await,
-        Err(CredentialRegistryError::FlowAlreadyConsumed { .. })
-    ));
-
-    let grant = store.read_grant(&grant_id).await?;
-    assert_eq!(grant.audience.as_deref(), Some(endpoint.as_str()));
-    assert_eq!(grant.status, CredentialGrantStatus::Active);
-    let initial_refresh_secret = grant.refresh_token_secret.clone().expect("refresh token");
-
-    assert!(matches!(
-        broker(store.clone(), token_client.clone(), 5_000)
-            .bearer_token(
-                &grant_id,
-                &TokenAudience::McpResource(format!("{issuer}/other"))
-            )
-            .await,
-        Err(CredentialBrokerError::AudienceMismatch { .. })
-    ));
-
-    // Two concurrent readers share the database advisory lock and perform one
-    // refresh; the returned refresh token rotates atomically.
-    let active_broker = broker(store.clone(), token_client.clone(), 5_000);
-    let left_audience = TokenAudience::McpResource(endpoint.clone());
-    let right_audience = TokenAudience::McpResource(endpoint.clone());
-    let (left, right) = tokio::join!(
-        active_broker.bearer_token(&grant_id, &left_audience),
-        active_broker.bearer_token(&grant_id, &right_audience),
-    );
-    assert_eq!(left?.expose(), "access-2");
-    assert_eq!(right?.expose(), "access-2");
-    assert_eq!(fixture.lock().await.refresh_count, 1);
-
-    let refreshed = store.read_grant(&grant_id).await?;
-    let rotated_refresh_secret = refreshed
-        .refresh_token_secret
-        .expect("rotated refresh token");
-    assert_ne!(rotated_refresh_secret, initial_refresh_secret);
-    assert_eq!(
-        store.read_secret(&rotated_refresh_secret).await?.1.expose(),
-        "refresh-2"
-    );
-
-    let tools = discover_tools(&endpoint, "access-2").await?;
-    assert_eq!(tools, ["lookup"]);
-    assert_eq!(
-        fixture
-            .lock()
-            .await
-            .mcp_authorizations
-            .last()
-            .map(String::as_str),
-        Some("Bearer access-2")
-    );
-
-    fixture.lock().await.require_additional_scope = true;
-    let challenged = reqwest::Client::new()
-        .post(&endpoint)
-        .bearer_auth("access-2")
-        .json(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}))
-        .send()
-        .await?;
-    assert_eq!(challenged.status(), StatusCode::UNAUTHORIZED);
-    let challenge = challenged
-        .headers()
-        .get(WWW_AUTHENTICATE)
-        .and_then(|value| value.to_str().ok())
-        .expect("OAuth challenge");
-    let parsed = parse_mcp_oauth_challenge(challenge, &endpoint)?;
-    assert!(parsed.insufficient_scope);
-    assert_eq!(parsed.required_scopes, ["tools.read", "tools.write"]);
-
-    fixture.lock().await.reject_refresh = true;
-    let rejected = broker(store.clone(), token_client, 10_000)
-        .bearer_token(&grant_id, &TokenAudience::McpResource(endpoint.clone()))
-        .await;
-    assert!(matches!(
-        rejected,
-        Err(CredentialBrokerError::GrantNotActive {
-            status: CredentialGrantStatus::NeedsReauth,
-            ..
-        })
-    ));
-    assert_eq!(
-        store.read_grant(&grant_id).await?.status,
-        CredentialGrantStatus::NeedsReauth
-    );
-
-    fixture_task.abort();
-    Ok(())
-}
-
-fn start_request(
-    client_id: &credentials::OAuthClientId,
-    redirect_uri: &str,
-) -> StartCredentialFlow {
-    StartCredentialFlow {
-        client_id: client_id.clone(),
-        redirect_uri: redirect_uri.to_owned(),
-        scopes: None,
-        audience: None,
-        grant_exposure: CredentialGrantExposure::Brokered,
-        created_by: api::Attribution::Local,
-    }
-}
-
-fn flow_service(
-    store: Arc<PgStore>,
-    token_client: Arc<HttpOAuthTokenClient>,
-    now_ms: i64,
-) -> OAuthFlowService {
-    OAuthFlowService::new(
-        store.clone(),
-        store.clone(),
-        store.clone(),
-        store,
-        token_client,
+            // A rejected grant marks the credential for reconnection, and
+            // nothing reaches the MCP server.
+            fixture.lock().await.reject_refresh = true;
+            let calls_before = fixture.lock().await.mcp_authorizations.len();
+            tokio::time::sleep(Duration::from_millis(2_100)).await;
+            let rejected = api
+                .discover_mcp_server_tools(McpServerToolsDiscoverParams {
+                    server_id: server_id.clone(),
+                })
+                .await?;
+            anyhow::ensure!(
+                matches!(
+                    rejected,
+                    McpServerToolsDiscoverResponse::Failure {
+                        code: McpToolDiscoveryFailureCode::CredentialNeedsReauth,
+                        ..
+                    }
+                ),
+                "discovery after a rejected grant: {rejected:?}"
+            );
+            anyhow::ensure!(
+                fixture.lock().await.mcp_authorizations.len() == calls_before,
+                "nothing is sent with a rejected grant"
+            );
+            let read = api
+                .read_credential(api::CredentialReadParams {
+                    vault: universe_id.to_string(),
+                    credential_id: credential_id.clone(),
+                })
+                .await?
+                .credential;
+            anyhow::ensure!(
+                read.status == api::CredentialStatus::NeedsReauth,
+                "unexpected status: {:?}",
+                read.status
+            );
+            anyhow::ensure!(
+                store
+                    .read_credential(&credentials::CredentialId::new(&credential_id))
+                    .await?
+                    .status
+                    == CredentialStatus::NeedsReauth
+            );
+            Ok(())
+        },
     )
-    .with_now_fn(Arc::new(move || now_ms))
-}
+    .await;
 
-fn broker(
-    store: Arc<PgStore>,
-    token_client: Arc<HttpOAuthTokenClient>,
-    now_ms: i64,
-) -> RegistryTokenBroker {
-    RegistryTokenBroker::new(store.clone(), store.clone(), store.clone())
-        .with_oauth_refresh(OAuthRefreshRuntime::new(store, token_client).with_expiry_margin_ms(0))
-        .with_now_fn(Arc::new(move || now_ms))
-}
-
-fn authorization_parameter(authorize_url: &str, name: &str) -> anyhow::Result<String> {
-    Url::parse(authorize_url)?
-        .query_pairs()
-        .find_map(|(key, value)| (key == name).then(|| value.into_owned()))
-        .ok_or_else(|| anyhow::anyhow!("authorization URL is missing {name}"))
-}
-
-fn assert_authorization_request(authorize_url: &str, resource: &str) -> anyhow::Result<()> {
-    assert_eq!(
-        authorization_parameter(authorize_url, "resource")?,
-        resource
+    // Deleting the server revokes its sign-in and drops the renewal settings.
+    let removed = with_request_context(
+        RequestContext::local(api::AccessScope::Universe { universe_id }),
+        api.delete_mcp_server(McpServerDeleteParams {
+            server_id: server_id.clone(),
+        }),
+    )
+    .await;
+    fixture_task.abort();
+    outcome?;
+    removed?;
+    anyhow::ensure!(
+        store
+            .read_credential(&credentials::CredentialId::new(&credential_id))
+            .await?
+            .status
+            == CredentialStatus::Revoked,
+        "a deleted server's sign-in is revoked"
     );
-    assert_eq!(
-        authorization_parameter(authorize_url, "code_challenge_method")?,
-        "S256"
-    );
-    let scopes = authorization_parameter(authorize_url, "scope")?;
-    assert!(scopes.split_whitespace().any(|scope| scope == "tools.read"));
-    assert!(
-        scopes
-            .split_whitespace()
-            .any(|scope| scope == "offline_access")
+    anyhow::ensure!(
+        credentials::OAuthClientStore::read_oauth_client(
+            store.as_ref(),
+            &credentials::OAuthClientId::new(&credential_id),
+        )
+        .await
+        .is_err(),
+        "a deleted server's renewal settings are gone"
     );
     Ok(())
 }
 
-async fn live_store() -> anyhow::Result<Arc<PgStore>> {
-    let database_url = env::var("LIGHTSPEED_TEST_POSTGRES_URL")
-        .map_err(|_| anyhow::anyhow!("LIGHTSPEED_TEST_POSTGRES_URL must be set; run ./dev.sh infra and source scripts/dev/env.sh"))?;
-    let pool = PgPoolOptions::new()
-        .max_connections(8)
-        .connect(&database_url)
-        .await?;
-    PgStore::migrate(&pool).await?;
-    let store = Arc::new(PgStore::new(
-        pool,
-        PgStoreConfig::new(Uuid::new_v4()).with_secrets_master_key(random_master_key()),
-    ));
+/// Sign-ins made before token sets carried their own renewal settings may
+/// share one client row across servers. Deleting one of those servers revokes
+/// its credential but keeps the shared row and its secret, so the other
+/// credential can still refresh.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires ./dev.sh infra"]
+async fn mcp_oauth_live_server_delete_keeps_shared_renewal_settings() -> anyhow::Result<()> {
+    let _ = dotenvy::dotenv();
+    let client = connect_temporal(&TemporalConnectionConfig::from_env()?).await?;
+    let universe_id = Uuid::new_v4();
+    let store = DeploymentStores::from_env().await?.store_for(universe_id);
     store.ensure_universe().await?;
-    Ok(store)
+    let api = GatewayAgentApi::builder(client, store.clone()).build();
+    let suffix = Uuid::new_v4().simple().to_string();
+    let shared_client = credentials::OAuthClientId::new(format!("crm_{suffix}"));
+    let client_secret = credentials::SecretId::new(format!("authsec_client_{suffix}"));
+    let resource = "https://crm.example.com/mcp";
+
+    store
+        .put_secret(credentials::PutSecretRecord {
+            secret_id: client_secret.clone(),
+            secret_kind: credentials::SECRET_KIND_OAUTH_CLIENT_SECRET.into(),
+            value: credentials::SecretValue::new("client-secret"),
+            created_at_ms: 1,
+        })
+        .await?;
+    credentials::OAuthClientStore::create_oauth_client(
+        store.as_ref(),
+        credentials::CreateOAuthClientRecord {
+            client_id: shared_client.clone(),
+            provider_id: "crm".into(),
+            provider_kind: credentials::CredentialProviderKind::McpOAuth,
+            display_name: None,
+            authorization_endpoint: "https://as.example.com/authorize".into(),
+            token_endpoint: "https://as.example.com/token".into(),
+            remote_client_id: "lightspeed".into(),
+            client_secret: Some(client_secret.clone()),
+            token_endpoint_auth_method: credentials::TokenEndpointAuthMethod::ClientSecretBasic,
+            scopes_default: Vec::new(),
+            audience: Some(resource.into()),
+            authorization_server_issuer: None,
+            authorization_response_iss_parameter_supported: false,
+            authorization_server_scopes_supported: Vec::new(),
+            created_at_ms: 1,
+        },
+    )
+    .await?;
+
+    let servers = [format!("crm_a_{suffix}"), format!("crm_b_{suffix}")];
+    let outcome = with_request_context(
+        RequestContext::local(api::AccessScope::Universe { universe_id }),
+        async {
+            for server_id in &servers {
+                let credential_id = format!("cred_{server_id}");
+                let access_secret = credentials::SecretId::new(format!("authsec_{server_id}"));
+                store
+                    .put_secret(credentials::PutSecretRecord {
+                        secret_id: access_secret.clone(),
+                        secret_kind: credentials::SECRET_KIND_OAUTH_ACCESS_TOKEN.into(),
+                        value: credentials::SecretValue::new("access"),
+                        created_at_ms: 1,
+                    })
+                    .await?;
+                store
+                    .create_credential(credentials::CreateCredentialRecord {
+                        credential_id: credentials::CredentialId::new(&credential_id),
+                        provider_id: format!("mcp:{server_id}"),
+                        provider_kind: credentials::CredentialProviderKind::McpOAuth,
+                        exposure: credentials::CredentialExposure::Brokered,
+                        created_by: api::Attribution::Local,
+                        display_name: None,
+                        subject_hint: None,
+                        scopes: Vec::new(),
+                        audience: Some(resource.into()),
+                        access_token_secret: Some(access_secret),
+                        refresh_token_secret: None,
+                        oauth_client: Some(shared_client.clone()),
+                        expires_at_ms: None,
+                        status: CredentialStatus::Active,
+                        metadata: json!({}),
+                        created_at_ms: 1,
+                    })
+                    .await?;
+                api.put_mcp_server(McpServerPutParams {
+                    server: McpServerInput {
+                        server_id: server_id.clone(),
+                        display_name: None,
+                        server_url: resource.to_owned(),
+                        default_server_label: "crm".to_owned(),
+                        description: None,
+                        allowed_tools: None,
+                        execution: RemoteMcpExecution::Runtime,
+                        exposure: RemoteMcpExposure::Inject,
+                        approval: RemoteMcpApprovalPolicy::Never,
+                        defer_loading: None,
+                        allow_private_network: false,
+                        auth_policy: api::McpServerAuthPolicy::RequiredOAuth {
+                            resource: resource.to_owned(),
+                            scopes_default: Vec::new(),
+                            protected_resource_metadata_url: None,
+                            authorization_server: None,
+                        },
+                        credential: Some(McpServerCredential::Credential {
+                            credential_id,
+                            vault: None,
+                        }),
+                        headers: Default::default(),
+                        status: McpServerStatus::Active,
+                    },
+                    expected_revision: None,
+                })
+                .await?;
+            }
+            api.delete_mcp_server(McpServerDeleteParams {
+                server_id: servers[0].clone(),
+            })
+            .await?;
+            anyhow::Ok(())
+        },
+    )
+    .await;
+    outcome?;
+
+    let credential_status = |server_id: &str| {
+        let store = store.clone();
+        let credential_id = credentials::CredentialId::new(format!("cred_{server_id}"));
+        async move { anyhow::Ok(store.read_credential(&credential_id).await?.status) }
+    };
+    anyhow::ensure!(
+        credential_status(&servers[0]).await? == CredentialStatus::Revoked,
+        "the deleted server's sign-in is revoked"
+    );
+    anyhow::ensure!(
+        credential_status(&servers[1]).await? == CredentialStatus::Active,
+        "the other server's sign-in stays active"
+    );
+    let kept =
+        credentials::OAuthClientStore::read_oauth_client(store.as_ref(), &shared_client).await?;
+    anyhow::ensure!(
+        kept.client_secret.as_ref() == Some(&client_secret),
+        "the shared renewal settings stay"
+    );
+    anyhow::ensure!(
+        store.read_secret(&client_secret).await?.1.expose() == "client-secret",
+        "the shared client secret stays"
+    );
+    Ok(())
 }
 
-fn random_master_key() -> SecretsMasterKey {
-    let mut bytes = [0u8; 32];
-    rand::TryRng::try_fill_bytes(&mut rand::rngs::SysRng, &mut bytes)
-        .expect("OS random source unavailable");
-    SecretsMasterKey::from_bytes(bytes)
+async fn discover(api: &GatewayAgentApi, server_id: &str) -> anyhow::Result<Vec<String>> {
+    match api
+        .discover_mcp_server_tools(McpServerToolsDiscoverParams {
+            server_id: server_id.to_owned(),
+        })
+        .await?
+    {
+        McpServerToolsDiscoverResponse::Success { tools } => {
+            Ok(tools.into_iter().map(|tool| tool.name).collect())
+        }
+        McpServerToolsDiscoverResponse::Failure { code, message, .. } => {
+            anyhow::bail!("MCP discovery failed with {code:?}: {message}")
+        }
+    }
 }
 
 async fn start_oauth_mcp_fixture() -> anyhow::Result<(
@@ -365,24 +448,12 @@ async fn start_oauth_mcp_fixture() -> anyhow::Result<(
     tokio::task::JoinHandle<()>,
 )> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let address = listener.local_addr()?;
-    let issuer = format!("http://{address}");
-    let resource = format!("{issuer}/mcp");
+    let resource = format!("http://{}/mcp", listener.local_addr()?);
     let state = Arc::new(Mutex::new(OAuthMcpFixtureState {
-        issuer,
         resource: resource.clone(),
         ..OAuthMcpFixtureState::default()
     }));
     let app = Router::new()
-        .route(
-            "/.well-known/oauth-protected-resource/mcp",
-            get(protected_resource_metadata),
-        )
-        .route(
-            "/.well-known/oauth-authorization-server",
-            get(authorization_server_metadata),
-        )
-        .route("/register", post(register_client))
         .route("/token", post(token_endpoint))
         .route("/mcp", post(mcp_endpoint).delete(mcp_shutdown))
         .with_state(state.clone());
@@ -394,106 +465,38 @@ async fn start_oauth_mcp_fixture() -> anyhow::Result<(
     Ok((state, resource, task))
 }
 
-async fn protected_resource_metadata(
-    State(state): State<Arc<Mutex<OAuthMcpFixtureState>>>,
-) -> Json<Value> {
-    let state = state.lock().await;
-    Json(json!({
-        "resource": state.resource,
-        "authorization_servers": [state.issuer],
-        "scopes_supported": ["tools.read", "tools.write"]
-    }))
-}
-
-async fn authorization_server_metadata(
-    State(state): State<Arc<Mutex<OAuthMcpFixtureState>>>,
-) -> Json<Value> {
-    let state = state.lock().await;
-    Json(json!({
-        "issuer": state.issuer,
-        "authorization_endpoint": format!("{}/authorize", state.issuer),
-        "token_endpoint": format!("{}/token", state.issuer),
-        "registration_endpoint": format!("{}/register", state.issuer),
-        "response_types_supported": ["code"],
-        "grant_types_supported": ["authorization_code", "refresh_token"],
-        "code_challenge_methods_supported": ["S256"],
-        "token_endpoint_auth_methods_supported": ["none"],
-        "authorization_response_iss_parameter_supported": true,
-        "scopes_supported": ["tools.read", "tools.write", "offline_access"]
-    }))
-}
-
-async fn register_client(
-    State(state): State<Arc<Mutex<OAuthMcpFixtureState>>>,
-    Json(document): Json<Value>,
-) -> impl IntoResponse {
-    let redirect_uris = document["redirect_uris"].clone();
-    state.lock().await.registration_documents.push(document);
-    (
-        StatusCode::CREATED,
-        Json(json!({
-            "client_id": "lightspeed-live-client",
-            "token_endpoint_auth_method": "none",
-            "redirect_uris": redirect_uris
-        })),
-    )
-}
-
 async fn token_endpoint(
     State(state): State<Arc<Mutex<OAuthMcpFixtureState>>>,
     Form(form): Form<HashMap<String, String>>,
 ) -> Response {
     let mut state = state.lock().await;
-    state.token_forms.push(form.clone());
+    state.refresh_forms.push(form.clone());
     if form.get("resource") != Some(&state.resource)
-        || form.get("client_id").map(String::as_str) != Some("lightspeed-live-client")
+        || form.get("client_id").map(String::as_str) != Some(CLIENT_ID)
     {
-        return oauth_error(StatusCode::BAD_REQUEST, "invalid_target");
+        return oauth_error("invalid_target");
     }
-    match form.get("grant_type").map(String::as_str) {
-        Some("authorization_code") => {
-            if form.get("code").map(String::as_str) != Some("valid-code")
-                || form.get("code_verifier").is_none_or(String::is_empty)
-            {
-                return oauth_error(StatusCode::BAD_REQUEST, "invalid_grant");
-            }
-            Json(json!({
-                "access_token": "access-1",
-                "token_type": "Bearer",
-                "expires_in": 1,
-                "refresh_token": "refresh-1",
-                "scope": "tools.read offline_access"
-            }))
-            .into_response()
-        }
-        Some("refresh_token") => {
-            state.refresh_count += 1;
-            if state.reject_refresh {
-                return oauth_error(StatusCode::BAD_REQUEST, "invalid_grant");
-            }
-            let expected = if state.refresh_count == 1 {
-                "refresh-1"
-            } else {
-                "refresh-2"
-            };
-            if form.get("refresh_token").map(String::as_str) != Some(expected) {
-                return oauth_error(StatusCode::BAD_REQUEST, "invalid_grant");
-            }
-            Json(json!({
-                "access_token": "access-2",
-                "token_type": "Bearer",
-                "expires_in": 1,
-                "refresh_token": "refresh-2",
-                "scope": "tools.read offline_access"
-            }))
-            .into_response()
-        }
-        _ => oauth_error(StatusCode::BAD_REQUEST, "unsupported_grant_type"),
+    if form.get("grant_type").map(String::as_str) != Some("refresh_token") {
+        return oauth_error("unsupported_grant_type");
     }
+    let current = format!("refresh-{}", state.issued);
+    if state.reject_refresh || form.get("refresh_token") != Some(&current) {
+        return oauth_error("invalid_grant");
+    }
+    state.issued += 1;
+    Json(json!({
+        "access_token": format!("access-{}", state.issued),
+        "token_type": "Bearer",
+        // Inside the refresh margin: the next use refreshes again.
+        "expires_in": 30,
+        "refresh_token": format!("refresh-{}", state.issued),
+        "scope": "tools.read"
+    }))
+    .into_response()
 }
 
-fn oauth_error(status: StatusCode, error: &str) -> Response {
-    (status, Json(json!({"error": error}))).into_response()
+fn oauth_error(error: &str) -> Response {
+    (StatusCode::BAD_REQUEST, Json(json!({"error": error}))).into_response()
 }
 
 async fn mcp_endpoint(
@@ -502,28 +505,14 @@ async fn mcp_endpoint(
     Json(request): Json<Value>,
 ) -> Response {
     let mut state = state.lock().await;
-    state.mcp_authorizations.push(
-        headers
-            .get("authorization")
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default()
-            .to_owned(),
-    );
-    if state.require_additional_scope {
-        let mut response = StatusCode::UNAUTHORIZED.into_response();
-        response.headers_mut().insert(
-            WWW_AUTHENTICATE,
-            HeaderValue::from_static(
-                "Bearer error=\"insufficient_scope\", scope=\"tools.read tools.write\"",
-            ),
-        );
-        return response;
-    }
-    if headers
+    let authorization = headers
         .get("authorization")
         .and_then(|value| value.to_str().ok())
-        != Some("Bearer access-2")
-    {
+        .unwrap_or_default()
+        .to_owned();
+    state.mcp_authorizations.push(authorization.clone());
+    // Only the latest refreshed token is accepted, never the handed-over one.
+    if state.issued == 0 || authorization != format!("Bearer access-{}", state.issued) {
         let mut response = StatusCode::UNAUTHORIZED.into_response();
         response.headers_mut().insert(
             WWW_AUTHENTICATE,
@@ -562,41 +551,4 @@ async fn mcp_endpoint(
 
 async fn mcp_shutdown() -> StatusCode {
     StatusCode::NO_CONTENT
-}
-
-async fn discover_tools(endpoint: &str, token: &str) -> anyhow::Result<Vec<String>> {
-    let http = reqwest::Client::new();
-    let initialized = http
-        .post(endpoint)
-        .bearer_auth(token)
-        .json(&json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-11-25",
-                "capabilities": {},
-                "clientInfo": {"name": "lightspeed-live-test", "version": "1"}
-            }
-        }))
-        .send()
-        .await?;
-    anyhow::ensure!(initialized.status().is_success(), "MCP initialize failed");
-    let listed = http
-        .post(endpoint)
-        .bearer_auth(token)
-        .json(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}))
-        .send()
-        .await?;
-    anyhow::ensure!(listed.status().is_success(), "MCP tools/list failed");
-    let document: Value = listed.json().await?;
-    let names = document
-        .pointer("/result/tools")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|tool| tool.get("name").and_then(Value::as_str))
-        .map(str::to_owned)
-        .collect();
-    Ok(names)
 }

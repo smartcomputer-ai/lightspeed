@@ -7,7 +7,7 @@ import { CREDENTIAL_OPERATIONS, ORGANIZATION_ROLES, credentialCreateSchema, cred
 import { defaultKeyHasher } from "@better-auth/api-key";
 import { z } from "zod";
 import type { ApiVariables, AppContext } from "./context.js";
-import { enforceRestrictions, getAuth, requireCredentialManagement, type AuthContext } from "./auth-context.js";
+import { credentialManagerId, enforceRestrictions, getAuth, requireCredentialManagement, type AuthContext } from "./auth-context.js";
 import { declaredPrincipalRole, requireOrganizationAction } from "./organization-access.js";
 import { hasPlatformAdminRole } from "./context.js";
 import { PERSONAL_KEY_CONFIG, PERSONAL_KEY_PREFIX, SERVICE_USER_KEY_CONFIG, SERVICE_USER_KEY_PREFIX, apiKeyRowDefaults } from "./api-key-config.js";
@@ -50,9 +50,10 @@ async function createCredential(ctx: AppContext, auth: AuthContext, owner: Owner
   if (expiresInDays === null && maximum !== undefined) throw new HTTPException(400, { message: `This deployment requires keys to expire within ${maximum} days` });
   if (expiresInDays !== null && maximum !== undefined && expiresInDays > maximum) throw new HTTPException(400, { message: "Credential expiry exceeds deployment policy" });
   const configId = owner.serviceUserId ? SERVICE_USER_KEY_CONFIG : PERSONAL_KEY_CONFIG;
+  const managerId = credentialManagerId(auth);
   const create = async () => {
     const key = await ctx.auth.api.createApiKey({ body: {
-      configId, userId: auth.principal.id, name: input.name, expiresIn: expiresInDays === null ? null : expiresInDays * 86400,
+      configId, userId: managerId, name: input.name, expiresIn: expiresInDays === null ? null : expiresInDays * 86400,
       ...(owner.serviceUserId ? { organizationId: owner.organizationId } : {}),
     } });
     try {
@@ -64,12 +65,12 @@ async function createCredential(ctx: AppContext, auth: AuthContext, owner: Owner
       });
     } catch (error) {
       // Unassociated keys are always refused by admission, including after a process crash.
-      await ctx.auth.api.updateApiKey({ body: { configId, keyId: key.id, userId: auth.principal.id, enabled: false } }).catch(() => {});
+      await ctx.auth.api.updateApiKey({ body: { configId, keyId: key.id, userId: managerId, enabled: false } }).catch(() => {});
       throw error;
     }
     return { credential: metadata({ ...key, lastUsedAt: key.lastRequest, restrictions: input.restrictions }), secret: key.key };
   };
-  return owner.serviceUserId ? ctx.auth.withOrganizationKeyAuthority({ userId: auth.principal.id, organizationId: owner.organizationId }, create) : create();
+  return owner.serviceUserId ? ctx.auth.withOrganizationKeyAuthority({ userId: managerId, organizationId: owner.organizationId }, create) : create();
 }
 
 const SECRET_ALPHABET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -161,12 +162,13 @@ async function putServiceUserCredential(ctx: AppContext, auth: AuthContext, owne
 }
 
 async function revokeCredential(ctx: AppContext, auth: AuthContext, owner: Owner, keyId: string) {
+  const managerId = credentialManagerId(auth);
   const [key] = await ctx.db.select({ id: schema.apikey.id, configId: schema.apikey.configId }).from(schema.credentialBindings)
     .innerJoin(schema.apikey, eq(schema.apikey.id, schema.credentialBindings.keyId))
     .where(and(ownerConditions(owner), eq(schema.apikey.id, keyId)));
   if (!key) throw new HTTPException(404, { message: "Credential not found" });
-  const revoke = () => ctx.auth.api.updateApiKey({ body: { configId: key.configId, keyId, userId: auth.principal.id, enabled: false } });
-  if (owner.serviceUserId) await ctx.auth.withOrganizationKeyAuthority({ userId: auth.principal.id, organizationId: owner.organizationId }, revoke);
+  const revoke = () => ctx.auth.api.updateApiKey({ body: { configId: key.configId, keyId, userId: managerId, enabled: false } });
+  if (owner.serviceUserId) await ctx.auth.withOrganizationKeyAuthority({ userId: managerId, organizationId: owner.organizationId }, revoke);
   else await revoke();
   await ctx.db.transaction(async (tx) => {
     await tx.delete(schema.credentialBindings).where(eq(schema.credentialBindings.keyId, keyId));

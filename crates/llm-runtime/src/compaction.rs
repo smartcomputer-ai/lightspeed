@@ -458,6 +458,7 @@ mod tests {
                 tools: vec![],
                 input_limit_tokens: None,
                 covered_entry_ids: (1..=6).map(ContextEntryId::new).collect(),
+                input_types: None,
             },
         }
     }

@@ -29,7 +29,12 @@ beforeEach(() => {
   mocks.universe = { id: "universe", lightspeedUniverseId: "runtime", name: "Test", handle: "test",
     status: "active", createdAt: "2026-01-01", role: "owner", actions: [...universeActions(["owner"])],
     features: effectiveFeatures({ bots: true }), icon: "orbit", iconColor: "default" };
-  mocks.api.mockReset().mockImplementation(async (_method, _path, fields) => ({ ...mocks.universe, ...fields }));
+  mocks.api.mockReset().mockImplementation(async (_method, path: string, fields) => {
+    // A Platform Admin's General settings also list the universe's shared vaults.
+    if (path === "/api/ui/admin/vaults") return [];
+    if (path.endsWith("/vaults")) return { vaults: [] };
+    return { ...mocks.universe, ...fields };
+  });
   client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
   client.setQueryData(["universes"], [mocks.universe]);
   container = document.createElement("div");

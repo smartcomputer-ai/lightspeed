@@ -1239,7 +1239,7 @@ export interface DeliveryFormState {
 
 export interface WebhookFormState extends DeliveryFormState {
   scheme: "token" | "hmac-sha256";
-  grantId: string;
+  credentialId: string;
   header: string;
   prefix: string;
   preset: boolean;
@@ -1248,7 +1248,7 @@ export interface WebhookFormState extends DeliveryFormState {
 export interface PollFormState extends DeliveryFormState {
   sourceKind: "http" | "exec";
   url: string;
-  grantId: string;
+  credentialId: string;
   authHeader: string;
   authScheme: string;
   authAudience: string;
@@ -1298,7 +1298,7 @@ export const defaultPollForm: PollFormState = {
   ...defaultDeliveryForm,
   sourceKind: "http",
   url: "",
-  grantId: "",
+  credentialId: "",
   authHeader: "authorization",
   authScheme: "Bearer",
   authAudience: "",
@@ -1317,7 +1317,7 @@ function pollFormFromTrigger(trigger: PollTrigger): PollFormState {
   return {
     sourceKind: source.kind,
     url: source.kind === "http" ? source.url : "",
-    grantId: source.kind === "http" ? (source.auth?.grantId ?? "") : "",
+    credentialId: source.kind === "http" ? (source.auth?.credentialId ?? "") : "",
     authHeader: source.kind === "http" ? (source.auth?.header ?? "authorization") : "authorization",
     authScheme: source.kind === "http" ? (source.auth?.scheme ?? "Bearer") : "Bearer",
     authAudience: source.kind === "http" ? (source.auth?.audience ?? "") : "",
@@ -1369,10 +1369,10 @@ export function pollPayload(form: PollFormState) {
         ? {
             kind: "http" as const,
             url: form.url.trim(),
-            ...(form.grantId.trim()
+            ...(form.credentialId.trim()
               ? {
                   auth: {
-                    grantId: form.grantId.trim(),
+                    credentialId: form.credentialId.trim(),
                     ...(form.authHeader.trim() && form.authHeader.trim() !== "authorization"
                       ? { header: form.authHeader.trim() }
                       : {}),
@@ -1443,7 +1443,7 @@ export function deliveryFormProblem(form: DeliveryFormState): string | null {
 export const defaultWebhookForm: WebhookFormState = {
   ...defaultDeliveryForm,
   scheme: "token",
-  grantId: "",
+  credentialId: "",
   header: "",
   prefix: "",
   preset: false,
@@ -1453,7 +1453,7 @@ function webhookFormFromTrigger(trigger: WebhookTrigger): WebhookFormState {
   const verification: WebhookVerification = trigger.verification ?? { scheme: "token" };
   return {
     scheme: verification.scheme,
-    grantId: verification.scheme === "hmac-sha256" ? verification.grantId : "",
+    credentialId: verification.scheme === "hmac-sha256" ? verification.credentialId : "",
     header: verification.scheme === "hmac-sha256" ? verification.header : "",
     prefix: verification.scheme === "hmac-sha256" ? (verification.prefix ?? "") : "",
     preset: trigger.preset === "github",
@@ -1468,7 +1468,7 @@ export function webhookPayload(form: WebhookFormState) {
         ? { scheme: "token" as const }
         : {
             scheme: "hmac-sha256" as const,
-            grantId: form.grantId.trim(),
+            credentialId: form.credentialId.trim(),
             header: form.header.trim() || "x-signature-256",
             ...(form.prefix ? { prefix: form.prefix } : {}),
           },
@@ -1478,8 +1478,8 @@ export function webhookPayload(form: WebhookFormState) {
 }
 
 export function webhookFormProblem(form: WebhookFormState): string | null {
-  if (form.scheme === "hmac-sha256" && !form.grantId.trim()) {
-    return "Choose a retrievable credential grant for HMAC verification.";
+  if (form.scheme === "hmac-sha256" && !form.credentialId.trim()) {
+    return "Choose a retrievable credential for HMAC verification.";
   }
   return deliveryFormProblem(form);
 }
@@ -1529,12 +1529,12 @@ export function WebhookFields({
       {form.scheme === "hmac-sha256" && (
         <div className="grid grid-cols-2 gap-3">
           <Field>
-            <FieldLabel htmlFor="webhook-grant">Credential grant ID</FieldLabel>
+            <FieldLabel htmlFor="webhook-credential">Credential ID</FieldLabel>
             <Input
-              id="webhook-grant"
-              value={form.grantId}
-              onChange={(event) => setForm({ ...form, grantId: event.target.value })}
-              placeholder="grant_…"
+              id="webhook-credential"
+              value={form.credentialId}
+              onChange={(event) => setForm({ ...form, credentialId: event.target.value })}
+              placeholder="cred_…"
               className="font-mono"
               autoComplete="off"
             />
@@ -1762,12 +1762,12 @@ export function PollFields({
             </FieldDescription>
           </Field>
           <Field>
-            <FieldLabel htmlFor="poll-grant">Credential grant ID (optional)</FieldLabel>
+            <FieldLabel htmlFor="poll-credential">Credential ID (optional)</FieldLabel>
             <Input
-              id="poll-grant"
-              value={form.grantId}
-              onChange={(event) => setForm({ ...form, grantId: event.target.value })}
-              placeholder="grant_…"
+              id="poll-credential"
+              value={form.credentialId}
+              onChange={(event) => setForm({ ...form, credentialId: event.target.value })}
+              placeholder="cred_…"
               className="font-mono"
               autoComplete="off"
             />
@@ -1775,7 +1775,7 @@ export function PollFields({
               Active retrievable credential from Credentials. It is leased into worker memory only when the poll fires.
             </FieldDescription>
           </Field>
-          {form.grantId.trim() && (
+          {form.credentialId.trim() && (
             <div className="grid grid-cols-2 gap-3">
               <Field>
                 <FieldLabel htmlFor="poll-auth-header">Credential header</FieldLabel>

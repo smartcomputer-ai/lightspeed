@@ -34,7 +34,8 @@ fn live_web_search_model() -> String {
 }
 
 fn live_compaction_model() -> String {
-    env_or_dotenv_var("OPENAI_RESPONSES_COMPACTION_MODEL").unwrap_or_else(|_| "gpt-5.5".to_string())
+    env_or_dotenv_var("OPENAI_RESPONSES_COMPACTION_MODEL")
+        .unwrap_or_else(|_| "gpt-6.1-terra".to_string())
 }
 
 async fn text_blob(blobs: &InMemoryBlobStore, text: &str) -> BlobRef {
@@ -57,7 +58,7 @@ async fn openai_responses_live_fast_mode_reports_effective_service_tier() {
     let blobs = Arc::new(InMemoryBlobStore::new());
     let input_ref = text_blob(&blobs, "Reply with exactly: fast mode ok").await;
     let model =
-        env_or_dotenv_var("OPENAI_FAST_MODE_MODEL").unwrap_or_else(|_| "gpt-5.6-sol".to_owned());
+        env_or_dotenv_var("OPENAI_FAST_MODE_MODEL").unwrap_or_else(|_| "gpt-6.1-terra".to_owned());
     let adapter = OpenAiResponsesLlmAdapter::new(
         retrying_openai_responses_client(live_client()),
         blobs.clone(),
@@ -113,6 +114,7 @@ async fn openai_responses_live_fast_mode_reports_effective_service_tier() {
                 stream: Some(false),
                 ..OpenAiResponsesParams::default()
             })),
+            input_types: None,
         },
     };
 
@@ -236,6 +238,7 @@ async fn openai_responses_live_adapter_describes_image_input() {
                 stream: Some(false),
                 ..OpenAiResponsesParams::default()
             })),
+            input_types: None,
         },
     };
 
@@ -392,6 +395,7 @@ async fn openai_responses_live_adapter_reads_pdf_document_input() {
                 stream: Some(false),
                 ..OpenAiResponsesParams::default()
             })),
+            input_types: None,
         },
     };
 
@@ -486,6 +490,7 @@ async fn openai_responses_live_adapter_generates_result() {
                 stream: Some(false),
                 ..OpenAiResponsesParams::default()
             })),
+            input_types: None,
         },
     };
 
@@ -616,6 +621,7 @@ async fn openai_responses_live_adapter_captures_provider_triggered_compaction() 
                 stream: Some(false),
                 ..OpenAiResponsesParams::default()
             })),
+            input_types: None,
         },
     };
 
@@ -732,6 +738,7 @@ async fn openai_responses_live_adapter_captures_web_search_call_and_citations() 
                 stream: Some(false),
                 ..OpenAiResponsesParams::default()
             })),
+            input_types: None,
         },
     };
 
@@ -893,6 +900,7 @@ async fn openai_responses_live_adapter_captures_web_search_call_and_citations() 
                     stream: Some(false),
                     ..OpenAiResponsesParams::default()
                 })),
+                input_types: None,
             },
         })
         .await
@@ -970,6 +978,7 @@ async fn openai_responses_live_adapter_sees_tool_media() {
                     stream: Some(false),
                     ..OpenAiResponsesParams::default()
                 })),
+                input_types: None,
             },
         }
     };
@@ -1074,6 +1083,7 @@ fn media_request(
                 stream: Some(false),
                 ..OpenAiResponsesParams::default()
             })),
+            input_types: None,
         },
     }
 }

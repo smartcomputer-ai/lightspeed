@@ -15,15 +15,16 @@ use serde_json::{Value, json};
 use crate::{
     AgentNotification, BlobPutResult, BlobUploadParams, METHOD_BLOBS_UPLOAD, MethodAccess,
     MethodSchemas, MethodScope, MethodSpec, UniverseAction, blob_upload_binding,
-    deployment_method_manifest, method_manifest,
+    deployment_method_manifest, method_manifest, vault_method_manifest,
 };
 
-/// Every public operation: universe and deployment services, plus the binary
+/// Every public operation: universe, deployment and vault services, plus the binary
 /// upload handled by the HTTP transport. Each entry declares its URL target
 /// class so clients can address it without separate operation tables.
 pub fn full_method_manifest() -> Vec<MethodSpec> {
     let mut methods = method_manifest();
     methods.extend(deployment_method_manifest());
+    methods.extend(vault_method_manifest());
     methods.push(MethodSpec {
         method: METHOD_BLOBS_UPLOAD,
         notifications: &[],
@@ -114,6 +115,7 @@ fn render_http_reference(manifest: &Value) -> String {
         ("universe", "Universe"),
         ("service", "Service"),
         ("deployment", "Deployment"),
+        ("vault", "Vault"),
     ] {
         writeln!(reference, "\n## {title} operations\n").expect("write reference");
         for operation in operations.iter().filter(|o| o["scope"] == scope) {
@@ -254,7 +256,7 @@ mod tests {
         methods.sort_unstable();
         methods.dedup();
         assert_eq!(methods.len(), total, "duplicate method in manifest");
-        assert_eq!(total, 142);
+        assert_eq!(total, 144);
         let streaming: Vec<_> = manifest
             .iter()
             .filter(|spec| !spec.notifications.is_empty())
@@ -272,7 +274,14 @@ mod tests {
                 .iter()
                 .filter(|spec| spec.scope == crate::MethodScope::Deployment)
                 .count(),
-            17
+            24
+        );
+        assert_eq!(
+            manifest
+                .iter()
+                .filter(|spec| spec.scope == crate::MethodScope::Vault)
+                .count(),
+            12
         );
     }
 
@@ -323,16 +332,34 @@ mod tests {
 
     #[test]
     fn method_names_carry_their_scope_prefix() {
-        for spec in full_method_manifest()
-            .into_iter()
-            .filter(|spec| spec.scope == crate::MethodScope::Deployment)
-        {
-            assert!(
+        for spec in full_method_manifest() {
+            assert_eq!(
                 crate::is_deployment_method(spec.method),
+                spec.scope == crate::MethodScope::Deployment,
+                "scope of {} must match its method-name prefix",
+                spec.method
+            );
+            assert_eq!(
+                crate::is_vault_method(spec.method),
+                spec.scope == crate::MethodScope::Vault,
                 "scope of {} must match its method-name prefix",
                 spec.method
             );
         }
+    }
+
+    /// The reference renders every scope, so no operation goes missing from
+    /// it when a scope is added.
+    #[test]
+    fn the_reference_has_a_section_per_scope() {
+        let reference = export_schemas().api_reference;
+        for title in ["Connection", "Universe", "Service", "Deployment", "Vault"] {
+            assert!(
+                reference.contains(&format!("\n## {title} operations\n")),
+                "{title}"
+            );
+        }
+        assert!(reference.contains("### `providers/put`"));
     }
 
     /// The `session/` prefix is the wire marker for session-scoped methods:

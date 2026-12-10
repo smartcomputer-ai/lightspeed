@@ -1,9 +1,11 @@
 /// Universe MCP server catalog with the engine's put-with-expected-revision
-/// semantics, advisory auth discovery, and an OAuth flow that approves
-/// itself so the sign-in dialog's polling path runs end to end.
+/// semantics, advisory auth discovery, and an OAuth sign-in that approves
+/// itself and binds the credential, as the Platform's callback does, so the
+/// sign-in dialog's polling path runs end to end.
 import { Hono } from "hono";
-import type { McpOAuthFlow, McpServer, SecretGrant } from "@/api";
+import type { McpOAuthFlow, McpServer, SecretCredential } from "@/api";
 import type { DemoStore, UniverseState } from "../store";
+import { managedBy, managedRefusal } from "../template-lock";
 import { badRequest, conflict, notFound, parseRequestHeaders, readBody, universeFor } from "./common";
 
 const APPROVALS = new Set<string>(["always", "never"]);
@@ -27,7 +29,7 @@ function stringList(value: unknown): string[] {
 
 /// Builds the stored record from a client document, applying the engine's
 /// defaults and refusing the combinations it refuses.
-function materialize(
+export function materialize(
   universe: UniverseState,
   input: Record<string, unknown>,
   existing: McpServer | undefined,
@@ -43,8 +45,8 @@ function materialize(
   const policyInput = isRecord(input.authPolicy) ? input.authPolicy : null;
   const policyType = policyInput && typeof policyInput.type === "string" ? policyInput.type : "none";
   const authPolicy: McpServer["authPolicy"] = { ...(policyInput ?? {}), type: policyType };
-  const credential = isRecord(input.credential) && typeof input.credential.grantId === "string"
-    ? { type: "authGrant" as const, grantId: input.credential.grantId }
+  const credential = isRecord(input.credential) && typeof input.credential.credentialId === "string"
+    ? { type: "credential" as const, credentialId: input.credential.credentialId }
     : null;
   const status = typeof input.status === "string" && STATUSES.has(input.status)
     ? (input.status as McpServer["status"])
@@ -55,8 +57,8 @@ function materialize(
   if (REQUIRED_POLICIES.has(policyType) && status === "active" && !credential) {
     return { error: "an active MCP server with a required auth policy needs a credential", status: 400 };
   }
-  if (credential && !universe.secrets.grants.some((grant) => grant.grantId === credential.grantId)) {
-    return { error: `credential grant not found: ${credential.grantId}`, status: 404 };
+  if (credential && !universe.secrets.credentials.some((candidate) => candidate.credentialId === credential.credentialId)) {
+    return { error: `credential not found: ${credential.credentialId}`, status: 404 };
   }
   const parsedHeaders = parseRequestHeaders(input.headers, "MCP server");
   if ("error" in parsedHeaders) {
@@ -64,8 +66,8 @@ function materialize(
   }
   const headers = parsedHeaders.headers;
   for (const header of Object.values(headers)) {
-    if (header.type === "credential" && !universe.secrets.grants.some((grant) => grant.grantId === header.grantId)) {
-      return { error: `credential grant not found: ${header.grantId}`, status: 404 };
+    if (header.type === "credential" && !universe.secrets.credentials.some((credential) => credential.credentialId === header.credentialId)) {
+      return { error: `credential not found: ${header.credentialId}`, status: 404 };
     }
   }
   if (input.execution === "provider" && Object.keys(headers).length > 0) {
@@ -101,31 +103,38 @@ function materialize(
   };
 }
 
-function flowCompletionError(flow: McpOAuthFlow): string | null {
-  switch (flow.status) {
-    case "completed":
-      return flow.grantId ? null : "completed OAuth flow returned no access grant";
-    case "pending":
-      return "OAuth authorization is still pending";
-    case "failed":
-      return flow.error ? `OAuth authorization failed: ${flow.error}` : "OAuth authorization failed";
-    case "expired":
-      return "OAuth authorization expired; start a new login";
-  }
+/// Whether two servers are the same in everything but their credential,
+/// status and bookkeeping.
+function sameServer(left: McpServer, right: McpServer): boolean {
+  const settings = (server: McpServer) => {
+    const copy: Record<string, unknown> = { ...server };
+    for (const key of ["credential", "status", "revision", "createdAtMs", "updatedAtMs"]) delete copy[key];
+    return canonical(copy);
+  };
+  return settings(left) === settings(right);
 }
 
-/// The grant a completed flow leaves behind: brokered, refreshable, owned by
-/// the signed-in user like a real MCP OAuth grant.
-function mintOAuthGrant(
+/// JSON with object keys sorted, so equal records compare equal.
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  if (isRecord(value)) {
+    return `{${Object.keys(value).sort().filter((key) => value[key] !== undefined).map((key) => `${JSON.stringify(key)}:${canonical(value[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+
+/// The credential a completed flow leaves behind: brokered, refreshable, owned by
+/// the signed-in user like a real MCP OAuth credential.
+function mintOAuthCredential(
   store: DemoStore,
   universe: UniverseState,
   server: McpServer,
   scopes: string[],
   audience: string,
-): SecretGrant {
+): SecretCredential {
   const now = Date.now();
-  const grant: SecretGrant = {
-    grantId: store.nextId("authgrant"),
+  const credential: SecretCredential = {
+    credentialId: store.nextId("cred"),
     providerId: `mcp:${server.serverId}`,
     providerKind: "mcpOAuth",
     displayName: `${server.displayName ?? server.serverId} · ${store.currentUser.name}`,
@@ -135,7 +144,7 @@ function mintOAuthGrant(
     createdBy: { kind: "actor", id: store.currentUser.id },
     scopes,
     audience,
-    hasAccessToken: true,
+    hasSecret: true,
     hasRefreshToken: true,
     expiresAtMs: now + 3_600_000,
     lastLeasedAtMs: null,
@@ -144,8 +153,51 @@ function mintOAuthGrant(
     createdAtMs: now,
     updatedAtMs: now,
   };
-  universe.secrets.grants.push(grant);
-  return grant;
+  universe.secrets.credentials.push(credential);
+  return credential;
+}
+
+/// Finishes a pending sign-in the way the Platform's callback does: refuses a
+/// server edited since the sign-in started, binds a new credential, and revokes
+/// the own-vault OAuth credential it replaces.
+function approveSignIn(
+  store: DemoStore,
+  universe: UniverseState,
+  flow: McpOAuthFlow,
+  serverId: string,
+  serverRevision: number,
+  scopes: string[],
+  audience: string,
+): void {
+  if (flow.status !== "pending") return;
+  const now = Date.now();
+  flow.updatedAtMs = now;
+  if (flow.expiresAtMs <= now) {
+    flow.status = "expired";
+    return;
+  }
+  const server = universe.mcpServers.get(serverId);
+  if (!server || server.revision !== serverRevision || !OAUTH_POLICIES.has(server.authPolicy.type)) {
+    flow.status = "failed";
+    flow.error = "the server changed during sign-in; connect again";
+    return;
+  }
+  const credential = mintOAuthCredential(store, universe, server, scopes, audience);
+  const previous = universe.secrets.credentials.find((candidate) =>
+    candidate.credentialId === server.credential?.credentialId && candidate.providerKind === "mcpOAuth");
+  universe.mcpServers.set(serverId, {
+    ...server,
+    credential: { type: "credential", credentialId: credential.credentialId },
+    status: server.status === "needsAuthConfig" ? "active" : server.status,
+    revision: server.revision + 1,
+    updatedAtMs: now,
+  });
+  if (previous && previous.status !== "revoked") {
+    previous.status = "revoked";
+    previous.updatedAtMs = now;
+  }
+  flow.status = "completed";
+  flow.credentialId = credential.credentialId;
 }
 
 export function mcpRoutes(store: DemoStore): Hono {
@@ -169,15 +221,15 @@ export function mcpRoutes(store: DemoStore): Hono {
         message: "This MCP server needs a credential before its tools can be discovered",
       });
     }
-    const valueless = [server.credential?.grantId, ...Object.values(server.headers ?? {}).map((header) =>
-      header.type === "credential" ? header.grantId : undefined)]
-      .map((grantId) => universe.secrets.grants.find((grant) => grant.grantId === grantId))
-      .find((grant) => grant?.providerKind === "staticToken" && grant.status === "active" && !grant.hasAccessToken);
+    const valueless = [server.credential?.credentialId, ...Object.values(server.headers ?? {}).map((header) =>
+      header.type === "credential" ? header.credentialId : undefined)]
+      .map((credentialId) => universe.secrets.credentials.find((credential) => credential.credentialId === credentialId))
+      .find((credential) => credential?.providerKind === "staticToken" && credential.status === "active" && !credential.hasSecret);
     if (valueless) {
       return c.json({
         status: "failure" as const,
         code: "credentialAbsent" as const,
-        message: `credential ${valueless.grantId} has no value yet; set it under Credentials or with lightspeed credential replace`,
+        message: `credential ${valueless.credentialId} has no value yet; set it under Credentials or with lightspeed credential replace`,
       });
     }
     return c.json({
@@ -257,6 +309,12 @@ export function mcpRoutes(store: DemoStore): Hono {
     }
     const result = materialize(universe, body, existing);
     if ("error" in result) return c.json({ error: result.error }, result.status);
+    // A managed server takes only a new credential or status, as a sign-in
+    // writes; it is not disabled unless it already is.
+    const owner = managedBy(store, universe, "mcpServer", serverId);
+    if (owner && !(existing && sameServer(existing, result.server) && (result.server.status !== "disabled" || existing.status === "disabled"))) {
+      return managedRefusal(c, owner, "mcpServer", serverId);
+    }
     universe.mcpServers.set(serverId, result.server);
     return c.json(result.server);
   });
@@ -264,48 +322,46 @@ export function mcpRoutes(store: DemoStore): Hono {
   app.delete("/:id/mcp-servers/:serverId", (c) => {
     const universe = universeFor(store, c);
     if (!universe) return notFound(c);
+    const owner = managedBy(store, universe, "mcpServer", c.req.param("serverId"));
+    if (owner) return managedRefusal(c, owner, "mcpServer", c.req.param("serverId"));
     if (!universe.mcpServers.delete(c.req.param("serverId"))) return notFound(c);
     return c.json({ ok: true });
   });
 
-  /// Nobody signs in anywhere: the "provider" approves after a beat, which
-  /// is enough for the dialog to poll the flow to completion.
+  /// Nobody signs in anywhere: the "provider" approves after a beat and the
+  /// sign-in binds itself, which is enough for the dialog to poll it to completion.
   app.post("/:id/mcp-servers/:serverId/oauth/start", async (c) => {
     const universe = universeFor(store, c);
     const server = universe?.mcpServers.get(c.req.param("serverId"));
     if (!universe || !server) return notFound(c);
+    if (!OAUTH_POLICIES.has(server.authPolicy.type)) return conflict(c, "MCP server does not use OAuth");
     const body = await readBody<{ scopes?: unknown; audience?: unknown }>(c);
     const now = Date.now();
     const flow: McpOAuthFlow = {
-      flowId: store.nextId("authflow"),
-      clientId: `mcp:${server.serverId}`,
-      providerId: `mcp:${server.serverId}`,
+      signInId: store.nextId("authflow"),
       status: "pending",
-      grantId: null,
+      credentialId: null,
       error: null,
       expiresAtMs: now + FLOW_TTL_MS,
       createdAtMs: now,
       updatedAtMs: now,
     };
-    universe.oauthFlows.set(flow.flowId, flow);
+    universe.oauthFlows.set(flow.signInId, flow);
     const scopes = Array.isArray(body.scopes)
       ? stringList(body.scopes)
-      : stringList(server.authPolicy.scopesDefault);
+      : stringList(server.authPolicy.scopes_default);
     const audience = typeof body.audience === "string"
       ? body.audience
       : typeof server.authPolicy.resource === "string"
         ? server.authPolicy.resource
         : server.serverUrl;
-    setTimeout(() => {
-      if (flow.status !== "pending") return;
-      const grant = mintOAuthGrant(store, universe, server, scopes, audience);
-      flow.status = "completed";
-      flow.grantId = grant.grantId;
-      flow.updatedAtMs = Date.now();
-    }, APPROVAL_DELAY_MS);
+    setTimeout(
+      () => approveSignIn(store, universe, flow, server.serverId, server.revision, scopes, audience),
+      APPROVAL_DELAY_MS,
+    );
     return c.json(
       {
-        flowId: flow.flowId,
+        signInId: flow.signInId,
         authorizeUrl: "#demo-oauth",
         expiresAtMs: flow.expiresAtMs,
         serverRevision: server.revision,
@@ -314,46 +370,15 @@ export function mcpRoutes(store: DemoStore): Hono {
     );
   });
 
-  app.get("/:id/mcp-servers/:serverId/oauth/flows/:flowId", (c) => {
+  app.get("/:id/mcp-servers/:serverId/oauth/sign-ins/:signInId", (c) => {
     const universe = universeFor(store, c);
-    const flow = universe?.oauthFlows.get(c.req.param("flowId"));
+    const flow = universe?.oauthFlows.get(c.req.param("signInId"));
     if (!universe || !flow) return notFound(c);
     if (flow.status === "pending" && flow.expiresAtMs <= Date.now()) {
       flow.status = "expired";
       flow.updatedAtMs = Date.now();
     }
     return c.json(flow);
-  });
-
-  /// Bind the minted grant at the revision captured when login started; a
-  /// concurrent edit conflicts instead of being overwritten.
-  app.post("/:id/mcp-servers/:serverId/oauth/flows/:flowId/complete", async (c) => {
-    const universe = universeFor(store, c);
-    const server = universe?.mcpServers.get(c.req.param("serverId"));
-    const flow = universe?.oauthFlows.get(c.req.param("flowId"));
-    if (!universe || !server || !flow) return notFound(c);
-    const body = await readBody<{ expectedRevision?: unknown }>(c);
-    if (typeof body.expectedRevision !== "number") return badRequest(c, "expectedRevision is required");
-    const flowError = flowCompletionError(flow);
-    const grantId = flow.grantId;
-    if (flowError || !grantId) return conflict(c, flowError ?? "completed OAuth flow returned no access grant");
-    if (!OAUTH_POLICIES.has(server.authPolicy.type)) return conflict(c, "MCP server does not use OAuth");
-    if (server.credential?.grantId === grantId) return c.json(server);
-    if (server.revision !== body.expectedRevision) {
-      return conflict(
-        c,
-        "MCP server changed while OAuth authorization was in progress; retry the login against the latest server configuration",
-      );
-    }
-    const updated: McpServer = {
-      ...server,
-      credential: { type: "authGrant", grantId },
-      status: server.status === "needsAuthConfig" ? "active" : server.status,
-      revision: server.revision + 1,
-      updatedAtMs: Date.now(),
-    };
-    universe.mcpServers.set(server.serverId, updated);
-    return c.json(updated);
   });
 
   return app;

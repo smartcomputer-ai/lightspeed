@@ -389,7 +389,21 @@ fn active_run() -> ActiveRun {
             tool_choice: Some(ToolChoice::RequiredAny),
             parallel_tool_use: Some(false),
         },
-        input_limit_tokens: Some(200_000),
+        model_facts: RunModelFacts {
+            input_limit_tokens: Some(200_000),
+            input_types: Some(BTreeSet::from([
+                ModelInputType::Text,
+                ModelInputType::Image,
+                ModelInputType::Pdf,
+            ])),
+            model_defaults: ModelSettingDefaults {
+                reasoning_effort: Some("medium".to_owned()),
+                max_output_tokens: Some(8_192),
+                compaction: Some(CompactionPolicy::ProviderTriggered {
+                    compact_threshold_tokens: Some(150_000),
+                }),
+            },
+        },
         config_revision: 3,
         first_seq: EventSeq::new(40),
         accepted_at_ms: 1_000,
@@ -479,7 +493,11 @@ fn accepted_run() -> AcceptedRun {
         submission_id: Some(SubmissionId::new("submission-queued")),
         source: run_source(),
         run_config: RunConfig::default(),
-        input_limit_tokens: Some(200_000),
+        model_facts: RunModelFacts {
+            input_limit_tokens: Some(200_000),
+            input_types: Some(BTreeSet::from([ModelInputType::Text])),
+            model_defaults: ModelSettingDefaults::default(),
+        },
         config_revision: 3,
         first_seq: EventSeq::new(80),
         accepted_at_ms: 2_000,
@@ -620,6 +638,18 @@ fn context_state() -> ContextState {
         last_generation: Some(ContextGenerationMetadata {
             model: model(),
             input_limit_tokens: Some(200_000),
+            input_types: Some(BTreeSet::from([
+                ModelInputType::Text,
+                ModelInputType::Image,
+            ])),
+            model_defaults: ModelSettingDefaults {
+                reasoning_effort: Some("medium".to_owned()),
+                max_output_tokens: None,
+                compaction: Some(CompactionPolicy::ProviderStandalone {
+                    compact_threshold_tokens: Some(150_000),
+                    target_tokens: None,
+                }),
+            },
         }),
         usage_observation: Some(ContextUsageObservation {
             context_revision: 12,
@@ -1190,7 +1220,7 @@ fn a_terminal_notification_survives_a_checkpoint_while_the_run_is_active() {
                     input: vec![input_entry("hello")],
                 },
                 run_config: RunConfig::default(),
-                input_limit_tokens: None,
+                model_facts: Default::default(),
             }),
             2,
         )

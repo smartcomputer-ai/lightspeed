@@ -58,6 +58,9 @@ impl ToolCatalog {
     ) -> LlmAdapterResult<Self> {
         let mut catalog =
             Self::resolve(blobs, &ToolTarget::from(&request.model), &request.tools).await?;
+        if let Some(input_types) = &request.input_types {
+            catalog.fit_read_file_media(crate::media::MediaInputs::from_input_types(input_types));
+        }
         let Some(presentation) = &request.code_mode else {
             return Ok(catalog);
         };
@@ -100,6 +103,33 @@ impl ToolCatalog {
         }
         catalog.code_mode = Some(presentation.clone());
         Ok(catalog)
+    }
+
+    /// Fits the media sentence of every built-in read-file tool, whatever
+    /// name it is exposed under, to what the request's model reads. Stored
+    /// descriptions are written for a model that reads images and PDFs, so
+    /// a model switch changes the text on its next request.
+    fn fit_read_file_media(&mut self, accepts: crate::media::MediaInputs) {
+        let sentence = tools::builtin::read_file_media_sentence(accepts.images, accepts.pdfs);
+        if sentence == tools::builtin::READ_FILE_MEDIA_SENTENCE {
+            return;
+        }
+        for tool in &mut self.tools {
+            let reads_files = tools::builtin::BuiltinTool::from_logical_id(tool.id.as_str())
+                .is_some_and(|builtin| {
+                    builtin.operation() == tools::builtin::BuiltinToolOperation::ReadFile
+                });
+            if !reads_files {
+                continue;
+            }
+            let ResolvedToolKind::Function(definition) = &mut tool.kind else {
+                continue;
+            };
+            if let Some(description) = definition.description.as_mut() {
+                *description =
+                    description.replace(tools::builtin::READ_FILE_MEDIA_SENTENCE, sentence);
+            }
+        }
     }
 
     pub fn runtime_mcp_description(
@@ -274,6 +304,7 @@ mod tests {
     };
     use harness::{ProviderApiKind, ToolKind};
     use serde_json::json;
+    use std::collections::BTreeMap;
     use tools::definitions;
 
     fn builtin(id: &str) -> ToolSpec {
@@ -495,6 +526,101 @@ mod tests {
             ToolCatalog::resolve(&blobs, &target, &[invalid]).await,
             Err(LlmAdapterError::InvalidProviderRequest { .. })
         ));
+    }
+
+    fn read_file_request(
+        api_kind: ProviderApiKind,
+        input_types: Option<&[harness::ModelInputType]>,
+    ) -> harness::LlmRequest {
+        harness::LlmRequest {
+            code_mode: None,
+            model: harness::ModelSelection {
+                provider_id: "provider".to_owned(),
+                api_kind: api_kind.clone(),
+                model: "model".to_owned(),
+            },
+            request_fingerprint: "sha256:test".to_owned(),
+            context: harness::ContextSnapshot {
+                api_kind: api_kind.clone(),
+                context_revision: 0,
+                entries: Vec::new(),
+                token_estimate: None,
+            },
+            tools: vec![
+                builtin("vfs.read_file"),
+                builtin("env.read_file"),
+                builtin("env.grep"),
+            ],
+            tool_choice: None,
+            output_limit: None,
+            reasoning_effort: None,
+            parallel_tool_use: None,
+            processing_tier: None,
+            compaction: None,
+            input_types: input_types.map(|types| types.iter().copied().collect()),
+            params: None,
+        }
+    }
+
+    /// The description of every function tool, by its registry identity.
+    async fn descriptions(request: &harness::LlmRequest) -> BTreeMap<String, String> {
+        let blobs = InMemoryBlobStore::new();
+        ToolCatalog::resolve_for_request(&blobs, request)
+            .await
+            .expect("catalog")
+            .tools
+            .into_iter()
+            .filter_map(|tool| match tool.kind {
+                ResolvedToolKind::Function(definition) => {
+                    Some((tool.id.as_str().to_owned(), definition.description?))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn read_file_media_sentence_fits_the_model() {
+        use harness::ModelInputType::{Image, Pdf, Text};
+        use tools::builtin::{READ_FILE_MEDIA_SENTENCE, read_file_media_sentence};
+        for api_kind in [
+            ProviderApiKind::OpenAiResponses,
+            ProviderApiKind::OpenAiCompletions,
+            ProviderApiKind::AnthropicMessages,
+        ] {
+            let unknown = descriptions(&read_file_request(api_kind.clone(), None)).await;
+            let every = descriptions(&read_file_request(
+                api_kind.clone(),
+                Some(&[Text, Image, Pdf]),
+            ))
+            .await;
+            assert_eq!(unknown, every, "{api_kind:?}");
+            for (types, sentence) in [
+                (&[Text][..], read_file_media_sentence(false, false)),
+                (&[Text, Image][..], read_file_media_sentence(true, false)),
+            ] {
+                let fitted = descriptions(&read_file_request(api_kind.clone(), Some(types))).await;
+                for id in ["vfs.read_file", "env.read_file"] {
+                    let original = &unknown[id];
+                    assert!(original.contains(READ_FILE_MEDIA_SENTENCE), "{original}");
+                    assert_eq!(
+                        fitted[id],
+                        original.replace(READ_FILE_MEDIA_SENTENCE, sentence),
+                        "{api_kind:?} {id}"
+                    );
+                }
+                assert_eq!(fitted["env.grep"], unknown["env.grep"]);
+            }
+        }
+
+        // Code mode rewrites the fitted description, not the stored one.
+        let mut code_mode = read_file_request(ProviderApiKind::OpenAiResponses, Some(&[Text]));
+        code_mode.code_mode = Some(harness::CodeModePresentation::default());
+        let fitted = descriptions(&code_mode).await;
+        let description = &fitted["vfs.read_file"];
+        assert!(description.contains(read_file_media_sentence(false, false)));
+        assert!(!description.contains(READ_FILE_MEDIA_SENTENCE));
+        assert!(description.contains("Code mode: "), "{description}");
     }
 
     #[tokio::test(flavor = "current_thread")]

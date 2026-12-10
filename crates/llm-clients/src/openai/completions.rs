@@ -47,25 +47,11 @@ impl Config {
         }
     }
 
-    pub fn from_env() -> Result<Self, LlmApiError> {
-        let api_key = std::env::var("OPENAI_API_KEY").map_err(|_| {
-            ConfigurationError::new("OPENAI_API_KEY must be set for openai:completions")
-        })?;
-        if api_key.trim().is_empty() {
-            return Err(ConfigurationError::new("OPENAI_API_KEY is set but empty").into());
-        }
-        Ok(Self::new(api_key).with_env_overrides())
-    }
-
-    /// Like [`Config::from_env`], but tolerates a missing or empty key so
-    /// requests can authenticate through a universe-owned provider row.
-    pub fn from_env_allow_missing_key() -> Self {
-        let mut config = match std::env::var("OPENAI_API_KEY") {
-            Ok(api_key) if !api_key.trim().is_empty() => Self::new(api_key),
-            _ => Self::without_api_key(),
-        };
-        config = config.with_env_overrides();
-        config
+    /// A keyless config with the process transport overrides applied
+    /// (`OPENAI_BASE_URL`, `OPENAI_ORG_ID`, `OPENAI_PROJECT_ID`). It never
+    /// reads an API key: every request must carry its own.
+    pub fn from_env_transport() -> Self {
+        Self::without_api_key().with_env_overrides()
     }
 
     fn with_env_overrides(mut self) -> Self {
@@ -1093,6 +1079,11 @@ mod tests {
     }
 
     #[test]
+    fn transport_config_never_carries_a_key() {
+        assert_eq!(Config::from_env_transport().api_key, None);
+    }
+
+    #[test]
     fn stream_assembles_the_completion_a_non_streamed_request_returns() {
         let chunk = |choices: Value| {
             serde_json::json!({"id": "c1", "object": "chat.completion.chunk", "created": 7,
@@ -1225,7 +1216,7 @@ mod tests {
     #[test]
     fn fast_service_tier_round_trips_through_request_and_response() {
         let request = CreateCompletionRequest {
-            model: "gpt-5.6-sol".to_owned(),
+            model: "gpt-6.2-sol".to_owned(),
             messages: vec![CompletionMessage::user("hello")],
             service_tier: Some("fast".to_owned()),
             ..CreateCompletionRequest::default()

@@ -423,6 +423,7 @@ mod tests {
                 processing_tier: None,
                 compaction: None,
                 params: None,
+                input_types: None,
             },
         }
     }

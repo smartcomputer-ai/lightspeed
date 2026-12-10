@@ -8,11 +8,11 @@ use api::AgentApiError;
 use axum::{
     Json, Router,
     extract::{
-        DefaultBodyLimit, Path, Query, State, WebSocketUpgrade,
+        DefaultBodyLimit, Path, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
     http::{HeaderMap, HeaderValue, StatusCode, header},
-    response::{Html, IntoResponse, Response},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use environment_protocol::{
@@ -30,7 +30,6 @@ use environments::{
     EnvironmentWaitReason, WAIT_RETRY_AFTER_MS,
 };
 use futures_util::{SinkExt as _, StreamExt as _};
-use serde::Deserialize;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::watch,
@@ -56,7 +55,7 @@ use crate::{
 };
 
 use super::{
-    GatewayAgentApi, GatewayDeploymentApi, OAuthCallbackOutcome,
+    GatewayAgentApi, GatewayDeploymentApi,
     registration::{self, RegisteredConnections},
     request_context,
 };
@@ -83,7 +82,6 @@ enum UniverseResolution {
     Multi {
         mode: GatewayAuthMode,
         runtime: Arc<UniverseRuntime>,
-        public_base_url: String,
         deployment: Arc<GatewayDeploymentApi>,
     },
 }
@@ -105,12 +103,12 @@ pub struct GatewayState {
 }
 
 /// Route families mounted on an HTTP listener. Runtime startup binds each
-/// family separately so public callbacks and machine traffic cannot expose the application API.
+/// family separately so public webhooks and machine traffic cannot expose the application API.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GatewayRoutes {
     /// Resource HTTP API for trusted components and operators.
     pub api: bool,
-    /// Public OAuth callbacks, client metadata, and bot webhook ingest.
+    /// Public bot webhook ingest.
     pub public: bool,
     /// Worker environment routes, daemon connections, and replica peers.
     pub environment: bool,
@@ -268,7 +266,6 @@ impl GatewayState {
             resolution: UniverseResolution::Multi {
                 mode,
                 runtime,
-                public_base_url,
                 deployment,
             },
             registrations: Arc::new(RegisteredConnections::new()),
@@ -503,16 +500,10 @@ pub fn gateway_router_with_limits(
         ));
     }
     if routes.public {
-        router = router
-            .route("/ingress/credentials/callback", get(oauth_callback))
-            .route(
-                "/ingress/credentials/client-metadata.json",
-                get(cimd_document),
-            )
-            .route(
-                "/ingress/webhooks/bots/{universe}/{bot}/{trigger}/{token}",
-                post(bot_webhook_ingest),
-            );
+        router = router.route(
+            "/ingress/webhooks/bots/{universe}/{bot}/{trigger}/{token}",
+            post(bot_webhook_ingest),
+        );
     }
     if routes.environment {
         router = router
@@ -1164,18 +1155,6 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Client ID Metadata Document (draft-ietf-oauth-client-id-metadata-document):
-/// authorization servers fetch this to resolve Lightspeed's CIMD client id.
-/// Deployment-scoped: it depends only on the public base URL, not a universe.
-async fn cimd_document(State(state): State<Arc<GatewayState>>) -> Json<serde_json::Value> {
-    match &state.resolution {
-        UniverseResolution::FixedApi { api } => Json(api.cimd_document()),
-        UniverseResolution::Multi {
-            public_base_url, ..
-        } => Json(super::service::cimd_document_for(public_base_url)),
-    }
-}
-
 /// Who may call the runtime API.
 enum ApiAdmission<'a> {
     /// Configured tokens are checked before a request body is read.
@@ -1220,126 +1199,6 @@ fn response_budget_exempt(method: &str) -> bool {
             | api::METHOD_SESSION_ENVIRONMENTS_DEACTIVATE
             | api::METHOD_SESSION_PROFILES_APPLY
     )
-}
-
-/// Query parameters of the OAuth authorization callback (RFC 6749 §4.1.2).
-/// `code` is a one-time secret credential; this handler must never log it.
-#[derive(Deserialize)]
-struct OAuthCallbackQuery {
-    #[serde(default)]
-    state: Option<String>,
-    #[serde(default)]
-    code: Option<String>,
-    #[serde(default)]
-    iss: Option<String>,
-    #[serde(default)]
-    error: Option<String>,
-    #[serde(default)]
-    error_description: Option<String>,
-}
-
-async fn oauth_callback(
-    State(state): State<Arc<GatewayState>>,
-    Query(query): Query<OAuthCallbackQuery>,
-) -> (StatusCode, Html<String>) {
-    let callback = credentials::CredentialCallback {
-        state: query.state.unwrap_or_default(),
-        code: query.code.map(credentials::SecretValue::new),
-        issuer: query.iss,
-        error: query.error,
-        error_description: query.error_description,
-    };
-    // The callback is hit by external authorization servers and carries no
-    // tenant header; its universe resolves from server-side flow state (the
-    // hashed `state` parameter), never from request-supplied values.
-    let api = match &state.resolution {
-        UniverseResolution::FixedApi { api } => api.clone(),
-        UniverseResolution::Multi { runtime, .. } => {
-            let state_hash = credentials::state_hash(&callback.state);
-            match store_pg::find_credential_flow_universe(runtime.stores().pool(), &state_hash)
-                .await
-            {
-                Ok(Some(universe_id)) => match runtime.state_for(universe_id).await {
-                    Ok(universe) => universe.api.clone(),
-                    Err(error) => {
-                        tracing::error!(target: "temporal_runtime", %error, "oauth callback universe resolution failed");
-                        return callback_failure_page();
-                    }
-                },
-                Ok(None) => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        callback_page(
-                            "Invalid authorization callback",
-                            "The authorization state is unknown or expired. Start a new login and try again.",
-                        ),
-                    );
-                }
-                Err(error) => {
-                    tracing::error!(target: "temporal_runtime", %error, "oauth callback flow lookup failed");
-                    return callback_failure_page();
-                }
-            }
-        }
-    };
-    match api.complete_oauth_callback(callback).await {
-        OAuthCallbackOutcome::Completed { grant_id } => (
-            StatusCode::OK,
-            callback_page(
-                "Authorization complete",
-                &format!(
-                    "Lightspeed stored the credential as grant {}. You can close this window.",
-                    html_escape(&grant_id)
-                ),
-            ),
-        ),
-        OAuthCallbackOutcome::Failed { message } => (
-            StatusCode::OK,
-            callback_page(
-                "Authorization failed",
-                &format!(
-                    "The authorization did not complete: {}. You can close this window and retry with a new login.",
-                    html_escape(&message)
-                ),
-            ),
-        ),
-        OAuthCallbackOutcome::Rejected { message } => (
-            StatusCode::BAD_REQUEST,
-            callback_page(
-                "Invalid authorization callback",
-                &format!(
-                    "{}. Start a new login and try again.",
-                    html_escape(&message)
-                ),
-            ),
-        ),
-    }
-}
-
-fn callback_failure_page() -> (StatusCode, Html<String>) {
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        callback_page(
-            "Authorization failed",
-            "Lightspeed could not process the authorization callback. Start a new login and try again.",
-        ),
-    )
-}
-
-fn callback_page(title: &str, body: &str) -> Html<String> {
-    Html(format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>{title}</title></head>\
-         <body style=\"font-family: system-ui, sans-serif; max-width: 40rem; margin: 4rem auto;\">\
-         <h1>{title}</h1><p>{body}</p></body></html>"
-    ))
-}
-
-fn html_escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
 }
 
 #[cfg(test)]

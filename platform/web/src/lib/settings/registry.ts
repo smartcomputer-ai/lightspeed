@@ -104,6 +104,12 @@ const lastOpened = (key: string) => ({
   isEmpty: (id: string | null) => !id,
 });
 
+/// A user's own default profile for new sessions; a null profileId is "no
+/// profile", chosen over a universe default.
+export interface PersonalProfileDefault {
+  profileId: string | null;
+}
+
 /// A workspace and the file open last in it.
 export interface WorkspaceFile {
   workspaceId: string;
@@ -192,6 +198,20 @@ export const SETTINGS = {
     key: `lightspeed:sessions:metadata-filter:${universeId}`,
     defaultValue: EMPTY_FILTER,
     parse: parseSessionMetadataFilter,
+  })),
+  /// The profile this user starts new sessions from in a universe, over the
+  /// universe's default (see lib/sessions/default-profile.ts). Null follows
+  /// the universe; a null profileId starts without a profile.
+  defaultSessionProfile: defineSettingFamily("defaultSessionProfile", (universeId: string) => ({
+    key: `lightspeed:sessions:default-profile:${universeId}`,
+    defaultValue: null as PersonalProfileDefault | null,
+    parse: (stored: unknown): PersonalProfileDefault | undefined => {
+      const value = record(stored);
+      if (!value) return undefined;
+      if (value.profileId === null) return { profileId: null };
+      return typeof value.profileId === "string" && value.profileId ? { profileId: value.profileId } : undefined;
+    },
+    isEmpty: (choice: PersonalProfileDefault | null) => choice === null,
   })),
   /// The handle of the universe opened last, for the landing redirect.
   lastUniverse: defineSetting<string | null>("lastUniverse", {

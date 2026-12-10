@@ -8,7 +8,8 @@
 use super::*;
 use uuid::Uuid;
 
-/// What a request addresses: one universe, or the deployment.
+/// What a request addresses: one universe, or the deployment. A request
+/// for a vault method addresses the deployment.
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
 )]
@@ -93,12 +94,17 @@ pub enum MethodGroup {
     Environments,
     #[serde(rename = "bots")]
     Bots,
-    /// `credentials/*` except leasing.
+    /// `credentials/*` except leasing: the credentials of a vault.
     #[serde(rename = "credentials")]
     Credentials,
-    /// `credentials/grants/lease`: resolving a brokered credential for delivery.
+    /// `credentials/lease`: resolving a retrievable credential of a universe
+    /// for delivery.
     #[serde(rename = "credentials/lease")]
     CredentialsLease,
+    /// `providers/*`: the model providers and GitHub Apps of a vault,
+    /// including the installations of GitHub Apps.
+    #[serde(rename = "providers")]
+    Providers,
     #[serde(rename = "deployment/universes")]
     DeploymentUniverses,
     /// Environment providers and their universe bindings.
@@ -106,10 +112,19 @@ pub enum MethodGroup {
     DeploymentEnvironmentProviders,
     #[serde(rename = "deployment/sessions")]
     DeploymentSessions,
+    /// Shared vaults and the vault lists of universes.
+    #[serde(rename = "deployment/vaults")]
+    DeploymentVaults,
+    /// The deployment's model catalog files, merged.
+    #[serde(rename = "deployment/model-catalog")]
+    DeploymentModelCatalog,
+    /// `vaults/list`: the vaults a universe uses.
+    #[serde(rename = "vaults")]
+    Vaults,
 }
 
 impl MethodGroup {
-    pub const ALL: [MethodGroup; 15] = [
+    pub const ALL: [MethodGroup; 19] = [
         Self::Session,
         Self::SessionDelete,
         Self::BlobsPut,
@@ -122,9 +137,13 @@ impl MethodGroup {
         Self::Bots,
         Self::Credentials,
         Self::CredentialsLease,
+        Self::Providers,
         Self::DeploymentUniverses,
         Self::DeploymentEnvironmentProviders,
         Self::DeploymentSessions,
+        Self::DeploymentVaults,
+        Self::DeploymentModelCatalog,
+        Self::Vaults,
     ];
 
     /// The stored and wire spelling.
@@ -142,9 +161,13 @@ impl MethodGroup {
             Self::Bots => "bots",
             Self::Credentials => "credentials",
             Self::CredentialsLease => "credentials/lease",
+            Self::Providers => "providers",
             Self::DeploymentUniverses => "deployment/universes",
             Self::DeploymentEnvironmentProviders => "deployment/environment-providers",
             Self::DeploymentSessions => "deployment/sessions",
+            Self::DeploymentVaults => "deployment/vaults",
+            Self::DeploymentModelCatalog => "deployment/model-catalog",
+            Self::Vaults => "vaults",
         }
     }
 
@@ -159,7 +182,15 @@ impl MethodGroup {
             Self::DeploymentUniverses
                 | Self::DeploymentEnvironmentProviders
                 | Self::DeploymentSessions
+                | Self::DeploymentVaults
+                | Self::DeploymentModelCatalog
         )
+    }
+
+    /// The families that manage what a vault holds: their methods address a
+    /// vault, never a universe.
+    pub fn is_vault_contents(self) -> bool {
+        matches!(self, Self::Credentials | Self::Providers)
     }
 
     /// The group a method belongs to, from its name. `None` for
@@ -193,14 +224,22 @@ impl MethodGroup {
                 Self::Environments
             } else if group("bots/") {
                 Self::Bots
-            } else if method == "credentials/grants/lease" {
+            } else if method == crate::METHOD_CREDENTIALS_LEASE {
                 Self::CredentialsLease
             } else if group("credentials/") {
                 Self::Credentials
+            } else if group("providers/") {
+                Self::Providers
+            } else if group("vaults/") {
+                Self::Vaults
+            } else if group("deployment/vaults/") || group("deployment/universes/vaults/") {
+                Self::DeploymentVaults
             } else if group("deployment/universes/") {
                 Self::DeploymentUniverses
             } else if group("deployment/environment-provider") {
                 Self::DeploymentEnvironmentProviders
+            } else if group("deployment/model-catalog/") {
+                Self::DeploymentModelCatalog
             } else {
                 return None;
             },
@@ -287,8 +326,9 @@ impl ResourceRef {
     }
 }
 
-/// Who sees a root's tree. Sessions start unshared (`restricted`) and are
-/// shared with the universe once, one way; everything else is shared.
+/// Who sees a root's tree. Sessions start unshared (`restricted`), may be
+/// shared with the universe, and may be made unshared again; everything
+/// else is shared.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum Visibility {
@@ -338,7 +378,8 @@ pub enum UniverseAction {
     CloseSession,
     DeleteSession,
     SetSessionRetention,
-    /// Share an unshared session with the universe.
+    /// Share an unshared session with the universe, or make a shared one
+    /// unshared again.
     ShareSession,
     CreateProfile,
     ManageProfile,
@@ -366,6 +407,9 @@ pub enum MethodAccess {
     Service,
     /// A deployment method: it addresses the deployment.
     Deployment,
+    /// A vault method: it addresses one shared vault, and the action is what
+    /// it does there.
+    Vault(VaultAction),
 }
 
 impl MethodAccess {
@@ -375,12 +419,13 @@ impl MethodAccess {
             Self::Universe(_) => MethodScope::Universe,
             Self::Service => MethodScope::Service,
             Self::Deployment => MethodScope::Deployment,
+            Self::Vault(_) => MethodScope::Vault,
         }
     }
 
     /// The least universe role a person should hold to call the method, for
-    /// gates built on this contract. `None` for machine and deployment
-    /// methods. Ownership rules (a Contributor closing only their own unshared work)
+    /// gates built on this contract. `None` for machine, deployment and
+    /// vault methods. Ownership rules (a Contributor closing only their own unshared work)
     /// are the gate's to add.
     pub const fn recommended_role(self) -> Option<RecommendedRole> {
         use UniverseAction::*;
@@ -428,6 +473,7 @@ pub fn method_access(method: &str) -> Option<MethodAccess> {
     }
     crate::operations::universe_method_access(method)
         .or_else(|| crate::deployment::deployment_method_access(method))
+        .or_else(|| crate::vaults::vault_method_access(method))
 }
 
 /// The session a method acts on: every `session/` method but the list.
@@ -457,6 +503,18 @@ pub struct SessionShareParams {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionShareResponse {
+    pub access: ResourceAccessSummary,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionUnshareParams {
+    pub session_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionUnshareResponse {
     pub access: ResourceAccessSummary,
 }
 
@@ -508,11 +566,15 @@ mod tests {
             ("mcp/servers/put", Some(MethodGroup::Mcp)),
             ("environments/jobs/create", Some(MethodGroup::Environments)),
             ("bots/create", Some(MethodGroup::Bots)),
-            ("credentials/grants/import", Some(MethodGroup::Credentials)),
+            ("credentials/create", Some(MethodGroup::Credentials)),
+            ("credentials/lease", Some(MethodGroup::CredentialsLease)),
+            ("providers/put", Some(MethodGroup::Providers)),
             (
-                "credentials/grants/lease",
-                Some(MethodGroup::CredentialsLease),
+                "providers/installations/connect",
+                Some(MethodGroup::Providers),
             ),
+            ("oauth-clients/create", None),
+            ("sign-ins/start", None),
             (
                 "deployment/universes/create",
                 Some(MethodGroup::DeploymentUniverses),
@@ -525,6 +587,23 @@ mod tests {
                 "deployment/environment-provider-bindings/list",
                 Some(MethodGroup::DeploymentEnvironmentProviders),
             ),
+            (
+                "deployment/vaults/create",
+                Some(MethodGroup::DeploymentVaults),
+            ),
+            (
+                "deployment/universes/vaults/put",
+                Some(MethodGroup::DeploymentVaults),
+            ),
+            (
+                "deployment/model-catalog/read",
+                Some(MethodGroup::DeploymentModelCatalog),
+            ),
+            ("deployment/model-catalog/unknown", None),
+            ("vaults/list", Some(MethodGroup::Vaults)),
+            ("vault/providers/put", None),
+            ("credentials/import", None),
+            ("vaults/unknown", None),
             ("initialize", None),
             ("deployment/identity/apply", None),
             ("access/policy/put", None),
@@ -600,10 +679,16 @@ mod tests {
                 "{}",
                 spec.method
             );
+            assert_eq!(
+                group.is_vault_contents(),
+                spec.scope == MethodScope::Vault,
+                "{}",
+                spec.method
+            );
         }
         // Machine methods have distinct families for external gates.
         assert_eq!(
-            MethodGroup::of(METHOD_CREDENTIALS_GRANTS_LEASE),
+            MethodGroup::of(METHOD_CREDENTIALS_LEASE),
             Some(MethodGroup::CredentialsLease)
         );
     }
@@ -631,8 +716,10 @@ mod tests {
             Some(RecommendedRole::Operator)
         );
         for method in [
-            METHOD_CREDENTIALS_GRANTS_LEASE,
+            METHOD_CREDENTIALS_LEASE,
             METHOD_DEPLOYMENT_UNIVERSES_CREATE,
+            METHOD_DEPLOYMENT_VAULTS_CREATE,
+            METHOD_PROVIDERS_PUT,
         ] {
             assert_eq!(
                 method_access(method).and_then(MethodAccess::recommended_role),

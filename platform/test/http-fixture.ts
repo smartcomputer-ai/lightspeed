@@ -13,7 +13,8 @@ export function decodeHttpRequest(input: string | Request | URL, init?: RequestI
     const matched = new RegExp(`^${pattern}$`).exec(url.pathname);
     if (!matched) continue;
     const path = Object.fromEntries(names.map((name, i) => [name, decodeURIComponent(matched[i + 1]!)]));
-    const params: Record<string, any> = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+    // A binary upload's body is bytes or a stream, read by the fixture itself.
+    const params: Record<string, any> = typeof init?.body === "string" && init.body ? JSON.parse(init.body) as Record<string, unknown> : {};
     for (const field of spec.pathFields) {
       const parameter = spec.parameters.find(parameter => parameter.in === "path" && parameter.name === field.parameter);
       const schema = (parameter && "schema" in parameter ? parameter.schema : {}) as { type?: string };

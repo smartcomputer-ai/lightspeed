@@ -4,14 +4,17 @@
 /// The shape is the engine's `RequestHeader`.
 export type RequestHeader =
   | { type: "literal"; value: string }
-  | { type: "credential"; grantId: string };
+  | { type: "credential"; credentialId: string; vault?: string | null };
 
-/// One editable header row. `value` is the plain value or the grant id.
+/// One editable header row. `value` is the plain value or the credential id;
+/// `vault` is the vault holding that credential, kept from the stored header until
+/// the row picks another credential.
 export interface RequestHeaderRow {
   key: number;
   name: string;
   source: RequestHeader["type"];
   value: string;
+  vault?: string | null;
 }
 
 /// What one owner of headers adds to the shared rules. The engine applies the
@@ -23,6 +26,10 @@ export interface RequestHeaderOwner {
   reservedPrefixes: readonly string[];
   /// Where to configure Authorization instead of adding it as a header.
   authorizationHint: string;
+  /// Whether a credential header names the vault holding its credential. A model
+  /// endpoint's headers take credentials from the provider's own vault and must
+  /// not name one.
+  namesVault: boolean;
 }
 
 /// Names whose value is a secret by convention. A plain value is shown to
@@ -59,7 +66,8 @@ export function requestHeaderRows(
     key: index + 1,
     name,
     source: header.type,
-    value: header.type === "literal" ? header.value : header.grantId,
+    value: header.type === "literal" ? header.value : header.credentialId,
+    ...(header.type === "credential" && header.vault ? { vault: header.vault } : {}),
   }));
 }
 
@@ -106,7 +114,11 @@ export function requestHeadersInput(owner: RequestHeaderOwner, rows: RequestHead
     }
     headers[name] = row.source === "literal"
       ? { type: "literal", value }
-      : { type: "credential", grantId: value };
+      : {
+        type: "credential",
+        credentialId: value,
+        ...(owner.namesVault && row.vault ? { vault: row.vault } : {}),
+      };
   }
   return { headers };
 }
@@ -114,7 +126,7 @@ export function requestHeadersInput(owner: RequestHeaderOwner, rows: RequestHead
 /// A header's value as a summary shows it: the plain value, or which
 /// credential supplies it. Never a token.
 export function requestHeaderSummary(header: RequestHeader): string {
-  return header.type === "literal" ? header.value : `credential ${header.grantId}`;
+  return header.type === "literal" ? header.value : `credential ${header.credentialId}`;
 }
 
 /// What an MCP server reserves: its transport and protocol headers, the
@@ -127,6 +139,7 @@ export const MCP_SERVER_HEADER_OWNER: RequestHeaderOwner = {
   ]),
   reservedPrefixes: ["x-lightspeed-"],
   authorizationHint: "Use the Authentication setting for the Authorization header.",
+  namesVault: true,
 };
 
 /// What a model endpoint reserves: the transport's headers and the
@@ -137,4 +150,5 @@ export const MODEL_ENDPOINT_HEADER_OWNER: RequestHeaderOwner = {
   ]),
   reservedPrefixes: [],
   authorizationHint: "The provider's API key is sent as the Authorization header; it cannot be set here.",
+  namesVault: false,
 };

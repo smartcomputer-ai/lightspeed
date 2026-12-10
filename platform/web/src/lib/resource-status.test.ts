@@ -1,24 +1,24 @@
 import { expect, it } from "vitest";
 import type { Environment, McpServer, SecretProvider } from "@/api";
-import { environmentStatus, grantStatus, mcpServerStatus, modelProviderStatus } from "./resource-status";
+import { environmentStatus, credentialStatus, mcpServerStatus, modelProviderStatus } from "./resource-status";
 
 const provider: SecretProvider = {
-  providerId: "openai", credentialId: "model:openai", usableForModels: true, providerKind: "modelApiKey",
-  config: { type: "modelApiKey" }, status: "active", hasCredential: true, createdAtMs: 1, updatedAtMs: 1,
+  providerId: "openai", providerRowId: "model:openai", usableForModels: true, providerKind: "modelApiKey",
+  config: { type: "modelApiKey" }, status: "active", hasSecret: true, createdAtMs: 1, updatedAtMs: 1,
 };
 
 it("explains missing model credentials and gives disabled state precedence", () => {
-  expect(modelProviderStatus({ ...provider, hasCredential: false })).toMatchObject({ label: "No API key yet", tone: "warning" });
-  expect(modelProviderStatus({ ...provider, hasCredential: false, status: "disabled" })).toEqual({ label: "Disabled", tone: "neutral" });
-  expect(modelProviderStatus({ ...provider, config: { type: "modelEndpoint", endpoint: { baseUrl: "http://localhost:11434/v1", apiKinds: ["openai:completions"] } }, hasCredential: false })).toEqual({ label: "Active", tone: "positive" });
+  expect(modelProviderStatus({ ...provider, hasSecret: false })).toMatchObject({ label: "No API key yet", tone: "warning" });
+  expect(modelProviderStatus({ ...provider, hasSecret: false, status: "disabled" })).toEqual({ label: "Disabled", tone: "neutral" });
+  expect(modelProviderStatus({ ...provider, config: { type: "modelEndpoint", endpoint: { baseUrl: "http://localhost:11434/v1", apiKinds: ["openai:completions"] } }, hasSecret: false })).toEqual({ label: "Active", tone: "positive" });
 });
 
 it("keeps configuration readiness distinct from failed or revoked OAuth connections", () => {
-  const oauth: SecretProvider = { ...provider, config: { type: "modelOAuth", grantId: "login" } };
+  const oauth: SecretProvider = { ...provider, config: { type: "modelOAuth", credentialId: "login" } };
   expect(modelProviderStatus(oauth)).toMatchObject({ label: "Needs sign-in", tone: "warning" });
   expect(modelProviderStatus(oauth, { status: "needsReauth" })).toMatchObject({ label: "Needs sign-in", description: "Sign in again to reconnect" });
-  expect(grantStatus({ status: "failed" })).toEqual({ label: "Connection failed", tone: "danger" });
-  expect(grantStatus({ status: "revoked" })).toEqual({ label: "Revoked", tone: "neutral" });
+  expect(credentialStatus({ status: "failed" })).toEqual({ label: "Connection failed", tone: "danger" });
+  expect(credentialStatus({ status: "revoked" })).toEqual({ label: "Revoked", tone: "neutral" });
 });
 
 it("labels environment display status and explains it with the lifecycle message", () => {

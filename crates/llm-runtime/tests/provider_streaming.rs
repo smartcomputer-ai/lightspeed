@@ -266,6 +266,7 @@ fn generation_request(api_kind: ProviderApiKind, user: BlobRef) -> LlmGeneration
             processing_tier: None,
             compaction: None,
             params: None,
+            input_types: None,
         },
     }
 }

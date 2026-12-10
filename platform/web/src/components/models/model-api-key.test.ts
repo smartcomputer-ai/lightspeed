@@ -47,17 +47,17 @@ describe("provider model catalog", () => {
     expect(
       providerModelCatalog(
         [
-          model("openrouter", "openai/gpt-5.5"),
-          model("openrouter", "openai/gpt-5.5", "openai:responses"),
-          model("openrouter", "openai/gpt-5.5"),
+          model("openrouter", "openai/gpt-6.2-sol"),
+          model("openrouter", "openai/gpt-6.2-sol", "openai:responses"),
+          model("openrouter", "openai/gpt-6.2-sol"),
         ],
         "openrouter",
         "",
       ),
     ).toEqual([
       {
-        model: "openai/gpt-5.5",
-        displayName: "openai/gpt-5.5",
+        model: "openai/gpt-6.2-sol",
+        displayName: "openai/gpt-6.2-sol",
         apiKinds: ["openai:completions", "openai:responses"],
       },
     ]);
@@ -89,17 +89,17 @@ describe("provider model catalog", () => {
 
   it("orders provider models by their reported creation date", () => {
     const older = {
-      ...model("openai", "gpt-5.4"),
+      ...model("openai", "gpt-6.1-terra"),
       createdAtMs: 1_700_000_000_000,
     };
     const newer = {
-      ...model("openai", "gpt-5.6-sol"),
+      ...model("openai", "gpt-6.2-sol"),
       createdAtMs: 1_800_000_000_000,
     };
     expect(
       providerModelCatalog([older, newer], "openai", "").map(
         (entry) => entry.model,
       ),
-    ).toEqual(["gpt-5.6-sol", "gpt-5.4"]);
+    ).toEqual(["gpt-6.2-sol", "gpt-6.1-terra"]);
   });
 });

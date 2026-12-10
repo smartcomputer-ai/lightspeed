@@ -7,8 +7,8 @@ use crate::{
     ActiveToolBatch, AwaitOutcome, BlobRef, CompletedToolBatch, ContextEntryId, ContextEntryInput,
     CoreAgentEvent, CoreAgentEventProposal, CoreAgentJoins, CoreAgentState, CoreAgentStatus,
     DomainError, EventSeq, InteractionId, InteractionRecord, InteractionStatus, LlmFinish,
-    LlmUsage, PlanningError, PromiseId, RunConfig, RunId, SteeringId, SubmissionId, ToolBatchId,
-    ToolCallId, TurnId, TurnOutcome, TurnState, TurnStatus,
+    LlmUsage, PlanningError, PromiseId, RunConfig, RunId, RunModelFacts, SteeringId, SubmissionId,
+    ToolBatchId, ToolCallId, TurnId, TurnOutcome, TurnState, TurnStatus,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,8 +71,8 @@ pub struct AcceptedRun {
     pub source: RunSource,
     pub run_config: RunConfig,
     /// As on [`AcceptedRunEvent`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input_limit_tokens: Option<u32>,
+    #[serde(flatten)]
+    pub model_facts: RunModelFacts,
     pub config_revision: u64,
     /// Durable event-log position and wall-clock time of acceptance. These
     /// metadata facts let current-state readers page runs without replaying
@@ -127,8 +127,8 @@ pub struct ActiveRun {
     pub input_delivered: bool,
     pub run_config: RunConfig,
     /// As on [`AcceptedRunEvent`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input_limit_tokens: Option<u32>,
+    #[serde(flatten)]
+    pub model_facts: RunModelFacts,
     pub config_revision: u64,
     pub first_seq: EventSeq,
     pub accepted_at_ms: u64,
@@ -335,12 +335,14 @@ pub struct AcceptedRunEvent {
     pub submission_id: Option<SubmissionId>,
     pub source: RunSource,
     pub run_config: RunConfig,
-    /// The input capacity the provider reported for this run's model when the run
-    /// was prepared. A fact about the run rather than a request from its caller, so it
-    /// sits beside `run_config` and out of submission identity. Absent when nothing was
-    /// reported or the session declares a limit for that model.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input_limit_tokens: Option<u32>,
+    /// What run preparation resolved about this run's model: its input limit, the
+    /// input types it reads, and its setting defaults. A fact about the run rather
+    /// than a request from its caller, so it sits beside `run_config` and out of
+    /// submission identity. Absent facts are unknown. A session that declares a limit
+    /// for this model gets no resolved limit here. Flattened, so runs recorded when
+    /// the limit was the only fact decode with just that.
+    #[serde(flatten)]
+    pub model_facts: RunModelFacts,
     pub config_revision: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notify_on_terminal: Vec<RunTerminalNotifyIntent>,
@@ -355,9 +357,9 @@ pub struct RunRequestCommand {
     pub source: RunRequestSource,
     pub run_config: RunConfig,
     /// As on [`AcceptedRunEvent`]. Run preparation sets this, so a retried submission
-    /// that finds a different answer from the provider is still the same submission.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input_limit_tokens: Option<u32>,
+    /// that resolves different facts is still the same submission.
+    #[serde(flatten)]
+    pub model_facts: RunModelFacts,
     /// Cross-session notify-intents recorded at admission: on this run's
     /// terminal event, signal each holder workflow with its token (the
     /// holder-side promise id). The edge event is the subscription.
@@ -706,10 +708,9 @@ fn terminal_run_proposal(
         (TurnStatus::Completed, Some(TurnOutcome::ContextLimit { failure_ref }))
             if !state.context.compaction.is_pending()
                 && active_run.context_recovery.recovery_attempted_turn_id != Some(turn.turn_id)
-                && (state.lifecycle.config.as_ref().is_none_or(|config| {
-                    !crate::core::components::context::compaction_enabled(config)
-                }) || active_run.context_recovery.attempts
-                    >= crate::core::components::context::MAX_CONTEXT_RECOVERY_ATTEMPTS
+                && (!crate::core::components::context::compaction_enabled(state)
+                    || active_run.context_recovery.attempts
+                        >= crate::core::components::context::MAX_CONTEXT_RECOVERY_ATTEMPTS
                     || crate::core::components::context::standalone_prefix_ids(state)
                         .is_empty()) =>
         {
@@ -911,7 +912,7 @@ pub(crate) fn apply_event(
                 submission_id,
                 source,
                 run_config,
-                input_limit_tokens,
+                model_facts,
                 config_revision,
                 notify_on_terminal,
                 requested_by: _,
@@ -943,7 +944,7 @@ pub(crate) fn apply_event(
                 submission_id: submission_id.clone(),
                 source: source.clone(),
                 run_config: run_config.clone(),
-                input_limit_tokens: *input_limit_tokens,
+                model_facts: model_facts.clone(),
                 config_revision: *config_revision,
                 first_seq: seq,
                 accepted_at_ms: observed_at_ms,
@@ -987,7 +988,7 @@ pub(crate) fn apply_event(
                 input_consumed_by_turn_id: None,
                 input_delivered: false,
                 run_config: queued.run_config,
-                input_limit_tokens: queued.input_limit_tokens,
+                model_facts: queued.model_facts,
                 config_revision: queued.config_revision,
                 first_seq: queued.first_seq,
                 accepted_at_ms: queued.accepted_at_ms,
@@ -1468,4 +1469,83 @@ fn compact_terminal_source(mut source: RunSource) -> RunSource {
         }
     }
     source
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+    use crate::{ModelInputType, ModelSettingDefaults};
+
+    fn accepted(model_facts: RunModelFacts) -> AcceptedRunEvent {
+        AcceptedRunEvent {
+            run_id: RunId::new(1),
+            submission_id: None,
+            source: RunSource::Input { input: Vec::new() },
+            run_config: RunConfig::default(),
+            model_facts,
+            config_revision: 1,
+            notify_on_terminal: Vec::new(),
+            requested_by: None,
+        }
+    }
+
+    #[test]
+    fn an_accepted_run_event_from_before_model_facts_decodes_with_only_its_limit() {
+        let recorded = serde_json::json!({
+            "run_id": 1,
+            "submission_id": null,
+            "source": { "type": "input", "input": [] },
+            "run_config": {},
+            "input_limit_tokens": 200000,
+            "config_revision": 1
+        });
+        let event: AcceptedRunEvent = serde_json::from_value(recorded.clone()).unwrap();
+        assert_eq!(
+            event.model_facts,
+            RunModelFacts {
+                input_limit_tokens: Some(200_000),
+                ..RunModelFacts::default()
+            }
+        );
+        assert_eq!(serde_json::to_value(&event).unwrap(), recorded);
+
+        let without: AcceptedRunEvent = serde_json::from_value(serde_json::json!({
+            "run_id": 1,
+            "submission_id": null,
+            "source": { "type": "input", "input": [] },
+            "run_config": {},
+            "config_revision": 1
+        }))
+        .unwrap();
+        assert!(without.model_facts.is_empty());
+    }
+
+    #[test]
+    fn model_facts_serialize_beside_run_config() {
+        let event = accepted(RunModelFacts {
+            input_limit_tokens: Some(64_000),
+            input_types: Some(BTreeSet::from([ModelInputType::Text, ModelInputType::Pdf])),
+            model_defaults: ModelSettingDefaults {
+                reasoning_effort: Some("low".to_owned()),
+                max_output_tokens: Some(4_096),
+                compaction: Some(crate::CompactionPolicy::Disabled),
+            },
+        });
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(value["input_limit_tokens"], 64_000);
+        assert_eq!(value["input_types"], serde_json::json!(["text", "pdf"]));
+        assert_eq!(
+            value["model_defaults"],
+            serde_json::json!({
+                "reasoning_effort": "low",
+                "max_output_tokens": 4096,
+                "compaction": { "mode": "disabled" }
+            })
+        );
+        assert!(value.get("model_facts").is_none());
+        let decoded: AcceptedRunEvent = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, event);
+    }
 }

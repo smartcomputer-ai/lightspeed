@@ -39,7 +39,23 @@ export const PLATFORM_CLIENT_HELPERS = {
   "removeUniverseGrant": "platform/universes/grants/delete",
   "readPlatformUniverse": "platform/universes/read",
   "readUniverseAccessPolicy": "platform/universes/access-policy/read",
-  "putUniverseAccessPolicy": "platform/universes/access-policy/put"
+  "putUniverseAccessPolicy": "platform/universes/access-policy/put",
+  "listVaultRules": "platform/vaults/rules/list",
+  "readVaultRules": "platform/vaults/rules/read",
+  "putVaultRules": "platform/vaults/rules/put",
+  "readUniverseVaultChoices": "platform/universes/vaults/read",
+  "putUniverseVaultChoices": "platform/universes/vaults/put",
+  "listTemplates": "platform/templates/list",
+  "readTemplate": "platform/templates/read",
+  "putTemplate": "platform/templates/put",
+  "deleteTemplate": "platform/templates/delete",
+  "applyTemplate": "platform/templates/apply",
+  "readUniverseTemplates": "platform/universes/templates/read",
+  "putUniverseTemplates": "platform/universes/templates/put",
+  "applyUniverseTemplates": "platform/universes/templates/apply",
+  "readUniverseDocument": "platform/universes/document/read",
+  "putUniverseDocument": "platform/universes/document/put",
+  "deleteUniverseDocument": "platform/universes/document/delete"
 } as const;
 export class PlatformHelpers {
   constructor(private readonly client: PlatformCaller) {}
@@ -153,5 +169,53 @@ export class PlatformHelpers {
   }
   putUniverseAccessPolicy(params: PlatformOperationParams<"platform/universes/access-policy/put">, options: CallOptions = {}): Promise<PlatformOperationResult<"platform/universes/access-policy/put">> {
     return this.client.call("platform/universes/access-policy/put", params, options);
+  }
+  listVaultRules(params: PlatformOperationParams<"platform/vaults/rules/list"> = {}, options: CallOptions = {}): Promise<PlatformOperationResult<"platform/vaults/rules/list">> {
+    return this.client.call("platform/vaults/rules/list", params, options);
+  }
+  readVaultRules(params: PlatformOperationParams<"platform/vaults/rules/read">, options: CallOptions = {}): Promise<PlatformOperationResult<"platform/vaults/rules/read">> {
+    return this.client.call("platform/vaults/rules/read", params, options);
+  }
+  putVaultRules(params: PlatformOperationParams<"platform/vaults/rules/put">, options: CallOptions = {}): Promise<PlatformOperationResult<"platform/vaults/rules/put">> {
+    return this.client.call("platform/vaults/rules/put", params, options);
+  }
+  readUniverseVaultChoices(params: PlatformOperationParams<"platform/universes/vaults/read">, options: CallOptions = {}): Promise<PlatformOperationResult<"platform/universes/vaults/read">> {
+    return this.client.call("platform/universes/vaults/read", params, options);
+  }
+  putUniverseVaultChoices(params: PlatformOperationParams<"platform/universes/vaults/put">, options: CallOptions = {}): Promise<PlatformOperationResult<"platform/universes/vaults/put">> {
+    return this.client.call("platform/universes/vaults/put", params, options);
+  }
+  listTemplates(params: PlatformOperationParams<"platform/templates/list"> = {}, options: CallOptions = {}): Promise<PlatformOperationResult<"platform/templates/list">> {
+    return this.client.call("platform/templates/list", params, options);
+  }
+  readTemplate(params: PlatformOperationParams<"platform/templates/read">, options: CallOptions = {}): Promise<PlatformOperationResult<"platform/templates/read">> {
+    return this.client.call("platform/templates/read", params, options);
+  }
+  putTemplate(params: PlatformOperationParams<"platform/templates/put">, options: CallOptions = {}): Promise<PlatformOperationResult<"platform/templates/put">> {
+    return this.client.call("platform/templates/put", params, options);
+  }
+  deleteTemplate(params: PlatformOperationParams<"platform/templates/delete">, options: CallOptions = {}): Promise<PlatformOperationResult<"platform/templates/delete">> {
+    return this.client.call("platform/templates/delete", params, options);
+  }
+  applyTemplate(params: PlatformOperationParams<"platform/templates/apply">, options: CallOptions = {}): Promise<PlatformOperationResult<"platform/templates/apply">> {
+    return this.client.call("platform/templates/apply", params, options);
+  }
+  readUniverseTemplates(params: PlatformOperationParams<"platform/universes/templates/read">, options: CallOptions = {}): Promise<PlatformOperationResult<"platform/universes/templates/read">> {
+    return this.client.call("platform/universes/templates/read", params, options);
+  }
+  putUniverseTemplates(params: PlatformOperationParams<"platform/universes/templates/put">, options: CallOptions = {}): Promise<PlatformOperationResult<"platform/universes/templates/put">> {
+    return this.client.call("platform/universes/templates/put", params, options);
+  }
+  applyUniverseTemplates(params: PlatformOperationParams<"platform/universes/templates/apply">, options: CallOptions = {}): Promise<PlatformOperationResult<"platform/universes/templates/apply">> {
+    return this.client.call("platform/universes/templates/apply", params, options);
+  }
+  readUniverseDocument(params: PlatformOperationParams<"platform/universes/document/read">, options: CallOptions = {}): Promise<PlatformOperationResult<"platform/universes/document/read">> {
+    return this.client.call("platform/universes/document/read", params, options);
+  }
+  putUniverseDocument(params: PlatformOperationParams<"platform/universes/document/put">, options: CallOptions = {}): Promise<PlatformOperationResult<"platform/universes/document/put">> {
+    return this.client.call("platform/universes/document/put", params, options);
+  }
+  deleteUniverseDocument(params: PlatformOperationParams<"platform/universes/document/delete">, options: CallOptions = {}): Promise<PlatformOperationResult<"platform/universes/document/delete">> {
+    return this.client.call("platform/universes/document/delete", params, options);
   }
 }

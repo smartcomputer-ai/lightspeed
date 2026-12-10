@@ -81,17 +81,18 @@ impl GatewayAgentApi {
         }
         let model = match &request.model {
             Some(model) => model.clone(),
-            None => self
-                .store
-                .read_model_defaults()
-                .await
-                .map_err(model_defaults::map_store_error)?
-                .speech_to_text
-                .ok_or_else(|| {
-                    AgentApiError::model_default_unset(ModelDefaultSlot::SpeechToText)
-                })?,
+            None => {
+                model_defaults::default_model(ModelDefaultSlot::SpeechToText, async {
+                    self.store
+                        .read_model_defaults()
+                        .await
+                        .map_err(model_defaults::map_store_error)
+                })
+                .await?
+            }
         };
         ModelDefaultSlot::SpeechToText.validate_model(&model)?;
+        self.admit_model_config(&model).await?;
         let info = self
             .store
             .stat_blob(&source)

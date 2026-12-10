@@ -3,7 +3,9 @@
 Streamable HTTP MCP facade over a configurable generated subset of the
 universe-scoped Lightspeed HTTP contract. Tools are generated from
 `crates/api/contract`; deployment-level `deployment/*` methods can never be
-exposed.
+exposed. The credential and provider tools act on the universe's own vault:
+Configurator fills in their `vault` with the universe's UUID, and shared vaults
+are not reachable through it.
 
 The product guide, [Configurator MCP](../../docs/documentation/integrating-and-extending/configurator-mcp.md),
 covers the service and its current availability.

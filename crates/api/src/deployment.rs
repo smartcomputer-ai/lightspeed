@@ -38,6 +38,15 @@ pub const METHOD_DEPLOYMENT_PROVIDER_BINDINGS_PUT: &str =
 pub const METHOD_DEPLOYMENT_PROVIDER_BINDINGS_DELETE: &str =
     "deployment/environment-providers/bindings/delete";
 
+pub const METHOD_DEPLOYMENT_VAULTS_CREATE: &str = "deployment/vaults/create";
+pub const METHOD_DEPLOYMENT_VAULTS_LIST: &str = "deployment/vaults/list";
+pub const METHOD_DEPLOYMENT_VAULTS_READ: &str = "deployment/vaults/read";
+pub const METHOD_DEPLOYMENT_VAULTS_PUT: &str = "deployment/vaults/put";
+pub const METHOD_DEPLOYMENT_VAULTS_DELETE: &str = "deployment/vaults/delete";
+pub const METHOD_DEPLOYMENT_UNIVERSES_VAULTS_PUT: &str = "deployment/universes/vaults/put";
+
+pub const METHOD_DEPLOYMENT_MODEL_CATALOG_READ: &str = "deployment/model-catalog/read";
+
 pub const METHOD_DEPLOYMENT_SESSIONS_DELETED_LIST: &str = "deployment/sessions/deleted/list";
 pub const METHOD_DEPLOYMENT_SESSIONS_PURGE: &str = "deployment/sessions/purge";
 
@@ -131,6 +140,12 @@ pub struct DeploymentUniverseCreateParams {
     /// when the universe already exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handle: Option<String>,
+    /// Shared vaults the new universe uses, by UUID or handle, in lookup
+    /// order after its own vault. At most seven, each once. Ignored when the
+    /// universe already exists; change them with
+    /// `deployment/universes/vaults/put`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vaults: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -553,6 +568,55 @@ pub trait DeploymentApiService: Send + Sync {
             "environment provider bindings are unavailable",
         ))
     }
+
+    async fn create_vault(
+        &self,
+        _params: DeploymentVaultCreateParams,
+    ) -> Result<DeploymentVaultCreateResponse, AgentApiError> {
+        Err(AgentApiError::internal("vaults are unavailable"))
+    }
+
+    async fn list_vaults(
+        &self,
+        _params: DeploymentVaultListParams,
+    ) -> Result<DeploymentVaultListResponse, AgentApiError> {
+        Err(AgentApiError::internal("vaults are unavailable"))
+    }
+
+    async fn read_vault(
+        &self,
+        _params: DeploymentVaultReadParams,
+    ) -> Result<DeploymentVaultReadResponse, AgentApiError> {
+        Err(AgentApiError::internal("vaults are unavailable"))
+    }
+
+    async fn put_vault(
+        &self,
+        _params: DeploymentVaultPutParams,
+    ) -> Result<DeploymentVaultReadResponse, AgentApiError> {
+        Err(AgentApiError::internal("vaults are unavailable"))
+    }
+
+    async fn delete_vault(
+        &self,
+        _params: DeploymentVaultDeleteParams,
+    ) -> Result<DeploymentVaultDeleteResponse, AgentApiError> {
+        Err(AgentApiError::internal("vaults are unavailable"))
+    }
+
+    async fn put_universe_vaults(
+        &self,
+        _params: DeploymentUniverseVaultsPutParams,
+    ) -> Result<UniverseVaultListResponse, AgentApiError> {
+        Err(AgentApiError::internal("vaults are unavailable"))
+    }
+
+    async fn read_model_catalog(
+        &self,
+        _params: DeploymentModelCatalogReadParams,
+    ) -> Result<DeploymentModelCatalogReadResponse, AgentApiError> {
+        Err(AgentApiError::internal("the model catalog is unavailable"))
+    }
 }
 
 macro_rules! deployment_api_methods {
@@ -615,7 +679,7 @@ macro_rules! for_each_deployment_operation {
         http: (GET, "/api/v1/universes/{universe}/deployment-provider-bindings", [("universe", "universe")], [], Json, Ok),
 
     $crate::METHOD_DEPLOYMENT_UNIVERSES_CREATE => create_universe($crate::DeploymentUniverseCreateParams) -> $crate::DeploymentUniverseCreateResponse =>
-        ["Create a universe", "Creates a universe for an explicit UUID with optional handle, metadata, protection and future expiry. Protection and expiry are mutually exclusive. Idempotent: existing universes retain all settings. A claimed handle or deleting/deleted UUID returns conflict."], access: $crate::MethodAccess::Deployment,
+        ["Create a universe", "Creates a universe for an explicit UUID with optional handle, metadata, protection, future expiry and shared vaults. Protection and expiry are mutually exclusive. Idempotent: existing universes retain all settings. A claimed handle or deleting/deleted UUID returns conflict."], access: $crate::MethodAccess::Deployment,
         http: (POST, "/api/v1/universes", [], [], Json, CreatedFlag),
     $crate::METHOD_DEPLOYMENT_UNIVERSES_LIST => list_universes($crate::DeploymentUniverseListParams) -> $crate::DeploymentUniverseListResponse =>
         ["List universes", "Returns deployment-wide summaries, including metadata, protection, expiry and deleting universes. The metadata filter requires every supplied key/value pair. Aggregate counts and last session activity are approximate."], access: $crate::MethodAccess::Deployment,
@@ -653,6 +717,27 @@ macro_rules! for_each_deployment_operation {
     $crate::METHOD_DEPLOYMENT_PROVIDER_BINDINGS_DELETE => delete_environment_provider_binding($crate::DeploymentProviderBindingDeleteParams) -> $crate::DeploymentProviderBindingDeleteResponse =>
         ["Delete an environment provider binding", "Stops a universe from using a provider that is not available to all universes. Its open environments on the provider lose access until it is bound again."], access: $crate::MethodAccess::Deployment,
         http: (DELETE, "/api/v1/universes/{universe}/deployment-provider-bindings/{providerId}", [("universe", "universe"), ("providerId", "providerId")], [], Json, Ok),
+    $crate::METHOD_DEPLOYMENT_VAULTS_CREATE => create_vault($crate::DeploymentVaultCreateParams) -> $crate::DeploymentVaultCreateResponse =>
+        ["Create a shared vault", "Creates a vault of credentials and model providers that universes can be given, under a deployment-unique handle, with optional UUID, display name and metadata. Idempotent by handle: an existing vault with the handle is returned unchanged with created false. A UUID that belongs to a universe or another vault returns conflict."], access: $crate::MethodAccess::Deployment,
+        http: (POST, "/api/v1/vaults", [], [], Json, CreatedFlag),
+    $crate::METHOD_DEPLOYMENT_VAULTS_LIST => list_vaults($crate::DeploymentVaultListParams) -> $crate::DeploymentVaultListResponse =>
+        ["List shared vaults", "Returns every shared vault ordered by handle, with how many universes have it. The metadata filter requires every supplied key/value pair. A universe's own vault is not listed."], access: $crate::MethodAccess::Deployment,
+        http: (GET, "/api/v1/vaults", [], ["metadata"], Json, Ok),
+    $crate::METHOD_DEPLOYMENT_VAULTS_READ => read_vault($crate::DeploymentVaultReadParams) -> $crate::DeploymentVaultReadResponse =>
+        ["Read a shared vault", "Returns one shared vault, addressed by UUID or handle, with how many universes have it. A universe's own vault is not addressed here; the vault methods reach it by the universe's id."], access: $crate::MethodAccess::Deployment,
+        http: (GET, "/api/v1/vaults/{vault}", [("vault", "vault")], [], Json, Ok),
+    $crate::METHOD_DEPLOYMENT_VAULTS_PUT => put_vault($crate::DeploymentVaultPutParams) -> $crate::DeploymentVaultReadResponse =>
+        ["Update a shared vault", "Updates the supplied handle, displayName and metadata. Omitted fields keep their values; metadata replaces the complete map. A new handle releases the previous one, so requests using it stop reaching the vault. Claiming another vault's handle returns conflict."], access: $crate::MethodAccess::Deployment,
+        http: (PUT, "/api/v1/vaults/{vault}", [("vault", "vault")], [], Json, Ok),
+    $crate::METHOD_DEPLOYMENT_VAULTS_DELETE => delete_vault($crate::DeploymentVaultDeleteParams) -> $crate::DeploymentVaultDeleteResponse =>
+        ["Delete a shared vault", "Deletes a shared vault with every provider and credential it holds. Refused while any universe has the vault; remove it from their vault lists first."], access: $crate::MethodAccess::Deployment,
+        http: (DELETE, "/api/v1/vaults/{vault}", [("vault", "vault")], [], Json, Ok),
+    $crate::METHOD_DEPLOYMENT_UNIVERSES_VAULTS_PUT => put_universe_vaults($crate::DeploymentUniverseVaultsPutParams) -> $crate::UniverseVaultListResponse =>
+        ["Set a universe's shared vaults", "Replaces the shared vaults a universe uses, by UUID or handle, in lookup order after its own vault, which is never listed. At most seven. Refused when it would remove a vault that one of the universe's MCP servers or environment bindings still refers to; the error names them. Applies from the next request. Returns the universe's list as vaults/list does."], access: $crate::MethodAccess::Deployment,
+        http: (PUT, "/api/v1/universes/{universe}/vaults", [("universe", "universe")], [], Json, Ok),
+    $crate::METHOD_DEPLOYMENT_MODEL_CATALOG_READ => read_model_catalog($crate::DeploymentModelCatalogReadParams) -> $crate::DeploymentModelCatalogReadResponse =>
+        ["Read the model catalog", "Returns the built-in model catalog merged with the deployment's catalog files: the files in the order they apply, default models, provider allow and deny lists, and every entry with the file that set each field. Reads the files only and never contacts a provider, so it shows no listed models or reported facts."], access: $crate::MethodAccess::Deployment,
+        http: (GET, "/api/v1/model-catalog", [], [], Json, Ok),
         }
     };
 }

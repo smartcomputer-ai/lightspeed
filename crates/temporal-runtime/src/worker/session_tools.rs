@@ -127,12 +127,23 @@ impl SessionTools {
         self
     }
 
+    /// Tools over a universe's store, reaching its credential vaults through
+    /// HTTP clients of their own; see [`Self::from_pg_store_with_vaults`] to
+    /// share a deployment's.
     pub fn from_pg_store(store: Arc<PgStore>) -> Self {
+        let vaults = crate::worker::default_vaults(&store);
+        Self::from_pg_store_with_vaults(store, vaults)
+    }
+
+    pub fn from_pg_store_with_vaults(
+        store: Arc<PgStore>,
+        vaults: Arc<crate::credential_vaults::CredentialVaults>,
+    ) -> Self {
         let blobs: Arc<dyn BlobStore> = store.clone();
         let blob_graph: Arc<dyn BlobGraphStore> = store.clone();
         let workspace_store: Arc<dyn VfsWorkspaceStore> = store.clone();
         let environments: Arc<dyn EnvironmentStore> = store.clone();
-        let credentials = EnvironmentCredentialResolver::from_pg_store(store.clone());
+        let credentials = EnvironmentCredentialResolver::from_pg_store(store.clone(), vaults);
         let resolver =
             crate::environments::resolver::EnvironmentResolver::from_pg_store(store.clone());
         Self::new(blobs, workspace_store)

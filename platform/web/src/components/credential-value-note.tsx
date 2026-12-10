@@ -1,5 +1,5 @@
 import { Link } from "react-router-dom";
-import type { CredentialGrantOption } from "@/api";
+import type { CredentialOption } from "@/api";
 import { InfoBox } from "@/components/ui/info-box";
 import { credentialName } from "@/lib/credential-value";
 import { useActionPermissions } from "@/lib/permissions";
@@ -11,22 +11,22 @@ import { cn } from "@/lib/utils";
 /// everyone else sees why the thing will fail.
 export function MissingCredentialValueNotes({
   universeId,
-  grants,
+  credentials,
   className,
 }: {
   universeId: string;
   /// Already narrowed to the credentials that need a value.
-  grants: readonly CredentialGrantOption[];
+  credentials: readonly CredentialOption[];
   className?: string;
 }) {
   const { handle } = useActiveUniverse();
   const canSet = useActionPermissions(universeId).can("configureResource");
-  if (grants.length === 0) return null;
+  if (credentials.length === 0) return null;
   return (
     <div className={cn("grid gap-2", className)}>
-      {grants.map((grant) => (
-        <InfoBox key={grant.grantId} tone="warning">
-          Credential {credentialName(grant)} has no value yet.
+      {credentials.map((credential) => (
+        <InfoBox key={credential.credentialId} tone="warning">
+          Credential {credentialName(credential)} has no value yet.
           {canSet && handle && (
             <>
               {" "}

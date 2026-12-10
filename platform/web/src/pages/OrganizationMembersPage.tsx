@@ -1,8 +1,7 @@
 import { useRef, useState } from "react";
 import { useParams } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import type { PlatformOperationResult } from "@lightspeed-ai/platform-shared";
-import { platformApi, useOrganizations } from "@/lib/platform-api";
+import { platformApi, useOrganizations, type OrganizationView } from "@/lib/platform-api";
 import { organizationAllows } from "@/lib/permissions";
 import { AddIcon, UserAdminIcon, UserIcon } from "@/icons";
 import { Button } from "@/components/ui/button";
@@ -15,7 +14,7 @@ import { PersonDetailsDialog, ROLE_LABELS, ServiceUserDetailsDialog, serviceUser
 
 const UNIVERSE_ROLE_LABELS = { viewer: "Viewers", contributor: "Contributors", operator: "Operators", owner: "Owners" } as const;
 
-type Organization = PlatformOperationResult<"platform/organizations/list">["organizations"][number];
+type Organization = OrganizationView;
 
 /// Everyone with a role in one organization: people and service users, each
 /// row opening its details.

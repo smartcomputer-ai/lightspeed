@@ -4,33 +4,33 @@ import {
   mcpAuthPolicyInput,
   mcpAuthKind,
   mcpAuthenticationSummary,
-  mcpGrantCompatible,
+  mcpCredentialCompatible,
   mcpServerCredentialError,
   mcpServerStatusForCredential,
 } from "./McpServersPage";
 
 describe("MCP server credential ownership", () => {
-  it("accepts only grants matching the server authentication policy", () => {
-    expect(mcpGrantCompatible("requiredBearer", "staticToken")).toBe(true);
-    expect(mcpGrantCompatible("optionalBearer", "mcpOAuth")).toBe(false);
-    expect(mcpGrantCompatible("requiredOAuth", "mcpOAuth")).toBe(true);
-    expect(mcpGrantCompatible("optionalOAuth", "staticToken")).toBe(false);
-    expect(mcpGrantCompatible("none", "staticToken")).toBe(false);
+  it("accepts only credentials matching the server authentication policy", () => {
+    expect(mcpCredentialCompatible("requiredBearer", "staticToken")).toBe(true);
+    expect(mcpCredentialCompatible("optionalBearer", "mcpOAuth")).toBe(false);
+    expect(mcpCredentialCompatible("requiredOAuth", "mcpOAuth")).toBe(true);
+    expect(mcpCredentialCompatible("optionalOAuth", "staticToken")).toBe(false);
+    expect(mcpCredentialCompatible("none", "staticToken")).toBe(false);
   });
 
   it("moves required-auth servers through needs-auth-config with their binding", () => {
     expect(mcpServerStatusForCredential("requiredBearer", "active", ""))
       .toBe("needsAuthConfig");
-    expect(mcpServerStatusForCredential("requiredOAuth", "needsAuthConfig", "authgrant_1"))
+    expect(mcpServerStatusForCredential("requiredOAuth", "needsAuthConfig", "cred_1"))
       .toBe("active");
     expect(mcpServerStatusForCredential("none", "needsAuthConfig", ""))
       .toBe("active");
-    expect(mcpServerStatusForCredential("requiredBearer", "disabled", "authgrant_1"))
+    expect(mcpServerStatusForCredential("requiredBearer", "disabled", "cred_1"))
       .toBe("disabled");
   });
 
   it("rejects credentials on public servers", () => {
-    expect(mcpServerCredentialError("none", "authgrant_1")).toContain(
+    expect(mcpServerCredentialError("none", "cred_1")).toContain(
       "cannot have an access credential",
     );
     expect(mcpServerCredentialError("requiredBearer", "")).toBeNull();
@@ -47,8 +47,8 @@ describe("MCP server credential ownership", () => {
     })).toEqual({
       type: "requiredOAuth",
       resource: "https://mcp.example.com/mcp",
-      scopesDefault: ["read", "write"],
-      protectedResourceMetadataUrl:
+      scopes_default: ["read", "write"],
+      protected_resource_metadata_url:
         "https://mcp.example.com/.well-known/oauth-protected-resource",
     });
   });

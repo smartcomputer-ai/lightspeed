@@ -81,7 +81,7 @@ beforeEach(() => {
     if (isEnvironmentList(path)) return environmentPage(path);
     if (path.endsWith("/environment-registration-keys")) return keys;
     if (path.endsWith("/environment-templates")) return [template];
-    if (path.endsWith("/secrets")) return { grants: [], providers: [] };
+    if (path.endsWith("/secrets")) return { credentials: [], providers: [] };
     if (path.endsWith("/hints")) return { devEnvdEndpoint: null };
     if (path.endsWith("/environment-providers") || path.endsWith("/credentials")) return [];
     throw new Error(`Unexpected request: ${path}`);

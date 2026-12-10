@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
 import { useDocumentTitle } from "@/lib/document-title";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useNavigate, useParams } from "react-router-dom";
+import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { slugify } from "@lightspeed-ai/platform-shared";
-import { AddIcon, DeleteIcon, FormViewIcon, JsonViewIcon, ProfileIcon } from "@/icons";
+import { AddIcon, CopyIcon, DefaultIcon, DeleteIcon, FormViewIcon, JsonViewIcon, ProfileIcon, TemplateIcon } from "@/icons";
 import {
   api,
   type ProfileDocument,
@@ -19,7 +19,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { Button } from "@/components/ui/button";
+import { Button, useInButtonGroup } from "@/components/ui/button";
 import {
   MetadataMapEditor,
 } from "@/components/session/metadata-editor";
@@ -52,11 +52,23 @@ import {
   setupResourceFeatureError,
 } from "@/lib/sessions/resource-features";
 import { useActiveUniverse } from "@/lib/universes";
+import { resolveDefaultProfile, useDefaultSessionProfile } from "@/lib/sessions/default-profile";
 import { cn } from "@/lib/utils";
 import { useActionPermissions } from "@/lib/permissions";
 import { DetailHeader } from "@/components/detail-header";
+import {
+  DropdownMenu,
+  DropdownMenuCheckboxItem,
+  DropdownMenuContent,
+  DropdownMenuGroup,
+  DropdownMenuLabel,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { WithTooltip } from "@/components/ui/tooltip";
 import { MetaToolbar } from "@/components/meta-toolbar";
 import { ListPane, ListPaneBody, ListPaneHeader, ListPaneState, ListRow, ListRowLine } from "@/components/list-pane";
+import { ownerName, ownerSource, useTemplateOwnership } from "@/lib/templates";
+import { TemplateOwnedNote } from "@/components/templates/template-owner";
 
 /// Structured profile editor. Pane = profile list; detail = sectioned form
 /// with a reusable SessionConfig editor and a permanent Edit-as-JSON tab.
@@ -123,6 +135,21 @@ function ProfilePane({
   const permissions = useActionPermissions(universeId);
   const canCreate = permissions.can("createProfile");
   const [createOpen, setCreateOpen] = useCreateParam("profile");
+  // `?new=profile&from=<id>` opens the dialog copying that profile.
+  const [searchParams, setSearchParams] = useSearchParams();
+  const copyFrom = createOpen ? searchParams.get("from") ?? "" : "";
+  const changeCreateOpen = (open: boolean) => {
+    if (open || !searchParams.has("from")) return setCreateOpen(open);
+    const params = new URLSearchParams(searchParams);
+    params.delete("new");
+    params.delete("from");
+    setSearchParams(params, { replace: true });
+  };
+  const ownership = useTemplateOwnership(universeId);
+  const { universe } = useActiveUniverse();
+  const { universeDefault, personal } = useDefaultSessionProfile(universe);
+  const known = profiles.data?.map((profile) => profile.profileId);
+  const defaultProfileId = resolveDefaultProfile(universeDefault, personal, known).profileId;
 
   return (
     <>
@@ -143,29 +170,47 @@ function ProfilePane({
           empty={profiles.data?.length === 0 && "No profiles yet."}
         />
         <ul>
-          {profiles.data?.map((profile) => (
+          {profiles.data?.map((profile) => {
+            const owner = ownership.owner("profile", profile.profileId);
+            return (
             <ListRow
               key={profile.profileId}
               to={`/u/${handle}/profiles/${profile.profileId}`}
               active={profile.profileId === activeId}
               title={profile.displayName ?? profile.profileId}
-              badges={!permissions.can("manageProfile") && (
-                <span className="shrink-0 text-xs text-muted-foreground">Read only</span>
+              badges={(profile.profileId === defaultProfileId || !permissions.can("manageProfile")) && (
+                <>
+                  {profile.profileId === defaultProfileId && (
+                    <span className="shrink-0 text-xs text-muted-foreground" title="New sessions start from this profile">Default</span>
+                  )}
+                  {!permissions.can("manageProfile") && (
+                    <span className="shrink-0 text-xs text-muted-foreground">Read only</span>
+                  )}
+                </>
               )}
               meta={`r${profile.revision}`}
+              // A mark, not a line: the list stays as calm with templates
+              // installed as without. The tooltip names the template.
+              marks={owner ? [{
+                key: "managed", label: `Managed by ${ownerName(owner)}`, icon: TemplateIcon, text: "Managed",
+                tooltip: `Managed by ${ownerName(owner)}; change it in ${ownerSource(owner)}`,
+              }] : undefined}
             >
               <ListRowLine>{profile.description ?? profile.profileId}</ListRowLine>
             </ListRow>
-          ))}
+            );
+          })}
         </ul>
       </ListPaneBody>
       {canCreate && (
         <NewProfileDialog
+          key={copyFrom}
           universeId={universeId}
           handle={handle}
           profiles={profiles.data ?? []}
+          source={copyFrom}
           open={createOpen}
-          onOpenChange={setCreateOpen}
+          onOpenChange={changeCreateOpen}
         />
       )}
     </>
@@ -182,7 +227,14 @@ function ProfileEditor({
   profileId: string;
 }) {
   const permissions = useActionPermissions(universeId);
-  const manage = permissions.can("manageProfile");
+  const owner = useTemplateOwnership(universeId).owner("profile", profileId);
+  // A profile a template manages is changed in the template; to vary it,
+  // someone copies it under a new id.
+  const manage = permissions.can("manageProfile") && !owner;
+  const canCopy = permissions.can("createProfile");
+  const { universe } = useActiveUniverse();
+  const profileDefaults = useDefaultSessionProfile(universe);
+  const [, setSearchParams] = useSearchParams();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const doc = useQuery({
@@ -374,10 +426,24 @@ function ProfileEditor({
             onChange: (value) => switchTab(value as "form" | "json"),
           },
         ]}
-        tools={manage
+        tools={[
+          {
+            kind: "custom" as const,
+            key: "default",
+            node: <DefaultProfileMenu profileId={profileId} defaults={profileDefaults} onError={setError} />,
+          },
+          ...(canCopy
+            ? [{
+                key: "copy",
+                label: "Copy as new profile",
+                icon: <CopyIcon />,
+                onSelect: () => setSearchParams({ new: "profile", from: profileId }),
+              }]
+            : []),
+          ...(manage
           ? [
               {
-                kind: "save",
+                kind: "save" as const,
                 key: "save",
                 label: "Save",
                 dirty,
@@ -394,7 +460,8 @@ function ProfileEditor({
                 onSelect: () => setDeleteOpen(true),
               },
             ]
-          : []}
+          : []),
+        ]}
       />
       <AlertDialog open={deleteOpen && manage} onOpenChange={setDeleteOpen}>
         <AlertDialogContent>
@@ -416,11 +483,12 @@ function ProfileEditor({
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-      {!manage && (
+      {!manage && !owner && (
         <p className="border-b px-4 py-2 text-xs text-muted-foreground">
           Read only — you can view this profile, but cannot change it.
         </p>
       )}
+      {owner && <div className="border-b px-4 py-2"><TemplateOwnedNote owner={owner} /></div>}
       {error && <p className="border-b px-4 py-2 text-sm text-destructive">{error}</p>}
       <div className="min-h-0 flex-1 overflow-y-auto">
         {tab === "json" ? (
@@ -448,6 +516,65 @@ function ProfileEditor({
         )}
       </div>
     </>
+  );
+}
+
+/// Makes this profile the default for new sessions: the member's own, and
+/// (for those who administer the universe) everyone's.
+function DefaultProfileMenu({
+  profileId,
+  defaults,
+  onError,
+}: {
+  profileId: string;
+  defaults: ReturnType<typeof useDefaultSessionProfile>;
+  onError: (message: string) => void;
+}) {
+  const grouped = useInButtonGroup();
+  const { universeDefault, personal } = defaults;
+  const everyone = universeDefault === profileId;
+  // This profile is the member's default by their own choice, or by the
+  // universe's while they have none.
+  const mine = personal ? personal.profileId === profileId : everyone;
+  const label = "Default for new sessions";
+  return (
+    <DropdownMenu>
+      <WithTooltip content={label}>
+        <DropdownMenuTrigger
+          render={<Button variant={grouped ? undefined : "ghost"} size="icon-sm" aria-label={label} />}
+        >
+          <DefaultIcon />
+        </DropdownMenuTrigger>
+      </WithTooltip>
+      <DropdownMenuContent notch align="end" className="w-64">
+        <DropdownMenuGroup>
+          <DropdownMenuLabel>{label}</DropdownMenuLabel>
+          <DropdownMenuCheckboxItem
+            checked={mine}
+            // Unchecked: the universe's default again, or no profile when
+            // this one is the universe's.
+            onCheckedChange={(checked) =>
+              checked ? defaults.setPersonalDefault(profileId)
+              : personal ? defaults.clearPersonalDefault()
+              : defaults.setPersonalDefault(null)}
+          >
+            For me
+          </DropdownMenuCheckboxItem>
+          {defaults.canSetUniverseDefault && (
+            <DropdownMenuCheckboxItem
+              checked={everyone}
+              disabled={defaults.saveUniverseDefault.isPending}
+              onCheckedChange={(checked) =>
+                defaults.saveUniverseDefault.mutate(checked ? profileId : null, {
+                  onError: (error) => onError(error.message),
+                })}
+            >
+              For everyone in this universe
+            </DropdownMenuCheckboxItem>
+          )}
+        </DropdownMenuGroup>
+      </DropdownMenuContent>
+    </DropdownMenu>
   );
 }
 
@@ -586,7 +713,7 @@ function ConfigSection({
   return (
     <Section
       title="Model configuration"
-      description="Choose a model or inherit the universe default when a session is created. Unset reasoning uses the provider default."
+      description="Choose a model or inherit the universe default when a session is created. Unset reasoning uses the model's default."
     >
       <SessionConfigEditor
         readOnly={readOnly}
@@ -596,7 +723,9 @@ function ConfigSection({
         workspaces={options.workspaces}
         workspacesLoading={options.workspacesLoading}
         models={options.models}
+        apiKinds={options.apiKinds}
         defaultModelLabel={options.defaultModelLabel}
+        defaultModel={options.defaultModel}
         profiles={options.profiles}
         environments={options.environments}
         mcpToolDiscovery={options.mcpToolDiscovery}
@@ -646,12 +775,15 @@ function NewProfileDialog({
   universeId,
   handle,
   profiles,
+  source = "",
   open,
   onOpenChange,
 }: {
   universeId: string;
   handle: string;
   profiles: ProfileSummary[];
+  /** The profile to start from when the dialog opens; empty starts empty. */
+  source?: string;
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
@@ -662,7 +794,7 @@ function NewProfileDialog({
   const [displayName, setDisplayName] = useState("");
   const [profileId, setProfileId] = useState("");
   const [idTouched, setIdTouched] = useState(false);
-  const [sourceProfileId, setSourceProfileId] = useState("");
+  const [sourceProfileId, setSourceProfileId] = useState(source);
   const [error, setError] = useState<string | null>(null);
 
   const create = useMutation({

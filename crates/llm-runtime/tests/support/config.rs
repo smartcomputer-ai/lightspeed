@@ -10,6 +10,10 @@ use llm_clients::{
 };
 use std::{env::VarError, path::PathBuf};
 
+/// OpenAI's Chat Completions API refuses function tools on GPT-6 models
+/// unless reasoning effort is `none` (and `gpt-6.2-sol` takes no `none`),
+/// and GPT-6 without reasoning misreads small test images. These suites send
+/// tools and images through that API, so they default to `gpt-5.5`.
 pub fn openai_completions_live_model() -> String {
     env_or_dotenv_var("OPENAI_COMPLETIONS_MODEL")
         .or_else(|_| env_or_dotenv_var("OPENAI_LIVE_MODEL"))
@@ -100,7 +104,7 @@ fn unquote_dotenv_value(value: &str) -> String {
 pub fn openai_responses_live_model() -> String {
     env_or_dotenv_var("OPENAI_RESPONSES_MODEL")
         .or_else(|_| env_or_dotenv_var("OPENAI_LIVE_MODEL"))
-        .unwrap_or_else(|_| "gpt-5.5".to_string())
+        .unwrap_or_else(|_| "gpt-6.1-terra".to_string())
 }
 
 pub fn openai_responses_live_client() -> oai::Client {

@@ -77,6 +77,7 @@ async fn provider_universe(
     calling(
         deployment_caller(),
         operator.create_universe(DeploymentUniverseCreateParams {
+            vaults: Vec::new(),
             handle: None,
             universe_id: universe_id.to_string(),
             metadata: Default::default(),

@@ -170,6 +170,130 @@ explicit `allowServiceUserKeys` restriction and organization permission to
 manage credentials. Platform admins can see the enrolling issuer, subject,
 and matching rule in the organization's settings.
 
+## Manage shared vaults and templates from a pipeline
+
+[Shared vaults](../using-lightspeed/models-and-credentials.md#understand-shared-vaults)
+and [universe templates](universe-templates.md) belong to the deployment,
+not to an organization, so an enrolled organization's pipeline cannot manage
+them. A **deployment workload** can. It is a pipeline identity that the
+federation file declares and gives only the deployment permissions its job
+needs. It authenticates with its workload token, as an enrolled pipeline
+does, so the pipeline holds no Platform Admin's key.
+
+| Permission | What it allows |
+| --- | --- |
+| `manageVaults` | Create, change, and delete shared vaults, their credentials and providers, and the rules that say where they apply. |
+| `manageTemplates` | Create, change, apply, and delete universe templates and their rules. |
+| `managePersonalUniverses` | Act as Organization Admin in every personal organization: create its universes and apply universe documents to them. |
+
+Platform Admins hold all three. Declare a deployment workload under
+`deploymentWorkloads` in the federation file from the example above:
+
+```yaml
+deploymentWorkloads:
+  - name: config-pipeline
+    issuer: cluster
+    subject: "system:serviceaccount:lightspeed-config:apply"
+    serviceAccountUid: 3f0c1e2a-8a51-4c3e-9d0a-5a7f2b9c4e10
+    actions: [manageVaults, manageTemplates]
+```
+
+| Field | Meaning |
+| --- | --- |
+| `name` | Required. Unique among deployment workloads. 1 to 120 printable ASCII characters. The audit log, template pages, and startup errors show it. |
+| `issuer` | Required. The `name` of an entry in `issuers`. That issuer must set `maxTokenLifetimeSeconds`. |
+| `subject` | Required. The exact token subject, at most 1,024 bytes. Patterns are not accepted: a deployment permission goes to one identity. |
+| `serviceAccountUid` | Optional. The token's Kubernetes ServiceAccount UID must match. A ServiceAccount deleted and recreated under the same name is then not trusted. |
+| `actions` | Required. One or more of `manageVaults`, `manageTemplates`, and `managePersonalUniverses`. |
+
+A file can declare deployment workloads without any `enrollment` rules.
+Platform does not start, and reports the problem, when:
+
+- Two entries share a name, or the same issuer and subject.
+- `issuer` names no trusted issuer, or that issuer sets no
+  `maxTokenLifetimeSeconds`.
+- `actions` is empty or lists another permission.
+- An `enrollment` rule for the same issuer matches the subject. An identity
+  is either an organization's pipeline or a deployment workload, never both.
+
+Platform reads the file at startup. A change to an entry, including its
+`actions`, takes effect when Platform restarts. To revoke a deployment
+workload, remove its entry and restart every replica. Its tokens then no
+longer authenticate as the workload.
+
+A token for a declared subject authenticates as the deployment workload, or
+not at all. A token whose ServiceAccount UID differs from
+`serviceAccountUid` is refused. A service user's binding for the same subject
+no longer authenticates, and Platform logs a warning that names it at
+startup. Enrollment with a declared subject returns `403`. Binding a declared
+subject to a service user returns `409`.
+
+### What a deployment workload can do
+
+A deployment workload holds exactly the permissions its entry lists. It is
+never a Platform Admin. Outside personal organizations it has no organization
+or universe access, so it cannot read or change anything inside a universe,
+run sessions, see members, manage keys or users, or change Platform settings.
+
+With `managePersonalUniverses` it is Organization Admin of every personal
+organization, and so Owner of every universe in them. A universe document
+names the organization by its handle, such as `personal-…`; the list and
+member operations show which person each one belongs to. A universe it
+creates there gets that person as its first Owner. Someone who has never
+signed in has no personal organization yet.
+
+Otherwise its run applies vault and template documents only. To name the
+organizations that rules reach, a workload holding `manageVaults` or
+`manageTemplates` can list every shared organization's ID, handle, and name,
+and nothing else of them. Personal organizations are listed only with
+`managePersonalUniverses`; a rule reaches them with the
+`personalOrganizations` scope. A plan names the universes each rule reaches,
+as it does for a Platform Admin.
+
+### Run the pipeline
+
+Mount a projected ServiceAccount token with this Platform's audience, then
+run the same commands as an organization's pipeline. Run `diff` in review
+and `apply` on merge:
+
+```sh
+export LIGHTSPEED_API_URL=https://platform.example.com/api/v1
+export LIGHTSPEED_API_TOKEN_FILE=/var/run/secrets/lightspeed/token
+lightspeed config diff  -f deployment/
+lightspeed config apply -f deployment/
+```
+
+The CLI plans from the permissions the connection holds. An organization
+document in the run is reported as a conflict, and so is a universe, vault,
+or template document whose permission the workload lacks; the message says
+why. As with any conflict, nothing is written. A vault document's
+`secretFrom` reads its secrets from the pipeline's own environment or files,
+so Platform never needs them mounted. `lightspeed connect status` shows the
+workload's name and its deployment permissions.
+
+See [Configuration as code](configuration-as-code.md#declare-a-shared-vault)
+for vault and template documents.
+
+### Audit and attribution
+
+Platform records every request a deployment workload makes as
+`deploymentWorkload.authenticate`, with its name, issuer, and subject. The
+vault and template changes it makes are recorded under its name. **Admin →
+Platform → Audit log** shows the actor as the name followed by *(deployment
+workload)*, and **Admin → Platform → Templates** shows the name as a
+template's last editor.
+
+### Restrict who can act as it
+
+Whoever can obtain a token for the subject acts as the deployment workload.
+For a Kubernetes ServiceAccount, that is whoever can run workloads as that
+ServiceAccount or request a token for it in its namespace. Restrict both, and
+use the ServiceAccount only for this pipeline. A workload with
+`manageTemplates` writes MCP servers and profiles into every universe its
+rules reach, personal ones included; one with `manageVaults` hands secrets to
+universes. One with `managePersonalUniverses` can read everyone's personal
+sessions. Give each pipeline only the permission it needs.
+
 ## Secure the Temporal connection
 
 Every runtime process opens its own connection to the
@@ -222,17 +346,17 @@ callers:
 | Setting | Example | Caller and purpose |
 | --- | --- | --- |
 | `LIGHTSPEED_GATEWAY_BIND` | `0.0.0.0:18080` | Private HTTP API listener (`--bind`; default `127.0.0.1:18080`). |
-| `LIGHTSPEED_PUBLIC_BIND` | `0.0.0.0:18082` | OAuth callback, client metadata, and bot webhook listener (`--public-bind`; default `127.0.0.1:18082`). |
+| `LIGHTSPEED_PUBLIC_BIND` | `0.0.0.0:18082` | Bot webhook listener (`--public-bind`; default `127.0.0.1:18082`). |
 | `LIGHTSPEED_ENVIRONMENT_GATEWAY_BIND` | `0.0.0.0:18083` | Daemon connections and private worker routes (`--environment-bind`; default `127.0.0.1:18083`). |
 | `LIGHTSPEED_API_URL` on Platform | `http://lightspeed-runtime:18080/api/v1` | Private Platform-to-runtime HTTP API base URL. |
-| `LIGHTSPEED_PLATFORM_BASE_URL` | `https://lightspeed.example.com` | Public browser origin used for Platform authentication. |
-| `LIGHTSPEED_PUBLIC_BASE_URL` | `https://lightspeed.example.com` | OAuth callback and bot webhook origin; defaults to the public listener address. |
+| `LIGHTSPEED_PLATFORM_BASE_URL` | `https://lightspeed.example.com` | Public browser origin used for Platform authentication and the MCP sign-in callback. |
+| `LIGHTSPEED_PUBLIC_BASE_URL` | `https://lightspeed.example.com` | Bot webhook origin; defaults to the public listener address. |
 | `LIGHTSPEED_ENVIRONMENT_PUBLIC_BASE_URL` | `https://lightspeed.example.com` | Daemon connection origin; defaults to the environment listener address. Daemons must dial this origin, or one listed in `LIGHTSPEED_ENVIRONMENT_REGISTRATION_URLS`, because they sign it when they register. |
 | `LIGHTSPEED_ENVIRONMENT_GATEWAY_URL` | `http://lightspeed-runtime:18083` | Private base URL workers use for environment routes; omit `/api/v1`. |
 
 An address containing `localhost` is relative to the process using it. Inside
 a container it refers to that container. Conversely, binding to `0.0.0.0`
-does not make that a useful public callback URL. Set the external origins
+does not make that a useful public webhook URL. Set the external origins
 to the public HTTPS addresses when using a reverse proxy.
 
 Preserve paths, query strings, host, and scheme as described in
@@ -240,7 +364,7 @@ Preserve paths, query strings, host, and scheme as described in
 Daemon control and data routes require WebSocket upgrades and long-lived
 connections. Workers also need the private environment route even when the
 public WebSockets are reachable. All three listeners serve `/health` and
-`/ready`; keep the application API listener private even when callbacks and daemon
+`/ready`; keep the application API listener private even when webhooks and daemon
 connections are publicly reachable.
 
 The internal environment token is separate from an API token or a daemon
@@ -431,12 +555,86 @@ It can serve every universe or be limited to selected ones. Follow the
 For an agent to reach a private MCP server, allow private network access
 on the server record and list the endpoint in
 `LIGHTSPEED_MCP_PRIVATE_NETWORKS`. List any separate internal OAuth
-authorization server as well. See [Tools and MCP](../using-lightspeed/tools-and-mcp.md).
+authorization server as well, since the runtime refreshes tokens there.
+
+MCP sign-in runs in the Platform: list the MCP server and its authorization
+server in `LIGHTSPEED_PLATFORM_OAUTH_PRIVATE_NETWORKS` too, by hostname if
+either is reached over plain HTTP. That list does not depend on the server
+record's opt-in: it applies to every sign-in in the deployment, so any member
+who may configure MCP servers can make the Platform contact what it lists.
+List only the specific MCP and authorization hosts, not broad ranges. See
+[Tools and MCP](../using-lightspeed/tools-and-mcp.md).
 
 If you run Configurator, point it to Platform's `/api/v1` and configure
 Platform with the MCP service URL. The managed setup gives the agent a
 restricted Platform service-user key. See
 [Configurator MCP](../integrating-and-extending/configurator-mcp.md).
+
+## Describe models
+
+The runtime keeps a catalog of what it knows about models: input and output
+token limits, which inputs a model reads (text, images, PDFs), tool support,
+reasoning efforts, prices, and default settings. Sessions use it to start
+compaction before a request is too long, to send media only to models that
+read it, and to fill settings a session or profile leaves unset. Pickers use
+it to show and hide models.
+
+The catalog is built in three layers, each overriding the last:
+
+1. Built-in data for OpenAI, Anthropic, and DeepSeek, part of the release.
+2. What the provider reports on its model list (Anthropic, OpenRouter,
+   DeepSeek).
+3. The deployment's own YAML files, named in
+   [`LIGHTSPEED_MODEL_CATALOG_FILES`](../reference/environment-variables.md#default-model-and-provider-transport).
+
+A deployment file sets only what differs:
+
+```yaml
+version: 1
+
+# True of a model wherever it is served.
+models:
+  acme-finetune:
+    input: [text]
+    limits: { context: 32000, output: 8000 }
+
+# Specific to one provider id, as named in its vault.
+providers:
+  litellm:
+    models:
+      deepseek-v4-pro:
+        limits: { context: 128000, output: 32000 }
+      claude-opus-5-5:
+        input: [text, image]   # this proxy drops PDFs
+  openrouter:
+    deny: ["*:free"]
+```
+
+- A model key matches the id itself, its dated snapshots, and the id behind
+  a vendor prefix (`deepseek/deepseek-v4-pro`). Case is ignored, and a dot
+  between digits matches a dash (`claude-opus-5.5`, `claude-opus-5-5`). `*`
+  is a wildcard, and a `match` list adds other ids.
+- A provider entry overrides the general one, and an exact id overrides a
+  wildcard. Prices are accepted only under a provider.
+- `visibility: hidden` leaves a model out of pickers but keeps it usable by
+  name. `visibility: denied`, `deny`, and `allow` refuse a model outright.
+- A model the catalog marks `tools: false` cannot run agents. Unknown tool
+  support counts as supported.
+
+The catalog does not choose which model a session uses. Each universe has its
+own default models: set them under **Models → Defaults**, with `modelDefaults`
+in a [universe document](configuration-as-code.md#sections), or in a
+[template](universe-templates.md) installed in many universes. See
+[Choose universe defaults](../using-lightspeed/models-and-credentials.md#choose-universe-defaults).
+
+If you upgrade from a release whose catalog files set `defaultModels`, remove
+that section before you start the runtime. A file that still has it stops
+startup with an error that names the file and `defaultModels`. Set the same
+models in each universe, or once in a template.
+
+To check what took effect, open **Admin → Platform → Model catalog**. It shows
+the files in the order they apply and which file set each field. It does
+not include what providers report.
 
 ## Verify a configuration change
 
@@ -453,4 +651,4 @@ health check alone cannot establish those results.
 | An object-store setting causes a bucket error | Supply the complete group or remove every `LIGHTSPEED_OBJECT_STORE_*` variable. |
 | New files work but old content is missing | Check the old physical blob location; configuration changes do not migrate bytes. |
 | Credentials cannot be decrypted after restart | Restore the matching master key and universe UUID mapping. |
-| OAuth returns to an internal hostname | Set the public base URL and verify the proxy preserves the intended public origin. |
+| OAuth returns to an internal hostname | Set `LIGHTSPEED_PLATFORM_BASE_URL` to the browser origin and verify the proxy preserves it. |

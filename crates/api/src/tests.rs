@@ -109,28 +109,89 @@ fn session_start_retention_distinguishes_inherit_clear_and_override() {
 }
 
 #[test]
-fn credential_grant_import_params_redact_token_in_debug_output() {
-    let params: CredentialGrantImportParams = serde_json::from_value(json!({
-        "grantId": "authgrant_1",
-        "token": "super-secret-token",
+fn credential_create_params_redact_secret_in_debug_output() {
+    let params: CredentialCreateParams = serde_json::from_value(json!({
+        "vault": "6f9619ff-8b86-4011-b42d-00cf4fc964ff",
+        "credentialId": "cred_1",
+        "secret": "super-secret-token",
         "audience": "https://crm.example.com/mcp"
     }))
-    .expect("deserialize import params");
+    .expect("deserialize create params");
 
     let debug = format!("{params:?}");
 
     assert!(!debug.contains("super-secret-token"), "{debug}");
     assert!(debug.contains("<redacted>"));
-    assert_eq!(params.token, "super-secret-token");
-    assert_eq!(params.exposure, CredentialGrantExposure::Brokered);
+    assert_eq!(params.secret, "super-secret-token");
+    assert_eq!(params.exposure, CredentialExposure::Brokered);
+    assert_eq!(params.oauth, None);
 }
 
 #[test]
-fn credential_grant_lease_response_redacts_token_in_debug_output() {
-    let response = CredentialGrantLeaseResponse {
+fn credential_create_params_with_a_token_set_redact_every_secret_in_debug_output() {
+    let wire = json!({
+        "vault": "6f9619ff-8b86-4011-b42d-00cf4fc964ff",
+        "providerId": "mcp:crm",
+        "exposure": "brokered",
+        "secret": "super-secret-access-token",
+        "audience": "https://crm.example.com/mcp",
+        "oauth": {
+            "kind": "mcp",
+            "refreshToken": "super-secret-refresh-token",
+            "tokenEndpoint": "https://as.example.com/token",
+            "authorizationEndpoint": "https://as.example.com/authorize",
+            "clientId": "client-1",
+            "clientSecret": "super-secret-client-secret",
+            "tokenEndpointAuthMethod": "clientSecretPost",
+            "issuer": "https://as.example.com",
+            "scopesSupported": ["crm.read"]
+        }
+    });
+    let params: CredentialCreateParams =
+        serde_json::from_value(wire.clone()).expect("deserialize token-set create params");
+
+    let debug = format!("{params:?}");
+
+    for secret in [
+        "super-secret-access-token",
+        "super-secret-refresh-token",
+        "super-secret-client-secret",
+    ] {
+        assert!(!debug.contains(secret), "{debug}");
+    }
+    assert!(debug.contains("client-1"), "{debug}");
+    let oauth = params.oauth.as_ref().expect("oauth settings");
+    assert_eq!(oauth.kind, CredentialOAuthKind::Mcp);
+    assert_eq!(
+        oauth.refresh_token.as_deref(),
+        Some("super-secret-refresh-token")
+    );
+    assert_eq!(
+        oauth.token_endpoint_auth_method,
+        Some(TokenEndpointAuthMethod::ClientSecretPost)
+    );
+    assert_eq!(serde_json::to_value(&params).expect("serialize"), wire);
+
+    let minimal: CredentialOAuthSettings = serde_json::from_value(json!({
+        "kind": "custom",
+        "tokenEndpoint": "https://as.example.com/token",
+        "authorizationEndpoint": "https://as.example.com/authorize",
+        "clientId": "client-1"
+    }))
+    .expect("deserialize minimal oauth settings");
+    assert_eq!(minimal.kind, CredentialOAuthKind::Custom);
+    assert_eq!(minimal.refresh_token, None);
+    assert_eq!(minimal.client_secret, None);
+    assert_eq!(minimal.token_endpoint_auth_method, None);
+    assert!(minimal.scopes_supported.is_empty());
+}
+
+#[test]
+fn credential_lease_response_redacts_token_in_debug_output() {
+    let response = CredentialLeaseResponse {
         token: "super-secret-leased-token".to_owned(),
         expires_at_ms: Some(1234),
-        grant_id: "authgrant_1".to_owned(),
+        credential_id: "cred_1".to_owned(),
         provider_kind: CredentialProviderKind::StaticToken,
     };
 
@@ -138,36 +199,16 @@ fn credential_grant_lease_response_redacts_token_in_debug_output() {
 
     assert!(!debug.contains("super-secret-leased-token"), "{debug}");
     assert!(debug.contains("<redacted>"));
-    assert!(debug.contains("authgrant_1"));
+    assert!(debug.contains("cred_1"));
 }
 
 #[test]
-fn credential_client_create_params_redact_client_secret_in_debug_output() {
-    let params: CredentialClientCreateParams = serde_json::from_value(json!({
-        "providerKind": "customOAuth",
-        "authorizationEndpoint": "https://as.example.com/authorize",
-        "tokenEndpoint": "https://as.example.com/token",
-        "remoteClientId": "client-1",
-        "clientSecret": "super-secret-client-secret"
-    }))
-    .expect("deserialize client create params");
-
-    let debug = format!("{params:?}");
-
-    assert!(!debug.contains("super-secret-client-secret"), "{debug}");
-    assert!(debug.contains("<redacted>"));
-    assert_eq!(
-        params.client_secret.as_deref(),
-        Some("super-secret-client-secret")
-    );
-}
-
-#[test]
-fn credential_provider_create_params_redact_credential_in_debug_output() {
+fn credential_provider_create_params_redact_secret_in_debug_output() {
     let params: CredentialProviderCreateParams = serde_json::from_value(json!({
+        "vault": "6f9619ff-8b86-4011-b42d-00cf4fc964ff",
         "providerId": "lightspeed-github",
         "config": {"type": "githubApp", "appId": "12345"},
-        "credential": "-----BEGIN RSA PRIVATE KEY-----\nsuper-secret-key"
+        "secret": "-----BEGIN RSA PRIVATE KEY-----\nsuper-secret-key"
     }))
     .expect("deserialize provider create params");
 
@@ -177,7 +218,7 @@ fn credential_provider_create_params_redact_credential_in_debug_output() {
     assert!(debug.contains("<redacted>"));
     assert!(
         params
-            .credential
+            .secret
             .as_deref()
             .unwrap()
             .contains("super-secret-key")
@@ -189,7 +230,7 @@ fn model_endpoint_headers_are_tagged_values_on_the_wire() {
     let endpoint = json!({
         "baseUrl": "https://router.example/v1",
         "headers": {
-            "x-api-key": { "type": "credential", "grantId": "authgrant_router" },
+            "x-api-key": { "type": "credential", "credentialId": "cred_router" },
             "x-title": { "type": "literal", "value": "Lightspeed" },
         },
         "apiKinds": ["openai:completions"],
@@ -199,7 +240,8 @@ fn model_endpoint_headers_are_tagged_values_on_the_wire() {
     assert_eq!(
         decoded.headers.get("x-api-key"),
         Some(&RequestHeader::Credential {
-            grant_id: "authgrant_router".to_owned(),
+            credential_id: "cred_router".to_owned(),
+            vault: None,
         })
     );
     assert_eq!(
@@ -236,7 +278,7 @@ fn model_endpoint_headers_are_tagged_values_on_the_wire() {
 fn mcp_servers_and_model_endpoints_share_one_header_shape() {
     let headers = json!({
         "x-tenant": { "type": "literal", "value": "acme" },
-        "x-upstream-token": { "type": "credential", "grantId": "authgrant_upstream" },
+        "x-upstream-token": { "type": "credential", "credentialId": "cred_upstream" },
     });
     let expected = BTreeMap::from([
         (
@@ -248,7 +290,8 @@ fn mcp_servers_and_model_endpoints_share_one_header_shape() {
         (
             "x-upstream-token".to_owned(),
             RequestHeader::Credential {
-                grant_id: "authgrant_upstream".to_owned(),
+                credential_id: "cred_upstream".to_owned(),
+                vault: None,
             },
         ),
     ]);
@@ -287,7 +330,7 @@ fn mcp_servers_and_model_endpoints_share_one_header_shape() {
         json!("acme"),
         json!({ "value": "acme" }),
         json!({ "type": "secret", "value": "acme" }),
-        json!({ "type": "credential", "grant_id": "authgrant_upstream" }),
+        json!({ "type": "credential", "credential_id": "cred_upstream" }),
     ] {
         assert!(
             serde_json::from_value::<RequestHeader>(invalid.clone()).is_err(),
@@ -641,23 +684,59 @@ fn mcp_server_put_params_default_approval_is_never_and_revision_optional() {
 }
 
 #[test]
-fn mcp_server_put_decodes_universe_credential_grant_credential() {
+fn mcp_server_put_decodes_a_universe_credential() {
     let params: McpServerPutParams = serde_json::from_value(json!({
         "server": {
             "serverId": "echo",
             "serverUrl": "https://echo.example.com/mcp",
             "defaultServerLabel": "echo",
             "authPolicy": { "type": "requiredBearer" },
-            "credential": { "type": "authGrant", "grantId": "authgrant_1" }
+            "credential": { "type": "credential", "credentialId": "cred_1" }
         }
     }))
     .expect("params");
 
     assert_eq!(
         params.server.credential,
-        Some(McpServerCredential::CredentialGrant {
-            grant_id: "authgrant_1".to_owned(),
+        Some(McpServerCredential::Credential {
+            credential_id: "cred_1".to_owned(),
+            vault: None,
         })
+    );
+}
+
+#[test]
+fn credential_references_name_their_vault_only_when_given() {
+    let shared = McpServerCredential::Credential {
+        credential_id: "tracker-token".to_owned(),
+        vault: Some("research-shared".to_owned()),
+    };
+    let wire = json!({ "type": "credential", "credentialId": "tracker-token", "vault": "research-shared" });
+    assert_eq!(serde_json::to_value(&shared).unwrap(), wire);
+    assert_eq!(
+        serde_json::from_value::<McpServerCredential>(wire).unwrap(),
+        shared
+    );
+
+    let header = RequestHeader::Credential {
+        credential_id: "tracker-token".to_owned(),
+        vault: Some("research-shared".to_owned()),
+    };
+    let wire = json!({ "type": "credential", "credentialId": "tracker-token", "vault": "research-shared" });
+    assert_eq!(serde_json::to_value(&header).unwrap(), wire);
+    assert_eq!(
+        serde_json::from_value::<RequestHeader>(wire).unwrap(),
+        header
+    );
+
+    // Left out, the vault is resolved by the runtime and absent on the wire.
+    let header = RequestHeader::Credential {
+        credential_id: "tracker-token".to_owned(),
+        vault: None,
+    };
+    assert_eq!(
+        serde_json::to_value(&header).unwrap(),
+        json!({ "type": "credential", "credentialId": "tracker-token" })
     );
 }
 
@@ -679,7 +758,7 @@ fn mcp_server_put_rejects_internal_transport_field() {
 #[test]
 fn mcp_session_attachments_reject_removed_connection_and_policy_fields() {
     for (field, value) in [
-        ("authGrantId", json!("authgrant_1")),
+        ("credentialId", json!("cred_1")),
         ("allowedTools", json!(["search"])),
         ("approval", json!("never")),
         ("deferLoading", json!(true)),
@@ -936,6 +1015,7 @@ fn run_view_can_expose_tool_batches() {
         pending_interactions: Vec::new(),
         failure: None,
         earlier_events_omitted: false,
+        model_facts: None,
     };
 
     let value = serde_json::to_value(run).expect("serialize run");
@@ -1246,7 +1326,7 @@ fn code_mode_feature_defaults_and_public_field_names_are_stable() {
 }
 
 #[test]
-fn an_environment_credential_source_is_a_grant_or_a_provider_credential() {
+fn an_environment_credential_source_is_a_credential_or_a_provider_key() {
     let bind = |source: Value| {
         serde_json::from_value::<EnvironmentCredentialBindParams>(json!({
             "environmentId": "build-box",
@@ -1256,15 +1336,31 @@ fn an_environment_credential_source_is_a_grant_or_a_provider_credential() {
     };
     for (wire, source) in [
         (
-            json!({ "type": "authGrant", "grantId": "authgrant_repo" }),
-            EnvironmentCredentialSourceView::CredentialGrant {
-                grant_id: "authgrant_repo".to_owned(),
+            json!({ "type": "credential", "credentialId": "cred_repo" }),
+            EnvironmentCredentialSourceView::Credential {
+                credential_id: "cred_repo".to_owned(),
+                vault: None,
             },
         ),
         (
-            json!({ "type": "authProviderCredential", "providerId": "model:openai" }),
-            EnvironmentCredentialSourceView::CredentialProviderCredential {
+            json!({ "type": "providerKey", "providerId": "model:openai" }),
+            EnvironmentCredentialSourceView::ProviderKey {
                 provider_id: "model:openai".to_owned(),
+                vault: None,
+            },
+        ),
+        (
+            json!({ "type": "credential", "credentialId": "cred_repo", "vault": "research-shared" }),
+            EnvironmentCredentialSourceView::Credential {
+                credential_id: "cred_repo".to_owned(),
+                vault: Some("research-shared".to_owned()),
+            },
+        ),
+        (
+            json!({ "type": "providerKey", "providerId": "model:openai", "vault": "research-shared" }),
+            EnvironmentCredentialSourceView::ProviderKey {
+                provider_id: "model:openai".to_owned(),
+                vault: Some("research-shared".to_owned()),
             },
         ),
     ] {
@@ -1291,7 +1387,7 @@ fn an_environment_credential_source_is_a_grant_or_a_provider_credential() {
         .filter_map(|variant| variant["properties"]["type"]["const"].as_str())
         .collect();
     types.sort_unstable();
-    assert_eq!(types, ["authGrant", "authProviderCredential"]);
+    assert_eq!(types, ["credential", "providerKey"]);
 }
 
 #[test]
@@ -1357,4 +1453,69 @@ fn external_session_content_and_supervision_use_the_shared_wire_shapes() {
         serde_json::to_value(RunFailureKindView::ConversationLost).unwrap(),
         "conversationLost"
     );
+}
+
+#[test]
+fn provider_bindable_is_left_to_the_vault_default_unless_given() {
+    let config = json!({ "type": "modelApiKey" });
+    let create: CredentialProviderCreateParams = serde_json::from_value(
+        json!({ "vault": "shared", "providerId": "openai", "config": config }),
+    )
+    .unwrap();
+    assert_eq!(create.bindable, None);
+    assert!(
+        serde_json::to_value(&create)
+            .unwrap()
+            .get("bindable")
+            .is_none()
+    );
+
+    let put: CredentialProviderPutParams = serde_json::from_value(json!({
+        "vault": "shared",
+        "providerId": "openai",
+        "config": config,
+        "bindable": true,
+        "secret": "sk-secret",
+    }))
+    .unwrap();
+    assert_eq!(put.bindable, Some(true));
+    let debug = format!("{put:?}");
+    assert!(debug.contains("bindable: Some(true)"));
+    assert!(!debug.contains("sk-secret"));
+}
+
+#[test]
+fn a_listed_model_provider_names_the_kind_and_id_of_its_vault() {
+    let view = ModelProviderDiscoveryView {
+        provider_id: "openai".to_owned(),
+        api_kinds: vec!["openai:responses".to_owned()],
+        fetched_at_ms: None,
+        error: None,
+        credential: ModelProviderCredentialStatus::Configured,
+        credential_source: ModelProviderCredentialSource::Vault,
+        vault: Some("7b0c3c1e-0000-4000-8000-000000000001".to_owned()),
+    };
+    let wire = serde_json::to_value(&view).unwrap();
+    assert_eq!(wire["credentialSource"], "vault");
+    assert_eq!(wire["vault"], "7b0c3c1e-0000-4000-8000-000000000001");
+
+    // The deployment-wide key fallback is gone from the vocabulary.
+    assert!(serde_json::from_value::<ModelProviderCredentialSource>(json!("deployment")).is_err());
+}
+
+#[test]
+fn a_new_universe_may_start_with_shared_vaults() {
+    let params: DeploymentUniverseCreateParams = serde_json::from_value(json!({
+        "universeId": "7b0c3c1e-0000-4000-8000-000000000002",
+        "vaults": ["research-shared", "org-default"],
+    }))
+    .unwrap();
+    assert_eq!(params.vaults, ["research-shared", "org-default"]);
+
+    let bare: DeploymentUniverseCreateParams = serde_json::from_value(json!({
+        "universeId": "7b0c3c1e-0000-4000-8000-000000000002",
+    }))
+    .unwrap();
+    assert!(bare.vaults.is_empty());
+    assert!(serde_json::to_value(&bare).unwrap().get("vaults").is_none());
 }

@@ -24,7 +24,7 @@ use crate::{
 };
 
 use super::{
-    BuiltinTool, BuiltinToolContext, BuiltinToolOperation,
+    BuiltinTool, BuiltinToolContext, BuiltinToolOperation, READ_FILE_MEDIA_SENTENCE,
     process_output::encode_process_output,
     shared::{
         ARGV_DESCRIPTION, ProcessPresentation, array_of_strings, boolean, nullable_integer,
@@ -48,7 +48,9 @@ pub(super) fn description(tool: BuiltinTool, scoped_paths: bool) -> String {
             "Get a reference to an immutable file version to share with the user. Use [label](file:handle) to link the file, or ![description](file:handle) to display an image inline, using the returned handle. Does not read or modify file contents. Use path in the attached VFS, or provide snapshot_ref and a path inside a captured snapshot. Subagents can also include the link in their final answer to pass the attachment to their parent."
         }
         BuiltinToolOperation::ReadFile => {
-            "Read a UTF-8 file with optional 1-based line offset and line limit. Images (PNG, JPEG, GIF, WebP) and PDFs are shown to you as media and named by a media: handle. Use [label](media:handle) to link them or ![description](media:handle) to display an image inline."
+            return format!(
+                "Read a UTF-8 file with optional 1-based line offset and line limit. {READ_FILE_MEDIA_SENTENCE}{path_guidance}"
+            );
         }
         BuiltinToolOperation::WriteFile => {
             "Write a complete file, creating parent directories when needed. Provide exactly one of content (UTF-8 text) or content_ref (a full blob reference, recorded handle, or content descriptor). References preserve exact binary bytes."

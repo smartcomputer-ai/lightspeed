@@ -31,7 +31,7 @@ fn live_model() -> String {
     env_or_dotenv_var("OPENAI_RESPONSES_PROMPTS_MODEL")
         .or_else(|_| env_or_dotenv_var("OPENAI_RESPONSES_MODEL"))
         .or_else(|_| env_or_dotenv_var("OPENAI_LIVE_MODEL"))
-        .unwrap_or_else(|_| "gpt-5.5".to_string())
+        .unwrap_or_else(|_| "gpt-6.1-terra".to_string())
 }
 
 #[derive(Default)]
@@ -252,7 +252,7 @@ async fn openai_responses_live_uses_vfs_prompt_instructions() {
                     }],
                 },
                 run_config: run_config(),
-                input_limit_tokens: None,
+                model_facts: Default::default(),
             }),
             max_steps: Some(64),
         })

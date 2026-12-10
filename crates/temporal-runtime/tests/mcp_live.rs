@@ -5,6 +5,7 @@
 
 mod support;
 
+use api::VaultApiService as _;
 use std::{collections::BTreeSet, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 
 use api::{
@@ -1168,10 +1169,12 @@ async fn run_model_key_replacement_live_client(
     };
 
     api.create_credential_provider(api::CredentialProviderCreateParams {
+        vault: api.universe_id().to_string(),
         provider_id: Some(provider_id.clone()),
         display_name: Some("Replaceable key".to_owned()),
         config: api::CredentialProviderConfigInput::ModelApiKey { endpoint: None },
-        credential: Some("key-one".to_owned()),
+        secret: Some("key-one".to_owned()),
+        bindable: None,
     })
     .await?;
     let (first_secret, first_value) = stored_key(store.clone(), row_id.clone()).await?;
@@ -1179,21 +1182,23 @@ async fn run_model_key_replacement_live_client(
 
     let declare = |display_name: Option<&str>,
                    endpoint: Option<api::ModelEndpointConfig>,
-                   credential: &str,
+                   secret: &str,
                    dry_run: bool| {
         api.put_credential_provider(api::CredentialProviderPutParams {
+            vault: api.universe_id().to_string(),
             provider_id: provider_id.clone(),
             display_name: display_name.map(str::to_owned),
             config: api::CredentialProviderConfigInput::ModelApiKey { endpoint },
-            credential: Some(credential.to_owned()),
-            clear_credential: false,
+            secret: Some(secret.to_owned()),
+            clear_secret: false,
             dry_run,
+            bindable: None,
         })
     };
 
     // Declaring the provider as it is changes nothing, not even its secret.
     let same = declare(Some("Replaceable key"), None, "key-one", false).await?;
-    anyhow::ensure!(!same.created && !same.credential_replaced);
+    anyhow::ensure!(!same.created && !same.secret_replaced);
     anyhow::ensure!(
         stored_key(store.clone(), row_id.clone()).await?
             == (first_secret.clone(), first_value.clone()),
@@ -1221,7 +1226,7 @@ async fn run_model_key_replacement_live_client(
 
     // A dry run reports the replacement and writes nothing.
     let preview = declare(Some("Replaced key"), None, "key-two", true).await?;
-    anyhow::ensure!(!preview.created && preview.credential_replaced);
+    anyhow::ensure!(!preview.created && preview.secret_replaced);
     anyhow::ensure!(preview.provider.display_name.as_deref() == Some("Replaced key"));
     anyhow::ensure!(
         stored_key(store.clone(), row_id.clone()).await? == (first_secret.clone(), first_value),
@@ -1230,7 +1235,7 @@ async fn run_model_key_replacement_live_client(
 
     // A changed declaration swaps the key in place and deletes the old value.
     let replaced = declare(Some("Replaced key"), None, "key-two", false).await?;
-    anyhow::ensure!(!replaced.created && replaced.credential_replaced);
+    anyhow::ensure!(!replaced.created && replaced.secret_replaced);
     anyhow::ensure!(replaced.provider.provider_id == provider_id);
     let (second_secret, second_value) = stored_key(store.clone(), row_id.clone()).await?;
     anyhow::ensure!(second_value == "key-two" && second_secret != first_secret);
@@ -1241,7 +1246,7 @@ async fn run_model_key_replacement_live_client(
 
     // Settings alone change without touching the key.
     let renamed = declare(Some("Renamed"), None, "key-two", false).await?;
-    anyhow::ensure!(!renamed.credential_replaced);
+    anyhow::ensure!(!renamed.secret_replaced);
     anyhow::ensure!(renamed.provider.display_name.as_deref() == Some("Renamed"));
     anyhow::ensure!(
         stored_key(store.clone(), row_id.clone()).await? == (second_secret, second_value),
@@ -1255,10 +1260,11 @@ async fn run_model_key_replacement_live_client(
     // what comes back names the credential under the lowercased header, never
     // its token.
     let header_suffix = uuid::Uuid::new_v4().simple().to_string();
-    let header_grant = format!("authgrant_gateway_{header_suffix}");
+    let header_credential = format!("cred_gateway_{header_suffix}");
     let header_token = format!("gateway-live-token-{header_suffix}");
     let credential_header = || api::RequestHeader::Credential {
-        grant_id: header_grant.clone(),
+        credential_id: header_credential.clone(),
+        vault: None,
     };
     let declare_header = |header: api::RequestHeader, dry_run: bool| {
         declare(
@@ -1290,21 +1296,23 @@ async fn run_model_key_replacement_live_client(
         plain.is_err_and(|error| error.kind == api::AgentApiErrorKind::InvalidRequest),
         "a header that carries a secret takes a credential, not a plain value"
     );
-    api.import_credential_grant(api::CredentialGrantImportParams {
-        grant_id: Some(header_grant.clone()),
+    api.create_credential(api::CredentialCreateParams {
+        vault: api.universe_id().to_string(),
+        credential_id: Some(header_credential.clone()),
         provider_id: None,
-        exposure: api::CredentialGrantExposure::Brokered,
-        token: header_token.clone(),
+        exposure: api::CredentialExposure::Brokered,
+        secret: header_token.clone(),
         display_name: Some("Model gateway".to_owned()),
         subject_hint: None,
         scopes: Vec::new(),
         audience: None,
         expires_at_ms: None,
         metadata: None,
+        oauth: None,
     })
     .await?;
     let declared = declare_header(credential_header(), false).await?;
-    anyhow::ensure!(!declared.created && !declared.credential_replaced);
+    anyhow::ensure!(!declared.created && !declared.secret_replaced);
     let api::CredentialProviderConfigView::ModelApiKey {
         endpoint: Some(endpoint),
     } = &declared.provider.config
@@ -1322,7 +1330,7 @@ async fn run_model_key_replacement_live_client(
     );
     let headers_in_document: bool = sqlx::query_scalar(
         "SELECT config_json #> '{endpoint,headers}' IS NOT NULL
-         FROM credentials_providers WHERE universe_id = $1 AND provider_id = $2",
+         FROM credentials_providers WHERE vault_id = $1 AND provider_id = $2",
     )
     .bind(store.config().universe_id)
     .bind(provider_id.as_str())
@@ -1333,8 +1341,9 @@ async fn run_model_key_replacement_live_client(
         "headers are rows beside the provider, not part of its document"
     );
     // A credential that was revoked can no longer be declared for a header.
-    api.revoke_credential_grant(api::CredentialGrantRevokeParams {
-        grant_id: header_grant.clone(),
+    api.revoke_credential(api::CredentialRevokeParams {
+        vault: api.universe_id().to_string(),
+        credential_id: header_credential.clone(),
     })
     .await?;
     let revoked = declare_header(credential_header(), true).await;
@@ -1347,12 +1356,14 @@ async fn run_model_key_replacement_live_client(
     let fresh_id = format!("model:declared_{}", uuid::Uuid::new_v4().simple());
     let preview = api
         .put_credential_provider(api::CredentialProviderPutParams {
+            vault: api.universe_id().to_string(),
             provider_id: fresh_id.clone(),
             display_name: None,
             config: api::CredentialProviderConfigInput::ModelApiKey { endpoint: None },
-            credential: Some("key-fresh".to_owned()),
-            clear_credential: false,
+            secret: Some("key-fresh".to_owned()),
+            clear_secret: false,
             dry_run: true,
+            bindable: None,
         })
         .await?;
     anyhow::ensure!(preview.created);
@@ -1365,22 +1376,28 @@ async fn run_model_key_replacement_live_client(
     );
     let created = api
         .put_credential_provider(api::CredentialProviderPutParams {
+            vault: api.universe_id().to_string(),
             provider_id: fresh_id.clone(),
             display_name: None,
             config: api::CredentialProviderConfigInput::ModelApiKey { endpoint: None },
-            credential: Some("key-fresh".to_owned()),
-            clear_credential: false,
+            secret: Some("key-fresh".to_owned()),
+            clear_secret: false,
             dry_run: false,
+            bindable: None,
         })
         .await?;
-    anyhow::ensure!(created.created && created.provider.has_credential);
+    anyhow::ensure!(created.created && created.provider.has_secret);
     api.delete_credential_provider(api::CredentialProviderDeleteParams {
+        vault: api.universe_id().to_string(),
         provider_id: fresh_id,
     })
     .await?;
 
-    api.delete_credential_provider(api::CredentialProviderDeleteParams { provider_id })
-        .await?;
+    api.delete_credential_provider(api::CredentialProviderDeleteParams {
+        vault: api.universe_id().to_string(),
+        provider_id,
+    })
+    .await?;
     Ok(())
 }
 
@@ -1438,19 +1455,21 @@ async fn run_custom_headers_live_client(
     }));
 
     let suffix = uuid::Uuid::new_v4().simple().to_string();
-    let grant_id = format!("authgrant_upstream_{suffix}");
+    let credential_id = format!("cred_upstream_{suffix}");
     let token = format!("upstream-live-token-{suffix}");
-    api.import_credential_grant(api::CredentialGrantImportParams {
-        grant_id: Some(grant_id.clone()),
+    api.create_credential(api::CredentialCreateParams {
+        vault: api.universe_id().to_string(),
+        credential_id: Some(credential_id.clone()),
         provider_id: None,
-        exposure: api::CredentialGrantExposure::Brokered,
-        token: token.clone(),
+        exposure: api::CredentialExposure::Brokered,
+        secret: token.clone(),
         display_name: Some("Upstream tracker".to_owned()),
         subject_hint: None,
         scopes: Vec::new(),
         audience: None,
         expires_at_ms: None,
         metadata: None,
+        oauth: None,
     })
     .await?;
 
@@ -1465,7 +1484,8 @@ async fn run_custom_headers_live_client(
         (
             "X-Upstream-Token".to_owned(),
             api::RequestHeader::Credential {
-                grant_id: grant_id.clone(),
+                credential_id: credential_id.clone(),
+                vault: None,
             },
         ),
     ]);
@@ -1530,11 +1550,12 @@ async fn run_custom_headers_live_client(
     // without editing the server.
     let rotated = format!("upstream-live-token-rotated-{suffix}");
     let declare = |token: &str, display_name: &str, dry_run: bool| {
-        api.put_credential_grant(api::CredentialGrantPutParams {
-            grant_id: grant_id.clone(),
+        api.put_credential(api::CredentialPutParams {
+            vault: api.universe_id().to_string(),
+            credential_id: credential_id.clone(),
             provider_id: None,
-            exposure: api::CredentialGrantExposure::Brokered,
-            token: Some(token.to_owned()),
+            exposure: api::CredentialExposure::Brokered,
+            secret: Some(token.to_owned()),
             display_name: Some(display_name.to_owned()),
             subject_hint: None,
             scopes: Vec::new(),
@@ -1546,22 +1567,23 @@ async fn run_custom_headers_live_client(
     };
     // Declaring the credential as it is changes nothing.
     let same = declare(&token, "Upstream tracker", false).await?;
-    anyhow::ensure!(!same.created && !same.token_replaced);
-    anyhow::ensure!(same.grant.updated_at_ms == same.grant.created_at_ms);
+    anyhow::ensure!(!same.created && !same.secret_replaced);
+    anyhow::ensure!(same.credential.updated_at_ms == same.credential.created_at_ms);
     // A dry run reports the replacement without making it.
     let preview = declare(&rotated, "Upstream tracker", true).await?;
-    anyhow::ensure!(!preview.created && preview.token_replaced);
+    anyhow::ensure!(!preview.created && preview.secret_replaced);
     // Its settings follow the declaration without touching the token.
     let renamed = declare(&token, "Tracker", false).await?;
-    anyhow::ensure!(!renamed.token_replaced);
-    anyhow::ensure!(renamed.grant.display_name.as_deref() == Some("Tracker"));
+    anyhow::ensure!(!renamed.secret_replaced);
+    anyhow::ensure!(renamed.credential.display_name.as_deref() == Some("Tracker"));
     // What a credential is never changes.
     let exposed = api
-        .put_credential_grant(api::CredentialGrantPutParams {
-            grant_id: grant_id.clone(),
+        .put_credential(api::CredentialPutParams {
+            vault: api.universe_id().to_string(),
+            credential_id: credential_id.clone(),
             provider_id: None,
-            exposure: api::CredentialGrantExposure::Retrievable,
-            token: Some(token.clone()),
+            exposure: api::CredentialExposure::Retrievable,
+            secret: Some(token.clone()),
             display_name: None,
             subject_hint: None,
             scopes: Vec::new(),
@@ -1576,9 +1598,9 @@ async fn run_custom_headers_live_client(
         "exposure is fixed when the credential is made"
     );
     let replaced = declare(&rotated, "Tracker", false).await?;
-    anyhow::ensure!(!replaced.created && replaced.token_replaced);
+    anyhow::ensure!(!replaced.created && replaced.secret_replaced);
     anyhow::ensure!(
-        replaced.grant.grant_id == grant_id,
+        replaced.credential.credential_id == credential_id,
         "replacement keeps the credential id"
     );
     let before_rotation = fixture.seen.lock().await.len();
@@ -1596,8 +1618,9 @@ async fn run_custom_headers_live_client(
     );
 
     // A revoked credential is never sent: discovery fails before any request.
-    api.revoke_credential_grant(api::CredentialGrantRevokeParams {
-        grant_id: grant_id.clone(),
+    api.revoke_credential(api::CredentialRevokeParams {
+        vault: api.universe_id().to_string(),
+        credential_id: credential_id.clone(),
     })
     .await?;
     let requests_before = fixture.seen.lock().await.len();
@@ -1620,6 +1643,434 @@ async fn run_custom_headers_live_client(
     api.delete_mcp_server(McpServerDeleteParams { server_id })
         .await?;
     Ok(())
+}
+
+/// A runtime MCP server whose bearer token and credential header live in a
+/// shared vault attached to the universe. The server names no vault: the
+/// write finds both credentials through the universe's list and records the
+/// vault, and every later use resolves them through that vault alone, both
+/// for discovery in the gateway and for a session's tool call in the worker.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires ./dev.sh infra and LIGHTSPEED_MCP_PRIVATE_NETWORKS allowing loopback"]
+async fn temporal_live_runtime_mcp_tokens_resolve_through_an_attached_shared_vault()
+-> anyhow::Result<()> {
+    use temporal_runtime::{
+        DeploymentStores,
+        gateway::request_context::{RequestContext, with_request_context},
+    };
+    use temporal_workflow::{TemporalConnectionConfig, connect_temporal};
+
+    let _lock = LIVE_TEST_LOCK.lock().await;
+    let _ = dotenvy::dotenv();
+    require_storage_live_env()?;
+
+    let client = connect_temporal(&TemporalConnectionConfig::from_env()?).await?;
+    let deployment = support::live::live_deployment_api(&client).await?;
+    let universe_id = uuid::Uuid::new_v4();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let scenario = SharedVaultMcpScenario {
+        universe_id,
+        vault: format!("live-mcp-vault-{}", &suffix[..12]),
+        server_id: format!("shared_vault_{suffix}"),
+        bearer_credential: format!("cred_bearer_{suffix}"),
+        bearer_token: format!("shared-vault-bearer-{suffix}"),
+        header_credential: format!("cred_header_{suffix}"),
+        header_token: format!("shared-vault-header-{suffix}"),
+        fixture: VaultTokenFixture::start().await?,
+        store: DeploymentStores::from_env().await?.store_for(universe_id),
+    };
+
+    let blobs: Arc<dyn BlobStore> = scenario.store.clone();
+    let llm = Arc::new(SharedVaultScriptedLlm {
+        script: MatrixScriptedLlm {
+            blobs: blobs.clone(),
+            ids: MatrixServerIds {
+                small: scenario.server_id.clone(),
+                large: String::new(),
+                selected: String::new(),
+            },
+        },
+        server_id: scenario.server_id.clone(),
+    }) as Arc<dyn CoreAgentLlm>;
+    let tools = Arc::new(FakeTools::new(blobs)) as Arc<dyn CoreAgentTools>;
+    let state = ActivityState::from_pg_store(scenario.store.clone(), llm, tools)
+        .with_runtime_mcp_from_pg_store(scenario.store.clone())?;
+    let activities = WorkerActivities::for_universe(universe_id, state);
+
+    let as_universe = || RequestContext::local(api::AccessScope::Universe { universe_id });
+    // Setup fails inside this future, so the cleanup below runs for it too.
+    let result = with_request_context(as_universe(), async {
+        let vault_id = with_request_context(
+            RequestContext::local(api::AccessScope::Deployment),
+            scenario.set_up(&deployment),
+        )
+        .await?;
+        run_with_live_worker(activities, |client, task_queue, session_id| {
+            scenario.run(client, task_queue, session_id, vault_id)
+        })
+        .await
+    })
+    .await;
+
+    // The server names the vault, which keeps it attached until it is gone.
+    let server_removed = with_request_context(as_universe(), async {
+        let api = GatewayAgentApi::builder(client.clone(), scenario.store.clone()).build();
+        match api
+            .delete_mcp_server(McpServerDeleteParams {
+                server_id: scenario.server_id.clone(),
+            })
+            .await
+        {
+            Err(error) if error.kind != api::AgentApiErrorKind::NotFound => Err(error.into()),
+            _ => anyhow::Ok(()),
+        }
+    })
+    .await;
+    let cleanup =
+        support::live::remove_test_vault_and_universe(&deployment, universe_id, &scenario.vault)
+            .await;
+    result.and(server_removed).and(cleanup)
+}
+
+struct SharedVaultMcpScenario {
+    universe_id: uuid::Uuid,
+    vault: String,
+    server_id: String,
+    bearer_credential: String,
+    bearer_token: String,
+    header_credential: String,
+    header_token: String,
+    fixture: VaultTokenFixture,
+    store: Arc<store_pg::PgStore>,
+}
+
+impl SharedVaultMcpScenario {
+    /// Create the shared vault with both credentials in it, then the
+    /// universe with the vault attached. Returns the vault's id.
+    async fn set_up(
+        &self,
+        deployment: &temporal_runtime::gateway::GatewayDeploymentApi,
+    ) -> anyhow::Result<String> {
+        use api::{DeploymentApiService as _, VaultApiService as _};
+
+        let vault = deployment
+            .create_vault(api::DeploymentVaultCreateParams {
+                vault_id: None,
+                handle: self.vault.clone(),
+                display_name: Some("Live MCP vault".to_owned()),
+                metadata: Default::default(),
+            })
+            .await?
+            .vault;
+        for (credential_id, token) in [
+            (&self.bearer_credential, &self.bearer_token),
+            (&self.header_credential, &self.header_token),
+        ] {
+            deployment
+                .shared_vault_api(&self.vault)
+                .await?
+                .put_credential(api::CredentialPutParams {
+                    vault: self.vault.clone(),
+                    credential_id: credential_id.clone(),
+                    provider_id: None,
+                    exposure: api::CredentialExposure::Brokered,
+                    secret: Some(token.clone()),
+                    display_name: Some("Shared MCP token".to_owned()),
+                    subject_hint: None,
+                    scopes: Vec::new(),
+                    audience: Some(self.fixture.url.clone()),
+                    expires_at_ms: None,
+                    metadata: None,
+                    dry_run: false,
+                })
+                .await?;
+        }
+        deployment
+            .create_universe(api::DeploymentUniverseCreateParams {
+                universe_id: self.universe_id.to_string(),
+                handle: None,
+                metadata: Default::default(),
+                protected: false,
+                expires_at_ms: None,
+                vaults: vec![self.vault.clone()],
+            })
+            .await?;
+        Ok(vault.vault_id)
+    }
+
+    async fn run(
+        &self,
+        client: Client,
+        task_queue: String,
+        session_id: SessionId,
+        vault_id: String,
+    ) -> anyhow::Result<()> {
+        let model = support::live::openai_live_model();
+        support::live::seed_agent_default(&self.store, &model).await?;
+        let api = GatewayAgentApi::builder(client.clone(), self.store.clone())
+            .with_task_queue(task_queue)
+            .build();
+
+        let created = api
+            .put_mcp_server(McpServerPutParams {
+                server: McpServerInput {
+                    server_id: self.server_id.clone(),
+                    display_name: Some("Shared vault server".to_owned()),
+                    server_url: self.fixture.url.clone(),
+                    default_server_label: "shared".to_owned(),
+                    description: None,
+                    allowed_tools: None,
+                    execution: RemoteMcpExecution::Runtime,
+                    exposure: RemoteMcpExposure::Inject,
+                    approval: RemoteMcpApprovalPolicy::Never,
+                    defer_loading: None,
+                    allow_private_network: true,
+                    auth_policy: api::McpServerAuthPolicy::RequiredBearer,
+                    credential: Some(api::McpServerCredential::Credential {
+                        credential_id: self.bearer_credential.clone(),
+                        vault: None,
+                    }),
+                    headers: std::collections::BTreeMap::from([(
+                        "X-Upstream-Token".to_owned(),
+                        api::RequestHeader::Credential {
+                            credential_id: self.header_credential.clone(),
+                            vault: None,
+                        },
+                    )]),
+                    status: McpServerStatus::Active,
+                },
+                expected_revision: None,
+            })
+            .await?
+            .server;
+        // Neither credential is in the universe's own vault: the write found
+        // both in the attached vault and records it.
+        anyhow::ensure!(
+            created.credential
+                == Some(api::McpServerCredential::Credential {
+                    credential_id: self.bearer_credential.clone(),
+                    vault: Some(vault_id.clone()),
+                }),
+            "the bearer credential is recorded with the shared vault: {:?}",
+            created.credential
+        );
+        anyhow::ensure!(
+            created.headers.get("x-upstream-token")
+                == Some(&api::RequestHeader::Credential {
+                    credential_id: self.header_credential.clone(),
+                    vault: Some(vault_id.clone()),
+                }),
+            "the header credential is recorded with the shared vault: {:?}",
+            created.headers
+        );
+
+        // Discovery in the gateway sends both tokens from the shared vault.
+        anyhow::ensure!(discover_count(&api, &self.server_id).await? > 0);
+        self.fixture
+            .require_tokens("tools/list", &self.bearer_token, &self.header_token)
+            .await?;
+
+        api.start_session(SessionStartParams {
+            engine: None,
+            access: None,
+            metadata: Default::default(),
+            session_id: Some(session_id.as_str().to_owned()),
+            display_name: None,
+            config: Some(
+                SessionConfig {
+                    model: Some(model_to_api(&model)),
+                    features: Some(FeaturesConfig {
+                        mcp: Some(api::McpFeature {
+                            environment: None,
+                            version: api::CURRENT_FEATURE_VERSION,
+                            servers: vec![McpServerAttachment {
+                                server_id: self.server_id.clone(),
+                                tools: None,
+                            }],
+                        }),
+                        ..FeaturesConfig::default()
+                    }),
+                    ..SessionConfig::default()
+                }
+                .into(),
+            ),
+            profile: None,
+            delete_after_close_ms: None,
+            integration: None,
+        })
+        .await?;
+        let started = api
+            .start_run(RunStartParams {
+                session_id: session_id.as_str().to_owned(),
+                source: RunStartSource::Input {
+                    items: vec![InputItem::Text {
+                        provenance_ref: None,
+                        origin: None,
+                        text: "Echo through the shared vault server".to_owned(),
+                    }],
+                },
+                submission_id: None,
+                config: None,
+                notify_on_terminal: None,
+            })
+            .await?;
+        let terminal = wait_for_terminal_run(&api, &session_id, &started.run.id).await;
+        let _ = client
+            .get_workflow_handle::<temporal_workflow::AgentSessionWorkflow>(
+                temporal_workflow::compose_workflow_id(self.universe_id, &session_id),
+            )
+            .terminate(
+                WorkflowTerminateOptions::builder()
+                    .reason("shared vault MCP live test cleanup")
+                    .build(),
+            )
+            .await;
+        let terminal = terminal?;
+        anyhow::ensure!(
+            terminal.status == api::RunStatus::Completed,
+            "the run completes: {terminal:?}"
+        );
+        let output = final_assistant_text(&terminal).unwrap_or_default();
+        anyhow::ensure!(
+            output.contains("small-echo:shared"),
+            "the tool call reached the server: {output}"
+        );
+        // The worker's tool call sends both tokens from the shared vault.
+        self.fixture
+            .require_tokens("tools/call", &self.bearer_token, &self.header_token)
+            .await
+    }
+}
+
+#[derive(Clone)]
+struct VaultTokenFixture {
+    /// Each request's JSON-RPC method, `Authorization` and `X-Upstream-Token`.
+    seen: Arc<Mutex<Vec<(String, String, String)>>>,
+    url: String,
+    _server: Arc<FixtureTask>,
+}
+
+impl VaultTokenFixture {
+    async fn start() -> anyhow::Result<Self> {
+        let inner = Arc::new(Mutex::new(FixtureState::default()));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/mcp", listener.local_addr()?);
+        let state = (inner, seen.clone());
+        let app = Router::new()
+            .route(
+                "/mcp",
+                post(vault_token_fixture_handler).delete(fixture_delete),
+            )
+            .with_state(state);
+        let server = FixtureTask(tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        }));
+        Ok(Self {
+            seen,
+            url,
+            _server: Arc::new(server),
+        })
+    }
+
+    /// Requests of a method reached the server, each with both tokens.
+    async fn require_tokens(&self, method: &str, bearer: &str, header: &str) -> anyhow::Result<()> {
+        let seen = self.seen.lock().await.clone();
+        let requests: Vec<_> = seen.iter().filter(|(seen, _, _)| seen == method).collect();
+        anyhow::ensure!(
+            !requests.is_empty(),
+            "no {method} request reached the server"
+        );
+        let bearer = format!("Bearer {bearer}");
+        anyhow::ensure!(
+            requests
+                .iter()
+                .all(|(_, authorization, token)| authorization == &bearer && token == header),
+            "every {method} request carries both tokens from the shared vault: {requests:?}"
+        );
+        Ok(())
+    }
+}
+
+type VaultTokenFixtureState = (
+    Arc<Mutex<FixtureState>>,
+    Arc<Mutex<Vec<(String, String, String)>>>,
+);
+
+async fn vault_token_fixture_handler(
+    State((inner, seen)): State<VaultTokenFixtureState>,
+    headers: axum::http::HeaderMap,
+    body: Json<Value>,
+) -> Response {
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let method = body
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    seen.lock()
+        .await
+        .push((method, header("authorization"), header("x-upstream-token")));
+    fixture_handler(Path("small".to_owned()), State(inner), body).await
+}
+
+/// Calls the shared vault server's `echo` tool once, then answers with its
+/// result.
+struct SharedVaultScriptedLlm {
+    script: MatrixScriptedLlm,
+    server_id: String,
+}
+
+#[async_trait]
+impl CoreAgentLlm for SharedVaultScriptedLlm {
+    async fn generate(
+        &self,
+        request: LlmGenerationRequest,
+    ) -> Result<LlmGenerationResult, CoreAgentIoError> {
+        let latest = request
+            .request
+            .context
+            .entries
+            .iter()
+            .rev()
+            .find_map(|entry| match &entry.kind {
+                ContextEntryKind::ToolResult { .. } => Some(entry.content.content_ref.clone()),
+                _ => None,
+            });
+        let Some(result_ref) = latest else {
+            let binding =
+                scripted_injected_tool(&request, &self.server_id, "echo").ok_or_else(|| {
+                    CoreAgentIoError::Failed {
+                        message: format!("server {} offers no injected echo tool", self.server_id),
+                    }
+                })?;
+            return self
+                .script
+                .tool_call(
+                    &request,
+                    binding.tool_name.as_str(),
+                    "shared_vault_echo",
+                    json!({"value": "shared"}),
+                )
+                .await;
+        };
+        let result = self
+            .script
+            .blobs
+            .read_text(&result_ref)
+            .await
+            .map_err(io_error)?;
+        require_contains(&result, "small-echo:shared", "shared_vault_echo")?;
+        self.script
+            .final_result(&request, &format!("shared vault MCP completed: {result}"))
+            .await
+    }
 }
 
 async fn run_unavailable_server_live_client(
@@ -2824,15 +3275,12 @@ fn expected_configurator_tool_names() -> anyhow::Result<BTreeSet<String>> {
         .as_array()
         .ok_or_else(|| anyhow::anyhow!("HTTP catalog has no operations array"))?
         .iter()
-        .filter(|entry| entry["scope"].as_str() == Some("universe"))
+        // Configurator offers the universe's methods and the vault methods,
+        // which it addresses at the universe's own vault.
+        .filter(|entry| matches!(entry["scope"].as_str(), Some("universe" | "vault")))
         .filter_map(|entry| entry["operationId"].as_str())
         .filter(|method| !excluded.contains(*method))
         .map(|method| {
-            let method = method.replacen(
-                "credentials/github/installations/",
-                "credentials/github/installs/",
-                1,
-            );
             let suffix: String = method
                 .chars()
                 .map(|character| {

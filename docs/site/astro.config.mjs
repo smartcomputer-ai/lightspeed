@@ -83,6 +83,7 @@ export default defineConfig({
           { slug: 'deployment/self-hosting' },
           { slug: 'deployment/multi-tenancy' },
           { slug: 'deployment/configuration-as-code' },
+          { slug: 'deployment/universe-templates' },
           { slug: 'deployment/configuration' },
           { slug: 'deployment/operations' },
           { slug: 'deployment/upgrades-and-recovery' },

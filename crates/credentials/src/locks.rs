@@ -1,9 +1,9 @@
-//! Per-grant token renewal serialization.
+//! Per-credential token renewal serialization.
 //!
 //! Renewal (OAuth refresh, on-demand minting) must be single-flight per
-//! grant: with refresh-token rotation, a double refresh is destructive
+//! credential: with refresh-token rotation, a double refresh is destructive
 //! because several authorization servers treat refresh-token reuse as theft
-//! and revoke the whole grant chain. Adapters implement [`GrantRefreshLock`];
+//! and revoke the whole grant chain. Adapters implement [`CredentialRefreshLock`];
 //! `store-pg` uses a Postgres advisory lock so the guarantee holds across
 //! processes. The broker acquires the lock around every renewal.
 
@@ -12,14 +12,14 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 
-use crate::{CredentialGrantId, CredentialRegistryError};
+use crate::{CredentialId, CredentialRegistryError};
 
 /// Held for the duration of a refresh; dropping it releases the lock.
-pub struct GrantLockGuard {
+pub struct CredentialLockGuard {
     _guard: Box<dyn std::any::Any + Send>,
 }
 
-impl GrantLockGuard {
+impl CredentialLockGuard {
     pub fn new(guard: impl std::any::Any + Send) -> Self {
         Self {
             _guard: Box::new(guard),
@@ -28,45 +28,45 @@ impl GrantLockGuard {
 }
 
 #[async_trait]
-pub trait GrantRefreshLock: Send + Sync {
-    /// Acquire the exclusive refresh lock for `grant_id`, waiting until any
+pub trait CredentialRefreshLock: Send + Sync {
+    /// Acquire the exclusive refresh lock for `credential_id`, waiting until any
     /// concurrent holder releases it.
-    async fn lock_grant(
+    async fn lock_credential(
         &self,
-        grant_id: &CredentialGrantId,
-    ) -> Result<GrantLockGuard, CredentialRegistryError>;
+        credential_id: &CredentialId,
+    ) -> Result<CredentialLockGuard, CredentialRegistryError>;
 }
 
 /// Process-local lock manager for tests and the in-memory stores. Production
 /// deployments with multiple workers need a store-backed lock instead.
 #[derive(Default)]
-pub struct InMemoryGrantLocks {
-    locks: Mutex<BTreeMap<CredentialGrantId, Arc<tokio::sync::Mutex<()>>>>,
+pub struct InMemoryCredentialLocks {
+    locks: Mutex<BTreeMap<CredentialId, Arc<tokio::sync::Mutex<()>>>>,
 }
 
-impl InMemoryGrantLocks {
+impl InMemoryCredentialLocks {
     pub fn new() -> Self {
         Self::default()
     }
 }
 
 #[async_trait]
-impl GrantRefreshLock for InMemoryGrantLocks {
-    async fn lock_grant(
+impl CredentialRefreshLock for InMemoryCredentialLocks {
+    async fn lock_credential(
         &self,
-        grant_id: &CredentialGrantId,
-    ) -> Result<GrantLockGuard, CredentialRegistryError> {
+        credential_id: &CredentialId,
+    ) -> Result<CredentialLockGuard, CredentialRegistryError> {
         let lock = {
             let mut locks = self
                 .locks
                 .lock()
                 .map_err(|_| CredentialRegistryError::Store {
-                    message: "grant lock table poisoned".to_owned(),
+                    message: "credential lock table poisoned".to_owned(),
                 })?;
-            locks.entry(grant_id.clone()).or_default().clone()
+            locks.entry(credential_id.clone()).or_default().clone()
         };
         let guard = lock.lock_owned().await;
-        Ok(GrantLockGuard::new(guard))
+        Ok(CredentialLockGuard::new(guard))
     }
 }
 
@@ -75,16 +75,23 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn in_memory_locks_serialize_same_grant() {
-        let locks = Arc::new(InMemoryGrantLocks::new());
-        let grant_id = CredentialGrantId::new("authgrant_1");
+    async fn in_memory_locks_serialize_same_credential() {
+        let locks = Arc::new(InMemoryCredentialLocks::new());
+        let credential_id = CredentialId::new("cred_1");
 
-        let guard = locks.lock_grant(&grant_id).await.expect("first lock");
+        let guard = locks
+            .lock_credential(&credential_id)
+            .await
+            .expect("first lock");
 
         let locks_clone = locks.clone();
-        let grant_clone = grant_id.clone();
-        let contender =
-            tokio::spawn(async move { locks_clone.lock_grant(&grant_clone).await.map(|_| ()) });
+        let credential_clone = credential_id.clone();
+        let contender = tokio::spawn(async move {
+            locks_clone
+                .lock_credential(&credential_clone)
+                .await
+                .map(|_| ())
+        });
         // The contender cannot finish while the guard is held.
         tokio::task::yield_now().await;
         assert!(!contender.is_finished());
@@ -97,16 +104,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn in_memory_locks_do_not_block_distinct_grants() {
-        let locks = InMemoryGrantLocks::new();
+    async fn in_memory_locks_do_not_block_distinct_credentials() {
+        let locks = InMemoryCredentialLocks::new();
 
         let _first = locks
-            .lock_grant(&CredentialGrantId::new("authgrant_1"))
+            .lock_credential(&CredentialId::new("cred_1"))
             .await
-            .expect("first grant lock");
+            .expect("first credential lock");
         let _second = locks
-            .lock_grant(&CredentialGrantId::new("authgrant_2"))
+            .lock_credential(&CredentialId::new("cred_2"))
             .await
-            .expect("second grant lock");
+            .expect("second credential lock");
     }
 }

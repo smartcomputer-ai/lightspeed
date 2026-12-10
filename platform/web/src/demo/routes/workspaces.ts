@@ -2,14 +2,16 @@
 /// manifest surgery is a port of the server's `vfs.ts` against the same
 /// engine manifest shape (snake_case, kind-tagged, totals recomputed after
 /// every change). A "commit" here is a fresh snapshot ref plus a revision
-/// bump on the workspace row; the head manifest lives on the record.
-import { Hono } from "hono";
+/// bump on the workspace row; the head manifest lives on the record. A new
+/// head that changes a path an installed template owns is refused.
+import { Hono, type Context } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { DEMO_WORKSPACE_UPLOAD_LIMITS, workspaceUploadBodyBytes, workspaceUploadSchemaFor, prepareWorkspaceUpload, workspaceDownload, WorkspaceTransferError, workspaceEntryDeleteSchema, removeWorkspaceEntry } from "@lightspeed-ai/platform-shared";
 import { workspaceEntryRenameSchema, renameWorkspaceEntry, workspaceEntryMoveSchema, moveWorkspaceEntry, workspaceRenameSchema } from "@lightspeed-ai/platform-shared";
 import { workspaceEntriesDeleteSchema, removeWorkspaceEntries, workspaceEntriesMoveSchema, moveWorkspaceEntries } from "@lightspeed-ai/platform-shared";
 import type { VfsDirEntry, VfsFileEntry, VfsTreeEntry, WorkspaceRow, WorkspaceTree } from "@/api";
-import { base64ToBytes, type DemoStore, type WorkspaceRecord } from "../store";
+import { base64ToBytes, type DemoStore, type UniverseState, type WorkspaceRecord } from "../store";
+import { managedBy, managedRefusal, managedWorkspace } from "../template-lock";
 import { badRequest, conflict, notFound, readBody, universeFor } from "./common";
 
 export type Manifest = WorkspaceTree["manifest"];
@@ -48,6 +50,14 @@ export function demoBlobContent(store: DemoStore): Hono {
 
 export function workspaceRoutes(store: DemoStore): Hono {
   const app = new Hono();
+
+  /// Moves the head to a new manifest, unless a template manages the
+  /// workspace: a managed workspace is read-only.
+  const commit = (c: Context, universe: UniverseState, record: WorkspaceRecord, manifest: Manifest) => {
+    const owner = managedWorkspace(store, universe, record.row.workspaceId);
+    if (owner) return managedRefusal(c, owner, "workspace", record.row.workspaceId);
+    return c.json({ workspace: commitHead(store, record, manifest) });
+  };
 
   app.get("/:id/workspaces", (c) => {
     const universe = universeFor(store, c);
@@ -90,9 +100,13 @@ export function workspaceRoutes(store: DemoStore): Hono {
     return c.json(row, 201);
   });
 
+  /// Renames a workspace, unless a template owns it, managed or open.
   app.patch("/:id/workspaces/:workspaceId", async (c) => {
-    const record = universeFor(store, c)?.workspaces.get(c.req.param("workspaceId"));
-    if (!record) return notFound(c);
+    const universe = universeFor(store, c);
+    const record = universe?.workspaces.get(c.req.param("workspaceId"));
+    if (!universe || !record) return notFound(c);
+    const owner = managedBy(store, universe, "workspace", record.row.workspaceId);
+    if (owner) return managedRefusal(c, owner, "workspace", record.row.workspaceId);
     const body = workspaceRenameSchema.safeParse(await c.req.json().catch(() => null));
     if (!body.success) return badRequest(c, "A workspace name and expectedRevision are required");
     if (record.row.revision !== body.data.expectedRevision)
@@ -105,6 +119,9 @@ export function workspaceRoutes(store: DemoStore): Hono {
     const universe = universeFor(store, c);
     const record = universe?.workspaces.get(c.req.param("workspaceId"));
     if (!universe || !record) return notFound(c);
+    // A workspace a template owns, managed or open, is not deleted.
+    const owner = managedBy(store, universe, "workspace", record.row.workspaceId);
+    if (owner) return managedRefusal(c, owner, "workspace", record.row.workspaceId);
     universe.workspaces.delete(record.row.workspaceId);
     return c.json({ workspace: record.row });
   });
@@ -134,10 +151,9 @@ export function workspaceRoutes(store: DemoStore): Hono {
         ),
     }),
     async (c) => {
-      const record = universeFor(store, c)?.workspaces.get(
-        c.req.param("workspaceId"),
-      );
-      if (!record) return notFound(c);
+      const universe = universeFor(store, c);
+      const record = universe?.workspaces.get(c.req.param("workspaceId"));
+      if (!universe || !record) return notFound(c);
       const parsed = workspaceUploadSchemaFor(DEMO_WORKSPACE_UPLOAD_LIMITS).safeParse(await readBody(c));
       if (!parsed.success)
         return badRequest(c, parsed.error.issues[0]?.message ?? "Invalid upload");
@@ -156,7 +172,7 @@ export function workspaceRoutes(store: DemoStore): Hono {
             if (store.blobs.get(input.blobRef)?.bytes !== input.sizeBytes) return badRequest(c, "Unknown blob or size");
           } else entry.blob_ref = store.putBytes(base64ToBytes(input.contentBase64));
         }
-        return c.json({ workspace: commitHead(store, record, manifest) });
+        return commit(c, universe, record, manifest);
       } catch (error) {
         if (error instanceof WorkspaceTransferError)
           return c.json({ error: error.message }, error.status);
@@ -166,14 +182,15 @@ export function workspaceRoutes(store: DemoStore): Hono {
   );
 
   app.post("/:id/workspaces/:workspaceId/rename", async (c) => {
-    const record = universeFor(store, c)?.workspaces.get(c.req.param("workspaceId"));
-    if (!record) return notFound(c);
+    const universe = universeFor(store, c);
+    const record = universe?.workspaces.get(c.req.param("workspaceId"));
+    if (!universe || !record) return notFound(c);
     const parsed = workspaceEntryRenameSchema.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return badRequest(c, "Enter a valid path, name and expectedRevision");
     if (record.row.revision !== parsed.data.expectedRevision)
       return conflict(c, "Workspace changed. Close this dialog and try again.");
     try {
-      return c.json({ workspace: commitHead(store, record, renameWorkspaceEntry(record.manifest, parsed.data.path, parsed.data.name)) });
+      return commit(c, universe, record, renameWorkspaceEntry(record.manifest, parsed.data.path, parsed.data.name));
     } catch (error) {
       if (error instanceof WorkspaceTransferError) return c.json({ error: error.message }, error.status);
       throw error;
@@ -181,14 +198,15 @@ export function workspaceRoutes(store: DemoStore): Hono {
   });
 
   app.post("/:id/workspaces/:workspaceId/move", async (c) => {
-    const record = universeFor(store, c)?.workspaces.get(c.req.param("workspaceId"));
-    if (!record) return notFound(c);
+    const universe = universeFor(store, c);
+    const record = universe?.workspaces.get(c.req.param("workspaceId"));
+    if (!universe || !record) return notFound(c);
     const parsed = workspaceEntryMoveSchema.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return badRequest(c, "Enter a valid path, destination and expectedRevision");
     if (record.row.revision !== parsed.data.expectedRevision)
       return conflict(c, "Workspace changed. Reload and try the move again.");
     try {
-      return c.json({ workspace: commitHead(store, record, moveWorkspaceEntry(record.manifest, parsed.data.path, parsed.data.destination)) });
+      return commit(c, universe, record, moveWorkspaceEntry(record.manifest, parsed.data.path, parsed.data.destination));
     } catch (error) {
       if (error instanceof WorkspaceTransferError) return c.json({ error: error.message }, error.status);
       throw error;
@@ -196,14 +214,15 @@ export function workspaceRoutes(store: DemoStore): Hono {
   });
 
   app.post("/:id/workspaces/:workspaceId/entries/delete", async (c) => {
-    const record = universeFor(store, c)?.workspaces.get(c.req.param("workspaceId"));
-    if (!record) return notFound(c);
+    const universe = universeFor(store, c);
+    const record = universe?.workspaces.get(c.req.param("workspaceId"));
+    if (!universe || !record) return notFound(c);
     const parsed = workspaceEntriesDeleteSchema.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return badRequest(c, "Enter valid paths and expectedRevision");
     if (record.row.revision !== parsed.data.expectedRevision)
       return conflict(c, "Workspace changed. Review the selection and try again.");
     try {
-      return c.json({ workspace: commitHead(store, record, removeWorkspaceEntries(record.manifest, parsed.data.paths)) });
+      return commit(c, universe, record, removeWorkspaceEntries(record.manifest, parsed.data.paths));
     } catch (error) {
       if (error instanceof WorkspaceTransferError) return c.json({ error: error.message }, error.status);
       throw error;
@@ -211,14 +230,15 @@ export function workspaceRoutes(store: DemoStore): Hono {
   });
 
   app.post("/:id/workspaces/:workspaceId/entries/move", async (c) => {
-    const record = universeFor(store, c)?.workspaces.get(c.req.param("workspaceId"));
-    if (!record) return notFound(c);
+    const universe = universeFor(store, c);
+    const record = universe?.workspaces.get(c.req.param("workspaceId"));
+    if (!universe || !record) return notFound(c);
     const parsed = workspaceEntriesMoveSchema.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return badRequest(c, "Enter valid paths, parent and expectedRevision");
     if (record.row.revision !== parsed.data.expectedRevision)
       return conflict(c, "Workspace changed. Reload and try the move again.");
     try {
-      return c.json({ workspace: commitHead(store, record, moveWorkspaceEntries(record.manifest, parsed.data.paths, parsed.data.parent)) });
+      return commit(c, universe, record, moveWorkspaceEntries(record.manifest, parsed.data.paths, parsed.data.parent));
     } catch (error) {
       if (error instanceof WorkspaceTransferError) return c.json({ error: error.message }, error.status);
       throw error;
@@ -226,10 +246,9 @@ export function workspaceRoutes(store: DemoStore): Hono {
   });
 
   app.delete("/:id/workspaces/:workspaceId/entries", (c) => {
-    const record = universeFor(store, c)?.workspaces.get(
-      c.req.param("workspaceId"),
-    );
-    if (!record) return notFound(c);
+    const universe = universeFor(store, c);
+    const record = universe?.workspaces.get(c.req.param("workspaceId"));
+    if (!universe || !record) return notFound(c);
     const parsed = workspaceEntryDeleteSchema.safeParse({
       path: c.req.query("path"),
       expectedRevision: c.req.query("expectedRevision")
@@ -244,13 +263,7 @@ export function workspaceRoutes(store: DemoStore): Hono {
         "Workspace changed. Review the folder or file and try again.",
       );
     try {
-      return c.json({
-        workspace: commitHead(
-          store,
-          record,
-          removeWorkspaceEntry(record.manifest, parsed.data.path),
-        ),
-      });
+      return commit(c, universe, record, removeWorkspaceEntry(record.manifest, parsed.data.path));
     } catch (error) {
       if (error instanceof WorkspaceTransferError)
         return c.json({ error: error.message }, error.status);
@@ -325,7 +338,7 @@ export function workspaceRoutes(store: DemoStore): Hono {
       if (error instanceof VfsPathError) return badRequest(c, error.message);
       throw error;
     }
-    return c.json({ workspace: commitHead(store, record, manifest) });
+    return commit(c, universe!, record, manifest);
   });
 
   app.delete("/:id/workspaces/:workspaceId/files/:path{.+}", (c) => {
@@ -348,7 +361,7 @@ export function workspaceRoutes(store: DemoStore): Hono {
       throw error;
     }
     if (!removed) return notFound(c, "file not found");
-    return c.json({ workspace: commitHead(store, record, manifest) });
+    return commit(c, universe!, record, manifest);
   });
 
 
@@ -450,7 +463,7 @@ function recomputeTotals(manifest: Manifest): void {
 
 /// Advances the head: new snapshot ref, revision + 1, totals from the
 /// manifest — what `vfs/snapshots/commit` + `vfs/workspaces/update` do.
-function commitHead(store: DemoStore, record: WorkspaceRecord, manifest: Manifest): WorkspaceRow {
+export function commitHead(store: DemoStore, record: WorkspaceRecord, manifest: Manifest): WorkspaceRow {
   record.manifest = manifest;
   record.row.headSnapshotRef = store.nextId("snap");
   record.row.revision += 1;

@@ -786,7 +786,7 @@ mod tests {
             input_consumed_by_turn_id: None,
             input_delivered: false,
             run_config: crate::RunConfig::default(),
-            input_limit_tokens: None,
+            model_facts: Default::default(),
             config_revision: 0,
             first_seq: crate::EventSeq::new(1),
             accepted_at_ms: 1,

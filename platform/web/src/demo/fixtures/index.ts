@@ -5,6 +5,8 @@ import { seedPersonalAssistant } from "./personal-assistant";
 import { seedPlatform } from "./platform";
 import { seedSoftwareFactory } from "./software-factory";
 import { seedTechnicalSupport } from "./technical-support";
+import { seedTemplates } from "./templates";
+import { seedVaults } from "./vaults";
 
 export const DEMO_USER: DemoUser = {
   id: "user-ada",
@@ -18,13 +20,18 @@ export const DEMO_USER: DemoUser = {
   updatedAt: "2026-08-20T14:03:00.000Z",
 };
 
-export function createDemoStore(): DemoStore {
+/// `catalogue` seeds the shelf of shared vaults and templates the demo shows
+/// off. Tests of the template and vault engine leave it out, to work from
+/// the starter kit and Sentry alone.
+export function createDemoStore({ catalogue = true }: { catalogue?: boolean } = {}): DemoStore {
   const store = new DemoStore({ ...DEMO_USER });
   seedPlatform(store);
   seedSoftwareFactory(store);
   seedTechnicalSupport(store);
   seedPersonalAssistant(store);
   seedUnsharedWork(store);
+  if (catalogue) seedVaults(store);
+  seedTemplates(store, { catalogue });
   return store;
 }
 

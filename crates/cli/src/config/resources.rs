@@ -16,16 +16,57 @@ use serde_json::{Map, Value, json};
 
 use crate::api_client::HttpAgentApi;
 
-/// What a document addresses: one universe, or the deployment.
+/// What a document addresses: one universe, one shared vault, or the
+/// deployment.
 pub(crate) struct Target {
     pub api: HttpAgentApi,
-    /// The universe's UUID. `None` for the deployment, and for a universe
-    /// that does not exist yet.
+    /// The universe's UUID. `None` for the deployment, for a shared vault,
+    /// and for a universe that does not exist yet.
     pub universe_id: Option<String>,
     pub deployment: bool,
+    /// The handle of the shared vault a vault document addresses.
+    pub vault: Option<String>,
+    /// That vault's UUID. `None` until the vault exists.
+    pub vault_id: Option<String>,
+    /// The UUIDs of the shared vaults a universe uses, by handle, as far as
+    /// they are known: a reference that names its vault by handle is
+    /// compared with what a read returns, which names it by UUID.
+    pub vault_ids: BTreeMap<String, String>,
 }
 
 impl Target {
+    /// A target that addresses one universe, or the deployment when
+    /// `universe_id` is `None` and `deployment` is set.
+    pub(crate) fn new(api: HttpAgentApi, universe_id: Option<String>, deployment: bool) -> Self {
+        Self {
+            api,
+            universe_id,
+            deployment,
+            vault: None,
+            vault_id: None,
+            vault_ids: BTreeMap::new(),
+        }
+    }
+
+    /// A target that addresses a shared vault: its credential requests go to
+    /// the vault. `vault_id` is `None` for a vault that does not exist yet,
+    /// which has no state.
+    pub(crate) fn for_vault(
+        connection: crate::connection::ResolvedConnection,
+        handle: &str,
+        vault_id: Option<String>,
+    ) -> Self {
+        let address = vault_id.clone().unwrap_or_else(|| handle.to_owned());
+        Self {
+            api: HttpAgentApi::with_connection(connection).in_vault(Some(address)),
+            universe_id: None,
+            deployment: false,
+            vault: Some(handle.to_owned()),
+            vault_id,
+            vault_ids: BTreeMap::new(),
+        }
+    }
+
     /// Pin all subsequent requests to the resolved resource, even if its handle
     /// is renamed or reused while reconciliation is in progress.
     pub(crate) fn select_universe(&mut self, universe_id: String) {
@@ -37,10 +78,40 @@ impl Target {
         self.universe_id = Some(universe_id);
     }
 
-    /// Whether there is anything to read: a universe that does not exist yet
-    /// has no state.
+    /// Pin the credential requests of a vault target to the vault's UUID.
+    pub(crate) fn select_vault(&mut self, vault_id: String) {
+        self.api = HttpAgentApi::with_connection(self.api.connection().clone())
+            .in_vault(Some(vault_id.clone()));
+        self.vault_id = Some(vault_id);
+    }
+
+    /// Whether there is anything to read: a universe or vault that does not
+    /// exist yet has no state.
     pub(crate) fn exists(&self) -> bool {
-        self.deployment || self.universe_id.is_some()
+        self.deployment || self.universe_id.is_some() || self.vault_id.is_some()
+    }
+
+    /// Whether the target is a shared vault rather than a universe's own.
+    pub(crate) fn is_shared_vault(&self) -> bool {
+        self.vault.is_some()
+    }
+
+    /// The `bindable` setting a model API key provider has when its entry
+    /// leaves it out: allowed in a universe's own vault, refused in a
+    /// shared one.
+    pub(crate) fn bindable_default(&self) -> bool {
+        !self.is_shared_vault()
+    }
+
+    /// A reference's vault named as a read names it: by UUID.
+    fn vault_by_id(&self, reference: &mut Value) {
+        if let Some(id) = reference
+            .get("vault")
+            .and_then(Value::as_str)
+            .and_then(|vault| self.vault_ids.get(vault))
+        {
+            reference["vault"] = json!(id);
+        }
     }
 
     pub(crate) async fn call(&self, method: &str, params: Value) -> Result<Value> {
@@ -50,7 +121,20 @@ impl Target {
             .map_err(|error| anyhow!("{method}: {error}"))
     }
 
-    fn universe_id(&self) -> Result<&str> {
+    /// The universe's vaults in lookup order, with what each holds, as
+    /// `vaults/list` returns them.
+    pub(crate) async fn vault_list(&self) -> Result<Value> {
+        let connection = crate::connection::ResolvedConnection {
+            universe: Some(self.universe_id()?.to_owned()),
+            ..self.api.connection().clone()
+        };
+        HttpAgentApi::with_connection(connection)
+            .request::<Value, Value>(api::METHOD_VAULTS_LIST, json!({}))
+            .await
+            .map_err(|error| anyhow!("{}: {error}", api::METHOD_VAULTS_LIST))
+    }
+
+    pub(crate) fn universe_id(&self) -> Result<&str> {
         self.universe_id
             .as_deref()
             .context("the universe does not exist yet")
@@ -115,8 +199,15 @@ pub(crate) trait Resource: Send + Sync {
         self.secret_field().is_some()
     }
     /// What a plan says beside creating the resource, for example that it
-    /// is created without the secret the entry leaves out.
-    fn create_note(&self, _id: &str, _entry: &Value, _secret: Option<&str>) -> Option<String> {
+    /// is created without the secret the entry leaves out. `vault` is the
+    /// handle of the shared vault the document addresses, if any.
+    fn create_note(
+        &self,
+        _id: &str,
+        _entry: &Value,
+        _secret: Option<&str>,
+        _vault: Option<&str>,
+    ) -> Option<String> {
         None
     }
     /// Settings that cannot change once the resource exists.
@@ -132,6 +223,11 @@ pub(crate) trait Resource: Send + Sync {
     /// leaves it out, where that is fixed. `export` leaves such a value out.
     fn server_default(&self, _field: &str) -> Option<Value> {
         None
+    }
+    /// [`Resource::server_default`] where the value depends on what the
+    /// document addresses.
+    fn server_default_in(&self, _target: &Target, field: &str) -> Option<Value> {
+        self.server_default(field)
     }
     /// The id of an entry, for sections whose id spans several fields.
     fn id_of(&self, entry: &Value) -> Option<String> {
@@ -218,6 +314,15 @@ fn decode_strict<P: DeserializeOwned>(entry: Value) -> Result<P> {
     }
 }
 
+/// Decode the entry of a vault resource, which never names its vault: the
+/// target the document is applied to does.
+fn decode_in_vault<P: DeserializeOwned>(entry: Value) -> Result<P> {
+    if entry.get("vault").is_some() {
+        bail!("unknown field `vault`");
+    }
+    decode_strict::<P>(with(entry, "vault", json!("")))
+}
+
 /// Bring a read view into the input type's form. Fields the input does not
 /// have are dropped.
 fn from_view<P: DeserializeOwned + Serialize>(view: Value) -> Result<Value> {
@@ -252,6 +357,33 @@ fn text<'a>(value: &'a Value, field: &str) -> Option<&'a str> {
     value.get(field).and_then(Value::as_str)
 }
 
+/// A reference that leaves its vault out was looked up through the
+/// universe's vaults when it was written, and is stored with the vault it was
+/// found in. While it names the same resource, it takes over that vault, so
+/// declaring it again changes nothing.
+fn adopt_vault(reference: &mut Value, live: &Value, id_field: &str) {
+    let names_same = reference.get("type") == live.get("type")
+        && reference.get(id_field).is_some()
+        && reference.get(id_field) == live.get(id_field);
+    if names_same
+        && reference.get("vault").is_none_or(Value::is_null)
+        && let Some(vault) = live.get("vault").filter(|vault| !vault.is_null())
+        && let Some(fields) = reference.as_object_mut()
+    {
+        fields.insert("vault".to_owned(), vault.clone());
+    }
+}
+
+/// The id field of a credential reference: a credential, or a provider whose key
+/// is bound.
+fn reference_id_field(reference: &Value) -> &'static str {
+    if reference.get("providerId").is_some() {
+        "providerId"
+    } else {
+        "credentialId"
+    }
+}
+
 fn list(value: &Value, field: &str) -> Vec<Value> {
     value
         .get(field)
@@ -262,23 +394,47 @@ fn list(value: &Value, field: &str) -> Vec<Value> {
 
 // --- credentials -------------------------------------------------------------
 
-/// Token credentials (`credentials/grants/put`). The runtime compares the supplied
-/// token itself, so a dry run says whether it would be replaced. An entry may
-/// leave the token out so its value is managed elsewhere, for example in the
-/// UI: such an entry writes only the credential's settings, keeps the stored
-/// value, and creates a missing credential without one.
+/// Token credentials (`credentials/put`). The runtime compares the supplied
+/// secret itself, so a dry run says whether it would be replaced. An entry may
+/// leave the secret out so it is managed elsewhere, for example in the UI:
+/// such an entry writes only the credential's settings, keeps the stored
+/// secret, and creates a missing credential without one.
 pub(crate) struct Credentials;
 
 impl Credentials {
-    pub(super) fn params(entry: &Value, token: Option<&str>, dry_run: bool) -> Value {
+    pub(super) fn params(entry: &Value, secret: Option<&str>, dry_run: bool) -> Value {
         let mut params = entry.clone();
-        if let Some(token) = token {
-            params = with(params, "token", json!(token));
+        if let Some(secret) = secret {
+            params = with(params, "secret", json!(secret));
         }
         if dry_run {
             params = with(params, "dryRun", json!(true));
         }
         params
+    }
+
+    /// A credential's read view as a resource, by its id.
+    pub(super) fn live(view: &Value) -> Option<(String, Live)> {
+        let id = text(view, "credentialId")?.to_owned();
+        let token_credential = text(view, "providerKind") == Some("staticToken");
+        let active = text(view, "status") == Some("active");
+        let entry = from_view::<api::CredentialPutParams>(view.clone())
+            .map(|entry| without(entry, &["vault", "secret", "dryRun"]))
+            .unwrap_or(Value::Null);
+        Some((
+            id,
+            Live {
+                entry,
+                blocked: (!token_credential).then(|| {
+                    "is not a token credential: it was created through a sign-in flow".to_owned()
+                }),
+                exportable: token_credential && active,
+                // One declared without its secret is exported without a
+                // source, so applying the export keeps it that way.
+                has_secret: view["hasSecret"] == json!(true),
+                ..Live::default()
+            },
+        ))
     }
 }
 
@@ -288,20 +444,33 @@ impl Resource for Credentials {
         "credentials"
     }
     fn id_field(&self) -> &'static str {
-        "grantId"
+        "credentialId"
     }
     fn secret_field(&self) -> Option<&'static str> {
-        Some("token")
+        Some("secret")
     }
     fn secret_required(&self) -> bool {
         false
     }
-    fn create_note(&self, id: &str, _entry: &Value, secret: Option<&str>) -> Option<String> {
-        secret.is_none().then(|| {
-            format!("no value; set it in the UI or with `lightspeed credential replace {id}`")
+    fn create_note(
+        &self,
+        id: &str,
+        _entry: &Value,
+        secret: Option<&str>,
+        vault: Option<&str>,
+    ) -> Option<String> {
+        secret.is_none().then(|| match vault {
+            Some(vault) => {
+                format!(
+                    "no secret; set it with `lightspeed credential replace {id} --vault {vault}`"
+                )
+            }
+            None => {
+                format!("no secret; set it in the UI or with `lightspeed credential replace {id}`")
+            }
         })
     }
-    /// Exposure says where the plain token may go and is decided when the
+    /// Exposure says where the plain secret may go and is decided when the
     /// credential is created; the runtime refuses to change it, so `apply`
     /// reports the change as a conflict instead of attempting it.
     fn fixed_fields(&self) -> &'static [&'static str] {
@@ -316,46 +485,22 @@ impl Resource for Credentials {
         (field == "providerId").then(|| json!("static"))
     }
     fn normalize(&self, entry: Value) -> Result<Value> {
-        let typed = strict::<api::CredentialGrantPutParams>(entry)?;
-        Ok(without(typed, &["token", "dryRun"]))
+        let typed = serde_json::to_value(decode_in_vault::<api::CredentialPutParams>(entry)?)?;
+        Ok(without(typed, &["vault", "secret", "dryRun"]))
     }
     fn input_schema(&self, generator: &mut schemars::SchemaGenerator) -> Value {
-        schema_of::<api::CredentialGrantPutParams>(generator)
+        schema_of::<api::CredentialPutParams>(generator)
     }
     fn undeclared_fields(&self) -> &'static [&'static str] {
-        &["dryRun"]
+        &["vault", "dryRun"]
     }
     async fn read(&self, target: &Target, _wanted: &Wanted) -> Result<BTreeMap<String, Live>> {
         let mut live = BTreeMap::new();
         if !target.exists() {
             return Ok(live);
         }
-        let response = target.call("credentials/grants/list", json!({})).await?;
-        for view in list(&response, "grants") {
-            let Some(id) = text(&view, "grantId").map(str::to_owned) else {
-                continue;
-            };
-            let token_credential = text(&view, "providerKind") == Some("staticToken");
-            let active = text(&view, "status") == Some("active");
-            let entry = from_view::<api::CredentialGrantPutParams>(view.clone())
-                .map(|entry| without(entry, &["token", "dryRun"]))
-                .unwrap_or(Value::Null);
-            live.insert(
-                id,
-                Live {
-                    entry,
-                    blocked: (!token_credential).then(|| {
-                        "is not a token credential: it was created through a sign-in flow"
-                            .to_owned()
-                    }),
-                    exportable: token_credential && active,
-                    // One declared without its value is exported without a
-                    // source, so applying the export keeps it that way.
-                    has_secret: view["hasAccessToken"] == json!(true),
-                    ..Live::default()
-                },
-            );
-        }
+        let response = target.call("credentials/list", json!({})).await?;
+        live.extend(list(&response, "credentials").iter().filter_map(Self::live));
         Ok(live)
     }
     async fn secret_differs(
@@ -365,15 +510,15 @@ impl Resource for Credentials {
         secret: Option<&str>,
         _live: &Live,
     ) -> Result<bool> {
-        // Without a token the stored value is kept, so there is nothing to
+        // Without a secret the stored one is kept, so there is nothing to
         // compare.
         if secret.is_none() {
             return Ok(false);
         }
         let response = target
-            .call("credentials/grants/put", Self::params(entry, secret, true))
+            .call("credentials/put", Self::params(entry, secret, true))
             .await?;
-        Ok(response["tokenReplaced"] == json!(true))
+        Ok(response["secretReplaced"] == json!(true))
     }
     async fn write(
         &self,
@@ -383,7 +528,7 @@ impl Resource for Credentials {
         _live: Option<&Live>,
     ) -> Result<()> {
         target
-            .call("credentials/grants/put", Self::params(entry, secret, false))
+            .call("credentials/put", Self::params(entry, secret, false))
             .await
             .map(drop)
     }
@@ -406,7 +551,7 @@ fn normalize_request_headers(headers: Option<&mut Value>, what: &str) -> Result<
         let lower = name.to_ascii_lowercase();
         if value["type"] == "literal" && api::is_credential_only_header(&lower) {
             bail!(
-                "{what} `{lower}` carries a secret: declare the value under `credentials` and write the header as {{ type: credential, grantId: ... }}"
+                "{what} `{lower}` carries a secret: declare the value under `credentials` and write the header as {{ type: credential, credentialId: ... }}"
             );
         }
         if lowercased.insert(lower.clone(), value).is_some() {
@@ -419,19 +564,19 @@ fn normalize_request_headers(headers: Option<&mut Value>, what: &str) -> Result<
 
 // --- providers ---------------------------------------------------------------
 
-/// Model providers and GitHub Apps (`credentials/providers/put`). A provider's
-/// credential is optional: an entry without `credentialFrom` leaves it to be
+/// Model providers and GitHub Apps (`providers/put`). A provider's
+/// secret is optional: an entry without `secretFrom` leaves it to be
 /// managed elsewhere, for example under Models in the UI. Such an entry writes
-/// only the provider's settings and keeps the stored credential, and creates
-/// a missing model API key provider without its key. With a credential, a dry
+/// only the provider's settings and keeps the stored secret, and creates
+/// a missing model API key provider without its key. With a secret, a dry
 /// run says whether it would change.
 pub(crate) struct Providers;
 
 impl Providers {
-    pub(super) fn params(entry: &Value, credential: Option<&str>, dry_run: bool) -> Value {
+    pub(super) fn params(entry: &Value, secret: Option<&str>, dry_run: bool) -> Value {
         let mut params = entry.clone();
-        if let Some(credential) = credential {
-            params = with(params, "credential", json!(credential));
+        if let Some(secret) = secret {
+            params = with(params, "secret", json!(secret));
         }
         if dry_run {
             params = with(params, "dryRun", json!(true));
@@ -439,16 +584,16 @@ impl Providers {
         params
     }
 
-    /// The dry run that says whether the stored credential would be
-    /// replaced. The answer depends on the credential alone, and the runtime
+    /// The dry run that says whether the stored secret would be
+    /// replaced. The answer depends on the secret alone, and the runtime
     /// checks every credential a header names even in a dry run. A document
     /// may declare such a credential itself, and it is written only when the
     /// plan is applied, so header credentials are left out of the question.
     /// The reference check has already found each of them in the document or
     /// in the target, and the runtime checks them when the provider is
     /// written.
-    fn credential_probe(entry: &Value, credential: Option<&str>) -> Value {
-        let mut params = Self::params(entry, credential, true);
+    fn secret_probe(entry: &Value, secret: Option<&str>) -> Value {
+        let mut params = Self::params(entry, secret, true);
         if let Some(headers) = params
             .pointer_mut("/config/endpoint/headers")
             .and_then(Value::as_object_mut)
@@ -456,6 +601,28 @@ impl Providers {
             headers.retain(|_, header| header["type"] != "credential");
         }
         params
+    }
+
+    /// A provider's read view as a resource, by its id.
+    pub(super) fn live(view: &Value) -> Option<(String, Live)> {
+        let id = text(view, "providerId")?.to_owned();
+        // Kinds the put method cannot express are not configuration a
+        // document can hold.
+        let entry = from_view::<api::CredentialProviderPutParams>(view.clone())
+            .map(|entry| without(entry, &["vault", "secret", "dryRun"]));
+        let live = match entry {
+            Ok(entry) => Live {
+                entry,
+                exportable: text(view, "status") == Some("active"),
+                has_secret: view["hasSecret"] == json!(true),
+                ..Live::default()
+            },
+            Err(_) => Live {
+                blocked: Some("is of a kind that cannot be declared".to_owned()),
+                ..Live::default()
+            },
+        };
+        Some((id, live))
     }
 }
 
@@ -468,37 +635,70 @@ impl Resource for Providers {
         "providerId"
     }
     fn secret_field(&self) -> Option<&'static str> {
-        Some("credential")
+        Some("secret")
     }
     fn secret_required(&self) -> bool {
         false
     }
-    fn create_note(&self, _id: &str, entry: &Value, secret: Option<&str>) -> Option<String> {
-        (secret.is_none() && text(&entry["config"], "type") == Some("modelApiKey"))
-            .then(|| "no API key; set it under Models".to_owned())
+    fn create_note(
+        &self,
+        id: &str,
+        entry: &Value,
+        secret: Option<&str>,
+        vault: Option<&str>,
+    ) -> Option<String> {
+        let id = id.strip_prefix("model:").unwrap_or(id);
+        (secret.is_none() && text(&entry["config"], "type") == Some("modelApiKey")).then(|| {
+            match vault {
+                Some(vault) => format!(
+                    "no API key; set it with `lightspeed models provider put {id} --vault {vault}` and an API key source"
+                ),
+                None => "no API key; set it under Models".to_owned(),
+            }
+        })
     }
     fn normalize(&self, entry: Value) -> Result<Value> {
         // A document states what a provider is, never an action on its
-        // stored credential: leaving `credentialFrom` out keeps the key.
-        if entry.get("clearCredential").is_some() {
+        // stored secret: leaving `secretFrom` out keeps the key.
+        if entry.get("clearSecret").is_some() {
             bail!(
-                "unknown field `clearCredential`; a document never removes a provider's credential, leaving `credentialFrom` out keeps it"
+                "unknown field `clearSecret`; a document never removes a provider's secret, leaving `secretFrom` out keeps it"
             );
         }
-        let mut typed = decode_strict::<api::CredentialProviderPutParams>(entry)?;
+        let mut typed = decode_in_vault::<api::CredentialProviderPutParams>(entry)?;
         typed.provider_id = typed.config.registry_id(&typed.provider_id);
-        let mut entry = without(serde_json::to_value(typed)?, &["credential", "dryRun"]);
+        let mut entry = without(serde_json::to_value(typed)?, &["vault", "secret", "dryRun"]);
         normalize_request_headers(
             entry.pointer_mut("/config/endpoint/headers"),
             "endpoint header",
         )?;
+        // A provider's references stay in the vault that holds it.
+        for (name, header) in entry["config"]["endpoint"]["headers"]
+            .as_object()
+            .into_iter()
+            .flatten()
+        {
+            if header.get("vault").is_some() {
+                bail!(
+                    "endpoint header `{name}` names a vault; its credential is always in the provider's own vault, so leave `vault` out"
+                );
+            }
+        }
         Ok(entry)
+    }
+    /// Whether a model API key may be bound into environments defaults by
+    /// vault, so an entry that leaves it out accepts the stored setting.
+    fn server_filled(&self) -> &'static [&'static str] {
+        &["bindable"]
+    }
+    fn server_default_in(&self, target: &Target, field: &str) -> Option<Value> {
+        (field == "bindable").then(|| json!(target.bindable_default()))
     }
     fn input_schema(&self, generator: &mut schemars::SchemaGenerator) -> Value {
         schema_of::<api::CredentialProviderPutParams>(generator)
     }
     fn undeclared_fields(&self) -> &'static [&'static str] {
-        &["dryRun", "clearCredential"]
+        &["vault", "dryRun", "clearSecret"]
     }
     fn adopt(&self, entry: &mut Value, live: &Value) {
         // A GitHub App without a base URL gets the public one.
@@ -516,29 +716,8 @@ impl Resource for Providers {
         if !target.exists() {
             return Ok(live);
         }
-        let response = target.call("credentials/providers/list", json!({})).await?;
-        for view in list(&response, "providers") {
-            let Some(id) = text(&view, "providerId").map(str::to_owned) else {
-                continue;
-            };
-            // Kinds the put method cannot express are not configuration a
-            // document can hold.
-            let entry = from_view::<api::CredentialProviderPutParams>(view.clone())
-                .map(|entry| without(entry, &["credential", "dryRun"]));
-            let live_entry = match entry {
-                Ok(entry) => Live {
-                    entry,
-                    exportable: text(&view, "status") == Some("active"),
-                    has_secret: view["hasCredential"] == json!(true),
-                    ..Live::default()
-                },
-                Err(_) => Live {
-                    blocked: Some("is of a kind that cannot be declared".to_owned()),
-                    ..Live::default()
-                },
-            };
-            live.insert(id, live_entry);
-        }
+        let response = target.call("providers/list", json!({})).await?;
+        live.extend(list(&response, "providers").iter().filter_map(Self::live));
         Ok(live)
     }
     async fn secret_differs(
@@ -548,19 +727,16 @@ impl Resource for Providers {
         secret: Option<&str>,
         live: &Live,
     ) -> Result<bool> {
-        // Left out, the stored credential is kept, so there is nothing to
+        // Left out, the stored secret is kept, so there is nothing to
         // compare; only a change to another kind drops the one it holds.
         if secret.is_none() {
             let kind = |entry: &Value| text(&entry["config"], "type").map(str::to_owned);
             return Ok(live.has_secret && kind(entry) != kind(&live.entry));
         }
         let response = target
-            .call(
-                "credentials/providers/put",
-                Self::credential_probe(entry, secret),
-            )
+            .call("providers/put", Self::secret_probe(entry, secret))
             .await?;
-        Ok(response["credentialReplaced"] == json!(true))
+        Ok(response["secretReplaced"] == json!(true))
     }
     async fn write(
         &self,
@@ -570,10 +746,7 @@ impl Resource for Providers {
         _live: Option<&Live>,
     ) -> Result<()> {
         target
-            .call(
-                "credentials/providers/put",
-                Self::params(entry, secret, false),
-            )
+            .call("providers/put", Self::params(entry, secret, false))
             .await
             .map(drop)
     }
@@ -662,6 +835,34 @@ impl Resource for McpServers {
     }
     fn input_schema(&self, generator: &mut schemars::SchemaGenerator) -> Value {
         schema_of::<api::McpServerInput>(generator)
+    }
+    fn in_target(&self, target: &Target, entry: &Value) -> Value {
+        let mut entry = entry.clone();
+        if let Some(credential) = entry.get_mut("credential") {
+            target.vault_by_id(credential);
+        }
+        for header in entry
+            .get_mut("headers")
+            .and_then(Value::as_object_mut)
+            .into_iter()
+            .flat_map(|headers| headers.values_mut())
+        {
+            target.vault_by_id(header);
+        }
+        entry
+    }
+    fn adopt(&self, entry: &mut Value, live: &Value) {
+        if let Some(credential) = entry.get_mut("credential") {
+            adopt_vault(credential, &live["credential"], "credentialId");
+        }
+        for (name, header) in entry
+            .get_mut("headers")
+            .and_then(Value::as_object_mut)
+            .into_iter()
+            .flatten()
+        {
+            adopt_vault(header, &live["headers"][name.as_str()], "credentialId");
+        }
     }
     async fn read(&self, target: &Target, _wanted: &Wanted) -> Result<BTreeMap<String, Live>> {
         let mut live = BTreeMap::new();
@@ -1115,6 +1316,19 @@ impl Resource for EnvironmentCredentials {
     fn input_schema(&self, generator: &mut schemars::SchemaGenerator) -> Value {
         schema_of::<api::EnvironmentCredentialBindParams>(generator)
     }
+    fn in_target(&self, target: &Target, entry: &Value) -> Value {
+        let mut entry = entry.clone();
+        if let Some(source) = entry.get_mut("source") {
+            target.vault_by_id(source);
+        }
+        entry
+    }
+    fn adopt(&self, entry: &mut Value, live: &Value) {
+        if let Some(source) = entry.get_mut("source") {
+            let id_field = reference_id_field(source);
+            adopt_vault(source, &live["source"], id_field);
+        }
+    }
     /// A binding is listed under its environment.
     fn undeclared_fields(&self) -> &'static [&'static str] {
         &["environmentId"]
@@ -1298,9 +1512,175 @@ impl Resource for Profiles {
     }
 }
 
+// --- workspaces --------------------------------------------------------------
+
+/// Workspaces (`vfs/workspaces/create`). An entry declares that a workspace
+/// exists: a missing one is created with the entry's name, and an existing
+/// one keeps its name. On a direct runtime connection a workspace is never
+/// removed. An entry's `files` are planned and written apart (see
+/// `workspaces::plan_workspace_contents`); the entry compared here is the
+/// declaration alone.
+pub(crate) struct Workspaces;
+
+impl Workspaces {
+    /// A workspace as a document declares it. The runtime takes ids and
+    /// names a document refuses, such as `Docs`, from a client that creates
+    /// workspaces directly; `export` leaves such a workspace out, so that
+    /// applying the export still reads.
+    fn live(view: &Value) -> Option<(String, Live)> {
+        let id = text(view, "workspaceId")?.to_owned();
+        let mut entry = json!({ "workspaceId": id });
+        if let Some(name) = text(view, "displayName") {
+            entry["displayName"] = json!(name);
+        }
+        let declarable = serde_json::from_value::<super::document::WorkspaceEntry>(entry.clone())
+            .is_ok_and(|workspace| {
+                super::workspaces::check_workspaces(std::slice::from_ref(&workspace)).is_ok()
+            });
+        Some((
+            id,
+            Live {
+                entry,
+                exportable: declarable,
+                ..Live::default()
+            },
+        ))
+    }
+}
+
+#[async_trait]
+impl Resource for Workspaces {
+    fn section(&self) -> &'static str {
+        "workspaces"
+    }
+    fn id_field(&self) -> &'static str {
+        "workspaceId"
+    }
+    fn normalize(&self, entry: Value) -> Result<Value> {
+        let workspace: super::document::WorkspaceEntry = decode_strict(entry)?;
+        super::workspaces::check_workspaces(std::slice::from_ref(&workspace))?;
+        let mut declared = json!({ "workspaceId": workspace.workspace_id });
+        if let Some(name) = workspace.display_name {
+            declared["displayName"] = json!(name);
+        }
+        Ok(declared)
+    }
+    /// An existing workspace keeps its name: only a missing one is created
+    /// with the entry's.
+    fn adopt(&self, entry: &mut Value, live: &Value) {
+        if let Some(fields) = entry.as_object_mut() {
+            match live.get("displayName") {
+                Some(name) => fields.insert("displayName".to_owned(), name.clone()),
+                None => fields.remove("displayName"),
+            };
+        }
+    }
+    fn input_schema(&self, _generator: &mut schemars::SchemaGenerator) -> Value {
+        super::schema::workspace_entry_schema(true)
+    }
+    async fn read(&self, target: &Target, wanted: &Wanted) -> Result<BTreeMap<String, Live>> {
+        let mut live = BTreeMap::new();
+        if !target.exists() {
+            return Ok(live);
+        }
+        let Some(ids) = &wanted.ids else {
+            let response = target
+                .call(api::METHOD_VFS_WORKSPACES_LIST, json!({}))
+                .await?;
+            live.extend(list(&response, "workspaces").iter().filter_map(Self::live));
+            return Ok(live);
+        };
+        for id in ids {
+            match target
+                .api
+                .request::<Value, Value>(
+                    api::METHOD_VFS_WORKSPACES_READ,
+                    json!({ "workspaceId": id }),
+                )
+                .await
+            {
+                Ok(read) => live.extend(Self::live(&read["workspace"])),
+                Err(error) if error.kind == api::AgentApiErrorKind::NotFound => {}
+                Err(error) => bail!("{}: {error}", api::METHOD_VFS_WORKSPACES_READ),
+            }
+        }
+        Ok(live)
+    }
+    async fn write(
+        &self,
+        target: &Target,
+        entry: &Value,
+        _secret: Option<&str>,
+        live: Option<&Live>,
+    ) -> Result<()> {
+        if live.is_some() {
+            return Ok(());
+        }
+        match target
+            .api
+            .request::<Value, Value>(api::METHOD_VFS_WORKSPACES_CREATE, entry.clone())
+            .await
+        {
+            Ok(_) => Ok(()),
+            // Created meanwhile by someone else: it exists, as declared.
+            Err(error) if error.kind == api::AgentApiErrorKind::Conflict => Ok(()),
+            Err(error) => bail!("{}: {error}", api::METHOD_VFS_WORKSPACES_CREATE),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_workspace_entry_declares_only_that_the_workspace_exists() {
+        let entry = Workspaces
+            .normalize(json!({
+                "workspaceId": "team-docs",
+                "displayName": "Team docs",
+                "files": [{ "path": "README.md", "content": "Team docs\n" }],
+            }))
+            .unwrap();
+        assert_eq!(
+            entry,
+            json!({ "workspaceId": "team-docs", "displayName": "Team docs" })
+        );
+        // An existing workspace keeps its own name.
+        let live = json!({ "workspaceId": "team-docs", "displayName": "Docs" });
+        assert!(super::super::plan::changed_fields(&Workspaces, &entry, &live).is_empty());
+        let unnamed = json!({ "workspaceId": "team-docs" });
+        assert!(super::super::plan::changed_fields(&Workspaces, &entry, &unnamed).is_empty());
+        let error = Workspaces
+            .normalize(json!({ "workspaceId": "team-docs", "name": "x" }))
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("unknown field"), "{error:#}");
+        assert!(
+            Workspaces
+                .normalize(json!({ "workspaceId": "Team Docs" }))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_workspace_a_document_cannot_declare_is_not_exported() {
+        let exportable = |view: Value| Workspaces::live(&view).unwrap().1.exportable;
+        assert!(exportable(
+            json!({ "workspaceId": "team-docs", "displayName": "Team docs", "revision": 3 })
+        ));
+        assert!(exportable(
+            json!({ "workspaceId": format!("workspace_{}", "0".repeat(32)) })
+        ));
+        for view in [
+            json!({ "workspaceId": "Docs" }),
+            json!({ "workspaceId": "team:docs" }),
+            json!({ "workspaceId": "a".repeat(81) }),
+            json!({ "workspaceId": "team-docs", "displayName": "" }),
+            json!({ "workspaceId": "team-docs", "displayName": "n".repeat(101) }),
+        ] {
+            assert!(!exportable(view.clone()), "{view}");
+        }
+    }
 
     #[test]
     fn an_entry_is_checked_against_the_input_type_and_gets_its_defaults() {
@@ -1309,14 +1689,14 @@ mod tests {
                 "serverId": "tracker",
                 "serverUrl": "https://tracker.example.com/mcp",
                 "defaultServerLabel": "tracker",
-                "headers": { "x-token": { "type": "credential", "grantId": "tracker-token" } },
+                "headers": { "x-token": { "type": "credential", "credentialId": "tracker-token" } },
             }))
             .unwrap();
         // Defaults the server would apply are part of the normal form, so
         // an entry that leaves them out equals one that states them.
         assert_eq!(entry["status"], "active");
         assert_eq!(entry["allowPrivateNetwork"], false);
-        assert_eq!(entry["headers"]["x-token"]["grantId"], "tracker-token");
+        assert_eq!(entry["headers"]["x-token"]["credentialId"], "tracker-token");
 
         let error = McpServers
             .normalize(json!({
@@ -1343,14 +1723,14 @@ mod tests {
         // The stored names are lowercase, so the entry equals what a read
         // returns and declaring it again changes nothing.
         let entry = server(json!({
-            "X-Api-Key": { "type": "credential", "grantId": "tracker-token" },
+            "X-Api-Key": { "type": "credential", "credentialId": "tracker-token" },
             "X-Tenant": { "type": "literal", "value": "acme" },
         }))
         .unwrap();
         assert_eq!(
             entry["headers"],
             json!({
-                "x-api-key": { "type": "credential", "grantId": "tracker-token" },
+                "x-api-key": { "type": "credential", "credentialId": "tracker-token" },
                 "x-tenant": { "type": "literal", "value": "acme" },
             })
         );
@@ -1374,19 +1754,171 @@ mod tests {
         }
     }
 
+    fn universe() -> Target {
+        Target::new(
+            HttpAgentApi::with_connection(Default::default()),
+            Some("00000000-0000-0000-0000-000000000001".to_owned()),
+            false,
+        )
+    }
+
     #[test]
-    fn a_provider_entry_cannot_remove_the_stored_credential() {
+    fn a_reference_without_a_vault_takes_over_the_one_it_was_stored_with() {
+        let entry = McpServers
+            .normalize(json!({
+                "serverId": "tracker",
+                "serverUrl": "https://tracker.example.com/mcp",
+                "defaultServerLabel": "tracker",
+                "credential": { "type": "credential", "credentialId": "tracker-token" },
+                "headers": { "x-api-key": { "type": "credential", "credentialId": "tracker-key" } },
+            }))
+            .unwrap();
+        // The runtime looked each up through the universe's vaults and
+        // returns the vault it found.
+        let mut live = entry.clone();
+        live["credential"]["vault"] = json!("vault-1");
+        live["headers"]["x-api-key"]["vault"] = json!("vault-2");
+        let target = universe();
+        assert!(
+            crate::config::plan::changed_fields(
+                &McpServers,
+                &McpServers.in_target(&target, &entry),
+                &live
+            )
+            .is_empty()
+        );
+        // Another credential is a change, even with its vault left out.
+        let mut other = entry.clone();
+        other["headers"]["x-api-key"]["credentialId"] = json!("other-key");
+        assert_eq!(
+            crate::config::plan::changed_fields(&McpServers, &other, &live),
+            ["headers"]
+        );
+        // A vault named by handle compares by the UUID it has.
+        let mut named = entry.clone();
+        named["headers"]["x-api-key"]["vault"] = json!("research-shared");
+        named["credential"]["vault"] = json!("vault-1");
+        let mut target = universe();
+        target
+            .vault_ids
+            .insert("research-shared".to_owned(), "vault-2".to_owned());
+        assert!(
+            crate::config::plan::changed_fields(
+                &McpServers,
+                &McpServers.in_target(&target, &named),
+                &live
+            )
+            .is_empty()
+        );
+        // A vault named differently from the stored one is a change.
+        named["headers"]["x-api-key"]["vault"] = json!("vault-3");
+        assert_eq!(
+            crate::config::plan::changed_fields(
+                &McpServers,
+                &McpServers.in_target(&target, &named),
+                &live
+            ),
+            ["headers"]
+        );
+    }
+
+    #[test]
+    fn a_binding_source_takes_over_the_vault_it_was_stored_with() {
+        for source in [
+            json!({ "type": "credential", "credentialId": "repo-token" }),
+            json!({ "type": "providerKey", "providerId": "model:openai" }),
+        ] {
+            let entry = EnvironmentCredentials
+                .normalize(json!({ "environmentId": "e", "envName": "TOKEN", "source": source }))
+                .unwrap();
+            let mut live = entry.clone();
+            live["source"]["vault"] = json!("vault-1");
+            assert!(
+                crate::config::plan::changed_fields(&EnvironmentCredentials, &entry, &live)
+                    .is_empty(),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn bindable_left_out_keeps_the_stored_setting_and_defaults_by_vault() {
+        let provider = |bindable: Option<bool>| {
+            let mut entry =
+                json!({ "providerId": "model:openai", "config": { "type": "modelApiKey" } });
+            if let Some(bindable) = bindable {
+                entry["bindable"] = json!(bindable);
+            }
+            Providers.normalize(entry).unwrap()
+        };
+        let own = universe();
+        let shared = Target::for_vault(Default::default(), "research-shared", None);
+        assert!(own.bindable_default() && !shared.bindable_default());
+        assert_eq!(
+            Providers.server_default_in(&own, "bindable"),
+            Some(json!(true))
+        );
+        assert_eq!(
+            Providers.server_default_in(&shared, "bindable"),
+            Some(json!(false))
+        );
+        // Left out, the stored setting is kept, whatever it is.
+        let live = with(provider(None), "bindable", json!(true));
+        assert!(crate::config::plan::changed_fields(&Providers, &provider(None), &live).is_empty());
+        // A stated setting is compared.
+        assert!(
+            crate::config::plan::changed_fields(&Providers, &provider(Some(true)), &live)
+                .is_empty()
+        );
+        assert_eq!(
+            crate::config::plan::changed_fields(&Providers, &provider(Some(false)), &live),
+            ["bindable"]
+        );
+    }
+
+    #[test]
+    fn a_provider_endpoint_header_cannot_name_a_vault() {
+        let error = Providers
+            .normalize(json!({
+                "providerId": "model:router",
+                "config": {
+                    "type": "modelEndpoint",
+                    "endpoint": {
+                        "baseUrl": "https://router.example/v1",
+                        "apiKinds": ["openai:completions"],
+                        "headers": { "x-api-key": { "type": "credential", "credentialId": "k", "vault": "shared" } },
+                    },
+                },
+            }))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("provider's own vault"), "{error}");
+    }
+
+    #[test]
+    fn a_vault_target_addresses_the_vault_once_it_exists() {
+        let mut target = Target::for_vault(Default::default(), "research-shared", None);
+        assert!(!target.exists(), "a vault to create has no state");
+        assert!(target.is_shared_vault());
+        target.select_vault("vault-1".to_owned());
+        assert!(target.exists());
+        assert_eq!(target.vault_id.as_deref(), Some("vault-1"));
+        assert!(!universe().is_shared_vault());
+    }
+
+    #[test]
+    fn a_provider_entry_cannot_remove_the_stored_secret() {
         // Even `false`: the field is the API's action, not a setting.
         for clear in [true, false] {
             let error = Providers
                 .normalize(json!({
                     "providerId": "model:openai",
                     "config": { "type": "modelApiKey" },
-                    "clearCredential": clear,
+                    "clearSecret": clear,
                 }))
                 .unwrap_err()
                 .to_string();
-            assert!(error.contains("`clearCredential`"), "{error}");
+            assert!(error.contains("`clearSecret`"), "{error}");
         }
     }
 
@@ -1406,7 +1938,7 @@ mod tests {
             }))
         };
         let entry = provider(json!({
-            "X-Api-Key": { "type": "credential", "grantId": "router-key" },
+            "X-Api-Key": { "type": "credential", "credentialId": "router-key" },
             "x-title": { "type": "literal", "value": "Lightspeed" },
         }))
         .unwrap();
@@ -1415,7 +1947,7 @@ mod tests {
         assert_eq!(
             entry["config"]["endpoint"]["headers"],
             json!({
-                "x-api-key": { "type": "credential", "grantId": "router-key" },
+                "x-api-key": { "type": "credential", "credentialId": "router-key" },
                 "x-title": { "type": "literal", "value": "Lightspeed" },
             })
         );
@@ -1438,7 +1970,8 @@ mod tests {
                 .to_string();
             assert!(error.contains(&name.to_ascii_lowercase()), "{error}");
             assert!(!error.contains("sk-plain"), "{error}");
-            provider(json!({ name: { "type": "credential", "grantId": "router-key" } })).unwrap();
+            provider(json!({ name: { "type": "credential", "credentialId": "router-key" } }))
+                .unwrap();
         }
 
         // A provider without an endpoint has no headers to bring into form.
@@ -1448,7 +1981,7 @@ mod tests {
     }
 
     #[test]
-    fn the_credential_comparison_leaves_out_header_credentials() {
+    fn the_secret_comparison_leaves_out_header_credentials() {
         // The document may declare `router-key` itself; it does not exist
         // when the plan is made, and the runtime would refuse a dry run that
         // names it.
@@ -1461,7 +1994,7 @@ mod tests {
                         "baseUrl": "https://router.example/v1",
                         "apiKinds": ["openai:completions"],
                         "headers": {
-                            "api-key": { "type": "credential", "grantId": "router-key" },
+                            "api-key": { "type": "credential", "credentialId": "router-key" },
                             "x-title": { "type": "literal", "value": "Lightspeed" },
                         },
                     },
@@ -1469,28 +2002,29 @@ mod tests {
             }))
             .unwrap();
 
-        let probe = Providers::credential_probe(&entry, Some("model-key"));
+        let probe = Providers::secret_probe(&entry, Some("model-key"));
         assert_eq!(probe["dryRun"], true);
-        assert_eq!(probe["credential"], "model-key");
+        assert_eq!(probe["secret"], "model-key");
         assert_eq!(
             probe["config"]["endpoint"]["headers"],
             json!({ "x-title": { "type": "literal", "value": "Lightspeed" } })
         );
-        // What is left is still a declaration the runtime accepts.
-        strict::<api::CredentialProviderPutParams>(probe).unwrap();
+        // What is left is still a declaration the runtime accepts, once the
+        // client names the vault.
+        decode_in_vault::<api::CredentialProviderPutParams>(probe).unwrap();
 
         // The write names every header.
         let write = Providers::params(&entry, Some("model-key"), false);
         assert_eq!(
             write["config"]["endpoint"]["headers"]["api-key"],
-            json!({ "type": "credential", "grantId": "router-key" })
+            json!({ "type": "credential", "credentialId": "router-key" })
         );
         assert!(write.get("dryRun").is_none());
 
         // A provider without an endpoint is asked as it is.
         let bare = json!({ "providerId": "model:openai", "config": { "type": "modelApiKey" } });
         assert_eq!(
-            Providers::credential_probe(&bare, None),
+            Providers::secret_probe(&bare, None),
             json!({
                 "providerId": "model:openai",
                 "config": { "type": "modelApiKey" },
@@ -1502,7 +2036,7 @@ mod tests {
     #[test]
     fn unknown_fields_are_refused_at_every_level() {
         let nested = Credentials
-            .normalize(json!({ "grantId": "t", "displayNam": "typo" }))
+            .normalize(json!({ "credentialId": "t", "displayNam": "typo" }))
             .unwrap_err()
             .to_string();
         assert!(nested.contains("unknown field `displayNam`"), "{nested}");
@@ -1603,8 +2137,8 @@ mod tests {
                 .is_err()
         );
         for source in [
-            json!({ "type": "authGrant", "grantId": "repo-token" }),
-            json!({ "type": "authProviderCredential", "providerId": "model:openai" }),
+            json!({ "type": "credential", "credentialId": "repo-token" }),
+            json!({ "type": "providerKey", "providerId": "model:openai" }),
         ] {
             let binding = EnvironmentCredentials
                 .normalize(json!({

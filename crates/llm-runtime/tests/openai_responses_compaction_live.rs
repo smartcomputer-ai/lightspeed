@@ -23,7 +23,7 @@ fn live_compaction_model() -> String {
     env_or_dotenv_var("OPENAI_RESPONSES_COMPACTION_MODEL")
         .or_else(|_| env_or_dotenv_var("OPENAI_RESPONSES_MODEL"))
         .or_else(|_| env_or_dotenv_var("OPENAI_LIVE_MODEL"))
-        .unwrap_or_else(|_| "gpt-5.5".to_string())
+        .unwrap_or_else(|_| "gpt-6.1-terra".to_string())
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -88,7 +88,7 @@ async fn openai_responses_live_harness_prunes_and_reuses_provider_compaction() {
                     input: user_input(first_input_ref.clone()),
                 },
                 run_config: run_config(),
-                input_limit_tokens: None,
+                model_facts: Default::default(),
             }),
             max_steps: Some(128),
         })
@@ -145,7 +145,7 @@ async fn openai_responses_live_harness_prunes_and_reuses_provider_compaction() {
                     input: user_input(second_input_ref),
                 },
                 run_config: run_config(),
-                input_limit_tokens: None,
+                model_facts: Default::default(),
             }),
             max_steps: Some(128),
         })
@@ -309,7 +309,7 @@ async fn openai_responses_live_high_watermark_standalone_compaction() {
                     input: user_input(prompt_ref),
                 },
                 run_config: run_config(),
-                input_limit_tokens: None,
+                model_facts: Default::default(),
             }),
             max_steps: Some(128),
         })
@@ -638,7 +638,7 @@ async fn openai_responses_live_provider_triggered_without_threshold_override() {
                     input: user_input(input),
                 },
                 run_config: run_config(),
-                input_limit_tokens: None,
+                model_facts: Default::default(),
             }),
         })
         .await

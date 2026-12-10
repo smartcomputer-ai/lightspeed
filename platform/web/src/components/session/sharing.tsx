@@ -76,7 +76,7 @@ export function useCanShareSession(
   return Boolean(access) && access?.visibility !== "universe" && !delegated && owner;
 }
 
-/** The one sharing action, confirmed: shared with the universe once and for good. */
+/** Shares a session with the universe, confirmed. */
 export function ShareSessionDialog({
   universeId,
   sessionId,
@@ -112,7 +112,7 @@ export function ShareSessionDialog({
           <AlertDialogTitle>Share with the universe?</AlertDialogTitle>
           <AlertDialogDescription>
             Every member will see this session and its sub-agents, and continue it according to their
-            role. Sharing cannot be undone.
+            role. You or an Owner can make it private again.
           </AlertDialogDescription>
         </AlertDialogHeader>
         {share.error && <p className="text-sm text-destructive">{share.error.message}</p>}
@@ -120,6 +120,76 @@ export function ShareSessionDialog({
           <AlertDialogCancel>Cancel</AlertDialogCancel>
           <AlertDialogAction disabled={share.isPending} onClick={() => share.mutate()}>
             Share
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  );
+}
+
+/**
+ * Whether the signed-in user may make this shared session private again: a
+ * shared root session they created, or any one for an Owner. A sub-agent's
+ * session follows its root; a bot's sessions stay shared (the caller says
+ * which sessions belong to a bot).
+ */
+export function useCanUnshareSession(
+  universeId: string,
+  access: ResourceAccessSummary | undefined,
+  delegated: boolean,
+): boolean {
+  const owner = useSessionOwner(universeId, access);
+  const permissions = useActionPermissions(universeId);
+  return access?.visibility === "universe" && !delegated && owner && permissions.can("shareSession");
+}
+
+/**
+ * Makes a shared session private again, confirmed: only its creator and the
+ * universe's Owners see it afterwards. Others keep what they already saw.
+ */
+export function UnshareSessionDialog({
+  universeId,
+  sessionId,
+  open,
+  onOpenChange,
+}: {
+  universeId: string;
+  sessionId: string;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const queryClient = useQueryClient();
+  const unshare = useMutation({
+    mutationFn: () => api<{ access: ResourceAccessSummary }>("POST", `/api/ui/universes/${universeId}/sessions/${sessionId}/unshare`),
+    onSuccess: async () => {
+      onOpenChange(false);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["session", universeId, sessionId] }),
+        queryClient.invalidateQueries({ queryKey: ["sessions", universeId] }),
+      ]);
+    },
+  });
+  return (
+    <AlertDialog
+      open={open}
+      onOpenChange={(next) => {
+        onOpenChange(next);
+        if (next) unshare.reset();
+      }}
+    >
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>Make this session private?</AlertDialogTitle>
+          <AlertDialogDescription>
+            Only its creator and the universe Owners will see this session and its sub-agents.
+            Everyone else loses access, including people who wrote in it.
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        {unshare.error && <p className="text-sm text-destructive">{unshare.error.message}</p>}
+        <AlertDialogFooter>
+          <AlertDialogCancel>Cancel</AlertDialogCancel>
+          <AlertDialogAction disabled={unshare.isPending} onClick={() => unshare.mutate()}>
+            Make private
           </AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>

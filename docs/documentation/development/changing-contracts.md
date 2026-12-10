@@ -146,9 +146,8 @@ reference so its installed schema is current.
 
 Named client helpers are generated from the table in
 `clients/typescript/scripts/helpers.mjs`, and the generator fails if a listed method or
-target ID no longer exists. A new method is reachable through `client.call` without a
-helper. Add one only for what most applications need, and list it in the client README,
-which a test checks.
+target ID no longer exists, or if a method has no helper. List each new helper in the
+client README, which a test checks.
 
 The Python generator needs [uv](https://docs.astral.sh/uv/) and Node.js. It reads the
 API and workflow exports and the same helper table, and writes `types.py`,

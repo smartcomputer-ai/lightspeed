@@ -14,9 +14,16 @@ use schemars::generate::SchemaSettings;
 use serde_json::{Map, Value, json};
 
 use super::{
-    document::{SCHEMA_VERSION, SecretSource, source_field},
-    plan::universe_resources,
+    document::{
+        MAX_SHARED_VAULTS, MAX_TEMPLATE_TAGS, MAX_UNIVERSE_TEMPLATES, SCHEMA_VERSION, SecretSource,
+        source_field,
+    },
+    plan::{universe_resources, vault_resources},
     resources::{MODEL_DEFAULT_SLOTS, Resource, schema_of},
+    workspaces::{
+        MAX_PATH_CHARACTERS, MAX_TEMPLATE_FILES, MAX_WORKSPACE_ID_CHARACTERS,
+        MAX_WORKSPACE_NAME_CHARACTERS, PATH_RULE,
+    },
 };
 
 const DEFINITIONS: &str = "#/definitions/";
@@ -108,6 +115,248 @@ fn list_of(section: &str) -> Value {
     })
 }
 
+/// A vault document's `appliesTo`: the Platform's rule input, split by
+/// scope so that the organization is named by, and only by, the organization
+/// scope. That each scope and organization is listed once only the commands
+/// check.
+fn applies_to(platform: &Value) -> Value {
+    let rules = &platform["definitions"]["PlatformVaultsRulesPutParams"]["properties"]["rules"];
+    let rule = &rules["items"];
+    let mut organization = rule.clone();
+    organization["properties"]["scope"] = json!({ "const": "organization" });
+    let mut required = rule["required"].clone();
+    required
+        .as_array_mut()
+        .expect("a rule lists its required fields")
+        .push(json!("organization"));
+    organization["required"] = required;
+    let mut other = rule.clone();
+    other["properties"]
+        .as_object_mut()
+        .expect("a rule lists its fields")
+        .remove("organization");
+    other["properties"]["scope"] = json!({ "enum": ["deployment", "personalOrganizations"] });
+    json!({
+        "description": "Platform only. Where the vault applies: every rule it has. A rule reaches every Platform universe (`deployment`), the universes of one organization (`organization`, by handle or id), or those of every personal organization (`personalOrganizations`). A required vault is attached to the universes a rule reaches; an offered one is attached where a universe chooses it under `vaults`. Left out, the vault's rules are kept; an empty list removes them all. Each scope and organization is listed once.",
+        "type": "array",
+        "maxItems": rules["maxItems"],
+        "items": { "oneOf": [organization, other] },
+    })
+}
+
+/// A template document's `appliesTo`: the Platform's template rule input,
+/// split by scope as a vault's is, and by mode and `starter` so that only a
+/// required rule takes over, and never one that hands out a starter copy.
+fn template_applies_to(platform: &Value) -> Value {
+    let rules = &platform["definitions"]["PlatformTemplatesPutParams"]["properties"]["rules"];
+    let rule = &rules["items"];
+    let mut variants = Vec::new();
+    for organization in [true, false] {
+        for (mode, starter) in [("required", false), ("required", true), ("offered", false)] {
+            let mut variant = rule.clone();
+            let properties = variant["properties"]
+                .as_object_mut()
+                .expect("a rule lists its fields");
+            properties.insert("mode".to_owned(), json!({ "const": mode }));
+            match (mode, starter) {
+                ("required", false) => {
+                    properties["starter"]["const"] = json!(false);
+                }
+                ("required", true) => {
+                    properties.remove("takeOver");
+                    properties["starter"]["const"] = json!(true);
+                    variant["required"]
+                        .as_array_mut()
+                        .expect("a rule lists its required fields")
+                        .push(json!("starter"));
+                }
+                _ => {
+                    properties.remove("takeOver");
+                }
+            }
+            let properties = variant["properties"]
+                .as_object_mut()
+                .expect("a rule lists its fields");
+            if organization {
+                properties.insert("scope".to_owned(), json!({ "const": "organization" }));
+                variant["required"]
+                    .as_array_mut()
+                    .expect("a rule lists its required fields")
+                    .push(json!("organization"));
+            } else {
+                properties.remove("organization");
+                properties.insert(
+                    "scope".to_owned(),
+                    json!({ "enum": ["deployment", "personalOrganizations"] }),
+                );
+            }
+            variants.push(variant);
+        }
+    }
+    json!({
+        "description": "Where the template applies: every rule it has. A rule reaches every Platform universe (`deployment`), the universes of one organization (`organization`, by handle or id), or those of every personal organization (`personalOrganizations`). A required template is installed in the universes a rule reaches; an offered one where a universe lists it under `templates`. An installed template manages what it writes: it is locked in the universe, follows the template, and is removed when the template goes. `starter` hands the template out as a copy instead: the ids that are free are created once and are the universe's own from then on. `takeOver`, only on a required rule and never with `starter`, lets the template replace a resource that already holds one of its ids and that no template owns. Left out, the template's rules are kept; an empty list removes them all. Each scope and organization is listed once.",
+        "type": "array",
+        "maxItems": rules["maxItems"],
+        "items": { "oneOf": variants },
+    })
+}
+
+/// The path of a file or directory of a workspace entry (see
+/// [`PATH_RULE`]): segments of allowed characters, none of them `.` or `..`.
+fn workspace_path_schema(description: &str) -> Value {
+    const ALLOWED: &str = r"[^/\\\x00-\x1f\x7f]";
+    const NOT_DOT: &str = r"[^./\\\x00-\x1f\x7f]";
+    let segment = format!(r"(?:{NOT_DOT}|\.{NOT_DOT}|\.\.{ALLOWED}){ALLOWED}*");
+    json!({
+        "description": format!("{description} {PATH_RULE}."),
+        "type": "string",
+        "minLength": 1,
+        "maxLength": MAX_PATH_CHARACTERS,
+        "pattern": format!("^{segment}(?:/{segment})*$"),
+    })
+}
+
+/// A file with its content inline: UTF-8 text in `content`, or any bytes in
+/// `contentBase64`.
+fn inline_files(path: &Value) -> [Value; 2] {
+    let executable = json!({ "description": "Whether the file is executable. Default false.", "type": "boolean" });
+    [
+        json!({
+            "type": "object",
+            "properties": {
+                "path": path,
+                "content": { "description": "The file's content, as UTF-8 text.", "type": "string" },
+                "executable": executable,
+            },
+            "required": ["path", "content"],
+            "additionalProperties": false,
+        }),
+        json!({
+            "type": "object",
+            "properties": {
+                "path": path,
+                "contentBase64": {
+                    "description": "The file's content, base64 encoded with padding.",
+                    "type": "string",
+                    "pattern": "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$",
+                },
+                "executable": executable,
+            },
+            "required": ["path", "contentBase64"],
+            "additionalProperties": false,
+        }),
+    ]
+}
+
+/// The definitions the `workspaces` entries refer to: a file of a directory
+/// listed inline, a path in the form a template stores it, and a path as a
+/// document declares it, which may also read a file or directory `from`
+/// disk.
+fn workspace_definitions() -> Map<String, Value> {
+    let path = workspace_path_schema("The path of the file or directory in the workspace.");
+    let [text, bytes] = inline_files(&path);
+    // A template holds at most so many files; a universe document only
+    // what a snapshot holds, which the commands check.
+    let directory = |stored: bool| {
+        let mut directory = json!({
+            "type": "object",
+            "properties": {
+                "path": path,
+                "directory": {
+                    "description": "Every file in the directory, with paths relative to it. The folders their paths imply are created.",
+                    "type": "array",
+                    "items": reference("WorkspaceDirectoryFile"),
+                },
+            },
+            "required": ["path", "directory"],
+            "additionalProperties": false,
+        });
+        if stored {
+            directory["properties"]["directory"]["maxItems"] = json!(MAX_TEMPLATE_FILES);
+        }
+        directory
+    };
+    let from = json!({
+        "type": "object",
+        "properties": {
+            "path": path,
+            "from": {
+                "description": "A file or directory read from disk, relative to the file that holds this entry; a directory brings every file in it. Through Platform and in a template the CLI stores what it reads inline, text as it is and other bytes as base64; the executable bit comes from the file's mode.",
+                "type": "string",
+                "minLength": 1,
+            },
+        },
+        "required": ["path", "from"],
+        "additionalProperties": false,
+    });
+    let mut definitions = Map::new();
+    definitions.insert(
+        "WorkspaceDirectoryFile".to_owned(),
+        json!({
+            "description": "One file of a directory listed inline.",
+            "oneOf": inline_files(&workspace_path_schema("The file's path inside the directory.")),
+        }),
+    );
+    definitions.insert(
+        "TemplateWorkspaceFile".to_owned(),
+        json!({
+            "description": "A file or directory of a workspace, as the Platform stores it: a file, or a directory with every file in it.",
+            "oneOf": [text, bytes, directory(true)],
+        }),
+    );
+    definitions.insert(
+        "WorkspaceFile".to_owned(),
+        json!({
+            "description": "A file or directory of a workspace: a file written inline, a directory listed inline, or a file or directory read `from` disk.",
+            "oneOf": [text, bytes, directory(false), from],
+        }),
+    );
+    definitions.insert(
+        "TemplateWorkspacesEntry".to_owned(),
+        workspace_entry_schema(false),
+    );
+    definitions
+}
+
+/// A `workspaces` entry: as a document declares it (`document`), or as a
+/// template stores it, with every file inline.
+pub(crate) fn workspace_entry_schema(document: bool) -> Value {
+    let mut files = json!({
+        "type": "array",
+        "items": reference(if document { "WorkspaceFile" } else { "TemplateWorkspaceFile" }),
+    });
+    if !document {
+        files["maxItems"] = json!(MAX_TEMPLATE_FILES);
+    }
+    json!({
+        "description": "A workspace the document owns whole while it declares it: created when missing, with `displayName` and `files`. Nobody else deletes or renames it. `contents` says what `files` are. No two of its files overlap.",
+        "type": "object",
+        "properties": {
+            "workspaceId": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": MAX_WORKSPACE_ID_CHARACTERS,
+                "pattern": "^[a-z0-9][a-z0-9._-]*$",
+            },
+            "displayName": {
+                "description": "The name a missing workspace is created with.",
+                "type": "string",
+                "minLength": 1,
+                "maxLength": MAX_WORKSPACE_NAME_CHARACTERS,
+            },
+            "contents": {
+                "description": "`managed`: `files` are the whole workspace. It is replaced by every apply when it differs and attached with `read` only; through Platform it is read-only and deleted when the document or template drops it. `open`: `files` seed the workspace when it is created; what is written into it later belongs to the universe and no apply touches it; through Platform a dropped entry releases it as an ordinary workspace. Default open.",
+                "type": "string",
+                "enum": ["managed", "open"],
+                "default": "open",
+            },
+            "files": files,
+        },
+        "required": ["workspaceId"],
+        "additionalProperties": false,
+    })
+}
+
 /// The JSON Schema (draft-07) of a configuration document.
 pub(crate) fn document_schema() -> Value {
     let mut generator = SchemaSettings::draft07().into_generator();
@@ -168,6 +417,116 @@ pub(crate) fn document_schema() -> Value {
     if let Some(properties) = configuration.get("properties").and_then(Value::as_object) {
         universe_sections.extend(properties.clone());
     }
+    universe_sections.insert(
+        "vaults".to_owned(),
+        json!({
+            "description": "The shared vaults the universe uses, by handle or UUID, in lookup order after its own vault. Credentials and model providers the universe does not have itself are looked up in them. Over a direct runtime connection this is the universe's whole list. Through Platform it is the offered vaults the universe chooses: its required vaults are attached anyway, and a vault that is required or not offered is left out with a warning. Left out, the universe's vaults are not managed by the document.",
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 },
+            "uniqueItems": true,
+            "maxItems": MAX_SHARED_VAULTS,
+        }),
+    );
+    universe_sections.insert(
+        "templates".to_owned(),
+        json!({
+            "description": "Platform only. The offered templates the universe installs, or adds as a copy where they are starters, by handle or id. Its required templates are linked anyway, and a template that is required or not offered is left out with a warning. An offered template no longer listed is uninstalled: what it manages is removed. Left out, the universe's links are not managed by the document. An entry of this document whose id a template manages in the universe is a conflict.",
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 },
+            "uniqueItems": true,
+            "maxItems": MAX_UNIVERSE_TEMPLATES,
+        }),
+    );
+    // A template has a universe document's credentials, model defaults, MCP
+    // servers and profiles, in the same entry shapes; a credential never
+    // names a secret source, and a model default never clears a slot.
+    let mut template_credential = entries["CredentialsEntry"].clone();
+    template_credential["properties"]
+        .as_object_mut()
+        .expect("a credential lists its fields")
+        .remove(&source_field("secret"));
+    entries.insert("TemplateCredentialsEntry".to_owned(), template_credential);
+    let mut template_sections = Map::new();
+    template_sections.insert(
+        "displayName".to_owned(),
+        json!({ "type": "string", "minLength": 1, "maxLength": 120 }),
+    );
+    template_sections.insert(
+        "description".to_owned(),
+        json!({ "type": "string", "minLength": 1, "maxLength": 2000 }),
+    );
+    template_sections.insert(
+        "tags".to_owned(),
+        json!({
+            "description": "Free labels for grouping and filtering, each listed once.",
+            "type": "array",
+            "items": { "type": "string", "minLength": 1, "maxLength": 32 },
+            "uniqueItems": true,
+            "maxItems": MAX_TEMPLATE_TAGS,
+        }),
+    );
+    template_sections.insert(
+        "metadata".to_owned(),
+        json!({
+            "description": "Facts about the template that something displays or reads, with the limits of a universe's metadata.",
+            "type": "object",
+            "additionalProperties": { "type": "string" },
+            "maxProperties": 32,
+        }),
+    );
+    template_sections.insert(
+        "credentials".to_owned(),
+        json!({
+            "description": "Token credentials without a value: an Operator sets each universe's value.",
+            "type": "array",
+            "items": { "anyOf": [reference("TemplateCredentialsEntry"), reference("Include")] },
+        }),
+    );
+    template_sections.insert(
+        "modelDefaults".to_owned(),
+        json!({
+            "description": "The model of each slot.",
+            "type": "object",
+            "properties": MODEL_DEFAULT_SLOTS
+                .iter()
+                .map(|slot| ((*slot).to_owned(), reference("ModelDefault")))
+                .collect::<Map<String, Value>>(),
+            "additionalProperties": false,
+        }),
+    );
+    template_sections.insert("mcpServers".to_owned(), list_of("mcpServers"));
+    template_sections.insert("profiles".to_owned(), list_of("profiles"));
+    template_sections.insert("workspaces".to_owned(), list_of("workspaces"));
+    template_sections.insert(
+        "vaults".to_owned(),
+        json!({
+            "description": "Shared vaults, by handle or UUID, that the template attaches to a universe while it is installed there, after the universe's own choices and before its required vaults, where a rule of the vault offers or requires it for the universe. A starter copy makes them the universe's own choices.",
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 },
+            "uniqueItems": true,
+            "maxItems": MAX_SHARED_VAULTS,
+        }),
+    );
+    // A vault document has a universe document's credential and provider
+    // sections. What a shared vault refuses in them (a brokered credential
+    // without an audience, a provider that uses a sign-in) is found when
+    // the document is checked.
+    let mut vault_sections = Map::new();
+    for resource in vault_resources() {
+        vault_sections.insert(resource.section().to_owned(), list_of(resource.section()));
+    }
+    vault_sections.insert(
+        "displayName".to_owned(),
+        json!({ "type": "string", "minLength": 1, "maxLength": 120 }),
+    );
+    vault_sections.insert(
+        "metadata".to_owned(),
+        json!({
+            "description": "Replaces the vault's complete metadata map; left out, the metadata is not managed by the document.",
+            "type": "object",
+            "additionalProperties": { "type": "string" },
+        }),
+    );
     let envelope = |kind: &str,
                     description: &str,
                     required: &[&str],
@@ -199,6 +558,33 @@ pub(crate) fn document_schema() -> Value {
                 }),
             );
             properties.insert("access".to_owned(), reference("UniverseAccess"));
+            properties.insert(
+                "starter".to_owned(),
+                json!({
+                    "description": "Platform only. Through Platform the document's credentials (without their secrets), model defaults, MCP servers, workspaces and profiles are applied by the Platform as the universe's own install: what they declare is locked in the universe, follows the document, and is removed when the document drops it; a section left out is not managed. `true` makes the document a starter instead: what is missing is created, and nothing is managed afterwards. Default false.",
+                    "type": "boolean",
+                }),
+            );
+        }
+        if kind == "vault" {
+            properties.insert(
+                "handle".to_owned(),
+                json!({
+                    "description": "The shared vault's deployment-unique handle. apply finds the vault by it and creates the vault when no vault has it.",
+                    "type": "string",
+                    "minLength": 1,
+                }),
+            );
+        }
+        if kind == "template" {
+            properties.insert(
+                "handle".to_owned(),
+                json!({
+                    "description": "The template's deployment-unique handle. apply finds the template by it and creates the template when none has it.",
+                    "type": "string",
+                    "minLength": 1,
+                }),
+            );
         }
         if kind == "organization" {
             properties.insert(
@@ -234,6 +620,7 @@ pub(crate) fn document_schema() -> Value {
         }),
     );
     definitions.extend(entries);
+    definitions.extend(workspace_definitions());
     let role = |roles: &[&str]| json!({ "type": "string", "enum": roles });
     let organization_role = role(&["member", "creator", "admin"]);
     let universe_role = role(&["viewer", "contributor", "operator", "owner"]);
@@ -277,7 +664,8 @@ pub(crate) fn document_schema() -> Value {
         }),
     );
     let mut organization_sections = Map::new();
-    organization_sections.insert("name".to_owned(), json!({ "description": "Required to create the organization.", "type": "string", "minLength": 1, "maxLength": 120 }));
+    organization_sections.insert("displayName".to_owned(), json!({ "description": "The name people see. Required to create the organization.", "type": "string", "minLength": 1, "maxLength": 120 }));
+    organization_sections.insert("name".to_owned(), json!({ "description": "The earlier spelling of displayName, still read. A document gives one of the two.", "type": "string", "minLength": 1, "maxLength": 120 }));
     organization_sections.insert("baseUniverseRole".to_owned(), json!({
         "description": "The default universe access: the role every member person holds in every universe of the organization. `null` gives members only what they are granted.",
         "anyOf": [universe_role.clone(), { "type": "null" }],
@@ -301,6 +689,8 @@ pub(crate) fn document_schema() -> Value {
         "../../../../platform/shared/contract/platform.schema.json"
     ))
     .expect("generated Platform schema");
+    vault_sections.insert("appliesTo".to_owned(), applies_to(&platform));
+    template_sections.insert("appliesTo".to_owned(), template_applies_to(&platform));
     let mut binding =
         platform["definitions"]["PlatformServiceUsersFederatedCredentialsPutParams"].clone();
     for owner in ["organizationId", "serviceUserId", "createOnly"] {
@@ -367,13 +757,36 @@ pub(crate) fn document_schema() -> Value {
             universe_sections,
         ),
     );
+    definitions.insert(
+        "VaultDocument".to_owned(),
+        envelope(
+            "vault",
+            "The credentials and model providers of one shared vault, which universes use through their `vaults`, and through Platform where the vault applies. A brokered credential needs an `audience`. A section left out is not managed by the document. Through Platform it needs a Platform Admin.",
+            &["schemaVersion", "kind", "handle"],
+            vault_sections,
+        ),
+    );
+    definitions.insert(
+        "TemplateDocument".to_owned(),
+        envelope(
+            "template",
+            "Platform only. A template: universe resources that the Platform installs in every universe the template applies to and keeps equal to the template, or copies once where a rule hands it out as a starter. Its sections are a universe document's, and it never holds a secret; its files are stored inline. Through Platform it needs a Platform Admin.",
+            &["schemaVersion", "kind", "handle"],
+            template_sections,
+        ),
+    );
     let mut definitions = Value::Object(definitions);
     close(&mut definitions);
     json!({
         "$schema": "http://json-schema.org/draft-07/schema#",
         "title": "Lightspeed configuration document",
-        "description": "A document that `lightspeed config apply` makes a universe or a Platform organization match. Generated from the API's input types; do not edit.",
-        "oneOf": [reference("UniverseDocument"), reference("OrganizationDocument")],
+        "description": "A document that `lightspeed config apply` makes a universe, a shared vault, a Platform organization or a Platform template match. Generated from the API's input types; do not edit.",
+        "oneOf": [
+            reference("UniverseDocument"),
+            reference("VaultDocument"),
+            reference("OrganizationDocument"),
+            reference("TemplateDocument"),
+        ],
         "definitions": definitions,
     })
 }
@@ -401,16 +814,16 @@ displayName: Research
 metadata: { purpose: research }
 protected: true
 credentials:
-  - grantId: tracker-token
+  - credentialId: tracker-token
     displayName: Issue tracker
     exposure: retrievable
-    tokenFrom: { env: TRACKER_TOKEN }
+    secretFrom: { env: TRACKER_TOKEN }
 providers:
   - providerId: primary
     config:
       type: modelApiKey
       endpoint: { baseUrl: "https://models.example.com/v1", apiKinds: ["openai:completions"] }
-    credentialFrom: { file: /var/run/secrets/models/api-key }
+    secretFrom: { file: /var/run/secrets/models/api-key }
   - providerId: model:local
     config:
       type: modelEndpoint
@@ -419,7 +832,7 @@ providers:
         apiKinds: ["openai:completions"]
         headers:
           x-title: { type: literal, value: Lightspeed }
-          x-api-key: { type: credential, grantId: tracker-token }
+          x-api-key: { type: credential, credentialId: tracker-token }
 modelDefaults:
   agentRun: { providerId: primary, apiKind: "openai:completions", model: large-1 }
   speechToText: null
@@ -428,7 +841,7 @@ mcpServers:
     serverUrl: https://tracker.example.com/mcp
     defaultServerLabel: tracker
     headers:
-      x-upstream-token: { type: credential, grantId: tracker-token }
+      x-upstream-token: { type: credential, credentialId: tracker-token }
 environmentProviders:
   - providerId: pods
 registrationKeys:
@@ -444,7 +857,7 @@ environments:
     source: { type: registered, registrationKeyId: runners, name: lightspeed-runner-0 }
     credentials:
       - envName: TRACKER_TOKEN
-        source: { type: authGrant, grantId: tracker-token }
+        source: { type: credential, credentialId: tracker-token }
   - environmentId: sandbox
     source:
       type: provisioned
@@ -498,36 +911,584 @@ profiles:
     /// what `apply` refuses. Includes are resolved when a file is loaded,
     /// before entries are checked, so the included profile is left out here.
     fn accepted_by_the_commands(mut document: Value) -> bool {
+        if document["kind"] == "template" {
+            return serde_json::from_value::<crate::config::document::TemplateDocument>(document)
+                .map_err(anyhow::Error::from)
+                .and_then(|document| crate::config::templates::check_template(&document))
+                .is_ok();
+        }
+        if document["kind"] == "vault" {
+            return serde_json::from_value::<crate::config::document::VaultDocument>(document)
+                .map_err(anyhow::Error::from)
+                .and_then(|document| crate::config::plan::check_vault(&document))
+                .is_ok();
+        }
         if let Some(profiles) = document["profiles"].as_array_mut() {
             profiles.retain(|profile| profile.get("file").is_none());
         }
         serde_json::from_value::<crate::config::document::UniverseDocument>(document)
             .map_err(anyhow::Error::from)
-            .and_then(|document| crate::config::plan::check_universe(&document))
+            .and_then(|document| {
+                if let Some(templates) = &document.templates {
+                    crate::config::document::check_template_list(templates)?;
+                }
+                crate::config::plan::check_universe(&document)
+            })
             .is_ok()
+    }
+
+    /// A template with every section and every credential form, as the
+    /// guide writes it.
+    fn template_document() -> Value {
+        serde_yaml::from_str(
+            r#"
+schemaVersion: 1
+kind: template
+handle: analyst-tools
+displayName: Analyst tools
+description: Warehouse and tracker access with an analyst profile.
+tags: [mcp, data]
+metadata: { vendor: internal }
+appliesTo:
+  - { scope: personalOrganizations, mode: required }
+  - { scope: organization, organization: data-team, mode: required, takeOver: true }
+  - { scope: organization, organization: research-team, mode: offered }
+  - { scope: deployment, mode: offered }
+vaults: [analyst-keys]
+credentials:
+  - credentialId: tracker-token
+    displayName: Issue tracker (your own token)
+    audience: https://tracker.example.com
+modelDefaults:
+  agentRun: { providerId: anthropic, apiKind: "anthropic:messages", model: claude-sonnet-5-5 }
+mcpServers:
+  - serverId: warehouse
+    serverUrl: https://mcp.warehouse.example.com/mcp
+    defaultServerLabel: warehouse
+    allowedTools: [list_schemas, run_query]
+    headers:
+      x-api-key: { type: credential, credentialId: warehouse-key, vault: analyst-keys }
+  - serverId: tracker
+    serverUrl: https://tracker.example.com/mcp
+    defaultServerLabel: tracker
+    authPolicy: { type: requiredBearer }
+    credential: { type: credential, credentialId: tracker-token }
+profiles:
+  - profileId: analyst
+    displayName: Analyst
+    instructions: { type: text, text: "Answer data questions." }
+    config:
+      features:
+        mcp:
+          servers:
+            - serverId: warehouse
+workspaces:
+  - workspaceId: acme-skills
+    displayName: Acme skills
+    contents: managed
+    files:
+      - path: .agents/prompts/010-style.md
+        content: "Write in plain English."
+      - path: .agents/skills/release-review
+        directory:
+          - { path: SKILL.md, content: '# Release review' }
+          - { path: scripts/check.sh, content: "echo ok", executable: true }
+      - { path: assets/logo.bin, contentBase64: "/wAB" }
+"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_template_document_is_valid_and_its_sections_are_a_universe_documents() {
+        assert_eq!(errors(&template_document()), Vec::<String>::new());
+        assert!(accepted_by_the_commands(template_document()));
+        // The same sections in a universe document are valid there.
+        let mut universe = template_document();
+        let fields = universe.as_object_mut().unwrap();
+        for envelope in ["description", "tags", "appliesTo"] {
+            fields.remove(envelope);
+        }
+        fields.insert("kind".to_owned(), json!("universe"));
+        assert_eq!(errors(&universe), Vec::<String>::new());
+        assert!(accepted_by_the_commands(universe));
+    }
+
+    #[test]
+    fn what_a_template_cannot_hold_is_refused_by_the_schema_and_the_commands() {
+        let template = |edit: &dyn Fn(&mut Value)| {
+            let mut document = template_document();
+            edit(&mut document);
+            document
+        };
+        let many_tags: Vec<String> = (0..17).map(|index| format!("t{index}")).collect();
+        let cases: Vec<(&str, Value)> = vec![
+            (
+                "a secret source",
+                template(&|document| {
+                    document["credentials"][0]["secretFrom"] = json!({ "env": "TRACKER_TOKEN" })
+                }),
+            ),
+            (
+                "a secret written in the document",
+                template(&|document| document["credentials"][0]["secret"] = json!("plaintext")),
+            ),
+            (
+                "takeover on an offered rule",
+                template(&|document| document["appliesTo"][2]["takeOver"] = json!(true)),
+            ),
+            (
+                "a position on a rule",
+                template(&|document| document["appliesTo"][0]["position"] = json!(1)),
+            ),
+            (
+                "an unknown field",
+                template(&|document| document["vault"] = json!("analyst-keys")),
+            ),
+            (
+                "a starter rule that takes over",
+                template(&|document| {
+                    document["appliesTo"][1]["starter"] = json!(true);
+                }),
+            ),
+            (
+                "a vault listed twice",
+                template(&|document| document["vaults"] = json!(["analyst-keys", "analyst-keys"])),
+            ),
+            (
+                "a workspace id the Platform does not create",
+                template(&|document| {
+                    document["workspaces"] = json!([{ "workspaceId": "Team Docs" }])
+                }),
+            ),
+            (
+                "a file outside the workspace",
+                template(&|document| {
+                    document["workspaces"][0]["files"] =
+                        json!([{ "path": "../escape.md", "content": "x" }])
+                }),
+            ),
+            (
+                "a file with two contents",
+                template(&|document| {
+                    document["workspaces"][0]["files"] =
+                        json!([{ "path": "a.md", "content": "x", "contentBase64": "eA==" }])
+                }),
+            ),
+            (
+                "a file with invalid base64",
+                template(&|document| {
+                    document["workspaces"][0]["files"] =
+                        json!([{ "path": "a.bin", "contentBase64": "not base64" }])
+                }),
+            ),
+            (
+                "base64 whose last symbol carries bits past the last byte",
+                template(&|document| {
+                    document["workspaces"][0]["files"] =
+                        json!([{ "path": "a.bin", "contentBase64": "AB==" }])
+                }),
+            ),
+            (
+                "a directory file without content",
+                template(&|document| {
+                    document["workspaces"][0]["files"] =
+                        json!([{ "path": "docs", "directory": [{ "path": "a.md" }] }])
+                }),
+            ),
+            (
+                "a section a template does not have",
+                template(&|document| document["environments"] = json!([])),
+            ),
+            (
+                "an unknown field of an entry",
+                template(&|document| document["mcpServers"][0]["serverURL"] = json!("typo")),
+            ),
+            (
+                "a cleared model slot",
+                template(&|document| document["modelDefaults"]["speechToText"] = json!(null)),
+            ),
+            (
+                "a tag listed twice",
+                template(&|document| document["tags"] = json!(["mcp", "mcp"])),
+            ),
+            (
+                "too many tags",
+                template(&|document| document["tags"] = json!(many_tags)),
+            ),
+            (
+                "an organization scope without its organization",
+                template(&|document| {
+                    document["appliesTo"] = json!([{ "scope": "organization", "mode": "required" }])
+                }),
+            ),
+            (
+                "a template without a handle",
+                template(&|document| {
+                    document.as_object_mut().unwrap().remove("handle");
+                }),
+            ),
+        ];
+        for (what, document) in cases {
+            assert!(!errors(&document).is_empty(), "the schema accepts {what}");
+            assert!(
+                !accepted_by_the_commands(document),
+                "the commands accept {what}"
+            );
+        }
+        // An empty list removes every rule; takeover may be stated off.
+        let empty = template(&|document| document["appliesTo"] = json!([]));
+        assert_eq!(errors(&empty), Vec::<String>::new());
+        assert!(accepted_by_the_commands(empty));
+        let off = template(&|document| document["appliesTo"][0]["takeOver"] = json!(false));
+        assert_eq!(errors(&off), Vec::<String>::new());
+        assert!(accepted_by_the_commands(off));
+        // A starter rule, required or offered, without takeover.
+        let starters = template(&|document| {
+            document["appliesTo"][0]["starter"] = json!(true);
+            document["appliesTo"][2]["starter"] = json!(true);
+            document["appliesTo"][1]["starter"] = json!(false);
+        });
+        assert_eq!(errors(&starters), Vec::<String>::new());
+        assert!(accepted_by_the_commands(starters));
+    }
+
+    #[test]
+    fn a_universe_declares_workspaces_and_the_paths_it_owns_in_them() {
+        let valid = edited(|document| {
+            document["workspaces"] = json!([
+                { "workspaceId": "team-docs", "displayName": "Team docs" },
+                { "workspaceId": "acme-skills", "files": [
+                    { "path": ".agents/skills/release-review", "from": "skills/release-review" },
+                    { "path": "README.md", "content": "Skills" },
+                ]},
+            ]);
+            document["profiles"][0]["config"]["features"]["vfs"] = json!({
+                "version": 1,
+                "workspaces": [{ "path": "/docs", "workspaceId": "team-docs", "access": "read" }],
+            });
+        });
+        assert_eq!(errors(&valid), Vec::<String>::new());
+        assert!(accepted_by_the_commands(valid));
+        let mistakes: Vec<(&str, Value)> = vec![
+            (
+                "a workspace without an id",
+                edited(|document| document["workspaces"] = json!([{ "displayName": "Docs" }])),
+            ),
+            (
+                "an unknown field of a workspace",
+                edited(|document| {
+                    document["workspaces"] = json!([{ "workspaceId": "docs", "name": "Docs" }])
+                }),
+            ),
+            (
+                "an empty name",
+                edited(|document| {
+                    document["workspaces"] = json!([{ "workspaceId": "docs", "displayName": "" }])
+                }),
+            ),
+            (
+                "a path with a leading slash",
+                edited(
+                    |document| document["workspaces"] = json!([{ "workspaceId": "docs", "files": [{ "path": "/a.md", "content": "x" }] }]),
+                ),
+            ),
+            (
+                "a file with no content",
+                edited(|document| {
+                    document["workspaces"] =
+                        json!([{ "workspaceId": "docs", "files": [{ "path": "a.md" }] }])
+                }),
+            ),
+            (
+                "an executable bit on a file read from disk",
+                edited(|document| {
+                    document["workspaces"] = json!([{ "workspaceId": "docs", "files": [
+                        { "path": "run.sh", "from": "run.sh", "executable": true },
+                    ]}])
+                }),
+            ),
+        ];
+        for (what, document) in mistakes {
+            assert!(!errors(&document).is_empty(), "the schema accepts {what}");
+            assert!(
+                !accepted_by_the_commands(document),
+                "the commands accept {what}"
+            );
+        }
+        // Overlapping paths are valid JSON Schema; the commands refuse them.
+        let overlapping = edited(|document| {
+            document["workspaces"] = json!([{ "workspaceId": "docs", "files": [
+                { "path": "a", "content": "x" },
+                { "path": "a/b", "content": "y" },
+            ]}])
+        });
+        assert!(!accepted_by_the_commands(overlapping));
+        // Only a snapshot's limits bound a universe document's files, which
+        // the commands check; the count a template holds is no limit here.
+        let many: Vec<Value> = (0..=MAX_TEMPLATE_FILES)
+            .map(|index| json!({ "path": format!("f{index}.md"), "content": "x" }))
+            .collect();
+        let large = edited(|document| {
+            document["workspaces"] = json!([{ "workspaceId": "docs", "files": many.clone() }, {
+                "workspaceId": "listed", "files": [{ "path": "docs", "directory": many.clone() }],
+            }])
+        });
+        assert_eq!(errors(&large), Vec::<String>::new());
+        assert!(accepted_by_the_commands(large));
+    }
+
+    #[test]
+    fn the_platform_checks_a_templates_workspaces_in_their_stored_form() {
+        let schema = document_schema();
+        let validator = jsonschema::validator_for(&json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "definitions": schema["definitions"].clone(),
+            "allOf": [reference("TemplateWorkspacesEntry")],
+        }))
+        .expect("the stored form compiles");
+        let inline = json!({ "workspaceId": "acme-skills", "files": [
+            { "path": "docs", "directory": [{ "path": "a.md", "content": "a" }] },
+            { "path": "logo.bin", "contentBase64": "/wAB" },
+        ]});
+        assert!(validator.is_valid(&inline));
+        // A template stores what `from` names inline.
+        let from =
+            json!({ "workspaceId": "acme-skills", "files": [{ "path": "docs", "from": "docs" }] });
+        assert!(!validator.is_valid(&from));
+        // A template holds at most so many files.
+        let many: Vec<Value> = (0..=MAX_TEMPLATE_FILES)
+            .map(|index| json!({ "path": format!("f{index}.md"), "content": "x" }))
+            .collect();
+        let listed = json!({ "workspaceId": "acme-skills", "files": many.clone() });
+        assert!(!validator.is_valid(&listed));
+        let directory = json!({ "workspaceId": "acme-skills", "files": [{ "path": "docs", "directory": many }] });
+        assert!(!validator.is_valid(&directory));
+    }
+
+    #[test]
+    fn a_universe_links_each_template_once_and_at_most_sixteen() {
+        let valid = edited(|document| document["templates"] = json!(["analyst-tools"]));
+        assert_eq!(errors(&valid), Vec::<String>::new());
+        assert!(accepted_by_the_commands(valid));
+        let many: Vec<String> = (0..17).map(|index| format!("t{index}")).collect();
+        for templates in [json!(["a", "a"]), json!(many), json!([""]), json!("a")] {
+            let document = edited(|document| document["templates"] = templates.clone());
+            assert!(!errors(&document).is_empty(), "{templates} must be invalid");
+            assert!(
+                !accepted_by_the_commands(document),
+                "the commands accept {templates}"
+            );
+        }
+    }
+
+    /// A vault document with both sections, as the guide writes it.
+    fn vault_document() -> Value {
+        serde_yaml::from_str(
+            r#"
+schemaVersion: 1
+kind: vault
+handle: research-shared
+displayName: Research shared credentials
+metadata: { team: research }
+providers:
+  - providerId: openai
+    displayName: OpenAI
+    config: { type: modelApiKey }
+    bindable: true
+    secretFrom: { env: OPENAI_API_KEY }
+credentials:
+  - credentialId: tracker-token
+    displayName: Issue tracker
+    audience: https://tracker.example.com
+    secretFrom: { env: TRACKER_TOKEN }
+"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_vault_document_and_a_universe_that_uses_it_are_valid() {
+        assert_eq!(errors(&vault_document()), Vec::<String>::new());
+        assert!(accepted_by_the_commands(vault_document()));
+        let universe = edited(|document| {
+            document["vaults"] = json!(["research-shared"]);
+            document["mcpServers"][0]["headers"]["x-upstream-token"]["vault"] =
+                json!("research-shared");
+        });
+        assert_eq!(errors(&universe), Vec::<String>::new());
+        assert!(accepted_by_the_commands(universe));
+        // A provider's references stay in the vault that holds it. Headers
+        // share one definition, so only the commands can tell an endpoint
+        // header from an MCP server's.
+        let endpoint_vault = edited(|document| {
+            document["providers"][1]["config"]["endpoint"]["headers"]["x-api-key"]["vault"] =
+                json!("research-shared")
+        });
+        assert!(!accepted_by_the_commands(endpoint_vault));
+    }
+
+    #[test]
+    fn what_a_vault_document_cannot_hold_is_invalid() {
+        let vault = |edit: &dyn Fn(&mut Value)| {
+            let mut document = vault_document();
+            edit(&mut document);
+            document
+        };
+        let cases: Vec<(&str, Value)> = vec![
+            (
+                "a universe section",
+                vault(&|document| document["mcpServers"] = json!([])),
+            ),
+            (
+                "a universe's vaults",
+                vault(&|document| document["vaults"] = json!(["other"])),
+            ),
+            (
+                "a vault without a handle",
+                vault(&|document| {
+                    document.as_object_mut().unwrap().remove("handle");
+                }),
+            ),
+            (
+                "a secret written in the document",
+                vault(&|document| document["credentials"][0]["secret"] = json!("plaintext")),
+            ),
+        ];
+        for (what, document) in cases {
+            assert!(!errors(&document).is_empty(), "{what} must be invalid");
+            assert!(
+                !accepted_by_the_commands(document),
+                "the commands accept {what}"
+            );
+        }
+        // The runtime refuses a brokered credential without an audience in
+        // a shared vault; the commands refuse it before anything is written.
+        // The schema cannot tell a shared vault's entry from a universe's.
+        let unbounded = vault(&|document| {
+            document["credentials"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("audience");
+        });
+        assert!(!accepted_by_the_commands(unbounded.clone()));
+        let retrievable = vault(&|document| {
+            let credential = document["credentials"][0].as_object_mut().unwrap();
+            credential.remove("audience");
+            credential.insert("exposure".to_owned(), json!("retrievable"));
+        });
+        assert!(accepted_by_the_commands(retrievable));
+    }
+
+    #[test]
+    fn where_a_vault_applies_is_checked_alike_by_the_schema_and_the_commands() {
+        let vault = |rules: Value| {
+            let mut document = vault_document();
+            document["appliesTo"] = rules;
+            document
+        };
+        let valid = vault(json!([
+            { "scope": "deployment", "mode": "offered" },
+            { "scope": "organization", "organization": "research", "mode": "required", "position": 3 },
+            { "scope": "personalOrganizations", "mode": "required" },
+        ]));
+        assert_eq!(errors(&valid), Vec::<String>::new());
+        assert!(accepted_by_the_commands(valid));
+        let empty = vault(json!([]));
+        assert_eq!(errors(&empty), Vec::<String>::new());
+        assert!(accepted_by_the_commands(empty));
+
+        let many: Vec<Value> = (0..51)
+            .map(|index| json!({ "scope": "organization", "organization": format!("o{index}"), "mode": "offered" }))
+            .collect();
+        let mistakes: Vec<(&str, Value)> = vec![
+            (
+                "an organization scope without its organization",
+                vault(json!([{ "scope": "organization", "mode": "offered" }])),
+            ),
+            (
+                "an organization named by another scope",
+                vault(
+                    json!([{ "scope": "deployment", "organization": "research", "mode": "offered" }]),
+                ),
+            ),
+            (
+                "an unknown scope",
+                vault(json!([{ "scope": "everywhere", "mode": "offered" }])),
+            ),
+            (
+                "an unknown mode",
+                vault(json!([{ "scope": "deployment", "mode": "optional" }])),
+            ),
+            (
+                "a rule without a mode",
+                vault(json!([{ "scope": "deployment" }])),
+            ),
+            (
+                "a position past the last",
+                vault(json!([{ "scope": "deployment", "mode": "offered", "position": 1001 }])),
+            ),
+            (
+                "an unknown field of a rule",
+                vault(json!([{ "scope": "deployment", "mode": "offered", "vault": "x" }])),
+            ),
+            ("more than fifty rules", vault(json!(many))),
+        ];
+        for (what, document) in mistakes {
+            assert!(!errors(&document).is_empty(), "the schema accepts {what}");
+            assert!(
+                !accepted_by_the_commands(document),
+                "the commands accept {what}"
+            );
+        }
+        // A scope listed twice is valid JSON Schema; the commands refuse it.
+        let twice = vault(json!([
+            { "scope": "deployment", "mode": "offered" },
+            { "scope": "deployment", "mode": "required" },
+        ]));
+        assert!(!accepted_by_the_commands(twice));
+        // A universe has no rules.
+        let universe = edited(|document| {
+            document["appliesTo"] = json!([{ "scope": "deployment", "mode": "offered" }])
+        });
+        assert!(!errors(&universe).is_empty());
+        assert!(!accepted_by_the_commands(universe));
+    }
+
+    #[test]
+    fn a_universe_lists_each_vault_once_and_at_most_seven() {
+        for vaults in [
+            json!(["a", "a"]),
+            json!(["a", "b", "c", "d", "e", "f", "g", "h"]),
+            json!([""]),
+            json!("a"),
+        ] {
+            let document = edited(|document| document["vaults"] = vaults.clone());
+            assert!(!errors(&document).is_empty(), "{vaults} must be invalid");
+        }
     }
 
     #[test]
     fn optional_secret_sources_stay_optional() {
-        // The second provider of the full document has no credential.
+        // The second provider of the full document has no secret.
         let schema = document_schema();
         let provider = &schema["definitions"]["ProvidersEntry"];
-        assert!(provider["properties"].get("credentialFrom").is_some());
-        assert!(provider["properties"].get("credential").is_none());
+        assert!(provider["properties"].get("secretFrom").is_some());
+        assert!(provider["properties"].get("secret").is_none());
         assert!(
             !provider["required"]
                 .as_array()
                 .unwrap()
-                .contains(&json!("credentialFrom"))
+                .contains(&json!("secretFrom"))
         );
         // A credential without a token source has its value managed elsewhere.
         let credential = &schema["definitions"]["CredentialsEntry"];
-        assert!(credential["properties"].get("tokenFrom").is_some());
+        assert!(credential["properties"].get("secretFrom").is_some());
         assert!(
             !credential["required"]
                 .as_array()
                 .unwrap()
-                .contains(&json!("tokenFrom"))
+                .contains(&json!("secretFrom"))
         );
         assert!(credential["properties"].get("dryRun").is_none());
     }
@@ -565,7 +1526,7 @@ profiles:
             ),
             (
                 "a secret written in the document",
-                edited(|document| document["credentials"][0]["token"] = json!("plaintext")),
+                edited(|document| document["credentials"][0]["secret"] = json!("plaintext")),
             ),
             (
                 "a secret without a source",
@@ -579,7 +1540,7 @@ profiles:
             (
                 "a source that names two places",
                 edited(|document| {
-                    document["credentials"][0]["tokenFrom"] = json!({ "env": "A", "file": "b" })
+                    document["credentials"][0]["secretFrom"] = json!({ "env": "A", "file": "b" })
                 }),
             ),
             (

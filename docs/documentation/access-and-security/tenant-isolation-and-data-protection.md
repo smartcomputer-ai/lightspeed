@@ -33,8 +33,8 @@ Universes share runtime processes, database and blob infrastructure, and
 worker capacity. A universe does not reserve CPU, memory, or queue throughput.
 An environment provider can serve all universes or only the ones it is bound
 to. Universe-specific model credentials can use separate provider accounts.
-Where a deployment fallback key supplies model requests, those universes
-share that provider account and its quota. See [Models and
+Universes that use a provider from the same shared vault share that provider
+account and its quota. See [Models and
 credentials](../using-lightspeed/models-and-credentials.md).
 
 Use separate deployments when teams need independent infrastructure
@@ -45,7 +45,7 @@ database, storage, and Temporal connections.
 ## Credentials, files, and external services
 
 Lightspeed encrypts secret material using the deployment's master key. The
-ciphertext is bound to its universe and secret identity. Encryption for
+ciphertext is bound to its vault and secret identity. Encryption for
 database storage, backups, and other blob data is configured in the
 infrastructure. Preserve the master key with the [recovery
 set](../deployment/upgrades-and-recovery.md#preserve-a-complete-recovery-set).

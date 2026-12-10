@@ -126,12 +126,25 @@ export const DEPLOYMENT_ACTIONS = [
   "readAudit",
   /// Platform settings and environment providers.
   "configureDeployment",
+  /// Shared vaults, their contents and the rules saying where they apply.
+  "manageVaults",
+  /// Universe templates and the rules saying where they apply.
+  "manageTemplates",
+  /// Hold every organization action in every personal organization, as
+  /// `administerOrganizations` does in every organization.
+  "managePersonalUniverses",
   /// List, adopt, relink and delete runtime universes Platform does not hold.
   "manageUnclaimedUniverses",
   /// Inspect and permanently remove deleted sessions.
   "purgeSessions",
 ] as const;
 export type DeploymentAction = (typeof DEPLOYMENT_ACTIONS)[number];
+
+/// The deployment actions a deployment workload, declared in the federation
+/// file, may be given. Each is narrow enough to hand to one pipeline.
+export const WORKLOAD_DEPLOYMENT_ACTIONS = ["manageVaults", "manageTemplates", "managePersonalUniverses"] as const satisfies readonly DeploymentAction[];
+export type WorkloadDeploymentAction = (typeof WORKLOAD_DEPLOYMENT_ACTIONS)[number];
+export const deploymentActionSchema = z.enum(DEPLOYMENT_ACTIONS);
 
 /// The one deployment role. Everyone else holds no deployment action.
 export const DEPLOYMENT_ROLE_ACTIONS: Readonly<Record<"platformAdmin", readonly DeploymentAction[]>> = {
@@ -182,6 +195,16 @@ export function highestRole<Role extends string>(order: readonly Role[], roles: 
 export function canCloseSession(actions: ReadonlySet<UniverseAction>, creator: boolean, shared: boolean): boolean {
   if (!actions.has("closeSession")) return false;
   return shared ? actions.has("closeSharedSessions") : creator || actions.has("accessPrivateSessions");
+}
+
+/// Renaming follows continuing a session: a Contributor or Operator renames
+/// sessions they started and shared ones; an Owner (who reaches private
+/// work) renames any. A Viewer renames none, not even their own. The name is
+/// a label on the session record, the same for every engine, so external
+/// sessions follow the same rule.
+export function canRenameSession(actions: ReadonlySet<UniverseAction>, creator: boolean, shared: boolean): boolean {
+  if (!actions.has("controlSession")) return false;
+  return creator || shared || actions.has("accessPrivateSessions");
 }
 
 /// A session's model and reasoning effort are its creator's to choose,

@@ -1,64 +1,61 @@
 use api::{
     AgentApiError, AgentApiErrorKind, AvailableEnvironmentProviderListParams,
     AvailableEnvironmentProviderListResponse, BlobHasParams, BlobHasResponse, BlobPutParams,
-    BlobPutResponse, BlobReadParams, CredentialClientCreateParams, CredentialClientCreateResponse,
-    CredentialClientDeleteParams, CredentialClientDeleteResponse, CredentialClientListParams,
-    CredentialClientListResponse, CredentialClientReadParams, CredentialClientReadResponse,
-    CredentialFlowStartParams, CredentialFlowStartResponse, CredentialFlowStatusParams,
-    CredentialFlowStatusResponse, CredentialGitHubInstallationGrantParams,
-    CredentialGitHubInstallationGrantResponse, CredentialGitHubInstallationListParams,
-    CredentialGitHubInstallationListResponse, CredentialGrantListParams,
-    CredentialGrantListResponse, CredentialGrantReadParams, CredentialGrantReadResponse,
-    CredentialGrantRevokeParams, CredentialGrantRevokeResponse, CredentialProviderCreateParams,
-    CredentialProviderCreateResponse, CredentialProviderDeleteParams,
-    CredentialProviderDeleteResponse, CredentialProviderListParams, CredentialProviderListResponse,
-    CredentialProviderReadParams, CredentialProviderReadResponse, EnvironmentCloseParams,
-    EnvironmentCloseResponse, EnvironmentCredentialBindParams, EnvironmentCredentialBindResponse,
-    EnvironmentCredentialListParams, EnvironmentCredentialListResponse,
-    EnvironmentCredentialUnbindParams, EnvironmentCredentialUnbindResponse, EnvironmentListParams,
-    EnvironmentListResponse, EnvironmentPowerPutParams, EnvironmentPowerPutResponse,
-    EnvironmentReadParams, EnvironmentReadResponse, InteractionsRespondParams,
-    InteractionsRespondResponse, METHOD_BLOBS_HAS, METHOD_BLOBS_PUT, METHOD_BLOBS_READ,
-    METHOD_BLOBS_UPLOAD, METHOD_CREDENTIALS_CLIENTS_CREATE, METHOD_CREDENTIALS_CLIENTS_DELETE,
-    METHOD_CREDENTIALS_CLIENTS_LIST, METHOD_CREDENTIALS_CLIENTS_READ,
-    METHOD_CREDENTIALS_FLOWS_READ, METHOD_CREDENTIALS_FLOWS_START,
-    METHOD_CREDENTIALS_GITHUB_INSTALLATIONS_GRANT, METHOD_CREDENTIALS_GITHUB_INSTALLATIONS_LIST,
-    METHOD_CREDENTIALS_GRANTS_LIST, METHOD_CREDENTIALS_GRANTS_READ,
-    METHOD_CREDENTIALS_GRANTS_REVOKE, METHOD_CREDENTIALS_PROVIDERS_CREATE,
-    METHOD_CREDENTIALS_PROVIDERS_DELETE, METHOD_CREDENTIALS_PROVIDERS_LIST,
-    METHOD_CREDENTIALS_PROVIDERS_READ, METHOD_ENVIRONMENTS_CLOSE,
-    METHOD_ENVIRONMENTS_CREDENTIALS_BIND, METHOD_ENVIRONMENTS_CREDENTIALS_LIST,
-    METHOD_ENVIRONMENTS_CREDENTIALS_UNBIND, METHOD_ENVIRONMENTS_LIST,
-    METHOD_ENVIRONMENTS_POWER_PUT, METHOD_ENVIRONMENTS_PROVIDERS_LIST, METHOD_ENVIRONMENTS_READ,
-    METHOD_MCP_SERVERS_DELETE, METHOD_MCP_SERVERS_LIST, METHOD_MCP_SERVERS_PUT,
-    METHOD_MCP_SERVERS_READ, METHOD_MODELS_LIST, METHOD_PROFILES_DELETE, METHOD_PROFILES_LIST,
-    METHOD_PROFILES_PUT, METHOD_PROFILES_READ, METHOD_SESSION_CONFIG_PUT,
-    METHOD_SESSION_EVENTS_READ, METHOD_SESSION_INTERACTIONS_RESPOND, METHOD_SESSION_LIST,
-    METHOD_SESSION_PROFILES_APPLY, METHOD_SESSION_READ, METHOD_SESSION_RUNS_CANCEL,
-    METHOD_SESSION_RUNS_READ, METHOD_SESSION_RUNS_START, METHOD_SESSION_RUNS_STEER,
-    METHOD_SESSION_SKILLS_LIST, METHOD_SESSION_START, METHOD_VFS_SNAPSHOTS_COMMIT,
-    METHOD_VFS_SNAPSHOTS_READ, METHOD_VFS_WORKSPACES_CREATE, METHOD_VFS_WORKSPACES_DELETE,
-    METHOD_VFS_WORKSPACES_LIST, METHOD_VFS_WORKSPACES_READ, METHOD_VFS_WORKSPACES_UPDATE,
-    McpServerDeleteParams, McpServerDeleteResponse, McpServerListParams, McpServerListResponse,
-    McpServerPutParams, McpServerPutResponse, McpServerReadParams, McpServerReadResponse,
-    ModelListParams, ModelListResponse, ProfileApplyParams, ProfileApplyResponse,
-    ProfileDeleteParams, ProfileDeleteResponse, ProfileListParams, ProfileListResponse,
-    ProfilePutParams, ProfilePutResponse, ProfileReadParams, ProfileReadResponse, RunCancelParams,
-    RunCancelResponse, RunReadParams, RunReadResponse, RunStartParams, RunStartResponse,
-    RunSteerParams, RunSteerResponse, SessionConfigPutParams, SessionConfigPutResponse,
-    SessionEventsReadParams, SessionEventsReadResponse, SessionListParams, SessionListResponse,
-    SessionReadParams, SessionReadResponse, SessionStartParams, SessionStartResponse,
-    SkillListParams, SkillListResponse, VfsSnapshotCommitParams, VfsSnapshotCommitResponse,
-    VfsSnapshotReadParams, VfsSnapshotReadResponse, VfsWorkspaceCreateParams,
-    VfsWorkspaceCreateResponse, VfsWorkspaceDeleteParams, VfsWorkspaceDeleteResponse,
-    VfsWorkspaceListParams, VfsWorkspaceListResponse, VfsWorkspaceReadParams,
-    VfsWorkspaceReadResponse, VfsWorkspaceUpdateParams, VfsWorkspaceUpdateResponse,
+    BlobPutResponse, BlobReadParams, CredentialListParams, CredentialListResponse,
+    CredentialProviderCreateParams, CredentialProviderCreateResponse,
+    CredentialProviderDeleteParams, CredentialProviderDeleteResponse, CredentialProviderListParams,
+    CredentialProviderListResponse, CredentialProviderReadParams, CredentialProviderReadResponse,
+    CredentialReadParams, CredentialReadResponse, CredentialRevokeParams, CredentialRevokeResponse,
+    EnvironmentCloseParams, EnvironmentCloseResponse, EnvironmentCredentialBindParams,
+    EnvironmentCredentialBindResponse, EnvironmentCredentialListParams,
+    EnvironmentCredentialListResponse, EnvironmentCredentialUnbindParams,
+    EnvironmentCredentialUnbindResponse, EnvironmentListParams, EnvironmentListResponse,
+    EnvironmentPowerPutParams, EnvironmentPowerPutResponse, EnvironmentReadParams,
+    EnvironmentReadResponse, InteractionsRespondParams, InteractionsRespondResponse,
+    METHOD_BLOBS_HAS, METHOD_BLOBS_PUT, METHOD_BLOBS_READ, METHOD_BLOBS_UPLOAD,
+    METHOD_CREDENTIALS_LIST, METHOD_CREDENTIALS_READ, METHOD_CREDENTIALS_REVOKE,
+    METHOD_ENVIRONMENTS_CLOSE, METHOD_ENVIRONMENTS_CREDENTIALS_BIND,
+    METHOD_ENVIRONMENTS_CREDENTIALS_LIST, METHOD_ENVIRONMENTS_CREDENTIALS_UNBIND,
+    METHOD_ENVIRONMENTS_LIST, METHOD_ENVIRONMENTS_POWER_PUT, METHOD_ENVIRONMENTS_PROVIDERS_LIST,
+    METHOD_ENVIRONMENTS_READ, METHOD_MCP_SERVERS_DELETE, METHOD_MCP_SERVERS_LIST,
+    METHOD_MCP_SERVERS_PUT, METHOD_MCP_SERVERS_READ, METHOD_MODELS_LIST, METHOD_PROFILES_DELETE,
+    METHOD_PROFILES_LIST, METHOD_PROFILES_PUT, METHOD_PROFILES_READ, METHOD_PROVIDERS_CREATE,
+    METHOD_PROVIDERS_DELETE, METHOD_PROVIDERS_INSTALLATIONS_CONNECT,
+    METHOD_PROVIDERS_INSTALLATIONS_LIST, METHOD_PROVIDERS_LIST, METHOD_PROVIDERS_READ,
+    METHOD_SESSION_CONFIG_PUT, METHOD_SESSION_EVENTS_READ, METHOD_SESSION_INTERACTIONS_RESPOND,
+    METHOD_SESSION_LIST, METHOD_SESSION_PROFILES_APPLY, METHOD_SESSION_READ,
+    METHOD_SESSION_RUNS_CANCEL, METHOD_SESSION_RUNS_READ, METHOD_SESSION_RUNS_START,
+    METHOD_SESSION_RUNS_STEER, METHOD_SESSION_SKILLS_LIST, METHOD_SESSION_START,
+    METHOD_VFS_SNAPSHOTS_COMMIT, METHOD_VFS_SNAPSHOTS_READ, METHOD_VFS_WORKSPACES_CREATE,
+    METHOD_VFS_WORKSPACES_DELETE, METHOD_VFS_WORKSPACES_LIST, METHOD_VFS_WORKSPACES_READ,
+    METHOD_VFS_WORKSPACES_UPDATE, McpServerDeleteParams, McpServerDeleteResponse,
+    McpServerListParams, McpServerListResponse, McpServerPutParams, McpServerPutResponse,
+    McpServerReadParams, McpServerReadResponse, ModelListParams, ModelListResponse,
+    ProfileApplyParams, ProfileApplyResponse, ProfileDeleteParams, ProfileDeleteResponse,
+    ProfileListParams, ProfileListResponse, ProfilePutParams, ProfilePutResponse,
+    ProfileReadParams, ProfileReadResponse, ProviderInstallationConnectParams,
+    ProviderInstallationConnectResponse, ProviderInstallationListParams,
+    ProviderInstallationListResponse, RunCancelParams, RunCancelResponse, RunReadParams,
+    RunReadResponse, RunStartParams, RunStartResponse, RunSteerParams, RunSteerResponse,
+    SessionConfigPutParams, SessionConfigPutResponse, SessionEventsReadParams,
+    SessionEventsReadResponse, SessionListParams, SessionListResponse, SessionReadParams,
+    SessionReadResponse, SessionStartParams, SessionStartResponse, SkillListParams,
+    SkillListResponse, VfsSnapshotCommitParams, VfsSnapshotCommitResponse, VfsSnapshotReadParams,
+    VfsSnapshotReadResponse, VfsWorkspaceCreateParams, VfsWorkspaceCreateResponse,
+    VfsWorkspaceDeleteParams, VfsWorkspaceDeleteResponse, VfsWorkspaceListParams,
+    VfsWorkspaceListResponse, VfsWorkspaceReadParams, VfsWorkspaceReadResponse,
+    VfsWorkspaceUpdateParams, VfsWorkspaceUpdateResponse,
 };
 use serde::{Serialize, de::DeserializeOwned};
 
 pub(crate) struct HttpAgentApi {
     client: reqwest::Client,
     connection: crate::connection::ResolvedConnection,
+    /// A shared vault, by UUID or handle, that credential requests address
+    /// instead of the selected universe's own vault.
+    vault: Option<String>,
+    /// The id of the selected universe's own vault, once read.
+    own_vault: tokio::sync::OnceCell<String>,
 }
 
 impl HttpAgentApi {
@@ -75,7 +72,67 @@ impl HttpAgentApi {
                 .build()
                 .expect("HTTP client"),
             connection,
+            vault: None,
+            own_vault: tokio::sync::OnceCell::new(),
         }
+    }
+
+    /// Address the vault requests of this client at a shared vault, by UUID
+    /// or handle, instead of the selected universe's own vault. Deployment
+    /// methods are unaffected; universe methods are refused before they are
+    /// sent. `None` keeps the universe's own vault.
+    pub(crate) fn in_vault(mut self, vault: Option<String>) -> Self {
+        self.vault = vault;
+        self
+    }
+
+    /// The vault this client's vault requests address: the shared vault it
+    /// was given, or else the selected universe's own vault, whose id is the
+    /// universe's. A universe selected by handle has its id read once from
+    /// its vault list, which needs only read access to the universe.
+    pub(crate) async fn vault(&self) -> Result<String, AgentApiError> {
+        if let Some(vault) = &self.vault {
+            return Ok(vault.clone());
+        }
+        let universe = self.connection.active_universe().ok_or_else(|| {
+            AgentApiError::invalid_request(
+                "no universe selected: select one, or pass --vault for a shared vault",
+            )
+        })?;
+        if let Ok(universe_id) = uuid::Uuid::parse_str(&universe) {
+            return Ok(universe_id.to_string());
+        }
+        self.own_vault
+            .get_or_try_init(|| async {
+                // Sent directly: `vaults/list` is a universe method, so it
+                // needs no vault of its own.
+                let parts = api::http_request(
+                    api::METHOD_VAULTS_LIST,
+                    Some(&universe),
+                    serde_json::json!({}),
+                )?;
+                let headers = self
+                    .connection
+                    .headers(api::METHOD_VAULTS_LIST)
+                    .map_err(into_api_error)?;
+                let listed: api::UniverseVaultListResponse = self
+                    .send_parts(parts, headers)
+                    .await
+                    .map_err(into_api_error)?
+                    .json()
+                    .await
+                    .map_err(|_| AgentApiError::internal("invalid API response"))?;
+                listed
+                    .vaults
+                    .into_iter()
+                    .find(|vault| vault.own)
+                    .map(|vault| vault.vault_id)
+                    .ok_or_else(|| {
+                        AgentApiError::internal("the universe's vault list has no own vault")
+                    })
+            })
+            .await
+            .cloned()
     }
 
     /// The connection this client sends requests over.
@@ -443,124 +500,75 @@ impl HttpAgentApi {
         self.request(METHOD_MCP_SERVERS_DELETE, params).await
     }
 
-    pub(crate) async fn list_credential_grants(
+    pub(crate) async fn list_credentials(
         &self,
-        params: CredentialGrantListParams,
-    ) -> Result<CredentialGrantListResponse, AgentApiError> {
-        self.request(METHOD_CREDENTIALS_GRANTS_LIST, params).await
+        params: CredentialListParams,
+    ) -> Result<CredentialListResponse, AgentApiError> {
+        self.request(METHOD_CREDENTIALS_LIST, params).await
     }
 
-    pub(crate) async fn read_credential_grant(
+    pub(crate) async fn read_credential(
         &self,
-        params: CredentialGrantReadParams,
-    ) -> Result<CredentialGrantReadResponse, AgentApiError> {
-        self.request(METHOD_CREDENTIALS_GRANTS_READ, params).await
+        params: CredentialReadParams,
+    ) -> Result<CredentialReadResponse, AgentApiError> {
+        self.request(METHOD_CREDENTIALS_READ, params).await
     }
 
-    pub(crate) async fn put_credential_grant(
+    pub(crate) async fn put_credential(
         &self,
-        params: api::CredentialGrantPutParams,
-    ) -> Result<api::CredentialGrantPutResponse, AgentApiError> {
-        self.request(api::METHOD_CREDENTIALS_GRANTS_PUT, params)
-            .await
+        params: api::CredentialPutParams,
+    ) -> Result<api::CredentialPutResponse, AgentApiError> {
+        self.request(api::METHOD_CREDENTIALS_PUT, params).await
     }
 
-    pub(crate) async fn revoke_credential_grant(
+    pub(crate) async fn revoke_credential(
         &self,
-        params: CredentialGrantRevokeParams,
-    ) -> Result<CredentialGrantRevokeResponse, AgentApiError> {
-        self.request(METHOD_CREDENTIALS_GRANTS_REVOKE, params).await
-    }
-
-    pub(crate) async fn create_credential_client(
-        &self,
-        params: CredentialClientCreateParams,
-    ) -> Result<CredentialClientCreateResponse, AgentApiError> {
-        self.request(METHOD_CREDENTIALS_CLIENTS_CREATE, params)
-            .await
-    }
-
-    pub(crate) async fn list_credential_clients(
-        &self,
-        params: CredentialClientListParams,
-    ) -> Result<CredentialClientListResponse, AgentApiError> {
-        self.request(METHOD_CREDENTIALS_CLIENTS_LIST, params).await
-    }
-
-    pub(crate) async fn read_credential_client(
-        &self,
-        params: CredentialClientReadParams,
-    ) -> Result<CredentialClientReadResponse, AgentApiError> {
-        self.request(METHOD_CREDENTIALS_CLIENTS_READ, params).await
-    }
-
-    pub(crate) async fn delete_credential_client(
-        &self,
-        params: CredentialClientDeleteParams,
-    ) -> Result<CredentialClientDeleteResponse, AgentApiError> {
-        self.request(METHOD_CREDENTIALS_CLIENTS_DELETE, params)
-            .await
-    }
-
-    pub(crate) async fn start_credential_flow(
-        &self,
-        params: CredentialFlowStartParams,
-    ) -> Result<CredentialFlowStartResponse, AgentApiError> {
-        self.request(METHOD_CREDENTIALS_FLOWS_START, params).await
-    }
-
-    pub(crate) async fn read_credential_flow_status(
-        &self,
-        params: CredentialFlowStatusParams,
-    ) -> Result<CredentialFlowStatusResponse, AgentApiError> {
-        self.request(METHOD_CREDENTIALS_FLOWS_READ, params).await
+        params: CredentialRevokeParams,
+    ) -> Result<CredentialRevokeResponse, AgentApiError> {
+        self.request(METHOD_CREDENTIALS_REVOKE, params).await
     }
 
     pub(crate) async fn create_credential_provider(
         &self,
         params: CredentialProviderCreateParams,
     ) -> Result<CredentialProviderCreateResponse, AgentApiError> {
-        self.request(METHOD_CREDENTIALS_PROVIDERS_CREATE, params)
-            .await
+        self.request(METHOD_PROVIDERS_CREATE, params).await
     }
 
     pub(crate) async fn list_credential_providers(
         &self,
         params: CredentialProviderListParams,
     ) -> Result<CredentialProviderListResponse, AgentApiError> {
-        self.request(METHOD_CREDENTIALS_PROVIDERS_LIST, params)
-            .await
+        self.request(METHOD_PROVIDERS_LIST, params).await
     }
 
     pub(crate) async fn read_credential_provider(
         &self,
         params: CredentialProviderReadParams,
     ) -> Result<CredentialProviderReadResponse, AgentApiError> {
-        self.request(METHOD_CREDENTIALS_PROVIDERS_READ, params)
-            .await
+        self.request(METHOD_PROVIDERS_READ, params).await
     }
 
     pub(crate) async fn delete_credential_provider(
         &self,
         params: CredentialProviderDeleteParams,
     ) -> Result<CredentialProviderDeleteResponse, AgentApiError> {
-        self.request(METHOD_CREDENTIALS_PROVIDERS_DELETE, params)
+        self.request(METHOD_PROVIDERS_DELETE, params).await
+    }
+
+    pub(crate) async fn list_provider_installations(
+        &self,
+        params: ProviderInstallationListParams,
+    ) -> Result<ProviderInstallationListResponse, AgentApiError> {
+        self.request(METHOD_PROVIDERS_INSTALLATIONS_LIST, params)
             .await
     }
 
-    pub(crate) async fn list_github_installations(
+    pub(crate) async fn connect_provider_installation(
         &self,
-        params: CredentialGitHubInstallationListParams,
-    ) -> Result<CredentialGitHubInstallationListResponse, AgentApiError> {
-        self.request(METHOD_CREDENTIALS_GITHUB_INSTALLATIONS_LIST, params)
-            .await
-    }
-
-    pub(crate) async fn grant_github_installation(
-        &self,
-        params: CredentialGitHubInstallationGrantParams,
-    ) -> Result<CredentialGitHubInstallationGrantResponse, AgentApiError> {
-        self.request(METHOD_CREDENTIALS_GITHUB_INSTALLATIONS_GRANT, params)
+        params: ProviderInstallationConnectParams,
+    ) -> Result<ProviderInstallationConnectResponse, AgentApiError> {
+        self.request(METHOD_PROVIDERS_INSTALLATIONS_CONNECT, params)
             .await
     }
 
@@ -797,6 +805,14 @@ impl HttpAgentApi {
         operation: &str,
         params: serde_json::Value,
     ) -> anyhow::Result<reqwest::Response> {
+        // Through Platform a shared vault's methods are sent as well: the
+        // Platform admits them for a Platform Admin and refuses everyone else.
+        refuse_outside_shared_vault(self.vault.as_deref(), operation)?;
+        let params = if api::is_vault_method(operation) {
+            with_vault(params, || self.vault()).await?
+        } else {
+            params
+        };
         let parts = api::http_request(operation, self.connection.universe.as_deref(), params)?;
         self.send_parts(parts, self.connection.headers(operation)?)
             .await
@@ -874,6 +890,7 @@ impl HttpAgentApi {
             error.model_default_slot = problem.model_default_slot;
             error.submission_id = problem.submission_id;
             error.deleted_universe = problem.deleted_universe;
+            error.model_refusal = problem.model_refusal;
             return Err(error.into());
         }
         if matches!(status.as_u16(), 502..=504) {
@@ -886,6 +903,66 @@ impl HttpAgentApi {
         };
         Err(AgentApiError::new(kind, format!("API request failed: HTTP {status}")).into())
     }
+}
+
+/// Why a method cannot address a shared vault, in the words of what the
+/// caller asked for.
+fn unsupported_in_shared_vault(operation: &str) -> String {
+    match operation {
+        api::METHOD_CREDENTIALS_LEASE => {
+            "a shared vault does not lease credentials; lease from a universe that uses the vault"
+                .to_owned()
+        }
+        _ => format!("{operation} acts on a universe and cannot address a shared vault"),
+    }
+}
+
+/// On a client addressed at a shared vault, refuse universe methods before
+/// sending them. Vault, deployment and connection methods pass.
+fn refuse_outside_shared_vault(vault: Option<&str>, operation: &str) -> Result<(), AgentApiError> {
+    if vault.is_none() {
+        return Ok(());
+    }
+    let scope = api::method_access(operation).map(|access| access.scope());
+    if matches!(
+        scope,
+        Some(api::MethodScope::Vault | api::MethodScope::Connection | api::MethodScope::Deployment)
+    ) {
+        Ok(())
+    } else {
+        Err(AgentApiError::invalid_request(unsupported_in_shared_vault(
+            operation,
+        )))
+    }
+}
+
+/// A vault method's parameters with the vault filled in where they leave it
+/// out or empty. A config document entry never names its vault: the target
+/// it is applied to does.
+async fn with_vault<F, Fut>(
+    mut params: serde_json::Value,
+    vault: F,
+) -> Result<serde_json::Value, AgentApiError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<String, AgentApiError>>,
+{
+    let Some(fields) = params.as_object_mut() else {
+        return Err(AgentApiError::invalid_request(
+            "operation parameters must be an object",
+        ));
+    };
+    let named = fields
+        .get("vault")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|vault| !vault.is_empty());
+    if !named {
+        fields.insert(
+            "vault".to_owned(),
+            serde_json::Value::String(vault().await?),
+        );
+    }
+    Ok(params)
 }
 
 enum RequestBody {
@@ -985,6 +1062,145 @@ mod tests {
         assert!(headers.starts_with("GET /api/v1/universes/team%20space/profiles HTTP/1.1"));
         assert!(headers.contains("authorization: Bearer fixture-token"));
         assert!(!headers.contains("x-lightspeed-universe"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_vault_addressed_client_sends_credential_methods_to_the_vault() {
+        let (client, task) =
+            fixture(200, "application/json", br#"{"credentials":[]}"#.to_vec()).await;
+        let client = client.in_vault(Some("research shared".into()));
+        let response: serde_json::Value = client
+            .request(METHOD_CREDENTIALS_LIST, json!({"status":"active"}))
+            .await
+            .unwrap();
+        assert_eq!(response, json!({"credentials":[]}));
+        let headers = task.await.unwrap();
+        // The selected universe is not part of the address.
+        assert!(
+            headers.starts_with(
+                "GET /api/v1/vaults/research%20shared/credentials?status=active HTTP/1.1"
+            ),
+            "{headers}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_vault_addressed_client_refuses_universe_methods_before_sending() {
+        // Nothing accepts on the listener: a request that reached the
+        // network would hang until the test fails, not be refused.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/api/v1", listener.local_addr().unwrap());
+        let client = HttpAgentApi::with_connection(crate::connection::ResolvedConnection {
+            name: None,
+            endpoint,
+            secret: Some("fixture-token".into()),
+            universe: Some("team space".into()),
+            caller: None,
+            ..Default::default()
+        })
+        .in_vault(Some("research-shared".into()));
+
+        let lease = client
+            .request::<_, serde_json::Value>(
+                api::METHOD_CREDENTIALS_LEASE,
+                json!({"credentialId": "tracker"}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            lease.message,
+            "a shared vault does not lease credentials; lease from a universe that uses the vault"
+        );
+        let universe_method = client
+            .request::<_, serde_json::Value>(METHOD_MCP_SERVERS_LIST, json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            universe_method.message,
+            "mcp/servers/list acts on a universe and cannot address a shared vault"
+        );
+
+        // No connection was ever opened.
+        let accepted =
+            tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept()).await;
+        assert!(accepted.is_err(), "a refused operation sent a request");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_universe_selected_by_id_addresses_its_own_vault_by_that_id() {
+        let universe = "6f9619ff-8b86-4011-b42d-00cf4fc964ff";
+        let (client, task) =
+            fixture(200, "application/json", br#"{"credentials":[]}"#.to_vec()).await;
+        let client = HttpAgentApi::with_connection(crate::connection::ResolvedConnection {
+            universe: Some(universe.into()),
+            ..client.connection().clone()
+        });
+        let _: serde_json::Value = client
+            .request(METHOD_CREDENTIALS_LIST, json!({}))
+            .await
+            .unwrap();
+        let headers = task.await.unwrap();
+        assert!(
+            headers.starts_with(&format!(
+                "GET /api/v1/vaults/{universe}/credentials HTTP/1.1"
+            )),
+            "{headers}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_universe_selected_by_handle_reads_its_own_vault_id_once() {
+        let universe = "6f9619ff-8b86-4011-b42d-00cf4fc964ff";
+        let (client, task) = fixture(
+            200,
+            "application/json",
+            serde_json::to_vec(&json!({"vaults": [
+                {"vaultId": universe, "position": 0, "own": true},
+                {"vaultId": "1f9619ff-8b86-4011-b42d-00cf4fc964ff", "position": 1, "own": false, "handle": "team"},
+            ]}))
+            .unwrap(),
+        )
+        .await;
+        // The fixture's universe is the handle "team space".
+        assert_eq!(client.vault().await.unwrap(), universe);
+        let headers = task.await.unwrap();
+        assert!(
+            headers.starts_with("GET /api/v1/universes/team%20space/vaults HTTP/1.1"),
+            "{headers}"
+        );
+        // Read once: a second call sends nothing.
+        assert_eq!(client.vault().await.unwrap(), universe);
+
+        // A vault method's own vault is filled in, and one it names is kept.
+        let filled = with_vault(json!({"credentialId": "a"}), || client.vault())
+            .await
+            .unwrap();
+        assert_eq!(filled, json!({"credentialId": "a", "vault": universe}));
+        let named = with_vault(json!({"vault": "team"}), || client.vault())
+            .await
+            .unwrap();
+        assert_eq!(named, json!({"vault": "team"}));
+    }
+
+    #[test]
+    fn a_shared_vault_client_passes_vault_and_deployment_methods_only() {
+        let shared = Some("shared");
+        // A shared vault takes every vault method: none is reserved for a
+        // universe's own vault.
+        for spec in api::vault_method_manifest() {
+            refuse_outside_shared_vault(shared, spec.method).expect(spec.method);
+        }
+        refuse_outside_shared_vault(shared, api::METHOD_DEPLOYMENT_VAULTS_READ).unwrap();
+        for method in [
+            api::METHOD_CREDENTIALS_LEASE,
+            api::METHOD_VAULTS_LIST,
+            METHOD_MCP_SERVERS_LIST,
+        ] {
+            let error = refuse_outside_shared_vault(shared, method).unwrap_err();
+            assert_eq!(error.kind, AgentApiErrorKind::InvalidRequest, "{method}");
+        }
+        // Without a shared vault nothing is refused here.
+        refuse_outside_shared_vault(None, METHOD_MCP_SERVERS_LIST).unwrap();
     }
 
     #[tokio::test(flavor = "current_thread")]

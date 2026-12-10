@@ -1,7 +1,7 @@
 /// In-memory state behind the browser demo. Fixtures fill it at boot, the
 /// stub routes read and mutate it, and nothing survives a reload.
 import { applyEvents, emptyTranscript } from "@/lib/sessions/transcript";
-import { effectiveFeatures, mergeFeatureOverrides, type AuditEvent, type PlatformSettingKey, type FeatureOverrides, type MessageAttachment, type UniverseRole, type UniverseIconName, type UniverseIconColor, type OrganizationRole, type PlatformOperationResult } from "@lightspeed-ai/platform-shared";
+import { effectiveFeatures, mergeFeatureOverrides, type AuditEvent, type PlatformSettingKey, type FeatureOverrides, type MessageAttachment, type UniverseRole, type UniverseIconName, type UniverseIconColor, type OrganizationRole, type PlatformOperationResult, type TemplateApplyReport, type TemplateContent, type TemplateLinkView, type TemplateResourceKind, type TemplateWorkspaceContents, type VaultRuleMode, type VaultRuleScope } from "@lightspeed-ai/platform-shared";
 import type {
   BlobContent,
   EngineUniverse,
@@ -14,13 +14,18 @@ import type {
   McpOAuthFlow,
   McpServer,
   Member,
+  ModelApiKindView,
+  ModelOption,
   ModelListResponse,
   ModelDefaults,
   ProfileDocument,
+  SecretCredential,
+  SecretProvider,
   SecretsInventory,
   SessionSummary,
   SessionView,
   Universe,
+  Vault,
   WorkspaceRow,
   WorkspaceTree,
 } from "@/api";
@@ -141,6 +146,9 @@ export interface SessionRecord {
   waiters: Set<() => void>;
   /// User turns so far (drives scripted responders).
   turns: number;
+  /// The session model as its universe's model list reports it, read when
+  /// needed: fixtures fill the list after seeding their sessions.
+  listedModel?: () => ModelOption | undefined;
   responder?: DemoResponder;
   /// Runs parked on an approval, each with what deciding it resumes.
   parked?: Map<string, (approved: boolean) => void>;
@@ -182,8 +190,84 @@ export interface BotRecord {
   descendants: SessionSummaryView[];
 }
 
+/// Where a shared vault applies; `organizationId` is set for, and only for,
+/// the organization scope.
+export interface DemoVaultRule {
+  scope: VaultRuleScope;
+  organizationId: string | null;
+  mode: VaultRuleMode;
+  position: number;
+}
+
+/// A shared vault: its view, what it holds as non-secret views, and its rules.
+export interface DemoVault {
+  view: Vault;
+  providers: SecretProvider[];
+  credentials: SecretCredential[];
+  rules: DemoVaultRule[];
+}
+
+/// A template as the demo keeps it: its content, its rules and the hash of
+/// its sections. Links and ownership live on each universe.
+export interface DemoTemplate {
+  id: string;
+  handle: string;
+  content: TemplateContent;
+  rules: DemoTemplateRule[];
+  contentHash: string;
+  updatedBy: string | null;
+  updatedAt: string;
+}
+
+/// Where a template applies; `organizationId` is set for, and only for, the
+/// organization scope. A `starter` rule hands the template out as a copy
+/// instead of installing it.
+export interface DemoTemplateRule {
+  scope: VaultRuleScope;
+  organizationId: string | null;
+  mode: VaultRuleMode;
+  takeOver: boolean;
+  starter: boolean;
+}
+
+/// The applied state of one link between a template and a universe.
+/// `starter` is the way the link was last set up: a copy, or an install
+/// whose resources the template manages.
+export interface DemoTemplateLink {
+  status: TemplateLinkView["status"];
+  starter: boolean;
+  appliedHash: string | null;
+  appliedAt: string | null;
+  attempts: number;
+  report: TemplateApplyReport | null;
+}
+
+/// One row of a universe's ownership record: the template that manages a
+/// resource, and the hash of the entry it last wrote there. A workspace row
+/// keeps what the declaration it applied said of the workspace's contents.
+export interface DemoOwnedResource {
+  kind: TemplateResourceKind;
+  resourceId: string;
+  /// For a workspace: managed (read-only, deleted on removal) or open
+  /// (written freely, released on removal).
+  contents?: TemplateWorkspaceContents;
+  templateId: string;
+  entryHash: string;
+  /// The revision the write returned, for kinds that have one.
+  revision: number | null;
+}
+
 export interface UniverseState {
   universe: Universe;
+  /// The offered templates the universe's Owners linked, by template id.
+  templateChoices: Map<string, { takeOver: boolean }>;
+  /// Applied state per linked template, by template id.
+  templateLinks: Map<string, DemoTemplateLink>;
+  /// Which installed template manages which of the universe's resources.
+  templateResources: DemoOwnedResource[];
+  /// The offered vaults the universe's admins chose, by id, in order. The
+  /// vaults it uses follow from these and the vaults' rules.
+  vaultChoices: string[];
   /// The feature switches set away from their default, as the Platform
   /// stores them; `universe.features` is what they add up to.
   featureOverrides: FeatureOverrides;
@@ -235,6 +319,15 @@ const fallbackResponder: DemoResponder = (input) => ({
   text: `This is the Lightspeed demo — replies are scripted, not generated. You said:\n\n> ${input.slice(0, 300)}`,
 });
 
+/// What each agent API kind's adapter can send as a reasoning effort, as
+/// `models/list` reports it; offered for models whose own efforts are
+/// unknown.
+export const DEMO_API_KIND_EFFORTS: ModelApiKindView[] = [
+  { apiKind: "openai:responses", reasoningEfforts: ["none", "minimal", "low", "medium", "high", "xhigh", "max"] },
+  { apiKind: "openai:completions", reasoningEfforts: ["none", "minimal", "low", "medium", "high", "xhigh", "max"] },
+  { apiKind: "anthropic:messages", reasoningEfforts: ["none", "low", "medium", "high", "xhigh", "max"] },
+];
+
 export class DemoStore {
   readonly auditEvents: AuditEvent[] = [];
   readonly deletedSessions = new Map<string, { record: SessionRecord; deletedAtMs: number }>();
@@ -250,6 +343,10 @@ export class DemoStore {
   /// Engine universes no platform row links to (admin reconcile view).
   readonly orphanEngineUniverses: EngineUniverse[] = [];
   readonly environmentProviders = new Map<string, DeploymentEnvironmentProviderView>();
+  /// Shared vaults, by id. The demo starts with none.
+  readonly vaults = new Map<string, DemoVault>();
+  /// Templates, by id.
+  readonly templates = new Map<string, DemoTemplate>();
   /// Deployment keys; universe keys live on their universe.
   readonly blobs = new Map<string, BlobContent>();
   readonly defaultInstructionsRef: string;
@@ -322,6 +419,10 @@ export class DemoStore {
         features: effectiveFeatures(init.features),
       },
       featureOverrides: mergeFeatureOverrides({}, init.features ?? {}),
+      vaultChoices: [],
+      templateChoices: new Map(),
+      templateLinks: new Map(),
+      templateResources: [],
       members: [],
       profiles: new Map(),
       sessions: new Map(),
@@ -333,9 +434,9 @@ export class DemoStore {
       environmentCredentials: [],
       mcpServers: new Map(),
       oauthFlows: new Map(),
-      secrets: { providers: [], grants: [] },
+      secrets: { providers: [], credentials: [] },
       githubApps: [],
-      models: { models: [], providers: [] },
+      models: { models: [], providers: [], apiKinds: DEMO_API_KIND_EFFORTS },
       modelDefaults: { revision: 0, agentRun: null, speechToText: null },
       bots: new Map(),
       responder: init.responder ?? fallbackResponder,

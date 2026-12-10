@@ -23,6 +23,7 @@ beforeEach(() => {
     "LIGHTSPEED_PLATFORM_WORKSPACE_UPLOAD_MAX_BYTES",
     "LIGHTSPEED_PLATFORM_WORKSPACE_UPLOAD_MAX_ENTRIES",
     "LIGHTSPEED_PLATFORM_REGISTRATION_KEYS_ADMIN_ONLY",
+    "LIGHTSPEED_PLATFORM_OAUTH_PRIVATE_NETWORKS",
   ]) {
     vi.stubEnv(name, "");
   }
@@ -60,6 +61,18 @@ describe("platform environment", () => {
       vi.stubEnv("LIGHTSPEED_PLATFORM_WORKSPACE_UPLOAD_MAX_BYTES", value);
       expect(() => loadEnv(), value).toThrow("LIGHTSPEED_PLATFORM_WORKSPACE_UPLOAD_MAX_BYTES");
     }
+  });
+
+  test("reaches no private network for MCP sign-in unless the operator lists it", () => {
+    vi.stubEnv("LIGHTSPEED_PLATFORM_DATABASE_URL", "postgres://platform");
+    vi.stubEnv("LIGHTSPEED_PLATFORM_AUTH_SECRET", "platform-secret");
+    expect(loadEnv().oauthPrivateNetworks?.hosts.size).toBe(0);
+    vi.stubEnv("LIGHTSPEED_PLATFORM_OAUTH_PRIVATE_NETWORKS", "localhost,10.0.0.0/8");
+    const allowed = loadEnv().oauthPrivateNetworks!;
+    expect([...allowed.hosts]).toEqual(["localhost"]);
+    expect(allowed.addresses.check("10.2.3.4", "ipv4")).toBe(true);
+    vi.stubEnv("LIGHTSPEED_PLATFORM_OAUTH_PRIVATE_NETWORKS", "10.0.0.0/99");
+    expect(() => loadEnv()).toThrow(/LIGHTSPEED_PLATFORM_OAUTH_PRIVATE_NETWORKS/);
   });
 
   test("leaves registration key minting to the stored setting unless the environment decides", () => {

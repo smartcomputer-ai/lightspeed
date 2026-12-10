@@ -9,6 +9,7 @@ pub mod registration;
 pub mod replica;
 pub mod request_context;
 pub(crate) mod service;
+mod vaults;
 mod watch;
 
 pub use crate::config::pg_store_from_env;
@@ -20,8 +21,7 @@ pub use http::{
     prewarm_single_universe,
 };
 pub use service::{
-    DEFAULT_PUBLIC_BASE_URL, GatewayAgentApi, GatewayAgentApiBuilder, OAuthCallbackOutcome,
-    ReconcileFailureLog,
+    DEFAULT_PUBLIC_BASE_URL, GatewayAgentApi, GatewayAgentApiBuilder, ReconcileFailureLog,
 };
 pub use temporal_workflow::{
     AgentAdmission, AgentAdmissionFailure, AgentAdmissionFailureKind, AgentFinishedRunSummary,

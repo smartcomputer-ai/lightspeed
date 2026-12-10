@@ -6,7 +6,7 @@
 /// writes, delegates research to a second bot that runs sub-agents, and
 /// takes the Monday numbers from a metrics bot — the personal-agent pattern
 /// built from bots, triggers, workspaces, skills, and one Mac mini at home.
-import type { SecretGrant } from "@/api";
+import type { SecretCredential } from "@/api";
 import type { SessionSummaryView } from "@lightspeed-ai/sdk";
 import { appendExchange, appendScriptedRun, closeSession, newSession, refreshDemoCompactionView } from "../engine";
 import { basicSessionSummary, type DemoResponder, type DemoStore, type DemoToolCall, type DemoTurn, type SessionRecord, type UniverseState } from "../store";
@@ -82,14 +82,14 @@ const PROFILE = {
 const WORKSPACE = { memory: "assistant-memory", skills: "assistant-skills", briefs: "briefs", presentations: "presentations" } as const;
 const ENV_MAC_MINI = "env-ada-mac-mini";
 const MCP = { google: "google-workspace", slack: "slack", stripe: "stripe", hubspot: "hubspot", notion: "notion" } as const;
-const GRANT = {
-  google: "grant-google-workspace-oauth",
-  slack: "grant-slack-bot-token",
-  stripe: "grant-stripe-restricted-key",
-  stripeSigning: "grant-stripe-webhook-secret",
-  hubspot: "grant-hubspot-oauth",
-  notion: "grant-notion-oauth",
-  anthropic: "grant-anthropic-key",
+const CREDENTIAL = {
+  google: "credential-google-workspace-oauth",
+  slack: "credential-slack-bot-token",
+  stripe: "credential-stripe-restricted-key",
+  stripeSigning: "credential-stripe-webhook-secret",
+  hubspot: "credential-hubspot-oauth",
+  notion: "credential-notion-oauth",
+  anthropic: "credential-anthropic-key",
 } as const;
 const BOT = { assistant: "assistant", research: "research", metrics: "metrics" } as const;
 const ASSISTANT_THREAD_SOURCE = "demo:assistant";
@@ -951,8 +951,8 @@ function seedIntegrations(universe: UniverseState): void {
       allowedTools: GOOGLE_TOOLS,
       approval: "never",
       deferLoading: false,
-      authPolicy: { type: "requiredOAuth", resource: `${WORKSPACE_MCP_URL}/mcp`, scopes: ["gmail.modify", "calendar.events"] },
-      credential: { type: "authGrant", grantId: GRANT.google },
+      authPolicy: { type: "requiredOAuth", resource: `${WORKSPACE_MCP_URL}/mcp`, scopes_default: ["gmail.modify", "calendar.events"] },
+      credential: { type: "credential", credentialId: CREDENTIAL.google },
       status: "active",
       revision: 6,
       createdAtMs: ago(40 * DAY_MS),
@@ -966,7 +966,7 @@ function seedIntegrations(universe: UniverseState): void {
       allowedTools: SLACK_TOOLS,
       approval: "never",
       authPolicy: { type: "requiredBearer" },
-      credential: { type: "authGrant", grantId: GRANT.slack },
+      credential: { type: "credential", credentialId: CREDENTIAL.slack },
       status: "active",
       revision: 3,
       createdAtMs: ago(36 * DAY_MS),
@@ -980,7 +980,7 @@ function seedIntegrations(universe: UniverseState): void {
       allowedTools: ["search_subscriptions", "list_invoices", "retrieve_invoice", "retrieve_customer", "retrieve_subscription"],
       approval: "never",
       authPolicy: { type: "requiredBearer" },
-      credential: { type: "authGrant", grantId: GRANT.stripe },
+      credential: { type: "credential", credentialId: CREDENTIAL.stripe },
       status: "active",
       revision: 2,
       createdAtMs: ago(27 * DAY_MS),
@@ -994,7 +994,7 @@ function seedIntegrations(universe: UniverseState): void {
       allowedTools: ["search_deals", "get_pipeline", "get_deal"],
       approval: "never",
       authPolicy: { type: "requiredOAuth", resource: "https://mcp.hubspot.example/mcp" },
-      credential: { type: "authGrant", grantId: GRANT.hubspot },
+      credential: { type: "credential", credentialId: CREDENTIAL.hubspot },
       status: "active",
       revision: 2,
       createdAtMs: ago(26 * DAY_MS),
@@ -1007,7 +1007,7 @@ function seedIntegrations(universe: UniverseState): void {
       description: "Lumen's Notion: hiring pipeline, offsite planning, meeting notes. The workspace token was revoked when the Notion admin changed; reconnect.",
       allowedTools: ["search", "get_page", "query_database"],
       authPolicy: { type: "requiredOAuth", resource: "https://mcp.notion.example/mcp" },
-      credential: { type: "authGrant", grantId: GRANT.notion },
+      credential: { type: "credential", credentialId: CREDENTIAL.notion },
       status: "needsAuthConfig",
       revision: 3,
       createdAtMs: ago(33 * DAY_MS),
@@ -1017,9 +1017,9 @@ function seedIntegrations(universe: UniverseState): void {
     universe.mcpServers.set(server.serverId, server);
   }
 
-  const grants: SecretGrant[] = [
+  const credentials: SecretCredential[] = [
     {
-      grantId: GRANT.google,
+      credentialId: CREDENTIAL.google,
       providerId: MCP.google,
       providerKind: "mcpOAuth",
       displayName: "Google Workspace (ada@lumen.example)",
@@ -1029,7 +1029,7 @@ function seedIntegrations(universe: UniverseState): void {
       createdBy: { kind: "actor", id: "user-ada" },
       scopes: ["gmail.modify", "calendar.events"],
       audience: null,
-      hasAccessToken: true,
+      hasSecret: true,
       hasRefreshToken: true,
       expiresAtMs: NOW + 38 * MINUTE_MS,
       lastLeasedAtMs: ago(4 * MINUTE_MS),
@@ -1038,7 +1038,7 @@ function seedIntegrations(universe: UniverseState): void {
       updatedAtMs: ago(4 * MINUTE_MS),
     },
     {
-      grantId: GRANT.slack,
+      credentialId: CREDENTIAL.slack,
       providerId: MCP.slack,
       providerKind: "staticToken",
       displayName: "Slack bot token (lumen.slack)",
@@ -1047,7 +1047,7 @@ function seedIntegrations(universe: UniverseState): void {
       exposure: "brokered",
       createdBy: { kind: "actor", id: "user-ada" },
       scopes: ["search:read", "channels:history", "users:read"],
-      hasAccessToken: true,
+      hasSecret: true,
       hasRefreshToken: false,
       expiresAtMs: null,
       lastLeasedAtMs: t(13, 40),
@@ -1056,7 +1056,7 @@ function seedIntegrations(universe: UniverseState): void {
       updatedAtMs: ago(36 * DAY_MS),
     },
     {
-      grantId: GRANT.stripe,
+      credentialId: CREDENTIAL.stripe,
       providerId: MCP.stripe,
       providerKind: "staticToken",
       displayName: "Stripe restricted key (read)",
@@ -1065,7 +1065,7 @@ function seedIntegrations(universe: UniverseState): void {
       exposure: "retrievable",
       createdBy: { kind: "actor", id: "user-ada" },
       scopes: ["subscriptions:read", "invoices:read", "customers:read"],
-      hasAccessToken: true,
+      hasSecret: true,
       hasRefreshToken: false,
       expiresAtMs: null,
       lastLeasedAtMs: at(1, 10, 2),
@@ -1074,7 +1074,7 @@ function seedIntegrations(universe: UniverseState): void {
       updatedAtMs: ago(27 * DAY_MS),
     },
     {
-      grantId: GRANT.stripeSigning,
+      credentialId: CREDENTIAL.stripeSigning,
       providerId: "stripe-webhooks",
       providerKind: "staticToken",
       displayName: "Stripe webhook signing secret",
@@ -1083,7 +1083,7 @@ function seedIntegrations(universe: UniverseState): void {
       exposure: "brokered",
       createdBy: { kind: "actor", id: "user-ada" },
       scopes: [],
-      hasAccessToken: true,
+      hasSecret: true,
       hasRefreshToken: false,
       expiresAtMs: null,
       lastLeasedAtMs: at(1, 10, 2),
@@ -1092,7 +1092,7 @@ function seedIntegrations(universe: UniverseState): void {
       updatedAtMs: ago(27 * DAY_MS),
     },
     {
-      grantId: GRANT.hubspot,
+      credentialId: CREDENTIAL.hubspot,
       providerId: MCP.hubspot,
       providerKind: "mcpOAuth",
       displayName: "HubSpot (lumen)",
@@ -1101,7 +1101,7 @@ function seedIntegrations(universe: UniverseState): void {
       exposure: "brokered",
       createdBy: { kind: "actor", id: "user-ada" },
       scopes: ["crm.objects.deals.read"],
-      hasAccessToken: true,
+      hasSecret: true,
       hasRefreshToken: true,
       expiresAtMs: NOW + 22 * MINUTE_MS,
       lastLeasedAtMs: ago(52 * MINUTE_MS),
@@ -1110,7 +1110,7 @@ function seedIntegrations(universe: UniverseState): void {
       updatedAtMs: ago(52 * MINUTE_MS),
     },
     {
-      grantId: GRANT.notion,
+      credentialId: CREDENTIAL.notion,
       providerId: MCP.notion,
       providerKind: "mcpOAuth",
       displayName: "Notion (lumen workspace)",
@@ -1119,7 +1119,7 @@ function seedIntegrations(universe: UniverseState): void {
       exposure: "brokered",
       createdBy: { kind: "actor", id: "user-ada" },
       scopes: ["read_content"],
-      hasAccessToken: true,
+      hasSecret: true,
       hasRefreshToken: true,
       expiresAtMs: ago(5 * DAY_MS),
       lastLeasedAtMs: ago(50 * MINUTE_MS),
@@ -1129,7 +1129,7 @@ function seedIntegrations(universe: UniverseState): void {
       updatedAtMs: ago(5 * DAY_MS),
     },
     {
-      grantId: GRANT.anthropic,
+      credentialId: CREDENTIAL.anthropic,
       providerId: "anthropic",
       providerKind: "modelApiKey",
       displayName: "Anthropic API key",
@@ -1137,7 +1137,7 @@ function seedIntegrations(universe: UniverseState): void {
       status: "active",
       exposure: "brokered",
       createdBy: { kind: "actor", id: "user-ada" },
-      hasAccessToken: true,
+      hasSecret: true,
       hasRefreshToken: false,
       expiresAtMs: null,
       lastLeasedAtMs: ago(11 * MINUTE_MS),
@@ -1151,7 +1151,7 @@ function seedIntegrations(universe: UniverseState): void {
       modelProvider("anthropic", "Anthropic", { type: "modelApiKey", endpoint: null }, true, ago(41 * DAY_MS), ago(41 * DAY_MS)),
       modelProvider("openai", "OpenAI", { type: "modelApiKey", endpoint: null }, true, ago(27 * DAY_MS), ago(27 * DAY_MS)),
     ],
-    grants,
+    credentials,
   };
 
   const fetchedAtMs = ago(9 * MINUTE_MS);
@@ -1164,7 +1164,7 @@ function seedIntegrations(universe: UniverseState): void {
       modelOption(OPUS, "Claude Opus 5", { maxInputTokens: 1_000_000, maxOutputTokens: 128_000, parallelToolUse: true, reasoningEfforts: [...efforts, "max"] }, fetchedAtMs),
       modelOption(SONNET, "Claude Sonnet 5", { maxInputTokens: 1_000_000, maxOutputTokens: 64_000, parallelToolUse: true, reasoningEfforts: efforts }, fetchedAtMs),
       modelOption({ ...SONNET, model: "claude-haiku-5" }, "Claude Haiku 5", { maxInputTokens: 400_000, maxOutputTokens: 64_000, parallelToolUse: true, reasoningEfforts: efforts }, fetchedAtMs),
-      modelOption(GPT, "GPT-5.4", { maxInputTokens: 272_000, maxOutputTokens: 128_000, parallelToolUse: true, reasoningEfforts: efforts }, fetchedAtMs),
+      modelOption(GPT, "GPT-6.2 Sol", { maxInputTokens: 922_000, maxOutputTokens: 128_000, parallelToolUse: true, reasoningEfforts: ["low", "medium", "high", "xhigh", "max"] }, fetchedAtMs),
     ],
     providers: [
       modelDiscovery("anthropic", ["anthropic:messages"], "configured", "universe", fetchedAtMs),
@@ -1339,7 +1339,7 @@ function seedAssistant(store: DemoStore, universe: UniverseState): void {
             url: `${WORKSPACE_MCP_URL}/gmail/messages?q=is%3Aunread+label%3AIMPORTANT+newer_than%3A1d`,
             method: "GET",
             headers: { accept: "application/json" },
-            auth: { grantId: GRANT.google, header: "authorization", scheme: "Bearer" },
+            auth: { credentialId: CREDENTIAL.google, header: "authorization", scheme: "Bearer" },
           },
           intervalMs: 10 * MINUTE_MS,
           items: "$.messages[*]",
@@ -1370,7 +1370,7 @@ function seedAssistant(store: DemoStore, universe: UniverseState): void {
             url: `${WORKSPACE_MCP_URL}/calendar/events?calendarId=primary&window=40m&singleEvents=true`,
             method: "GET",
             headers: { accept: "application/json" },
-            auth: { grantId: GRANT.google, header: "authorization", scheme: "Bearer" },
+            auth: { credentialId: CREDENTIAL.google, header: "authorization", scheme: "Bearer" },
           },
           intervalMs: 15 * MINUTE_MS,
           items: "$.events[*]",
@@ -2109,7 +2109,7 @@ function seedMetrics(store: DemoStore, universe: UniverseState): void {
         "stripe-webhook",
         {
           token: STRIPE_WEBHOOK_TOKEN,
-          verification: { scheme: "hmac-sha256", grantId: GRANT.stripeSigning, header: "stripe-signature", prefix: "v1=" },
+          verification: { scheme: "hmac-sha256", credentialId: CREDENTIAL.stripeSigning, header: "stripe-signature", prefix: "v1=" },
           preset: null,
         },
         {

@@ -317,10 +317,10 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
                   "type": "null"
                 }
               ],
-              "description": "Omitted policies resolve to harness-managed standalone compaction. Disabled permits explicit API compaction but never automatic compaction or context-limit recovery."
+              "description": "Omitted, the run's model default applies, else harness-managed standalone compaction, resolved for each run. Disabled permits explicit API compaction but never automatic compaction or context-limit recovery."
             },
             "inputLimitTokens": {
-              "description": "Optional input capacity override for this model route. Omission uses reported capacity where available; unknown limits recover from context-length errors. Where a limit is known, a run start or steering holding one text entry over it is refused with `invalidRequest`.",
+              "description": "Optional input capacity override for this model route. Omission uses the limit known for the run's model (built-in data, the provider, or the deployment); unknown limits recover from context-length errors. Where a limit is known, a run start or steering holding one text entry over it is refused with `invalidRequest`.",
               "format": "uint32",
               "minimum": 0,
               "type": [
@@ -625,6 +625,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           "description": "Turn-shaping defaults applied to every LLM generation. Per-run overrides\nride `session/runs/start`.",
           "properties": {
             "maxOutputTokens": {
+              "description": "Omitted, the model's default applies, else the adapter's.",
               "format": "uint32",
               "minimum": 0,
               "type": [
@@ -651,7 +652,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
               "description": "Provider processing class. In session/profile config this becomes the\ndefault for every run; in run config it overrides that run. Currently\nsupported only by the built-in OpenAI provider."
             },
             "reasoningEffort": {
-              "description": "Reasoning effort tier as a provider-native string (e.g. \"none\",\n\"high\", \"xhigh\", \"max\"); validated against the session's provider.",
+              "description": "Reasoning effort tier as a provider-native string (e.g. \"none\",\n\"high\", \"xhigh\", \"max\"); validated against the model's\n`reasoningEfforts` when known, else the API kind's vocabulary. Omitted,\nthe model's default applies, else the provider's.",
               "type": [
                 "string",
                 "null"
@@ -1283,7 +1284,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           "type": "object"
         },
         "Visibility": {
-          "description": "Who sees a root's tree. Sessions start unshared (`restricted`) and are\nshared with the universe once, one way; everything else is shared.",
+          "description": "Who sees a root's tree. Sessions start unshared (`restricted`), may be\nshared with the universe, and may be made unshared again; everything\nelse is shared.",
           "enum": [
             "universe",
             "restricted"
@@ -1742,10 +1743,10 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
                   "type": "null"
                 }
               ],
-              "description": "Omitted policies resolve to harness-managed standalone compaction. Disabled permits explicit API compaction but never automatic compaction or context-limit recovery."
+              "description": "Omitted, the run's model default applies, else harness-managed standalone compaction, resolved for each run. Disabled permits explicit API compaction but never automatic compaction or context-limit recovery."
             },
             "inputLimitTokens": {
-              "description": "Optional input capacity override for this model route. Omission uses reported capacity where available; unknown limits recover from context-length errors. Where a limit is known, a run start or steering holding one text entry over it is refused with `invalidRequest`.",
+              "description": "Optional input capacity override for this model route. Omission uses the limit known for the run's model (built-in data, the provider, or the deployment); unknown limits recover from context-length errors. Where a limit is known, a run start or steering holding one text entry over it is refused with `invalidRequest`.",
               "format": "uint32",
               "minimum": 0,
               "type": [
@@ -2050,6 +2051,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           "description": "Turn-shaping defaults applied to every LLM generation. Per-run overrides\nride `session/runs/start`.",
           "properties": {
             "maxOutputTokens": {
+              "description": "Omitted, the model's default applies, else the adapter's.",
               "format": "uint32",
               "minimum": 0,
               "type": [
@@ -2076,7 +2078,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
               "description": "Provider processing class. In session/profile config this becomes the\ndefault for every run; in run config it overrides that run. Currently\nsupported only by the built-in OpenAI provider."
             },
             "reasoningEffort": {
-              "description": "Reasoning effort tier as a provider-native string (e.g. \"none\",\n\"high\", \"xhigh\", \"max\"); validated against the session's provider.",
+              "description": "Reasoning effort tier as a provider-native string (e.g. \"none\",\n\"high\", \"xhigh\", \"max\"); validated against the model's\n`reasoningEfforts` when known, else the API kind's vocabulary. Omitted,\nthe model's default applies, else the provider's.",
               "type": [
                 "string",
                 "null"
@@ -2793,9 +2795,33 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
     "method": "session/share",
     "group": "session",
     "summary": "Share a session with the universe",
-    "description": "Moves an unshared root session to universe visibility, one way; its delegated children follow it. Refused on a bot's session, a delegated child, and a session already shared. Core applies it for any caller of the method; who may share is the caller's gate's decision.",
+    "description": "Moves an unshared root session to universe visibility; its delegated children follow it. session/unshare moves it back. Refused on a bot's session, a delegated child, and a session already shared. Core applies it for any caller of the method; who may share is the caller's gate's decision.",
     "paramsType": "SessionShareParams",
     "resultType": "SessionShareResponse",
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "additionalProperties": {
+        "not": {}
+      },
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "lightspeed_session_unshare",
+    "method": "session/unshare",
+    "group": "session",
+    "summary": "Make a shared session unshared",
+    "description": "Moves a shared root session back to restricted visibility; its delegated children follow it. Open event streams are not cut off. Refused on a bot's session, a delegated child, and a session that is not shared. Core applies it for any caller of the method; who may unshare is the caller's gate's decision.",
+    "paramsType": "SessionUnshareParams",
+    "resultType": "SessionUnshareResponse",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "additionalProperties": {
@@ -3293,7 +3319,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
     "method": "session/context/compact",
     "group": "session",
     "summary": "Compact session context",
-    "description": "Performs one standalone compaction in any automatic mode, including Disabled, and waits for its outcome. Active work queues it until a safe turn boundary. A failed compaction leaves the context unchanged and fails the call with its reason. A wait that runs out fails with operationPending while it can still complete; session events report the outcome.",
+    "description": "Requests one standalone compaction in any automatic mode, including Disabled. Returns once it is accepted, running or queued until a safe turn boundary, not when it finishes. A refusal, such as one already pending, fails the call. Session events report the outcome; a failed one leaves the context unchanged. A wait that runs out fails with operationPending.",
     "paramsType": "ContextCompactParams",
     "resultType": "ContextCompactResponse",
     "inputSchema": {
@@ -3368,6 +3394,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           "description": "Turn-shaping defaults applied to every LLM generation. Per-run overrides\nride `session/runs/start`.",
           "properties": {
             "maxOutputTokens": {
+              "description": "Omitted, the model's default applies, else the adapter's.",
               "format": "uint32",
               "minimum": 0,
               "type": [
@@ -3394,7 +3421,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
               "description": "Provider processing class. In session/profile config this becomes the\ndefault for every run; in run config it overrides that run. Currently\nsupported only by the built-in OpenAI provider."
             },
             "reasoningEffort": {
-              "description": "Reasoning effort tier as a provider-native string (e.g. \"none\",\n\"high\", \"xhigh\", \"max\"); validated against the session's provider.",
+              "description": "Reasoning effort tier as a provider-native string (e.g. \"none\",\n\"high\", \"xhigh\", \"max\"); validated against the model's\n`reasoningEfforts` when known, else the API kind's vocabulary. Omitted,\nthe model's default applies, else the provider's.",
               "type": [
                 "string",
                 "null"
@@ -3619,7 +3646,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
                   "type": "null"
                 }
               ],
-              "description": "Optional model override within the session's provider identity and API\nkind. Changing either requires a new session, even before the first run.\nAny model on that route is allowed, whatever context the session retains."
+              "description": "Optional model override within the session's provider identity and API\nkind. Changing either requires a new session, even before the first run.\nAny model on that route may be named, whatever context the session\nretains; one the deployment does not allow is refused with\n`modelNotAllowed`."
             }
           },
           "type": "object"
@@ -4309,10 +4336,10 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
                   "type": "null"
                 }
               ],
-              "description": "Omitted policies resolve to harness-managed standalone compaction. Disabled permits explicit API compaction but never automatic compaction or context-limit recovery."
+              "description": "Omitted, the run's model default applies, else harness-managed standalone compaction, resolved for each run. Disabled permits explicit API compaction but never automatic compaction or context-limit recovery."
             },
             "inputLimitTokens": {
-              "description": "Optional input capacity override for this model route. Omission uses reported capacity where available; unknown limits recover from context-length errors. Where a limit is known, a run start or steering holding one text entry over it is refused with `invalidRequest`.",
+              "description": "Optional input capacity override for this model route. Omission uses the limit known for the run's model (built-in data, the provider, or the deployment); unknown limits recover from context-length errors. Where a limit is known, a run start or steering holding one text entry over it is refused with `invalidRequest`.",
               "format": "uint32",
               "minimum": 0,
               "type": [
@@ -4579,6 +4606,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           "description": "Turn-shaping defaults applied to every LLM generation. Per-run overrides\nride `session/runs/start`.",
           "properties": {
             "maxOutputTokens": {
+              "description": "Omitted, the model's default applies, else the adapter's.",
               "format": "uint32",
               "minimum": 0,
               "type": [
@@ -4605,7 +4633,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
               "description": "Provider processing class. In session/profile config this becomes the\ndefault for every run; in run config it overrides that run. Currently\nsupported only by the built-in OpenAI provider."
             },
             "reasoningEffort": {
-              "description": "Reasoning effort tier as a provider-native string (e.g. \"none\",\n\"high\", \"xhigh\", \"max\"); validated against the session's provider.",
+              "description": "Reasoning effort tier as a provider-native string (e.g. \"none\",\n\"high\", \"xhigh\", \"max\"); validated against the model's\n`reasoningEfforts` when known, else the API kind's vocabulary. Omitted,\nthe model's default applies, else the provider's.",
               "type": [
                 "string",
                 "null"
@@ -5333,7 +5361,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
     "method": "environments/credentials/bind",
     "group": "environments",
     "summary": "Bind a credential into an environment",
-    "description": "Maps an environment variable name to a retrievable credential grant or to a model API key provider's stored key. Commands in the environment receive the plain value, so a brokered grant and any other provider credential are refused. Requires configuring resources in the universe. The response exposes only the source handle, never secret material.",
+    "description": "Maps an environment variable name to a retrievable credential or to a bindable model API key provider's stored key, from one of the universe's vaults. Commands in the environment receive the plain value, so a brokered credential and any other provider credential are refused. The response names the source and its vault, never secret material.",
     "paramsType": "EnvironmentCredentialBindParams",
     "resultType": "EnvironmentCredentialBindResponse",
     "inputSchema": {
@@ -5359,31 +5387,45 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
         "EnvironmentCredentialSourceView": {
           "oneOf": [
             {
-              "description": "A credential grant. It must be retrievable: a bound value is handed\nto the commands of the machine in plain form, which is exactly what\na brokered grant promises never to do.",
+              "description": "A credential. It must be retrievable: a bound value is handed to\nthe commands of the machine in plain form, which is exactly what a\nbrokered credential promises never to do.",
               "properties": {
-                "grantId": {
+                "credentialId": {
                   "type": "string"
                 },
                 "type": {
-                  "const": "authGrant",
+                  "const": "credential",
                   "type": "string"
+                },
+                "vault": {
+                  "description": "The vault that holds the credential: a shared vault's id or\nhandle, or the universe's id for its own vault. Omit it to have\nthe credential looked up through the universe's vaults when it is\nbound. Reads return the vault id.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
               },
               "required": [
                 "type",
-                "grantId"
+                "credentialId"
               ],
               "type": "object"
             },
             {
-              "description": "The stored API key of a model API key provider. No other provider\nkind can be bound; this is the one source whose plain value reaches\na machine without a retrievable grant.",
+              "description": "The stored API key of a model API key provider. No other provider\nkind can be bound; this is the one source whose plain value reaches\na machine without a retrievable credential. The provider must allow\nit (`bindable`).",
               "properties": {
                 "providerId": {
                   "type": "string"
                 },
                 "type": {
-                  "const": "authProviderCredential",
+                  "const": "providerKey",
                   "type": "string"
+                },
+                "vault": {
+                  "description": "The vault that holds the provider: a shared vault's id or\nhandle, or the universe's id for its own vault. Omit it to have\nthe provider looked up through the universe's vaults when it is\nbound. Reads return the vault id.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
               },
               "required": [
@@ -5423,7 +5465,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
     "method": "environments/credentials/unbind",
     "group": "environments",
     "summary": "Unbind an environment credential",
-    "description": "Removes one variable-to-credential mapping without deleting the underlying grant or provider credential.",
+    "description": "Removes one variable-to-credential mapping without deleting the credential or provider it names.",
     "paramsType": "EnvironmentCredentialUnbindParams",
     "resultType": "EnvironmentCredentialUnbindResponse",
     "inputSchema": {
@@ -6103,7 +6145,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
     "method": "models/defaults/read",
     "group": "models",
     "summary": "Read universe model defaults",
-    "description": "Returns the revision and independent agentRun and speechToText selections. Revision zero means no update has been made. Does not contact model providers.",
+    "description": "Returns the revision and the universe's agentRun and speechToText selections; an unset slot is null. Revision zero means no update has been made. Does not contact model providers.",
     "paramsType": "ModelDefaultsReadParams",
     "resultType": "ModelDefaultsResponse",
     "inputSchema": {
@@ -6119,7 +6161,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
     "method": "models/defaults/put",
     "group": "models",
     "summary": "Set a universe model default",
-    "description": "Sets or explicitly clears one purpose slot. With expectedRevision the write is refused if the defaults changed since. Existing sessions and admitted work keep their model. Validates the purpose and protocol without contacting provider discovery.",
+    "description": "Sets or explicitly clears one purpose slot; once cleared, a session naming no model is refused with modelDefaultUnset. With expectedRevision the write is refused if the defaults changed since. Existing sessions and admitted work keep their model. A model the deployment does not allow is refused with modelNotAllowed. Does not contact provider discovery.",
     "paramsType": "ModelDefaultsPutParams",
     "resultType": "ModelDefaultsResponse",
     "inputSchema": {
@@ -6193,7 +6235,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
     "method": "models/list",
     "group": "models",
     "summary": "Discover available models",
-    "description": "Queries supported providers directly, with a brief process-local burst cache, and returns best-effort selectable routes. One provider failure does not discard successful results from others.",
+    "description": "Queries each provider directly, with a brief process-local cache, and merges the model facts of built-in data, the provider and the deployment's catalog files. Denied and disallowed models, and on agent APIs models without tool support, are never listed. Each provider names the vault it resolved from; one provider failure does not discard the others.",
     "paramsType": "ModelListParams",
     "resultType": "ModelListResponse",
     "inputSchema": {
@@ -6201,7 +6243,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
       "description": "Direct provider model discovery. Results may be served from a brief\nprocess-local cache; clients refresh by calling this method.",
       "properties": {
         "selectableOnly": {
-          "description": "Apply Lightspeed's small, conservative selectable-model policy. It\nkeeps supported file-transcription routes and filters clearly unrelated\nOpenAI families from agent suggestions (embeddings, moderation, image/video,\nspeech synthesis, and realtime). Agent suggestions also have an age limit.\nClients select routes by API kind for their intended use. This is an ID\npolicy, not a provider capability claim.",
+          "description": "Omit models the catalog marks hidden. Models that cannot be used\n(denied, outside their provider's allow list or inside its deny list,\nand on agent API kinds those without tool support) are omitted from\nevery listing.",
           "type": "boolean"
         }
       },
@@ -6463,10 +6505,10 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
                   "type": "null"
                 }
               ],
-              "description": "Omitted policies resolve to harness-managed standalone compaction. Disabled permits explicit API compaction but never automatic compaction or context-limit recovery."
+              "description": "Omitted, the run's model default applies, else harness-managed standalone compaction, resolved for each run. Disabled permits explicit API compaction but never automatic compaction or context-limit recovery."
             },
             "inputLimitTokens": {
-              "description": "Optional input capacity override for this model route. Omission uses reported capacity where available; unknown limits recover from context-length errors. Where a limit is known, a run start or steering holding one text entry over it is refused with `invalidRequest`.",
+              "description": "Optional input capacity override for this model route. Omission uses the limit known for the run's model (built-in data, the provider, or the deployment); unknown limits recover from context-length errors. Where a limit is known, a run start or steering holding one text entry over it is refused with `invalidRequest`.",
               "format": "uint32",
               "minimum": 0,
               "type": [
@@ -6733,6 +6775,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           "description": "Turn-shaping defaults applied to every LLM generation. Per-run overrides\nride `session/runs/start`.",
           "properties": {
             "maxOutputTokens": {
+              "description": "Omitted, the model's default applies, else the adapter's.",
               "format": "uint32",
               "minimum": 0,
               "type": [
@@ -6759,7 +6802,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
               "description": "Provider processing class. In session/profile config this becomes the\ndefault for every run; in run config it overrides that run. Currently\nsupported only by the built-in OpenAI provider."
             },
             "reasoningEffort": {
-              "description": "Reasoning effort tier as a provider-native string (e.g. \"none\",\n\"high\", \"xhigh\", \"max\"); validated against the session's provider.",
+              "description": "Reasoning effort tier as a provider-native string (e.g. \"none\",\n\"high\", \"xhigh\", \"max\"); validated against the model's\n`reasoningEfforts` when known, else the API kind's vocabulary. Omitted,\nthe model's default applies, else the provider's.",
               "type": [
                 "string",
                 "null"
@@ -7648,10 +7691,10 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
                   "type": "null"
                 }
               ],
-              "description": "Omitted policies resolve to harness-managed standalone compaction. Disabled permits explicit API compaction but never automatic compaction or context-limit recovery."
+              "description": "Omitted, the run's model default applies, else harness-managed standalone compaction, resolved for each run. Disabled permits explicit API compaction but never automatic compaction or context-limit recovery."
             },
             "inputLimitTokens": {
-              "description": "Optional input capacity override for this model route. Omission uses reported capacity where available; unknown limits recover from context-length errors. Where a limit is known, a run start or steering holding one text entry over it is refused with `invalidRequest`.",
+              "description": "Optional input capacity override for this model route. Omission uses the limit known for the run's model (built-in data, the provider, or the deployment); unknown limits recover from context-length errors. Where a limit is known, a run start or steering holding one text entry over it is refused with `invalidRequest`.",
               "format": "uint32",
               "minimum": 0,
               "type": [
@@ -7918,6 +7961,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           "description": "Turn-shaping defaults applied to every LLM generation. Per-run overrides\nride `session/runs/start`.",
           "properties": {
             "maxOutputTokens": {
+              "description": "Omitted, the model's default applies, else the adapter's.",
               "format": "uint32",
               "minimum": 0,
               "type": [
@@ -7944,7 +7988,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
               "description": "Provider processing class. In session/profile config this becomes the\ndefault for every run; in run config it overrides that run. Currently\nsupported only by the built-in OpenAI provider."
             },
             "reasoningEffort": {
-              "description": "Reasoning effort tier as a provider-native string (e.g. \"none\",\n\"high\", \"xhigh\", \"max\"); validated against the session's provider.",
+              "description": "Reasoning effort tier as a provider-native string (e.g. \"none\",\n\"high\", \"xhigh\", \"max\"); validated against the model's\n`reasoningEfforts` when known, else the API kind's vocabulary. Omitted,\nthe model's default applies, else the provider's.",
               "type": [
                 "string",
                 "null"
@@ -8849,7 +8893,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
     "method": "mcp/servers/put",
     "group": "mcp",
     "summary": "Create or replace an MCP server record",
-    "description": "Stores the complete catalog document with its optional credential grant. A new server is attributed to the caller. Use expectedRevision when replacing; token material is never accepted or returned, but serverUrl is stored and shown as written, so keep secrets out of it.",
+    "description": "Stores the complete catalog document with its optional credential from one of the universe's vaults. A new server is attributed to the caller. Use expectedRevision when replacing; token material is never accepted or returned, but serverUrl is stored and shown as written, so keep secrets out of it.",
     "paramsType": "McpServerPutParams",
     "resultType": "McpServerPutResponse",
     "inputSchema": {
@@ -8984,21 +9028,28 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           ]
         },
         "McpServerCredential": {
-          "description": "Non-secret universe credential selected by this configured MCP server.\nToken material remains in the credentials subsystem and is never returned.",
+          "description": "Non-secret credential selected by this configured MCP server. Token\nmaterial remains in the credentials subsystem and is never returned.",
           "oneOf": [
             {
               "properties": {
-                "grantId": {
+                "credentialId": {
                   "type": "string"
                 },
                 "type": {
-                  "const": "authGrant",
+                  "const": "credential",
                   "type": "string"
+                },
+                "vault": {
+                  "description": "The vault that holds the credential: a shared vault's id or\nhandle, or the universe's id for its own vault. Omit it to have\nthe credential looked up through the universe's vaults when the\nserver is written. Reads return the vault id.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
               },
               "required": [
                 "type",
-                "grantId"
+                "credentialId"
               ],
               "type": "object"
             }
@@ -9171,47 +9222,32 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
               "type": "object"
             },
             {
-              "description": "The token of a static-token credential in this universe, resolved at\neach request and sent raw, without a scheme prefix.",
+              "description": "The secret of a static-token credential, resolved at each request and\nsent raw, without a scheme prefix.",
               "properties": {
-                "grantId": {
+                "credentialId": {
                   "type": "string"
                 },
                 "type": {
                   "const": "credential",
                   "type": "string"
+                },
+                "vault": {
+                  "description": "The vault that holds the credential. On an MCP server header:\na shared vault's id or handle, or the universe's id for its own\nvault; omit it to have the credential looked up through the\nuniverse's vaults when the server is written. Reads return the\nvault id. Not accepted on a model provider's endpoint header,\nwhose credential is always in the provider's own vault.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
               },
               "required": [
                 "type",
-                "grantId"
+                "credentialId"
               ],
               "type": "object"
             }
           ]
         }
       }
-    }
-  },
-  {
-    "name": "lightspeed_mcp_servers_auth_discover",
-    "method": "mcp/servers/auth/discover",
-    "group": "mcp",
-    "summary": "Discover MCP server authentication",
-    "description": "Looks for standards-based OAuth protected-resource metadata without creating a server, OAuth client, flow, or grant. An absent OAuth result is inconclusive and callers must allow manual auth selection.",
-    "paramsType": "McpServerAuthDiscoverParams",
-    "resultType": "McpServerAuthDiscoverResponse",
-    "inputSchema": {
-      "$schema": "http://json-schema.org/draft-07/schema#",
-      "description": "Read-only authentication discovery for a prospective MCP endpoint. A\nmissing OAuth result is deliberately inconclusive: the server may be\npublic, use bearer auth, or expose OAuth metadata only through an explicit\nURL. No catalog or auth records are created by this probe.",
-      "properties": {
-        "serverUrl": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "serverUrl"
-      ],
-      "type": "object"
     }
   },
   {
@@ -9244,7 +9280,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
     "method": "mcp/servers/read",
     "group": "mcp",
     "summary": "Read an MCP server record",
-    "description": "Returns one catalog document with defaults, auth policy, non-secret grant binding, status, and revision; no credential value is exposed.",
+    "description": "Returns one catalog document with defaults, auth policy, non-secret credential binding, status, and revision; no credential value is exposed.",
     "paramsType": "McpServerReadParams",
     "resultType": "McpServerReadResponse",
     "inputSchema": {
@@ -9318,1089 +9354,16 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
     }
   },
   {
-    "name": "lightspeed_credentials_grants_import",
-    "method": "credentials/grants/import",
-    "group": "credentials",
-    "summary": "Import a token credential",
-    "description": "Accepts a plaintext token, encrypts it immediately, and returns only grant metadata/token-presence flags. Brokered is the default; exposure is immutable, and only a retrievable credential can be leased to a service or bound into an environment.",
-    "paramsType": "CredentialGrantImportParams",
-    "resultType": "CredentialGrantImportResponse",
-    "inputSchema": {
-      "$schema": "http://json-schema.org/draft-07/schema#",
-      "description": "Import a new token credential as a credential grant, under the given id or an\nallocated one; an id already in use is a conflict. Together with\n[`CredentialGrantPutParams`] this is the deliberate inbound-plaintext path:\n`token` is encrypted on receipt and is never returned by any method. `Debug` output redacts the token; request\nlogging must never echo these params.",
-      "properties": {
-        "audience": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "displayName": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "expiresAtMs": {
-          "format": "int64",
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "exposure": {
-          "allOf": [
-            {
-              "$ref": "#/definitions/CredentialGrantExposure"
-            }
-          ],
-          "default": "brokered"
-        },
-        "grantId": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "metadata": {
-          "description": "Non-secret, caller-defined metadata stored on the grant and returned\nby reads (for example which system a pasted token belongs to). Must\nbe a JSON object; never put secret material here."
-        },
-        "providerId": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "scopes": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "subjectHint": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "token": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "token"
-      ],
-      "type": "object",
-      "definitions": {
-        "CredentialGrantExposure": {
-          "description": "Where a credential's plain value may go, fixed when it is created.",
-          "oneOf": [
-            {
-              "const": "brokered",
-              "description": "The value stays inside the runtime, which attaches it to its own\noutbound requests (an MCP server, a model endpoint header).",
-              "type": "string"
-            },
-            {
-              "const": "retrievable",
-              "description": "The value may also be leased to a trusted service and bound into an\nenvironment, where commands receive it.",
-              "type": "string"
-            }
-          ]
-        }
-      }
-    }
-  },
-  {
-    "name": "lightspeed_credentials_grants_read",
-    "method": "credentials/grants/read",
-    "group": "credentials",
-    "summary": "Read credential grant metadata",
-    "description": "Returns creator attribution, provider binding, scopes, audience, expiry, status, and token-presence flags; access and refresh token values are never returned.",
-    "paramsType": "CredentialGrantReadParams",
-    "resultType": "CredentialGrantReadResponse",
-    "inputSchema": {
-      "$schema": "http://json-schema.org/draft-07/schema#",
-      "properties": {
-        "grantId": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "grantId"
-      ],
-      "type": "object"
-    }
-  },
-  {
-    "name": "lightspeed_credentials_grants_list",
-    "method": "credentials/grants/list",
-    "group": "credentials",
-    "summary": "List credential grants",
-    "description": "Lists non-secret grant metadata for the universe, optionally filtered by status.",
-    "paramsType": "CredentialGrantListParams",
-    "resultType": "CredentialGrantListResponse",
-    "inputSchema": {
-      "$schema": "http://json-schema.org/draft-07/schema#",
-      "properties": {
-        "status": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/CredentialGrantStatus"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        }
-      },
-      "type": "object",
-      "definitions": {
-        "CredentialGrantStatus": {
-          "enum": [
-            "active",
-            "needsReauth",
-            "revoked",
-            "failed"
-          ],
-          "type": "string"
-        }
-      }
-    }
-  },
-  {
-    "name": "lightspeed_credentials_grants_put",
-    "method": "credentials/grants/put",
-    "group": "credentials",
-    "summary": "Declare a token credential",
-    "description": "Makes the token credential of this id exist with these settings. A supplied token is encrypted and replaces a different stored one; without one the value is kept, or a missing credential is created without one and fails every use until it is set. Repeating it changes nothing. Conflict: another kind of grant, a revoked one, or changed exposure.",
-    "paramsType": "CredentialGrantPutParams",
-    "resultType": "CredentialGrantPutResponse",
-    "inputSchema": {
-      "$schema": "http://json-schema.org/draft-07/schema#",
-      "description": "Declare a token credential (`staticToken`): its id, its settings and,\noptionally, the token it holds. A credential that is missing is created.\nOne that exists has its settings replaced by these (an absent field is\nunset). Declaring it again changes nothing.\n\nWith `token`, the credential's value is set, or replaced when it holds a\ndifferent one, so MCP servers, headers, bot polls and environment\nvariables referencing the id use the new value from their next request or\nprocess. Without `token`, a missing credential is created without a value\n(`hasAccessToken: false`), and an existing one keeps the value it holds.\nA credential without a value can be referenced like any other, but every\nuse of it fails until a value is set by declaring it again with `token`.\n\n`token` is encrypted on receipt and never returned; `Debug` output redacts\nit and request logging must never echo these params.",
-      "properties": {
-        "audience": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "displayName": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "dryRun": {
-          "description": "Report what the declaration would do without doing it.",
-          "type": "boolean"
-        },
-        "expiresAtMs": {
-          "description": "When the token expires. Absent means it does not expire.",
-          "format": "int64",
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "exposure": {
-          "allOf": [
-            {
-              "$ref": "#/definitions/CredentialGrantExposure"
-            }
-          ],
-          "default": "brokered",
-          "description": "Whether the plain token may be leased to a service or bound into an\nenvironment. It cannot be changed afterwards."
-        },
-        "grantId": {
-          "type": "string"
-        },
-        "metadata": {
-          "description": "Non-secret, caller-defined metadata. Must be a JSON object; never put\nsecret material here."
-        },
-        "providerId": {
-          "description": "Label recorded on the credential; `static` when absent. It cannot be\nchanged afterwards.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "scopes": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "subjectHint": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "token": {
-          "description": "The credential's value. Absent creates a missing credential without\na value and keeps the value of one that exists.",
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "grantId"
-      ],
-      "type": "object",
-      "definitions": {
-        "CredentialGrantExposure": {
-          "description": "Where a credential's plain value may go, fixed when it is created.",
-          "oneOf": [
-            {
-              "const": "brokered",
-              "description": "The value stays inside the runtime, which attaches it to its own\noutbound requests (an MCP server, a model endpoint header).",
-              "type": "string"
-            },
-            {
-              "const": "retrievable",
-              "description": "The value may also be leased to a trusted service and bound into an\nenvironment, where commands receive it.",
-              "type": "string"
-            }
-          ]
-        }
-      }
-    }
-  },
-  {
-    "name": "lightspeed_credentials_grants_revoke",
-    "method": "credentials/grants/revoke",
-    "group": "credentials",
-    "summary": "Revoke a credential grant",
-    "description": "Marks the grant unusable by token consumers while retaining non-secret audit metadata.",
-    "paramsType": "CredentialGrantRevokeParams",
-    "resultType": "CredentialGrantRevokeResponse",
-    "inputSchema": {
-      "$schema": "http://json-schema.org/draft-07/schema#",
-      "properties": {
-        "grantId": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "grantId"
-      ],
-      "type": "object"
-    }
-  },
-  {
-    "name": "lightspeed_credentials_clients_create",
-    "method": "credentials/clients/create",
-    "group": "credentials",
-    "summary": "Register an OAuth client",
-    "description": "Stores provider endpoints and client identity; an optional plaintext client secret is encrypted and represented thereafter only by hasClientSecret.",
-    "paramsType": "CredentialClientCreateParams",
-    "resultType": "CredentialClientCreateResponse",
-    "inputSchema": {
-      "$schema": "http://json-schema.org/draft-07/schema#",
-      "description": "Register an OAuth client configuration. `client_secret` is the second\ndeliberate inbound-plaintext path after `credentials/grants/import`: it is\nencrypted on receipt and never returned by any method. `Debug` output\nredacts it; request logging must never echo these params.",
-      "properties": {
-        "audience": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "authorizationEndpoint": {
-          "type": "string"
-        },
-        "authorizationResponseIssParameterSupported": {
-          "default": false,
-          "type": "boolean"
-        },
-        "authorizationServerIssuer": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "authorizationServerScopesSupported": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "clientId": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "clientSecret": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "displayName": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "providerId": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "providerKind": {
-          "$ref": "#/definitions/CredentialProviderKind"
-        },
-        "remoteClientId": {
-          "type": "string"
-        },
-        "scopesDefault": {
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "tokenEndpoint": {
-          "type": "string"
-        },
-        "tokenEndpointAuthMethod": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/TokenEndpointAuthMethod"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        }
-      },
-      "required": [
-        "providerKind",
-        "authorizationEndpoint",
-        "tokenEndpoint",
-        "remoteClientId"
-      ],
-      "type": "object",
-      "definitions": {
-        "CredentialProviderKind": {
-          "description": "On a grant, how its token is obtained; on a provider, what it configures.\n`staticToken` is a pasted secret, sent under whatever header its consumer\nuses. `mcpOAuth` and `customOAuth` are OAuth with discovered or configured\nendpoints. `gitHubApp` is a GitHub App, whose installation tokens are minted\non demand. The `model*` kinds configure model providers; `modelEndpoint`\nis a provider without a credential and never appears on a grant.",
-          "enum": [
-            "staticToken",
-            "mcpOAuth",
-            "gitHubApp",
-            "customOAuth",
-            "modelApiKey",
-            "modelOAuth",
-            "modelEndpoint"
-          ],
-          "type": "string"
-        },
-        "TokenEndpointAuthMethod": {
-          "enum": [
-            "clientSecretBasic",
-            "clientSecretPost",
-            "none"
-          ],
-          "type": "string"
-        }
-      }
-    }
-  },
-  {
-    "name": "lightspeed_credentials_clients_read",
-    "method": "credentials/clients/read",
-    "group": "credentials",
-    "summary": "Read OAuth client metadata",
-    "description": "Returns endpoints, public client identity, defaults, and secret-presence state; the client secret is never returned.",
-    "paramsType": "CredentialClientReadParams",
-    "resultType": "CredentialClientReadResponse",
-    "inputSchema": {
-      "$schema": "http://json-schema.org/draft-07/schema#",
-      "properties": {
-        "clientId": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "clientId"
-      ],
-      "type": "object"
-    }
-  },
-  {
-    "name": "lightspeed_credentials_clients_list",
-    "method": "credentials/clients/list",
-    "group": "credentials",
-    "summary": "List OAuth clients",
-    "description": "Lists non-secret OAuth client registrations in the universe.",
-    "paramsType": "CredentialClientListParams",
-    "resultType": "CredentialClientListResponse",
+    "name": "lightspeed_vaults_list",
+    "method": "vaults/list",
+    "group": "vaults",
+    "summary": "List the universe's vaults",
+    "description": "Returns the vaults the universe uses in lookup order, its own first and then its shared vaults, each with the non-secret metadata of its credentials and providers. A model provider is looked up in this order and the first record with its id is used whole. Values are never returned. Each vault's contents are managed through the vault methods.",
+    "paramsType": "UniverseVaultListParams",
+    "resultType": "UniverseVaultListResponse",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "type": "object"
-    }
-  },
-  {
-    "name": "lightspeed_credentials_clients_delete",
-    "method": "credentials/clients/delete",
-    "group": "credentials",
-    "summary": "Delete an OAuth client",
-    "description": "Deletes the client registration and its stored client secret; grants already created from it remain separate records.",
-    "paramsType": "CredentialClientDeleteParams",
-    "resultType": "CredentialClientDeleteResponse",
-    "inputSchema": {
-      "$schema": "http://json-schema.org/draft-07/schema#",
-      "properties": {
-        "clientId": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "clientId"
-      ],
-      "type": "object"
-    }
-  },
-  {
-    "name": "lightspeed_credentials_flows_start",
-    "method": "credentials/flows/start",
-    "group": "credentials",
-    "summary": "Start an OAuth authorization flow",
-    "description": "Creates a short-lived PKCE flow carrying the immutable grant exposure choice and returns a browser authorization URL containing one-time state. Treat the URL as sensitive and poll credentials/flows/read for completion.",
-    "paramsType": "CredentialFlowStartParams",
-    "resultType": "CredentialFlowStartResponse",
-    "inputSchema": {
-      "$schema": "http://json-schema.org/draft-07/schema#",
-      "properties": {
-        "audience": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "clientId": {
-          "type": "string"
-        },
-        "exposure": {
-          "allOf": [
-            {
-              "$ref": "#/definitions/CredentialGrantExposure"
-            }
-          ],
-          "default": "brokered"
-        },
-        "scopes": {
-          "items": {
-            "type": "string"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "clientId"
-      ],
-      "type": "object",
-      "definitions": {
-        "CredentialGrantExposure": {
-          "description": "Where a credential's plain value may go, fixed when it is created.",
-          "oneOf": [
-            {
-              "const": "brokered",
-              "description": "The value stays inside the runtime, which attaches it to its own\noutbound requests (an MCP server, a model endpoint header).",
-              "type": "string"
-            },
-            {
-              "const": "retrievable",
-              "description": "The value may also be leased to a trusted service and bound into an\nenvironment, where commands receive it.",
-              "type": "string"
-            }
-          ]
-        }
-      }
-    }
-  },
-  {
-    "name": "lightspeed_credentials_flows_read",
-    "method": "credentials/flows/read",
-    "group": "credentials",
-    "summary": "Read OAuth flow status",
-    "description": "Polls a flow's pending/completed/failed/expired state and returns the resulting grant id when authorization succeeds; no token value is exposed.",
-    "paramsType": "CredentialFlowStatusParams",
-    "resultType": "CredentialFlowStatusResponse",
-    "inputSchema": {
-      "$schema": "http://json-schema.org/draft-07/schema#",
-      "properties": {
-        "flowId": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "flowId"
-      ],
-      "type": "object"
-    }
-  },
-  {
-    "name": "lightspeed_credentials_providers_create",
-    "method": "credentials/providers/create",
-    "group": "credentials",
-    "summary": "Register a credential provider",
-    "description": "Creates a model or GitHub credential source. Plaintext API keys/private keys are encrypted on receipt and later represented only by configuration plus hasCredential.",
-    "paramsType": "CredentialProviderCreateParams",
-    "resultType": "CredentialProviderCreateResponse",
-    "inputSchema": {
-      "$schema": "http://json-schema.org/draft-07/schema#",
-      "description": "Register a credential provider. `credential` (for GitHub Apps: the private\nkey PEM) is the third deliberate inbound-plaintext path: it is encrypted\non receipt and never returned by any method. `Debug` output redacts it;\nrequest logging must never echo these params.",
-      "properties": {
-        "config": {
-          "$ref": "#/definitions/CredentialProviderConfigInput"
-        },
-        "credential": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "displayName": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "providerId": {
-          "description": "For a model provider, `openai` and `model:openai` register the same\ncredential registry ID, `model:openai`. GitHub App IDs are used as supplied.",
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "config"
-      ],
-      "type": "object",
-      "definitions": {
-        "CredentialProviderConfigInput": {
-          "oneOf": [
-            {
-              "properties": {
-                "apiBaseUrl": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "appId": {
-                  "type": "string"
-                },
-                "type": {
-                  "const": "githubApp",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "type",
-                "appId"
-              ],
-              "type": "object"
-            },
-            {
-              "description": "Stored model provider API key; the key arrives via `credential` and is\nencrypted on receipt. Declared without it (`credentials/providers/put`),\nthe provider waits for its key and every use of it fails until one is\nset.",
-              "properties": {
-                "endpoint": {
-                  "anyOf": [
-                    {
-                      "$ref": "#/definitions/ModelEndpointConfig"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "type": {
-                  "const": "modelApiKey",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "type"
-              ],
-              "type": "object"
-            },
-            {
-              "description": "Bind an existing credential grant as a model provider credential. No\n`credential` is accepted; the grant's tokens stay in the grant store.",
-              "properties": {
-                "audience": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "endpoint": {
-                  "anyOf": [
-                    {
-                      "$ref": "#/definitions/ModelEndpointConfig"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "grantId": {
-                  "type": "string"
-                },
-                "type": {
-                  "const": "modelOAuth",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "type",
-                "grantId"
-              ],
-              "type": "object"
-            },
-            {
-              "description": "Register an endpoint that requires no provider credential.",
-              "properties": {
-                "endpoint": {
-                  "$ref": "#/definitions/ModelEndpointConfig"
-                },
-                "type": {
-                  "const": "modelEndpoint",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "type",
-                "endpoint"
-              ],
-              "type": "object"
-            }
-          ]
-        },
-        "ModelEndpointConfig": {
-          "properties": {
-            "apiKinds": {
-              "items": {
-                "type": "string"
-              },
-              "type": "array"
-            },
-            "baseUrl": {
-              "type": "string"
-            },
-            "headers": {
-              "additionalProperties": {
-                "$ref": "#/definitions/RequestHeader"
-              },
-              "description": "Extra request headers sent on every request to the endpoint, alongside\nthe provider's own credential. Names are case-insensitive and stored\nlowercased; transport headers and `authorization` are reserved.\n`api-key`, `x-api-key` and `proxy-authorization` carry a secret and\naccept only a `credential` value.",
-              "type": "object"
-            }
-          },
-          "required": [
-            "baseUrl",
-            "apiKinds"
-          ],
-          "type": "object"
-        },
-        "RequestHeader": {
-          "description": "Value of one configured request header, as an MCP server and a model\nprovider's endpoint both carry them. A name listed in\n[`CREDENTIAL_ONLY_HEADER_NAMES`] accepts only a `credential` value.",
-          "oneOf": [
-            {
-              "description": "Sent as written. Not secret: reads return the value.",
-              "properties": {
-                "type": {
-                  "const": "literal",
-                  "type": "string"
-                },
-                "value": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "type",
-                "value"
-              ],
-              "type": "object"
-            },
-            {
-              "description": "The token of a static-token credential in this universe, resolved at\neach request and sent raw, without a scheme prefix.",
-              "properties": {
-                "grantId": {
-                  "type": "string"
-                },
-                "type": {
-                  "const": "credential",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "type",
-                "grantId"
-              ],
-              "type": "object"
-            }
-          ]
-        }
-      }
-    }
-  },
-  {
-    "name": "lightspeed_credentials_providers_put",
-    "method": "credentials/providers/put",
-    "group": "credentials",
-    "summary": "Declare a credential provider",
-    "description": "Makes the provider of this id exist with this configuration and, if given, this credential; one left out is kept, removed only by clearCredential. A missing provider is created, a model API key provider possibly without its key; one that differs is rewritten in place after the new settings validate, atomically. Repeating it changes nothing.",
-    "paramsType": "CredentialProviderPutParams",
-    "resultType": "CredentialProviderPutResponse",
-    "inputSchema": {
-      "$schema": "http://json-schema.org/draft-07/schema#",
-      "description": "Declare a provider: its id, its configuration and, optionally, its\ncredential. A provider that is missing is created. One that exists is\nrewritten in place as if it were created again under the same id, where\nit differs: the new settings are validated before anything changes, so a\nrejected declaration leaves the provider as it was, and sessions and\nenvironment variables referencing the id keep working throughout.\nDeclaring it again changes nothing.\n\nThe credential is managed apart from the settings: a declaration without\n`credential` keeps the stored one, so a provider whose key was set in the\nUI keeps it however often its settings are declared. A `modelApiKey`\nprovider may be created without its API key (`hasCredential: false`): it\ncan be referenced like any other, but every use of it fails until a key is\nset by declaring it again with `credential`. A GitHub App cannot be\ncreated without its private key. A provider that needs no key is a\n`modelEndpoint`; changing an existing provider to a kind that takes no\ncredential removes the one it held.\n\n`credential` is encrypted on receipt and never returned; `Debug` output\nredacts it.",
-      "properties": {
-        "clearCredential": {
-          "description": "Remove the stored credential, leaving a `modelApiKey` provider without\nits API key until one is set again. Only for the kinds that take a\ncredential, and refused for a GitHub App, which needs its private key.\nExcludes `credential`.",
-          "type": "boolean"
-        },
-        "config": {
-          "$ref": "#/definitions/CredentialProviderConfigInput"
-        },
-        "credential": {
-          "description": "The provider's credential (a model API key, or a GitHub App's private\nkey PEM): set, or replaced when the stored one differs. Omit to keep\nthe stored credential; a missing `modelApiKey` provider is then\ncreated without its API key. Only the kinds that take a credential\naccept one. Excludes `clearCredential`.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "displayName": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "dryRun": {
-          "description": "Report what the declaration would do without doing it.",
-          "type": "boolean"
-        },
-        "providerId": {
-          "description": "For a model provider, `openai` and `model:openai` declare the same\ncredential registry ID, `model:openai`. GitHub App IDs are used as supplied.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "providerId",
-        "config"
-      ],
-      "type": "object",
-      "definitions": {
-        "CredentialProviderConfigInput": {
-          "oneOf": [
-            {
-              "properties": {
-                "apiBaseUrl": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "appId": {
-                  "type": "string"
-                },
-                "type": {
-                  "const": "githubApp",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "type",
-                "appId"
-              ],
-              "type": "object"
-            },
-            {
-              "description": "Stored model provider API key; the key arrives via `credential` and is\nencrypted on receipt. Declared without it (`credentials/providers/put`),\nthe provider waits for its key and every use of it fails until one is\nset.",
-              "properties": {
-                "endpoint": {
-                  "anyOf": [
-                    {
-                      "$ref": "#/definitions/ModelEndpointConfig"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "type": {
-                  "const": "modelApiKey",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "type"
-              ],
-              "type": "object"
-            },
-            {
-              "description": "Bind an existing credential grant as a model provider credential. No\n`credential` is accepted; the grant's tokens stay in the grant store.",
-              "properties": {
-                "audience": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
-                },
-                "endpoint": {
-                  "anyOf": [
-                    {
-                      "$ref": "#/definitions/ModelEndpointConfig"
-                    },
-                    {
-                      "type": "null"
-                    }
-                  ]
-                },
-                "grantId": {
-                  "type": "string"
-                },
-                "type": {
-                  "const": "modelOAuth",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "type",
-                "grantId"
-              ],
-              "type": "object"
-            },
-            {
-              "description": "Register an endpoint that requires no provider credential.",
-              "properties": {
-                "endpoint": {
-                  "$ref": "#/definitions/ModelEndpointConfig"
-                },
-                "type": {
-                  "const": "modelEndpoint",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "type",
-                "endpoint"
-              ],
-              "type": "object"
-            }
-          ]
-        },
-        "ModelEndpointConfig": {
-          "properties": {
-            "apiKinds": {
-              "items": {
-                "type": "string"
-              },
-              "type": "array"
-            },
-            "baseUrl": {
-              "type": "string"
-            },
-            "headers": {
-              "additionalProperties": {
-                "$ref": "#/definitions/RequestHeader"
-              },
-              "description": "Extra request headers sent on every request to the endpoint, alongside\nthe provider's own credential. Names are case-insensitive and stored\nlowercased; transport headers and `authorization` are reserved.\n`api-key`, `x-api-key` and `proxy-authorization` carry a secret and\naccept only a `credential` value.",
-              "type": "object"
-            }
-          },
-          "required": [
-            "baseUrl",
-            "apiKinds"
-          ],
-          "type": "object"
-        },
-        "RequestHeader": {
-          "description": "Value of one configured request header, as an MCP server and a model\nprovider's endpoint both carry them. A name listed in\n[`CREDENTIAL_ONLY_HEADER_NAMES`] accepts only a `credential` value.",
-          "oneOf": [
-            {
-              "description": "Sent as written. Not secret: reads return the value.",
-              "properties": {
-                "type": {
-                  "const": "literal",
-                  "type": "string"
-                },
-                "value": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "type",
-                "value"
-              ],
-              "type": "object"
-            },
-            {
-              "description": "The token of a static-token credential in this universe, resolved at\neach request and sent raw, without a scheme prefix.",
-              "properties": {
-                "grantId": {
-                  "type": "string"
-                },
-                "type": {
-                  "const": "credential",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "type",
-                "grantId"
-              ],
-              "type": "object"
-            }
-          ]
-        }
-      }
-    }
-  },
-  {
-    "name": "lightspeed_credentials_providers_read",
-    "method": "credentials/providers/read",
-    "group": "credentials",
-    "summary": "Read credential provider metadata",
-    "description": "Returns provider kind, non-secret configuration, credential-presence state, and status; stored credentials are never returned.",
-    "paramsType": "CredentialProviderReadParams",
-    "resultType": "CredentialProviderReadResponse",
-    "inputSchema": {
-      "$schema": "http://json-schema.org/draft-07/schema#",
-      "properties": {
-        "providerId": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "providerId"
-      ],
-      "type": "object"
-    }
-  },
-  {
-    "name": "lightspeed_credentials_providers_list",
-    "method": "credentials/providers/list",
-    "group": "credentials",
-    "summary": "List credential providers",
-    "description": "Lists non-secret model/GitHub provider registrations for the universe.",
-    "paramsType": "CredentialProviderListParams",
-    "resultType": "CredentialProviderListResponse",
-    "inputSchema": {
-      "$schema": "http://json-schema.org/draft-07/schema#",
-      "type": "object"
-    }
-  },
-  {
-    "name": "lightspeed_credentials_providers_delete",
-    "method": "credentials/providers/delete",
-    "group": "credentials",
-    "summary": "Delete a credential provider",
-    "description": "Deletes the provider registration and its directly stored credential; separately stored grants remain independent records.",
-    "paramsType": "CredentialProviderDeleteParams",
-    "resultType": "CredentialProviderDeleteResponse",
-    "inputSchema": {
-      "$schema": "http://json-schema.org/draft-07/schema#",
-      "properties": {
-        "providerId": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "providerId"
-      ],
-      "type": "object"
-    }
-  },
-  {
-    "name": "lightspeed_credentials_github_installs_list",
-    "method": "credentials/github/installations/list",
-    "group": "credentials",
-    "summary": "List GitHub App installations",
-    "description": "Uses the registered GitHub App provider credential to query accessible installations and returns account/permission metadata without tokens.",
-    "paramsType": "CredentialGitHubInstallationListParams",
-    "resultType": "CredentialGitHubInstallationListResponse",
-    "inputSchema": {
-      "$schema": "http://json-schema.org/draft-07/schema#",
-      "properties": {
-        "providerId": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "providerId"
-      ],
-      "type": "object"
-    }
-  },
-  {
-    "name": "lightspeed_credentials_github_installs_grant",
-    "method": "credentials/github/installations/grant",
-    "group": "credentials",
-    "summary": "Grant access to a GitHub App installation",
-    "description": "Creates or refreshes a universe credential grant for one accessible installation. This method never returns a token: the broker mints short-lived installation tokens when the grant is used. Brokered is the default; only a grant created retrievable can be bound into an environment or leased to a service.",
-    "paramsType": "CredentialGitHubInstallationGrantParams",
-    "resultType": "CredentialGitHubInstallationGrantResponse",
-    "inputSchema": {
-      "$schema": "http://json-schema.org/draft-07/schema#",
-      "properties": {
-        "displayName": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "exposure": {
-          "allOf": [
-            {
-              "$ref": "#/definitions/CredentialGrantExposure"
-            }
-          ],
-          "default": "brokered"
-        },
-        "grantId": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "installationId": {
-          "format": "int64",
-          "type": "integer"
-        },
-        "providerId": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "providerId",
-        "installationId"
-      ],
-      "type": "object",
-      "definitions": {
-        "CredentialGrantExposure": {
-          "description": "Where a credential's plain value may go, fixed when it is created.",
-          "oneOf": [
-            {
-              "const": "brokered",
-              "description": "The value stays inside the runtime, which attaches it to its own\noutbound requests (an MCP server, a model endpoint header).",
-              "type": "string"
-            },
-            {
-              "const": "retrievable",
-              "description": "The value may also be leased to a trusted service and bound into an\nenvironment, where commands receive it.",
-              "type": "string"
-            }
-          ]
-        }
-      }
     }
   },
   {
@@ -10879,7 +9842,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
                 "null"
               ]
             },
-            "grantId": {
+            "credentialId": {
               "type": "string"
             },
             "header": {
@@ -10898,7 +9861,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
             }
           },
           "required": [
-            "grantId"
+            "credentialId"
           ],
           "type": "object"
         },
@@ -11012,7 +9975,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           "type": "string"
         },
         "WebhookVerification": {
-          "description": "How an inbound webhook proves it comes from the sender: possession of\nthe URL token, or additionally an HMAC-SHA256 over the raw body with a\nsecret leased from a retrievable grant.",
+          "description": "How an inbound webhook proves it comes from the sender: possession of\nthe URL token, or additionally an HMAC-SHA256 over the raw body with a\nsecret leased from a retrievable credential.",
           "oneOf": [
             {
               "properties": {
@@ -11034,7 +9997,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
                     "null"
                   ]
                 },
-                "grantId": {
+                "credentialId": {
                   "type": "string"
                 },
                 "header": {
@@ -11053,7 +10016,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
               },
               "required": [
                 "scheme",
-                "grantId",
+                "credentialId",
                 "header"
               ],
               "type": "object"
@@ -11363,7 +10326,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
     "method": "bots/triggers/put",
     "group": "bots",
     "summary": "Create or replace a trigger",
-    "description": "Validates the trigger document (CEL parses, grants exist, one inbox per bot), reconciles its Temporal Schedule, and stores it. A poll spec edit resets the cursor; a webhook keeps its URL token. Returns a webhook's ingest path beside the view.",
+    "description": "Validates the trigger document (CEL parses, credentials exist, one inbox per bot), reconciles its Temporal Schedule, and stores it. A poll spec edit resets the cursor; a webhook keeps its URL token. Returns a webhook's ingest path beside the view.",
     "paramsType": "BotTriggerPutParams",
     "resultType": "BotTriggerPutResponse",
     "inputSchema": {
@@ -11740,7 +10703,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
                 "null"
               ]
             },
-            "grantId": {
+            "credentialId": {
               "type": "string"
             },
             "header": {
@@ -11759,7 +10722,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
             }
           },
           "required": [
-            "grantId"
+            "credentialId"
           ],
           "type": "object"
         },
@@ -11870,7 +10833,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
           "type": "string"
         },
         "WebhookVerification": {
-          "description": "How an inbound webhook proves it comes from the sender: possession of\nthe URL token, or additionally an HMAC-SHA256 over the raw body with a\nsecret leased from a retrievable grant.",
+          "description": "How an inbound webhook proves it comes from the sender: possession of\nthe URL token, or additionally an HMAC-SHA256 over the raw body with a\nsecret leased from a retrievable credential.",
           "oneOf": [
             {
               "properties": {
@@ -11892,7 +10855,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
                     "null"
                   ]
                 },
-                "grantId": {
+                "credentialId": {
                   "type": "string"
                 },
                 "header": {
@@ -11911,7 +10874,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
               },
               "required": [
                 "scheme",
-                "grantId",
+                "credentialId",
                 "header"
               ],
               "type": "object"
@@ -12270,6 +11233,992 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
       "definitions": {
         "BotId": {
           "type": "string"
+        }
+      }
+    }
+  },
+  {
+    "name": "lightspeed_credentials_create",
+    "method": "credentials/create",
+    "group": "credentials",
+    "summary": "Create a credential",
+    "description": "Encrypts the secret on receipt and returns only metadata; an id in use is a conflict. With oauth, the secret is an access token the runtime refreshes through the given token endpoint. Brokered is the default and exposure is immutable; only a retrievable credential can be leased or bound. In a shared vault a brokered credential needs an audience.",
+    "paramsType": "CredentialCreateParams",
+    "resultType": "CredentialCreateResponse",
+    "ownVault": true,
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "description": "Create a new credential, under the given id or an allocated one; an id\nalready in use is a conflict. Without `oauth` it is a token credential;\nwith it, an OAuth token set the runtime keeps refreshing. Together with\n[`CredentialPutParams`] this is the deliberate inbound-plaintext path:\n`secret` and the secrets in `oauth` are encrypted on receipt and never\nreturned by any method. `Debug` output redacts them; request logging must\nnever echo these params.",
+      "properties": {
+        "audience": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "credentialId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "displayName": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expiresAtMs": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "exposure": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/CredentialExposure"
+            }
+          ],
+          "default": "brokered"
+        },
+        "metadata": {
+          "description": "Non-secret, caller-defined metadata stored on the credential and returned\nby reads (for example which system a pasted token belongs to). Must\nbe a JSON object; never put secret material here."
+        },
+        "oauth": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/CredentialOAuthSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Present when the credential is an OAuth token set the caller obtained\n(for example the Platform after a sign-in). `secret` is then the access\ntoken; the runtime refreshes it with these settings."
+        },
+        "providerId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scopes": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "secret": {
+          "description": "The credential's secret.",
+          "type": "string"
+        },
+        "subjectHint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "secret"
+      ],
+      "type": "object",
+      "definitions": {
+        "CredentialExposure": {
+          "description": "Where a credential's plain value may go, fixed when it is created.",
+          "oneOf": [
+            {
+              "const": "brokered",
+              "description": "The value stays inside the runtime, which attaches it to its own\noutbound requests (an MCP server, a model endpoint header).",
+              "type": "string"
+            },
+            {
+              "const": "retrievable",
+              "description": "The value may also be leased to a trusted service and bound into an\nenvironment, where commands receive it.",
+              "type": "string"
+            }
+          ]
+        },
+        "CredentialOAuthKind": {
+          "description": "How the runtime refreshes the token set of an OAuth credential.",
+          "oneOf": [
+            {
+              "const": "mcp",
+              "description": "By the MCP authorization profile: refresh requests name the\ncredential's audience as the resource. The credential needs an\naudience.",
+              "type": "string"
+            },
+            {
+              "const": "custom",
+              "description": "By a plain refresh-token grant.",
+              "type": "string"
+            }
+          ]
+        },
+        "CredentialOAuthSettings": {
+          "description": "The renewal settings of an OAuth token set created through\n`credentials/create`. `refreshToken` and `clientSecret` are encrypted on\nreceipt and never returned; `Debug` output redacts them.",
+          "properties": {
+            "authorizationEndpoint": {
+              "type": "string"
+            },
+            "clientId": {
+              "description": "Client id the authorization server issued (or the client-id metadata\ndocument URL).",
+              "type": "string"
+            },
+            "clientSecret": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "issuer": {
+              "description": "The authorization server's issuer identifier.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/CredentialOAuthKind"
+                }
+              ],
+              "description": "`mcp` refreshes by the MCP authorization profile (resource-bound);\n`custom` by a plain refresh-token grant."
+            },
+            "refreshToken": {
+              "description": "Without it the credential cannot be refreshed and needs a new sign-in\nonce the access token expires.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "scopesSupported": {
+              "description": "Scopes the authorization server advertises.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "tokenEndpoint": {
+              "type": "string"
+            },
+            "tokenEndpointAuthMethod": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/TokenEndpointAuthMethod"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Defaults to `clientSecretBasic` with a secret, `none` without."
+            }
+          },
+          "required": [
+            "kind",
+            "tokenEndpoint",
+            "authorizationEndpoint",
+            "clientId"
+          ],
+          "type": "object"
+        },
+        "TokenEndpointAuthMethod": {
+          "enum": [
+            "clientSecretBasic",
+            "clientSecretPost",
+            "none"
+          ],
+          "type": "string"
+        }
+      }
+    }
+  },
+  {
+    "name": "lightspeed_credentials_list",
+    "method": "credentials/list",
+    "group": "credentials",
+    "summary": "List credentials",
+    "description": "Lists non-secret metadata of the vault's credentials, optionally filtered by status.",
+    "paramsType": "CredentialListParams",
+    "resultType": "CredentialListResponse",
+    "ownVault": true,
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "status": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/CredentialStatus"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [],
+      "type": "object",
+      "definitions": {
+        "CredentialStatus": {
+          "enum": [
+            "active",
+            "needsReauth",
+            "revoked",
+            "failed"
+          ],
+          "type": "string"
+        }
+      }
+    }
+  },
+  {
+    "name": "lightspeed_credentials_read",
+    "method": "credentials/read",
+    "group": "credentials",
+    "summary": "Read credential metadata",
+    "description": "Returns creator attribution, provider binding, scopes, audience, expiry, status, and secret-presence flags; the secret and any refresh token are never returned.",
+    "paramsType": "CredentialReadParams",
+    "resultType": "CredentialReadResponse",
+    "ownVault": true,
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "credentialId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "credentialId"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "lightspeed_credentials_put",
+    "method": "credentials/put",
+    "group": "credentials",
+    "summary": "Declare a token credential",
+    "description": "Makes the token credential of this id exist with these settings. A supplied secret replaces a different stored one; without one the stored secret is kept, or a new credential has none and fails every use until set. In a shared vault a brokered credential needs an audience. Conflict: another kind of credential, a revoked one, or changed exposure.",
+    "paramsType": "CredentialPutParams",
+    "resultType": "CredentialPutResponse",
+    "ownVault": true,
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "description": "Declare a token credential (`staticToken`): its id, its settings and,\noptionally, the secret it holds. A credential that is missing is created.\nOne that exists has its settings replaced by these (an absent field is\nunset). Declaring it again changes nothing.\n\nWith `secret`, the credential's secret is set, or replaced when it holds a\ndifferent one, so MCP servers, headers, bot polls and environment\nvariables referencing the id use the new secret from their next request or\nprocess. Without `secret`, a missing credential is created without one\n(`hasSecret: false`), and an existing one keeps the secret it holds.\nA credential without a secret can be referenced like any other, but every\nuse of it fails until a secret is set by declaring it again with `secret`.\n\n`secret` is encrypted on receipt and never returned; `Debug` output redacts\nit and request logging must never echo these params.",
+      "properties": {
+        "audience": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "credentialId": {
+          "type": "string"
+        },
+        "displayName": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dryRun": {
+          "description": "Report what the declaration would do without doing it.",
+          "type": "boolean"
+        },
+        "expiresAtMs": {
+          "description": "When the secret expires. Absent means it does not expire.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "exposure": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/CredentialExposure"
+            }
+          ],
+          "default": "brokered",
+          "description": "Whether the plain secret may be leased to a service or bound into an\nenvironment. It cannot be changed afterwards."
+        },
+        "metadata": {
+          "description": "Non-secret, caller-defined metadata. Must be a JSON object; never put\nsecret material here."
+        },
+        "providerId": {
+          "description": "Label recorded on the credential; `static` when absent. It cannot be\nchanged afterwards.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scopes": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "secret": {
+          "description": "The credential's secret. Absent creates a missing credential without\none and keeps the secret of one that exists.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "subjectHint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "credentialId"
+      ],
+      "type": "object",
+      "definitions": {
+        "CredentialExposure": {
+          "description": "Where a credential's plain value may go, fixed when it is created.",
+          "oneOf": [
+            {
+              "const": "brokered",
+              "description": "The value stays inside the runtime, which attaches it to its own\noutbound requests (an MCP server, a model endpoint header).",
+              "type": "string"
+            },
+            {
+              "const": "retrievable",
+              "description": "The value may also be leased to a trusted service and bound into an\nenvironment, where commands receive it.",
+              "type": "string"
+            }
+          ]
+        }
+      }
+    }
+  },
+  {
+    "name": "lightspeed_credentials_revoke",
+    "method": "credentials/revoke",
+    "group": "credentials",
+    "summary": "Revoke a credential",
+    "description": "Marks the credential unusable by token consumers while retaining non-secret audit metadata. In a shared vault this applies to every universe that has the vault, from its next request.",
+    "paramsType": "CredentialRevokeParams",
+    "resultType": "CredentialRevokeResponse",
+    "ownVault": true,
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "credentialId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "credentialId"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "lightspeed_providers_create",
+    "method": "providers/create",
+    "group": "providers",
+    "summary": "Register a credential provider",
+    "description": "Creates a model provider or GitHub App under the given id or an allocated one; an id in use is a conflict. API keys and private keys are encrypted on receipt and later shown only as hasSecret. A shared vault refuses a model provider that authenticates with a sign-in credential, and a new provider there is not bindable unless set.",
+    "paramsType": "CredentialProviderCreateParams",
+    "resultType": "CredentialProviderCreateResponse",
+    "ownVault": true,
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "description": "Register a credential provider. `secret` (a model API key, or for GitHub\nApps the private key PEM) is the third deliberate inbound-plaintext path: it is encrypted\non receipt and never returned by any method. `Debug` output redacts it;\nrequest logging must never echo these params.",
+      "properties": {
+        "bindable": {
+          "description": "Whether a model API key provider's stored key may be bound into an\nenvironment. Omit it to allow it: a provider is created only in a\nuniverse's own vault, where that is the default.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "config": {
+          "$ref": "#/definitions/CredentialProviderConfigInput"
+        },
+        "displayName": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "providerId": {
+          "description": "For a model provider, `openai` and `model:openai` register the same\ncredential registry ID, `model:openai`. GitHub App IDs are used as supplied.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "secret": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "config"
+      ],
+      "type": "object",
+      "definitions": {
+        "CredentialProviderConfigInput": {
+          "oneOf": [
+            {
+              "properties": {
+                "apiBaseUrl": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "appId": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "githubApp",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "appId"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Stored model provider API key; the key arrives via `secret` and is\nencrypted on receipt. Declared without it (`providers/put`),\nthe provider waits for its key and every use of it fails until one is\nset.",
+              "properties": {
+                "endpoint": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/ModelEndpointConfig"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "type": {
+                  "const": "modelApiKey",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Bind an existing credential as a model provider credential. No\n`secret` is accepted; the credential's tokens stay in the\ncredential store.",
+              "properties": {
+                "audience": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "credentialId": {
+                  "type": "string"
+                },
+                "endpoint": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/ModelEndpointConfig"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "type": {
+                  "const": "modelOAuth",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "credentialId"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Register an endpoint that requires no provider credential.",
+              "properties": {
+                "endpoint": {
+                  "$ref": "#/definitions/ModelEndpointConfig"
+                },
+                "type": {
+                  "const": "modelEndpoint",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "endpoint"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "ModelEndpointConfig": {
+          "properties": {
+            "apiKinds": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "baseUrl": {
+              "type": "string"
+            },
+            "headers": {
+              "additionalProperties": {
+                "$ref": "#/definitions/RequestHeader"
+              },
+              "description": "Extra request headers sent on every request to the endpoint, alongside\nthe provider's own credential. Names are case-insensitive and stored\nlowercased; transport headers and `authorization` are reserved.\n`api-key`, `x-api-key` and `proxy-authorization` carry a secret and\naccept only a `credential` value.",
+              "type": "object"
+            }
+          },
+          "required": [
+            "baseUrl",
+            "apiKinds"
+          ],
+          "type": "object"
+        },
+        "RequestHeader": {
+          "description": "Value of one configured request header, as an MCP server and a model\nprovider's endpoint both carry them. A name listed in\n[`CREDENTIAL_ONLY_HEADER_NAMES`] accepts only a `credential` value.",
+          "oneOf": [
+            {
+              "description": "Sent as written. Not secret: reads return the value.",
+              "properties": {
+                "type": {
+                  "const": "literal",
+                  "type": "string"
+                },
+                "value": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "value"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The secret of a static-token credential, resolved at each request and\nsent raw, without a scheme prefix.",
+              "properties": {
+                "credentialId": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "credential",
+                  "type": "string"
+                },
+                "vault": {
+                  "description": "The vault that holds the credential. On an MCP server header:\na shared vault's id or handle, or the universe's id for its own\nvault; omit it to have the credential looked up through the\nuniverse's vaults when the server is written. Reads return the\nvault id. Not accepted on a model provider's endpoint header,\nwhose credential is always in the provider's own vault.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "type",
+                "credentialId"
+              ],
+              "type": "object"
+            }
+          ]
+        }
+      }
+    }
+  },
+  {
+    "name": "lightspeed_providers_list",
+    "method": "providers/list",
+    "group": "providers",
+    "summary": "List credential providers",
+    "description": "Lists non-secret model provider and GitHub App records of the vault.",
+    "paramsType": "CredentialProviderListParams",
+    "resultType": "CredentialProviderListResponse",
+    "ownVault": true,
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {},
+      "required": [],
+      "type": "object"
+    }
+  },
+  {
+    "name": "lightspeed_providers_read",
+    "method": "providers/read",
+    "group": "providers",
+    "summary": "Read credential provider metadata",
+    "description": "Returns provider kind, non-secret configuration, secret-presence state, bindable setting and status; stored secrets are never returned.",
+    "paramsType": "CredentialProviderReadParams",
+    "resultType": "CredentialProviderReadResponse",
+    "ownVault": true,
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "providerId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "providerId"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "lightspeed_providers_put",
+    "method": "providers/put",
+    "group": "providers",
+    "summary": "Declare a credential provider",
+    "description": "Makes the provider of this id exist with this configuration and, if given, this secret; one left out is kept, removed only by clearSecret. One that differs is rewritten in place after validation. Endpoint header credentials come from the same vault. A shared vault refuses a model provider that signs in, and a new provider there is not bindable unless set.",
+    "paramsType": "CredentialProviderPutParams",
+    "resultType": "CredentialProviderPutResponse",
+    "ownVault": true,
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "description": "Declare a provider: its id, its configuration and, optionally, its\nsecret. A provider that is missing is created. One that exists is\nrewritten in place as if it were created again under the same id, where\nit differs: the new settings are validated before anything changes, so a\nrejected declaration leaves the provider as it was, and sessions and\nenvironment variables referencing the id keep working throughout.\nDeclaring it again changes nothing.\n\nThe secret is managed apart from the settings: a declaration without\n`secret` keeps the stored one, so a provider whose key was set in the\nUI keeps it however often its settings are declared. A `modelApiKey`\nprovider may be created without its API key (`hasSecret: false`): it\ncan be referenced like any other, but every use of it fails until a key is\nset by declaring it again with `secret`. A GitHub App cannot be\ncreated without its private key. A provider that needs no key is a\n`modelEndpoint`; changing an existing provider to a kind that takes no\nsecret removes the one it held.\n\n`secret` is encrypted on receipt and never returned; `Debug` output\nredacts it.",
+      "properties": {
+        "bindable": {
+          "description": "Whether a model API key provider's stored key may be bound into an\nenvironment. Omit it to keep the current setting; a new provider\nthen takes the vault's default: allowed in a universe's own vault,\nrefused in a shared vault.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "clearSecret": {
+          "description": "Remove the stored secret, leaving a `modelApiKey` provider without\nits API key until one is set again. Only for the kinds that take a\nsecret, and refused for a GitHub App, which needs its private key.\nExcludes `secret`.",
+          "type": "boolean"
+        },
+        "config": {
+          "$ref": "#/definitions/CredentialProviderConfigInput"
+        },
+        "displayName": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dryRun": {
+          "description": "Report what the declaration would do without doing it.",
+          "type": "boolean"
+        },
+        "providerId": {
+          "description": "For a model provider, `openai` and `model:openai` declare the same\ncredential registry ID, `model:openai`. GitHub App IDs are used as supplied.",
+          "type": "string"
+        },
+        "secret": {
+          "description": "The provider's secret (a model API key, or a GitHub App's private\nkey PEM): set, or replaced when the stored one differs. Omit to keep\nthe stored secret; a missing `modelApiKey` provider is then\ncreated without its API key. Only the kinds that take a secret\naccept one. Excludes `clearSecret`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "providerId",
+        "config"
+      ],
+      "type": "object",
+      "definitions": {
+        "CredentialProviderConfigInput": {
+          "oneOf": [
+            {
+              "properties": {
+                "apiBaseUrl": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "appId": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "githubApp",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "appId"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Stored model provider API key; the key arrives via `secret` and is\nencrypted on receipt. Declared without it (`providers/put`),\nthe provider waits for its key and every use of it fails until one is\nset.",
+              "properties": {
+                "endpoint": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/ModelEndpointConfig"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "type": {
+                  "const": "modelApiKey",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Bind an existing credential as a model provider credential. No\n`secret` is accepted; the credential's tokens stay in the\ncredential store.",
+              "properties": {
+                "audience": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "credentialId": {
+                  "type": "string"
+                },
+                "endpoint": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/ModelEndpointConfig"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "type": {
+                  "const": "modelOAuth",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "credentialId"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Register an endpoint that requires no provider credential.",
+              "properties": {
+                "endpoint": {
+                  "$ref": "#/definitions/ModelEndpointConfig"
+                },
+                "type": {
+                  "const": "modelEndpoint",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "endpoint"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "ModelEndpointConfig": {
+          "properties": {
+            "apiKinds": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "baseUrl": {
+              "type": "string"
+            },
+            "headers": {
+              "additionalProperties": {
+                "$ref": "#/definitions/RequestHeader"
+              },
+              "description": "Extra request headers sent on every request to the endpoint, alongside\nthe provider's own credential. Names are case-insensitive and stored\nlowercased; transport headers and `authorization` are reserved.\n`api-key`, `x-api-key` and `proxy-authorization` carry a secret and\naccept only a `credential` value.",
+              "type": "object"
+            }
+          },
+          "required": [
+            "baseUrl",
+            "apiKinds"
+          ],
+          "type": "object"
+        },
+        "RequestHeader": {
+          "description": "Value of one configured request header, as an MCP server and a model\nprovider's endpoint both carry them. A name listed in\n[`CREDENTIAL_ONLY_HEADER_NAMES`] accepts only a `credential` value.",
+          "oneOf": [
+            {
+              "description": "Sent as written. Not secret: reads return the value.",
+              "properties": {
+                "type": {
+                  "const": "literal",
+                  "type": "string"
+                },
+                "value": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "value"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The secret of a static-token credential, resolved at each request and\nsent raw, without a scheme prefix.",
+              "properties": {
+                "credentialId": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "credential",
+                  "type": "string"
+                },
+                "vault": {
+                  "description": "The vault that holds the credential. On an MCP server header:\na shared vault's id or handle, or the universe's id for its own\nvault; omit it to have the credential looked up through the\nuniverse's vaults when the server is written. Reads return the\nvault id. Not accepted on a model provider's endpoint header,\nwhose credential is always in the provider's own vault.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "type",
+                "credentialId"
+              ],
+              "type": "object"
+            }
+          ]
+        }
+      }
+    }
+  },
+  {
+    "name": "lightspeed_providers_delete",
+    "method": "providers/delete",
+    "group": "providers",
+    "summary": "Delete a credential provider",
+    "description": "Deletes the provider record and its directly stored secret; separately stored credentials remain independent records. Universes that use the provider stop finding it from their next request.",
+    "paramsType": "CredentialProviderDeleteParams",
+    "resultType": "CredentialProviderDeleteResponse",
+    "ownVault": true,
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "providerId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "providerId"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "lightspeed_providers_installations_list",
+    "method": "providers/installations/list",
+    "group": "providers",
+    "summary": "List GitHub App installations",
+    "description": "Uses the private key of a GitHub App registered in the vault to query the installations it can reach and returns their account and permission metadata without tokens.",
+    "paramsType": "ProviderInstallationListParams",
+    "resultType": "ProviderInstallationListResponse",
+    "ownVault": true,
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "providerId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "providerId"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "lightspeed_providers_installations_connect",
+    "method": "providers/installations/connect",
+    "group": "providers",
+    "summary": "Connect a GitHub App installation",
+    "description": "Creates or refreshes a vault credential for one installation of a GitHub App in the vault: the one named by id or account, else its only one. No token is returned; the broker mints short-lived ones on use. Only a retrievable credential can be bound or leased. In a shared vault every universe that has the vault gets tokens with the installation's full reach.",
+    "paramsType": "ProviderInstallationConnectParams",
+    "resultType": "ProviderInstallationConnectResponse",
+    "ownVault": true,
+    "inputSchema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "account": {
+          "description": "The installation to connect, by the login of the GitHub user or\norganization the App is installed on (case-insensitive).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "credentialId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "displayName": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exposure": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/CredentialExposure"
+            }
+          ],
+          "default": "brokered"
+        },
+        "installationId": {
+          "description": "The installation to connect, by GitHub's installation id. With\nneither this nor `account`, the App's only installation is connected,\nand an App installed on several accounts is refused, naming them.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "providerId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "providerId"
+      ],
+      "type": "object",
+      "definitions": {
+        "CredentialExposure": {
+          "description": "Where a credential's plain value may go, fixed when it is created.",
+          "oneOf": [
+            {
+              "const": "brokered",
+              "description": "The value stays inside the runtime, which attaches it to its own\noutbound requests (an MCP server, a model endpoint header).",
+              "type": "string"
+            },
+            {
+              "const": "retrievable",
+              "description": "The value may also be leased to a trusted service and bound into an\nenvironment, where commands receive it.",
+              "type": "string"
+            }
+          ]
         }
       }
     }

@@ -80,6 +80,12 @@ async fn real_model_scenario(selected_media: bool) -> anyhow::Result<()> {
             let worker_run = worker.run();
             tokio::pin!(worker_run);
             let body = Box::pin(async {
+                support::live::provide_model_through_live_tests_vault(
+                    &client,
+                    live_universe_id()?,
+                    &model.provider_id,
+                )
+                .await?;
                 let result = if selected_media {
                     run_media_model_scenario(&api, &client, &store, &session_id, &model).await
                 } else {

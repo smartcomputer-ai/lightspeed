@@ -208,6 +208,8 @@ fn start_run_failure(error: AgentApiError) -> Result<BotStartRunResult, Activity
         | AgentApiErrorKind::Unauthenticated
         | AgentApiErrorKind::SessionCapabilityUnavailable
         | AgentApiErrorKind::ModelDefaultUnset
+        | AgentApiErrorKind::ModelNotAllowed
+        | AgentApiErrorKind::InputTypeUnsupported
         | AgentApiErrorKind::AudioBlobTooLarge
         | AgentApiErrorKind::ResponseTooLarge => Ok(BotStartRunResult::Refused { message }),
         AgentApiErrorKind::SessionExecutionStopped | AgentApiErrorKind::ConversationLost => {

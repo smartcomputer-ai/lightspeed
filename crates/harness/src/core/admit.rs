@@ -54,14 +54,13 @@ pub fn admit_command(
             crate::close_code_tool_scope_proposals(state, execution_id)
                 .map_err(command_rejection_from_domain)
         }
-        CoreAgentCommand::OpenSession { mut config } => {
+        CoreAgentCommand::OpenSession { config } => {
             if state.lifecycle.status != CoreAgentStatus::New {
                 return reject(
                     CommandRejectionKind::SessionLifecycle,
                     "session can only be opened from new state",
                 );
             }
-            materialize_compaction_default(&mut config);
             config.validate().map_err(command_rejection_from_domain)?;
             Ok(vec![CoreAgentEventProposal::new(
                 CoreAgentJoins::default(),
@@ -69,7 +68,7 @@ pub fn admit_command(
             )])
         }
         CoreAgentCommand::OpenDeclaredSession {
-            mut config,
+            config,
             session_universe_id,
             workflow_tools,
         } => {
@@ -79,7 +78,6 @@ pub fn admit_command(
                     "session can only be opened from new state",
                 );
             }
-            materialize_compaction_default(&mut config);
             config.validate().map_err(command_rejection_from_domain)?;
             let admitted = workflow_tools
                 .admit(session_universe_id)
@@ -172,12 +170,12 @@ pub fn admit_command(
                     );
                 }
             }
-            materialize_compaction_default(&mut config);
             let current = state.lifecycle.config.as_ref().ok_or_else(|| {
                 CommandError::Domain(DomainError::InvariantViolation(
                     "open session is missing config".to_owned(),
                 ))
             })?;
+            keep_written_standalone_compaction(&mut config, current);
             validate_config_update_for_state(state, &config)
                 .map_err(command_rejection_from_domain)?;
             if &config == current {
@@ -282,12 +280,17 @@ pub fn admit_command(
             )?;
             validate_run_config_for_state(state, &request.run_config)
                 .map_err(command_rejection_from_domain)?;
-            if request.input_limit_tokens == Some(0) {
-                return reject(
+            let run_model = run_model(state, &request.run_config)?;
+            crate::core::components::model_facts::validate_run_model_facts(
+                &request.model_facts,
+                &run_model,
+            )
+            .map_err(|error| {
+                CommandError::Rejected(CommandRejection::new(
                     CommandRejectionKind::Invalid,
-                    "input_limit_tokens must be positive",
-                );
-            }
+                    error.message(),
+                ))
+            })?;
             let next_run_id = state.id_cursors.last_run_id.checked_add(1).ok_or_else(|| {
                 CommandError::Domain(DomainError::InvariantViolation(
                     "run id cursor exhausted".to_owned(),
@@ -303,6 +306,7 @@ pub fn admit_command(
             }
             crate::core::components::context::validate_run_input_entries(&input)
                 .map_err(command_rejection_from_domain)?;
+            refuse_unreadable_input(&request.model_facts, &run_model.model, &input)?;
             let source = RunSource::Input { input };
             let joins = CoreAgentJoins {
                 submission_id: request.submission_id.clone(),
@@ -316,7 +320,7 @@ pub fn admit_command(
                     submission_id: request.submission_id,
                     source,
                     run_config: request.run_config,
-                    input_limit_tokens: request.input_limit_tokens,
+                    model_facts: request.model_facts,
                     config_revision: state.lifecycle.config_revision,
                     notify_on_terminal: request.notify_on_terminal,
                     requested_by: request.requested_by,
@@ -583,6 +587,8 @@ pub fn admit_command(
             }
             crate::core::components::context::validate_steering_input_entries(&input)
                 .map_err(command_rejection_from_domain)?;
+            let steered_model = run_model(state, &active_run.run_config)?;
+            refuse_unreadable_input(&active_run.model_facts, &steered_model.model, &input)?;
             let next_steering_id = state
                 .id_cursors
                 .last_steering_id
@@ -1094,12 +1100,79 @@ fn unknown_reference_rejection_from_domain(error: DomainError) -> CommandError {
     ))
 }
 
-fn materialize_compaction_default(config: &mut crate::SessionConfig) {
-    if config.context.compaction.is_none() {
-        config.context.compaction = Some(crate::CompactionPolicy::ProviderStandalone {
-            compact_threshold_tokens: None,
-            target_tokens: None,
-        });
+/// Sessions opened before an unset compaction policy stayed unset had standalone
+/// compaction with no thresholds written into their settings. A document that leaves
+/// compaction unset meant exactly that policy then, so it keeps what is written:
+/// replaying an old no-op replacement stays a no-op, and the session keeps the policy
+/// its history ran with.
+fn keep_written_standalone_compaction(
+    config: &mut crate::SessionConfig,
+    current: &crate::SessionConfig,
+) {
+    let written = crate::CompactionPolicy::ProviderStandalone {
+        compact_threshold_tokens: None,
+        target_tokens: None,
+    };
+    if config.context.compaction.is_none() && current.context.compaction.as_ref() == Some(&written)
+    {
+        config.context.compaction = Some(written);
+    }
+}
+
+/// The model a run with this configuration generates with.
+fn run_model(
+    state: &CoreAgentState,
+    run_config: &crate::RunConfig,
+) -> Result<crate::ModelSelection, CommandError> {
+    let config = state.lifecycle.config.as_ref().ok_or_else(|| {
+        CommandError::Domain(DomainError::InvariantViolation(
+            "open session is missing config".to_owned(),
+        ))
+    })?;
+    Ok(run_config
+        .model_override
+        .clone()
+        .unwrap_or_else(|| config.model.clone()))
+}
+
+/// Refuses input the run's model is known not to read, so whoever sent it hears so
+/// now rather than from a failed run. What a model reads is known only from the
+/// facts its run recorded; with none, the adapter judges at request time.
+fn refuse_unreadable_input(
+    facts: &crate::RunModelFacts,
+    model: &str,
+    input: &[crate::ContextEntryInput],
+) -> Result<(), CommandError> {
+    match crate::core::components::model_facts::unreadable_input_message(facts, model, input) {
+        Some(message) => reject(CommandRejectionKind::InputTypeUnsupported, message),
+        None => Ok(()),
+    }
+}
+
+/// Facts for a run an interaction response starts. That run is admitted here, not
+/// through run preparation, and the harness asks nobody about models. The last
+/// generation recorded what its run's model was resolved to, so a run on the same
+/// model takes those facts. Its limit is taken only when the session declares none
+/// for the model, as preparation would have resolved it.
+fn interaction_run_model_facts(
+    state: &CoreAgentState,
+    run_config: &crate::RunConfig,
+) -> crate::RunModelFacts {
+    let (Some(config), Some(generation)) = (
+        state.lifecycle.config.as_ref(),
+        state.context.last_generation.as_ref(),
+    ) else {
+        return crate::RunModelFacts::default();
+    };
+    let model = run_config.model_override.as_ref().unwrap_or(&config.model);
+    if generation.model != *model {
+        return crate::RunModelFacts::default();
+    }
+    let declared = model == &config.model && config.context.input_limit_tokens.is_some();
+    crate::RunModelFacts {
+        input_limit_tokens: generation.input_limit_tokens.filter(|_| !declared),
+        input_types: generation.input_types.clone(),
+        model_defaults: generation.model_defaults.clone(),
     }
 }
 
@@ -1202,13 +1275,14 @@ fn admit_interaction_response(
                 })
             }
             (InteractionAction::Accept, _) => {
+                let model_facts = interaction_run_model_facts(state, &delivery.run_config);
                 Some(CoreAgentCommand::RequestRun(crate::RunRequestCommand {
                     submission_id: Some(delivery.submission_id),
                     source: RunRequestSource::Input {
                         input: delivery.input,
                     },
                     run_config: delivery.run_config,
-                    input_limit_tokens: None,
+                    model_facts,
                     notify_on_terminal: Vec::new(),
                     requested_by: responded_by,
                 }))

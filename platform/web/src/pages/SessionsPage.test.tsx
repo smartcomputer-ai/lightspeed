@@ -35,6 +35,7 @@ vi.mock("@/lib/permissions", () => ({
   useActionPermissions: () => ({ can: (action: string) => mocks.permissions.has(action), isLoading: mocks.permissionLoading }),
   useSessionDeletePermission: () => () => mocks.permissions.has("deleteSession"),
   useSessionClosePermission: () => () => mocks.permissions.has("closeSession"),
+  useSessionRenamePermission: () => () => mocks.permissions.has("controlSession"),
   useSessionModelPermission: () => (access: SessionView["access"] | undefined) => !!access && canChooseSessionModel(
     mocks.permissions as Set<UniverseAction>, access.createdBy?.kind === "actor" && access.createdBy.id === "user",
   ),

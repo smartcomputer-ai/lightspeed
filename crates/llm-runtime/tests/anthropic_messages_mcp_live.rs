@@ -153,7 +153,7 @@ async fn anthropic_messages_live_core_session_uses_public_remote_mcp() {
                     }],
                 },
                 run_config: run_config(),
-                input_limit_tokens: None,
+                model_facts: Default::default(),
             }),
             max_steps: Some(32),
         })

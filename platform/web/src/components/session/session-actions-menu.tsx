@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { CompactIcon, ConfigureIcon, LoadingIcon, MoreIcon, ShareIcon } from "@/icons";
+import { CompactIcon, ConfigureIcon, EditIcon, LoadingIcon, MoreIcon, PrivateIcon, ShareIcon } from "@/icons";
 import { useNavigate } from "react-router-dom";
 import { Button, useInButtonGroup } from "@/components/ui/button";
 import { WithTooltip } from "@/components/ui/tooltip";
@@ -32,7 +32,9 @@ export function SessionActionsMenu({
   lifecyclePlacement = "last",
   open,
   onSettings,
+  onRename,
   onShare,
+  onUnshare,
   onCompact,
   compactionLabel,
   lifecycle,
@@ -49,8 +51,12 @@ export function SessionActionsMenu({
   lifecyclePlacement?: "first" | "last";
   open?: { label: string; href: string; icon: ReactNode };
   onSettings?: () => void;
+  /** Offered when the viewer may rename the session (see canRenameSession). */
+  onRename?: () => void;
   /** Offered while the session is private and the viewer may share it. */
   onShare?: () => void;
+  /** Offered while the session is shared and the viewer may make it private. */
+  onUnshare?: () => void;
   onCompact?: () => void;
   compactionLabel?: string | null;
   lifecycle?: ReactNode;
@@ -87,7 +93,7 @@ export function SessionActionsMenu({
         align={rowMenu.anchor ? "start" : "end"}
         className="max-h-[min(28rem,calc(100vh-1rem))] w-80 max-w-[calc(100vw-1rem)]"
       >
-        {(onSettings || onShare || open || lifecycle || onCompact) && (
+        {(onSettings || onRename || onShare || onUnshare || open || lifecycle || onCompact) && (
           <>
             <DropdownMenuGroup>
               {onSettings && (
@@ -95,9 +101,19 @@ export function SessionActionsMenu({
                   <ConfigureIcon /> Session settings
                 </DropdownMenuItem>
               )}
+              {onRename && (
+                <DropdownMenuItem onClick={onRename}>
+                  <EditIcon /> Rename…
+                </DropdownMenuItem>
+              )}
               {onShare && (
                 <DropdownMenuItem onClick={onShare}>
                   <ShareIcon /> Share with universe…
+                </DropdownMenuItem>
+              )}
+              {onUnshare && (
+                <DropdownMenuItem onClick={onUnshare}>
+                  <PrivateIcon /> Make private…
                 </DropdownMenuItem>
               )}
               {open && (

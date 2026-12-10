@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { AddIcon, DeleteIcon } from "@/icons";
-import { api, type CredentialGrantOption } from "@/api";
+import { api, type CredentialOption } from "@/api";
 import { Button } from "@/components/ui/button";
 import { FieldDescription } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
@@ -19,38 +19,48 @@ import {
   type RequestHeaderRow,
 } from "@/lib/request-headers";
 import { credentialValueSuffix } from "@/lib/credential-value";
+import { headerCredentialsRequest, type CredentialStore } from "@/lib/credential-store";
+import { sharedSuffix } from "@/lib/vaults";
+import {
+  credentialOptionValue,
+  credentialSelectValue,
+  matchingCredentialOption,
+  pickCredentialReference,
+  unlistedCredentialLabel,
+} from "@/lib/credential-reference";
 
-export function headerCredentialLabel(grant: CredentialGrantOption): string {
-  const name = grant.displayName || grant.subjectHint || grant.grantId;
-  return `${name} (${grant.providerId})`;
+export function headerCredentialLabel(credential: CredentialOption): string {
+  const name = credential.displayName || credential.subjectHint || credential.credentialId;
+  return `${name} (${credential.providerId})${sharedSuffix(credential.vaultName)}`;
 }
 
 /// The credentials a header may name: active token credentials. The engine
 /// refuses any other kind in a header.
-export function headerCredentialOptions(grants: CredentialGrantOption[]): CredentialGrantOption[] {
-  return grants
-    .filter((grant) => grant.providerKind === "staticToken" && grant.status === "active")
+export function headerCredentialOptions(credentials: CredentialOption[]): CredentialOption[] {
+  return credentials
+    .filter((credential) => credential.providerKind === "staticToken" && credential.status === "active")
     .slice()
     .sort((left, right) => headerCredentialLabel(left).localeCompare(headerCredentialLabel(right)));
 }
 
-/// The universe's header credentials, for a form that has not already read
-/// its credentials.
-export function useHeaderCredentials(universeId: string): { grants: CredentialGrantOption[]; loading: boolean } {
-  const credentialGrants = useQuery({
-    queryKey: ["credential-grants", universeId],
-    queryFn: () => api<CredentialGrantOption[]>("GET", `/api/ui/universes/${universeId}/credential-grants`),
+/// The header credentials beside a model provider, for a form that has not
+/// already read its credentials: a universe's own, or a shared vault's.
+export function useHeaderCredentials(store: CredentialStore): { credentials: CredentialOption[]; loading: boolean } {
+  const { queryKey, path } = headerCredentialsRequest(store);
+  const credentials = useQuery({
+    queryKey,
+    queryFn: () => api<CredentialOption[]>("GET", path),
   });
-  return { grants: headerCredentialOptions(credentialGrants.data ?? []), loading: credentialGrants.isLoading };
+  return { credentials: headerCredentialOptions(credentials.data ?? []), loading: credentials.isLoading };
 }
 
 /// Extra request headers of an MCP server or a model endpoint: each is a
-/// plain value or a token credential of this universe. `grants` are the
+/// plain value or a token credential of this universe. `credentials` are the
 /// credentials offered, already narrowed by `headerCredentialOptions`.
 export function RequestHeaderEditor({
   owner,
   rows,
-  grants,
+  credentials,
   loading,
   onChange,
   description,
@@ -59,7 +69,7 @@ export function RequestHeaderEditor({
 }: {
   owner: RequestHeaderOwner;
   rows: RequestHeaderRow[];
-  grants: CredentialGrantOption[];
+  credentials: CredentialOption[];
   loading: boolean;
   onChange: (rows: RequestHeaderRow[]) => void;
   /// What the headers are sent with.
@@ -78,7 +88,8 @@ export function RequestHeaderEditor({
       </p>
       {rows.map((row, index) => {
         const position = index + 1;
-        const boundAvailable = grants.some((grant) => grant.grantId === row.value);
+        const reference = { credentialId: row.value, vault: row.vault };
+        const boundAvailable = matchingCredentialOption(credentials, reference) !== undefined;
         const secretName = requestHeaderNeedsCredential(owner, row.name);
         return (
           <div key={row.key} className="grid gap-2 rounded-md border p-3" data-slot="request-header-row">
@@ -103,7 +114,7 @@ export function RequestHeaderEditor({
             <div className="grid gap-2 sm:grid-cols-[10rem_minmax(0,1fr)]">
               <Select
                 value={row.source}
-                onValueChange={(next) => update(row.key, { source: next as RequestHeaderRow["source"], value: "" })}
+                onValueChange={(next) => update(row.key, { source: next as RequestHeaderRow["source"], value: "", vault: null })}
               >
                 <SelectTrigger className="w-full" aria-label={`Header ${position} source`}>
                   <SelectValue />
@@ -123,8 +134,13 @@ export function RequestHeaderEditor({
                 />
               ) : (
                 <Select
-                  value={row.value || "none"}
-                  onValueChange={(next) => update(row.key, { value: next === "none" ? "" : next as string })}
+                  value={row.value ? credentialSelectValue(credentials, reference) : "none"}
+                  onValueChange={(next) => {
+                    const picked = next === "none" || !next
+                      ? null
+                      : pickCredentialReference(credentials, row.value ? reference : null, next as string);
+                    update(row.key, { value: picked?.credentialId ?? "", vault: picked?.vault ?? null });
+                  }}
                 >
                   <SelectTrigger className="w-full" aria-label={`Header ${position} credential`}>
                     <SelectValue />
@@ -132,11 +148,13 @@ export function RequestHeaderEditor({
                   <SelectContent>
                     <SelectItem value="none">Choose a credential</SelectItem>
                     {row.value && !boundAvailable && (
-                      <SelectItem value={row.value}>{row.value} (unavailable)</SelectItem>
+                      <SelectItem value={credentialOptionValue(reference)}>
+                        {unlistedCredentialLabel(credentials, reference)}
+                      </SelectItem>
                     )}
-                    {grants.map((grant) => (
-                      <SelectItem key={grant.grantId} value={grant.grantId}>
-                        {headerCredentialLabel(grant)}{credentialValueSuffix(grant)}
+                    {credentials.map((credential) => (
+                      <SelectItem key={credentialOptionValue(credential)} value={credentialOptionValue(credential)}>
+                        {headerCredentialLabel(credential)}{credentialValueSuffix(credential)}
                       </SelectItem>
                     ))}
                   </SelectContent>
@@ -148,7 +166,7 @@ export function RequestHeaderEditor({
                 This header carries a secret. Choose Credential so the value is not stored in plain text.
               </FieldDescription>
             )}
-            {row.source === "credential" && !loading && grants.length === 0 && !row.value && (
+            {row.source === "credential" && !loading && credentials.length === 0 && !row.value && (
               <FieldDescription>
                 Create a token credential on the Credentials page, then return here.
               </FieldDescription>

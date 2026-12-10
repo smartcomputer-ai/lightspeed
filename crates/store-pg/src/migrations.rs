@@ -9,8 +9,9 @@ use sha2::{Digest as _, Sha256};
 use sqlx::{Acquire as _, Executor as _, PgPool, Postgres, Transaction};
 
 use crate::{
-    BOTS_SCHEMA_SQL, CORE_SCHEMA_SQL, CREDENTIALS_SCHEMA_SQL, ENVIRONMENT_SCHEMA_SQL,
-    MCP_SCHEMA_SQL, PROFILE_SCHEMA_SQL, PgStoreError, VFS_SCHEMA_SQL,
+    BOTS_SCHEMA_SQL, CORE_SCHEMA_SQL, CREDENTIAL_NAMES_SCHEMA_SQL, CREDENTIAL_VAULTS_SCHEMA_SQL,
+    CREDENTIALS_SCHEMA_SQL, ENVIRONMENT_SCHEMA_SQL, MCP_SCHEMA_SQL, PROFILE_SCHEMA_SQL,
+    PgStoreError, VFS_SCHEMA_SQL,
 };
 
 /// Serializes every Lightspeed schema inspection and migration in a database.
@@ -30,12 +31,13 @@ const LIGHTSPEED_TABLES: &[&str] = &[
     "cas_bot_event_roots",
     "cas_session_roots",
     "cas_sweep_cursors",
+    "credentials",
     "credentials_clients",
-    "credentials_flows",
-    "credentials_grants",
     "credentials_provider_headers",
     "credentials_providers",
     "credentials_secrets",
+    "credentials_universe_vaults",
+    "credentials_vaults",
     "environment_credentials",
     "environment_provider_bindings",
     "environment_providers",
@@ -121,9 +123,24 @@ pub const MIGRATIONS: &[EmbeddedMigration] = &[
         name: "session_subagent_delegations",
         sql: include_str!("../migrations/010_session_subagent_delegations.sql"),
     },
+    EmbeddedMigration {
+        version: 11,
+        name: "credential_vaults",
+        sql: CREDENTIAL_VAULTS_SCHEMA_SQL,
+    },
+    EmbeddedMigration {
+        version: 12,
+        name: "credential_names",
+        sql: CREDENTIAL_NAMES_SCHEMA_SQL,
+    },
+    EmbeddedMigration {
+        version: 13,
+        name: "remove_credential_flows",
+        sql: include_str!("../migrations/013_remove_credential_flows.sql"),
+    },
 ];
 
-pub const REQUIRED_SCHEMA_REVISION: i64 = 10;
+pub const REQUIRED_SCHEMA_REVISION: i64 = 13;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SchemaStatus {
@@ -372,11 +389,75 @@ fn checksum(sql: &str) -> String {
     hex::encode(Sha256::digest(sql.as_bytes()))
 }
 
+/// Whether the migrations, applied in order, leave a constraint named
+/// `name`: one declared or added under that name, or renamed to it, and not
+/// dropped or renamed away since. Code that maps errors by constraint name
+/// checks its names against this.
+#[cfg(test)]
+pub(crate) fn migrated_constraint_exists(name: &str) -> bool {
+    let tokens: Vec<&str> = MIGRATIONS
+        .iter()
+        .flat_map(|migration| migration.sql.lines())
+        .map(|line| line.split_once("--").map_or(line, |(code, _)| code))
+        .flat_map(str::split_whitespace)
+        .map(|token| token.trim_end_matches([',', ';']))
+        .collect();
+    let mut exists = false;
+    for (index, window) in tokens.windows(2).enumerate() {
+        if window[0] != "CONSTRAINT" {
+            continue;
+        }
+        let before = index.checked_sub(1).map(|index| tokens[index]);
+        let renamed_to = (tokens.get(index + 2) == Some(&"TO"))
+            .then(|| tokens.get(index + 3).copied())
+            .flatten();
+        match before {
+            Some("DROP") if window[1] == name => exists = false,
+            Some("RENAME") => {
+                if window[1] == name {
+                    exists = false;
+                }
+                if renamed_to == Some(name) {
+                    exists = true;
+                }
+            }
+            _ if window[1] == name => exists = true,
+            _ => {}
+        }
+    }
+    exists
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
+
+    #[test]
+    fn constraints_follow_their_renames() {
+        // Declared in a table, renamed by a later migration.
+        assert!(!migrated_constraint_exists(
+            "credentials_grants_status_known"
+        ));
+        assert!(migrated_constraint_exists("credentials_status_known"));
+        // Added by one migration, renamed by a later one across lines.
+        assert!(!migrated_constraint_exists(
+            "credentials_provider_headers_secret_names_require_grant"
+        ));
+        assert!(migrated_constraint_exists(
+            "credentials_provider_headers_secret_names_require_credential"
+        ));
+        // Dropped and added again under the same name.
+        assert!(migrated_constraint_exists(
+            "environment_credentials_source_kind_known"
+        ));
+        // Dropped for good.
+        assert!(!migrated_constraint_exists(
+            "environment_credentials_universe_id_grant_id_fkey"
+        ));
+        assert!(!migrated_constraint_exists("no_such_constraint"));
+    }
 
     #[test]
     fn embedded_migrations_are_contiguous_and_revision_matches() {

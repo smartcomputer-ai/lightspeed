@@ -34,7 +34,7 @@ const icons: IconSet = tagAll(library.icons, "data-icon-role");
 // Every role in IconSet, in the order roles.ts declares them.
 export const {
   SessionIcon, WorkspaceIcon, EnvironmentIcon, EnvironmentProviderIcon, ModelIcon, McpServerIcon, ProfileIcon,
-  CredentialIcon, ApiKeyIcon, MemberIcon, UserAdminIcon, AuditLogIcon, UniversesIcon,
+  CredentialIcon, VaultIcon, TemplateIcon, ApiKeyIcon, MemberIcon, UserAdminIcon, AuditLogIcon, UniversesIcon,
   SettingsIcon, FeatureOffIcon, BotIcon, BotAvatarIcon, UserIcon, SecurityIcon, SecretIcon, AppearanceIcon,
   AdminIcon, ManagedIcon, PrivateIcon, SharedIcon, SignInIcon, SignOutIcon, RevokeIcon, DisconnectIcon,
   LightThemeIcon, DarkThemeIcon, SystemThemeIcon, ReducedMotionOnIcon, ReducedMotionOffIcon, ReducedMotionSystemIcon, GitHubLogo, OpenAiLogo, AnthropicLogo, CompatibleProviderLogo,
@@ -42,12 +42,12 @@ export const {
   ExploreToolIcon, EditToolIcon, ExecuteToolIcon, CodeToolIcon, McpToolIcon, DelegateToolIcon, AwaitToolIcon,
   EmitToSelfIcon, OtherToolIcon, ToolGroupIcon, BotEventIcon, ScheduleIcon, WebhookIcon,
   InboxIcon, PollIcon, CommandIcon, ActivityIcon, AddIcon, AttachIcon, EditIcon, EditFilesIcon, SaveIcon,
-  DeleteIcon, ArchiveIcon, SessionCloseIcon, CopyIcon, CopyLinkIcon, DownloadIcon, UploadIcon, UploadFolderIcon, NewFileIcon,
+  DeleteIcon, MoveUpIcon, MoveDownIcon, ArchiveIcon, SessionCloseIcon, CopyIcon, CopyLinkIcon, DownloadIcon, UploadIcon, UploadFolderIcon, NewFileIcon,
   NewFolderIcon, ShareIcon, CompactIcon, ConfigureIcon, FilterIcon, SelectModeIcon, SourceViewIcon, PreviewIcon, FormViewIcon, JsonViewIcon, SendIcon, SubmitIcon, QueueIcon,
   SteerIcon, StopIcon, PauseIcon, ResumeIcon, RetryIcon, RotateSecretIcon, ResetIcon, ReplayIcon, RefreshIcon,
   GenerateIcon, DictateIcon, DictationUnavailableIcon, ApproveIcon, RejectIcon, RemoveIcon, CancelIcon, DismissIcon,
   MoreIcon, SearchIcon, BackIcon, GoToIcon, NewTabIcon, ExpandIcon, ExpandToolsIcon, CollapseToolsIcon, CollapseIcon, DropdownCaretIcon, ShowMoreIcon,
-  ShowLessIcon, RowLinkIcon, SwitcherIcon, LoadingIcon, SelectedIcon, CopiedIcon, StepDoneIcon, SuccessIcon,
+  ShowLessIcon, RowLinkIcon, SwitcherIcon, LoadingIcon, SelectedIcon, DefaultIcon, CopiedIcon, StepDoneIcon, SuccessIcon,
   WarningIcon, InfoIcon, FailedIcon, CancelledIcon, WaitingIcon, ApprovalIcon, QuestionIcon, LockedIcon, FileIcon, FolderIcon, FolderOpenIcon, FolderClosedIcon,
   DocumentIcon, UnknownFileIcon, FilePdfIcon, FileDocIcon, FileXlsIcon, FilePptIcon, FileTxtIcon, FileMdIcon, FileCsvIcon, FilePngIcon, FileJpgIcon, FileSvgIcon, FileTsIcon, FileTsxIcon, FileJsIcon, FileJsxIcon, FilePyIcon, FileRsIcon, FileCIcon, FileCppIcon, FileCSharpIcon, FileCssIcon, FileHtmlIcon, FileVueIcon, FileSqlIcon, FileIniIcon, FileZipIcon, FileCodeIcon, FileImageIcon, FileAudioIcon, FileVideoIcon, FileArchiveIcon,
   ImageUnavailableIcon, CheckedIcon, FieldCaretIcon, SelectTriggerIcon, ScrollUpIcon,

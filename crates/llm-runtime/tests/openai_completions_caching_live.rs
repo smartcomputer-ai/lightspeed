@@ -130,6 +130,7 @@ fn intent_request(entries: Vec<ContextEntry>) -> LlmRequest {
             stream: Some(false),
             ..Default::default()
         })),
+        input_types: None,
     }
 }
 

@@ -444,6 +444,8 @@ impl<'a> CoreAgentProjector<'a> {
                 None => None,
             },
             earlier_events_omitted: params.earlier_events_omitted,
+            model_facts: run_model_facts(params.state, params.entries, params.run_id)
+                .and_then(run_model_facts_to_api),
         })
     }
 
@@ -2140,11 +2142,15 @@ fn context_compaction_to_api(state: &CoreAgentState) -> Option<api::ContextCompa
         ContextCompactionThresholdSource as Source,
     };
     let config = state.lifecycle.config.as_ref()?;
-    let policy = config.context.compaction.as_ref();
+    // The policy the planner applies, so the view shows what the session does.
+    let harness::EffectiveCompaction {
+        policy,
+        source: policy_source,
+    } = harness::effective_compaction_policy(state)?;
     let requested = match policy {
-        Some(CompactionPolicy::ProviderTriggered { .. }) => Mode::ProviderTriggered,
-        Some(CompactionPolicy::ProviderStandalone { .. }) => Mode::ProviderStandalone,
-        _ => Mode::Disabled,
+        CompactionPolicy::ProviderTriggered { .. } => Mode::ProviderTriggered,
+        CompactionPolicy::ProviderStandalone { .. } => Mode::ProviderStandalone,
+        CompactionPolicy::Disabled => Mode::Disabled,
     };
     let signed_window = state.context.entries.iter().any(|entry| entry.content.provider_kind.as_deref() == Some(harness::ANTHROPIC_MESSAGES_COMPACTION_PROVIDER_KIND)
         && matches!(entry.kind, ContextEntryKind::ProviderOpaque) && matches!(&entry.source, ContextEntrySource::Runtime { label } if label == harness::STANDALONE_COMPACTION_SOURCE));
@@ -2168,16 +2174,14 @@ fn context_compaction_to_api(state: &CoreAgentState) -> Option<api::ContextCompa
     };
     let input_limit_tokens = harness::compaction_input_limit_tokens(state);
     let override_threshold = match policy {
-        Some(
-            CompactionPolicy::ProviderTriggered {
-                compact_threshold_tokens,
-            }
-            | CompactionPolicy::ProviderStandalone {
-                compact_threshold_tokens,
-                ..
-            },
-        ) => *compact_threshold_tokens,
-        _ => None,
+        CompactionPolicy::ProviderTriggered {
+            compact_threshold_tokens,
+        }
+        | CompactionPolicy::ProviderStandalone {
+            compact_threshold_tokens,
+            ..
+        } => compact_threshold_tokens,
+        CompactionPolicy::Disabled => None,
     };
     let (compact_threshold_tokens, source) = if effective == Mode::Disabled {
         (None, Source::Disabled)
@@ -2190,8 +2194,14 @@ fn context_compaction_to_api(state: &CoreAgentState) -> Option<api::ContextCompa
     } else {
         (None, Source::ContextLengthError)
     };
+    let mode_source = match policy_source {
+        harness::CompactionModeSource::Session => api::ContextCompactionModeSource::Session,
+        harness::CompactionModeSource::Model => api::ContextCompactionModeSource::Model,
+        harness::CompactionModeSource::Engine => api::ContextCompactionModeSource::Engine,
+    };
     Some(api::ContextCompactionView {
         requested_mode: requested,
+        mode_source,
         effective_mode: effective,
         effective_strategy: strategy,
         compact_threshold_tokens,
@@ -2224,6 +2234,74 @@ fn context_compaction_status_to_api(
     match status {
         ContextCompactionStatus::Succeeded => api::ContextCompactionStatus::Succeeded,
         ContextCompactionStatus::Failed => api::ContextCompactionStatus::Failed,
+    }
+}
+
+/// The model facts a run recorded when it was accepted. A queued or active run
+/// holds them in state. A finished run keeps none there, so they come from its
+/// accepted event, which every page of a run's events keeps.
+fn run_model_facts<'a>(
+    state: &'a CoreAgentState,
+    entries: &'a [CoreAgentEntry],
+    run_id: RunId,
+) -> Option<&'a harness::RunModelFacts> {
+    if let Some(run) = state
+        .runs
+        .active
+        .as_ref()
+        .filter(|run| run.run_id == run_id)
+    {
+        return Some(&run.model_facts);
+    }
+    if let Some(run) = state.runs.queued.iter().find(|run| run.run_id == run_id) {
+        return Some(&run.model_facts);
+    }
+    accepted_run_facts(entries, run_id)
+}
+
+/// The model facts on a run's accepted event among `entries`.
+pub fn accepted_run_facts(
+    entries: &[CoreAgentEntry],
+    run_id: RunId,
+) -> Option<&harness::RunModelFacts> {
+    entries.iter().find_map(|entry| match &entry.event {
+        CoreAgentEvent::Run(harness::RunEvent::Accepted(accepted)) if accepted.run_id == run_id => {
+            Some(&accepted.model_facts)
+        }
+        _ => None,
+    })
+}
+
+/// `None` when the run recorded nothing, as every run from before model facts did.
+fn run_model_facts_to_api(facts: &harness::RunModelFacts) -> Option<api::RunModelFactsView> {
+    if facts.is_empty() {
+        return None;
+    }
+    Some(api::RunModelFactsView {
+        input_limit_tokens: facts.input_limit_tokens,
+        input_types: facts
+            .input_types
+            .as_ref()
+            .map(|types| types.iter().copied().map(model_input_type_to_api).collect()),
+        defaults: model_setting_defaults_to_api(&facts.model_defaults),
+    })
+}
+
+fn model_input_type_to_api(input_type: harness::ModelInputType) -> api::ModelInputType {
+    match input_type {
+        harness::ModelInputType::Text => api::ModelInputType::Text,
+        harness::ModelInputType::Image => api::ModelInputType::Image,
+        harness::ModelInputType::Pdf => api::ModelInputType::Pdf,
+    }
+}
+
+fn model_setting_defaults_to_api(
+    defaults: &harness::ModelSettingDefaults,
+) -> api::ModelSettingDefaultsView {
+    api::ModelSettingDefaultsView {
+        reasoning_effort: defaults.reasoning_effort.clone(),
+        max_output_tokens: defaults.max_output_tokens,
+        compaction: defaults.compaction.as_ref().map(compaction_policy_to_api),
     }
 }
 
@@ -3753,6 +3831,207 @@ mod tests {
         let view = context_compaction_to_api(&state).unwrap();
         assert_eq!(view.effective_mode, api::ContextCompactionMode::Disabled);
         assert_eq!(view.compact_threshold_tokens, None);
+    }
+
+    fn responses_config(compaction: Option<CompactionPolicy>) -> SessionConfig {
+        SessionConfig {
+            model: ModelSelection {
+                provider_id: "openai".into(),
+                api_kind: ProviderApiKind::OpenAiResponses,
+                model: "gpt-test".into(),
+            },
+            generation: Default::default(),
+            limits: Default::default(),
+            features: Default::default(),
+            context: harness::ContextConfig {
+                compaction,
+                input_limit_tokens: None,
+            },
+        }
+    }
+
+    fn triggered_default(threshold: u32) -> harness::ModelSettingDefaults {
+        harness::ModelSettingDefaults {
+            compaction: Some(CompactionPolicy::ProviderTriggered {
+                compact_threshold_tokens: Some(threshold),
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn compaction_view_reports_where_its_mode_came_from() {
+        use api::{ContextCompactionMode as Mode, ContextCompactionModeSource as ModeSource};
+        let mut state = CoreAgentState::new();
+        state.lifecycle.config = Some(responses_config(None));
+        let view = context_compaction_to_api(&state).unwrap();
+        assert_eq!(view.mode_source, ModeSource::Engine);
+        assert_eq!(
+            view.requested_mode,
+            Mode::ProviderStandalone,
+            "never disabled"
+        );
+
+        // Idle: the last generation's model default.
+        state.context.last_generation = Some(harness::ContextGenerationMetadata {
+            model: state.lifecycle.config.as_ref().unwrap().model.clone(),
+            input_limit_tokens: None,
+            input_types: None,
+            model_defaults: triggered_default(60_000),
+        });
+        let view = context_compaction_to_api(&state).unwrap();
+        assert_eq!(view.mode_source, ModeSource::Model);
+        assert_eq!(view.requested_mode, Mode::ProviderTriggered);
+        assert_eq!(view.compact_threshold_tokens, Some(60_000));
+        assert_eq!(
+            view.threshold_source,
+            api::ContextCompactionThresholdSource::Override
+        );
+
+        // A run in flight: its own recorded default.
+        let (mut active, _) = state_with_mcp_approval();
+        active.lifecycle.config = state.lifecycle.config.clone();
+        active.context.last_generation = state.context.last_generation.clone();
+        active
+            .runs
+            .active
+            .as_mut()
+            .unwrap()
+            .model_facts
+            .model_defaults = triggered_default(70_000);
+        let view = context_compaction_to_api(&active).unwrap();
+        assert_eq!(view.mode_source, ModeSource::Model);
+        assert_eq!(view.compact_threshold_tokens, Some(70_000));
+
+        // The session's own policy wins over both.
+        active.lifecycle.config.as_mut().unwrap().context.compaction =
+            Some(CompactionPolicy::Disabled);
+        let view = context_compaction_to_api(&active).unwrap();
+        assert_eq!(view.mode_source, ModeSource::Session);
+        assert_eq!(view.requested_mode, Mode::Disabled);
+    }
+
+    /// Sessions opened before an omitted policy stayed unset hold the standalone
+    /// policy written in for it. It is the session's.
+    #[test]
+    fn compaction_view_of_a_session_opened_before_model_defaults_reports_session() {
+        let mut state = CoreAgentState::new();
+        state.lifecycle.config = Some(responses_config(Some(
+            CompactionPolicy::ProviderStandalone {
+                compact_threshold_tokens: None,
+                target_tokens: None,
+            },
+        )));
+        let view = context_compaction_to_api(&state).unwrap();
+        assert_eq!(view.mode_source, api::ContextCompactionModeSource::Session);
+        assert_eq!(
+            view.requested_mode,
+            api::ContextCompactionMode::ProviderStandalone
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_view_reports_the_facts_recorded_at_acceptance() {
+        let blobs = InMemoryBlobStore::new();
+        let run_id = RunId::new(1);
+        let source = RunSource::Input { input: Vec::new() };
+        let accepted = |model_facts: harness::RunModelFacts| {
+            [CoreAgentEntry {
+                position: SessionPosition {
+                    seq: EventSeq::new(1),
+                },
+                observed_at_ms: 1,
+                joins: CoreAgentJoins::default(),
+                event: CoreAgentEvent::Run(harness::RunEvent::Accepted(
+                    harness::AcceptedRunEvent {
+                        run_id,
+                        submission_id: None,
+                        source: source.clone(),
+                        run_config: Default::default(),
+                        model_facts,
+                        config_revision: 0,
+                        notify_on_terminal: Vec::new(),
+                        requested_by: None,
+                    },
+                )),
+            }]
+        };
+        let project = |state: CoreAgentState, entries: Vec<CoreAgentEntry>| {
+            let blobs = &blobs;
+            let source = &source;
+            async move {
+                CoreAgentProjector::new(blobs)
+                    .project_run_with_metadata(ProjectRun {
+                        state: &state,
+                        entries: &entries,
+                        run_id,
+                        status: ApiRunStatus::Completed,
+                        output: None,
+                        source,
+                        started_at_ms: Some(1),
+                        finished_at_ms: Some(2),
+                        usage: None,
+                        failure: None,
+                        earlier_events_omitted: false,
+                    })
+                    .await
+                    .expect("project run")
+                    .model_facts
+            }
+        };
+        let recorded = harness::RunModelFacts {
+            input_limit_tokens: Some(100_000),
+            input_types: Some(
+                [harness::ModelInputType::Pdf, harness::ModelInputType::Text]
+                    .into_iter()
+                    .collect(),
+            ),
+            model_defaults: harness::ModelSettingDefaults {
+                reasoning_effort: Some("low".into()),
+                max_output_tokens: Some(4_096),
+                compaction: Some(CompactionPolicy::Disabled),
+            },
+        };
+        let expected = api::RunModelFactsView {
+            input_limit_tokens: Some(100_000),
+            input_types: Some(vec![api::ModelInputType::Text, api::ModelInputType::Pdf]),
+            defaults: api::ModelSettingDefaultsView {
+                reasoning_effort: Some("low".into()),
+                max_output_tokens: Some(4_096),
+                compaction: Some(api::CompactionPolicy::Disabled),
+            },
+        };
+
+        // Finished or pruned: the accepted event in the run's page.
+        assert_eq!(
+            project(CoreAgentState::new(), accepted(recorded.clone()).to_vec()).await,
+            Some(expected.clone())
+        );
+        // Active: state holds the facts, whatever the page shows.
+        let (mut active, _) = state_with_mcp_approval();
+        let run = active.runs.active.as_mut().unwrap();
+        run.interactions.clear();
+        run.model_facts = recorded;
+        assert_eq!(project(active, Vec::new()).await, Some(expected));
+
+        // Recorded before other facts were kept: only the limit.
+        let only_limit = harness::RunModelFacts {
+            input_limit_tokens: Some(200_000),
+            ..Default::default()
+        };
+        assert_eq!(
+            project(CoreAgentState::new(), accepted(only_limit).to_vec()).await,
+            Some(api::RunModelFactsView {
+                input_limit_tokens: Some(200_000),
+                ..Default::default()
+            })
+        );
+        // Nothing recorded.
+        assert_eq!(
+            project(CoreAgentState::new(), accepted(Default::default()).to_vec()).await,
+            None
+        );
+        assert_eq!(project(CoreAgentState::new(), Vec::new()).await, None);
     }
 
     fn tool_call_with_status(status: ToolItemStatus) -> ToolCallView {
@@ -5663,7 +5942,7 @@ mod tests {
             model: ModelSelection {
                 api_kind: ProviderApiKind::OpenAiResponses,
                 provider_id: "openai".to_owned(),
-                model: "gpt-5".to_owned(),
+                model: "gpt-6.2-sol".to_owned(),
             },
             generation: harness::GenerationConfig::default(),
             limits: harness::LimitsConfig::default(),
@@ -5679,7 +5958,7 @@ mod tests {
                 model: Some(ModelConfig {
                     provider_id: "openai".to_owned(),
                     api_kind: "openai:responses".to_owned(),
-                    model: "gpt-5".to_owned(),
+                    model: "gpt-6.2-sol".to_owned(),
                 }),
                 generation: None,
                 limits: None,
@@ -6181,7 +6460,7 @@ mod tests {
             input_consumed_by_turn_id: None,
             input_delivered: false,
             run_config: Default::default(),
-            input_limit_tokens: None,
+            model_facts: Default::default(),
             config_revision: 0,
             first_seq: EventSeq::new(1),
             accepted_at_ms: 1,

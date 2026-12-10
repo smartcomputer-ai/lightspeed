@@ -53,6 +53,8 @@ import {
 } from "@/lib/sessions/resource-features";
 import { cn } from "@/lib/utils";
 import { useActionPermissions } from "@/lib/permissions";
+import { useTemplateOwnership } from "@/lib/templates";
+import { TemplateOwnedNote } from "@/components/templates/template-owner";
 import { BotEnvironmentCard } from "./environment-card";
 import { BotAvatar } from "./face";
 import { botInputOf } from "./identity";
@@ -421,6 +423,9 @@ function SessionProfileSection({
 }) {
   const permissions = useActionPermissions(universeId);
   const manageProfile = permissions.can("manageProfile");
+  // A profile an installed template manages is read-only here as everywhere:
+  // it changes in the template, or is copied as a new profile to edit.
+  const owner = useTemplateOwnership(universeId).owner("profile", bot.profileId);
   const queryClient = useQueryClient();
   const profileUrl = `/api/ui/universes/${universeId}/profiles/${encodeURIComponent(bot.profileId)}`;
   const options = useSessionConfigEditorOptions(universeId, true);
@@ -477,7 +482,7 @@ function SessionProfileSection({
   });
   const merged = { ...(profile ?? {}), config: configDraft };
   const closed = bot.closedAtMs != null;
-  const readOnly = !manageProfile || closed;
+  const readOnly = !manageProfile || closed || owner !== undefined;
   const defaultEnvironment = defaultEnvironmentAttachment(configDraft);
   const capabilities = capabilitySummary(profileConfig);
   const environment = hasSessionFeature(profileConfig, "environments")
@@ -504,6 +509,19 @@ function SessionProfileSection({
           Profile <code>{bot.profileId}</code> could not be read: {profileError}
         </p>
       )}
+      {owner && (
+        <div className="grid gap-1.5">
+          <TemplateOwnedNote owner={owner} />
+          {permissions.can("createProfile") && (
+            <Link
+              className="text-xs underline underline-offset-2"
+              to={`/u/${encodeURIComponent(handle)}/profiles/${encodeURIComponent(bot.profileId)}?${new URLSearchParams({ new: "profile", from: bot.profileId })}`}
+            >
+              Copy as new profile
+            </Link>
+          )}
+        </div>
+      )}
       {profile && (
         <>
             <Field>
@@ -524,6 +542,9 @@ function SessionProfileSection({
               workspaces={options.workspaces}
               workspacesLoading={options.workspacesLoading}
               models={options.models}
+              apiKinds={options.apiKinds}
+              defaultModelLabel={options.defaultModelLabel}
+              defaultModel={options.defaultModel}
               profiles={options.profiles}
               environments={options.environments}
               mcpToolDiscovery={options.mcpToolDiscovery}
@@ -542,7 +563,7 @@ function SessionProfileSection({
             {defaultEnvironment?.environmentId && (
               <BotEnvironmentCard handle={handle} universeId={universeId} environmentId={defaultEnvironment.environmentId} />
             )}
-            {manageProfile && (
+            {manageProfile && !owner && (
               <SaveRow
                 dirty={configDirty || instructionsDirty || metadataDirty}
                 pending={save.isPending}

@@ -1,8 +1,7 @@
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
-import type { PlatformOperationResult } from "@lightspeed-ai/platform-shared";
-import { useOrganizations } from "@/lib/platform-api";
+import { useOrganizations, type OrganizationView } from "@/lib/platform-api";
 import { organizationAdminPath } from "@/lib/admin-access";
 import { AddIcon, UserIcon } from "@/icons";
 import { Button } from "@/components/ui/button";
@@ -14,8 +13,7 @@ import { CreateOrganizationDialog } from "@/components/admin/organization-dialog
 import { ResourceIdentityCell, ResourceLinkRow, ResourceTable } from "@/components/resource-table";
 import { cn } from "@/lib/utils";
 
-type Organization =
-  PlatformOperationResult<"platform/organizations/list">["organizations"][number];
+type Organization = OrganizationView;
 type Scope = "team" | "personal";
 
 /// Every organization on the deployment, for Platform Admins. Personal

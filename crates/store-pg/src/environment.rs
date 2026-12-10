@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use async_trait::async_trait;
-use credentials::{CredentialGrantId, CredentialProviderId, SecretValue};
+use credentials::{CredentialId, CredentialProviderId, SecretValue};
 use environment_protocol::{ids::ProviderTargetId, routes::DataRouteBase};
 use environments::{
     BeginCloseEnvironment, BindRegisteredEnvironment, CreateEnvironment, CreateExternalEnvironment,
@@ -72,9 +72,13 @@ const ENVIRONMENT_FROM: &str = r#"
 "#;
 
 const CREDENTIAL_COLUMNS: &str = r#"
-    environment_id, env_name, source_kind, grant_id, auth_provider_id,
+    environment_id, env_name, source_kind, credential_id, provider_id, source_vault_id,
     created_at_ms, updated_at_ms
 "#;
+
+const CREDENTIAL_FK: &str = "environment_credentials_credential_fk";
+const CREDENTIAL_PROVIDER_FK: &str = "environment_credentials_provider_fk";
+const CREDENTIAL_VAULT_FK: &str = "environment_credentials_vault_fk";
 
 #[async_trait]
 impl EnvironmentProviderStore for PgStore {
@@ -1432,14 +1436,15 @@ impl EnvironmentCredentialStore for PgStore {
     ) -> Result<EnvironmentCredentialRecord, EnvironmentRegistryError> {
         let record = request.into_record();
         record.validate()?;
-        let (kind, grant, provider) = credential_source_columns(&record.source);
+        let (kind, credential, provider) = credential_source_columns(&record.source);
         let query = format!(
             r#"
-            INSERT INTO environment_credentials (universe_id, environment_id, env_name, source_kind, grant_id, auth_provider_id, created_at_ms, updated_at_ms)
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$7)
+            INSERT INTO environment_credentials (universe_id, environment_id, env_name, source_kind, credential_id, provider_id, source_vault_id, created_at_ms, updated_at_ms)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8)
             ON CONFLICT (universe_id, environment_id, env_name) DO UPDATE SET
-                source_kind=EXCLUDED.source_kind, grant_id=EXCLUDED.grant_id,
-                auth_provider_id=EXCLUDED.auth_provider_id,
+                source_kind=EXCLUDED.source_kind, credential_id=EXCLUDED.credential_id,
+                provider_id=EXCLUDED.provider_id,
+                source_vault_id=EXCLUDED.source_vault_id,
                 updated_at_ms=EXCLUDED.updated_at_ms RETURNING {CREDENTIAL_COLUMNS}
         "#
         );
@@ -1448,12 +1453,13 @@ impl EnvironmentCredentialStore for PgStore {
             .bind(record.environment_id.as_str())
             .bind(&record.env_name)
             .bind(kind)
-            .bind(grant)
+            .bind(credential)
             .bind(provider)
+            .bind(record.source.vault_id())
             .bind(record.created_at_ms)
             .fetch_one(&self.pool)
             .await
-            .map_err(|error| sql_error("bind environment credential", error))?;
+            .map_err(|error| map_credential_binding_error(&record.source, error))?;
         credential_from_row(&row)
     }
 
@@ -1938,24 +1944,64 @@ fn power_state_from_str(value: &str) -> Result<PowerState, EnvironmentRegistryEr
         .ok_or_else(|| store_message(format!("unknown environment power state: {value}")))
 }
 
+/// The refusal a binding meets when its source does not hold: the credential
+/// or provider is not in the vault it names, or the vault is not one of the
+/// universe's.
+fn map_credential_binding_error(
+    source: &EnvironmentCredentialSource,
+    error: sqlx::Error,
+) -> EnvironmentRegistryError {
+    let vault_id = source.vault_id();
+    match (foreign_key_of(&error), source) {
+        (Some(CREDENTIAL_FK), EnvironmentCredentialSource::Credential { credential_id, .. }) => {
+            invalid_error(format!(
+                "credential {credential_id} does not exist in vault {vault_id}"
+            ))
+        }
+        (
+            Some(CREDENTIAL_PROVIDER_FK),
+            EnvironmentCredentialSource::ProviderKey { provider_id, .. },
+        ) => invalid_error(format!(
+            "credential provider {provider_id} does not exist in vault {vault_id}"
+        )),
+        (Some(CREDENTIAL_VAULT_FK), _) => invalid_error(format!(
+            "credential vault {vault_id} is not attached to this universe"
+        )),
+        _ => sql_error("bind environment credential", error),
+    }
+}
+
+fn foreign_key_of(error: &sqlx::Error) -> Option<&str> {
+    let database = error.as_database_error()?;
+    if database.code().as_deref() != Some("23503") {
+        return None;
+    }
+    database.constraint()
+}
+
 fn credential_from_row(
     row: &PgRow,
 ) -> Result<EnvironmentCredentialRecord, EnvironmentRegistryError> {
     let kind = column(row, "source_kind")?;
-    let grant = optional_string(row, "grant_id")?;
-    let provider = optional_string(row, "auth_provider_id")?;
+    let credential = optional_string(row, "credential_id")?;
+    let provider = optional_string(row, "provider_id")?;
+    let vault_id: Uuid = row
+        .try_get("source_vault_id")
+        .map_err(|e| sql_error("decode credential source vault", e))?;
     let source = match kind.as_str() {
-        "auth_grant" => EnvironmentCredentialSource::CredentialGrant {
-            grant_id: CredentialGrantId::try_new(
-                grant.ok_or_else(|| store_message("missing grant id"))?,
+        "credential" => EnvironmentCredentialSource::Credential {
+            credential_id: CredentialId::try_new(
+                credential.ok_or_else(|| store_message("missing credential id"))?,
             )
-            .map_err(|e| store_message(format!("decode grant id: {e}")))?,
+            .map_err(|e| store_message(format!("decode credential id: {e}")))?,
+            vault_id,
         },
-        "auth_provider_credential" => EnvironmentCredentialSource::CredentialProviderCredential {
+        "provider_key" => EnvironmentCredentialSource::ProviderKey {
             provider_id: CredentialProviderId::try_new(
                 provider.ok_or_else(|| store_message("missing credential provider id"))?,
             )
             .map_err(|e| store_message(format!("decode credential provider id: {e}")))?,
+            vault_id,
         },
         other => return Err(store_message(format!("unknown credential source: {other}"))),
     };
@@ -1970,17 +2016,17 @@ fn credential_from_row(
     Ok(record)
 }
 
-/// The source kind with its grant id and provider id columns; exactly one of
+/// The source kind with its credential id and provider id columns; exactly one of
 /// the two ids is set.
 fn credential_source_columns(
     source: &EnvironmentCredentialSource,
 ) -> (&'static str, Option<&str>, Option<&str>) {
     match source {
-        EnvironmentCredentialSource::CredentialGrant { grant_id } => {
-            ("auth_grant", Some(grant_id.as_str()), None)
+        EnvironmentCredentialSource::Credential { credential_id, .. } => {
+            ("credential", Some(credential_id.as_str()), None)
         }
-        EnvironmentCredentialSource::CredentialProviderCredential { provider_id } => {
-            ("auth_provider_credential", None, Some(provider_id.as_str()))
+        EnvironmentCredentialSource::ProviderKey { provider_id, .. } => {
+            ("provider_key", None, Some(provider_id.as_str()))
         }
     }
 }
@@ -2208,34 +2254,46 @@ mod tests {
 
     #[test]
     fn stored_credential_source_kinds_pass_the_check() {
-        let grant = EnvironmentCredentialSource::CredentialGrant {
-            grant_id: CredentialGrantId::new("authgrant_repo"),
+        let credential = EnvironmentCredentialSource::Credential {
+            credential_id: CredentialId::new("cred_repo"),
+            vault_id: Uuid::from_u128(1),
         };
-        let provider = EnvironmentCredentialSource::CredentialProviderCredential {
+        let provider = EnvironmentCredentialSource::ProviderKey {
             provider_id: CredentialProviderId::new("model:openai"),
+            vault_id: Uuid::from_u128(1),
         };
         assert_eq!(
-            credential_source_columns(&grant),
-            ("auth_grant", Some("authgrant_repo"), None)
+            credential_source_columns(&credential),
+            ("credential", Some("cred_repo"), None)
         );
         assert_eq!(
             credential_source_columns(&provider),
-            ("auth_provider_credential", None, Some("model:openai"))
+            ("provider_key", None, Some("model:openai"))
         );
 
-        // The check that names the allowed kinds is the line after its
-        // constraint name; a bare secret id is not among them.
-        let allowed = crate::ENVIRONMENT_SCHEMA_SQL
+        // The check that names the allowed kinds is the line after the
+        // migration that last adds it; a bare secret id is not among them.
+        let allowed = crate::CREDENTIAL_NAMES_SCHEMA_SQL
             .lines()
             .skip_while(|line| {
-                !line.contains("CONSTRAINT environment_credentials_source_kind_known")
+                !line.contains("ADD CONSTRAINT environment_credentials_source_kind_known")
             })
             .nth(1)
             .expect("source kind check");
-        for source in [&grant, &provider] {
+        for source in [&credential, &provider] {
             let (kind, _, _) = credential_source_columns(source);
             assert!(allowed.contains(&format!("'{kind}'")), "{kind}");
         }
         assert!(!allowed.contains("direct_secret"));
+    }
+
+    #[test]
+    fn credential_binding_constraints_are_the_migrated_ones() {
+        for constraint in [CREDENTIAL_FK, CREDENTIAL_PROVIDER_FK, CREDENTIAL_VAULT_FK] {
+            assert!(
+                crate::migrations::migrated_constraint_exists(constraint),
+                "{constraint}"
+            );
+        }
     }
 }

@@ -309,14 +309,20 @@ impl GatewayAgentApi {
         }
     }
 
-    /// Waits for the manual compaction this call asked for. A compaction that failed
-    /// left the context as it was, so it fails the call too.
-    pub(super) async fn wait_for_context_compaction_complete(
+    /// Waits until the session has taken the manual compaction this call asked for:
+    /// running, queued behind active work, or already over. Not until it finishes:
+    /// a provider call can outlast any proxy in front of the gateway, and session
+    /// events report the outcome. A refusal fails the call.
+    ///
+    /// With a compaction already pending or queued at `baseline`, the harness refuses
+    /// this one, so that state proves nothing and only the refusal can end the wait.
+    pub(super) async fn wait_for_context_compaction_accepted(
         &self,
         session_id: &SessionId,
-        baseline_revision: u64,
+        baseline: &harness::ContextState,
         correlation_token: &str,
     ) -> Result<(), AgentApiError> {
+        let baseline_busy = baseline.compaction.is_pending() || baseline.compaction.is_queued();
         let started = Instant::now();
         let mut changes = self.store.changes().subscribe(
             self.universe_id(),
@@ -326,7 +332,7 @@ impl GatewayAgentApi {
         loop {
             if started.elapsed() > self.operation_timeout {
                 return Err(AgentApiError::operation_pending(format!(
-                    "compaction has not finished yet and can still complete: {session_id}"
+                    "compaction has not been accepted yet and can still start: {session_id}"
                 )));
             }
             if let Some(status) = self.query_status_optional(session_id).await? {
@@ -334,35 +340,17 @@ impl GatewayAgentApi {
             }
             let loaded = self.load_session_state(session_id).await?;
             let compaction = &loaded.state.context.compaction;
-            if let Some(outcome) = compaction
+            let started_here =
+                !baseline_busy && (compaction.is_pending() || compaction.is_queued());
+            let finished_here = compaction
                 .last_manual_outcome
                 .as_ref()
-                .filter(|outcome| outcome.revision > baseline_revision)
-                .filter(|_| !compaction.is_pending() && !compaction.is_queued())
-            {
-                return match outcome.status {
-                    harness::ContextCompactionStatus::Succeeded => Ok(()),
-                    harness::ContextCompactionStatus::Failed => {
-                        Err(self.compaction_failed_error(outcome).await)
-                    }
-                };
+                .is_some_and(|outcome| outcome.revision > baseline.revision);
+            if started_here || finished_here {
+                return Ok(());
             }
             store_pg::changes::wait_for_change(&mut changes, self.poll_interval).await;
         }
-    }
-
-    async fn compaction_failed_error(
-        &self,
-        outcome: &harness::ManualCompactionOutcome,
-    ) -> AgentApiError {
-        let reason = match &outcome.failure_ref {
-            Some(failure_ref) => self.store.read_text(failure_ref).await.ok(),
-            None => None,
-        };
-        AgentApiError::rejected(reason.map_or_else(
-            || "context compaction failed; the context is unchanged".to_owned(),
-            |reason| format!("context compaction failed; the context is unchanged: {reason}"),
-        ))
     }
 
     pub(super) async fn wait_for_run_accepted(

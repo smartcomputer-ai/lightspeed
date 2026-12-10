@@ -94,9 +94,14 @@ pub fn request_context(
     let method_scope = api::method_access(method)
         .ok_or_else(unknown_method)?
         .scope();
+    // A vault method on a universe's own vault arrives with that universe as
+    // its target; one on a shared vault addresses the deployment, which the
+    // shared vault belongs to.
     let scope = match (method_scope, universe) {
-        (MethodScope::Connection | MethodScope::Deployment, None) => AccessScope::Deployment,
-        (MethodScope::Universe | MethodScope::Service, Some(universe_id)) => {
+        (MethodScope::Connection | MethodScope::Deployment | MethodScope::Vault, None) => {
+            AccessScope::Deployment
+        }
+        (MethodScope::Universe | MethodScope::Service | MethodScope::Vault, Some(universe_id)) => {
             AccessScope::Universe { universe_id }
         }
         (MethodScope::Connection | MethodScope::Deployment, Some(_)) => {
@@ -104,7 +109,7 @@ pub fn request_context(
                 "this operation has no universe target",
             ));
         }
-        (_, None) => {
+        (MethodScope::Universe | MethodScope::Service, None) => {
             return Err(AgentApiError::invalid_request(
                 "this operation requires a universe URL target",
             ));
@@ -203,6 +208,22 @@ mod tests {
                 assert!(request_context(make(), "session/read", None).is_err());
                 assert!(request_context(make(), "initialize", Some(Uuid::nil())).is_err());
                 assert!(request_context(make(), "deployment/api-keys/create", None).is_err());
+                // A vault method addresses the deployment for a shared
+                // vault, and the universe whose own vault it names.
+                assert_eq!(
+                    request_context(make(), api::METHOD_CREDENTIALS_LIST, None)
+                        .unwrap()
+                        .scope,
+                    AccessScope::Deployment
+                );
+                assert_eq!(
+                    request_context(make(), api::METHOD_CREDENTIALS_LIST, Some(Uuid::nil()))
+                        .unwrap()
+                        .scope,
+                    AccessScope::Universe {
+                        universe_id: Uuid::nil()
+                    }
+                );
             }
         }
     }

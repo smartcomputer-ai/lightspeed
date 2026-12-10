@@ -233,8 +233,8 @@ async fn tokens_actors_unshared_work_and_sharing() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "requires disposable Postgres and Temporal; no external OAuth provider; serialized"]
-async fn listeners_isolate_api_public_callbacks_and_environment_routes() -> anyhow::Result<()> {
+#[ignore = "requires disposable Postgres and Temporal; no model calls; serialized"]
+async fn listeners_isolate_api_public_webhooks_and_environment_routes() -> anyhow::Result<()> {
     let _lock = support::live::LIVE_TEST_LOCK.lock().await;
     let (_pool, universe) = disposable_pool().await?;
     let activities = support::live::fake_worker_activities().await?;
@@ -257,19 +257,7 @@ async fn listeners_isolate_api_public_callbacks_and_environment_routes() -> anyh
                 )?),
             }, runtime, public_url.clone(),
         ));
-        let token_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let token_url = format!("http://{}/token", token_listener.local_addr()?);
-        type TokenForm = std::collections::HashMap<String, String>;
-        type CapturedTokenForms = Arc<tokio::sync::Mutex<Vec<TokenForm>>>;
-        let token_forms: CapturedTokenForms = Arc::new(tokio::sync::Mutex::new(Vec::new()));
-        let token_router = axum::Router::new().route("/token", axum::routing::post(
-            |axum::extract::State(forms): axum::extract::State<CapturedTokenForms>,
-             axum::Form(form): axum::Form<TokenForm>| async move {
-                forms.lock().await.push(form);
-                axum::Json(json!({"access_token":"provider-test-access-token", "token_type":"Bearer", "expires_in":3600}))
-            }
-        )).with_state(token_forms.clone());
-        let mut servers = vec![tokio::spawn(async move { axum::serve(token_listener, token_router).await })];
+        let mut servers = Vec::new();
         for (listener, routes) in [
             (private_listener, GatewayRoutes::API),
             (public_listener, GatewayRoutes::PUBLIC),
@@ -298,17 +286,17 @@ async fn listeners_isolate_api_public_callbacks_and_environment_routes() -> anyh
             assert_eq!(http.post(format!("{private_url}/rpc")).body("{}")
                 .send().await?.status(), reqwest::StatusCode::NOT_FOUND);
             assert_eq!(http.get(format!("{private_url}/api/v1/connection")).send().await?.status(), reqwest::StatusCode::UNAUTHORIZED);
-            for base in [&private_url, &environment_url] {
+            // Sign-in happens outside the runtime: no listener serves an OAuth
+            // callback or client metadata, and only the public one takes
+            // bot webhooks.
+            for base in [&private_url, &public_url, &environment_url] {
                 for path in ["/ingress/credentials/callback", "/ingress/credentials/client-metadata.json"] {
                     assert_eq!(http.get(format!("{base}{path}")).send().await?.status(), reqwest::StatusCode::NOT_FOUND);
                 }
+            }
+            for base in [&private_url, &environment_url] {
                 assert_eq!(http.post(format!("{base}/ingress/webhooks/bots/{universe}/bot/trigger/token")).body("{}").send().await?.status(), reqwest::StatusCode::NOT_FOUND);
             }
-            let metadata = http.get(format!("{public_url}/ingress/credentials/client-metadata.json")).send().await?;
-            assert_eq!(metadata.status(), reqwest::StatusCode::OK);
-            let metadata: Value = metadata.json().await?;
-            assert_eq!(metadata["client_id"], format!("{public_url}/ingress/credentials/client-metadata.json"));
-            assert_eq!(metadata["redirect_uris"], json!([format!("{public_url}/ingress/credentials/callback")]));
             for old_path in ["/auth/callback", "/auth/client-metadata.json", "/credentials/callback", "/credentials/client-metadata.json"] {
                 assert_eq!(http.get(format!("{public_url}{old_path}")).send().await?.status(), reqwest::StatusCode::NOT_FOUND);
             }
@@ -317,51 +305,22 @@ async fn listeners_isolate_api_public_callbacks_and_environment_routes() -> anyh
                 assert_eq!(http.get(format!("{environment_url}{old_path}")).send().await?.status(), reqwest::StatusCode::NOT_FOUND);
             }
 
-            // Start through the authenticated private API. The browser callback
-            // has no token or universe header and resolves the stored flow by
-            // its one-time state. A denied login exercises that whole HTTP path
-            // without contacting an external OAuth provider.
+            // A token set obtained elsewhere is handed over through the
+            // authenticated private API and recorded as the calling actor's.
             let caller = Caller { secret: PLATFORM_TOKEN.into(), universe: Some(universe), actor: Some("alice".into()) };
-            let endpoint = private_url.clone();
-            let created = success(api_call(&endpoint, &caller, "credentials/clients/create", json!({
-                "providerKind":"customOAuth", "authorizationEndpoint":"https://example.com/authorize",
-                "tokenEndpoint":token_url, "remoteClientId":"browser-client", "tokenEndpointAuthMethod":"none"
+            let created = success(api_call(&private_url, &caller, "credentials/create", json!({
+                "vault":universe.to_string(), "secret":"provider-test-access-token", "expiresAtMs":4_102_444_800_000_i64,
+                "oauth":{"kind":"custom", "refreshToken":"provider-test-refresh-token",
+                    "tokenEndpoint":"https://example.com/token", "authorizationEndpoint":"https://example.com/authorize",
+                    "clientId":"browser-client"}
             })).await);
-            let started = success(api_call(&endpoint, &caller, "credentials/flows/start", json!({"clientId":created["client"]["clientId"]})).await);
-            let authorize_url = url::Url::parse(started["authorizeUrl"].as_str().expect("authorization URL"))?;
-            let state = authorize_url.query_pairs().find(|(key, _)| key == "state").expect("state").1.into_owned();
-            assert_eq!(authorize_url.query_pairs().find(|(key, _)| key == "redirect_uri").expect("redirect URI").1, format!("{public_url}/ingress/credentials/callback"));
-            let callback = format!("{public_url}/ingress/credentials/callback");
-            let response = http.get(&callback).query(&[("state", state.as_str()), ("error", "access_denied")]).send().await?;
-            assert_eq!(response.status(), reqwest::StatusCode::OK);
-            assert!(response.text().await?.contains("Authorization failed"));
-            let read = success(api_call(&endpoint, &caller, "credentials/flows/read", json!({"flowId":started["flowId"]})).await);
-            assert_eq!(read["flow"]["status"], "failed");
-            assert_eq!(http.get(&callback).query(&[("state", state.as_str()), ("error", "access_denied")]).send().await?.status(), reqwest::StatusCode::BAD_REQUEST);
-            assert!(token_forms.lock().await.is_empty(), "denial never exchanges a token");
-
-            let started = success(api_call(&endpoint, &caller, "credentials/flows/start", json!({"clientId":created["client"]["clientId"]})).await);
-            let authorize_url = url::Url::parse(started["authorizeUrl"].as_str().expect("authorization URL"))?;
-            let state = authorize_url.query_pairs().find(|(key, _)| key == "state").expect("state").1.into_owned();
-            let challenge = authorize_url.query_pairs().find(|(key, _)| key == "code_challenge").expect("PKCE challenge").1.into_owned();
-            let response = http.get(&callback).query(&[("state", state.as_str()), ("code", "browser-code")]).send().await?;
-            assert_eq!(response.status(), reqwest::StatusCode::OK);
-            let page = response.text().await?;
-            assert!(page.contains("Authorization complete"), "{page}");
-            assert!(!page.contains("provider-test-access-token"));
-            let read = success(api_call(&endpoint, &caller, "credentials/flows/read", json!({"flowId":started["flowId"]})).await);
-            assert_eq!(read["flow"]["status"], "completed");
-            let grant = success(api_call(&endpoint, &caller, "credentials/grants/read", json!({"grantId":read["flow"]["grantId"]})).await);
-            assert_eq!(grant["grant"]["hasAccessToken"], true);
-            assert_eq!(grant["grant"]["createdBy"], json!({"kind":"actor", "id":"alice"}));
-            assert_eq!(grant["grant"]["status"], "active");
-            assert_eq!(http.get(&callback).query(&[("state", state.as_str()), ("code", "browser-code")]).send().await?.status(), reqwest::StatusCode::BAD_REQUEST);
-            let forms = token_forms.lock().await;
-            assert_eq!(forms.len(), 1, "replay never exchanges the code again");
-            assert_eq!(forms[0]["grant_type"], "authorization_code");
-            assert_eq!(forms[0]["code"], "browser-code");
-            assert_eq!(forms[0]["redirect_uri"], format!("{public_url}/ingress/credentials/callback"));
-            assert_eq!(credentials::pkce_challenge_s256(&credentials::SecretValue::new(&forms[0]["code_verifier"])), challenge);
+            let credential = &created["credential"];
+            assert_eq!(credential["providerKind"], "customOAuth");
+            assert_eq!(credential["hasSecret"], true);
+            assert_eq!(credential["hasRefreshToken"], true);
+            assert_eq!(credential["createdBy"], json!({"kind":"actor", "id":"alice"}));
+            assert_eq!(credential["status"], "active");
+            assert!(!created.to_string().contains("provider-test"), "{created}");
             Ok::<_, anyhow::Error>(())
         }.await;
         for server in servers { server.abort(); }
@@ -469,7 +428,9 @@ async fn resource_http_profiles_binary_ownership_and_watch() -> anyhow::Result<(
                 resource_problem(http.put(&profile_url).bearer_auth(PLATFORM_TOKEN).json(&body).send().await?, StatusCode::BAD_REQUEST, InvalidRequest).await?;
             }
             resource_problem(http.get(&profile_url).bearer_auth(PLATFORM_TOKEN).query(&[("unknown","value")]).send().await?, StatusCode::BAD_REQUEST, InvalidRequest).await?;
-            resource_problem(http.get(&profile_url).bearer_auth(PLATFORM_TOKEN).body("{}").send().await?, StatusCode::BAD_REQUEST, InvalidRequest).await?;
+            // An empty `{}` is tolerated on bodiless verbs for older SDKs; any
+            // other body is refused.
+            resource_problem(http.get(&profile_url).bearer_auth(PLATFORM_TOKEN).body(r#"{"profileId":"other"}"#).send().await?, StatusCode::BAD_REQUEST, InvalidRequest).await?;
             resource_problem(http.put(&profile_url).bearer_auth(PLATFORM_TOKEN).header("content-type","application/json")
                 .body(r#"{"profile":{},"profile":{}}"#).send().await?, StatusCode::BAD_REQUEST, InvalidRequest).await?;
             resource_problem(http.get(format!("{universe_url}/sessions?limit=1&limit=2")).bearer_auth(PLATFORM_TOKEN)

@@ -134,8 +134,8 @@ live preview for that attempt. The generation can still finish and commit its
 response. `Chat Completions stream ended without reporting usage` means the
 provider returned a completion without usage data for Lightspeed to record.
 
-A disabled or unusable universe provider record blocks a
-deployment fallback key. Removing the record permits fallback again, so do
+A disabled or unusable universe provider record blocks a provider with the
+same ID in a shared vault. Removing the record lets the shared one apply, so do
 not confuse removal with disabling access. Follow
 [Models and credentials](../using-lightspeed/models-and-credentials.md).
 
@@ -148,7 +148,8 @@ with **Set value** on **Credentials**. See
 [Leave a value to the UI](configuration-as-code.md#leave-a-value-to-the-ui).
 
 If session creation reports `modelDefaultUnset`, select an explicit session
-or profile model, or configure **Models → Defaults → Agent runs**. A provider
+or profile model, or configure **Models → Defaults → Agent runs**. To give many
+universes the same default, use a [template](universe-templates.md). A provider
 key alone does not choose a model. Voice preparation and dictation need the
 separate **Speech-to-text** default.
 
@@ -179,10 +180,13 @@ server's private-network opt-in and the runtime's host/CIDR allowlist. An
 "outbound hostname resolved to a forbidden address" failure means neither the
 server's hostname nor an address it resolves to is covered by
 `LIGHTSPEED_MCP_PRIVATE_NETWORKS`; every resolved address must fall inside a
-listed range unless the hostname itself is listed. An OAuth sign-in uses the
-same list and checks each endpoint by its own host, so the same failure during
-sign-in usually means the authorization server is not listed even though the MCP
-server is. Provider-hosted execution requires the model
+listed range unless the hostname itself is listed. Token refresh uses the same
+list and checks the token endpoint by its own host, so the same failure on
+refresh usually means the authorization server is not listed even though the
+MCP server is. MCP sign-in runs in the Platform and checks each endpoint
+against `LIGHTSPEED_PLATFORM_OAUTH_PRIVATE_NETWORKS` instead; a sign-in that
+fails to reach a private server or authorization server needs them listed
+there. Provider-hosted execution requires the model
 provider to reach the MCP endpoint, which is a different network path from
 the runtime reaching it. [Tools and MCP](../using-lightspeed/tools-and-mcp.md)
 explains execution modes and discovery behavior.

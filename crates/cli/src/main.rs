@@ -19,6 +19,7 @@ mod session_resources;
 mod skills_cli;
 #[cfg(test)]
 mod test_http;
+mod vault_cli;
 mod vfs_cli;
 mod vfs_transfer;
 
@@ -81,9 +82,13 @@ enum Command {
     /// Manage registered MCP servers and their credentials.
     #[command(visible_alias = "mcps")]
     Mcp(mcp_cli::McpArgs),
-    /// Manage reusable external credentials, OAuth clients and GitHub Apps.
+    /// Manage reusable external credentials and GitHub Apps.
     #[command(name = "credential", visible_alias = "credentials")]
     Credentials(credentials_cli::CredentialArgs),
+    /// Manage shared vaults of credentials and model providers that
+    /// universes can be given.
+    #[command(visible_alias = "vaults")]
+    Vault(vault_cli::VaultArgs),
     /// Provision and manage independent universe environments.
     #[command(name = "environment", visible_aliases = ["environments", "env"])]
     Env(env_cli::EnvArgs),
@@ -117,6 +122,8 @@ async fn main() -> Result<()> {
         Command::Env(args) => args.offline(),
         Command::Config(args) => args.offline(),
         Command::Platform(args) => args.offline(),
+        Command::Mcp(args) => args.offline(),
+        Command::Credentials(args) => args.offline(),
         _ => false,
     };
     if offline {
@@ -125,6 +132,8 @@ async fn main() -> Result<()> {
             Command::Env(args) => env_cli::handle(args).await,
             Command::Config(args) => config::handle(args).await,
             Command::Platform(args) => platform_cli::handle(args).await,
+            Command::Mcp(args) => mcp_cli::handle(args).await,
+            Command::Credentials(args) => credentials_cli::handle(args).await,
             _ => unreachable!("only these commands have offline forms"),
         };
     }
@@ -186,6 +195,7 @@ async fn main() -> Result<()> {
         Command::Workspace(args) => vfs_cli::workspace(args).await,
         Command::Mcp(args) => mcp_cli::handle(args).await,
         Command::Credentials(args) => credentials_cli::handle(args).await,
+        Command::Vault(args) => vault_cli::handle(args).await,
         Command::Env(args) => env_cli::handle(args).await,
         Command::Profiles(args) => profile_cli::handle(args).await,
         Command::Session(args) => session_cli::handle(args).await,
@@ -208,6 +218,7 @@ mod tests {
             ("workspace", "workspaces"),
             ("mcp", "mcps"),
             ("credential", "credentials"),
+            ("vault", "vaults"),
             ("environment", "environments"),
             ("profile", "profiles"),
             ("session", "sessions"),
@@ -240,6 +251,9 @@ mod tests {
             vec!["platform", "service-user", "create"],
             vec!["platform", "api-key", "create"],
             vec!["universe", "access", "put"],
+            vec!["universe", "vaults", "read"],
+            vec!["universe", "vaults", "set"],
+            vec!["vault", "create"],
             vec!["api"],
         ] {
             let error =
@@ -317,7 +331,7 @@ mod tests {
             "--api-kind",
             "openai:responses",
             "--model",
-            "gpt-5.5",
+            "gpt-6.2-sol",
             "--effort",
             "medium",
             "--api-url",
@@ -777,7 +791,7 @@ mod tests {
     }
 
     #[test]
-    fn env_credentials_bind_parse_accepts_grant_source() {
+    fn env_credentials_bind_parse_accepts_credential_source() {
         let cli = Cli::try_parse_from([
             "lightspeed",
             "env",
@@ -788,8 +802,8 @@ mod tests {
             "local-host",
             "--env-name",
             "GITHUB_TOKEN",
-            "--grant",
-            "authgrant_repo",
+            "--credential",
+            "cred_repo",
         ])
         .expect("parse env credentials bind");
         assert!(matches!(cli.command, Command::Env(_)));
@@ -807,8 +821,8 @@ mod tests {
             "local-host",
             "--env-name",
             "GITHUB_TOKEN",
-            "--grant",
-            "authgrant_repo",
+            "--credential",
+            "cred_repo",
             "--provider-id",
             "openai",
         ])
@@ -892,57 +906,6 @@ mod tests {
     }
 
     #[test]
-    fn credential_client_add_parse_accepts_endpoints_and_secret_env() {
-        let cli = Cli::try_parse_from([
-            "lightspeed",
-            "credential",
-            "oauth-client",
-            "create",
-            "--api-url",
-            "http://127.0.0.1:18080/api/v1",
-            "--id",
-            "crm",
-            "--kind",
-            "mcp-oauth",
-            "--authorization-endpoint",
-            "https://as.example.com/authorize",
-            "--token-endpoint",
-            "https://as.example.com/token",
-            "--client-id",
-            "client-1",
-            "--client-secret-env",
-            "CRM_OAUTH_CLIENT_SECRET",
-            "--audience",
-            "https://crm.example.com/mcp",
-        ])
-        .expect("parse credential client add");
-        assert!(matches!(cli.command, Command::Credentials(_)));
-    }
-
-    #[test]
-    fn credential_client_add_rejects_multiple_secret_sources() {
-        let result = Cli::try_parse_from([
-            "lightspeed",
-            "credential",
-            "oauth-client",
-            "add",
-            "--api-url",
-            "http://127.0.0.1:18080/api/v1",
-            "--authorization-endpoint",
-            "https://as.example.com/authorize",
-            "--token-endpoint",
-            "https://as.example.com/token",
-            "--client-id",
-            "client-1",
-            "--client-secret",
-            "s1",
-            "--client-secret-env",
-            "S2",
-        ]);
-        assert!(result.is_err(), "secret sources are mutually exclusive");
-    }
-
-    #[test]
     fn mcp_server_put_parse_accepts_oauth_policy_metadata() {
         let cli = Cli::try_parse_from([
             "lightspeed",
@@ -1001,59 +964,281 @@ mod tests {
     }
 
     #[test]
-    fn credential_github_installation_grant_parse_accepts_app_and_id() {
-        let parsed = Cli::try_parse_from([
-            "lightspeed",
-            "credential",
-            "github",
-            "installation",
-            "grant",
-            "--api-url",
-            "http://127.0.0.1:18080/api/v1",
-            "--app",
-            "lightspeed-github",
-            "--installation-id",
-            "678",
-        ])
-        .expect("parse installation grant");
-        assert!(matches!(parsed.command, Command::Credentials(_)));
+    fn credential_github_installation_connect_parse_names_the_installation_optionally() {
+        for selector in [
+            &["--installation-id", "678"][..],
+            &["--account", "acme"][..],
+            &[][..],
+        ] {
+            let mut args = vec![
+                "lightspeed",
+                "credential",
+                "github",
+                "installation",
+                "connect",
+                "--api-url",
+                "http://127.0.0.1:18080/api/v1",
+                "--app",
+                "lightspeed-github",
+            ];
+            args.extend_from_slice(selector);
+            let parsed = Cli::try_parse_from(args).expect("parse installation connect");
+            assert!(matches!(parsed.command, Command::Credentials(_)));
+        }
+    }
+
+    // Sign-in moved to the Platform. The former commands still parse, with
+    // whatever they used to take, and fail with a pointer before resolving a
+    // connection: no connection exists in this test.
+    #[tokio::test(flavor = "current_thread")]
+    async fn sign_in_commands_point_to_the_platform_without_a_connection() {
+        let mcp = "Sign-in happens in the Platform: open the MCP server in the web app and choose Connect.";
+        let credential = "Sign-in happens in the Platform: open Credentials in the web app.";
+        for (args, message) in [
+            (vec!["mcp", "login", "crm"], mcp),
+            (
+                vec![
+                    "mcp",
+                    "login",
+                    "--api-url",
+                    "http://127.0.0.1:18080/api/v1",
+                    "crm",
+                    "--scope",
+                    "contacts.read",
+                    "--audience",
+                    "https://crm.example.com/mcp",
+                    "--json",
+                ],
+                mcp,
+            ),
+            (vec!["credential", "login", "mcp:crm"], credential),
+            (
+                vec![
+                    "credential",
+                    "login",
+                    "crm",
+                    "--scope",
+                    "contacts.read",
+                    "--audience",
+                    "https://crm.example.com/mcp",
+                    "--no-wait",
+                    "--retrievable",
+                    "--json",
+                ],
+                credential,
+            ),
+            (
+                vec!["credential", "--vault", "research-shared", "login", "crm"],
+                credential,
+            ),
+        ] {
+            let cli = Cli::try_parse_from(std::iter::once("lightspeed").chain(args.clone()))
+                .unwrap_or_else(|error| panic!("{args:?}: {error}"));
+            let result = match cli.command {
+                Command::Mcp(command) => {
+                    assert!(command.offline(), "{args:?}");
+                    mcp_cli::handle(command).await
+                }
+                Command::Credentials(command) => {
+                    assert!(command.offline(), "{args:?}");
+                    credentials_cli::handle(command).await
+                }
+                _ => panic!("{args:?} parsed as another command"),
+            };
+            assert_eq!(result.unwrap_err().to_string(), message, "{args:?}");
+        }
+
+        // Their help still renders, and the other commands keep their
+        // connection.
+        for path in [["mcp", "login"], ["credential", "login"]] {
+            let error =
+                Cli::try_parse_from(std::iter::once("lightspeed").chain(path).chain(["--help"]))
+                    .unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::DisplayHelp,
+                "{path:?}"
+            );
+        }
+        for args in [["mcp", "list"], ["credential", "list"]] {
+            let cli = Cli::try_parse_from(std::iter::once("lightspeed").chain(args)).unwrap();
+            let offline = match &cli.command {
+                Command::Mcp(command) => command.offline(),
+                Command::Credentials(command) => command.offline(),
+                _ => unreachable!(),
+            };
+            assert!(!offline, "{args:?}");
+        }
     }
 
     #[test]
-    fn credential_login_parse_accepts_mcp_server_client_ids() {
-        let cli = Cli::try_parse_from([
-            "lightspeed",
-            "credential",
-            "login",
-            "--api-url",
-            "http://127.0.0.1:18080/api/v1",
-            "mcp:crm",
-        ])
-        .expect("parse credential login mcp:");
-        assert!(matches!(cli.command, Command::Credentials(_)));
+    fn oauth_client_commands_are_gone() {
+        for path in [
+            vec!["credential", "oauth-client", "list"],
+            vec!["credential", "oauth-clients", "list"],
+            vec!["credential", "oauth-client", "create", "--help"],
+        ] {
+            let error =
+                Cli::try_parse_from(std::iter::once("lightspeed").chain(path.clone())).unwrap_err();
+            assert_ne!(
+                error.kind(),
+                clap::error::ErrorKind::DisplayHelp,
+                "{path:?}"
+            );
+        }
     }
 
     #[test]
-    fn credential_login_parse_accepts_client_and_overrides() {
-        let cli = Cli::try_parse_from([
-            "lightspeed",
-            "credential",
-            "login",
-            "--api-url",
-            "http://127.0.0.1:18080/api/v1",
-            "crm",
-            "--scope",
-            "contacts.read",
-            "--audience",
-            "https://crm.example.com/mcp",
-            "--no-wait",
-        ])
-        .expect("parse credential login");
-        assert!(matches!(cli.command, Command::Credentials(_)));
+    fn credential_and_model_provider_commands_address_a_vault_anywhere_in_their_tree() {
+        for args in [
+            vec!["credential", "--vault", "shared", "list"],
+            vec!["credential", "list", "--vault", "shared"],
+            vec![
+                "credential",
+                "github",
+                "app",
+                "create",
+                "--id",
+                "gh",
+                "--app-id",
+                "1",
+                "--private-key-env",
+                "KEY",
+                "--vault",
+                "shared",
+            ],
+            vec![
+                "credential",
+                "github",
+                "installation",
+                "connect",
+                "--app",
+                "gh",
+                "--installation-id",
+                "7",
+                "--vault",
+                "shared",
+            ],
+            vec![
+                "model",
+                "provider",
+                "put",
+                "openai",
+                "--vault",
+                "shared",
+                "--bindable",
+            ],
+            vec!["models", "providers", "list", "--vault", "shared"],
+            vec!["credential", "list", "--include-attached"],
+            vec!["models", "provider", "list", "--include-attached"],
+        ] {
+            let cli = Cli::try_parse_from(std::iter::once("lightspeed").chain(args.clone()))
+                .unwrap_or_else(|error| panic!("{args:?}: {error}"));
+            assert!(matches!(
+                cli.command,
+                Command::Credentials(_) | Command::Models(_)
+            ));
+        }
+        // A provider allows binding or refuses it, not both.
+        assert!(
+            Cli::try_parse_from([
+                "lightspeed",
+                "model",
+                "provider",
+                "put",
+                "openai",
+                "--bindable",
+                "--no-bindable",
+            ])
+            .is_err()
+        );
+        // MCP servers and environments belong to a universe; their
+        // references take a vault, the commands are not addressed at one.
+        for args in [
+            vec!["mcp", "list", "--vault", "shared"],
+            vec!["environment", "list", "--vault", "shared"],
+        ] {
+            assert!(
+                Cli::try_parse_from(std::iter::once("lightspeed").chain(args.clone())).is_err(),
+                "{args:?}"
+            );
+        }
     }
 
     #[test]
-    fn mcp_server_auth_set_parse_accepts_server_and_grant() {
+    fn references_name_the_vault_that_holds_their_credential() {
+        for args in [
+            vec![
+                "mcp",
+                "put",
+                "tracker",
+                "--label",
+                "tracker",
+                "--url",
+                "https://tracker.example.com/mcp",
+                "--credential",
+                "tracker-token",
+                "--credential-vault",
+                "shared",
+            ],
+            vec![
+                "mcp",
+                "credential",
+                "set",
+                "tracker",
+                "--credential",
+                "t",
+                "--credential-vault",
+                "shared",
+            ],
+            vec![
+                "env",
+                "credentials",
+                "bind",
+                "build-box",
+                "--env-name",
+                "TOKEN",
+                "--credential",
+                "t",
+                "--vault",
+                "shared",
+            ],
+            vec![
+                "env",
+                "credentials",
+                "bind",
+                "build-box",
+                "--env-name",
+                "OPENAI_API_KEY",
+                "--provider-id",
+                "model:openai",
+                "--vault",
+                "shared",
+            ],
+        ] {
+            Cli::try_parse_from(std::iter::once("lightspeed").chain(args.clone()))
+                .unwrap_or_else(|error| panic!("{args:?}: {error}"));
+        }
+        // A vault qualifies the credential it names.
+        assert!(
+            Cli::try_parse_from([
+                "lightspeed",
+                "mcp",
+                "put",
+                "tracker",
+                "--label",
+                "tracker",
+                "--url",
+                "https://tracker.example.com/mcp",
+                "--credential-vault",
+                "shared",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn mcp_server_auth_set_parse_accepts_server_and_credential() {
         let cli = Cli::try_parse_from([
             "lightspeed",
             "mcp",
@@ -1062,28 +1247,10 @@ mod tests {
             "--api-url",
             "http://127.0.0.1:18080/api/v1",
             "crm",
-            "--grant",
-            "authgrant_1",
+            "--credential",
+            "cred_1",
         ])
         .expect("parse MCP server auth set");
-        assert!(matches!(cli.command, Command::Mcp(_)));
-    }
-
-    #[test]
-    fn mcp_server_login_parse_accepts_server_and_oauth_overrides() {
-        let cli = Cli::try_parse_from([
-            "lightspeed",
-            "mcp",
-            "login",
-            "--api-url",
-            "http://127.0.0.1:18080/api/v1",
-            "crm",
-            "--scope",
-            "contacts.read",
-            "--audience",
-            "https://crm.example.com/mcp",
-        ])
-        .expect("parse MCP server login");
         assert!(matches!(cli.command, Command::Mcp(_)));
     }
 }

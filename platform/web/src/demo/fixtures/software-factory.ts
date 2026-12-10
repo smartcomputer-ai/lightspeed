@@ -6,7 +6,7 @@
 /// steers a CI failure into the running task, pr-reviewer reviews, and
 /// release-scribe drafts the changelog. Everything the universe pages show
 /// is seeded here, with timestamps hung off boot time.
-import type { Environment, GitHubApp, SecretGrant, SessionOrigin } from "@/api";
+import type { Environment, GitHubApp, SecretCredential, SessionOrigin } from "@/api";
 import type { BotEventOutcome, ModelConfig, SessionSummaryView } from "@lightspeed-ai/sdk";
 import { activeRun, appendExchange, appendScriptedRun, closeSession, hurryRun, newSession, refreshDemoCompactionView, startRun } from "../engine";
 import { basicSessionSummary, type DemoResponder, type DemoStore, type DemoToolCall, type DemoTurn, type SessionRecord, type UniverseState } from "../store";
@@ -98,12 +98,12 @@ const ENV = {
   taskB: "env-lin-1421-b",
   taskC: "env-lin-1421-c",
 } as const;
-const GRANT = {
-  github: "grant-github-app-acme-dev",
-  linear: "grant-linear-api",
-  linearWebhook: "grant-linear-webhook-secret",
-  anthropic: "grant-anthropic-api-key",
-  octopus: "grant-octopus-api-key",
+const CREDENTIAL = {
+  github: "credential-github-app-acme-dev",
+  linear: "credential-linear-api",
+  linearWebhook: "credential-linear-webhook-secret",
+  anthropic: "credential-anthropic-api-key",
+  octopus: "credential-octopus-api-key",
 } as const;
 const GITHUB_WEBHOOK_TOKEN = "9f4c2e7ab1d84c0f8e3a5b6d7c2f1e0a";
 const LINEAR_WEBHOOK_TOKEN = "3b8d1f6e0c2a4e7b9d5f8a1c3e6b0d4f";
@@ -198,7 +198,7 @@ function expectSeq(event: ScriptedEvent, seq: number): ScriptedEvent {
   return event;
 }
 
-const GPT_MINI: ModelConfig = { providerId: "openai", apiKind: "openai:responses", model: "gpt-5.4-mini" };
+const GPT_TERRA: ModelConfig = { providerId: "openai", apiKind: "openai:responses", model: "gpt-6.1-terra" };
 
 // ---------------------------------------------------------------------------
 // Tool calls the builders do not cover
@@ -460,7 +460,7 @@ const SCRIBE_CONFIG: Record<string, unknown> = {
 };
 
 const CI_CONFIG: Record<string, unknown> = {
-  model: GPT_MINI,
+  model: GPT_TERRA,
   generation: { reasoningEffort: "low", maxOutputTokens: 6_000 },
   limits: { maxTurns: 6 },
   features: {
@@ -1284,14 +1284,14 @@ function seedEnvironments(universe: UniverseState): void {
     {
       environmentId: ENV.ci,
       envName: "GITHUB_TOKEN",
-      source: { type: "authGrant", grantId: GRANT.github },
+      source: { type: "credential", credentialId: CREDENTIAL.github },
       createdAtMs: ago(29 * DAY_MS),
       updatedAtMs: ago(29 * DAY_MS),
     },
     {
       environmentId: ENV.taskC,
       envName: "GITHUB_TOKEN",
-      source: { type: "authGrant", grantId: GRANT.github },
+      source: { type: "credential", credentialId: CREDENTIAL.github },
       createdAtMs: p(2.1),
       updatedAtMs: p(2.1),
     },
@@ -1314,7 +1314,7 @@ function seedIntegrations(universe: UniverseState): void {
       approval: "never",
       deferLoading: false,
       authPolicy: { type: "requiredBearer" },
-      credential: { type: "authGrant", grantId: GRANT.github },
+      credential: { type: "credential", credentialId: CREDENTIAL.github },
       status: "active",
       revision: 4,
       createdAtMs: ago(58 * DAY_MS),
@@ -1329,7 +1329,7 @@ function seedIntegrations(universe: UniverseState): void {
       serverUrl: "https://mcp.linear.app/mcp",
       description: "Issues and comments for the intake bot. Needs a fresh OAuth connection since the workspace token was rotated on Monday.",
       allowedTools: ["list_issues", "get_issue", "create_issue", "create_comment", "update_issue"],
-      authPolicy: { type: "requiredOAuth", resource: "https://mcp.linear.app/mcp", scopes: ["read", "write"] },
+      authPolicy: { type: "requiredOAuth", resource: "https://mcp.linear.app/mcp", scopes_default: ["read", "write"] },
       status: "needsAuthConfig",
       revision: 2,
       createdAtMs: ago(31 * DAY_MS),
@@ -1348,7 +1348,7 @@ function seedIntegrations(universe: UniverseState): void {
       approval: "always",
       deferLoading: false,
       authPolicy: { type: "requiredBearer" },
-      credential: { type: "authGrant", grantId: GRANT.octopus },
+      credential: { type: "credential", credentialId: CREDENTIAL.octopus },
       status: "active",
       revision: 1,
       createdAtMs: ago(2 * DAY_MS),
@@ -1361,16 +1361,16 @@ function seedIntegrations(universe: UniverseState): void {
     providerKind: "gitHubApp",
     displayName: "acme-lightspeed-app",
     config: { type: "githubApp", appId: "1187342", apiBaseUrl: "https://api.github.com" },
-    hasCredential: true,
+    hasSecret: true,
     status: "active",
     createdAtMs: ago(58 * DAY_MS),
     updatedAtMs: ago(58 * DAY_MS),
   };
   universe.githubApps.push(githubApp);
 
-  const grants: SecretGrant[] = [
+  const credentials: SecretCredential[] = [
     {
-      grantId: GRANT.github,
+      credentialId: CREDENTIAL.github,
       providerId: "github",
       providerKind: "gitHubApp",
       displayName: "acme-lightspeed-app · acme-dev",
@@ -1381,7 +1381,7 @@ function seedIntegrations(universe: UniverseState): void {
       exposure: "retrievable",
       createdBy: { kind: "actor", id: "user-ada" },
       scopes: [],
-      hasAccessToken: true,
+      hasSecret: true,
       hasRefreshToken: false,
       expiresAtMs: NOW + 47 * MINUTE_MS,
       lastLeasedAtMs: ago(13 * MINUTE_MS),
@@ -1396,7 +1396,7 @@ function seedIntegrations(universe: UniverseState): void {
       updatedAtMs: ago(13 * MINUTE_MS),
     },
     {
-      grantId: GRANT.linear,
+      credentialId: CREDENTIAL.linear,
       providerId: "linear",
       providerKind: "staticToken",
       displayName: "Linear API key (acme workspace)",
@@ -1405,7 +1405,7 @@ function seedIntegrations(universe: UniverseState): void {
       exposure: "brokered",
       createdBy: { kind: "actor", id: "user-ada" },
       scopes: ["read", "write"],
-      hasAccessToken: true,
+      hasSecret: true,
       hasRefreshToken: false,
       lastLeasedAtMs: p(0.3),
       leaseCount: 212,
@@ -1414,7 +1414,7 @@ function seedIntegrations(universe: UniverseState): void {
       updatedAtMs: ago(4 * DAY_MS),
     },
     {
-      grantId: GRANT.linearWebhook,
+      credentialId: CREDENTIAL.linearWebhook,
       providerId: "linear-webhooks",
       providerKind: "staticToken",
       displayName: "Linear webhook signing secret",
@@ -1423,7 +1423,7 @@ function seedIntegrations(universe: UniverseState): void {
       exposure: "brokered",
       createdBy: { kind: "actor", id: "user-ada" },
       scopes: [],
-      hasAccessToken: true,
+      hasSecret: true,
       hasRefreshToken: false,
       lastLeasedAtMs: p(0),
       leaseCount: 96,
@@ -1432,7 +1432,7 @@ function seedIntegrations(universe: UniverseState): void {
       updatedAtMs: ago(31 * DAY_MS),
     },
     {
-      grantId: GRANT.octopus,
+      credentialId: CREDENTIAL.octopus,
       providerId: "octopus",
       providerKind: "staticToken",
       displayName: "Octopus Deploy API key (acme-web)",
@@ -1441,7 +1441,7 @@ function seedIntegrations(universe: UniverseState): void {
       exposure: "brokered",
       createdBy: { kind: "actor", id: "user-ada" },
       scopes: [],
-      hasAccessToken: true,
+      hasSecret: true,
       hasRefreshToken: false,
       lastLeasedAtMs: null,
       leaseCount: 0,
@@ -1450,7 +1450,7 @@ function seedIntegrations(universe: UniverseState): void {
       updatedAtMs: ago(2 * DAY_MS),
     },
     {
-      grantId: GRANT.anthropic,
+      credentialId: CREDENTIAL.anthropic,
       providerId: "model:anthropic",
       providerKind: "modelApiKey",
       displayName: "Anthropic API key",
@@ -1458,7 +1458,7 @@ function seedIntegrations(universe: UniverseState): void {
       status: "active",
       exposure: "brokered",
       createdBy: { kind: "actor", id: "user-ada" },
-      hasAccessToken: true,
+      hasSecret: true,
       hasRefreshToken: false,
       lastLeasedAtMs: ago(3 * HOUR_MS),
       leaseCount: 4_310,
@@ -1480,7 +1480,7 @@ function seedIntegrations(universe: UniverseState): void {
         ago(16 * DAY_MS),
       ),
     ],
-    grants,
+    credentials,
   };
 
   const fetchedAtMs = ago(12 * MINUTE_MS);
@@ -1496,8 +1496,8 @@ function seedIntegrations(universe: UniverseState): void {
         { maxInputTokens: 400_000, maxOutputTokens: 64_000, parallelToolUse: true, reasoningEfforts: efforts },
         fetchedAtMs,
       ),
-      modelOption(GPT, "GPT-5.4", { maxInputTokens: 272_000, maxOutputTokens: 128_000, parallelToolUse: true, reasoningEfforts: efforts }, fetchedAtMs),
-      modelOption(GPT_MINI, "GPT-5.4 mini", { maxInputTokens: 272_000, maxOutputTokens: 128_000, parallelToolUse: true, reasoningEfforts: ["none", "low", "medium", "high"] }, fetchedAtMs),
+      modelOption(GPT, "GPT-6.2 Sol", { maxInputTokens: 922_000, maxOutputTokens: 128_000, parallelToolUse: true, reasoningEfforts: ["low", "medium", "high", "xhigh", "max"] }, fetchedAtMs),
+      modelOption(GPT_TERRA, "GPT-6.1 Terra", { maxInputTokens: 922_000, maxOutputTokens: 128_000, parallelToolUse: true, reasoningEfforts: ["none", "low", "medium", "high", "xhigh", "max"] }, fetchedAtMs),
       modelOption(
         { providerId: "ollama-lab", apiKind: "openai:completions", model: "qwen3-coder:30b" },
         "Qwen3 Coder 30B (lab)",
@@ -2128,7 +2128,7 @@ function seedIntake(store: DemoStore, universe: UniverseState): void {
       universe,
       BOT.intake,
       "linear-webhook",
-      { token: LINEAR_WEBHOOK_TOKEN, verification: { scheme: "hmac-sha256", grantId: GRANT.linearWebhook, header: "linear-signature" } },
+      { token: LINEAR_WEBHOOK_TOKEN, verification: { scheme: "hmac-sha256", credentialId: CREDENTIAL.linearWebhook, header: "linear-signature" } },
       {
         filter: 'data.type == "Issue" && "ready-for-build" in data.data.labels[*].name',
         route: { policy: "perKey", key: "data.identifier" },
@@ -3433,7 +3433,7 @@ function seedPrReviewer(store: DemoStore, universe: UniverseState): void {
       universe,
       BOT.reviewer,
       "github-webhook",
-      { token: GITHUB_WEBHOOK_TOKEN, verification: { scheme: "hmac-sha256", grantId: GRANT.github, header: "x-hub-signature-256", prefix: "sha256=" }, preset: "github" },
+      { token: GITHUB_WEBHOOK_TOKEN, verification: { scheme: "hmac-sha256", credentialId: CREDENTIAL.github, header: "x-hub-signature-256", prefix: "sha256=" }, preset: "github" },
       {
         filter: 'data.action in ["opened", "synchronize"]',
         route: { policy: "perKey", key: "pull_request.number" },
@@ -3833,7 +3833,7 @@ function seedCiWatch(store: DemoStore, universe: UniverseState): void {
           url: "https://api.github.com/repos/acme/acme-web/actions/runs?status=completed&per_page=20",
           method: "GET",
           headers: { accept: "application/vnd.github+json" },
-          auth: { grantId: GRANT.github, header: "authorization", scheme: "Bearer" },
+          auth: { credentialId: CREDENTIAL.github, header: "authorization", scheme: "Bearer" },
         },
         intervalMs: 2 * MINUTE_MS,
         items: "$.workflow_runs[*]",

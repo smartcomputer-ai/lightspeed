@@ -17,6 +17,7 @@ import {
   type EnvironmentRegistrationKeyCreated,
   type EnvironmentTemplate,
   type SecretsInventory,
+  type UniverseVault,
 } from "@/api";
 import {
   AlertDialog,
@@ -72,7 +73,9 @@ import {
   environmentCredentialOptions,
   environmentCredentialSourceFromValue,
   environmentCredentialSourceLabel,
+  environmentCredentialSourceVault,
 } from "@/lib/environment-credentials";
+import { sharedSuffix, useUniverseVaults } from "@/lib/vaults";
 import {
   closeReasonLabel,
   describeIdlePolicy,
@@ -515,9 +518,14 @@ function EnvironmentCredentials({
       }),
   });
   const rows = (credentials.data ?? []).slice().sort((a, b) => a.envName.localeCompare(b.envName));
+  // Named only when the universe uses something from a shared vault.
+  const usesShared = Boolean(secrets?.shared?.credentials.length || secrets?.shared?.providers.length);
+  const vaults = useUniverseVaults(universeId, usesShared);
+  // A shared credential's value is set in its vault, not on this universe's
+  // Credentials page, so only the universe's own are noted here.
   const needingValue = referencedCredentialsNeedingValue(
-    rows.map((row) => row.source.type === "authGrant" ? row.source.grantId : null),
-    secrets?.grants ?? [],
+    rows.map((row) => row.source.type === "credential" && environmentCredentialSourceVault(row.source, secrets, undefined) === null ? row.source.credentialId : null),
+    secrets?.credentials ?? [],
   );
   const canAssign = environment.state !== "closed" && environment.state !== "closing";
 
@@ -535,6 +543,7 @@ function EnvironmentCredentials({
             universeId={universeId}
             environmentId={environment.environmentId}
             secrets={secrets}
+            vaults={vaults.data}
             disabled={!canAssign}
           />
         )}
@@ -544,7 +553,7 @@ function EnvironmentCredentials({
         <p className="mt-3 text-sm text-destructive">{credentials.error.message}</p>
       )}
       {unbind.error && <p className="mt-3 text-sm text-destructive">{unbind.error.message}</p>}
-      {secrets && environmentCredentialOptions(secrets).length === 0 && (
+      {secrets && environmentCredentialOptions(secrets, vaults.data).length === 0 && (
         <p className="mt-3 text-xs text-muted-foreground">
           Add an environment secret or a retrievable credential on the Credentials page, or a
           model provider API key on the Models page, first.
@@ -556,12 +565,13 @@ function EnvironmentCredentials({
           No secret environment variables assigned.
         </p>
       )}
-      <MissingCredentialValueNotes universeId={universeId} grants={needingValue} className="mt-3" />
+      <MissingCredentialValueNotes universeId={universeId} credentials={needingValue} className="mt-3" />
       {rows.length > 0 && (
         <div className="mt-3 divide-y rounded-lg border">
           {rows.map((credential) => {
             const available = environmentCredentialAvailable(credential.source, secrets);
             const noValue = environmentCredentialNeedingValue(credential.source, secrets) !== undefined;
+            const sharedFrom = environmentCredentialSourceVault(credential.source, secrets, vaults.data);
             return (
               <div
                 key={credential.envName}
@@ -573,6 +583,7 @@ function EnvironmentCredentials({
                 <span className="max-w-full truncate text-xs text-muted-foreground">
                   {environmentCredentialSourceLabel(credential.source, secrets)}
                   {noValue && NO_VALUE_SUFFIX}
+                  {sharedSuffix(sharedFrom)}
                 </span>
                 {!available && (
                   <Badge variant="outline" className="border-destructive/50 text-destructive">
@@ -627,11 +638,13 @@ function AssignCredentialDialog({
   universeId,
   environmentId,
   secrets,
+  vaults,
   disabled,
 }: {
   universeId: string;
   environmentId: string;
   secrets: SecretsInventory | undefined;
+  vaults: readonly UniverseVault[] | undefined;
   disabled: boolean;
 }) {
   const queryClient = useQueryClient();
@@ -639,7 +652,7 @@ function AssignCredentialDialog({
   const [envName, setEnvName] = useState("");
   const [sourceValue, setSourceValue] = useState("");
   const [error, setError] = useState<string | null>(null);
-  const sources = environmentCredentialOptions(secrets);
+  const sources = environmentCredentialOptions(secrets, vaults);
   const selectedSource = sourceValue || sources[0]?.value || "";
 
   const bind = useMutation({
@@ -743,7 +756,7 @@ function AssignCredentialDialog({
                 </SelectContent>
               </Select>
               <FieldDescription>
-                Environment secrets and access grants are resolved at runtime; provider API keys
+                Environment secrets and access credentials are resolved at runtime; provider API keys
                 use their stored value directly. Processes in this environment receive the plain
                 value.
               </FieldDescription>
@@ -1297,6 +1310,10 @@ function RegistrationSecret({
   );
 }
 
+/// A form dialog: a header, fields that scroll, and a footer with the
+/// form's error and buttons that stays in view, each across the full width.
+const FORM_DIALOG_CLASS = "max-h-[min(92dvh,860px)] grid-rows-[auto_minmax(0,1fr)_auto] gap-0 p-0";
+
 /// Mint a registration key. The secret is shown once.
 function CreateRegistrationKeyDialog({ universeId }: { universeId: string }) {
   const queryClient = useQueryClient();
@@ -1338,19 +1355,20 @@ function CreateRegistrationKeyDialog({ universeId }: { universeId: string }) {
         Registration key
       </Button>
       <Dialog open={open} onOpenChange={(next) => { if (!next) reset(); }}>
-        <DialogContent showCloseButton={!created} className="max-h-[90vh] overflow-y-auto">
+        <DialogContent showCloseButton={!created}
+          className={created ? "max-h-[90vh] overflow-y-auto" : FORM_DIALOG_CLASS}>
           {created ? (
             <RegistrationSecret created={created} onDone={reset} />
           ) : (
             <>
-              <DialogHeader>
+              <DialogHeader className="border-b p-6 pr-14">
                 <DialogTitle>Mint a registration key</DialogTitle>
                 <DialogDescription>
                   Machines, VMs, containers, or pods start <span className="font-mono">lightspeed-envd</span> with
                   this key and become environments of this universe. The key's name is their group.
                 </DialogDescription>
               </DialogHeader>
-              <div className="grid gap-4">
+              <div className="grid min-h-0 content-start gap-4 overflow-y-auto p-6">
                 <Field>
                   <FieldLabel>Identity</FieldLabel>
                   <Select value={identityMode} onValueChange={(next) => setIdentityMode(next as "persistent" | "ephemeral")}>
@@ -1378,6 +1396,8 @@ function CreateRegistrationKeyDialog({ universeId }: { universeId: string }) {
                   onChange={(value) => { setKeyId(value); create.reset(); }}
                   conflict={isKeyIdConflict(create.error, keyId)}
                 />
+              </div>
+              <div className="grid gap-2 border-t p-4">
                 {create.error && <p className="text-sm text-destructive">{create.error.message}</p>}
                 <DialogFooter>
                   <Button type="button" variant="outline" onClick={reset}>Cancel</Button>
@@ -1426,8 +1446,8 @@ function EditRegistrationKeyDialog({
   const formError = registrationKeyFormError(form);
   return (
     <Dialog open={registrationKey !== null} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-[90vh] overflow-y-auto">
-        <DialogHeader>
+      <DialogContent className={FORM_DIALOG_CLASS}>
+        <DialogHeader className="border-b p-6 pr-14">
           <DialogTitle>Edit “{registrationKey?.displayName}”</DialogTitle>
           <DialogDescription>
             {registrationKey?.identityMode === "ephemeral" ? "Ephemeral" : "Persistent"} key. The active limit
@@ -1436,8 +1456,12 @@ function EditRegistrationKeyDialog({
           </DialogDescription>
         </DialogHeader>
         {registrationKey && (
-          <div className="grid gap-4">
+          <div className="grid min-h-0 content-start gap-4 overflow-y-auto p-6">
             <RegistrationKeyFields form={form} identityMode={registrationKey.identityMode} onChange={setForm} />
+          </div>
+        )}
+        {registrationKey && (
+          <div className="grid gap-2 border-t p-4">
             {save.error && <p className="text-sm text-destructive">{save.error.message}</p>}
             <DialogFooter>
               <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>Cancel</Button>

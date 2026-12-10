@@ -113,12 +113,16 @@ For a service that implements an existing OpenAI-style API, configure an
 endpoint. Its provider record supplies the connection and credentials.
 The session selects the provider ID, API kind, and model name. On Platform,
 use a caller with `configureResource` in the universe and permission to call
-`credentials/providers/create`.
+`providers/create`.
 
-These parameters register a loopback service that needs no credential.
+These parameters register a loopback service that needs no credential in the
+universe's own vault, which `vault` names by the universe's UUID. On a direct
+runtime connection, a shared vault's handle in `vault` registers it for every
+universe attached to that vault instead.
 
 ```json
 {
+  "vault": "<universe UUID>",
   "providerId": "local-models",
   "displayName": "Local models",
   "config": {
@@ -158,7 +162,7 @@ appends the appropriate Responses or Chat Completions path. Hosted endpoint
 validation requires HTTPS except for loopback and rejects embedded credentials,
 queries, and fragments. Each extra header is a tagged value: `{"type":
 "literal", "value": "..."}` for a plain setting that reads return, or
-`{"type": "credential", "grantId": "..."}` for the token of a static-token
+`{"type": "credential", "credentialId": "..."}` for the token of a static-token
 credential, which the runtime resolves for each request and never returns.
 `api-key`, `x-api-key`, and `proxy-authorization` accept only the credential
 form. Extra headers cannot replace `Authorization` or the transport's own
@@ -166,11 +170,11 @@ headers. This is the `RequestHeader` type of the API, which the `headers` of
 an MCP server use as well.
 
 For an authenticated endpoint, use the API's `modelApiKey` configuration and
-credential field, or configure it through the Platform. Keep the secret out
-of endpoint URLs and profile documents. A custom provider needs its stored
-connection; it does not borrow a built-in deployment key when that record is
-missing. See [Models and credentials](../using-lightspeed/models-and-credentials.md)
-for the UI flow and fallback behavior.
+`secret` field, or configure it through the Platform. Keep the secret out
+of endpoint URLs and profile documents. A custom provider needs a stored
+connection in the universe or one of its shared vaults. See
+[Models and credentials](../using-lightspeed/models-and-credentials.md)
+for the UI flow and lookup order.
 
 Lightspeed requests `stream: true` for generation. An endpoint can also
 return one JSON response, which works without a live preview. A Chat

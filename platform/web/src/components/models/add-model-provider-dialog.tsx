@@ -21,10 +21,11 @@ import {
   ProviderModelList,
 } from "./model-api-key";
 import type { ConnectedModelProvider } from "./use-model-providers";
+import type { CredentialStore } from "@/lib/credential-store";
 
 /// Two-step dialog: pick a model provider from the catalog, then configure it.
 export function AddModelProviderDialog({
-  universeId,
+  store,
   open,
   connected,
   initialKind = null,
@@ -32,8 +33,10 @@ export function AddModelProviderDialog({
   onAdded,
   onChooseDefault,
 }: {
-  universeId: string;
+  store: CredentialStore;
   open: boolean;
+  /// The store's own providers; one from a shared vault is not replaced by
+  /// adding, only passed over.
   connected: ConnectedModelProvider[];
   /// Pre-select a catalog entry (deep links such as `?add=openAiApiKey`).
   initialKind?: ModelProviderKind | null;
@@ -87,8 +90,9 @@ export function AddModelProviderDialog({
           </DialogTitle>
           {!definition && (
             <DialogDescription>
-              Connect a model provider to this universe. Keys are encrypted
-              by Lightspeed and never returned.
+              {store.kind === "vault"
+                ? "Add a model provider to this vault. Keys are encrypted by Lightspeed and never returned."
+                : "Connect a model provider to this universe. Keys are encrypted by Lightspeed and never returned."}
             </DialogDescription>
           )}
         </DialogHeader>
@@ -135,10 +139,12 @@ export function AddModelProviderDialog({
               </span>{" "}
               pick it up on their next model call.
             </p>
-            <ProviderModelList
-              universeId={universeId}
-              providerId={done.providerId}
-            />
+            {store.kind === "universe" && (
+              <ProviderModelList
+                universeId={store.universeId}
+                providerId={done.providerId}
+              />
+            )}
             <DialogFooter>
               {onChooseDefault && <Button variant="outline" onClick={() => { close(); onChooseDefault(); }}>Choose default model</Button>}
               <Button onClick={close}>Done</Button>
@@ -150,7 +156,7 @@ export function AddModelProviderDialog({
           !done &&
           (selected === "openAiApiKey" || selected === "anthropicApiKey") && (
             <ModelApiKeyForm
-              universeId={universeId}
+              store={store}
               provider={selected === "openAiApiKey" ? "openai" : "anthropic"}
               replace={alreadyConnected(selected)}
               onSaved={(provider) => {
@@ -162,7 +168,7 @@ export function AddModelProviderDialog({
           )}
         {definition && !done && selected === "openAiCompatible" && (
           <OpenAiCompatibleForm
-            universeId={universeId}
+            store={store}
             onSaved={(provider) => {
               onAdded();
               setDone(provider);

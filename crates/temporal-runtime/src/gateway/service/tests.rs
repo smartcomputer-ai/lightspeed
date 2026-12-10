@@ -117,6 +117,10 @@ fn admission_failure_mapping_uses_gateway_error_kinds() {
         (Kind::ActiveWork, AgentApiErrorKind::Rejected),
         (Kind::SessionLifecycle, AgentApiErrorKind::Rejected),
         (Kind::Refused, AgentApiErrorKind::Rejected),
+        (
+            Kind::InputTypeUnsupported,
+            AgentApiErrorKind::InputTypeUnsupported,
+        ),
     ] {
         let error = with_rejection(harness::CommandRejection::new(kind, "the reason")).api_error();
         assert_eq!(error.kind, expected);
@@ -567,17 +571,17 @@ fn mcp_attachment_subsets_constrain_every_execution_and_exposure_mode() {
     }
 }
 
-fn test_credential_grant_record(
-    grant_id: &str,
+fn test_credential_record(
+    credential_id: &str,
     provider_kind: credentials::CredentialProviderKind,
-    status: credentials::CredentialGrantStatus,
+    status: credentials::CredentialStatus,
     audience: Option<&str>,
-) -> credentials::CredentialGrantRecord {
-    credentials::CreateCredentialGrantRecord {
-        grant_id: credentials::CredentialGrantId::new(grant_id),
+) -> credentials::CredentialRecord {
+    credentials::CreateCredentialRecord {
+        credential_id: credentials::CredentialId::new(credential_id),
         provider_id: "static".to_owned(),
         provider_kind,
-        exposure: credentials::CredentialGrantExposure::Brokered,
+        exposure: credentials::CredentialExposure::Brokered,
         created_by: Attribution::Local,
         display_name: None,
         subject_hint: None,
@@ -595,25 +599,26 @@ fn test_credential_grant_record(
 }
 
 #[test]
-fn grant_leases_require_creation_time_retrievable_exposure() {
-    let brokered = test_credential_grant_record(
-        "authgrant_brokered",
+fn credential_leases_require_creation_time_retrievable_exposure() {
+    let brokered = test_credential_record(
+        "cred_brokered",
         credentials::CredentialProviderKind::StaticToken,
-        credentials::CredentialGrantStatus::Active,
+        credentials::CredentialStatus::Active,
         None,
     );
     let mut retrievable = brokered.clone();
-    retrievable.exposure = credentials::CredentialGrantExposure::Retrievable;
+    retrievable.exposure = credentials::CredentialExposure::Retrievable;
 
-    let error = require_retrievable_grant(&brokered).expect_err("brokered grant must reject");
+    let error =
+        require_retrievable_credential(&brokered).expect_err("brokered credential must reject");
     assert_eq!(error.kind, AgentApiErrorKind::Rejected);
-    require_retrievable_grant(&retrievable).expect("retrievable grant accepted");
+    require_retrievable_credential(&retrievable).expect("retrievable credential accepted");
 }
 
 #[test]
 fn a_lease_of_a_credential_without_a_value_is_rejected_with_why() {
     let error = map_credential_broker_error(credentials::CredentialBrokerError::ValueNotSet {
-        grant_id: credentials::CredentialGrantId::new("tracker-token"),
+        credential_id: credentials::CredentialId::new("tracker-token"),
     });
     assert_eq!(error.kind, AgentApiErrorKind::Rejected);
     assert_eq!(
@@ -647,28 +652,30 @@ fn mcp_server_put_enforces_required_and_optional_binding_states() {
         .expect("optional-auth server may be active and unbound");
 }
 
-/// The draft of a declaration of `grant_id`, as an import would validate it.
+/// The draft of a declaration of `credential_id`, as a create would validate it.
 async fn token_declaration(
-    grant_id: &str,
-    exposure: api::CredentialGrantExposure,
+    credential_id: &str,
+    exposure: api::CredentialExposure,
     provider_id: Option<&str>,
-) -> credentials_api::CredentialGrantImportDraft {
-    let params = api::CredentialGrantImportParams {
-        grant_id: Some(grant_id.to_owned()),
+) -> credentials_api::CredentialDraft {
+    let params = api::CredentialCreateParams {
+        vault: "6f9619ff-8b86-4011-b42d-00cf4fc964ff".to_owned(),
+        credential_id: Some(credential_id.to_owned()),
         provider_id: provider_id.map(str::to_owned),
         exposure,
-        token: "new-token".to_owned(),
+        secret: "new-token".to_owned(),
         display_name: Some("Tracker".to_owned()),
         subject_hint: None,
         scopes: vec!["read".to_owned()],
         audience: Some("https://tracker.example.com".to_owned()),
         expires_at_ms: Some(5_000),
         metadata: Some(serde_json::json!({"owner": "ops"})),
+        oauth: None,
     };
     // The draft records who is declaring, so it needs a caller.
     crate::gateway::request_context::with_request_context(
         crate::gateway::request_context::RequestContext::local(api::AccessScope::Deployment),
-        async move { credentials_api::credential_grant_import_draft(params, 4_000) },
+        async move { credentials_api::credential_create_draft(params, 4_000) },
     )
     .await
     .expect("valid declaration")
@@ -676,10 +683,10 @@ async fn token_declaration(
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_token_declaration_writes_settings_over_active_token_credentials_only() {
-    let token = test_credential_grant_record(
-        "authgrant_upstream",
+    let token = test_credential_record(
+        "cred_upstream",
         credentials::CredentialProviderKind::StaticToken,
-        credentials::CredentialGrantStatus::Active,
+        credentials::CredentialStatus::Active,
         Some("https://tracker.example.com"),
     );
     let expected = token
@@ -687,8 +694,8 @@ async fn a_token_declaration_writes_settings_over_active_token_credentials_only(
         .clone()
         .expect("token has a value");
     let draft = token_declaration(
-        "authgrant_upstream",
-        api::CredentialGrantExposure::Brokered,
+        "cred_upstream",
+        api::CredentialExposure::Brokered,
         Some(&token.provider_id),
     )
     .await;
@@ -712,11 +719,12 @@ async fn a_token_declaration_writes_settings_over_active_token_credentials_only(
     assert!(
         format!(
             "{:?}",
-            api::CredentialGrantPutParams {
-                grant_id: "authgrant_upstream".to_owned(),
+            api::CredentialPutParams {
+                vault: "6f9619ff-8b86-4011-b42d-00cf4fc964ff".to_owned(),
+                credential_id: "cred_upstream".to_owned(),
                 provider_id: None,
-                exposure: api::CredentialGrantExposure::Brokered,
-                token: Some("never-logged".to_owned()),
+                exposure: api::CredentialExposure::Brokered,
+                secret: Some("never-logged".to_owned()),
                 display_name: None,
                 subject_hint: None,
                 scopes: Vec::new(),
@@ -733,25 +741,25 @@ async fn a_token_declaration_writes_settings_over_active_token_credentials_only(
     for (kind, status) in [
         (
             credentials::CredentialProviderKind::McpOAuth,
-            credentials::CredentialGrantStatus::Active,
+            credentials::CredentialStatus::Active,
         ),
         (
             credentials::CredentialProviderKind::GitHubApp,
-            credentials::CredentialGrantStatus::Active,
+            credentials::CredentialStatus::Active,
         ),
         (
             credentials::CredentialProviderKind::StaticToken,
-            credentials::CredentialGrantStatus::Revoked,
+            credentials::CredentialStatus::Revoked,
         ),
     ] {
-        let grant = test_credential_grant_record("authgrant_other", kind, status, None);
+        let credential = test_credential_record("cred_other", kind, status, None);
         let draft = token_declaration(
-            "authgrant_other",
-            api::CredentialGrantExposure::Brokered,
-            Some(&grant.provider_id),
+            "cred_other",
+            api::CredentialExposure::Brokered,
+            Some(&credential.provider_id),
         )
         .await;
-        let error = credentials_api::token_credential_update(&grant, &draft, 4_000)
+        let error = credentials_api::token_credential_update(&credential, &draft, 4_000)
             .expect_err("refused declaration");
         assert_eq!(
             error.kind,
@@ -761,14 +769,14 @@ async fn a_token_declaration_writes_settings_over_active_token_credentials_only(
     }
     for draft in [
         token_declaration(
-            "authgrant_upstream",
-            api::CredentialGrantExposure::Retrievable,
+            "cred_upstream",
+            api::CredentialExposure::Retrievable,
             Some(&token.provider_id),
         )
         .await,
         token_declaration(
-            "authgrant_upstream",
-            api::CredentialGrantExposure::Brokered,
+            "cred_upstream",
+            api::CredentialExposure::Brokered,
             Some("another-provider"),
         )
         .await,
@@ -779,12 +787,13 @@ async fn a_token_declaration_writes_settings_over_active_token_credentials_only(
     }
 }
 
-fn tracker_put(token: Option<&str>, display_name: &str, dry_run: bool) -> CredentialGrantPutParams {
-    CredentialGrantPutParams {
-        grant_id: "tracker-token".to_owned(),
+fn tracker_put(token: Option<&str>, display_name: &str, dry_run: bool) -> CredentialPutParams {
+    CredentialPutParams {
+        vault: "6f9619ff-8b86-4011-b42d-00cf4fc964ff".to_owned(),
+        credential_id: "tracker-token".to_owned(),
         provider_id: None,
-        exposure: api::CredentialGrantExposure::Brokered,
-        token: token.map(str::to_owned),
+        exposure: api::CredentialExposure::Brokered,
+        secret: token.map(str::to_owned),
         display_name: Some(display_name.to_owned()),
         subject_hint: None,
         scopes: Vec::new(),
@@ -795,187 +804,292 @@ fn tracker_put(token: Option<&str>, display_name: &str, dry_run: bool) -> Creden
     }
 }
 
-/// `credentials/grants/put` as the gateway runs it, over the given stores.
+/// `credentials/put` as the gateway runs it, over the given stores.
 async fn declare_tracker(
-    grants: &dyn credentials::CredentialGrantStore,
+    credentials: &dyn credentials::CredentialStore,
     secrets: &dyn credentials::SecretStore,
-    params: CredentialGrantPutParams,
+    params: CredentialPutParams,
     now_ms: i64,
-) -> Result<CredentialGrantPutResponse, AgentApiError> {
+) -> Result<CredentialPutResponse, AgentApiError> {
+    declare_tracker_in(credentials, secrets, params, now_ms, false).await
+}
+
+/// [`declare_tracker`] in a universe's own vault or a shared one.
+async fn declare_tracker_in(
+    credentials: &dyn credentials::CredentialStore,
+    secrets: &dyn credentials::SecretStore,
+    params: CredentialPutParams,
+    now_ms: i64,
+    shared_vault: bool,
+) -> Result<CredentialPutResponse, AgentApiError> {
     let dry_run = params.dry_run;
     // The draft records who is declaring, so it needs a caller.
     let draft = crate::gateway::request_context::with_request_context(
         crate::gateway::request_context::RequestContext::local(api::AccessScope::Deployment),
-        async move { credentials_api::credential_grant_put_draft(params, now_ms) },
+        async move { credentials_api::credential_put_draft(params, now_ms) },
     )
     .await?;
-    credentials_api::declare_token_credential(grants, secrets, draft, dry_run, now_ms).await
+    credentials_api::declare_token_credential(
+        credentials,
+        secrets,
+        draft,
+        dry_run,
+        now_ms,
+        uuid::Uuid::from_u128(1),
+        shared_vault,
+    )
+    .await
 }
 
 async fn stored_value(
-    grants: &dyn credentials::CredentialGrantStore,
+    credentials: &dyn credentials::CredentialStore,
     secrets: &dyn credentials::SecretStore,
 ) -> Option<String> {
-    let grant = grants
-        .read_grant(&credentials::CredentialGrantId::new("tracker-token"))
+    let credential = credentials
+        .read_credential(&credentials::CredentialId::new("tracker-token"))
         .await
         .expect("the credential exists");
-    let secret_id = grant.access_token_secret?;
+    let secret_id = credential.access_token_secret?;
     let (_, value) = secrets.read_secret(&secret_id).await.expect("value");
     Some(value.expose().to_owned())
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_token_credential_is_declared_without_its_value_and_gets_one_later() {
-    let grants = credentials::InMemoryCredentialGrantStore::new();
+    let credentials = credentials::InMemoryCredentialStore::new();
     let secrets = credentials::InMemorySecretStore::new();
     let missing = || async {
         matches!(
-            grants
-                .read_grant(&credentials::CredentialGrantId::new("tracker-token"))
+            credentials
+                .read_credential(&credentials::CredentialId::new("tracker-token"))
                 .await,
-            Err(credentials::CredentialRegistryError::GrantNotFound { .. })
+            Err(credentials::CredentialRegistryError::CredentialNotFound { .. })
         )
     };
 
     // Missing, no token: a dry run says it would be created without a value
     // and writes nothing.
-    let preview = declare_tracker(&grants, &secrets, tracker_put(None, "Tracker", true), 4_000)
-        .await
-        .expect("dry run");
-    assert!(preview.created && !preview.token_replaced);
-    assert!(!preview.grant.has_access_token);
-    assert_eq!(preview.grant.status, api::CredentialGrantStatus::Active);
+    let preview = declare_tracker(
+        &credentials,
+        &secrets,
+        tracker_put(None, "Tracker", true),
+        4_000,
+    )
+    .await
+    .expect("dry run");
+    assert!(preview.created && !preview.secret_replaced);
+    assert!(!preview.credential.has_secret);
+    assert_eq!(preview.credential.status, api::CredentialStatus::Active);
     assert!(missing().await);
 
     // Created without a value, and still active.
     let created = declare_tracker(
-        &grants,
+        &credentials,
         &secrets,
         tracker_put(None, "Tracker", false),
         4_000,
     )
     .await
     .expect("create without a value");
-    assert!(created.created && !created.token_replaced);
-    assert!(!created.grant.has_access_token);
-    assert_eq!(created.grant.status, api::CredentialGrantStatus::Active);
-    assert_eq!(stored_value(&grants, &secrets).await, None);
+    assert!(created.created && !created.secret_replaced);
+    assert!(!created.credential.has_secret);
+    assert_eq!(created.credential.status, api::CredentialStatus::Active);
+    assert_eq!(stored_value(&credentials, &secrets).await, None);
 
     // Exists without a value, no token, same settings: unchanged.
     let same = declare_tracker(
-        &grants,
+        &credentials,
         &secrets,
         tracker_put(None, "Tracker", false),
         5_000,
     )
     .await
     .expect("declare again");
-    assert!(!same.created && !same.token_replaced);
-    assert_eq!(same.grant.updated_at_ms, created.grant.updated_at_ms);
+    assert!(!same.created && !same.secret_replaced);
+    assert_eq!(
+        same.credential.updated_at_ms,
+        created.credential.updated_at_ms
+    );
 
     // Exists without a value, no token, other settings: they change and it
     // still has no value; a dry run only reports it.
-    let preview = declare_tracker(&grants, &secrets, tracker_put(None, "Issues", true), 5_000)
-        .await
-        .expect("dry run");
-    assert_eq!(preview.grant.display_name.as_deref(), Some("Issues"));
-    assert!(!preview.token_replaced && !preview.grant.has_access_token);
-    let renamed = declare_tracker(&grants, &secrets, tracker_put(None, "Issues", false), 5_000)
-        .await
-        .expect("rename without a value");
-    assert!(!renamed.created && !renamed.token_replaced);
-    assert_eq!(renamed.grant.display_name.as_deref(), Some("Issues"));
-    assert!(!renamed.grant.has_access_token);
+    let preview = declare_tracker(
+        &credentials,
+        &secrets,
+        tracker_put(None, "Issues", true),
+        5_000,
+    )
+    .await
+    .expect("dry run");
+    assert_eq!(preview.credential.display_name.as_deref(), Some("Issues"));
+    assert!(!preview.secret_replaced && !preview.credential.has_secret);
+    let renamed = declare_tracker(
+        &credentials,
+        &secrets,
+        tracker_put(None, "Issues", false),
+        5_000,
+    )
+    .await
+    .expect("rename without a value");
+    assert!(!renamed.created && !renamed.secret_replaced);
+    assert_eq!(renamed.credential.display_name.as_deref(), Some("Issues"));
+    assert!(!renamed.credential.has_secret);
 
     // Exists without a value, with a token: the first value is set. A dry
     // run reports it without storing it.
     let preview = declare_tracker(
-        &grants,
+        &credentials,
         &secrets,
         tracker_put(Some("first-token"), "Issues", true),
         6_000,
     )
     .await
     .expect("dry run");
-    assert!(!preview.created && preview.token_replaced);
-    assert!(preview.grant.has_access_token);
-    assert_eq!(stored_value(&grants, &secrets).await, None);
+    assert!(!preview.created && preview.secret_replaced);
+    assert!(preview.credential.has_secret);
+    assert_eq!(stored_value(&credentials, &secrets).await, None);
     let set = declare_tracker(
-        &grants,
+        &credentials,
         &secrets,
         tracker_put(Some("first-token"), "Issues", false),
         6_000,
     )
     .await
     .expect("set the first value");
-    assert!(!set.created && set.token_replaced);
-    assert!(set.grant.has_access_token);
+    assert!(!set.created && set.secret_replaced);
+    assert!(set.credential.has_secret);
     assert_eq!(
-        stored_value(&grants, &secrets).await.as_deref(),
+        stored_value(&credentials, &secrets).await.as_deref(),
         Some("first-token")
     );
 
     // Exists with a value, the same token: unchanged.
     let same = declare_tracker(
-        &grants,
+        &credentials,
         &secrets,
         tracker_put(Some("first-token"), "Issues", false),
         7_000,
     )
     .await
     .expect("declare again");
-    assert!(!same.created && !same.token_replaced);
-    assert_eq!(same.grant.updated_at_ms, set.grant.updated_at_ms);
+    assert!(!same.created && !same.secret_replaced);
+    assert_eq!(same.credential.updated_at_ms, set.credential.updated_at_ms);
 
     // Exists with a value, no token: unchanged with its settings, and other
     // settings change while the value is kept.
-    let same = declare_tracker(&grants, &secrets, tracker_put(None, "Issues", false), 7_000)
-        .await
-        .expect("declare without the token");
-    assert!(!same.created && !same.token_replaced);
-    assert_eq!(same.grant.updated_at_ms, set.grant.updated_at_ms);
+    let same = declare_tracker(
+        &credentials,
+        &secrets,
+        tracker_put(None, "Issues", false),
+        7_000,
+    )
+    .await
+    .expect("declare without the token");
+    assert!(!same.created && !same.secret_replaced);
+    assert_eq!(same.credential.updated_at_ms, set.credential.updated_at_ms);
     let renamed = declare_tracker(
-        &grants,
+        &credentials,
         &secrets,
         tracker_put(None, "Tracker", false),
         7_000,
     )
     .await
     .expect("rename keeping the value");
-    assert!(!renamed.token_replaced && renamed.grant.has_access_token);
-    assert_eq!(renamed.grant.display_name.as_deref(), Some("Tracker"));
+    assert!(!renamed.secret_replaced && renamed.credential.has_secret);
+    assert_eq!(renamed.credential.display_name.as_deref(), Some("Tracker"));
     assert_eq!(
-        stored_value(&grants, &secrets).await.as_deref(),
+        stored_value(&credentials, &secrets).await.as_deref(),
         Some("first-token")
     );
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_token_credential_declared_with_its_value_is_created_with_it() {
-    let grants = credentials::InMemoryCredentialGrantStore::new();
+    let credentials = credentials::InMemoryCredentialStore::new();
     let secrets = credentials::InMemorySecretStore::new();
     let created = declare_tracker(
-        &grants,
+        &credentials,
         &secrets,
         tracker_put(Some("tracker-token-value"), "Tracker", false),
         4_000,
     )
     .await
     .expect("create with a value");
-    assert!(created.created && !created.token_replaced);
-    assert!(created.grant.has_access_token);
+    assert!(created.created && !created.secret_replaced);
+    assert!(created.credential.has_secret);
     assert_eq!(
-        stored_value(&grants, &secrets).await.as_deref(),
+        stored_value(&credentials, &secrets).await.as_deref(),
         Some("tracker-token-value")
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_dry_run_in_a_shared_vault_refuses_a_brokered_credential_without_an_audience() {
+    let credentials = credentials::InMemoryCredentialStore::new();
+    let secrets = credentials::InMemorySecretStore::new();
+    let refused = |result: Result<CredentialPutResponse, AgentApiError>| {
+        let error = result.expect_err("refused in a shared vault");
+        assert_eq!(error.kind, AgentApiErrorKind::InvalidRequest);
+        assert_eq!(
+            error.message,
+            credentials::SHARED_VAULT_BROKERED_AUDIENCE_REQUIRED
+        );
+    };
+
+    // A new brokered credential without an audience: the dry run refuses it
+    // as the write would.
+    refused(
+        declare_tracker_in(
+            &credentials,
+            &secrets,
+            tracker_put(None, "Tracker", true),
+            4_000,
+            true,
+        )
+        .await,
+    );
+    // The same declaration is fine in a universe's own vault.
+    declare_tracker_in(
+        &credentials,
+        &secrets,
+        tracker_put(None, "Tracker", true),
+        4_000,
+        false,
+    )
+    .await
+    .expect("own vault dry run");
+
+    // An existing credential with an audience: a dry run that drops it is
+    // refused too, and one that keeps it passes.
+    let with_audience = |dry_run| CredentialPutParams {
+        vault: "6f9619ff-8b86-4011-b42d-00cf4fc964ff".to_owned(),
+        audience: Some("https://tracker.example.com".to_owned()),
+        ..tracker_put(None, "Tracker", dry_run)
+    };
+    declare_tracker_in(&credentials, &secrets, with_audience(false), 4_000, true)
+        .await
+        .expect("a brokered credential with an audience");
+    refused(
+        declare_tracker_in(
+            &credentials,
+            &secrets,
+            tracker_put(None, "Issues", true),
+            5_000,
+            true,
+        )
+        .await,
+    );
+    let preview = declare_tracker_in(&credentials, &secrets, with_audience(true), 5_000, true)
+        .await
+        .expect("dry run keeping the audience");
+    assert!(!preview.created);
 }
 
 /// A secret store that lets another writer give the credential a value
 /// right after this declaration stored its own, before it is written.
 struct RacingSecrets<'a> {
     inner: credentials::InMemorySecretStore,
-    grants: &'a credentials::InMemoryCredentialGrantStore,
+    credentials: &'a credentials::InMemoryCredentialStore,
     stored: std::sync::Mutex<Vec<credentials::SecretId>>,
 }
 
@@ -987,12 +1101,12 @@ impl credentials::SecretStore for RacingSecrets<'_> {
     ) -> Result<credentials::SecretRecordMeta, credentials::CredentialRegistryError> {
         self.stored.lock().unwrap().push(record.secret_id.clone());
         let meta = self.inner.put_secret(record).await?;
-        let grant_id = credentials::CredentialGrantId::new("tracker-token");
-        let current = self.grants.read_grant(&grant_id).await?;
+        let credential_id = credentials::CredentialId::new("tracker-token");
+        let current = self.credentials.read_credential(&credential_id).await?;
         let raced = self
-            .grants
+            .credentials
             .update_token_credential(
-                &grant_id,
+                &credential_id,
                 current.access_token_secret.as_ref(),
                 credentials::TokenCredentialUpdate {
                     access_token_secret: Some(credentials::SecretId::new("authsec_racer")),
@@ -1030,19 +1144,24 @@ impl credentials::SecretStore for RacingSecrets<'_> {
 
 #[tokio::test(flavor = "current_thread")]
 async fn setting_a_first_value_loses_to_a_concurrent_one_and_cleans_up() {
-    let grants = credentials::InMemoryCredentialGrantStore::new();
+    let credentials = credentials::InMemoryCredentialStore::new();
     let plain = credentials::InMemorySecretStore::new();
-    declare_tracker(&grants, &plain, tracker_put(None, "Tracker", false), 4_000)
-        .await
-        .expect("create without a value");
+    declare_tracker(
+        &credentials,
+        &plain,
+        tracker_put(None, "Tracker", false),
+        4_000,
+    )
+    .await
+    .expect("create without a value");
     let secrets = RacingSecrets {
         inner: credentials::InMemorySecretStore::new(),
-        grants: &grants,
+        credentials: &credentials,
         stored: Default::default(),
     };
 
     let error = declare_tracker(
-        &grants,
+        &credentials,
         &secrets,
         tracker_put(Some("first-token"), "Tracker", false),
         5_000,
@@ -1052,8 +1171,8 @@ async fn setting_a_first_value_loses_to_a_concurrent_one_and_cleans_up() {
     assert_eq!(error.kind, AgentApiErrorKind::Conflict);
     // The other writer's value stands, and this declaration's is removed.
     assert_eq!(
-        grants
-            .read_grant(&credentials::CredentialGrantId::new("tracker-token"))
+        credentials
+            .read_credential(&credentials::CredentialId::new("tracker-token"))
             .await
             .expect("read")
             .access_token_secret,
@@ -1080,21 +1199,31 @@ fn header_input(headers: serde_json::Value) -> api::McpServerInput {
 
 #[test]
 fn mcp_server_put_lowercases_header_names_and_refuses_case_duplicates() {
-    let record = mcp_api::put_mcp_server_record(
+    let (record, vaults) = mcp_api::put_mcp_server_record(
         header_input(serde_json::json!({
             "X-Upstream-Url": {"type": "literal", "value": "https://tracker.example.com"},
-            "X-Upstream-Token": {"type": "credential", "grantId": "authgrant_upstream"},
+            "X-Upstream-Token": {"type": "credential", "credentialId": "cred_upstream"},
+            "X-Shared-Token": {"type": "credential", "credentialId": "cred_shared", "vault": "team"},
         })),
         1,
     )
     .expect("headers convert");
+    // The vaults the writer named are resolved before the row is written.
+    assert_eq!(
+        vaults,
+        mcp_api::McpServerVaultReferences {
+            credential: None,
+            headers: BTreeMap::from([("x-shared-token".to_owned(), "team".to_owned())]),
+        }
+    );
+    assert_eq!(record.headers["x-shared-token"].vault_id(), None);
     assert_eq!(
         record.headers.keys().collect::<Vec<_>>(),
-        vec!["x-upstream-token", "x-upstream-url"]
+        vec!["x-shared-token", "x-upstream-token", "x-upstream-url"]
     );
     assert_eq!(
-        record.headers["x-upstream-token"].grant_id(),
-        Some(&credentials::CredentialGrantId::new("authgrant_upstream"))
+        record.headers["x-upstream-token"].credential_id(),
+        Some(&credentials::CredentialId::new("cred_upstream"))
     );
 
     let error = mcp_api::put_mcp_server_record(
@@ -1124,7 +1253,7 @@ fn mcp_server_headers_that_carry_a_secret_take_only_a_credential() {
         serde_json::json!({ "X-Api-Key": { "type": "literal", "value": "sk-plain" } }),
         // The transport owns this one whatever the value source.
         serde_json::json!({
-            "Proxy-Authorization": { "type": "credential", "grantId": "authgrant_1" },
+            "Proxy-Authorization": { "type": "credential", "credentialId": "cred_1" },
         }),
     ] {
         let error = mcp_api::put_mcp_server_record(header_input(headers.clone()), 1)
@@ -1132,40 +1261,39 @@ fn mcp_server_headers_that_carry_a_secret_take_only_a_credential() {
         assert_eq!(error.kind, AgentApiErrorKind::InvalidRequest, "{headers}");
     }
 
-    let record = mcp_api::put_mcp_server_record(
+    let (record, _) = mcp_api::put_mcp_server_record(
         header_input(serde_json::json!({
-            "X-Api-Key": { "type": "credential", "grantId": "authgrant_upstream" },
+            "X-Api-Key": { "type": "credential", "credentialId": "cred_upstream" },
         })),
         1,
     )
     .expect("a credential under a name that carries a secret");
     assert_eq!(
-        record.headers["x-api-key"].grant_id(),
-        Some(&credentials::CredentialGrantId::new("authgrant_upstream"))
+        record.headers["x-api-key"].credential_id(),
+        Some(&credentials::CredentialId::new("cred_upstream"))
     );
 }
 
 #[test]
 fn mcp_header_credentials_must_be_active_static_tokens_covering_the_server() {
-    let record = mcp_api::put_mcp_server_record(header_input(serde_json::json!({})), 1)
+    let (record, _) = mcp_api::put_mcp_server_record(header_input(serde_json::json!({})), 1)
         .expect("server converts");
     let header = "x-upstream-token";
-    let grant = |kind, status, audience| {
-        test_credential_grant_record("authgrant_upstream", kind, status, audience)
-    };
+    let credential =
+        |kind, status, audience| test_credential_record("cred_upstream", kind, status, audience);
 
-    let check = |grant: &credentials::CredentialGrantRecord| {
+    let check = |credential: &credentials::CredentialRecord| {
         validate_header_credential(
             &mcp::MCP_SERVER_HEADER_POLICY,
             header,
             &record.server_url,
-            grant,
+            credential,
         )
     };
 
-    check(&grant(
+    check(&credential(
         credentials::CredentialProviderKind::StaticToken,
-        credentials::CredentialGrantStatus::Active,
+        credentials::CredentialStatus::Active,
         Some("https://gateway.example.com"),
     ))
     .expect("an active static token covering the URL is accepted");
@@ -1173,21 +1301,22 @@ fn mcp_header_credentials_must_be_active_static_tokens_covering_the_server() {
     for (kind, status, audience) in [
         (
             credentials::CredentialProviderKind::McpOAuth,
-            credentials::CredentialGrantStatus::Active,
+            credentials::CredentialStatus::Active,
             None,
         ),
         (
             credentials::CredentialProviderKind::StaticToken,
-            credentials::CredentialGrantStatus::Revoked,
+            credentials::CredentialStatus::Revoked,
             None,
         ),
         (
             credentials::CredentialProviderKind::StaticToken,
-            credentials::CredentialGrantStatus::Active,
+            credentials::CredentialStatus::Active,
             Some("https://elsewhere.example.com"),
         ),
     ] {
-        let error = check(&grant(kind, status, audience)).expect_err("refused header credential");
+        let error =
+            check(&credential(kind, status, audience)).expect_err("refused header credential");
         assert_eq!(
             error.kind,
             AgentApiErrorKind::Rejected,
@@ -1197,19 +1326,24 @@ fn mcp_header_credentials_must_be_active_static_tokens_covering_the_server() {
 }
 
 #[test]
-fn mcp_server_view_returns_header_names_and_grant_ids_only() {
+fn mcp_server_view_returns_header_names_and_credential_ids_only() {
     let mut record = test_mcp_server_record("gateway", mcp::McpServerStatus::Active);
     record.headers.insert(
         "x-upstream-token".to_owned(),
         credentials::RequestHeaderValue::Credential {
-            grant_id: credentials::CredentialGrantId::new("authgrant_upstream"),
+            credential_id: credentials::CredentialId::new("cred_upstream"),
+            vault_id: Some(uuid::Uuid::from_u128(10)),
         },
     );
     let view = serde_json::to_value(mcp_server_view(record)).expect("serialize view");
     assert_eq!(
         view["headers"],
         serde_json::json!({
-            "x-upstream-token": {"type": "credential", "grantId": "authgrant_upstream"}
+            "x-upstream-token": {
+                "type": "credential",
+                "credentialId": "cred_upstream",
+                "vault": uuid::Uuid::from_u128(10).to_string(),
+            }
         })
     );
 }
@@ -1228,10 +1362,12 @@ fn model_endpoint_draft(
     .expect("provider config input");
     credential_provider_create_draft(
         CredentialProviderCreateParams {
+            vault: "6f9619ff-8b86-4011-b42d-00cf4fc964ff".to_owned(),
             provider_id: Some("router".to_owned()),
             display_name: None,
             config,
-            credential: None,
+            secret: None,
+            bindable: None,
         },
         1,
     )
@@ -1241,7 +1377,7 @@ fn model_endpoint_draft(
 fn model_endpoint_headers_normalize_names_and_keep_their_value_source() {
     let draft = model_endpoint_draft(serde_json::json!({
         "X-Title": { "type": "literal", "value": "Lightspeed" },
-        "X-Api-Key": { "type": "credential", "grantId": "authgrant_router" },
+        "X-Api-Key": { "type": "credential", "credentialId": "cred_router" },
     }))
     .expect("headers convert");
     let endpoint = draft
@@ -1258,18 +1394,25 @@ fn model_endpoint_headers_normalize_names_and_keep_their_value_source() {
     assert_eq!(
         endpoint.headers.get("x-api-key"),
         Some(&credentials::RequestHeaderValue::Credential {
-            grant_id: credentials::CredentialGrantId::new("authgrant_router"),
+            credential_id: credentials::CredentialId::new("cred_router"),
+            vault_id: None,
         })
     );
 
-    // Reads return header names, literal values and grant ids, never a token.
-    let view = serde_json::to_value(credential_provider_view(draft.provider.into_record()))
-        .expect("serialize view");
+    // Reads return header names, literal values and credential ids, never a token.
+    let vault_id = uuid::Uuid::from_u128(1);
+    let view = serde_json::to_value(credential_provider_view(
+        draft.provider.into_record(),
+        vault_id,
+    ))
+    .expect("serialize view");
     assert_eq!(view["providerId"], "model:router");
+    assert_eq!(view["vault"], vault_id.to_string());
+    assert_eq!(view["bindable"], true);
     assert_eq!(
         view["config"]["endpoint"]["headers"],
         serde_json::json!({
-            "x-api-key": { "type": "credential", "grantId": "authgrant_router" },
+            "x-api-key": { "type": "credential", "credentialId": "cred_router" },
             "x-title": { "type": "literal", "value": "Lightspeed" },
         })
     );
@@ -1283,13 +1426,17 @@ fn model_endpoint_headers_refuse_plain_secrets_duplicates_and_reserved_names() {
         serde_json::json!({ "X-Api-Key": { "type": "literal", "value": "sk-plain" } }),
         serde_json::json!({ "Proxy-Authorization": { "type": "literal", "value": "Basic abc" } }),
         // The transport owns Authorization whatever the value source.
-        serde_json::json!({ "Authorization": { "type": "credential", "grantId": "authgrant_1" } }),
+        serde_json::json!({ "Authorization": { "type": "credential", "credentialId": "cred_1" } }),
         // One header spelled in two cases.
         serde_json::json!({
             "x-title": { "type": "literal", "value": "a" },
             "X-Title": { "type": "literal", "value": "b" },
         }),
-        serde_json::json!({ "x-token": { "type": "credential", "grantId": "not a grant id" } }),
+        serde_json::json!({ "x-token": { "type": "credential", "credentialId": "not a credential id" } }),
+        // A provider's header uses a credential of the provider's own vault.
+        serde_json::json!({
+            "x-token": { "type": "credential", "credentialId": "cred_1", "vault": "team" },
+        }),
     ] {
         let error = model_endpoint_draft(headers.clone()).expect_err("refused headers");
         assert_eq!(error.kind, AgentApiErrorKind::InvalidRequest, "{headers}");
@@ -1305,23 +1452,22 @@ fn model_endpoint_header_credentials_must_be_active_static_tokens_covering_the_e
         .model_endpoint()
         .expect("model endpoint");
     let header = "x-api-key";
-    let grant = |kind, status, audience| {
-        test_credential_grant_record("authgrant_router", kind, status, audience)
-    };
+    let credential =
+        |kind, status, audience| test_credential_record("cred_router", kind, status, audience);
 
-    let check = |grant: &credentials::CredentialGrantRecord| {
+    let check = |credential: &credentials::CredentialRecord| {
         validate_header_credential(
             &credentials::MODEL_ENDPOINT_HEADER_POLICY,
             header,
             &endpoint.base_url,
-            grant,
+            credential,
         )
     };
 
     for audience in [None, Some("https://router.example")] {
-        check(&grant(
+        check(&credential(
             credentials::CredentialProviderKind::StaticToken,
-            credentials::CredentialGrantStatus::Active,
+            credentials::CredentialStatus::Active,
             audience,
         ))
         .expect("an active static token covering the endpoint is accepted");
@@ -1330,21 +1476,22 @@ fn model_endpoint_header_credentials_must_be_active_static_tokens_covering_the_e
     for (kind, status, audience) in [
         (
             credentials::CredentialProviderKind::CustomOAuth,
-            credentials::CredentialGrantStatus::Active,
+            credentials::CredentialStatus::Active,
             None,
         ),
         (
             credentials::CredentialProviderKind::StaticToken,
-            credentials::CredentialGrantStatus::Revoked,
+            credentials::CredentialStatus::Revoked,
             None,
         ),
         (
             credentials::CredentialProviderKind::StaticToken,
-            credentials::CredentialGrantStatus::Active,
+            credentials::CredentialStatus::Active,
             Some("https://elsewhere.example.com"),
         ),
     ] {
-        let error = check(&grant(kind, status, audience)).expect_err("refused header credential");
+        let error =
+            check(&credential(kind, status, audience)).expect_err("refused header credential");
         assert_eq!(
             error.kind,
             AgentApiErrorKind::Rejected,
@@ -1358,18 +1505,21 @@ fn mcp_attachment_leaves_url_and_credential_out_of_durable_state() {
     let mut record = test_mcp_server_record("crm", mcp::McpServerStatus::Active);
     record.server_url = "https://crm.example.com/s/PATH_SECRET/mcp?api_key=QUERY_SECRET".to_owned();
     record.auth_policy = mcp::McpServerAuthPolicy::RequiredBearer;
-    record.auth_grant_id = Some(credentials::CredentialGrantId::new("authgrant_1"));
+    record.credential_id = Some(credentials::CredentialId::new("cred_1"));
     record.allow_private_network = true;
-    let grant = test_credential_grant_record(
-        "authgrant_1",
+    let credential = test_credential_record(
+        "cred_1",
         credentials::CredentialProviderKind::StaticToken,
-        credentials::CredentialGrantStatus::Active,
+        credentials::CredentialStatus::Active,
         Some("https://crm.example.com"),
     );
 
-    let tool =
-        mcp_api::mcp_tool_from_config_attachment(&mcp_config_attachment(), &record, Some(&grant))
-            .expect("materialize MCP tool with grant");
+    let tool = mcp_api::mcp_tool_from_config_attachment(
+        &mcp_config_attachment(),
+        &record,
+        Some(&credential),
+    )
+    .expect("materialize MCP tool with credential");
 
     let durable = serde_json::to_value(&tool).expect("durable spec");
     let spec = &durable["kind"]["remote_mcp"];
@@ -1386,26 +1536,29 @@ fn mcp_attachment_leaves_url_and_credential_out_of_durable_state() {
 }
 
 #[test]
-fn mcp_attachment_rejects_revoked_grant() {
+fn mcp_attachment_rejects_revoked_credential() {
     let mut record = test_mcp_server_record("crm", mcp::McpServerStatus::Active);
     record.auth_policy = mcp::McpServerAuthPolicy::RequiredBearer;
-    record.auth_grant_id = Some(credentials::CredentialGrantId::new("authgrant_1"));
-    let grant = test_credential_grant_record(
-        "authgrant_1",
+    record.credential_id = Some(credentials::CredentialId::new("cred_1"));
+    let credential = test_credential_record(
+        "cred_1",
         credentials::CredentialProviderKind::StaticToken,
-        credentials::CredentialGrantStatus::Revoked,
+        credentials::CredentialStatus::Revoked,
         None,
     );
 
-    let error =
-        mcp_api::mcp_tool_from_config_attachment(&mcp_config_attachment(), &record, Some(&grant))
-            .expect_err("revoked grant must be rejected");
+    let error = mcp_api::mcp_tool_from_config_attachment(
+        &mcp_config_attachment(),
+        &record,
+        Some(&credential),
+    )
+    .expect_err("revoked credential must be rejected");
 
     assert_eq!(error.kind, api::AgentApiErrorKind::Rejected);
 }
 
 #[test]
-fn mcp_attachment_rejects_grant_kind_incompatible_with_auth_policy() {
+fn mcp_attachment_rejects_credential_kind_incompatible_with_auth_policy() {
     let mut record = test_mcp_server_record("crm", mcp::McpServerStatus::Active);
     record.auth_policy = mcp::McpServerAuthPolicy::RequiredOAuth {
         resource: "https://crm.example.com".to_owned(),
@@ -1413,42 +1566,48 @@ fn mcp_attachment_rejects_grant_kind_incompatible_with_auth_policy() {
         protected_resource_metadata_url: None,
         authorization_server: None,
     };
-    record.auth_grant_id = Some(credentials::CredentialGrantId::new("authgrant_1"));
-    let grant = test_credential_grant_record(
-        "authgrant_1",
+    record.credential_id = Some(credentials::CredentialId::new("cred_1"));
+    let credential = test_credential_record(
+        "cred_1",
         credentials::CredentialProviderKind::StaticToken,
-        credentials::CredentialGrantStatus::Active,
+        credentials::CredentialStatus::Active,
         None,
     );
 
-    let error =
-        mcp_api::mcp_tool_from_config_attachment(&mcp_config_attachment(), &record, Some(&grant))
-            .expect_err("bearer grant must not satisfy OAuth policy");
+    let error = mcp_api::mcp_tool_from_config_attachment(
+        &mcp_config_attachment(),
+        &record,
+        Some(&credential),
+    )
+    .expect_err("bearer credential must not satisfy OAuth policy");
 
     assert_eq!(error.kind, api::AgentApiErrorKind::Rejected);
 }
 
 #[test]
-fn mcp_attachment_rejects_grant_audience_that_does_not_cover_server() {
+fn mcp_attachment_rejects_credential_audience_that_does_not_cover_server() {
     let mut record = test_mcp_server_record("crm", mcp::McpServerStatus::Active);
     record.auth_policy = mcp::McpServerAuthPolicy::OptionalBearer;
-    record.auth_grant_id = Some(credentials::CredentialGrantId::new("authgrant_1"));
-    let grant = test_credential_grant_record(
-        "authgrant_1",
+    record.credential_id = Some(credentials::CredentialId::new("cred_1"));
+    let credential = test_credential_record(
+        "cred_1",
         credentials::CredentialProviderKind::StaticToken,
-        credentials::CredentialGrantStatus::Active,
+        credentials::CredentialStatus::Active,
         Some("https://other.example.com"),
     );
 
-    let error =
-        mcp_api::mcp_tool_from_config_attachment(&mcp_config_attachment(), &record, Some(&grant))
-            .expect_err("audience mismatch must be rejected");
+    let error = mcp_api::mcp_tool_from_config_attachment(
+        &mcp_config_attachment(),
+        &record,
+        Some(&credential),
+    )
+    .expect_err("audience mismatch must be rejected");
 
     assert_eq!(error.kind, api::AgentApiErrorKind::Rejected);
 }
 
 #[test]
-fn mcp_server_rejects_grant_audience_that_does_not_cover_oauth_resource() {
+fn mcp_server_rejects_credential_audience_that_does_not_cover_oauth_resource() {
     let mut record = test_mcp_server_record("crm", mcp::McpServerStatus::Active);
     record.auth_policy = mcp::McpServerAuthPolicy::RequiredOAuth {
         resource: "https://resource.example.com/mcp".to_owned(),
@@ -1456,17 +1615,20 @@ fn mcp_server_rejects_grant_audience_that_does_not_cover_oauth_resource() {
         protected_resource_metadata_url: None,
         authorization_server: None,
     };
-    record.auth_grant_id = Some(credentials::CredentialGrantId::new("authgrant_1"));
-    let grant = test_credential_grant_record(
-        "authgrant_1",
+    record.credential_id = Some(credentials::CredentialId::new("cred_1"));
+    let credential = test_credential_record(
+        "cred_1",
         credentials::CredentialProviderKind::McpOAuth,
-        credentials::CredentialGrantStatus::Active,
+        credentials::CredentialStatus::Active,
         Some("https://crm.example.com"),
     );
 
-    let error =
-        mcp_api::mcp_tool_from_config_attachment(&mcp_config_attachment(), &record, Some(&grant))
-            .expect_err("grant audience must cover the OAuth resource as well as the server URL");
+    let error = mcp_api::mcp_tool_from_config_attachment(
+        &mcp_config_attachment(),
+        &record,
+        Some(&credential),
+    )
+    .expect_err("credential audience must cover the OAuth resource as well as the server URL");
 
     assert_eq!(error.kind, api::AgentApiErrorKind::Rejected);
 }
@@ -1476,22 +1638,22 @@ fn two_server_ids_can_share_an_endpoint_with_distinct_credentials() {
     let mut work = test_mcp_server_record("crm_work", mcp::McpServerStatus::Active);
     work.server_url = "https://crm.example.com/mcp".to_owned();
     work.auth_policy = mcp::McpServerAuthPolicy::RequiredBearer;
-    work.auth_grant_id = Some(credentials::CredentialGrantId::new("authgrant_work"));
-    let work_grant = test_credential_grant_record(
-        "authgrant_work",
+    work.credential_id = Some(credentials::CredentialId::new("cred_work"));
+    let work_credential = test_credential_record(
+        "cred_work",
         credentials::CredentialProviderKind::StaticToken,
-        credentials::CredentialGrantStatus::Active,
+        credentials::CredentialStatus::Active,
         Some("https://crm.example.com"),
     );
 
     let mut personal = test_mcp_server_record("crm_personal", mcp::McpServerStatus::Active);
     personal.server_url = work.server_url.clone();
     personal.auth_policy = mcp::McpServerAuthPolicy::RequiredBearer;
-    personal.auth_grant_id = Some(credentials::CredentialGrantId::new("authgrant_personal"));
-    let personal_grant = test_credential_grant_record(
-        "authgrant_personal",
+    personal.credential_id = Some(credentials::CredentialId::new("cred_personal"));
+    let personal_credential = test_credential_record(
+        "cred_personal",
         credentials::CredentialProviderKind::StaticToken,
-        credentials::CredentialGrantStatus::Active,
+        credentials::CredentialStatus::Active,
         Some("https://crm.example.com"),
     );
 
@@ -1500,12 +1662,12 @@ fn two_server_ids_can_share_an_endpoint_with_distinct_credentials() {
     let mut personal_attachment = mcp_config_attachment();
     personal_attachment.server_id = "crm_personal".to_owned();
     let work_tool =
-        mcp_api::mcp_tool_from_config_attachment(&work_attachment, &work, Some(&work_grant))
+        mcp_api::mcp_tool_from_config_attachment(&work_attachment, &work, Some(&work_credential))
             .expect("work");
     let personal_tool = mcp_api::mcp_tool_from_config_attachment(
         &personal_attachment,
         &personal,
-        Some(&personal_grant),
+        Some(&personal_credential),
     )
     .expect("personal");
     let desired = BTreeMap::from([
@@ -1520,29 +1682,32 @@ fn two_server_ids_can_share_an_endpoint_with_distinct_credentials() {
 }
 
 #[test]
-fn mcp_attachment_rejects_grant_for_no_auth_server() {
+fn mcp_attachment_rejects_credential_for_no_auth_server() {
     let record = test_mcp_server_record("crm", mcp::McpServerStatus::Active);
-    let grant = test_credential_grant_record(
-        "authgrant_1",
+    let credential = test_credential_record(
+        "cred_1",
         credentials::CredentialProviderKind::StaticToken,
-        credentials::CredentialGrantStatus::Active,
+        credentials::CredentialStatus::Active,
         None,
     );
 
-    let error =
-        mcp_api::mcp_tool_from_config_attachment(&mcp_config_attachment(), &record, Some(&grant))
-            .expect_err("grant on no-auth server must be rejected");
+    let error = mcp_api::mcp_tool_from_config_attachment(
+        &mcp_config_attachment(),
+        &record,
+        Some(&credential),
+    )
+    .expect_err("credential on no-auth server must be rejected");
 
     assert_eq!(error.kind, api::AgentApiErrorKind::InvalidRequest);
 }
 
 #[test]
-fn mcp_attachment_requires_grant_for_required_auth_server() {
+fn mcp_attachment_requires_credential_for_required_auth_server() {
     let mut record = test_mcp_server_record("crm", mcp::McpServerStatus::Active);
     record.auth_policy = mcp::McpServerAuthPolicy::RequiredBearer;
 
     let error = mcp_api::mcp_tool_from_config_attachment(&mcp_config_attachment(), &record, None)
-        .expect_err("missing grant must be rejected for required auth");
+        .expect_err("missing credential must be rejected for required auth");
 
     assert_eq!(error.kind, api::AgentApiErrorKind::Rejected);
 }
@@ -1713,7 +1878,7 @@ fn run_start_config_maps_model_and_generation_overrides() {
             model: Some(ModelConfig {
                 provider_id: "openai".to_owned(),
                 api_kind: "openai:responses".to_owned(),
-                model: "gpt-5.5-mini".to_owned(),
+                model: "gpt-6.1-terra".to_owned(),
             }),
             generation: Some(api::GenerationConfig {
                 max_output_tokens: Some(1024),
@@ -1732,7 +1897,7 @@ fn run_start_config_maps_model_and_generation_overrides() {
             .model_override
             .as_ref()
             .map(|model| model.model.as_str()),
-        Some("gpt-5.5-mini")
+        Some("gpt-6.1-terra")
     );
     assert_eq!(run_config.max_output_tokens, Some(1024));
     assert_eq!(run_config.reasoning_effort.as_deref(), Some("medium"));
@@ -2944,7 +3109,7 @@ fn openai_model() -> ModelSelection {
     ModelSelection {
         api_kind: ProviderApiKind::OpenAiResponses,
         provider_id: "openai".to_owned(),
-        model: "gpt-5.5".to_owned(),
+        model: "gpt-6.2-sol".to_owned(),
     }
 }
 
@@ -3018,177 +3183,420 @@ fn test_mcp_server_put(server_id: &str, status: mcp::McpServerStatus) -> mcp::Pu
         defer_loading: None,
         allow_private_network: false,
         auth_policy: mcp::McpServerAuthPolicy::None,
-        auth_grant_id: None,
+        credential_id: None,
+        credential_vault_id: None,
         headers: Default::default(),
         status,
         now_ms: 1,
     }
 }
 
-fn client_create_params() -> CredentialClientCreateParams {
-    serde_json::from_value(serde_json::json!({
-        "clientId": "crm",
-        "providerKind": "mcpOAuth",
-        "authorizationEndpoint": "https://as.example.com/authorize",
-        "tokenEndpoint": "https://as.example.com/token",
-        "remoteClientId": "client-1",
-        "clientSecret": "shh-secret",
-        "audience": "https://crm.example.com/mcp"
-    }))
-    .expect("client create params")
+#[test]
+fn a_deleted_server_takes_only_its_own_vault_login_with_it() {
+    let own = uuid::Uuid::from_u128(1);
+    let shared = uuid::Uuid::from_u128(2);
+    let credential_id = credentials::CredentialId::new("cred_x");
+    let server_with = |vault_id: Option<uuid::Uuid>| {
+        let mut server = test_mcp_server_record("tracker", mcp::McpServerStatus::Active);
+        server.credential_id = vault_id.map(|_| credential_id.clone());
+        server.credential_vault_id = vault_id;
+        server
+    };
+    assert_eq!(
+        mcp_api::own_vault_mcp_credential(&server_with(Some(own)), own),
+        Some(&credential_id)
+    );
+    // The same id in a shared vault names another credential than the own
+    // vault's; it is never looked up in the own vault.
+    assert_eq!(
+        mcp_api::own_vault_mcp_credential(&server_with(Some(shared)), own),
+        None
+    );
+    assert_eq!(
+        mcp_api::own_vault_mcp_credential(&server_with(None), own),
+        None
+    );
 }
 
-#[test]
-fn credential_client_drafts_encrypt_secret_and_default_to_basic_auth() {
-    let draft = oauth_api::credential_client_create_draft(client_create_params(), 10)
-        .expect("draft oauth client");
+/// A token set the Platform obtained for an MCP server, as it hands it over.
+fn token_set_params() -> api::CredentialCreateParams {
+    serde_json::from_value(serde_json::json!({
+        "vault": "6f9619ff-8b86-4011-b42d-00cf4fc964ff",
+        "credentialId": "cred_crm",
+        "providerId": "mcp:crm",
+        "secret": "access-1",
+        "displayName": "CRM",
+        "scopes": ["tools.read"],
+        "audience": "https://crm.example.com/mcp",
+        "expiresAtMs": 60_000,
+        "oauth": {
+            "kind": "mcp",
+            "refreshToken": "refresh-1",
+            "tokenEndpoint": "https://as.example.com/token",
+            "authorizationEndpoint": "https://as.example.com/authorize",
+            "clientId": "client-1",
+            "clientSecret": "client-secret-1",
+            "issuer": "https://as.example.com",
+            "scopesSupported": ["tools.read", "offline_access"]
+        }
+    }))
+    .expect("token set params")
+}
 
-    let secret = draft.secret.expect("client secret drafted");
+/// The draft of a create, as the gateway validates it for a caller.
+async fn create_draft(
+    params: api::CredentialCreateParams,
+) -> Result<credentials_api::CredentialDraft, AgentApiError> {
+    crate::gateway::request_context::with_request_context(
+        crate::gateway::request_context::RequestContext::local(api::AccessScope::Deployment),
+        async move { credentials_api::credential_create_draft(params, 4_000) },
+    )
+    .await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_token_set_seals_every_value_and_keeps_renewal_settings_under_the_credential_id() {
+    let draft = create_draft(token_set_params())
+        .await
+        .expect("valid token set");
+
+    let access = draft.secret.as_ref().expect("the access token");
     assert_eq!(
-        secret.secret_kind,
+        access.secret_kind,
+        credentials::SECRET_KIND_OAUTH_ACCESS_TOKEN
+    );
+    assert_eq!(access.value.expose(), "access-1");
+    let credential = &draft.credential;
+    assert_eq!(
+        credential.provider_kind,
+        credentials::CredentialProviderKind::McpOAuth
+    );
+    assert_eq!(credential.provider_id, "mcp:crm");
+    assert_eq!(credential.expires_at_ms, Some(60_000));
+    assert_eq!(
+        credential.access_token_secret.as_ref(),
+        Some(&access.secret_id)
+    );
+
+    let oauth = draft.oauth.as_ref().expect("renewal settings");
+    let refresh = oauth.refresh_secret.as_ref().expect("the refresh token");
+    assert_eq!(
+        refresh.secret_kind,
+        credentials::SECRET_KIND_OAUTH_REFRESH_TOKEN
+    );
+    assert_eq!(refresh.value.expose(), "refresh-1");
+    assert_eq!(
+        credential.refresh_token_secret.as_ref(),
+        Some(&refresh.secret_id)
+    );
+    let client_secret = oauth.client_secret.as_ref().expect("the client secret");
+    assert_eq!(
+        client_secret.secret_kind,
         credentials::SECRET_KIND_OAUTH_CLIENT_SECRET
     );
-    assert_eq!(secret.value.expose(), "shh-secret");
-    assert_eq!(draft.client.client_secret, Some(secret.secret_id.clone()));
+
+    let client = &oauth.client;
+    assert_eq!(client.client_id.as_str(), "cred_crm");
+    assert_eq!(credential.oauth_client.as_ref(), Some(&client.client_id));
     assert_eq!(
-        draft.client.token_endpoint_auth_method,
+        client.provider_kind,
+        credentials::CredentialProviderKind::McpOAuth
+    );
+    assert_eq!(client.remote_client_id, "client-1");
+    assert_eq!(client.token_endpoint, "https://as.example.com/token");
+    assert_eq!(
+        client.authorization_endpoint,
+        "https://as.example.com/authorize"
+    );
+    assert_eq!(
+        client.client_secret.as_ref(),
+        Some(&client_secret.secret_id)
+    );
+    // A client secret without a named method is sent with basic auth.
+    assert_eq!(
+        client.token_endpoint_auth_method,
         credentials::TokenEndpointAuthMethod::ClientSecretBasic
     );
-    // Provider id defaults to the client id.
-    assert_eq!(draft.client.provider_id, "crm");
-}
-
-#[test]
-fn credential_client_drafts_without_secret_default_to_public_client() {
-    let mut params = client_create_params();
-    params.client_secret = None;
-
-    let draft = oauth_api::credential_client_create_draft(params, 10).expect("draft oauth client");
-
-    assert!(draft.secret.is_none());
+    assert_eq!(client.audience, credential.audience);
+    assert_eq!(client.display_name.as_deref(), Some("CRM"));
     assert_eq!(
-        draft.client.token_endpoint_auth_method,
-        credentials::TokenEndpointAuthMethod::None
-    );
-}
-
-#[test]
-fn credential_client_drafts_reject_non_oauth_kinds() {
-    let mut params = client_create_params();
-    params.provider_kind = api::CredentialProviderKind::StaticToken;
-
-    let error = oauth_api::credential_client_create_draft(params, 10)
-        .expect_err("static bearer kind must be rejected");
-
-    assert_eq!(error.kind, AgentApiErrorKind::InvalidRequest);
-}
-
-#[test]
-fn mcp_oauth_client_drafts_require_an_audience() {
-    let mut params = client_create_params();
-    params.audience = None;
-
-    let error = oauth_api::credential_client_create_draft(params, 10)
-        .expect_err("mcp oauth without audience must be rejected");
-
-    assert_eq!(error.kind, AgentApiErrorKind::InvalidRequest);
-}
-
-#[test]
-fn oauth_redirect_uris_normalize_trailing_slashes() {
-    assert_eq!(
-        oauth_api::oauth_redirect_uri("http://127.0.0.1:18080"),
-        "http://127.0.0.1:18080/ingress/credentials/callback"
-    );
-    assert_eq!(
-        oauth_api::oauth_redirect_uri("https://lightspeed.example.com/"),
-        "https://lightspeed.example.com/ingress/credentials/callback"
-    );
-}
-
-#[test]
-fn mcp_oauth_targets_come_from_oauth_policies_only() {
-    let mut record = test_mcp_server_record("playground", mcp::McpServerStatus::Active);
-    record.auth_policy = mcp::McpServerAuthPolicy::RequiredOAuth {
-        resource: "https://playground.example.com/mcp".to_owned(),
-        scopes_default: vec!["tools.run".to_owned()],
-        protected_resource_metadata_url: Some(
-            "https://playground.example.com/.well-known/oauth-protected-resource/mcp".to_owned(),
-        ),
-        authorization_server: Some("https://as.example.com".to_owned()),
-    };
-
-    let target = oauth_api::mcp_oauth_target_from_record(&record).expect("oauth target");
-
-    assert_eq!(target.server_id, "playground");
-    assert_eq!(target.server_url, "https://playground.example.com/mcp");
-    assert_eq!(target.scopes_default, vec!["tools.run".to_owned()]);
-    assert_eq!(
-        target.authorization_server_hint.as_deref(),
+        client.authorization_server_issuer.as_deref(),
         Some("https://as.example.com")
     );
-
-    let mut bearer = test_mcp_server_record("bearer", mcp::McpServerStatus::Active);
-    bearer.auth_policy = mcp::McpServerAuthPolicy::RequiredBearer;
-    let error = oauth_api::mcp_oauth_target_from_record(&bearer)
-        .expect_err("bearer servers cannot be logged into");
-    assert_eq!(error.kind, AgentApiErrorKind::Rejected);
+    assert!(!client.authorization_response_iss_parameter_supported);
+    assert_eq!(
+        client.authorization_server_scopes_supported,
+        ["tools.read", "offline_access"]
+    );
+    assert!(client.scopes_default.is_empty());
 }
 
-#[test]
-fn cimd_config_requires_a_public_https_base_url() {
-    assert!(oauth_api::cimd_config("http://127.0.0.1:18080").is_none());
+#[tokio::test(flavor = "current_thread")]
+async fn a_token_set_without_a_client_secret_or_refresh_token_is_a_public_client() {
+    let mut params = token_set_params();
+    params.provider_id = None;
+    let oauth = params.oauth.as_mut().expect("token set");
+    oauth.client_secret = None;
+    oauth.refresh_token = None;
 
-    let cimd = oauth_api::cimd_config("https://lightspeed.example.com/").expect("cimd config");
+    let draft = create_draft(params).await.expect("valid token set");
+
+    let oauth = draft.oauth.as_ref().expect("renewal settings");
+    assert!(oauth.client_secret.is_none());
+    assert!(oauth.refresh_secret.is_none());
+    assert!(draft.credential.refresh_token_secret.is_none());
     assert_eq!(
-        cimd.client_id_url,
-        "https://lightspeed.example.com/ingress/credentials/client-metadata.json"
+        oauth.client.token_endpoint_auth_method,
+        credentials::TokenEndpointAuthMethod::None
+    );
+    assert_eq!(draft.credential.provider_id, "mcp");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_custom_token_set_needs_no_audience() {
+    let mut params = token_set_params();
+    params.provider_id = None;
+    params.audience = None;
+    params.oauth.as_mut().expect("token set").kind = api::CredentialOAuthKind::Custom;
+
+    let draft = create_draft(params).await.expect("valid token set");
+
+    assert_eq!(
+        draft.credential.provider_kind,
+        credentials::CredentialProviderKind::CustomOAuth
+    );
+    assert_eq!(draft.credential.provider_id, "oauth");
+    assert!(
+        draft
+            .oauth
+            .expect("renewal settings")
+            .client
+            .audience
+            .is_none()
     );
 }
 
-#[test]
-fn cimd_documents_declare_a_public_pkce_client() {
-    let document = oauth_api::cimd_document("https://lightspeed.example.com");
+#[tokio::test(flavor = "current_thread")]
+async fn a_token_set_with_unusable_renewal_settings_is_refused() {
+    let refuse = |change: fn(&mut api::CredentialCreateParams)| async move {
+        let mut params = token_set_params();
+        change(&mut params);
+        create_draft(params).await.err().map(|error| error.kind)
+    };
+    let invalid = Some(AgentApiErrorKind::InvalidRequest);
 
+    // An MCP refresh is bound to the server's resource.
+    assert_eq!(refuse(|params| params.audience = None).await, invalid);
+    // Endpoints are https, or http on a loopback host.
     assert_eq!(
-        document["client_id"],
-        "https://lightspeed.example.com/ingress/credentials/client-metadata.json"
+        refuse(|params| {
+            params.oauth.as_mut().unwrap().token_endpoint =
+                "http://as.example.com/token".to_owned();
+        })
+        .await,
+        invalid
     );
     assert_eq!(
-        document["redirect_uris"][0],
-        "https://lightspeed.example.com/ingress/credentials/callback"
+        refuse(|params| {
+            params.oauth.as_mut().unwrap().authorization_endpoint = "not a url".to_owned();
+        })
+        .await,
+        invalid
     );
-    assert_eq!(document["token_endpoint_auth_method"], "none");
-    assert_eq!(document["grant_types"][0], "authorization_code");
+    // The client id is a token component of at most 128 bytes.
+    assert_eq!(
+        refuse(|params| params.oauth.as_mut().unwrap().client_id = "c".repeat(129)).await,
+        invalid
+    );
+    // The auth method must match whether there is a client secret.
+    assert_eq!(
+        refuse(|params| {
+            params.oauth.as_mut().unwrap().token_endpoint_auth_method =
+                Some(api::TokenEndpointAuthMethod::None);
+        })
+        .await,
+        invalid
+    );
+    assert_eq!(
+        refuse(|params| {
+            let oauth = params.oauth.as_mut().unwrap();
+            oauth.client_secret = None;
+            oauth.token_endpoint_auth_method = Some(api::TokenEndpointAuthMethod::ClientSecretPost);
+        })
+        .await,
+        invalid
+    );
 }
 
-#[test]
-fn credential_flow_views_carry_derived_status() {
-    let record = credentials::CreateCredentialFlowRecord {
-        flow_id: credentials::CredentialFlowId::new("authflow_1"),
-        client_id: credentials::OAuthClientId::new("crm"),
-        provider_id: "crm".to_owned(),
-        provider_kind: credentials::CredentialProviderKind::McpOAuth,
-        grant_exposure: credentials::CredentialGrantExposure::Brokered,
-        created_by: Attribution::Local,
-        state_hash: credentials::state_hash("state-1"),
-        pkce_verifier_secret: credentials::SecretId::new("authsec_pkce"),
-        redirect_uri: "http://127.0.0.1:18080/ingress/credentials/callback".to_owned(),
-        scopes: Vec::new(),
-        audience: Some("https://crm.example.com/mcp".to_owned()),
-        expected_issuer: None,
-        require_issuer: false,
-        expires_at_ms: 100,
-        created_at_ms: 10,
+/// A token endpoint that answers every refresh with a rotated token set.
+struct RotatingTokenClient {
+    requests: std::sync::Mutex<Vec<credentials::OAuthTokenRequest>>,
+}
+
+#[async_trait]
+impl credentials::OAuthTokenClient for RotatingTokenClient {
+    async fn request_token(
+        &self,
+        request: &credentials::OAuthTokenRequest,
+    ) -> Result<credentials::OAuthTokenResponse, credentials::OAuthTokenError> {
+        self.requests.lock().unwrap().push(request.clone());
+        Ok(credentials::OAuthTokenResponse {
+            access_token: credentials::SecretValue::new("access-2"),
+            token_type: "bearer".to_owned(),
+            expires_in_secs: Some(3_600),
+            refresh_token: Some(credentials::SecretValue::new("refresh-2")),
+            scope: None,
+        })
     }
-    .into_record();
+}
 
-    let pending = oauth_api::credential_flow_view(record.clone(), 50);
-    assert_eq!(pending.status, api::CredentialFlowStatus::Pending);
-    assert!(pending.grant_id.is_none());
+#[tokio::test(flavor = "current_thread")]
+async fn a_created_token_set_refreshes_through_its_own_renewal_settings() {
+    let credential_store = Arc::new(credentials::InMemoryCredentialStore::new());
+    let secrets = Arc::new(credentials::InMemorySecretStore::new());
+    let clients = Arc::new(credentials::InMemoryOAuthClientStore::new());
+    let draft = create_draft(token_set_params())
+        .await
+        .expect("valid token set");
+    credentials_api::create_token_credential(
+        credential_store.as_ref(),
+        secrets.as_ref(),
+        Some(clients.as_ref()),
+        draft,
+    )
+    .await
+    .expect("create the token set");
 
-    let expired = oauth_api::credential_flow_view(record, 200);
-    assert_eq!(expired.status, api::CredentialFlowStatus::Expired);
+    let token_client = Arc::new(RotatingTokenClient {
+        requests: Default::default(),
+    });
+    let broker = credentials::RegistryTokenBroker::new(
+        credential_store.clone(),
+        secrets.clone(),
+        Arc::new(credentials::InMemoryCredentialLocks::new()),
+    )
+    .with_oauth_refresh(credentials::OAuthRefreshRuntime::new(
+        clients.clone(),
+        token_client.clone(),
+    ))
+    // Inside the refresh margin of the stored access token.
+    .with_now_fn(Arc::new(|| 59_500));
+    let token = broker
+        .bearer_token(
+            &credentials::CredentialId::new("cred_crm"),
+            &credentials::TokenAudience::McpResource("https://crm.example.com/mcp".to_owned()),
+        )
+        .await
+        .expect("a refreshed token");
+    assert_eq!(token.expose(), "access-2");
+
+    let requests = token_client.requests.lock().unwrap().clone();
+    let [request] = requests.as_slice() else {
+        panic!("one refresh: {requests:?}");
+    };
+    assert_eq!(request.token_endpoint, "https://as.example.com/token");
+    assert_eq!(request.remote_client_id, "client-1");
+    assert_eq!(
+        request
+            .client_secret
+            .as_ref()
+            .map(credentials::SecretValue::expose),
+        Some("client-secret-1")
+    );
+    assert_eq!(
+        request.resource.as_deref(),
+        Some("https://crm.example.com/mcp")
+    );
+    let credentials::OAuthTokenGrant::RefreshToken { refresh_token } = &request.grant;
+    assert_eq!(refresh_token.expose(), "refresh-1");
+    let context = request.mcp.as_ref().expect("an MCP refresh");
+    assert_eq!(
+        context.authorization_endpoint,
+        "https://as.example.com/authorize"
+    );
+    assert_eq!(context.requested_scopes, ["tools.read"]);
+
+    let stored = credential_store
+        .read_credential(&credentials::CredentialId::new("cred_crm"))
+        .await
+        .expect("credential");
+    let refresh_secret = stored.refresh_token_secret.expect("rotated refresh token");
+    let (_, rotated) = secrets
+        .read_secret(&refresh_secret)
+        .await
+        .expect("rotation persisted");
+    assert_eq!(rotated.expose(), "refresh-2");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_refused_token_set_leaves_nothing_behind() {
+    let credential_store = credentials::InMemoryCredentialStore::new();
+    let secrets = credentials::InMemorySecretStore::new();
+    let clients = credentials::InMemoryOAuthClientStore::new();
+    let first = create_draft(token_set_params())
+        .await
+        .expect("valid token set");
+    credentials_api::create_token_credential(&credential_store, &secrets, Some(&clients), first)
+        .await
+        .expect("create the token set");
+
+    // The same credential id again: the renewal settings are refused, and
+    // the values written before them are removed.
+    let second = create_draft(token_set_params())
+        .await
+        .expect("valid token set");
+    let written: Vec<credentials::SecretId> = second
+        .secret
+        .iter()
+        .chain(second.oauth.iter().flat_map(|oauth| {
+            oauth
+                .refresh_secret
+                .iter()
+                .chain(oauth.client_secret.iter())
+        }))
+        .map(|secret| secret.secret_id.clone())
+        .collect();
+    assert_eq!(written.len(), 3);
+    let error = credentials_api::create_token_credential(
+        &credential_store,
+        &secrets,
+        Some(&clients),
+        second,
+    )
+    .await
+    .expect_err("the id is in use");
+    assert_eq!(error.kind, AgentApiErrorKind::Conflict);
+    // The conflict names the credential id the caller chose, not the
+    // internal renewal-settings row.
+    assert_eq!(error.message, "credential id cred_crm is in use");
+    for secret_id in &written {
+        assert!(matches!(
+            secrets.read_secret(secret_id).await,
+            Err(credentials::CredentialRegistryError::SecretNotFound { .. })
+        ));
+    }
+
+    // A credential refused after its renewal settings were written takes
+    // them with it.
+    let mut third = token_set_params();
+    third.credential_id = Some("cred_other".to_owned());
+    let third = create_draft(third).await.expect("valid token set");
+    credential_store
+        .create_credential(credentials::CreateCredentialRecord {
+            credential_id: credentials::CredentialId::new("cred_other"),
+            ..third.credential.clone()
+        })
+        .await
+        .expect("take the id first");
+    credentials_api::create_token_credential(&credential_store, &secrets, Some(&clients), third)
+        .await
+        .expect_err("the credential id is in use");
+    assert!(matches!(
+        clients
+            .read_oauth_client(&credentials::OAuthClientId::new("cred_other"))
+            .await,
+        Err(credentials::CredentialRegistryError::ClientNotFound { .. })
+    ));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -3968,8 +4376,8 @@ fn a_catalog_action_makes_an_attachment_unavailable_and_an_outage_does_not() {
         mcp_api::map_mcp_error(mcp::McpRegistryError::NotFound {
             server_id: mcp::McpServerId::new("crm"),
         }),
-        map_credential_error(credentials::CredentialRegistryError::GrantNotFound {
-            grant_id: credentials::CredentialGrantId::new("grant"),
+        map_credential_error(credentials::CredentialRegistryError::CredentialNotFound {
+            credential_id: credentials::CredentialId::new("credential"),
         }),
     ] {
         assert!(mcp_api::mcp_attachment_is_unavailable(&error), "{error:?}");
@@ -4140,22 +4548,24 @@ async fn compose_blob_refuses_wrong_lengths_digests_and_missing_parts() {
 }
 
 fn router_put(
-    credential: Option<&str>,
+    secret: Option<&str>,
     display_name: &str,
-    clear_credential: bool,
+    clear_secret: bool,
     dry_run: bool,
 ) -> CredentialProviderPutParams {
     CredentialProviderPutParams {
+        vault: "6f9619ff-8b86-4011-b42d-00cf4fc964ff".to_owned(),
         provider_id: "model:router".to_owned(),
         display_name: Some(display_name.to_owned()),
         config: api::CredentialProviderConfigInput::ModelApiKey { endpoint: None },
-        credential: credential.map(str::to_owned),
-        clear_credential,
+        secret: secret.map(str::to_owned),
+        clear_secret,
         dry_run,
+        bindable: None,
     }
 }
 
-/// `credentials/providers/put` as the gateway runs it, over the given stores.
+/// `providers/put` as the gateway runs it, over the given stores.
 async fn declare_provider(
     providers: &dyn credentials::CredentialProviderStore,
     secrets: &dyn credentials::SecretStore,
@@ -4163,9 +4573,19 @@ async fn declare_provider(
     now_ms: i64,
 ) -> Result<CredentialProviderPutResponse, AgentApiError> {
     let dry_run = params.dry_run;
-    let (draft, clear_credential) = github_api::credential_provider_put_draft(params, now_ms)?;
-    github_api::declare_credential_provider(providers, secrets, draft, clear_credential, dry_run)
-        .await
+    let (draft, clear_secret) = github_api::credential_provider_put_draft(params, now_ms)?;
+    github_api::declare_credential_provider(
+        providers,
+        secrets,
+        draft,
+        clear_secret,
+        dry_run,
+        credentials_api::ProviderVault {
+            vault_id: uuid::Uuid::from_u128(1),
+            bindable_default: credentials::OWN_VAULT_PROVIDER_BINDABLE_DEFAULT,
+        },
+    )
+    .await
 }
 
 async fn stored_key(
@@ -4202,8 +4622,8 @@ async fn a_model_provider_is_declared_without_its_key_and_keeps_one_set_later() 
     let preview = declare(router_put(None, "Router", false, true))
         .await
         .expect("dry run");
-    assert!(preview.created && !preview.credential_replaced);
-    assert!(!preview.provider.has_credential);
+    assert!(preview.created && !preview.secret_replaced);
+    assert!(!preview.provider.has_secret);
     assert!(matches!(
         providers
             .read_credential_provider(&credentials::CredentialProviderId::new("model:router"))
@@ -4215,8 +4635,8 @@ async fn a_model_provider_is_declared_without_its_key_and_keeps_one_set_later() 
     let created = declare(router_put(None, "Router", false, false))
         .await
         .expect("create without a key");
-    assert!(created.created && !created.credential_replaced);
-    assert!(!created.provider.has_credential);
+    assert!(created.created && !created.secret_replaced);
+    assert!(!created.provider.has_secret);
     assert_eq!(
         created.provider.status,
         api::CredentialProviderStatus::Active
@@ -4227,6 +4647,7 @@ async fn a_model_provider_is_declared_without_its_key_and_keeps_one_set_later() 
         &providers,
         &secrets,
         CredentialProviderPutParams {
+            vault: "6f9619ff-8b86-4011-b42d-00cf4fc964ff".to_owned(),
             provider_id: "router".to_owned(),
             ..router_put(None, "Router", false, false)
         },
@@ -4234,26 +4655,26 @@ async fn a_model_provider_is_declared_without_its_key_and_keeps_one_set_later() 
     )
     .await
     .expect("declare again");
-    assert!(!same.created && !same.credential_replaced);
+    assert!(!same.created && !same.secret_replaced);
     assert_eq!(same.provider.provider_id, "model:router");
     assert_eq!(same.provider.updated_at_ms, created.provider.updated_at_ms);
     let renamed = declare(router_put(None, "Models", false, false))
         .await
         .expect("rename without a key");
-    assert!(!renamed.credential_replaced && !renamed.provider.has_credential);
+    assert!(!renamed.secret_replaced && !renamed.provider.has_secret);
     assert_eq!(renamed.provider.display_name.as_deref(), Some("Models"));
 
     // The first key counts as replaced; a dry run stores nothing.
     let preview = declare(router_put(Some("first-key"), "Models", false, true))
         .await
         .expect("dry run");
-    assert!(!preview.created && preview.credential_replaced);
-    assert!(preview.provider.has_credential);
+    assert!(!preview.created && preview.secret_replaced);
+    assert!(preview.provider.has_secret);
     assert_eq!(stored_key(&providers, &secrets).await, None);
     let set = declare(router_put(Some("first-key"), "Models", false, false))
         .await
         .expect("set the first key");
-    assert!(set.credential_replaced && set.provider.has_credential);
+    assert!(set.secret_replaced && set.provider.has_secret);
     assert_eq!(
         stored_key(&providers, &secrets).await.as_deref(),
         Some("first-key")
@@ -4268,7 +4689,7 @@ async fn a_model_provider_is_declared_without_its_key_and_keeps_one_set_later() 
     )
     .await
     .expect("declare again");
-    assert!(!same.credential_replaced);
+    assert!(!same.secret_replaced);
     assert_eq!(same.provider.updated_at_ms, set.provider.updated_at_ms);
 
     // Left out: unchanged with its settings as stored, and kept while other
@@ -4276,16 +4697,16 @@ async fn a_model_provider_is_declared_without_its_key_and_keeps_one_set_later() 
     let same = declare(router_put(None, "Models", false, false))
         .await
         .expect("declare without the key");
-    assert!(!same.credential_replaced && same.provider.has_credential);
+    assert!(!same.secret_replaced && same.provider.has_secret);
     assert_eq!(same.provider.updated_at_ms, set.provider.updated_at_ms);
     let preview = declare(router_put(None, "Router", false, true))
         .await
         .expect("dry run");
-    assert!(!preview.credential_replaced && preview.provider.has_credential);
+    assert!(!preview.secret_replaced && preview.provider.has_secret);
     let renamed = declare(router_put(None, "Router", false, false))
         .await
         .expect("rename keeping the key");
-    assert!(!renamed.credential_replaced && renamed.provider.has_credential);
+    assert!(!renamed.secret_replaced && renamed.provider.has_secret);
     assert_eq!(
         stored_key(&providers, &secrets).await.as_deref(),
         Some("first-key")
@@ -4296,24 +4717,24 @@ async fn a_model_provider_is_declared_without_its_key_and_keeps_one_set_later() 
     let replaced = declare(router_put(Some("second-key"), "Router", false, false))
         .await
         .expect("replace the key");
-    assert!(replaced.credential_replaced);
+    assert!(replaced.secret_replaced);
     assert_eq!(
         stored_key(&providers, &secrets).await.as_deref(),
         Some("second-key")
     );
     assert!(secrets.read_secret(&first).await.is_err());
 
-    // clearCredential removes it; a dry run only reports that.
+    // clearSecret removes it; a dry run only reports that.
     let second = stored_secret_id(&providers).await.expect("second key");
     let preview = declare(router_put(None, "Router", true, true))
         .await
         .expect("dry run");
-    assert!(preview.credential_replaced && !preview.provider.has_credential);
+    assert!(preview.secret_replaced && !preview.provider.has_secret);
     assert!(stored_key(&providers, &secrets).await.is_some());
     let cleared = declare(router_put(None, "Router", true, false))
         .await
         .expect("clear the key");
-    assert!(cleared.credential_replaced && !cleared.provider.has_credential);
+    assert!(cleared.secret_replaced && !cleared.provider.has_secret);
     assert_eq!(stored_key(&providers, &secrets).await, None);
     assert!(secrets.read_secret(&second).await.is_err());
 
@@ -4321,11 +4742,11 @@ async fn a_model_provider_is_declared_without_its_key_and_keeps_one_set_later() 
     let same = declare(router_put(None, "Router", true, false))
         .await
         .expect("clear again");
-    assert!(!same.credential_replaced && !same.provider.has_credential);
+    assert!(!same.secret_replaced && !same.provider.has_secret);
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn a_provider_declaration_refuses_what_cannot_hold_or_lose_a_credential() {
+async fn a_provider_declaration_refuses_what_cannot_hold_or_lose_a_secret() {
     let providers = credentials::InMemoryCredentialProviderStore::new();
     let secrets = credentials::InMemorySecretStore::new();
     let kind = |result: Result<CredentialProviderPutResponse, AgentApiError>| {
@@ -4346,7 +4767,7 @@ async fn a_provider_declaration_refuses_what_cannot_hold_or_lose_a_credential() 
         AgentApiErrorKind::InvalidRequest
     );
 
-    // Kinds that take no credential have none to clear.
+    // Kinds that take no secret have none to clear.
     let endpoint = api::ModelEndpointConfig {
         base_url: "https://router.example/v1".to_owned(),
         headers: Default::default(),
@@ -4357,12 +4778,13 @@ async fn a_provider_declaration_refuses_what_cannot_hold_or_lose_a_credential() 
             endpoint: endpoint.clone(),
         },
         api::CredentialProviderConfigInput::ModelOAuth {
-            grant_id: "authgrant_model".to_owned(),
+            credential_id: "cred_model".to_owned(),
             audience: None,
             endpoint: None,
         },
     ] {
         let params = CredentialProviderPutParams {
+            vault: "6f9619ff-8b86-4011-b42d-00cf4fc964ff".to_owned(),
             config,
             ..router_put(None, "Router", true, false)
         };
@@ -4374,17 +4796,19 @@ async fn a_provider_declaration_refuses_what_cannot_hold_or_lose_a_credential() 
 
     // A GitHub App needs its private key: it is neither created without one
     // nor cleared, and keeps it when it is left out.
-    let github = |credential: Option<&str>, display_name: &str, clear_credential: bool| {
+    let github = |secret: Option<&str>, display_name: &str, clear_secret: bool| {
         CredentialProviderPutParams {
+            vault: "6f9619ff-8b86-4011-b42d-00cf4fc964ff".to_owned(),
             provider_id: "github".to_owned(),
             display_name: Some(display_name.to_owned()),
             config: api::CredentialProviderConfigInput::GitHubApp {
                 app_id: "12345".to_owned(),
                 api_base_url: None,
             },
-            credential: credential.map(str::to_owned),
-            clear_credential,
+            secret: secret.map(str::to_owned),
+            clear_secret,
             dry_run: false,
+            bindable: None,
         }
     };
     assert_eq!(
@@ -4398,7 +4822,7 @@ async fn a_provider_declaration_refuses_what_cannot_hold_or_lose_a_credential() 
     let renamed = declare_provider(&providers, &secrets, github(None, "Renamed", false), 2)
         .await
         .expect("rename keeping the key");
-    assert!(!renamed.credential_replaced && renamed.provider.has_credential);
+    assert!(!renamed.secret_replaced && renamed.provider.has_secret);
     assert_eq!(
         kind(declare_provider(&providers, &secrets, github(None, "Renamed", true), 3).await),
         AgentApiErrorKind::InvalidRequest
@@ -4414,7 +4838,7 @@ async fn a_provider_declaration_refuses_what_cannot_hold_or_lose_a_credential() 
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn a_change_to_a_kind_without_a_credential_drops_the_stored_key() {
+async fn a_change_to_a_kind_without_a_secret_drops_the_stored_key() {
     let providers = credentials::InMemoryCredentialProviderStore::new();
     let secrets = credentials::InMemorySecretStore::new();
     declare_provider(
@@ -4428,6 +4852,7 @@ async fn a_change_to_a_kind_without_a_credential_drops_the_stored_key() {
     let key = stored_secret_id(&providers).await.expect("key");
 
     let endpoint_only = CredentialProviderPutParams {
+        vault: "6f9619ff-8b86-4011-b42d-00cf4fc964ff".to_owned(),
         config: api::CredentialProviderConfigInput::ModelEndpoint {
             endpoint: api::ModelEndpointConfig {
                 base_url: "https://router.example/v1".to_owned(),
@@ -4440,7 +4865,7 @@ async fn a_change_to_a_kind_without_a_credential_drops_the_stored_key() {
     let changed = declare_provider(&providers, &secrets, endpoint_only, 2)
         .await
         .expect("change the kind");
-    assert!(changed.credential_replaced && !changed.provider.has_credential);
+    assert!(changed.secret_replaced && !changed.provider.has_secret);
     assert!(secrets.read_secret(&key).await.is_err());
 }
 
@@ -4471,7 +4896,8 @@ impl credentials::SecretStore for RacingProviderSecrets<'_> {
                 credentials::CredentialProviderRecord {
                     credential_secret: Some(credentials::SecretId::new("authsec_racer")),
                     ..current
-                },
+                }
+                .into(),
                 expected.as_ref(),
             )
             .await?;
@@ -4532,4 +4958,195 @@ async fn setting_a_first_provider_key_loses_to_a_concurrent_one_and_cleans_up() 
     let ours = secrets.stored.lock().unwrap().clone();
     assert_eq!(ours.len(), 1);
     assert!(secrets.inner.read_secret(&ours[0]).await.is_err());
+}
+
+/// GitHub as an App installation sees it: one installation, and a token
+/// minted for it on request.
+struct OneInstallationGitHub {
+    minted: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl credentials::GitHubApiClient for OneInstallationGitHub {
+    async fn list_installations(
+        &self,
+        _api_base_url: &str,
+        _app_jwt: &credentials::SecretValue,
+    ) -> Result<Vec<credentials::GitHubInstallation>, credentials::GitHubAppError> {
+        Ok(vec![credentials::GitHubInstallation {
+            installation_id: 678,
+            account_login: Some("acme".to_owned()),
+            repository_selection: Some("selected".to_owned()),
+            permissions: serde_json::json!({"contents": "read"}),
+        }])
+    }
+
+    async fn create_installation_token(
+        &self,
+        _api_base_url: &str,
+        app_jwt: &credentials::SecretValue,
+        installation_id: i64,
+    ) -> Result<credentials::GitHubInstallationToken, credentials::GitHubAppError> {
+        assert!(!app_jwt.expose().is_empty(), "minted with a signed app jwt");
+        assert_eq!(installation_id, 678);
+        self.minted
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(credentials::GitHubInstallationToken {
+            token: credentials::SecretValue::new("ghs_installation"),
+            expires_at_ms: i64::MAX,
+        })
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_github_app_in_a_shared_vault_mints_for_a_universe_that_has_the_vault() {
+    use crate::credential_vaults::{
+        CredentialReference, VaultDirectory, resolve_reference_vault, testing::MemoryVaults,
+    };
+
+    let universe = uuid::Uuid::from_u128(1);
+    let shared = uuid::Uuid::from_u128(10);
+    let github = Arc::new(OneInstallationGitHub {
+        minted: Default::default(),
+    });
+    let vaults = MemoryVaults::new();
+    let team = vaults.shared_with_clients(
+        shared,
+        "team",
+        Arc::new(
+            credentials::HttpOAuthTokenClient::new().expect("an OAuth client that is never used"),
+        ),
+        github.clone(),
+    );
+
+    // The App and its key, declared in the shared vault.
+    let key = include_str!("../../../../credentials/testdata/github_app_test_key.pem");
+    let (draft, clear_secret) = github_api::credential_provider_put_draft(
+        CredentialProviderPutParams {
+            vault: "6f9619ff-8b86-4011-b42d-00cf4fc964ff".to_owned(),
+            provider_id: "github".to_owned(),
+            display_name: None,
+            config: api::CredentialProviderConfigInput::GitHubApp {
+                app_id: "12345".to_owned(),
+                api_base_url: None,
+            },
+            secret: Some(key.to_owned()),
+            clear_secret: false,
+            dry_run: false,
+            bindable: None,
+        },
+        1,
+    )
+    .expect("provider draft");
+    github_api::declare_credential_provider(
+        team.providers.as_ref(),
+        team.secrets.as_ref(),
+        draft,
+        clear_secret,
+        false,
+        credentials_api::ProviderVault {
+            vault_id: shared,
+            bindable_default: false,
+        },
+    )
+    .await
+    .expect("declare the App");
+
+    // The installation credential as the installation credential path drafts it:
+    // brokered, so in a shared vault it needs its audience.
+    let provider = team
+        .providers
+        .read_credential_provider(&credentials::CredentialProviderId::new("github"))
+        .await
+        .expect("the App");
+    let installation = github
+        .list_installations(
+            "https://api.github.com",
+            &credentials::SecretValue::new("jwt"),
+        )
+        .await
+        .expect("installations")
+        .remove(0);
+    let credential = crate::gateway::request_context::with_request_context(
+        crate::gateway::request_context::RequestContext::local(api::AccessScope::Deployment),
+        async {
+            github_api::github_installation_credential_draft(
+                &provider,
+                &installation,
+                Some("cred_install".to_owned()),
+                None,
+                credentials::CredentialExposure::Brokered,
+                2,
+            )
+        },
+    )
+    .await
+    .expect("installation credential draft");
+    credential
+        .clone()
+        .into_record()
+        .validate_for_shared_vault()
+        .expect("an installation credential carries the audience a shared vault requires");
+    team.credentials
+        .create_credential(credential)
+        .await
+        .expect("store the installation credential");
+
+    // A universe that has the vault reaches the credential through it, named
+    // or not, and the vault's own broker mints the installation token.
+    vaults.attach(universe, &[shared]);
+    let credential_id = credentials::CredentialId::new("cred_install");
+    for named in [Some("team"), None] {
+        assert_eq!(
+            resolve_reference_vault(
+                &vaults,
+                universe,
+                named,
+                CredentialReference::Credential(&credential_id)
+            )
+            .await,
+            Ok(shared),
+            "{named:?}"
+        );
+    }
+    let audience = credentials::TokenAudience::GitHubApi("https://api.github.com".to_owned());
+    let token = vaults
+        .vault(shared)
+        .broker()
+        .bearer_token(&credential_id, &audience)
+        .await
+        .expect("minted through the shared vault");
+    assert_eq!(token.expose(), "ghs_installation");
+    assert_eq!(github.minted.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // The universe's own vault holds no such credential.
+    assert!(
+        vaults
+            .vault(universe)
+            .broker()
+            .bearer_token(&credential_id, &audience)
+            .await
+            .is_err()
+    );
+}
+
+#[test]
+fn a_shared_vault_refuses_a_model_provider_that_uses_a_sign_in_credential() {
+    let sign_in =
+        credentials::CredentialProviderConfig::ModelOAuth(credentials::ModelOAuthConfig {
+            credential_id: credentials::CredentialId::new("cred_model"),
+            audience: None,
+            endpoint: None,
+        });
+    let api_key =
+        credentials::CredentialProviderConfig::ModelApiKey(credentials::ModelApiKeyConfig {
+            endpoint: None,
+        });
+
+    let error = credentials_api::refuse_model_oauth_in_shared_vault(true, &sign_in)
+        .expect_err("refused in a shared vault");
+    assert_eq!(error.kind, AgentApiErrorKind::InvalidRequest);
+    // The same provider is fine in a universe's own vault, and an API key
+    // provider is fine in either.
+    credentials_api::refuse_model_oauth_in_shared_vault(false, &sign_in).expect("own vault");
+    credentials_api::refuse_model_oauth_in_shared_vault(true, &api_key).expect("API key");
 }

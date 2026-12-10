@@ -7,7 +7,8 @@ use std::sync::Arc;
 use api::{
     AgentApiErrorKind, DeploymentApiService, DeploymentUniverseCreateParams,
     DeploymentUniverseDeleteParams, DeploymentUniverseHandlePutParams,
-    DeploymentUniverseReadParams,
+    DeploymentUniverseReadParams, DeploymentUniverseVaultsPutParams, DeploymentVaultCreateParams,
+    DeploymentVaultDeleteParams,
 };
 use temporal_runtime::{
     DeploymentStores, UniverseRuntime,
@@ -55,6 +56,7 @@ async fn universes_are_addressed_by_uuid_or_handle() -> anyhow::Result<()> {
             calling(
                 deployment_caller(),
                 operator.create_universe(DeploymentUniverseCreateParams {
+                    vaults: Vec::new(),
                     universe_id: universe_id.to_string(),
                     handle: handle.map(str::to_owned),
                     metadata: Default::default(),
@@ -161,6 +163,127 @@ async fn universes_are_addressed_by_uuid_or_handle() -> anyhow::Result<()> {
 
     for universe_id in [named, derived] {
         let _ = store_pg::delete_universe(&pool, universe_id).await;
+    }
+    result
+}
+
+/// A universe's own vault is never deleted through the vault methods, and a
+/// repeated universe create ignores its `vaults`, even one that no longer
+/// exists.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires ./dev.sh infra or compatible Temporal + Postgres env"]
+async fn vault_methods_leave_own_vaults_alone_and_repeated_creates_ignore_vaults()
+-> anyhow::Result<()> {
+    let _ = dotenvy::dotenv();
+    if std::env::var("LIGHTSPEED_TEST_POSTGRES_URL").is_err()
+        && std::env::var("LIGHTSPEED_POSTGRES_URL").is_err()
+    {
+        anyhow::bail!(
+            "LIGHTSPEED_TEST_POSTGRES_URL or LIGHTSPEED_POSTGRES_URL must be set; run ./dev.sh infra and source scripts/dev/env.sh"
+        );
+    }
+    let stores = DeploymentStores::from_env().await?;
+    let pool = stores.pool().clone();
+    let runtime = Arc::new(UniverseRuntime::new(
+        connect_temporal(&TemporalConnectionConfig::from_env()?).await?,
+        format!("deployment-vaults-live-{}", Uuid::new_v4().simple()),
+        Some("http://127.0.0.1:18080".to_owned()),
+        stores,
+    )?);
+    let operator = GatewayDeploymentApi::new(runtime.clone());
+
+    let universe_id = Uuid::new_v4();
+    let suffix = &Uuid::new_v4().simple().to_string()[..12];
+    let vault_handle = format!("live-vault-{suffix}");
+
+    let result = async {
+        let create = |vaults: Vec<String>| {
+            calling(
+                deployment_caller(),
+                operator.create_universe(DeploymentUniverseCreateParams {
+                    vaults,
+                    universe_id: universe_id.to_string(),
+                    handle: Some(format!("live-{suffix}")),
+                    metadata: Default::default(),
+                    protected: false,
+                    expires_at_ms: None,
+                }),
+            )
+        };
+        let delete_vault = |vault: String| {
+            calling(
+                deployment_caller(),
+                operator.delete_vault(DeploymentVaultDeleteParams { vault }),
+            )
+        };
+
+        let vault = calling(
+            deployment_caller(),
+            operator.create_vault(DeploymentVaultCreateParams {
+                vault_id: None,
+                handle: vault_handle.clone(),
+                display_name: None,
+                metadata: Default::default(),
+            }),
+        )
+        .await?
+        .vault;
+        let created = create(vec![vault_handle.clone()]).await?;
+        assert!(created.created);
+
+        // The universe's own vault has the universe's id and is not a shared
+        // vault: deleting it by that id names nothing.
+        let error = delete_vault(universe_id.to_string()).await.unwrap_err();
+        assert_eq!(error.kind, AgentApiErrorKind::NotFound);
+
+        // An attached shared vault cannot be deleted; once detached it can.
+        let error = delete_vault(vault_handle.clone()).await.unwrap_err();
+        assert_eq!(error.kind, AgentApiErrorKind::Conflict);
+        calling(
+            deployment_caller(),
+            operator.put_universe_vaults(DeploymentUniverseVaultsPutParams {
+                universe: universe_id.to_string(),
+                vaults: Vec::new(),
+            }),
+        )
+        .await?;
+        let deleted = delete_vault(vault_handle.clone()).await?;
+        assert!(deleted.deleted);
+        assert_eq!(deleted.vault_id, vault.vault_id);
+
+        // Deleting by an unknown id is idempotent; an unknown handle is not
+        // found.
+        assert!(!delete_vault(Uuid::new_v4().to_string()).await?.deleted);
+        let error = delete_vault(format!("nobody-{suffix}")).await.unwrap_err();
+        assert_eq!(error.kind, AgentApiErrorKind::NotFound);
+
+        // Creating the existing universe again ignores its vaults, so a
+        // vault that has gone since does not make the call fail.
+        let again = create(vec![vault_handle.clone()]).await?;
+        assert!(!again.created);
+
+        // A new universe naming a vault that does not exist is refused.
+        let error = calling(
+            deployment_caller(),
+            operator.create_universe(DeploymentUniverseCreateParams {
+                vaults: vec![vault_handle.clone()],
+                universe_id: Uuid::new_v4().to_string(),
+                handle: None,
+                metadata: Default::default(),
+                protected: false,
+                expires_at_ms: None,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind, AgentApiErrorKind::NotFound);
+        anyhow::Ok(())
+    }
+    .await;
+
+    let _ = store_pg::delete_universe(&pool, universe_id).await;
+    if let Ok(vault_id) = store_pg::resolve_shared_vault(&pool, &vault_handle).await {
+        let _ = store_pg::delete_vault(&pool, vault_id).await;
     }
     result
 }

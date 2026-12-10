@@ -75,7 +75,7 @@ async fn materialized(
             model: if anthropic {
                 "claude-sonnet-4-5"
             } else {
-                "gpt-5.1"
+                "gpt-6.1-terra"
             }
             .into(),
         },
@@ -94,6 +94,7 @@ async fn materialized(
         processing_tier: None,
         compaction: None,
         params: None,
+        input_types: None,
     };
     match api_kind {
         ProviderApiKind::OpenAiResponses => serde_json::to_value(

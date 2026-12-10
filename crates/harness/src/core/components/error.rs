@@ -83,6 +83,8 @@ pub enum CommandRejectionKind {
     InteractionAlreadySettled,
     /// The input is fine, but what the session holds gives it nothing to do.
     Refused,
+    /// The run's model is known not to read a kind of input the request attaches.
+    InputTypeUnsupported,
     /// The reducer refused what admission proposed. The caller did nothing
     /// wrong: this is a harness defect that cost one command.
     Internal,

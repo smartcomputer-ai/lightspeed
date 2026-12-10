@@ -30,6 +30,57 @@ fn validate_model_environment_with(is_set: impl Fn(&str) -> bool) -> anyhow::Res
     Ok(())
 }
 
+/// Provider keys the runtime once read as a deployment-wide fallback.
+const RETIRED_PROVIDER_KEYS: [&str; 2] = ["OPENAI_API_KEY", "ANTHROPIC_API_KEY"];
+
+/// The retired provider keys present in the process environment. Call it
+/// before loading a `.env` file: a development `.env` keeps these keys for
+/// the launcher, live tests and evaluation, so only keys an operator put into
+/// the runtime's own environment deserve a warning.
+pub fn retired_provider_keys_in_process_env() -> Vec<&'static str> {
+    RETIRED_PROVIDER_KEYS
+        .into_iter()
+        .filter(|name| optional_env(name).is_some())
+        .collect()
+}
+
+/// Log what the environment says about model access that startup does not
+/// refuse: provider keys the runtime no longer reads, and a missing secrets
+/// master key without which no provider key can be stored.
+pub fn warn_about_model_environment(retired_provider_keys: &[&str]) {
+    let warnings = model_environment_warnings(|name| {
+        if RETIRED_PROVIDER_KEYS.contains(&name) {
+            retired_provider_keys.contains(&name)
+        } else {
+            optional_env(name).is_some()
+        }
+    });
+    for warning in warnings {
+        tracing::warn!(target: "temporal_runtime", "{warning}");
+    }
+}
+
+fn model_environment_warnings(is_set: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for name in RETIRED_PROVIDER_KEYS {
+        if is_set(name) {
+            warnings.push(format!(
+                "{name} is set, but the runtime no longer reads it; declare the provider and its \
+                 key in a credential vault: a universe's own (its Models page, or \
+                 providers/put) or a shared vault attached to it"
+            ));
+        }
+    }
+    if !is_set("LIGHTSPEED_SECRETS_MASTER_KEY") {
+        warnings.push(
+            "LIGHTSPEED_SECRETS_MASTER_KEY is not set: model provider keys cannot be stored, so \
+             no model can be used"
+                .to_owned(),
+        );
+    }
+    warnings
+}
+
 pub fn universe_id_from_env() -> anyhow::Result<Uuid> {
     let universe_id = env::var("LIGHTSPEED_PG_UNIVERSE_ID")
         .map_err(|_| anyhow::anyhow!("LIGHTSPEED_PG_UNIVERSE_ID must be set"))?;
@@ -388,6 +439,118 @@ pub async fn pg_store_from_env() -> anyhow::Result<Arc<PgStore>> {
     Ok(store)
 }
 
+/// The environment variable naming the deployment's model catalog files.
+pub const MODEL_CATALOG_FILES_ENV: &str = "LIGHTSPEED_MODEL_CATALOG_FILES";
+
+/// The built-in model catalog plus the deployment files named by
+/// `LIGHTSPEED_MODEL_CATALOG_FILES`. A file that is missing or invalid fails
+/// startup, naming the file and the location in it.
+pub fn model_catalog_from_env() -> anyhow::Result<Arc<llm_catalog::ModelCatalog>> {
+    model_catalog_from_value(optional_env(MODEL_CATALOG_FILES_ENV).as_deref())
+}
+
+/// The catalog for a `LIGHTSPEED_MODEL_CATALOG_FILES` value: a comma-separated
+/// list of files and directories, applied in order. A directory contributes
+/// its `*.yaml` entries in file-name byte order, skipping names that start
+/// with a dot (a mounted ConfigMap's `..data` links) and following symbolic
+/// links to regular files.
+pub(crate) fn model_catalog_from_value(
+    raw: Option<&str>,
+) -> anyhow::Result<Arc<llm_catalog::ModelCatalog>> {
+    let Some(raw) = raw.filter(|raw| !raw.trim().is_empty()) else {
+        return Ok(llm_catalog::ModelCatalog::builtin());
+    };
+    let paths = catalog_paths(raw)?;
+    let mut files = Vec::with_capacity(paths.len());
+    for path in &paths {
+        let text = std::fs::read_to_string(path).map_err(|error| {
+            anyhow::anyhow!(
+                "invalid {MODEL_CATALOG_FILES_ENV}: cannot read model catalog file {}: {error}",
+                path.display()
+            )
+        })?;
+        files.push((path.display().to_string(), text));
+    }
+    let sources = files
+        .iter()
+        .map(|(name, text)| llm_catalog::CatalogSource { name, text })
+        .collect::<Vec<_>>();
+    let catalog = llm_catalog::ModelCatalog::with_deployment_files(&sources)
+        .map_err(|error| anyhow::anyhow!("invalid {MODEL_CATALOG_FILES_ENV}: {error}"))?;
+    tracing::info!(
+        target: "temporal_runtime",
+        files = ?catalog.deployment_files(),
+        "model catalog: built-in data plus {} deployment file(s)",
+        catalog.deployment_files().len()
+    );
+    Ok(Arc::new(catalog))
+}
+
+fn catalog_paths(raw: &str) -> anyhow::Result<Vec<std::path::PathBuf>> {
+    let mut paths = Vec::new();
+    for segment in raw.split(',') {
+        let segment = segment.trim();
+        if segment.is_empty() {
+            anyhow::bail!(
+                "invalid {MODEL_CATALOG_FILES_ENV}={raw:?}: an entry of the comma-separated list is empty"
+            );
+        }
+        let path = std::path::Path::new(segment);
+        let metadata = std::fs::metadata(path).map_err(|error| {
+            anyhow::anyhow!(
+                "invalid {MODEL_CATALOG_FILES_ENV}: model catalog path {segment}: {error}"
+            )
+        })?;
+        if !metadata.is_dir() {
+            paths.push(path.to_path_buf());
+            continue;
+        }
+        let entries = std::fs::read_dir(path).map_err(|error| {
+            anyhow::anyhow!(
+                "invalid {MODEL_CATALOG_FILES_ENV}: cannot list model catalog directory {segment}: {error}"
+            )
+        })?;
+        let mut files = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                anyhow::anyhow!(
+                    "invalid {MODEL_CATALOG_FILES_ENV}: cannot list model catalog directory {segment}: {error}"
+                )
+            })?;
+            let name = entry.file_name();
+            let bytes = name.as_encoded_bytes();
+            if bytes.starts_with(b".") || !bytes.ends_with(b".yaml") {
+                continue;
+            }
+            let entry_path = entry.path();
+            // Follow symbolic links: a ConfigMap mounts `name.yaml` as a
+            // link into its `..data` directory.
+            match std::fs::metadata(&entry_path) {
+                Ok(metadata) if metadata.is_file() => files.push(entry_path),
+                Ok(_) => {}
+                Err(error) => anyhow::bail!(
+                    "invalid {MODEL_CATALOG_FILES_ENV}: model catalog file {}: {error}",
+                    entry_path.display()
+                ),
+            }
+        }
+        if files.is_empty() {
+            tracing::info!(
+                target: "temporal_runtime",
+                directory = segment,
+                "model catalog directory has no .yaml files"
+            );
+        }
+        files.sort_by(|left, right| {
+            left.file_name()
+                .map(std::ffi::OsStr::as_encoded_bytes)
+                .cmp(&right.file_name().map(std::ffi::OsStr::as_encoded_bytes))
+        });
+        paths.extend(files);
+    }
+    Ok(paths)
+}
+
 fn optional_env(key: &str) -> Option<String> {
     env::var(key).ok().filter(|value| !value.is_empty())
 }
@@ -395,6 +558,147 @@ fn optional_env(key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write(path: &std::path::Path, text: &str) -> String {
+        std::fs::write(path, text).expect("write catalog file");
+        path.display().to_string()
+    }
+
+    #[test]
+    fn catalog_files_unset_means_builtin_only() {
+        for raw in [None, Some(""), Some("  ")] {
+            let catalog = model_catalog_from_value(raw).expect("built-in catalog");
+            assert!(catalog.deployment_files().is_empty());
+        }
+    }
+
+    #[test]
+    fn catalog_files_apply_in_the_order_given() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = write(
+            &directory.path().join("first.yml"),
+            "version: 1\nproviders:\n  litellm:\n    models:\n      acme:\n        limits: { context: 100000 }\n        name: First\n",
+        );
+        let second = write(
+            &directory.path().join("second.yaml"),
+            "version: 1\nproviders:\n  litellm:\n    models:\n      acme:\n        limits: { context: 200000 }\n",
+        );
+
+        let catalog = model_catalog_from_value(Some(&format!(" {first} , {second} "))).unwrap();
+
+        assert_eq!(catalog.deployment_files(), [first, second]);
+        let resolved = catalog.resolve("litellm", "acme", None);
+        assert_eq!(resolved.input_limit_tokens(), Some(200_000));
+        assert_eq!(resolved.facts.name.as_deref(), Some("First"));
+    }
+
+    #[test]
+    fn catalog_directory_reads_yaml_by_name_and_skips_hidden_entries() {
+        let directory = tempfile::tempdir().unwrap();
+        let mount = directory.path().join("catalog");
+        // A mounted ConfigMap: the files live in a timestamped directory,
+        // `..data` links to it, and each key is a link through `..data`.
+        let data = mount.join("..2026_12_09_00_00_00.000000001");
+        std::fs::create_dir_all(&data).unwrap();
+        write(
+            &data.join("b.yaml"),
+            "version: 1\nmodels:\n  acme:\n    name: B\n",
+        );
+        write(
+            &data.join("a.yaml"),
+            "version: 1\nmodels:\n  acme:\n    name: A\n    tools: true\n",
+        );
+        std::os::unix::fs::symlink(&data, mount.join("..data")).unwrap();
+        for name in ["a.yaml", "b.yaml"] {
+            std::os::unix::fs::symlink(std::path::Path::new("..data").join(name), mount.join(name))
+                .unwrap();
+        }
+        write(&mount.join(".hidden.yaml"), "not: [valid");
+        write(&mount.join("notes.txt"), "not a catalog");
+        std::fs::create_dir(mount.join("nested.yaml")).unwrap();
+
+        let catalog = model_catalog_from_value(mount.to_str()).unwrap();
+
+        let names = catalog
+            .deployment_files()
+            .iter()
+            .map(|file| {
+                std::path::Path::new(file)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["a.yaml", "b.yaml"]);
+        let resolved = catalog.resolve("litellm", "acme", None);
+        assert_eq!(resolved.facts.name.as_deref(), Some("B"));
+        assert_eq!(resolved.facts.tools, Some(true));
+    }
+
+    #[test]
+    fn missing_catalog_file_names_its_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("missing.yaml");
+
+        let error = model_catalog_from_value(missing.to_str())
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("LIGHTSPEED_MODEL_CATALOG_FILES"), "{error}");
+        assert!(error.contains(&missing.display().to_string()), "{error}");
+    }
+
+    #[test]
+    fn invalid_catalog_file_names_file_and_location() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = write(
+            &directory.path().join("site.yaml"),
+            "version: 1\nmodels:\n  acme:\n    contextWindow: 1000\n",
+        );
+
+        let error = model_catalog_from_value(Some(&path))
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains(&format!("{path}:")), "{error}");
+        assert!(error.contains("contextWindow"), "{error}");
+        assert!(error.contains(":4:") || error.contains(":3:"), "{error}");
+    }
+
+    #[test]
+    fn a_catalog_file_with_default_models_fails_startup() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = write(
+            &directory.path().join("site.yaml"),
+            "version: 1\ndefaultModels:\n  agentRun: { providerId: openai, apiKind: \"openai:responses\", model: gpt-6-sol }\n",
+        );
+
+        let error = model_catalog_from_value(Some(&path))
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains(&path), "{error}");
+        assert!(error.contains("defaultModels"), "{error}");
+        assert!(error.contains("per universe"), "{error}");
+    }
+
+    #[test]
+    fn empty_path_segment_is_rejected() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = write(&directory.path().join("a.yaml"), "version: 1\n");
+
+        for raw in [
+            format!("{path},,{path}"),
+            format!("{path},"),
+            format!(",{path}"),
+        ] {
+            let error = model_catalog_from_value(Some(&raw))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("is empty"), "{error}");
+        }
+    }
 
     #[test]
     fn code_queue_is_separate_in_default_and_derived_deployments() {
@@ -430,6 +734,9 @@ mod tests {
     #[test]
     fn retired_model_environment_is_rejected_with_a_configuration_action() {
         validate_model_environment_with(|_| false).unwrap();
+        // Provider keys in the environment only warn: the development `.env`
+        // keeps them for the launcher, live tests and eval.
+        validate_model_environment_with(|name| name == "OPENAI_API_KEY").unwrap();
         for name in ["LIGHTSPEED_CHAT_MODEL", "LIGHTSPEED_CHAT_PROVIDER"] {
             let error = validate_model_environment_with(|candidate| candidate == name).unwrap_err();
             assert!(error.to_string().contains(name));
@@ -468,5 +775,33 @@ mod tests {
             ),
             Err(PgStoreError::MigrationRequired { .. })
         ));
+    }
+
+    #[test]
+    fn model_environment_warns_about_ignored_keys_and_a_missing_master_key() {
+        assert!(
+            model_environment_warnings(|name| name == "LIGHTSPEED_SECRETS_MASTER_KEY").is_empty()
+        );
+
+        let warnings = model_environment_warnings(|name| {
+            matches!(
+                name,
+                "OPENAI_API_KEY" | "ANTHROPIC_API_KEY" | "LIGHTSPEED_SECRETS_MASTER_KEY"
+            )
+        });
+        assert_eq!(warnings.len(), 2);
+        assert!(
+            warnings[0].starts_with("OPENAI_API_KEY is set, but the runtime no longer reads it")
+        );
+        assert!(warnings[1].starts_with("ANTHROPIC_API_KEY is set"));
+
+        let warnings = model_environment_warnings(|_| false);
+        assert_eq!(
+            warnings,
+            [
+                "LIGHTSPEED_SECRETS_MASTER_KEY is not set: model provider keys cannot be stored, so \
+              no model can be used"
+            ]
+        );
     }
 }

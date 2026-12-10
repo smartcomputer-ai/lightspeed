@@ -7,7 +7,7 @@ describe("run processing tier options", () => {
   it("enables processing tiers for both built-in OpenAI API kinds", () => {
     for (const apiKind of ["openai:responses", "openai:completions"]) {
       expect(supportsOpenAiProcessingTier({
-        model: { providerId: "openai", apiKind, model: "gpt-5.6-sol" },
+        model: { providerId: "openai", apiKind, model: "gpt-6.2-sol" },
       })).toBe(true);
     }
   });
@@ -17,7 +17,7 @@ describe("run processing tier options", () => {
       model: {
         providerId: "openrouter",
         apiKind: "openai:completions",
-        model: "openai/gpt-5.6",
+        model: "openai/gpt-6.2-sol",
       },
     })).toBe(false);
     expect(supportsOpenAiProcessingTier({

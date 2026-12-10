@@ -6,8 +6,12 @@
 //! provider request is sent, and the credential travels as a transport header
 //! — it never enters materialized or persisted request blobs.
 //!
-//! `Ok(None)` permits deployment fallback only for built-in provider ids.
-//! Custom providers without a universe record fail before network I/O.
+//! A resolver answers `Ok(None)` when the universe declares no record for a
+//! provider; [`resolve_provider_route`] turns that into
+//! [`ProviderKeyError::NotConfigured`] for every provider id, before any
+//! network I/O. Built-in providers differ only in that a record without an
+//! endpoint uses the client's default transport; a custom provider record
+//! must name its endpoint.
 
 use std::collections::BTreeMap;
 
@@ -21,8 +25,8 @@ use crate::{error::LlmAdapterError, secrets::ResolvedSecretValue};
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ProviderKeyError {
     /// A stored credential record exists for the provider but must not be
-    /// used (disabled, missing credential, unusable grant). Adapters fail the
-    /// request instead of silently falling back to the environment key.
+    /// used (disabled, missing credential, unusable grant, missing or
+    /// mismatched endpoint). Adapters fail the request before any I/O.
     #[error("stored credential for model provider {provider_id} is not usable: {message}")]
     NotUsable {
         provider_id: String,
@@ -38,11 +42,32 @@ pub enum ProviderKeyError {
         message: String,
     },
 
+    /// The universe declares no record for the provider. `message` names the
+    /// provider and where to add it, and is what the user sees, word for word.
+    #[error("{message}")]
+    NotConfigured {
+        provider_id: String,
+        message: String,
+    },
+
     #[error("stored credential lookup failed for model provider {provider_id}: {message}")]
     Backend {
         provider_id: String,
         message: String,
     },
+}
+
+impl ProviderKeyError {
+    /// The provider has no record the universe can use.
+    pub fn not_configured(provider_id: impl Into<String>) -> Self {
+        let provider_id = provider_id.into();
+        Self::NotConfigured {
+            message: format!(
+                "model provider {provider_id} is not configured for this universe; add it under Models"
+            ),
+            provider_id,
+        }
+    }
 }
 
 /// How a resolved provider credential is sent on the wire.
@@ -144,27 +169,36 @@ impl ResolvedProviderAuth {
 /// (`ModelSelection.provider_id`) at provider-send time.
 #[async_trait]
 pub trait ModelProviderResolver: Send + Sync {
+    /// `Ok(None)` when the universe declares no record for the provider.
     async fn resolve_model_provider(
         &self,
         provider_id: &str,
     ) -> Result<Option<ResolvedModelProvider>, ProviderKeyError>;
 }
 
-/// Resolve the stored credential for the request's provider, mapping failures
-/// into the adapter error space. `None` means "use the client-configured key".
+/// Resolve the request's provider through the adapter's resolver, mapping
+/// failures into the adapter error space. An adapter without a resolver gets
+/// `None` and sends the key its client was configured with; this is for
+/// direct users such as tests and the evaluator. With a resolver, resolution
+/// is strict and the provider's auth always comes from it.
 pub(crate) async fn resolve_model_provider(
-    resolver: &dyn ModelProviderResolver,
+    resolver: Option<&dyn ModelProviderResolver>,
     model: &ModelSelection,
 ) -> Result<Option<ResolvedModelProvider>, LlmAdapterError> {
+    let Some(resolver) = resolver else {
+        return Ok(None);
+    };
     resolve_provider_route(
         resolver,
         &model.provider_id,
         provider_api_kind_name(&model.api_kind),
     )
     .await
+    .map(Some)
     .map_err(|error| match error {
-        ProviderKeyError::KeyNotSet { message, .. } => {
-            LlmAdapterError::ProviderKeyNotSet { message }
+        ProviderKeyError::KeyNotSet { message, .. }
+        | ProviderKeyError::NotConfigured { message, .. } => {
+            LlmAdapterError::ProviderNotConfigured { message }
         }
         error => LlmAdapterError::ProviderKeyResolution {
             transient: matches!(error, ProviderKeyError::Backend { .. }),
@@ -173,39 +207,43 @@ pub(crate) async fn resolve_model_provider(
     })
 }
 
-/// Resolve a protocol route without extending the harness's generation model enum.
-/// Only built-in providers may use deployment transport defaults.
+/// Resolve a protocol route without extending the harness's generation model
+/// enum. A provider the universe does not declare is
+/// [`ProviderKeyError::NotConfigured`], whatever its id. Only built-in
+/// providers may leave the endpoint to the client's default transport, and
+/// then only for their own API family: that transport sends the key to the
+/// provider's own service.
 pub async fn resolve_provider_route(
     resolver: &dyn ModelProviderResolver,
     provider_id: &str,
     api_kind: &str,
-) -> Result<Option<ResolvedModelProvider>, ProviderKeyError> {
-    let resolved = resolver.resolve_model_provider(provider_id).await?;
-    if resolved.is_none() && !is_builtin_provider(provider_id) {
-        return Err(ProviderKeyError::NotUsable {
-            provider_id: provider_id.into(),
-            message: format!(
-                "custom model provider {} has no universe model-provider record",
-                provider_id
-            ),
-        });
+) -> Result<ResolvedModelProvider, ProviderKeyError> {
+    let resolved = resolver
+        .resolve_model_provider(provider_id)
+        .await?
+        .ok_or_else(|| ProviderKeyError::not_configured(provider_id))?;
+    if resolved.endpoint.is_none() {
+        match builtin_admits(provider_id, api_kind) {
+            Some(true) => {}
+            Some(false) => {
+                return Err(ProviderKeyError::NotUsable {
+                    provider_id: provider_id.into(),
+                    message: format!(
+                        "built-in model provider {provider_id} without an endpoint does not admit API kind {api_kind}"
+                    ),
+                });
+            }
+            None => {
+                return Err(ProviderKeyError::NotUsable {
+                    provider_id: provider_id.into(),
+                    message: format!(
+                        "custom model provider {provider_id} has no endpoint configuration"
+                    ),
+                });
+            }
+        }
     }
-    if !is_builtin_provider(provider_id)
-        && resolved
-            .as_ref()
-            .is_some_and(|provider| provider.endpoint.is_none())
-    {
-        return Err(ProviderKeyError::NotUsable {
-            provider_id: provider_id.into(),
-            message: format!(
-                "custom model provider {} has no endpoint configuration",
-                provider_id
-            ),
-        });
-    }
-    if let Some(endpoint) = resolved
-        .as_ref()
-        .and_then(|provider| provider.endpoint.as_ref())
+    if let Some(endpoint) = &resolved.endpoint
         && !endpoint.supports(api_kind)
     {
         return Err(ProviderKeyError::NotUsable {
@@ -219,8 +257,15 @@ pub async fn resolve_provider_route(
     Ok(resolved)
 }
 
-fn is_builtin_provider(provider_id: &str) -> bool {
-    matches!(provider_id, "openai" | "anthropic")
+/// Whether a built-in provider's default transport serves `api_kind`, or
+/// `None` for a provider that is not built in. The default transport goes to
+/// the provider's own service, which speaks only its own API family.
+fn builtin_admits(provider_id: &str, api_kind: &str) -> Option<bool> {
+    match provider_id {
+        "openai" => Some(api_kind.starts_with("openai:")),
+        "anthropic" => Some(api_kind == "anthropic:messages"),
+        _ => None,
+    }
 }
 
 fn provider_api_kind_name(api_kind: &ProviderApiKind) -> &'static str {
@@ -228,21 +273,6 @@ fn provider_api_kind_name(api_kind: &ProviderApiKind) -> &'static str {
         ProviderApiKind::OpenAiResponses => "openai:responses",
         ProviderApiKind::OpenAiCompletions => "openai:completions",
         ProviderApiKind::AnthropicMessages => "anthropic:messages",
-    }
-}
-
-/// Default resolver: no stored credentials exist, so adapters always use the
-/// client's transport-configured key.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct NoStoredModelProviders;
-
-#[async_trait]
-impl ModelProviderResolver for NoStoredModelProviders {
-    async fn resolve_model_provider(
-        &self,
-        _provider_id: &str,
-    ) -> Result<Option<ResolvedModelProvider>, ProviderKeyError> {
-        Ok(None)
     }
 }
 
@@ -299,26 +329,19 @@ impl ModelProviderResolver for StaticModelProviders {
     }
 }
 
-pub type NoStoredProviderKeys = NoStoredModelProviders;
-pub type StaticProviderKeys = StaticModelProviders;
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn no_stored_keys_resolver_returns_none() {
-        let resolver = NoStoredModelProviders;
-
-        let auth = resolver
-            .resolve_model_provider("openai")
-            .await
-            .expect("resolve");
-
-        assert!(auth.is_none());
+    fn selection(api_kind: ProviderApiKind, provider_id: &str) -> ModelSelection {
+        ModelSelection {
+            api_kind,
+            provider_id: provider_id.to_owned(),
+            model: "model".to_owned(),
+        }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn static_resolver_resolves_known_providers() {
         let resolver = StaticModelProviders::new()
             .with_key("openai", "key-123")
@@ -349,35 +372,54 @@ mod tests {
         assert!(missing.is_none());
     }
 
-    #[tokio::test]
-    async fn custom_provider_requires_a_row_and_endpoint_admits_the_selected_api_kind() {
-        let missing = resolve_model_provider(
-            &NoStoredModelProviders,
-            &ModelSelection {
-                api_kind: ProviderApiKind::OpenAiCompletions,
-                provider_id: "openrouter".to_owned(),
-                model: "model".to_owned(),
-            },
-        )
-        .await;
-        assert!(matches!(
-            missing,
-            Err(LlmAdapterError::ProviderKeyResolution { .. })
-        ));
+    #[tokio::test(flavor = "current_thread")]
+    async fn without_a_resolver_the_client_key_is_used() {
+        let resolved =
+            resolve_model_provider(None, &selection(ProviderApiKind::OpenAiResponses, "openai"))
+                .await
+                .expect("no resolution to fail");
+        assert!(resolved.is_none());
+    }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_undeclared_provider_is_not_configured_whatever_its_id() {
+        let resolver = StaticModelProviders::new();
+        for (api_kind, provider_id) in [
+            (ProviderApiKind::OpenAiResponses, "openai"),
+            (ProviderApiKind::OpenAiCompletions, "openai"),
+            (ProviderApiKind::AnthropicMessages, "anthropic"),
+            (ProviderApiKind::OpenAiCompletions, "openrouter"),
+        ] {
+            let error = resolve_model_provider(Some(&resolver), &selection(api_kind, provider_id))
+                .await
+                .expect_err("no record to use");
+            assert!(
+                matches!(error, LlmAdapterError::ProviderNotConfigured { .. }),
+                "{provider_id}: {error:?}"
+            );
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "model provider {provider_id} is not configured for this universe; add it under Models"
+                )
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn custom_provider_needs_an_endpoint_that_admits_the_selected_api_kind() {
         let key_only = StaticModelProviders::new().with_key("openrouter", "key");
         let missing_endpoint = resolve_model_provider(
-            &key_only,
-            &ModelSelection {
-                api_kind: ProviderApiKind::OpenAiCompletions,
-                provider_id: "openrouter".to_owned(),
-                model: "model".to_owned(),
-            },
+            Some(&key_only),
+            &selection(ProviderApiKind::OpenAiCompletions, "openrouter"),
         )
         .await;
         assert!(matches!(
             missing_endpoint,
-            Err(LlmAdapterError::ProviderKeyResolution { .. })
+            Err(LlmAdapterError::ProviderKeyResolution {
+                transient: false,
+                ..
+            })
         ));
 
         let endpoint = ResolvedEndpoint::new(
@@ -394,12 +436,8 @@ mod tests {
             },
         );
         let accepted = resolve_model_provider(
-            &resolver,
-            &ModelSelection {
-                api_kind: ProviderApiKind::OpenAiCompletions,
-                provider_id: "openrouter".to_owned(),
-                model: "model".to_owned(),
-            },
+            Some(&resolver),
+            &selection(ProviderApiKind::OpenAiCompletions, "openrouter"),
         )
         .await
         .expect("accepted")
@@ -410,17 +448,79 @@ mod tests {
         ));
 
         let rejected = resolve_model_provider(
-            &resolver,
-            &ModelSelection {
-                api_kind: ProviderApiKind::OpenAiResponses,
-                provider_id: "openrouter".to_owned(),
-                model: "model".to_owned(),
-            },
+            Some(&resolver),
+            &selection(ProviderApiKind::OpenAiResponses, "openrouter"),
         )
         .await;
         assert!(matches!(
             rejected,
-            Err(LlmAdapterError::ProviderKeyResolution { .. })
+            Err(LlmAdapterError::ProviderKeyResolution {
+                transient: false,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_builtin_provider_record_may_leave_the_endpoint_to_the_client() {
+        let resolver = StaticModelProviders::new().with_key("openai", "stored-key");
+        let resolved = resolve_model_provider(
+            Some(&resolver),
+            &selection(ProviderApiKind::OpenAiResponses, "openai"),
+        )
+        .await
+        .expect("accepted")
+        .expect("provider");
+        assert!(resolved.endpoint.is_none());
+        assert!(matches!(
+            resolved.as_request_auth(),
+            llm_clients::RequestAuth::ApiKey("stored-key")
+        ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_builtin_provider_without_an_endpoint_admits_only_its_own_api_family() {
+        let resolver = StaticModelProviders::new()
+            .with_key("openai", "openai-key")
+            .with_key("anthropic", "anthropic-key");
+        for (provider_id, api_kind) in [
+            ("openai", "openai:responses"),
+            ("openai", "openai:completions"),
+            ("openai", "openai:audio-transcriptions"),
+            ("anthropic", "anthropic:messages"),
+        ] {
+            resolve_provider_route(&resolver, provider_id, api_kind)
+                .await
+                .unwrap_or_else(|error| panic!("{provider_id} {api_kind}: {error}"));
+        }
+        // The default transport would send one provider's key to the other's
+        // service.
+        for (provider_id, api_kind) in [
+            ("anthropic", "openai:audio-transcriptions"),
+            ("anthropic", "openai:responses"),
+            ("anthropic", "openai:completions"),
+            ("openai", "anthropic:messages"),
+        ] {
+            let error = resolve_provider_route(&resolver, provider_id, api_kind)
+                .await
+                .expect_err("another family needs an endpoint");
+            assert!(
+                matches!(&error, ProviderKeyError::NotUsable { provider_id: id, .. } if id == provider_id),
+                "{provider_id} {api_kind}: {error:?}"
+            );
+        }
+        let error = resolve_model_provider(
+            Some(&resolver),
+            &selection(ProviderApiKind::OpenAiResponses, "anthropic"),
+        )
+        .await
+        .expect_err("no key is sent");
+        assert!(matches!(
+            error,
+            LlmAdapterError::ProviderKeyResolution {
+                transient: false,
+                ..
+            }
         ));
     }
 
@@ -440,20 +540,49 @@ mod tests {
             }
         }
         let error = resolve_model_provider(
-            &KeyNotSet,
-            &ModelSelection {
-                api_kind: ProviderApiKind::OpenAiResponses,
-                provider_id: "openai".to_owned(),
-                model: "model".to_owned(),
-            },
+            Some(&KeyNotSet),
+            &selection(ProviderApiKind::OpenAiResponses, "openai"),
         )
         .await
         .expect_err("no key to send");
-        assert!(matches!(error, LlmAdapterError::ProviderKeyNotSet { .. }));
+        assert!(matches!(
+            error,
+            LlmAdapterError::ProviderNotConfigured { .. }
+        ));
         assert_eq!(
             error.to_string(),
             "model provider openai has no API key yet"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn backend_failures_stay_transient() {
+        struct Outage;
+        #[async_trait]
+        impl ModelProviderResolver for Outage {
+            async fn resolve_model_provider(
+                &self,
+                provider_id: &str,
+            ) -> Result<Option<ResolvedModelProvider>, ProviderKeyError> {
+                Err(ProviderKeyError::Backend {
+                    provider_id: provider_id.to_owned(),
+                    message: "connection reset".to_owned(),
+                })
+            }
+        }
+        let error = resolve_model_provider(
+            Some(&Outage),
+            &selection(ProviderApiKind::AnthropicMessages, "anthropic"),
+        )
+        .await
+        .expect_err("lookup failed");
+        assert!(matches!(
+            error,
+            LlmAdapterError::ProviderKeyResolution {
+                transient: true,
+                ..
+            }
+        ));
     }
 }
 
@@ -462,25 +591,21 @@ mod route_tests {
     use super::*;
     #[tokio::test(flavor = "current_thread")]
     async fn transcription_routes_require_matching_explicit_custom_endpoints() {
-        assert!(
-            resolve_provider_route(
-                &NoStoredModelProviders,
-                "openai",
-                "openai:audio-transcriptions"
-            )
+        let undeclared = StaticModelProviders::new();
+        for provider_id in ["openai", "custom"] {
+            let error =
+                resolve_provider_route(&undeclared, provider_id, "openai:audio-transcriptions")
+                    .await
+                    .expect_err("no record to use");
+            assert_eq!(error, ProviderKeyError::not_configured(provider_id));
+        }
+        let builtin = StaticModelProviders::new().with_key("openai", "stored-key");
+        let resolved = resolve_provider_route(&builtin, "openai", "openai:audio-transcriptions")
             .await
-            .unwrap()
-            .is_none()
-        );
-        assert!(matches!(
-            resolve_provider_route(
-                &NoStoredModelProviders,
-                "custom",
-                "openai:audio-transcriptions"
-            )
-            .await,
-            Err(ProviderKeyError::NotUsable { .. })
-        ));
+            .unwrap();
+        assert!(resolved.endpoint.is_none());
+        assert!(resolved.auth.is_some());
+
         let route = ResolvedModelProvider {
             auth: None,
             endpoint: Some(
@@ -492,20 +617,9 @@ mod route_tests {
                 .unwrap(),
             ),
         };
-        struct Resolver(ResolvedModelProvider);
-        #[async_trait]
-        impl ModelProviderResolver for Resolver {
-            async fn resolve_model_provider(
-                &self,
-                _: &str,
-            ) -> Result<Option<ResolvedModelProvider>, ProviderKeyError> {
-                Ok(Some(self.0.clone()))
-            }
-        }
-        let resolver = Resolver(route);
+        let resolver = StaticModelProviders::new().with_provider("custom", route);
         let resolved = resolve_provider_route(&resolver, "custom", "openai:audio-transcriptions")
             .await
-            .unwrap()
             .unwrap();
         assert!(resolved.auth.is_none());
         assert!(matches!(

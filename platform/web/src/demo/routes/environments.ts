@@ -21,6 +21,7 @@ import { displayStatus } from "../fixtures/builders";
 import { demoUniverseActions } from "../access";
 import type { DemoStore, UniverseState } from "../store";
 import { badRequest, conflict, notFound, readBody, universeFor } from "./common";
+import { sharedInventory } from "./vaults";
 
 const IDLE_STAGES = ["pauseAfterMs", "suspendAfterMs", "stopAfterMs", "closeAfterMs"] as const;
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
@@ -234,35 +235,43 @@ function externalRequestId(endpoint: string): string {
 
 function parseCredentialSource(value: unknown): EnvironmentCredentialSource | null {
   if (!isRecord(value)) return null;
-  if (value.type === "authGrant" && typeof value.grantId === "string" && value.grantId) {
-    return { type: "authGrant", grantId: value.grantId };
+  // A source in a shared vault names it; one in the universe's own names none.
+  const vault = typeof value.vault === "string" && value.vault ? { vault: value.vault } : {};
+  if (value.type === "credential" && typeof value.credentialId === "string" && value.credentialId) {
+    return { type: "credential", credentialId: value.credentialId, ...vault };
   }
   if (
-    value.type === "authProviderCredential"
+    value.type === "providerKey"
     && typeof value.providerId === "string"
     && value.providerId
   ) {
-    return { type: "authProviderCredential", providerId: value.providerId };
+    return { type: "providerKey", providerId: value.providerId, ...vault };
   }
   return null;
 }
 
 /// Whether the source resolves to something injectable right now: an active
-/// retrievable grant, or an active model API key provider that holds a key.
-function credentialSourceAvailable(universe: UniverseState, source: EnvironmentCredentialSource): boolean {
-  if (source.type === "authGrant") {
-    return universe.secrets.grants.some(
-      (grant) =>
-        grant.grantId === source.grantId
-        && grant.status === "active"
-        && grant.exposure === "retrievable",
+/// retrievable credential, or an active model API key provider that holds a key.
+function credentialSourceAvailable(store: DemoStore, universe: UniverseState, source: EnvironmentCredentialSource): boolean {
+  if (source.vault && source.vault !== universe.universe.lightspeedUniverseId) {
+    const shared = sharedInventory(store, universe);
+    return source.type === "credential"
+      ? shared.credentials.some((credential) => credential.vault === source.vault && credential.credentialId === source.credentialId && credential.status === "active" && credential.exposure === "retrievable")
+      : shared.providers.some((provider) => provider.vault === source.vault && provider.providerRowId === source.providerId && provider.bindable === true && provider.hasSecret);
+  }
+  if (source.type === "credential") {
+    return universe.secrets.credentials.some(
+      (credential) =>
+        credential.credentialId === source.credentialId
+        && credential.status === "active"
+        && credential.exposure === "retrievable",
     );
   }
   return universe.secrets.providers.some(
     (provider) =>
-      provider.credentialId === source.providerId
+      provider.providerRowId === source.providerId
       && provider.status === "active"
-      && provider.hasCredential
+      && provider.hasSecret
       && provider.config.type === "modelApiKey",
   );
 }
@@ -737,8 +746,8 @@ export function environmentRoutes(store: DemoStore): Hono {
     const envName = typeof body.envName === "string" ? body.envName.trim() : "";
     if (!ENV_NAME.test(envName)) return badRequest(c, "invalid environment variable name");
     const source = parseCredentialSource(body.source);
-    if (!source) return badRequest(c, "source must be an authGrant or authProviderCredential");
-    if (!credentialSourceAvailable(universe, source)) return notFound(c, "credential source not found");
+    if (!source) return badRequest(c, "source must be a credential or providerKey");
+    if (!credentialSourceAvailable(store, universe, source)) return notFound(c, "credential source not found");
     const bound = universe.environmentCredentials.filter(
       (credential) => credential.environmentId === environment.environmentId,
     );

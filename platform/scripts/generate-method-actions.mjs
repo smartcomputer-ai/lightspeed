@@ -1,7 +1,8 @@
 // Regenerates backend/src/routes/method-actions.ts from the core method
-// manifest: the universe action each universe method requires, the methods
-// that act on one session, and the methods no member calls through a
-// universe (deployment and service methods). Run after core methods change:
+// manifest: the universe action each universe method requires, the vault
+// action each vault method requires, the methods that act on one session,
+// and the methods no member calls through a universe (deployment and service
+// methods). Run after core methods change:
 //
 //   node platform/scripts/generate-method-actions.mjs
 import { readFileSync, writeFileSync } from "node:fs";
@@ -14,10 +15,12 @@ const outPath = path.resolve(here, "../backend/src/routes/method-actions.ts");
 
 const { operations } = JSON.parse(readFileSync(manifestPath, "utf8"));
 const actions = [];
+const vaultActions = [];
 const targets = [];
 const unmembered = [];
 for (const spec of [...operations].sort((a, b) => a.operationId.localeCompare(b.operationId))) {
   if (spec.access?.kind === "universe") actions.push(`  ${JSON.stringify(spec.operationId)}: ${JSON.stringify(spec.access.action)},`);
+  else if (spec.access?.kind === "vault") vaultActions.push(`  ${JSON.stringify(spec.operationId)}: ${JSON.stringify(spec.access.action)},`);
   else unmembered.push(`  ${JSON.stringify(spec.operationId)},`);
   if (spec.target === "sessionId") targets.push(`  ${JSON.stringify(spec.operationId)},`);
 }
@@ -31,6 +34,13 @@ import type { CoreUniverseAction } from "@lightspeed-ai/platform-shared";
 /** The universe action each universe method requires. */
 export const METHOD_ACTIONS: Readonly<Record<string, CoreUniverseAction>> = {
 ${actions.join("\n")}
+};
+
+/** The vault action each vault method requires. The method addresses the
+ * vault named by \`vault\`: a universe's own vault (the universe's UUID) or a
+ * shared vault. */
+export const VAULT_METHOD_ACTIONS: Readonly<Record<string, "read" | "configure">> = {
+${vaultActions.join("\n")}
 };
 
 /** Methods that act on one session, named by \`sessionId\`. */

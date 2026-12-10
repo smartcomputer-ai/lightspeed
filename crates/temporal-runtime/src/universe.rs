@@ -17,8 +17,8 @@
 //! from the shared pool and clients.
 
 use std::{
-    collections::BTreeMap,
-    sync::Arc,
+    collections::{BTreeMap, HashMap},
+    sync::{Arc, Mutex as StdMutex},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -35,8 +35,9 @@ use uuid::Uuid;
 
 use crate::{
     config::{DeploymentStores, TaskQueues},
+    credential_vaults::CredentialVaults,
     environments::{gateway::EnvironmentGatewayClientConfig, signals::EnvironmentSignals},
-    gateway::GatewayAgentApi,
+    gateway::{GatewayAgentApi, service::ModelDiscoveryCache},
     subagents::AgentApiSubagentRuntime,
     worker::{ActivityState, AudioTranscoder},
 };
@@ -64,16 +65,16 @@ pub enum UniverseError {
 
 /// Deployment-scoped HTTP clients shared by every universe's runtime state.
 /// All of these are universe-agnostic — per-universe behavior (stored keys,
-/// secrets, grants) comes from the resolver layers wrapped around them — so
+/// secrets, credentials) comes from the resolver layers wrapped around them — so
 /// constructing them once keeps the marginal cost of a cached universe near
-/// zero.
+/// zero. The model clients hold transport settings only (base URL,
+/// organization, project, API version); every key comes from a vault.
 pub struct DeploymentClients {
     pub(crate) openai: Arc<oai::Client>,
     pub(crate) openai_completions: Arc<oai_completions::Client>,
     pub(crate) openai_audio: Arc<oai_audio::Client>,
     pub(crate) anthropic: Arc<am::Client>,
     pub(crate) oauth_token: Arc<dyn OAuthTokenClient>,
-    pub(crate) oauth_metadata: Arc<dyn credentials::OAuthMetadataClient>,
     pub(crate) github: Arc<dyn GitHubApiClient>,
     pub(crate) audio_transcoder: Option<Arc<dyn AudioTranscoder>>,
 }
@@ -81,19 +82,19 @@ pub struct DeploymentClients {
 impl DeploymentClients {
     pub fn from_env() -> anyhow::Result<Self> {
         let openai = Arc::new(
-            oai::Client::new(oai::Config::from_env_allow_missing_key())
+            oai::Client::new(oai::Config::from_env_transport())
                 .map_err(|error| anyhow::anyhow!("construct OpenAI client: {error}"))?,
         );
         let openai_completions = Arc::new(
-            oai_completions::Client::new(oai_completions::Config::from_env_allow_missing_key())
+            oai_completions::Client::new(oai_completions::Config::from_env_transport())
                 .map_err(|error| anyhow::anyhow!("construct OpenAI Completions client: {error}"))?,
         );
         let openai_audio = Arc::new(
-            oai_audio::Client::new(oai_audio::Config::from_env_allow_missing_key())
+            oai_audio::Client::new(oai_audio::Config::from_env_transport())
                 .map_err(|error| anyhow::anyhow!("construct OpenAI audio client: {error}"))?,
         );
         let anthropic = Arc::new(
-            am::Client::new(am::Config::from_env_allow_missing_key())
+            am::Client::new(am::Config::from_env_transport())
                 .map_err(|error| anyhow::anyhow!("construct Anthropic client: {error}"))?,
         );
         let oauth_metadata: Arc<dyn credentials::OAuthMetadataClient> = Arc::new(
@@ -116,7 +117,6 @@ impl DeploymentClients {
             openai_audio,
             anthropic,
             oauth_token,
-            oauth_metadata,
             github,
             audio_transcoder,
         })
@@ -152,9 +152,20 @@ pub struct UniverseRuntime {
     public_base_url: Option<String>,
     stores: DeploymentStores,
     clients: DeploymentClients,
+    /// One broker per vault for the whole process, shared by every
+    /// universe's gateway and worker state.
+    vaults: Arc<CredentialVaults>,
+    /// Model listings keyed by vault and provider, shared by every universe.
+    model_discovery_cache: Arc<ModelDiscoveryCache>,
+    /// Built-in model facts plus the deployment's catalog files, shared by
+    /// every universe's gateway and worker.
+    model_catalog: Arc<llm_catalog::ModelCatalog>,
     environment_gateway: EnvironmentGatewayClientConfig,
     environment_signals: Arc<EnvironmentSignals>,
     states: tokio::sync::Mutex<BTreeMap<Uuid, UniverseEntry>>,
+    /// Gateway APIs bound to a shared vault, for the vault-addressed
+    /// methods.
+    vault_apis: StdMutex<HashMap<Uuid, Arc<GatewayAgentApi>>>,
 }
 
 impl UniverseRuntime {
@@ -177,8 +188,8 @@ impl UniverseRuntime {
     }
 
     /// A local environment listener supplies its own advertised URL. Processes
-    /// without one use the configured remote environment gateway; public OAuth
-    /// callbacks and environment traffic never share an inferred endpoint.
+    /// without one use the configured remote environment gateway; public bot
+    /// webhooks and environment traffic never share an inferred endpoint.
     pub fn new_with_environment_gateway(
         client: Client,
         task_queue: String,
@@ -188,15 +199,21 @@ impl UniverseRuntime {
     ) -> anyhow::Result<Self> {
         let environment_gateway =
             EnvironmentGatewayClientConfig::from_env(environment_gateway_url.as_deref())?;
+        let clients = DeploymentClients::from_env()?;
+        let vaults = Arc::new(CredentialVaults::from_deployment(&stores, &clients));
         Ok(Self {
             client,
             task_queues: TaskQueues::derived_from(task_queue),
             public_base_url,
             stores,
-            clients: DeploymentClients::from_env()?,
+            clients,
+            vaults,
+            model_discovery_cache: ModelDiscoveryCache::shared(),
+            model_catalog: llm_catalog::ModelCatalog::builtin(),
             environment_gateway,
             environment_signals: Arc::new(EnvironmentSignals::default()),
             states: tokio::sync::Mutex::new(BTreeMap::new()),
+            vault_apis: StdMutex::new(HashMap::new()),
         })
     }
 
@@ -205,6 +222,18 @@ impl UniverseRuntime {
     pub fn with_task_queues(mut self, task_queues: TaskQueues) -> Self {
         self.task_queues = task_queues;
         self
+    }
+
+    /// Use a model catalog with the deployment's files; the built-in data
+    /// alone by default.
+    pub fn with_model_catalog(mut self, catalog: Arc<llm_catalog::ModelCatalog>) -> Self {
+        self.model_catalog = catalog;
+        self
+    }
+
+    /// The model catalog every universe's gateway and worker use.
+    pub fn model_catalog(&self) -> &Arc<llm_catalog::ModelCatalog> {
+        &self.model_catalog
     }
 
     /// The sessions task queue.
@@ -238,11 +267,48 @@ impl UniverseRuntime {
         &self.environment_signals
     }
 
+    /// The deployment's credential vaults.
+    pub fn vaults(&self) -> &Arc<CredentialVaults> {
+        &self.vaults
+    }
+
+    /// A gateway API whose provider and credential methods act on a shared
+    /// vault, built once per vault over the shared clients. Its store is
+    /// bound to no universe: only the bodies behind the vault-addressed
+    /// methods are meant to be called on it.
+    pub(crate) fn vault_api(&self, vault_id: Uuid) -> Arc<GatewayAgentApi> {
+        let mut apis = self
+            .vault_apis
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        apis.entry(vault_id)
+            .or_insert_with(|| Arc::new(self.api_builder(self.vaults.store(vault_id)).build()))
+            .clone()
+    }
+
+    /// Forget what this process built for a shared vault that is gone.
+    pub(crate) fn evict_vault(&self, vault_id: Uuid) {
+        self.vault_apis
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&vault_id);
+        self.forget_vault(vault_id);
+    }
+
+    /// Drop the vault's bundle and the model listings made through it. For
+    /// a universe's own vault this is the universe id.
+    fn forget_vault(&self, vault_id: Uuid) {
+        self.vaults.evict(vault_id);
+        self.model_discovery_cache.evict_vault(vault_id);
+    }
+
     /// Drop the universe's cached runtime state (operator purge). In-flight
     /// work holding an `Arc` finishes on the old state; nothing durable is
     /// lost because states hold no durable data.
     pub async fn evict(&self, universe_id: Uuid) {
         self.states.lock().await.remove(&universe_id);
+        // The universe's own vault has its id.
+        self.forget_vault(universe_id);
         self.stores.evict_universe_blobs(universe_id);
         self.environment_signals.revoke_universe(universe_id);
     }
@@ -284,6 +350,7 @@ impl UniverseRuntime {
                 .map_err(|error| UniverseError::Runtime(error.into()))?
             {
                 states.remove(&universe_id);
+                self.forget_vault(universe_id);
                 return Err(UniverseError::Unknown { universe_id });
             }
             if let Some(entry) = states.get_mut(&universe_id) {
@@ -293,7 +360,9 @@ impl UniverseRuntime {
         if let Some(entry) = states.get_mut(&universe_id) {
             entry.last_used_ms = now_ms;
             let state = entry.state.clone();
-            evict_universe_states(&mut states, now_ms, universe_id);
+            for evicted in evict_universe_states(&mut states, now_ms, universe_id) {
+                self.forget_vault(evicted);
+            }
             return Ok(state);
         }
         let exists = store_pg::universe_exists(self.stores.pool(), universe_id)
@@ -311,7 +380,9 @@ impl UniverseRuntime {
                 validated_at_ms: now_ms,
             },
         );
-        evict_universe_states(&mut states, now_ms, universe_id);
+        for evicted in evict_universe_states(&mut states, now_ms, universe_id) {
+            self.forget_vault(evicted);
+        }
         Ok(state)
     }
 
@@ -474,29 +545,14 @@ impl UniverseRuntime {
         universe_id: Uuid,
     ) -> Result<UniverseState, UniverseError> {
         let store = self.stores.store_for(universe_id);
-        let mut api = GatewayAgentApi::builder(self.client.clone(), store.clone())
-            .with_task_queue(self.task_queues.sessions.clone())
-            .with_bot_task_queue(self.task_queues.bots.clone())
-            .with_code_task_queue(self.task_queues.code.clone())
-            .with_oauth_token_client(self.clients.oauth_token.clone())
-            .with_oauth_metadata_client(self.clients.oauth_metadata.clone())
-            .with_github_api_client(self.clients.github.clone())
-            .with_model_discovery_clients(
-                self.clients.openai.clone(),
-                self.clients.anthropic.clone(),
-            )
-            .with_environment_gateway(self.environment_gateway.clone())
-            .with_environment_signals(self.environment_signals.clone());
-        if let Some(public_base_url) = &self.public_base_url {
-            api = api.with_public_base_url(public_base_url.clone());
-        }
-        let api = Arc::new(api.build());
+        let api = Arc::new(self.api_builder(store.clone()).build());
         let subagent_runtime = Arc::new(AgentApiSubagentRuntime::new(api.clone()));
         let activities = Arc::new(
             ActivityState::from_pg_store_with_shared_clients(
                 store.clone(),
                 Some(subagent_runtime),
                 &self.clients,
+                self.vaults.clone(),
                 self.client.clone(),
                 self.environment_gateway.clone(),
             )?
@@ -510,6 +566,30 @@ impl UniverseRuntime {
             activities,
         })
     }
+
+    /// A gateway API over `store` with the deployment's shared clients,
+    /// vaults and model listings.
+    fn api_builder(&self, store: Arc<PgStore>) -> crate::gateway::GatewayAgentApiBuilder {
+        let api = GatewayAgentApi::builder(self.client.clone(), store)
+            .with_task_queue(self.task_queues.sessions.clone())
+            .with_bot_task_queue(self.task_queues.bots.clone())
+            .with_code_task_queue(self.task_queues.code.clone())
+            .with_oauth_token_client(self.clients.oauth_token.clone())
+            .with_github_api_client(self.clients.github.clone())
+            .with_model_discovery_clients(
+                self.clients.openai.clone(),
+                self.clients.anthropic.clone(),
+            )
+            .with_credential_vaults(self.vaults.clone())
+            .with_model_discovery_cache(self.model_discovery_cache.clone())
+            .with_model_catalog(self.model_catalog.clone())
+            .with_environment_gateway(self.environment_gateway.clone())
+            .with_environment_signals(self.environment_signals.clone());
+        match &self.public_base_url {
+            Some(public_base_url) => api.with_public_base_url(public_base_url.clone()),
+            None => api,
+        }
+    }
 }
 
 fn now_ms() -> u64 {
@@ -519,25 +599,33 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn evict_universe_states(states: &mut BTreeMap<Uuid, UniverseEntry>, now_ms: u64, just_used: Uuid) {
+/// Evict idle and over-cap universe states, returning the universes evicted
+/// so the caller can let go of what it caches per universe beside them.
+fn evict_universe_states(
+    states: &mut BTreeMap<Uuid, UniverseEntry>,
+    now_ms: u64,
+    just_used: Uuid,
+) -> Vec<Uuid> {
     let last_used = states
         .iter()
         .map(|(universe_id, entry)| (*universe_id, entry.last_used_ms))
         .collect::<BTreeMap<_, _>>();
-    for universe_id in plan_universe_evictions(
+    let evicted = plan_universe_evictions(
         &last_used,
         now_ms,
         UNIVERSE_IDLE_EVICT_MS,
         UNIVERSE_CACHE_CAP,
         just_used,
-    ) {
-        states.remove(&universe_id);
+    );
+    for universe_id in &evicted {
+        states.remove(universe_id);
         tracing::debug!(
             target: "temporal_runtime",
             universe_id = %universe_id,
             "evicted idle universe state"
         );
     }
+    evicted
 }
 
 /// Pure eviction plan over last-used timestamps: drop everything idle longer

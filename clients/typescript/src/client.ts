@@ -287,10 +287,19 @@ export class LightspeedClient extends LightspeedHelpers {
       if (typeof value !== "string" || !value || value === "." || value === "..") throw new TypeError(`Invalid path parameter ${field}`);
       return encodeURIComponent(value);
     });
-    if (spec.method === "GET" && Object.keys(body).length) throw new TypeError("Unexpected query parameters");
+    const url = new URL(this.endpoint + path.slice("/api/v1".length));
+    // A read takes its other parameters, such as a filter, in the query string.
+    if (spec.method === "GET") {
+      for (const [name, value] of Object.entries(body)) {
+        delete body[name];
+        if (value === undefined || value === null) continue;
+        if (typeof value !== "string" && typeof value !== "number" && typeof value !== "boolean") throw new TypeError(`Invalid query parameter ${name}`);
+        url.searchParams.set(name, String(value));
+      }
+    }
     const headers = await this.buildHeaders(options.headers);
     headers.set("content-type", "application/json");
-    const response = await this.send(this.endpoint + path.slice("/api/v1".length), {
+    const response = await this.send(url, {
       method: spec.method, headers, ...(options.signal ? { signal: options.signal } : {}),
       ...(spec.method === "GET" || !Object.keys(body).length ? {} : { body: JSON.stringify(body) }),
     }, options.signal);

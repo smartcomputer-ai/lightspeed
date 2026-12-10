@@ -1,5 +1,6 @@
 import { defaultEnvironmentAttachment, environmentAttachments, isEnvironmentAttached } from "@/lib/sessions/resource-features";
 import { demoUniverseActions } from "../access";
+import { controlledSessionBotId } from "@/lib/sessions/lifecycle-controller";
 import { modelFromConfig } from "@/lib/model-defaults";
 /// Session routes over the engine simulation: the sessions browser, the
 /// transcript's long-poll tail, run control, and the settings sheet. Shapes
@@ -11,6 +12,7 @@ import {
   attachmentUploadSchema,
   canCloseSession,
   canDeleteSession,
+  canRenameSession,
   externalSessionEngineSchema,
   sessionMessageSchema,
   sessionSteerSchema,
@@ -31,10 +33,12 @@ import {
   setInstructions,
   startRun,
   steerRun,
+  unsupportedInputRefusal,
   waitForEvents,
 } from "../engine";
 import { sessionSummary, type DemoStore, type SessionRecord, type UniverseState } from "../store";
 import { badRequest, conflict, intQuery, notFound, readBody, universeFor } from "./common";
+import { managedEditAttachment, managedEditRefusal } from "../template-lock";
 import { discoverDemoAgents } from "./environments";
 
 /// What a session start consumes from a profile, whichever source it came
@@ -190,6 +194,25 @@ export function sessionRoutes(store: DemoStore): Hono {
     return c.json({ access });
   });
 
+  /// Makes a shared root session private again: its creator and Owners
+  /// see it. A bot's sessions stay shared, like the bot.
+  app.post("/:id/sessions/:sessionId/unshare", (c) => {
+    const found = lookup(c);
+    if (!found) return notFound(c, "not found in engine");
+    const view = found.session.view;
+    if (view.origin) return conflict(c, "a sub-agent's session follows its root session");
+    if (controlledSessionBotId(view.integration, view.metadata)) return conflict(c, "a bot's session follows its bot, which is shared with the universe");
+    if (view.access?.visibility !== "universe") return conflict(c, "the session is not shared with the universe");
+    const actions = demoUniverseActions(store, found.universe);
+    const creator = view.access.createdBy?.kind === "actor" && view.access.createdBy.id === store.currentUser.id;
+    if (!actions.has("accessPrivateSessions") && !(creator && actions.has("shareSession"))) return notFound(c, "not found in engine");
+    const access = { ...view.access, visibility: "restricted" as const };
+    for (const record of found.universe.sessions.values()) {
+      if (record.view.retention.rootSessionId === view.id) record.view.access = access;
+    }
+    return c.json({ access });
+  });
+
   app.get("/:id/sessions/:sessionId", (c) => {
     const found = lookup(c);
     found?.session.onOpen?.();
@@ -198,6 +221,21 @@ export function sessionRoutes(store: DemoStore): Hono {
     return c.json(showsContext
       ? { ...view, activeContext: { ...view.activeContext, revision: activeContext.revision, entries: activeContext.entries } }
       : view);
+  });
+
+  /// Renames a session the member may rename; null clears the name.
+  app.put("/:id/sessions/:sessionId/name", async (c) => {
+    const found = lookup(c);
+    if (!found) return notFound(c, "not found in engine");
+    const access = found.session.view.access;
+    if (!canRenameSession(demoUniverseActions(store, found.universe), access.createdBy?.kind === "actor" && access.createdBy.id === store.currentUser.id, access.visibility === "universe")) {
+      return c.json({ error: "universe permission required: controlSession" }, 403);
+    }
+    const body = await readBody<{ displayName?: unknown }>(c);
+    const name = typeof body.displayName === "string" ? body.displayName.trim() : body.displayName;
+    if (name !== null && (typeof name !== "string" || !name || name.length > 200)) return badRequest(c, "invalid session name");
+    found.session.view.displayName = name;
+    return c.json(found.session.view);
   });
 
   /// Put replaces the whole map; an empty map clears it.
@@ -436,6 +474,9 @@ export function sessionRoutes(store: DemoStore): Hono {
         `engine conflict: expected config revision ${body.expectedConfigRevision}, got ${session.view.configRevision}`,
       );
     }
+    // A managed workspace is read-only: it attaches with read access only.
+    const edit = managedEditAttachment(store, found.universe, body.config);
+    if (edit) return managedEditRefusal(c, edit.owner, edit.workspaceId);
     if (session.view.engine === "external") {
       if (!demoUniverseActions(store, found.universe).has("configureSession")) return c.json({ error: "Operator permission is required." }, 403);
       if (session.view.lifecycleStatus === "closed" || session.view.activity !== "idle") return conflict(c, "Agent settings require an open, idle session.");
@@ -569,6 +610,10 @@ export function sessionRoutes(store: DemoStore): Hono {
     if (override && pinned && (override.providerId !== pinned.providerId || override.apiKind !== pinned.apiKind)) {
       return badRequest(c, "a run model override must keep the session's provider and API kind");
     }
+    // The runtime refuses media the run's model is known not to read before
+    // accepting the run, so nothing is recorded.
+    const refusal = unsupportedInputRefusal(universe, override ?? pinned, body.data.attachments);
+    if (refusal) return c.json({ error: refusal, kind: "inputTypeUnsupported" }, 400);
     const run = startRun(store, universe, session, {
       text: body.data.text,
       media: body.data.attachments,
@@ -606,6 +651,8 @@ export function sessionRoutes(store: DemoStore): Hono {
     if (missing) return badRequest(c, `blob ${missing} was not found`);
     const run = findRun(session, runId);
     if (!run) return notFound(c, "not found in engine");
+    const refusal = unsupportedInputRefusal(found.universe, modelFromConfig(session.view.config), body.data.attachments);
+    if (refusal) return c.json({ error: refusal, kind: "inputTypeUnsupported" }, 400);
     const steered = steerRun(store, session, runId, body.data.text, `user:${store.currentUser.id}`, body.data.attachments, body.data.submissionId);
     if (!steered) {
       return c.json({

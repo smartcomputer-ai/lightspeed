@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { BlobPutResponse } from "@lightspeed-ai/sdk";
 import {
-  ATTACHMENT_SUMMARY,
   MAX_MESSAGE_ATTACHMENTS,
+  attachmentAllowed,
   attachmentLimit,
+  attachmentNoun,
+  attachmentSummary,
   attachmentType,
   type AttachmentKind,
   type MessageAttachment,
+  type ModelInputType,
 } from "@lightspeed-ai/platform-shared";
 import { api } from "@/api";
 import { blobBase64 } from "@/lib/blob-base64";
@@ -49,13 +52,20 @@ export function attachmentLabel(attachment: Pick<ComposerAttachment, "mime" | "n
 }
 
 /// Checks a picked file against the model's accepted types and limits.
-/// Returns the accepted MIME type and kind, or why the file is refused.
+/// `inputTypes` are what the model reads, absent when unknown; `modelLabel`
+/// names it in refusals. Returns the accepted MIME type and kind, or why the
+/// file is refused.
 export function checkAttachment(
   file: Pick<File, "name" | "type" | "size">,
   apiKind: string | undefined,
+  inputTypes?: readonly ModelInputType[],
+  modelLabel?: string,
 ): { mime: string; kind: AttachmentKind } | { refusal: string } {
   const type = attachmentType(file.type, file.name);
   if (!type) return { refusal: `${file.name} is not a type the model can read.` };
+  if (!attachmentAllowed(type, inputTypes)) {
+    return { refusal: `${file.name}: ${modelLabel ?? "this model"} cannot read ${attachmentNoun(type)}.` };
+  }
   if (file.size === 0) return { refusal: `${file.name} is empty.` };
   const limit = attachmentLimit(type, apiKind);
   if (file.size > limit) {
@@ -71,18 +81,44 @@ function stored(items: readonly ComposerAttachment[]): StoredAttachment[] {
     .map(({ id, name, mime, kind, size, blobRef }) => ({ id, name, mime, kind, size, blobRef: blobRef! }));
 }
 
-function refusalNotice(refusals: string[]): string {
+function refusalNotice(refusals: string[], inputTypes: readonly ModelInputType[] | undefined): string {
   if (refusals.length === 0) return "";
   const first = refusals[0]!;
   const more = refusals.length > 1 ? ` ${refusals.length - 1} more ${refusals.length === 2 ? "file was" : "files were"} not attached.` : "";
-  const help = /type the model can read/.test(refusals.join(" ")) ? ` Attach ${ATTACHMENT_SUMMARY.charAt(0).toLowerCase()}${ATTACHMENT_SUMMARY.slice(1)}.` : "";
+  const summary = attachmentSummary(inputTypes);
+  const help = /type the model can read|cannot read/.test(refusals.join(" ")) ? ` Attach ${summary.charAt(0).toLowerCase()}${summary.slice(1)}.` : "";
   return `${first}${more}${help}`;
+}
+
+/// Why attachments already in the composer cannot be sent to the model the
+/// next message runs with (it was switched after they were added), or
+/// undefined when all of them can.
+export function unreadableAttachmentsNotice(
+  items: readonly Pick<ComposerAttachment, "mime" | "name">[],
+  inputTypes: readonly ModelInputType[] | undefined,
+  modelLabel: string | undefined,
+): string | undefined {
+  const nouns = new Set<string>();
+  for (const item of items) {
+    const type = attachmentType(item.mime, item.name);
+    if (type && !attachmentAllowed(type, inputTypes)) nouns.add(attachmentNoun(type));
+  }
+  if (nouns.size === 0) return undefined;
+  const order = ["images", "PDFs"];
+  const list = [...nouns].sort((left, right) => (order.indexOf(left) + 1 || 9) - (order.indexOf(right) + 1 || 9));
+  return `Remove the ${list.join(" and ")}: ${modelLabel ?? "this model"} cannot read ${list.join(" or ")}.`;
 }
 
 /// Composer attachments for one draft. Ready attachments are saved beside
 /// the draft text, so they survive navigation the way the text does; a
 /// restored attachment points at an uploaded blob and has no thumbnail.
-export function useComposerAttachments(universeId: string | undefined, apiKind: string | undefined, draftKey: string) {
+export function useComposerAttachments(
+  universeId: string | undefined,
+  apiKind: string | undefined,
+  draftKey: string,
+  inputTypes?: readonly ModelInputType[],
+  modelLabel?: string,
+) {
   const setting = SETTINGS.composerAttachments(draftKey);
   const [items, setItems] = useState<ComposerAttachment[]>(() =>
     settings.get(setting).map((item) => ({ ...item, status: "ready" as const })));
@@ -138,7 +174,7 @@ export function useComposerAttachments(universeId: string | undefined, apiKind: 
       }
       // The same file picked twice is attached once.
       if ([...present, ...accepted].some((item) => item.name === file.name && item.size === file.size)) continue;
-      const checked = checkAttachment(file, apiKind);
+      const checked = checkAttachment(file, apiKind, inputTypes, modelLabel);
       if ("refusal" in checked) {
         refusals.push(checked.refusal);
         continue;
@@ -150,11 +186,11 @@ export function useComposerAttachments(universeId: string | undefined, apiKind: 
         ...(checked.kind === "image" && typeof URL.createObjectURL === "function" ? { previewUrl: URL.createObjectURL(file) } : {}),
       });
     }
-    setNotice(refusalNotice(refusals) || undefined);
+    setNotice(refusalNotice(refusals, inputTypes) || undefined);
     if (!accepted.length) return;
     setItems((current) => [...current, ...accepted]);
     for (const item of accepted) void upload(item.id, files.current.get(item.id)!);
-  }, [apiKind, upload]);
+  }, [apiKind, inputTypes, modelLabel, upload]);
 
   const remove = useCallback((id: string) => {
     uploads.current.get(id)?.abort();
@@ -206,6 +242,9 @@ export function useComposerAttachments(universeId: string | undefined, apiKind: 
     retry,
     take,
     restore,
+    /// Set when an attachment is one the model cannot read; sending is
+    /// blocked until it is removed or the model changes back.
+    unreadable: unreadableAttachmentsNotice(items, inputTypes, modelLabel),
     uploading: items.some((item) => item.status === "uploading"),
     failed: items.some((item) => item.status === "failed"),
     ready: items.filter((item) => item.status === "ready").length,

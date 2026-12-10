@@ -60,22 +60,25 @@ pub(crate) fn request_parts(operation: &str, params: Value) -> Result<api::HttpR
         "DELETE" => api::HttpVerb::DELETE,
         other => bail!("unsupported generated HTTP method: {other}"),
     };
-    let body = if method.has_json_body() {
+    // A read takes its other parameters, such as a filter, in the query string;
+    // every other method carries them as JSON, a DELETE only when it has any.
+    let body = if method.has_json_body() || (method == api::HttpVerb::DELETE && !fields.is_empty())
+    {
         Some(Value::Object(fields))
     } else {
-        if !fields.is_empty() {
-            let mut url = reqwest::Url::parse("https://request.invalid")?;
-            for (key, value) in fields {
-                url.query_pairs_mut().append_pair(
-                    &key,
-                    &match value {
-                        Value::String(value) => value,
-                        other => other.to_string(),
-                    },
-                );
-            }
+        let mut url = reqwest::Url::parse("https://request.invalid")?;
+        for (key, value) in fields {
+            let value = match value {
+                Value::Null => continue,
+                Value::String(value) => value,
+                Value::Bool(_) | Value::Number(_) => value.to_string(),
+                _ => bail!("query parameter {key} must be a string, number, or boolean"),
+            };
+            url.query_pairs_mut().append_pair(&key, &value);
+        }
+        if let Some(query) = url.query().filter(|query| !query.is_empty()) {
             path.push('?');
-            path.push_str(url.query().unwrap_or_default());
+            path.push_str(query);
         }
         None
     };
@@ -111,5 +114,26 @@ mod tests {
             .is_err()
         );
         assert!(request_parts("platform/invented", json!({})).is_err());
+    }
+
+    #[test]
+    fn native_reads_send_other_fields_as_query_and_deletes_as_json() {
+        let list = request_parts("platform/templates/list", json!({"tag":"team a&b"})).unwrap();
+        assert_eq!(list.method, api::HttpVerb::GET);
+        assert_eq!(list.path, "/api/v1/platform/templates?tag=team+a%26b");
+        assert_eq!(list.body, None);
+        let unfiltered = request_parts("platform/templates/list", json!({"tag":null})).unwrap();
+        assert_eq!(unfiltered.path, "/api/v1/platform/templates");
+        assert!(request_parts("platform/templates/list", json!({"tag":["a"]})).is_err());
+
+        let delete = request_parts(
+            "platform/templates/delete",
+            json!({"template":"a/b","dryRun":true}),
+        )
+        .unwrap();
+        assert_eq!(delete.path, "/api/v1/platform/templates/a%2Fb");
+        assert_eq!(delete.body, Some(json!({"dryRun":true})));
+        let plain = request_parts("platform/templates/delete", json!({"template":"a"})).unwrap();
+        assert_eq!(plain.body, None);
     }
 }

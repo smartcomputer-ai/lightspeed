@@ -30,7 +30,7 @@ import { appendScriptedRun, startRun } from "./engine";
 /// event) must move state. A stub the UI needs but the router lacks fails
 /// here before it fails in a browser.
 async function boot() {
-  const store = createDemoStore();
+  const store = createDemoStore({ catalogue: false });
   const app = createDemoRouter(store);
   const call = async (method: string, path: string, body?: unknown) => {
     const response = await app.fetch(
@@ -56,12 +56,15 @@ const universeReads = [
   "environment-registration-keys",
   "mcp-servers",
   "secrets",
-  "credential-grants",
+  "credentials",
+  "vaults",
   "models",
   "models/defaults",
   "bots",
   "integrations/github",
 ];
+/// Native Platform reads under /api/v1/platform/universes/{universe}.
+const platformUniverseReads = ["grants", "vaults", "templates"];
 
 describe("demo router", () => {
   it("offers organization admins everyone who is not yet a member", async () => {
@@ -364,14 +367,14 @@ describe("demo router", () => {
     });
   });
 
-  it("seeds a message a text-only model refused: withdrawn, shown as not delivered, and readable for a resend", async () => {
+  it("seeds a message a provider refused: withdrawn, shown as not delivered, and readable for a resend", async () => {
     const { store, call } = await boot();
     const path = `/api/ui/universes/${TECHNICAL_SUPPORT_UNIVERSE_ID}/sessions/session-ts-latency-alert`;
     const view = (await call("GET", path)).json as SessionView;
     const failed = view.runs!.at(-1)!;
     expect(failed).toMatchObject({
       status: "failed",
-      failure: { kind: "requestRejected", message: "deepseek-v4-flash accepts text only, so the attached image/png was not sent" },
+      failure: { kind: "requestRejected", message: "Invalid content type: image_url is not supported by this deployment" },
     });
     expect(view.lifecycleStatus).toBe("open");
 
@@ -447,7 +450,7 @@ describe("demo router", () => {
     expect(replacedSinceFailure(session.events, runs[0]!.id)).toEqual(new Set([result.id]));
   });
 
-  it("refuses an image on a text-only model as it arrives, and answers the same message without it", async ({ onTestFinished }) => {
+  it("refuses media the model cannot read when the message is sent, and records nothing", async ({ onTestFinished }) => {
     vi.useFakeTimers();
     onTestFinished(() => { vi.clearAllTimers(); vi.useRealTimers(); });
     const { store, call } = await boot();
@@ -456,24 +459,47 @@ describe("demo router", () => {
     const seeded = (await call("GET", `${path}/runs/${session.view.runs!.at(-1)!.id}`)).json as RunView;
     const { text, attachments } = await undeliveredMessage(seeded, async () => "");
     const image = attachments.map(({ blobRef, mime, kind, name }) => ({ blobRef, mime, kind, name }));
+    // The catalog knows DeepSeek V4 Pro reads text only.
+    session.view.config = { ...session.view.config, model: { providerId: "deepseek", apiKind: "openai:completions", model: "deepseek-v4-pro" } };
+    const runs = session.runs.size;
+    const events = session.events.length;
 
-    const again = (await call("POST", `${path}/messages`, { text, submissionId: "again", attachments: image })).json as { run: { id: string } };
+    const refused = await call("POST", `${path}/messages`, { text, submissionId: "again", attachments: image });
+    expect(refused.status).toBe(400);
+    expect(refused.json).toEqual({ kind: "inputTypeUnsupported", error: "deepseek-v4-pro accepts text only, so the attached image/png cannot be sent" });
+    expect(session.runs.size).toBe(runs);
+    expect(session.events.length).toBe(events);
+
+    // A per-message model that reads images takes the same message.
+    const flash = await call("POST", `${path}/messages`, {
+      text, submissionId: "flash", attachments: image,
+      options: { model: { providerId: "deepseek", apiKind: "openai:completions", model: "deepseek-v4-flash" } },
+    });
+    expect(flash.status).toBe(200);
     await vi.runAllTimersAsync();
-    expect(session.runs.get(again.run.id)).toMatchObject({ status: "failed", failure: { kind: "requestRejected" } });
-    expect(session.events.slice(-3).map((event) => event.kind.type)).toEqual(["turnCompleted", "contextEntriesRemoved", "runFailed"]);
-    expect(session.events.at(-2)!.kind).toMatchObject({ reason: "inputRejected" });
+    expect(session.runs.get((flash.json as { run: { id: string } }).run.id)).toMatchObject({ status: "completed" });
 
     const fixed = (await call("POST", `${path}/messages`, { text, submissionId: "fixed" })).json as { run: { id: string } };
     await vi.runAllTimersAsync();
     expect(session.runs.get(fixed.run.id)).toMatchObject({ status: "completed" });
-    const transcript = applyEvents(emptyTranscript(), session.events);
-    const sent = transcript.entries.filter((entry) => entry.kind === "message" && entry.role === "user" && entry.text === text);
-    expect(sent.map((entry) => entry.kind === "message" && entry.undelivered)).toEqual([true, true, undefined]);
     // Text files reach a text-only model as text, so they are sent.
     const notes = { blobRef: store.putText("# Notes"), mime: "text/markdown", kind: "document", name: "notes.md" };
     const withNotes = (await call("POST", `${path}/messages`, { text: "And these notes?", submissionId: "notes", attachments: [notes] })).json as { run: { id: string } };
     await vi.runAllTimersAsync();
     expect(session.runs.get(withNotes.run.id)).toMatchObject({ status: "completed" });
+  });
+
+  it("sends media to a model whose input types are unknown, as the runtime does", async ({ onTestFinished }) => {
+    vi.useFakeTimers();
+    onTestFinished(() => { vi.clearAllTimers(); vi.useRealTimers(); });
+    const { store, call } = await boot();
+    const path = `/api/ui/universes/${TECHNICAL_SUPPORT_UNIVERSE_ID}/sessions/session-ts-latency-alert`;
+    const session = store.universe(TECHNICAL_SUPPORT_UNIVERSE_ID)!.sessions.get("session-ts-latency-alert")!;
+    const pdf = { blobRef: store.putText("%PDF-1.7"), mime: "application/pdf", kind: "document", name: "runbook.pdf" };
+    const sent = await call("POST", `${path}/messages`, { text: "Read this", submissionId: "pdf", attachments: [pdf] });
+    expect(sent.status).toBe(200);
+    await vi.runAllTimersAsync();
+    expect(session.runs.get((sent.json as { run: { id: string } }).run.id)).toMatchObject({ status: "completed" });
   });
 
   it("keeps full run output after its entries leave active context", async () => {
@@ -513,6 +539,10 @@ describe("demo router", () => {
       for (const path of universeReads) {
         const result = await call("GET", `/api/ui/universes/${universe.id}/${path}`);
         expect(result.status, `${universe.handle}: ${path}`).toBe(200);
+      }
+      for (const path of platformUniverseReads) {
+        const result = await call("GET", `/api/v1/platform/universes/${universe.id}/${path}`);
+        expect(result.status, `${universe.handle}: platform ${path}`).toBe(200);
       }
       const bots = ((await call("GET", `/api/ui/universes/${universe.id}/bots`)).json as { bots: BotListItem[] }).bots;
       expect(bots.length, `${universe.handle}: bots`).toBeGreaterThan(0);
@@ -612,6 +642,7 @@ describe("demo router", () => {
       "/api/ui/universes/reconcile",
       "/api/ui/admin/environment-providers",
       "/api/ui/admin/environment-provider-bindings",
+      "/api/ui/admin/model-catalog",
       "/api/auth/admin/list-users",
     ]) {
       expect((await call("GET", path)).status, path).toBe(200);
@@ -1121,44 +1152,185 @@ it("names the members who sent messages in the shared CI investigation", async (
 it("lets an operator set the value of a credential declared without one", async () => {
   const { call } = await boot();
   const base = `/api/ui/universes/${TECHNICAL_SUPPORT_UNIVERSE_ID}`;
-  const tokenOf = async () => ((await call("GET", `${base}/secrets`)).json as { grants: { grantId: string; status: string; hasAccessToken: boolean }[] })
-    .grants.find((grant) => grant.grantId === "issue-tracker-token");
-  expect(await tokenOf()).toMatchObject({ status: "active", hasAccessToken: false });
-  const pickable = (await call("GET", `${base}/credential-grants`)).json as { grantId: string; hasAccessToken?: boolean }[];
-  expect(pickable.find((grant) => grant.grantId === "issue-tracker-token")).toMatchObject({ hasAccessToken: false });
+  const tokenOf = async () => ((await call("GET", `${base}/secrets`)).json as { credentials: { credentialId: string; status: string; hasSecret: boolean }[] })
+    .credentials.find((credential) => credential.credentialId === "issue-tracker-token");
+  expect(await tokenOf()).toMatchObject({ status: "active", hasSecret: false });
+  const pickable = (await call("GET", `${base}/credentials`)).json as { credentialId: string; hasSecret?: boolean }[];
+  expect(pickable.find((credential) => credential.credentialId === "issue-tracker-token")).toMatchObject({ hasSecret: false });
   const servers = (await call("GET", `${base}/mcp-servers`)).json as McpServer[];
   expect(servers.find((server) => server.serverId === "issue-tracker")?.headers)
-    .toEqual({ "x-api-key": { type: "credential", grantId: "issue-tracker-token" } });
+    .toEqual({ "x-api-key": { type: "credential", credentialId: "issue-tracker-token" } });
 
   const discover = `${base}/mcp-servers/issue-tracker/tools/discover`;
   expect((await call("POST", discover, {})).json).toMatchObject({ status: "failure", code: "credentialAbsent" });
-  const set = await call("POST", `${base}/secrets/grants/issue-tracker-token/replace`, { value: "tracker-secret" });
+  const set = await call("POST", `${base}/secrets/credentials/issue-tracker-token/replace`, { secret: "tracker-secret" });
   expect(set.status).toBe(200);
-  expect(set.json).toMatchObject({ grantId: "issue-tracker-token", hasAccessToken: true });
-  expect(await tokenOf()).toMatchObject({ status: "active", hasAccessToken: true });
+  expect(set.json).toMatchObject({ credentialId: "issue-tracker-token", hasSecret: true });
+  expect(await tokenOf()).toMatchObject({ status: "active", hasSecret: true });
   expect((await call("POST", discover, {})).json).toMatchObject({ status: "success" });
+});
+
+it("binds the credential of an approved MCP sign-in and revokes the one it replaces", async ({ onTestFinished }) => {
+  vi.useFakeTimers();
+  onTestFinished(() => {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  });
+  const { call } = await boot();
+  const base = `/api/ui/universes/${SOFTWARE_FACTORY_UNIVERSE_ID}/mcp-servers/linear`;
+  const linear = async () => ((await call("GET", `/api/ui/universes/${SOFTWARE_FACTORY_UNIVERSE_ID}/mcp-servers`)).json as McpServer[])
+    .find((server) => server.serverId === "linear")!;
+  const credential = async (credentialId: string) => ((await call("GET", `/api/ui/universes/${SOFTWARE_FACTORY_UNIVERSE_ID}/secrets`)).json as {
+    credentials: { credentialId: string; providerKind: string; status: string; scopes: string[] }[];
+  }).credentials.find((candidate) => candidate.credentialId === credentialId);
+  expect(await linear()).toMatchObject({ status: "needsAuthConfig", credential: null });
+
+  const signIn = async () => {
+    const started = await call("POST", `${base}/oauth/start`, {});
+    expect(started.status).toBe(201);
+    const { signInId } = started.json as { signInId: string };
+    expect((await call("GET", `${base}/oauth/sign-ins/${signInId}`)).json).toMatchObject({ status: "pending" });
+    await vi.advanceTimersByTimeAsync(3_000);
+    const status = (await call("GET", `${base}/oauth/sign-ins/${signInId}`)).json as { status: string; credentialId: string };
+    expect(status.status).toBe("completed");
+    return status.credentialId;
+  };
+  const first = await signIn();
+  expect(await linear()).toMatchObject({ status: "active", credential: { type: "credential", credentialId: first } });
+  expect(await credential(first)).toMatchObject({ providerKind: "mcpOAuth", status: "active", scopes: ["read", "write"] });
+
+  const second = await signIn();
+  expect(await linear()).toMatchObject({ credential: { credentialId: second } });
+  expect(await credential(first)).toMatchObject({ status: "revoked" });
+  expect(await credential(second)).toMatchObject({ status: "active" });
+});
+
+it("fails an MCP sign-in when the server changes before it is approved", async ({ onTestFinished }) => {
+  vi.useFakeTimers();
+  onTestFinished(() => {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  });
+  const { call } = await boot();
+  const servers = `/api/ui/universes/${SOFTWARE_FACTORY_UNIVERSE_ID}/mcp-servers`;
+  const started = await call("POST", `${servers}/linear/oauth/start`, {});
+  const { signInId } = started.json as { signInId: string };
+  const linear = ((await call("GET", servers)).json as McpServer[]).find((server) => server.serverId === "linear")!;
+  expect((await call("PUT", `${servers}/linear`, { ...linear, description: "Edited during sign-in" })).status).toBe(200);
+  await vi.advanceTimersByTimeAsync(3_000);
+  expect((await call("GET", `${servers}/linear/oauth/sign-ins/${signInId}`)).json)
+    .toMatchObject({ status: "failed", error: "the server changed during sign-in; connect again" });
+  expect(((await call("GET", servers)).json as McpServer[]).find((server) => server.serverId === "linear"))
+    .toMatchObject({ status: "needsAuthConfig", credential: null });
+});
+
+it("shares a vault's credentials and providers with the universes its rules reach", async () => {
+  const { store, call } = await boot();
+  const base = `/api/ui/universes/${TECHNICAL_SUPPORT_UNIVERSE_ID}`;
+  const choices = `/api/v1/platform/universes/${TECHNICAL_SUPPORT_UNIVERSE_ID}/vaults`;
+  const vaultsOf = async () => ((await call("GET", `${base}/vaults`)).json as { vaults: { vaultId: string; own: boolean; handle: string | null }[] }).vaults;
+  expect((await vaultsOf()).map((vault) => vault.own)).toEqual([true]);
+  expect((await call("GET", "/api/ui/admin/vaults")).json).toEqual([]);
+  expect((await call("GET", choices)).json).toEqual({ vaults: [] });
+
+  const created = await call("POST", "/api/ui/admin/vaults", { handle: "team-keys", displayName: "Team keys" });
+  expect(created.status).toBe(201);
+  const vaultId = (created.json as { vaultId: string }).vaultId;
+  expect((await call("POST", "/api/ui/admin/vaults", { handle: "team-keys" })).status).toBe(409);
+  expect((await call("POST", "/api/ui/admin/vaults/team-keys/credentials", { secret: "t" })).status).toBe(400);
+  expect((await call("POST", "/api/ui/admin/vaults/team-keys/credentials", { credentialId: "tracker", secret: "t", audience: "https://tracker.example" })).status).toBe(201);
+  expect((await call("PUT", "/api/ui/admin/vaults/team-keys/providers/openai", { secret: "sk", bindable: true })).status).toBe(201);
+  // The Platform owns each universe's list: nothing attaches a vault directly.
+  expect((await call("PUT", `${base}/vaults`, { vaults: ["team-keys"] })).status).toBe(404);
+
+  // Offered to the organization, the vault waits for the universe to choose it.
+  const rules = "/api/v1/platform/vaults/team-keys/rules";
+  expect((await call("PUT", rules, { rules: [{ scope: "organization", organization: "nobody", mode: "offered" }] })).status).toBe(400);
+  expect((await call("PUT", rules, { rules: [{ scope: "deployment", organization: "demo", mode: "offered" }] })).status).toBe(400);
+  const offered = await call("PUT", rules, { rules: [{ scope: "organization", organization: "demo", mode: "offered" }] });
+  expect(offered.json).toEqual({
+    vaultId,
+    rules: [{ vaultId, scope: "organization", organizationId: "demo-organization", organizationHandle: "demo", mode: "offered", position: 0 }],
+    changes: [],
+  });
+  expect((await call("GET", "/api/v1/platform/vault-rules")).json).toEqual({ rules: (offered.json as { rules: unknown[] }).rules });
+  expect((await call("GET", choices)).json).toEqual({ vaults: [
+    { vaultId, handle: "team-keys", displayName: "Team keys", mode: "offered", scope: "organization", chosen: false, attached: false, position: null, templates: [] },
+  ] });
+  const chosen = await call("PUT", choices, { vaults: ["team-keys"] });
+  expect(chosen.status).toBe(200);
+  expect(chosen.json).toMatchObject({
+    vaults: [{ vaultId, chosen: true, attached: true, position: 1 }],
+    changes: [{ universeId: TECHNICAL_SUPPORT_UNIVERSE_ID, before: [], after: [vaultId] }],
+  });
+  expect((await vaultsOf()).map((vault) => vault.handle)).toEqual([null, "team-keys"]);
+  expect((await call("GET", "/api/ui/admin/vaults/team-keys")).json).toMatchObject({ vaultId, universes: 1 });
+  const inventory = (await call("GET", `${base}/secrets`)).json as { shared: { credentials: { credentialId: string; vault: string }[]; providers: { providerRowId: string; bindable: boolean }[] } };
+  expect(inventory.shared.credentials).toEqual([expect.objectContaining({ credentialId: "tracker", vault: vaultId })]);
+  expect(inventory.shared.providers).toEqual([expect.objectContaining({ providerRowId: "model:openai", bindable: true })]);
+  const pickable = async (query = "") => ((await call("GET", `${base}/credentials${query}`)).json as { credentialId: string }[]).map((credential) => credential.credentialId);
+  expect(await pickable()).toContain("tracker");
+  expect(await pickable("?scope=own")).not.toContain("tracker");
+
+  // Required for every universe, it is locked in each and cannot be chosen.
+  const universes = store.universes.size;
+  const dryRun = await call("PUT", rules, { rules: [{ scope: "deployment", mode: "required" }], dryRun: true });
+  expect((dryRun.json as { changes: unknown[] }).changes).toHaveLength(universes - 1);
+  expect((await call("GET", "/api/ui/admin/vaults/team-keys")).json).toMatchObject({ universes: 1 });
+  expect((await call("PUT", rules, { rules: [{ scope: "deployment", mode: "required" }] })).status).toBe(200);
+  expect((await call("GET", "/api/ui/admin/vaults/team-keys")).json).toMatchObject({ universes });
+  expect((await call("PUT", choices, { vaults: ["team-keys"] })).json).toEqual({ error: `team-keys is required for ${store.universe(TECHNICAL_SUPPORT_UNIVERSE_ID)!.universe.handle} and always attached` });
+
+  // A record that still uses the vault keeps it, and the refusal names the universe.
+  store.universe(TECHNICAL_SUPPORT_UNIVERSE_ID)!.environmentCredentials.push({
+    environmentId: "env-1", envName: "TRACKER_TOKEN", source: { type: "credential", credentialId: "tracker", vault: vaultId }, createdAtMs: 1, updatedAtMs: 1,
+  });
+  const refused = await call("PUT", rules, { rules: [] });
+  expect(refused.status).toBe(409);
+  expect((refused.json as { error: string }).error).toContain(`team-keys in ${store.universe(TECHNICAL_SUPPORT_UNIVERSE_ID)!.universe.handle}`);
+  expect((await call("DELETE", "/api/ui/admin/vaults/team-keys")).status).toBe(409);
+  store.universe(TECHNICAL_SUPPORT_UNIVERSE_ID)!.environmentCredentials.pop();
+
+  // Deleting the vault removes its rules and detaches it everywhere.
+  expect((await call("DELETE", "/api/ui/admin/vaults/team-keys")).json).toEqual({ vaultId, deleted: true });
+  expect((await vaultsOf()).map((vault) => vault.own)).toEqual([true]);
+  expect((await call("GET", "/api/v1/platform/vault-rules")).json).toEqual({ rules: [] });
+});
+
+it("keeps a universe's choice of a vault while it is required", async () => {
+  const { call } = await boot();
+  const choices = `/api/v1/platform/universes/${TECHNICAL_SUPPORT_UNIVERSE_ID}/vaults`;
+  const rules = "/api/v1/platform/vaults/team-keys/rules";
+  expect((await call("POST", "/api/ui/admin/vaults", { handle: "team-keys" })).status).toBe(201);
+  expect((await call("PUT", rules, { rules: [{ scope: "organization", organization: "demo", mode: "offered" }] })).status).toBe(200);
+  expect((await call("PUT", choices, { vaults: ["team-keys"] })).status).toBe(200);
+  expect((await call("PUT", rules, { rules: [{ scope: "deployment", mode: "required" }] })).status).toBe(200);
+  // A save cannot name a required vault, and does not drop its choice either.
+  expect((await call("PUT", choices, { vaults: [] })).status).toBe(200);
+  expect((await call("PUT", rules, { rules: [{ scope: "organization", organization: "demo", mode: "offered" }] })).status).toBe(200);
+  expect((await call("GET", choices)).json).toMatchObject({ vaults: [{ handle: "team-keys", mode: "offered", chosen: true, attached: true }] });
 });
 
 it("lets an operator set the key of a model provider declared without one", async () => {
   const { call } = await boot();
   const base = `/api/ui/universes/${TECHNICAL_SUPPORT_UNIVERSE_ID}`;
-  const providerOf = async () => ((await call("GET", `${base}/secrets`)).json as { providers: { providerId: string; providerKind: string; hasCredential: boolean; config: { type: string } }[] })
+  const providerOf = async () => ((await call("GET", `${base}/secrets`)).json as { providers: { providerId: string; providerKind: string; hasSecret: boolean; config: { type: string } }[] })
     .providers.find((provider) => provider.providerId === "regional-gateway");
   const discovery = async () => (await call("GET", `${base}/models`)).json as { models: { providerId: string; model: string }[]; providers: { providerId: string; credential: string }[] };
-  expect(await providerOf()).toMatchObject({ providerKind: "modelApiKey", hasCredential: false, config: { type: "modelApiKey" } });
+  expect(await providerOf()).toMatchObject({ providerKind: "modelApiKey", hasSecret: false, config: { type: "modelApiKey" } });
   const before = await discovery();
   expect(before.providers.find((provider) => provider.providerId === "regional-gateway")).toMatchObject({ credential: "missing" });
   expect(before.models.some((model) => model.providerId === "regional-gateway")).toBe(false);
 
   const set = await call("POST", `${base}/integrations/model-keys`, {
     provider: "regional-gateway",
-    credential: "regional-secret",
+    secret: "regional-secret",
     endpoint: { baseUrl: "https://models.regional-gateway.example/v1", apiKinds: ["openai:completions"], headers: {} },
     displayName: "Regional model gateway",
     replace: true,
   });
   expect(set.status).toBe(201);
-  expect(await providerOf()).toMatchObject({ providerKind: "modelApiKey", hasCredential: true, config: { type: "modelApiKey" } });
+  expect(await providerOf()).toMatchObject({ providerKind: "modelApiKey", hasSecret: true, config: { type: "modelApiKey" } });
   const after = await discovery();
   expect(after.providers.find((provider) => provider.providerId === "regional-gateway")).toMatchObject({ credential: "configured" });
   expect(after.models.filter((model) => model.providerId === "regional-gateway").map((model) => model.model)).toEqual(["regional-chat-1"]);

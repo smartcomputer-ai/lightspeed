@@ -18,6 +18,7 @@ import {
   FEATURES,
   canChooseSessionModel,
   canCloseSession,
+  canRenameSession,
   canDeleteSession,
   effectiveFeatures,
   featureOfMethod,
@@ -25,8 +26,13 @@ import {
   type FeatureStates,
   type UniverseAction,
 } from "@lightspeed-ai/platform-shared";
+import type { AppContext } from "./context.js";
 import type { ServerEnv } from "./env.js";
-import { METHOD_ACTIONS, SESSION_TARGET_OPERATIONS } from "./routes/method-actions.js";
+import { METHOD_ACTIONS, SESSION_TARGET_OPERATIONS, VAULT_METHOD_ACTIONS } from "./routes/method-actions.js";
+import {
+  credentialValueOnly, editAttachmentsOf, lockMessage, lockTarget, managedAttachmentMessage, signInOnly, templateLock, workspaceOwnedMessage,
+  type LockTarget, type TemplateLock, type TemplateOwner,
+} from "./template-lock.js";
 
 export class RuntimeUnconfigured extends Error {
   constructor() { super("runtime endpoint and Platform runtime token required"); }
@@ -35,6 +41,22 @@ export class RuntimeUnconfigured extends Error {
 /// A refusal the Platform makes itself, before the request reaches core.
 export class GateRefusal extends Error {
   constructor(readonly status: 400 | 403 | 404 | 409, message: string) { super(message); }
+}
+
+/// A write refused because a template manages what it changes: a conflict
+/// that names the template, so that a client can point to where the change
+/// belongs.
+export class TemplateLockRefusal extends GateRefusal {
+  readonly templateId: string;
+  /// The template's handle, or "the universe document" for the universe's own document.
+  readonly templateHandle: string;
+  readonly owner: TemplateOwner["owner"];
+  constructor(message: string, owner: Pick<TemplateOwner, "templateId" | "handle" | "owner">) {
+    super(409, message);
+    this.templateId = owner.templateId;
+    this.templateHandle = owner.handle;
+    this.owner = owner.owner;
+  }
 }
 
 /// The admitted human or service user actor and the universe actions it
@@ -49,8 +71,10 @@ export interface UniverseCaller {
   mintsRegistrationKeys: boolean;
 }
 
-/// Methods only a session's creator or a universe Owner may call.
-const CREATOR_OPERATIONS: ReadonlySet<string> = new Set(["session/share"]);
+/// Methods only a session's creator or a universe Owner may call: sharing
+/// a session and making it unshared again. A caller who reaches unshared
+/// work (an Owner) skips this check.
+const CREATOR_OPERATIONS: ReadonlySet<string> = new Set(["session/share", "session/unshare"]);
 /// Methods that may name a session that does not exist yet.
 const CREATION_OPERATIONS: ReadonlySet<string> = new Set(["session/start"]);
 /// Registration key methods that return a new secret.
@@ -61,9 +85,32 @@ const REGISTRATION_KEY_MINTING: ReadonlySet<string> = new Set([
 ]);
 
 /// Deployment methods, with the Platform's runtime token and no universe or
-/// actor. Callers must authorize the deployment operation first.
-export function deploymentClient(env: ServerEnv): LightspeedClient {
-  return new LightspeedClient(clientOptions(env, {}));
+/// actor. Callers must authorize the deployment operation first. `universe`
+/// selects the universe a universe method addresses.
+export function deploymentClient(env: ServerEnv, universe?: string): LightspeedClient {
+  return new LightspeedClient({ ...clientOptions(env, {}), ...(universe === undefined ? {} : { universe }) });
+}
+
+/// The universe action a vault method requires on a universe's own vault,
+/// whose id is the universe's: reading its contents is reading the universe,
+/// and changing them is configuring its resources.
+const OWN_VAULT_ACTIONS: Readonly<Record<"read" | "configure", UniverseAction>> = {
+  read: "read",
+  configure: "configureResource",
+};
+
+/// The universe action `method` requires of a member: a universe method's
+/// own, or for a vault method the action it maps to on the universe's own
+/// vault. Undefined for a method no member calls.
+function memberMethodAction(method: string): UniverseAction | undefined {
+  const vault = VAULT_METHOD_ACTIONS[method];
+  return vault ? OWN_VAULT_ACTIONS[vault] : METHOD_ACTIONS[method];
+}
+
+/// Whether `vault` names the universe's own vault: the universe's id, never
+/// its handle, which a shared vault's handle could equal.
+export function isOwnVault(vault: unknown, universeId: string): boolean {
+  return typeof vault === "string" && vault.toLowerCase() === universeId.toLowerCase();
 }
 
 /// The refusal for a feature that is off in the universe, or null while it
@@ -79,19 +126,37 @@ function featureOff(features: FeatureStates, feature: FeatureKey): GateRefusal |
 }
 
 /// Universe operations on a principal's behalf: the runtime token selects the
-/// universe and asserts its actor identity; every call passes the role gate.
-/// `features` contains stored overrides; omitted features use their defaults.
+/// universe and asserts its actor identity; every call passes the role gate
+/// and the template lock. `universe` is the Platform's universe record: the
+/// lock reads the ownership record by its `id`. `features` contains stored
+/// overrides; omitted features use their defaults.
 export function universeClient(
-  env: ServerEnv,
-  universe: { lightspeedUniverseId: string; features?: unknown },
+  ctx: Pick<AppContext, "env" | "db">,
+  universe: { id: string; lightspeedUniverseId: string; features?: unknown },
   caller: UniverseCaller,
 ): UniverseClient {
   return new UniverseClient(
-    { ...clientOptions(env, {"x-lightspeed-actor": caller.actorId}), universe: universe.lightspeedUniverseId },
+    { ...clientOptions(ctx.env, {"x-lightspeed-actor": caller.actorId}), universe: universe.lightspeedUniverseId },
+    universe.lightspeedUniverseId,
     caller,
     effectiveFeatures(universe.features),
+    templateLock(ctx.db, universe.id),
   );
 }
+
+/// Methods whose body the template lock reads: the id is in the body, what
+/// the write changes is compared with the live resource, or it may attach a
+/// managed workspace with `edit`.
+const TEMPLATE_LOCK_BODIES: ReadonlySet<string> = new Set([
+  "mcp/servers/put",
+  "profiles/put",
+  "profiles/create",
+  "credentials/create",
+  "credentials/put",
+  "vfs/workspaces/update",
+  "session/start",
+  "session/config/put",
+]);
 
 export function clientOptions(env: ServerEnv, headers: Record<string, string>) {
   if (!env.lightspeedApiUrl || !env.lightspeedApiToken) throw new RuntimeUnconfigured();
@@ -108,12 +173,19 @@ export function clientOptions(env: ServerEnv, headers: Record<string, string>) {
 /// Admission checks feature switches, the method's universe action, and
 /// session visibility. A caller holding `accessPrivateSessions` reaches every
 /// session; others see their own or shared sessions, with creator-only
-/// operations restricted to the creator.
+/// operations restricted to the creator. Vault methods reach only the
+/// universe's own vault, under the universe action their vault action maps
+/// to; a shared vault is reached with deployment authority, never through a
+/// universe's gate. A write to what a template manages is refused (see
+/// `TemplateLock`); the lock is part of construction, so no caller can leave
+/// it out.
 export class UniverseClient extends LightspeedClient {
   constructor(
     options: ConstructorParameters<typeof LightspeedClient>[0],
+    private readonly universeId: string,
     private readonly caller: UniverseCaller,
     private readonly features: FeatureStates,
+    private readonly lock: TemplateLock,
   ) {
     super(options);
   }
@@ -144,7 +216,8 @@ export class UniverseClient extends LightspeedClient {
 
   needsPolicyBody(operation: string): boolean {
     return (operation === "session/start" && !(this.can("setSessionRetention") && this.can("configureSession") && this.can("useResource")))
-      || ((operation === "session/runs/start" || operation === "session/config/put") && !this.can("configureSession"));
+      || ((operation === "session/runs/start" || operation === "session/config/put") && !this.can("configureSession"))
+      || TEMPLATE_LOCK_BODIES.has(operation);
   }
 
   override async openDownload(operation: "blobs/read" | "vfs/workspaces/files/read", params: OperationParams<typeof operation>, options: DownloadOptions = {}): Promise<Response> {
@@ -159,8 +232,12 @@ export class UniverseClient extends LightspeedClient {
   }
 
   async authorizeOperation(method: string, params: Record<string, unknown>, options: CallOptions = {}): Promise<{ params: Record<string, unknown>; response?: OperationResult<"transcriptions/read"> }> {
-    const required = METHOD_ACTIONS[method];
+    const required = memberMethodAction(method);
     if (!required) throw new GateRefusal(403, `${method} is not a universe operation`);
+    // A shared vault is deployment state: through a universe, only its own vault.
+    if (method in VAULT_METHOD_ACTIONS && !isOwnVault(params.vault, this.universeId)) {
+      throw new GateRefusal(403, "members reach only the universe's own vault, named by the universe's id");
+    }
     const feature = featureOfMethod(method);
     const off = feature && featureOff(this.features, feature);
     if (off) throw off;
@@ -187,6 +264,9 @@ export class UniverseClient extends LightspeedClient {
     if (!this.can("configureSession") && method === "session/start") {
       requirePreparedSession(params as unknown as OperationParams<"session/start">);
     }
+    const locked = lockTarget(method, params);
+    if (locked) params = await this.requireUnmanaged(locked, params, options);
+    await this.requireReadOnlyAttachments(editAttachmentsOf(method, params));
     // Draft transcriptions belong only to their creator, including for Owners.
     if (method === "transcriptions/read" || method === "transcriptions/cancel") {
       const transcriptionId = (params as unknown as OperationParams<"transcriptions/read">).transcriptionId;
@@ -218,6 +298,64 @@ export class UniverseClient extends LightspeedClient {
     return { params };
   }
 
+  /// Refuses a write to what a template manages in this universe: the change
+  /// belongs in the template, which every install follows. Two writes stay
+  /// open on a managed resource, each compared with the live record: setting
+  /// a credential's value, and an MCP sign-in. Writes compared with a live
+  /// record that has a revision are pinned to it, so that a template apply
+  /// in between is not reverted.
+  private async requireUnmanaged(target: LockTarget, params: Record<string, unknown>, options: CallOptions): Promise<Record<string, unknown>> {
+    if (target.kind === "workspace") return this.requireUnownedWorkspace(target.workspaceId, target.allows, params, options);
+    const owner = await this.lock.managedBy(target.kind, target.resourceId);
+    if (!owner) return params;
+    if (target.allows === "signIn") {
+      const live = await absentAsUndefined(super.call("mcp/servers/read", { serverId: target.resourceId }, options));
+      if (live && signInOnly(params.server, live.server)) return pinRevision(params, "expectedRevision", live.server.revision, "MCP server");
+    } else if (target.allows === "value") {
+      const live = await absentAsUndefined(super.call("credentials/read", { vault: this.universeId, credentialId: target.resourceId }, options));
+      if (live && credentialValueOnly(params, live.credential)) return params;
+    }
+    throw new TemplateLockRefusal(lockMessage(target.kind, target.resourceId, owner), owner);
+  }
+
+  /// An owned workspace, open or managed, is neither deleted nor renamed; a
+  /// managed one's head does not move, which covers every file write. An
+  /// update of an owned workspace is pinned to the revision it was compared
+  /// with, so that an apply that moves the head (or takes the workspace over)
+  /// after the check makes it fail. An apply records its claim before it
+  /// writes: a revision the caller pins was read before the owner is, and
+  /// otherwise the head is read before the owner, so the owner found is never
+  /// older than the head compared.
+  private async requireUnownedWorkspace(workspaceId: string, allows: "nothing" | "update", params: Record<string, unknown>, options: CallOptions): Promise<Record<string, unknown>> {
+    if (allows === "nothing") {
+      const owner = await this.lock.workspaceOwner(workspaceId);
+      if (owner) throw new TemplateLockRefusal(workspaceOwnedMessage(workspaceId, owner), owner);
+      return params;
+    }
+    const readHead = async () => (await super.call("vfs/workspaces/read", { workspaceId }, options)).workspace;
+    let workspace = params.expectedRevision == null ? await readHead() : undefined;
+    const owner = await this.lock.workspaceOwner(workspaceId);
+    if (!owner) return workspace ? pinRevision(params, "expectedRevision", workspace.revision, "workspace") : params;
+    workspace ??= await readHead();
+    const pinned = pinRevision(params, "expectedRevision", workspace.revision, "workspace");
+    if (typeof params.displayName === "string" && params.displayName !== (workspace.displayName ?? null)) {
+      throw new TemplateLockRefusal(workspaceOwnedMessage(workspaceId, owner), owner);
+    }
+    if (owner.contents === "managed" && params.snapshotRef !== workspace.headSnapshotRef) {
+      throw new TemplateLockRefusal(lockMessage("workspace", workspaceId, owner), owner);
+    }
+    return pinned;
+  }
+
+  /// Refuses attaching a managed workspace with `edit`: its files follow
+  /// its owner, so it is read-only for every session and profile.
+  private async requireReadOnlyAttachments(workspaceIds: readonly string[]): Promise<void> {
+    for (const workspaceId of new Set(workspaceIds)) {
+      const owner = await this.lock.workspaceOwner(workspaceId);
+      if (owner?.contents === "managed") throw new TemplateLockRefusal(managedAttachmentMessage(workspaceId, owner), owner);
+    }
+  }
+
   /// The visible session `method` targets, or undefined for a creation
   /// naming a session that does not exist yet.
   private async requireSession(method: string, sessionId: string | undefined, options: CallOptions): Promise<SessionView | undefined> {
@@ -241,6 +379,9 @@ export class UniverseClient extends LightspeedClient {
     }
     if (method === "session/close" && !canCloseSession(this.caller.actions, creator, access.visibility === "universe")) {
       throw new GateRefusal(403, "closing a shared session requires closeSharedSessions");
+    }
+    if (method === "session/rename" && !canRenameSession(this.caller.actions, creator, access.visibility === "universe")) {
+      throw new GateRefusal(403, "universe permission required: controlSession");
     }
     return session;
   }
@@ -272,6 +413,24 @@ export class UniverseClient extends LightspeedClient {
 }
 
 const MODEL_CHOICE_ONLY = "without configureSession, only the session's model and reasoning effort may change";
+
+/// The params with `field` set to the revision the check compared against.
+/// A caller that expected another revision is told to reload.
+function pinRevision(params: Record<string, unknown>, field: string, revision: number, what: string): Record<string, unknown> {
+  const expected = params[field];
+  if (expected != null && expected !== revision) throw new GateRefusal(409, `the ${what} changed; reload it and try again`);
+  return { ...params, [field]: revision };
+}
+
+/// A live read, or undefined when the runtime has no such record.
+async function absentAsUndefined<T>(read: Promise<T>): Promise<T | undefined> {
+  try {
+    return await read;
+  } catch (error) {
+    if (error instanceof LightspeedApiError && error.kind === "notFound") return undefined;
+    throw error;
+  }
+}
 
 /** Whether `next` changes nothing but the model name on the session's
  * route and the reasoning effort. A replacement `document` must otherwise

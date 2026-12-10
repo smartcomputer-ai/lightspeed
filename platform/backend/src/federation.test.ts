@@ -44,6 +44,45 @@ it("loads YAML at startup and refuses ambiguous issuer trust and invalid enrollm
   ]) expect(federationConfig.safeParse(config).success).toBe(false);
 });
 
+it("declares deployment workloads by exact subject and refuses ambiguous or overlapping declarations, naming the entry", () => {
+  const issuers = [source.trusted];
+  const enrollment = [{ issuer: "cluster", subjectPattern: "system:serviceaccount:team-*:apply", maxOrganizations: 5 }];
+  const pipeline = { name: "config-pipeline", issuer: "cluster", subject: "system:serviceaccount:lightspeed-config:apply", actions: ["manageVaults", "manageTemplates"] };
+  const parsed = federationConfig.parse({ issuers, enrollment, deploymentWorkloads: [pipeline, { ...pipeline, name: "vaults", subject: "vaults", actions: ["manageVaults", "manageVaults"], serviceAccountUid: "uid" }] });
+  expect(parsed.deploymentWorkloads).toEqual([pipeline, { ...pipeline, name: "vaults", subject: "vaults", actions: ["manageVaults"], serviceAccountUid: "uid" }]);
+  expect(federationConfig.parse({ issuers }).deploymentWorkloads).toEqual([]);
+  const federation = new WorkloadFederation(parsed);
+  expect(federation.declaredWorkload({ issuer: source.issuer, subject: pipeline.subject })?.name).toBe("config-pipeline");
+  // The file names the issuer; a token carries its identifier.
+  expect(federation.declaredWorkload({ issuer: "cluster", subject: pipeline.subject })).toBeUndefined();
+  expect(federation.declaredWorkload({ issuer: source.issuer, subject: `${pipeline.subject}-other` })).toBeUndefined();
+
+  const refusals: Array<[object, string]> = [
+    [{ ...pipeline, issuer: "elsewhere" }, "Deployment workload config-pipeline names issuer elsewhere, which is not a trusted issuer"],
+    [{ ...pipeline, actions: ["configureDeployment"] }, "Deployment workload config-pipeline: actions must be a non-empty list of manageVaults, manageTemplates, managePersonalUniverses; configureDeployment cannot be given to a deployment workload"],
+    [{ ...pipeline, actions: ["invented"] }, "invented cannot be given to a deployment workload"],
+    [{ ...pipeline, actions: [] }, "Deployment workload config-pipeline: actions must be a non-empty list"],
+    [{ ...pipeline, subject: "system:serviceaccount:team-research:apply" }, "Deployment workload config-pipeline: enrollment rule system:serviceaccount:team-*:apply also matches its subject"],
+    [{ ...pipeline, subjectPattern: "system:*" }, "subjectPattern"],
+    [{ ...pipeline, subject: "a\u0000b" }, "at most 1024 bytes of valid text"],
+    [{ ...pipeline, name: "pipeline\u00e9" }, "printable ASCII"],
+  ];
+  for (const [workload, message] of refusals) {
+    const result = federationConfig.safeParse({ issuers, enrollment, deploymentWorkloads: [workload] });
+    expect(result.success, message).toBe(false);
+    expect(JSON.stringify(result.error?.issues), message).toContain(message);
+  }
+  const { maxTokenLifetimeSeconds: _, ...unbounded } = source.trusted;
+  const unboundedIssuer = federationConfig.safeParse({ issuers: [unbounded], deploymentWorkloads: [pipeline] });
+  expect(unboundedIssuer.error?.issues.map(issue => issue.message)).toContain("Deployment workload config-pipeline names issuer cluster, which sets no maxTokenLifetimeSeconds; a deployment workload's issuer must bound its tokens' lifetime");
+  // An issuer only organizations' pipelines use may still leave it out.
+  expect(federationConfig.safeParse({ issuers: [unbounded], enrollment }).success).toBe(true);
+  const duplicateName = federationConfig.safeParse({ issuers, deploymentWorkloads: [pipeline, { ...pipeline, subject: "other" }] });
+  expect(duplicateName.error?.issues.map(issue => issue.message)).toContain("Deployment workload config-pipeline is declared more than once");
+  const duplicateSubject = federationConfig.safeParse({ issuers, deploymentWorkloads: [pipeline, { ...pipeline, name: "second" }] });
+  expect(duplicateSubject.error?.issues.map(issue => issue.message)).toContain("Deployment workloads config-pipeline and second declare the same issuer and subject");
+});
+
 it("coalesces discovery, rotates the projected fetch credential and bounds stale-key use", async () => {
   let requests = 0;
   let expected = "first";

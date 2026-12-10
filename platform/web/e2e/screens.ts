@@ -30,11 +30,14 @@ export const SCREENS: Screen[] = [
   { id: "api-keys", path: "account#api-keys" },
   { id: "members", path: `${factory}/members` },
   { id: "settings-general", path: `${factory}/settings/general` },
+  { id: "settings-templates", path: `${factory}/settings/templates` },
   { id: "admin-users", path: "admin/users" },
   { id: "admin-audit", path: "admin/audit" },
   { id: "admin-universes", path: "admin/universes" },
   { id: "accounts", path: "accounts" },
   { id: "admin-environment-providers", path: "admin/environment-providers" },
+  { id: "admin-templates", path: "admin/platform/templates" },
+  { id: "admin-template", path: "admin/platform/templates/starter" },
   { id: "account", path: "account" },
 ];
 

@@ -27,6 +27,8 @@ fn subagent_failure(error: api::AgentApiError) -> ActivityError {
         | Kind::Unauthenticated
         | Kind::SessionCapabilityUnavailable
         | Kind::ModelDefaultUnset
+        | Kind::ModelNotAllowed
+        | Kind::InputTypeUnsupported
         | Kind::AudioBlobTooLarge
         | Kind::ResponseTooLarge
         | Kind::SessionExecutionStopped
@@ -117,6 +119,14 @@ mod tests {
             AgentApiError::forbidden(),
             AgentApiError::rejected("refused"),
             AgentApiError::model_default_unset(api::ModelDefaultSlot::AgentRun),
+            AgentApiError::model_not_allowed(api::ModelRefusalView {
+                provider_id: "openai".into(),
+                api_kind: "openai:responses".into(),
+                model: "gpt-6-sol".into(),
+                cause: api::ModelRefusalCause::NotInAllowList,
+                reason: None,
+            }),
+            AgentApiError::input_type_unsupported("no PDFs"),
         ] {
             assert!(failure(error).is_non_retryable());
         }

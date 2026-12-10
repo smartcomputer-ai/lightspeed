@@ -17,6 +17,9 @@ for (const file of files) {
   // `git ls-files --cached` also reports tracked paths deleted by an
   // uncommitted move. Scan their replacement paths, not nonexistent entries.
   if (!existsSync(file)) continue;
+  // Internal documentation is never published and names the deployment
+  // repository, which keeps the retired identity in its name.
+  if (file.startsWith("private/")) continue;
   const body = readFileSync(file);
   if (body.includes(0)) {
     continue;

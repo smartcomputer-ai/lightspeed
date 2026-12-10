@@ -16,6 +16,7 @@ pub mod interaction;
 pub mod lifecycle;
 pub mod llm;
 pub mod log;
+pub mod model_facts;
 pub mod promise;
 pub mod run;
 pub mod state;
@@ -28,16 +29,17 @@ pub use code_tool::*;
 pub use command::*;
 pub use config::*;
 pub use context::{
-    ANTHROPIC_MESSAGES_COMPACTION_PROVIDER_KIND, CompactionFailureFloor, ContextCompactionPhase,
-    ContextCompactionPlan, ContextCompactionState, ContextCompactionStatus,
+    ANTHROPIC_MESSAGES_COMPACTION_PROVIDER_KIND, CompactionFailureFloor, CompactionModeSource,
+    ContextCompactionPhase, ContextCompactionPlan, ContextCompactionState, ContextCompactionStatus,
     ContextCompactionTrigger, ContextEntry, ContextEntryInput, ContextEntryKind,
     ContextEntrySource, ContextEvent, ContextGenerationMetadata, ContextMessageRole,
     ContextRemovalReason, ContextSnapshot, ContextState, ContextUsageObservation,
-    ENTRY_COUNT_COMPACTION_TRIGGER, ENTRY_GUARD_LIMIT, ManualCompactionOutcome,
-    OPENAI_COMPLETIONS_COMPACTION_PROVIDER_KIND, OPENAI_RESPONSES_COMPACTION_PROVIDER_KIND,
-    STANDALONE_COMPACTION_SOURCE, TokenEstimate, TokenEstimateQuality,
-    compaction_input_limit_tokens, current_catalog_inputs, current_context_entry,
-    is_supersedable_catalog_kind, is_superseded_context_entry, validate_external_context_key,
+    ENTRY_COUNT_COMPACTION_TRIGGER, ENTRY_GUARD_LIMIT, EffectiveCompaction,
+    ManualCompactionOutcome, OPENAI_COMPLETIONS_COMPACTION_PROVIDER_KIND,
+    OPENAI_RESPONSES_COMPACTION_PROVIDER_KIND, STANDALONE_COMPACTION_SOURCE, TokenEstimate,
+    TokenEstimateQuality, compaction_input_limit_tokens, current_catalog_inputs,
+    current_context_entry, effective_compaction_policy, is_supersedable_catalog_kind,
+    is_superseded_context_entry, validate_external_context_key,
 };
 pub use environment::{
     ENVIRONMENT_ACTIVATE_EFFECT_KIND, ENVIRONMENT_DEACTIVATE_EFFECT_KIND, EnvironmentEvent,
@@ -50,6 +52,7 @@ pub use interaction::*;
 pub use lifecycle::{CoreAgentLifecycleEvent, CoreAgentStatus, LifecycleState};
 pub use llm::*;
 pub use log::*;
+pub use model_facts::{ModelInputType, ModelSettingDefaults, RunModelFacts};
 pub use promise::AwaitOutcome;
 pub use promise::{
     MAX_RETAINED_TERMINAL_PROMISES, PROMISE_CANCEL_EFFECT_KIND, PROMISE_CREATE_EFFECT_KIND,

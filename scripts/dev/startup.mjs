@@ -1,4 +1,7 @@
 // Readiness gates run before dependent application processes are spawned.
+// A process may also name `beforeStart`: setup that needs its dependency
+// ready and must finish before the process starts, such as seeding state the
+// process reads at startup. It may adjust the process plan's environment.
 import net from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { DevError, connectionProblem } from "./errors.mjs";
@@ -10,6 +13,8 @@ export async function startProcesses(processes, { start, wait = waitForService, 
       console.log(`[startup] waiting for ${processPlan.startAfter.name} before ${processPlan.name}`);
       await wait(processPlan.startAfter);
     }
+    if (isStopping()) return;
+    if (processPlan.beforeStart) await processPlan.beforeStart(processPlan);
     if (isStopping()) return;
     start(processPlan);
   }

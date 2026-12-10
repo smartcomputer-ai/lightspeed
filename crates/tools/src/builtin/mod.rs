@@ -26,6 +26,31 @@ mod shared;
 #[cfg(test)]
 mod output_schema_tests;
 
+/// The sentence of every read-file description that says how media reads
+/// come back. Descriptions are written for a model that reads images and
+/// PDFs; a provider adapter that knows its model reads less swaps this
+/// sentence for [`read_file_media_sentence`] when it lowers the tool, so
+/// nothing about the model is stored with the tool.
+pub const READ_FILE_MEDIA_SENTENCE: &str = "Images (PNG, JPEG, GIF, WebP) and PDFs are shown to you as media and named by a media: handle. Use [label](media:handle) to link them or ![description](media:handle) to display an image inline.";
+
+/// The media sentence of a read-file description for a model that reads
+/// images when `images` and PDFs when `pdfs`; [`READ_FILE_MEDIA_SENTENCE`]
+/// when it reads both.
+pub fn read_file_media_sentence(images: bool, pdfs: bool) -> &'static str {
+    match (images, pdfs) {
+        (true, true) => READ_FILE_MEDIA_SENTENCE,
+        (true, false) => {
+            "Images (PNG, JPEG, GIF, WebP) are shown to you as media and named by a media: handle; PDFs are not shown to this model. Use [label](media:handle) to link them or ![description](media:handle) to display an image inline."
+        }
+        (false, true) => {
+            "PDFs are shown to you as media and named by a media: handle; images are not shown to this model. Use [label](media:handle) to link them or ![description](media:handle) to display an image inline."
+        }
+        (false, false) => {
+            "This model cannot view images or PDFs: reading one shows only its media: handle, which you can still link with [label](media:handle)."
+        }
+    }
+}
+
 pub use crate::environment::tools::{
     ContinueProcessArgs, RunProcessArgs, invoke_continue_process, invoke_job_read,
     invoke_job_submit, invoke_run_process,
@@ -952,6 +977,47 @@ mod tests {
             BuiltinToolRequirements::for_id(&ToolId::new("env.job_read")),
             BuiltinToolRequirements::default()
         );
+    }
+
+    #[test]
+    fn every_read_file_description_carries_the_shared_media_sentence() {
+        for surface in [
+            BuiltinToolSurface::Canonical,
+            BuiltinToolSurface::CodexLike,
+            BuiltinToolSurface::ClaudeCodeLike,
+        ] {
+            for tool in [
+                BuiltinTool::vfs(BuiltinToolOperation::ReadFile, surface),
+                BuiltinTool::environment(BuiltinToolOperation::ReadFile, surface),
+            ] {
+                for scoped_paths in [false, true] {
+                    let description = tool.description(scoped_paths).unwrap();
+                    assert_eq!(
+                        description.matches(READ_FILE_MEDIA_SENTENCE).count(),
+                        1,
+                        "{tool:?}: {description}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_read_file_media_sentence_names_what_the_model_reads() {
+        assert_eq!(
+            read_file_media_sentence(true, true),
+            READ_FILE_MEDIA_SENTENCE
+        );
+        let images_only = read_file_media_sentence(true, false);
+        assert!(images_only.contains("PDFs are not shown to this model"));
+        let pdfs_only = read_file_media_sentence(false, true);
+        assert!(pdfs_only.contains("images are not shown to this model"));
+        let text_only = read_file_media_sentence(false, false);
+        assert!(text_only.starts_with("This model cannot view images or PDFs"));
+        for sentence in [images_only, pdfs_only, text_only] {
+            assert_ne!(sentence, READ_FILE_MEDIA_SENTENCE);
+            assert!(sentence.contains("[label](media:handle)"), "{sentence}");
+        }
     }
 
     #[test]

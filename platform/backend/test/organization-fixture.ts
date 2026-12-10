@@ -30,5 +30,7 @@ export async function organizationFixture() {
     setSubject(auth: AuthContext) { subject = auth; },
     async asUser(id: string, platformAdmin = false) { const [user] = await fixture.db.select().from(schema.user).where(eq(schema.user.id, id)); subject = userSubject(id, platformAdmin, user); return subject; },
     request(path: string, method = "GET", body?: unknown) { return app.request(path.startsWith("/api/") ? path : `/api/v1/platform${path}`, { method, headers: { "content-type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }); },
+    /// A request exactly as given, such as one with a body stream as a Node server makes it.
+    send(request: Request) { return app.request(request); },
   };
 }

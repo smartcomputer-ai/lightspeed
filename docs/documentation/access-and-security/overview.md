@@ -25,7 +25,9 @@ session. If someone leaves Acorn, their next request requires current access.
 Acorn can separately stop their existing work.
 
 The Platform forwards admitted requests to the runtime with a universe and an
-**actor**, the ID of the person or service user requesting the operation. The
+**actor**, the ID of the person, service user or
+[deployment workload](../deployment/configuration.md#manage-shared-vaults-and-templates-from-a-pipeline)
+requesting the operation. The
 actor is recorded with the work. A direct runtime token has deployment-wide
 authority and belongs only to trusted components and operators. Direct runtime
 requests use the universe to select the resource partition.

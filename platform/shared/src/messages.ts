@@ -1,10 +1,11 @@
 import { z } from "zod";
 
 /// Attachments a composer message may carry. The runtime accepts these media
-/// types as run input and every agent adapter hands them to the model
-/// natively: images and PDFs as media, the text types inlined as text. The
-/// size limits mirror the runtime's admission limits so a refusal happens
-/// at pick time instead of after the upload.
+/// types as run input: the text types are inlined as text for every model,
+/// while images and PDFs reach the model only when its input types (from the
+/// model catalog) include them; the runtime refuses them otherwise. The size
+/// limits mirror the runtime's admission limits so a refusal happens at pick
+/// time instead of after the upload.
 const MiB = 1024 * 1024;
 export const MAX_MESSAGE_ATTACHMENTS = 8;
 export const MAX_ATTACHMENT_BYTES = 10 * MiB;
@@ -42,6 +43,53 @@ export const ATTACHMENT_MIMES = TYPES.map((type) => type.mime);
 export const ATTACHMENT_ACCEPT = [...ATTACHMENT_MIMES, ...Object.keys(BY_EXTENSION).map((ext) => `.${ext}`)].join(",");
 /// A one-line list for tooltips and refusals.
 export const ATTACHMENT_SUMMARY = "Images (PNG, JPEG, WebP, GIF), PDFs, and text files (TXT, Markdown, CSV, JSON)";
+
+/// Input types a model reads, as the model list reports them.
+export type ModelInputType = "text" | "image" | "pdf";
+type InputTypes = readonly ModelInputType[] | null | undefined;
+
+/// The model input type an attachment needs: images need `image`, PDFs need
+/// `pdf`, and the text types are inlined as text, which every model reads.
+function neededInputType(type: AttachmentType): ModelInputType | null {
+  if (type.kind === "image") return "image";
+  return type.mime === "application/pdf" ? "pdf" : null;
+}
+
+/// Whether a model with these input types reads this attachment. Unknown
+/// input types (absent) admit everything, as the runtime does.
+export function attachmentAllowed(type: AttachmentType, inputTypes?: InputTypes): boolean {
+  const needed = neededInputType(type);
+  return !inputTypes || needed === null || inputTypes.includes(needed);
+}
+
+/// The plural noun for an attachment type a model cannot read.
+export function attachmentNoun(type: AttachmentType): string {
+  return type.kind === "image" ? "images" : type.mime === "application/pdf" ? "PDFs" : `${type.label} files`;
+}
+
+/// For a file input's `accept`, limited to what a model with these input
+/// types reads.
+export function attachmentAccept(inputTypes?: InputTypes): string {
+  if (!inputTypes) return ATTACHMENT_ACCEPT;
+  const mimes = TYPES.filter((type) => attachmentAllowed(type, inputTypes)).map((type) => type.mime);
+  const extensions = Object.entries(BY_EXTENSION).filter(([, mime]) => mimes.includes(mime)).map(([ext]) => `.${ext}`);
+  return [...mimes, ...extensions].join(",");
+}
+
+/// A one-line list for tooltips and refusals, limited to what a model with
+/// these input types reads.
+export function attachmentSummary(inputTypes?: InputTypes): string {
+  if (!inputTypes) return ATTACHMENT_SUMMARY;
+  const images = inputTypes.includes("image");
+  const pdfs = inputTypes.includes("pdf");
+  const parts = [
+    ...(images ? ["Images (PNG, JPEG, WebP, GIF)"] : []),
+    ...(pdfs ? ["PDFs"] : []),
+    "text files (TXT, Markdown, CSV, JSON)",
+  ];
+  if (parts.length === 1) return "Text files (TXT, Markdown, CSV, JSON)";
+  return parts.length === 2 ? parts.join(" and ") : `${parts[0]}, ${parts[1]}, and ${parts[2]}`;
+}
 
 /// The accepted type for a picked file, or null. Browsers report an empty or
 /// vendor MIME type for some text formats, so the extension decides when the
@@ -82,7 +130,8 @@ const routeName = z.string().min(1).max(512).refine((value) => value.trim() === 
 
 /// Per-message model choices. They ride the run as overrides and never
 /// change the stored session configuration. Provider and API kind must match
-/// the session's pinned route; the runtime validates that and the effort tier.
+/// the session's pinned route; the runtime validates that and the effort
+/// against the model.
 export const messageRunOptionsSchema = z.object({
   model: z.object({ providerId: routeName, apiKind: routeName, model: routeName }).strict().optional(),
   reasoningEffort: z.string().trim().min(1).max(32).optional(),
@@ -108,17 +157,6 @@ export const sessionSteerSchema = z.object({
   submissionId: z.string().min(1).max(200).optional(),
   attachments: z.array(messageAttachmentSchema).max(MAX_MESSAGE_ATTACHMENTS).default([]),
 }).refine(hasContent, contentMessage);
-
-/// Effort tiers each agent API accepts, used when provider discovery reports
-/// none for a model. Keep aligned with the runtime's validation lists.
-const EFFORT_TIERS: Readonly<Record<string, readonly string[]>> = {
-  "openai:responses": ["none", "minimal", "low", "medium", "high", "xhigh"],
-  "openai:completions": ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
-  "anthropic:messages": ["none", "low", "medium", "high", "xhigh", "max"],
-};
-export function reasoningEffortTiers(apiKind: string): readonly string[] {
-  return EFFORT_TIERS[apiKind] ?? [];
-}
 
 /// Run input items for a composer message: media first, so the model reads
 /// the files before the words that refer to them.

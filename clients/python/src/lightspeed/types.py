@@ -19,6 +19,8 @@ AgentApiErrorKind: TypeAlias = (
     | Literal['unauthenticated']
     | Literal['forbidden']
     | Literal['modelDefaultUnset']
+    | Literal['modelNotAllowed']
+    | Literal['inputTypeUnsupported']
     | Literal['sessionCapabilityUnavailable']
     | Literal['sessionBootstrapFailed']
     | Literal['sessionExecutionStopped']
@@ -611,6 +613,12 @@ ContextCompactionMode: TypeAlias = Literal[
 ]
 
 
+ContextCompactionModeSource: TypeAlias = Literal['session', 'model', 'engine']
+"""
+Where the compaction mode that applies came from.
+"""
+
+
 ContextCompactionStatus: TypeAlias = Literal['succeeded', 'failed']
 
 
@@ -658,22 +666,31 @@ class ContextCompactionView(TypedDict):
     declared, what the last generation recorded, so a session that has not run yet
     shows no reported capacity: that is resolved for each run as it is prepared.
     """
+    modeSource: ContextCompactionModeSource
+    """
+    Where `requestedMode` came from.
+    """
     observedTokens: NotRequired[int | None]
     pending: bool
     queued: bool
     recoveryAttempts: int
     requestedMode: ContextCompactionMode
+    """
+    The mode that applies: the session's, else the default recorded for the
+    run's model, else standalone. Sessions opened before model defaults keep
+    the standalone policy written into their settings.
+    """
     thresholdSource: ContextCompactionThresholdSource
 
 
 class ContextConfig(TypedDict):
     compaction: NotRequired[CompactionPolicy | None]
     """
-    Omitted policies resolve to harness-managed standalone compaction. Disabled permits explicit API compaction but never automatic compaction or context-limit recovery.
+    Omitted, the run's model default applies, else harness-managed standalone compaction, resolved for each run. Disabled permits explicit API compaction but never automatic compaction or context-limit recovery.
     """
     inputLimitTokens: NotRequired[int | None]
     """
-    Optional input capacity override for this model route. Omission uses reported capacity where available; unknown limits recover from context-length errors. Where a limit is known, a run start or steering holding one text entry over it is refused with `invalidRequest`.
+    Optional input capacity override for this model route. Omission uses the limit known for the run's model (built-in data, the provider, or the deployment); unknown limits recover from context-length errors. Where a limit is known, a run start or steering holding one text entry over it is refused with `invalidRequest`.
     """
 
 
@@ -813,158 +830,28 @@ ContextReplaceStatus: TypeAlias = (
 )
 
 
-class CredentialClientDeleteParams(TypedDict):
-    clientId: str
-
-
-class CredentialClientListParams(TypedDict):
-    pass
-
-
-class CredentialClientReadParams(TypedDict):
-    clientId: str
-
-
-class CredentialFlowStartResponse(TypedDict):
-    authorizeUrl: str
-    """
-    Authorization URL the user must open. It embeds the one-time `state`;
-    treat it as sensitive and do not log it server-side.
-    """
-    expiresAtMs: int
-    flowId: str
-
-
-CredentialFlowStatus: TypeAlias = Literal['pending', 'completed', 'failed', 'expired']
-
-
-class CredentialFlowStatusParams(TypedDict):
-    flowId: str
-
-
-class CredentialFlowView(TypedDict):
-    clientId: str
-    createdAtMs: int
-    error: NotRequired[str | None]
-    expiresAtMs: int
-    flowId: str
-    grantId: NotRequired[str | None]
-    providerId: str
-    status: CredentialFlowStatus
-    updatedAtMs: int
-
-
-class CredentialGitHubInstallationListParams(TypedDict):
-    providerId: str
-
-
-CredentialGrantExposure: TypeAlias = Literal['brokered', 'retrievable']
+CredentialExposure: TypeAlias = Literal['brokered', 'retrievable']
 """
 Where a credential's plain value may go, fixed when it is created.
 """
 
 
-class CredentialGrantImportParams(TypedDict):
+class CredentialLeaseParams(TypedDict):
     """
-    Import a new token credential as a credential grant, under the given id or an
-    allocated one; an id already in use is a conflict. Together with
-    [`CredentialGrantPutParams`] this is the deliberate inbound-plaintext path:
-    `token` is encrypted on receipt and is never returned by any method. `Debug` output redacts the token; request
-    logging must never echo these params.
-    """
-
-    audience: NotRequired[str | None]
-    displayName: NotRequired[str | None]
-    expiresAtMs: NotRequired[int | None]
-    exposure: NotRequired[CredentialGrantExposure]
-    grantId: NotRequired[str | None]
-    metadata: NotRequired[Any]
-    """
-    Non-secret, caller-defined metadata stored on the grant and returned
-    by reads (for example which system a pasted token belongs to). Must
-    be a JSON object; never put secret material here.
-    """
-    providerId: NotRequired[str | None]
-    scopes: NotRequired[list[str]]
-    subjectHint: NotRequired[str | None]
-    token: str
-
-
-class CredentialGrantLeaseParams(TypedDict):
-    """
-    Request a current access-token lease for a retrievable grant. Callers must
+    Request a current access-token lease for a retrievable credential. Callers must
     cache only in memory until shortly before `expiresAtMs` (or for at most
     five minutes when it is absent), re-lease after target 401/403 responses,
     and never persist the token or place it in a workflow payload.
     """
 
     audience: NotRequired[str | None]
-    grantId: str
+    credentialId: str
 
 
-class CredentialGrantPutParams(TypedDict):
-    """
-    Declare a token credential (`staticToken`): its id, its settings and,
-    optionally, the token it holds. A credential that is missing is created.
-    One that exists has its settings replaced by these (an absent field is
-    unset). Declaring it again changes nothing.
-
-    With `token`, the credential's value is set, or replaced when it holds a
-    different one, so MCP servers, headers, bot polls and environment
-    variables referencing the id use the new value from their next request or
-    process. Without `token`, a missing credential is created without a value
-    (`hasAccessToken: false`), and an existing one keeps the value it holds.
-    A credential without a value can be referenced like any other, but every
-    use of it fails until a value is set by declaring it again with `token`.
-
-    `token` is encrypted on receipt and never returned; `Debug` output redacts
-    it and request logging must never echo these params.
-    """
-
-    audience: NotRequired[str | None]
-    displayName: NotRequired[str | None]
-    dryRun: NotRequired[bool]
-    """
-    Report what the declaration would do without doing it.
-    """
-    expiresAtMs: NotRequired[int | None]
-    """
-    When the token expires. Absent means it does not expire.
-    """
-    exposure: NotRequired[CredentialGrantExposure]
-    """
-    Whether the plain token may be leased to a service or bound into an
-    environment. It cannot be changed afterwards.
-    """
-    grantId: str
-    metadata: NotRequired[Any]
-    """
-    Non-secret, caller-defined metadata. Must be a JSON object; never put
-    secret material here.
-    """
-    providerId: NotRequired[str | None]
-    """
-    Label recorded on the credential; `static` when absent. It cannot be
-    changed afterwards.
-    """
-    scopes: NotRequired[list[str]]
-    subjectHint: NotRequired[str | None]
-    token: NotRequired[str | None]
-    """
-    The credential's value. Absent creates a missing credential without
-    a value and keeps the value of one that exists.
-    """
-
-
-class CredentialGrantReadParams(TypedDict):
-    grantId: str
-
-
-class CredentialGrantRevokeParams(TypedDict):
-    grantId: str
-
-
-CredentialGrantStatus: TypeAlias = Literal['active', 'needsReauth', 'revoked', 'failed']
+CredentialOAuthKind: TypeAlias = Literal['mcp', 'custom']
+"""
+How the runtime refreshes the token set of an OAuth credential.
+"""
 
 
 class CredentialProviderConfigInputGithubApp(TypedDict):
@@ -986,6 +873,11 @@ class CredentialProviderConfigViewGithubApp(TypedDict):
 
 class CredentialProviderDeleteParams(TypedDict):
     providerId: str
+    vault: str
+    """
+    The vault: a universe's id for the universe's own vault, or a shared
+    vault's UUID or handle.
+    """
 
 
 CredentialProviderKind: TypeAlias = Literal[
@@ -998,26 +890,153 @@ CredentialProviderKind: TypeAlias = Literal[
     'modelEndpoint',
 ]
 """
-On a grant, how its token is obtained; on a provider, what it configures.
+On a credential, how its token is obtained; on a provider, what it
+configures.
 `staticToken` is a pasted secret, sent under whatever header its consumer
 uses. `mcpOAuth` and `customOAuth` are OAuth with discovered or configured
 endpoints. `gitHubApp` is a GitHub App, whose installation tokens are minted
 on demand. The `model*` kinds configure model providers; `modelEndpoint`
-is a provider without a credential and never appears on a grant.
+is a provider without a credential and never appears on a credential.
 """
 
 
 class CredentialProviderListParams(TypedDict):
-    pass
+    vault: str
+    """
+    The vault: a universe's id for the universe's own vault, or a shared
+    vault's UUID or handle.
+    """
 
 
 class CredentialProviderReadParams(TypedDict):
     providerId: str
+    vault: str
+    """
+    The vault: a universe's id for the universe's own vault, or a shared
+    vault's UUID or handle.
+    """
 
 
 CredentialProviderStatus: TypeAlias = Literal[
     'active', 'needsConfiguration', 'disabled'
 ]
+
+
+class CredentialPutParams(TypedDict):
+    """
+    Declare a token credential (`staticToken`): its id, its settings and,
+    optionally, the secret it holds. A credential that is missing is created.
+    One that exists has its settings replaced by these (an absent field is
+    unset). Declaring it again changes nothing.
+
+    With `secret`, the credential's secret is set, or replaced when it holds a
+    different one, so MCP servers, headers, bot polls and environment
+    variables referencing the id use the new secret from their next request or
+    process. Without `secret`, a missing credential is created without one
+    (`hasSecret: false`), and an existing one keeps the secret it holds.
+    A credential without a secret can be referenced like any other, but every
+    use of it fails until a secret is set by declaring it again with `secret`.
+
+    `secret` is encrypted on receipt and never returned; `Debug` output redacts
+    it and request logging must never echo these params.
+    """
+
+    audience: NotRequired[str | None]
+    credentialId: str
+    displayName: NotRequired[str | None]
+    dryRun: NotRequired[bool]
+    """
+    Report what the declaration would do without doing it.
+    """
+    expiresAtMs: NotRequired[int | None]
+    """
+    When the secret expires. Absent means it does not expire.
+    """
+    exposure: NotRequired[CredentialExposure]
+    """
+    Whether the plain secret may be leased to a service or bound into an
+    environment. It cannot be changed afterwards.
+    """
+    metadata: NotRequired[Any]
+    """
+    Non-secret, caller-defined metadata. Must be a JSON object; never put
+    secret material here.
+    """
+    providerId: NotRequired[str | None]
+    """
+    Label recorded on the credential; `static` when absent. It cannot be
+    changed afterwards.
+    """
+    scopes: NotRequired[list[str]]
+    secret: NotRequired[str | None]
+    """
+    The credential's secret. Absent creates a missing credential without
+    one and keeps the secret of one that exists.
+    """
+    subjectHint: NotRequired[str | None]
+    vault: str
+    """
+    The vault: a universe's id for the universe's own vault, or a shared
+    vault's UUID or handle.
+    """
+
+
+class CredentialReadParams(TypedDict):
+    credentialId: str
+    vault: str
+    """
+    The vault: a universe's id for the universe's own vault, or a shared
+    vault's UUID or handle.
+    """
+
+
+class CredentialRevokeParams(TypedDict):
+    credentialId: str
+    vault: str
+    """
+    The vault: a universe's id for the universe's own vault, or a shared
+    vault's UUID or handle.
+    """
+
+
+CredentialStatus: TypeAlias = Literal['active', 'needsReauth', 'revoked', 'failed']
+
+
+class CredentialView(TypedDict):
+    audience: NotRequired[str | None]
+    createdAtMs: int
+    createdBy: Attribution
+    """
+    Who created the credential. Attribution only; it confers no access.
+    """
+    credentialId: str
+    displayName: NotRequired[str | None]
+    expiresAtMs: NotRequired[int | None]
+    exposure: CredentialExposure
+    hasRefreshToken: bool
+    hasSecret: bool
+    """
+    Whether the credential holds a secret. False for a token credential
+    declared without one: every use of it fails until a secret is set.
+    """
+    lastLeasedAtMs: NotRequired[int | None]
+    leaseCount: int
+    metadata: NotRequired[Any]
+    """
+    Non-secret provider-specific metadata (for GitHub App installation
+    credentials: installation id, account, permissions, repository selection).
+    """
+    providerId: str
+    providerKind: CredentialProviderKind
+    scopes: NotRequired[list[str]]
+    status: CredentialStatus
+    subjectHint: NotRequired[str | None]
+    updatedAtMs: int
+    vault: str
+    """
+    Id of the vault that holds the credential. A universe's own vault has
+    the universe's id.
+    """
 
 
 class DeletedSessionView(TypedDict):
@@ -1150,6 +1169,10 @@ class DeploymentEnvironmentProviderView(TypedDict):
     updatedAtMs: int
 
 
+class DeploymentModelCatalogReadParams(TypedDict):
+    pass
+
+
 class DeploymentProviderBindingDeleteParams(TypedDict):
     providerId: str
     universe: str
@@ -1224,6 +1247,13 @@ class DeploymentUniverseCreateParams(TypedDict):
     """
     protected: NotRequired[bool]
     universeId: str
+    vaults: NotRequired[list[str]]
+    """
+    Shared vaults the new universe uses, by UUID or handle, in lookup
+    order after its own vault. At most seven, each once. Ignored when the
+    universe already exists; change them with
+    `deployment/universes/vaults/put`.
+    """
 
 
 class DeploymentUniverseDeleteParams(TypedDict):
@@ -1271,6 +1301,91 @@ class DeploymentUniverseReadParams(TypedDict):
     universe: str
     """
     The universe's UUID or handle.
+    """
+
+
+class DeploymentUniverseVaultsPutParams(TypedDict):
+    universe: str
+    """
+    The universe's UUID or handle.
+    """
+    vaults: NotRequired[list[str]]
+    """
+    The shared vaults the universe uses, by UUID or handle, in lookup
+    order after its own vault, which is never listed. At most seven,
+    each once. An empty list detaches every shared vault.
+    """
+
+
+class DeploymentVaultCreateParams(TypedDict):
+    displayName: NotRequired[str | None]
+    handle: str
+    """
+    The vault's handle: 1-63 lowercase letters, digits and hyphens,
+    starting and ending with a letter or digit, and not in the form of a
+    UUID. Unique among vaults.
+    """
+    metadata: NotRequired[dict[str, str]]
+    """
+    At most 32 string entries; keys up to 64 bytes, values up to 256 bytes.
+    Caller keys cannot start with lightspeed. Nothing in the runtime acts
+    on them.
+    """
+    vaultId: NotRequired[str | None]
+    """
+    UUID for the new vault; omit it to have one allocated. It must not
+    be a universe's id.
+    """
+
+
+class DeploymentVaultDeleteParams(TypedDict):
+    vault: str
+    """
+    The shared vault's UUID or handle.
+    """
+
+
+class DeploymentVaultDeleteResponse(TypedDict):
+    deleted: bool
+    """
+    Whether this request deleted the vault. False when it was already
+    gone.
+    """
+    vaultId: str
+
+
+class DeploymentVaultListParams(TypedDict):
+    metadata: NotRequired[dict[str, str]]
+    """
+    Return vaults containing every supplied key/value pair.
+    """
+
+
+class DeploymentVaultPutParams(TypedDict):
+    """
+    Change a shared vault's settings. Absent fields keep their values.
+    """
+
+    displayName: NotRequired[str | None]
+    handle: NotRequired[str | None]
+    """
+    A new handle, in the same format as at creation. The previous one is
+    released.
+    """
+    metadata: NotRequired[dict[str, Any] | None]
+    """
+    Replaces the complete map; bounded as at creation.
+    """
+    vault: str
+    """
+    The shared vault's UUID or current handle.
+    """
+
+
+class DeploymentVaultReadParams(TypedDict):
+    vault: str
+    """
+    The shared vault's UUID or handle.
     """
 
 
@@ -1353,31 +1468,46 @@ class EnvironmentCredentialListParams(TypedDict):
     environmentId: str
 
 
-class EnvironmentCredentialSourceViewAuthGrant(TypedDict):
+class EnvironmentCredentialSourceViewCredential(TypedDict):
     """
-    A credential grant. It must be retrievable: a bound value is handed
-    to the commands of the machine in plain form, which is exactly what
-    a brokered grant promises never to do.
+    A credential. It must be retrievable: a bound value is handed to
+    the commands of the machine in plain form, which is exactly what a
+    brokered credential promises never to do.
     """
 
-    grantId: str
-    type: Literal['authGrant']
+    credentialId: str
+    type: Literal['credential']
+    vault: NotRequired[str | None]
+    """
+    The vault that holds the credential: a shared vault's id or
+    handle, or the universe's id for its own vault. Omit it to have
+    the credential looked up through the universe's vaults when it is
+    bound. Reads return the vault id.
+    """
 
 
-class EnvironmentCredentialSourceViewAuthProviderCredential(TypedDict):
+class EnvironmentCredentialSourceViewProviderKey(TypedDict):
     """
     The stored API key of a model API key provider. No other provider
     kind can be bound; this is the one source whose plain value reaches
-    a machine without a retrievable grant.
+    a machine without a retrievable credential. The provider must allow
+    it (`bindable`).
     """
 
     providerId: str
-    type: Literal['authProviderCredential']
+    type: Literal['providerKey']
+    vault: NotRequired[str | None]
+    """
+    The vault that holds the provider: a shared vault's id or
+    handle, or the universe's id for its own vault. Omit it to have
+    the provider looked up through the universe's vaults when it is
+    bound. Reads return the vault id.
+    """
 
 
 EnvironmentCredentialSourceView: TypeAlias = (
-    EnvironmentCredentialSourceViewAuthGrant
-    | EnvironmentCredentialSourceViewAuthProviderCredential
+    EnvironmentCredentialSourceViewCredential
+    | EnvironmentCredentialSourceViewProviderKey
 )
 
 
@@ -2286,16 +2416,6 @@ class LlmUsageView(TypedDict):
     totalTokens: NotRequired[int | None]
 
 
-class McpOAuthDiscoveryView(TypedDict):
-    authorizationServers: NotRequired[list[str]]
-    resource: str
-    scopesSupported: NotRequired[list[str]]
-    """
-    Scopes advertised by current protected-resource/authorization-server
-    metadata. Advisory only; clients must not silently expand consent.
-    """
-
-
 class McpServerAttachment(TypedDict):
     """
     A selected universe MCP server. Its catalog record owns connection,
@@ -2314,21 +2434,6 @@ class McpServerAttachment(TypedDict):
     session, under both injection and search; absent exposes the record's
     full allowlist.
     """
-
-
-class McpServerAuthDiscoverParams(TypedDict):
-    """
-    Read-only authentication discovery for a prospective MCP endpoint. A
-    missing OAuth result is deliberately inconclusive: the server may be
-    public, use bearer auth, or expose OAuth metadata only through an explicit
-    URL. No catalog or auth records are created by this probe.
-    """
-
-    serverUrl: str
-
-
-class McpServerAuthDiscoverResponse(TypedDict):
-    oauth: NotRequired[McpOAuthDiscoveryView | None]
 
 
 class McpServerAuthPolicyNone(TypedDict):
@@ -2370,18 +2475,25 @@ McpServerAuthPolicy: TypeAlias = (
 
 class McpServerCredential1(TypedDict):
     """
-    Non-secret universe credential selected by this configured MCP server.
-    Token material remains in the credentials subsystem and is never returned.
+    Non-secret credential selected by this configured MCP server. Token
+    material remains in the credentials subsystem and is never returned.
     """
 
-    grantId: str
-    type: Literal['authGrant']
+    credentialId: str
+    type: Literal['credential']
+    vault: NotRequired[str | None]
+    """
+    The vault that holds the credential: a shared vault's id or
+    handle, or the universe's id for its own vault. Omit it to have
+    the credential looked up through the universe's vaults when the
+    server is written. Reads return the vault id.
+    """
 
 
 McpServerCredential: TypeAlias = McpServerCredential1
 """
-Non-secret universe credential selected by this configured MCP server.
-Token material remains in the credentials subsystem and is never returned.
+Non-secret credential selected by this configured MCP server. Token
+material remains in the credentials subsystem and is never returned.
 """
 
 
@@ -2420,8 +2532,8 @@ class McpToolAnnotationsView(TypedDict):
 
 McpToolDiscoveryFailureCode: TypeAlias = Literal[
     'credentialAbsent',
-    'grantNeedsReauth',
-    'grantAudienceMismatch',
+    'credentialNeedsReauth',
+    'credentialAudienceMismatch',
     'unauthorized',
     'forbidden',
     'additionalConsentRequired',
@@ -2480,7 +2592,11 @@ MethodGroup: TypeAlias = (
     | Literal['environments']
     | Literal['credentials']
     | Literal['credentials/lease']
+    | Literal['providers']
     | Literal['deployment/environment-providers']
+    | Literal['deployment/vaults']
+    | Literal['deployment/model-catalog']
+    | Literal['vaults']
 )
 """
 The API family of a method, published for external authorization gates.
@@ -2496,19 +2612,109 @@ does not exist yet.
 """
 
 
+class ModelApiKindView(TypedDict):
+    """
+    One agent API kind and the reasoning effort values its adapter can send.
+    The union over its models, not a claim about any one model.
+    """
+
+    apiKind: str
+    reasoningEfforts: NotRequired[list[str]]
+
+
 class ModelCapabilitiesView(TypedDict):
     maxInputTokens: NotRequired[int | None]
+    """
+    The merged input limit. Where only a shared context window is known,
+    the window less the output limit, which counts for at most a quarter of
+    the window; the whole window when the output limit is unknown. Omitted
+    when unknown.
+    """
     maxOutputTokens: NotRequired[int | None]
+    """
+    The merged output limit. Omitted when unknown.
+    """
     parallelToolUse: NotRequired[bool | None]
     """
-    Omitted when the provider model-list API does not report this fact.
+    Whether the model can call several tools in one turn. Omitted when
+    unknown.
     """
     reasoningEfforts: NotRequired[list[str] | None]
     """
-    Known provider effort values. Prefer provider-reported capabilities;
-    Lightspeed may enrich important built-in model families when the
-    provider's model-list API omits this metadata.
+    Effort values this model accepts, in the provider's vocabulary, merged
+    from built-in data, the provider and the deployment. Omitted when
+    unknown; admission then checks the API kind's vocabulary
+    (`ModelListResponse.apiKinds`).
     """
+
+
+class ModelCatalogLimitsView(TypedDict):
+    """
+    Token limits. `input` is the input limit; `context` is a window shared by
+    input and output.
+    """
+
+    context: NotRequired[int | None]
+    input: NotRequired[int | None]
+    output: NotRequired[int | None]
+
+
+class ModelCatalogPatternListView(TypedDict):
+    patterns: list[str]
+    """
+    Model ids or globs, as written.
+    """
+    source: str
+    """
+    The file that set the list.
+    """
+
+
+class ModelCatalogPatternView(TypedDict):
+    pattern: str
+    source: str
+
+
+class ModelCatalogProviderView(TypedDict):
+    """
+    A provider's model policy. A later file replaces a list whole.
+    """
+
+    allow: NotRequired[ModelCatalogPatternListView | None]
+    """
+    When present, only matching models are listed and usable.
+    """
+    deny: NotRequired[ModelCatalogPatternListView | None]
+    """
+    Matching models are never listed and are refused.
+    """
+    providerId: str
+
+
+ModelCatalogSourceKind: TypeAlias = Literal['builtIn', 'deployment']
+
+
+class ModelCatalogSourceView(TypedDict):
+    """
+    One catalog file.
+    """
+
+    kind: ModelCatalogSourceKind
+    name: str
+    """
+    The built-in file's name, or the path of a deployment file. Field
+    sources name files by it.
+    """
+    revision: NotRequired[str | None]
+    """
+    The models.dev revision the generated built-in file was made from.
+    """
+
+
+ModelCatalogVisibility: TypeAlias = Literal['shown', 'hidden', 'denied']
+"""
+Whether pickers offer a model. `denied` also refuses it.
+"""
 
 
 class ModelConfig(TypedDict):
@@ -2528,6 +2734,8 @@ class ModelDefaults(TypedDict):
     """
     Persisted universe defaults. Revision zero means no update has been made.
     Clearing a slot still advances the revision, so setup cannot undo a clear.
+    An unset slot has no fallback: a session that names no model, directly or
+    through its profile, is refused with `modelDefaultUnset`.
     """
 
     agentRun: NotRequired[ModelConfig | None]
@@ -2557,6 +2765,19 @@ class ModelDefaultsResponse(TypedDict):
     defaults: ModelDefaults
 
 
+ModelFactSource: TypeAlias = Literal['builtIn', 'provider', 'deployment']
+"""
+A layer of model facts: data built into Lightspeed, what the provider's
+model list reports, and the deployment's catalog files.
+"""
+
+
+ModelInputType: TypeAlias = Literal['text', 'image', 'pdf']
+"""
+An input type a model accepts.
+"""
+
+
 class ModelListParams(TypedDict):
     """
     Direct provider model discovery. Results may be served from a brief
@@ -2565,13 +2786,29 @@ class ModelListParams(TypedDict):
 
     selectableOnly: NotRequired[bool]
     """
-    Apply Lightspeed's small, conservative selectable-model policy. It
-    keeps supported file-transcription routes and filters clearly unrelated
-    OpenAI families from agent suggestions (embeddings, moderation, image/video,
-    speech synthesis, and realtime). Agent suggestions also have an age limit.
-    Clients select routes by API kind for their intended use. This is an ID
-    policy, not a provider capability claim.
+    Omit models the catalog marks hidden. Models that cannot be used
+    (denied, outside their provider's allow list or inside its deny list,
+    and on agent API kinds those without tool support) are omitted from
+    every listing.
     """
+
+
+class ModelPricing(TypedDict):
+    """
+    Prices in USD per million tokens, each a non-negative decimal string such
+    as `"2"` or `"0.044"`, with no exponent. Each is omitted when unknown.
+    """
+
+    cacheRead: NotRequired[str | None]
+    """
+    Price of input tokens read from the provider's prompt cache.
+    """
+    cacheWrite: NotRequired[str | None]
+    """
+    Price of input tokens written to the provider's prompt cache.
+    """
+    input: NotRequired[str | None]
+    output: NotRequired[str | None]
 
 
 ModelProcessingTier: TypeAlias = Literal['standard', 'fast', 'flex']
@@ -2580,9 +2817,7 @@ Provider processing class used by session defaults and per-run overrides.
 """
 
 
-ModelProviderCredentialSource: TypeAlias = (
-    Literal['none'] | Literal['universe'] | Literal['deployment']
-)
+ModelProviderCredentialSource: TypeAlias = Literal['universe', 'vault', 'none']
 
 
 ModelProviderCredentialStatus: TypeAlias = Literal[
@@ -2604,7 +2839,8 @@ class ModelProviderDiscoveryView(TypedDict):
     """
     credentialSource: ModelProviderCredentialSource
     """
-    Where the credential used for this universe comes from.
+    Which kind of vault the provider record used for this universe
+    comes from.
     """
     error: NotRequired[str | None]
     """
@@ -2613,34 +2849,56 @@ class ModelProviderDiscoveryView(TypedDict):
     """
     fetchedAtMs: NotRequired[int | None]
     providerId: str
+    vault: NotRequired[str | None]
+    """
+    Id of the vault the provider record was found in, the first of the
+    universe's vaults that has one. Absent when none has.
+    """
+
+
+ModelRefusalCause: TypeAlias = Literal[
+    'denied', 'inDenyList', 'notInAllowList', 'noToolSupport'
+]
+"""
+Why the deployment refuses a model, in the order checked.
+"""
+
+
+class ModelRefusalView(TypedDict):
+    """
+    A model the deployment's catalog does not allow for the requested use.
+    """
+
+    apiKind: str
+    cause: ModelRefusalCause
+    model: str
+    providerId: str
+    reason: NotRequired[str | None]
+    """
+    For `denied`, the operator's reason from the catalog, when given; for
+    `inDenyList`, the deny pattern the model matched.
+    """
+
+
+class ModelSettingDefaultsView(TypedDict):
+    """
+    Defaults the model's catalog entry gives for settings a session and run
+    leave unset. Each is omitted when the catalog gives none.
+    """
+
+    compaction: NotRequired[CompactionPolicy | None]
+    maxOutputTokens: NotRequired[int | None]
+    reasoningEffort: NotRequired[str | None]
 
 
 ModelSource: TypeAlias = Literal['provider']
 
 
-class ModelView(TypedDict):
-    """
-    A model route returned directly by a provider API.
-    """
-
-    apiKind: str
-    """
-    Canonical Lightspeed provider API kind, e.g. `openai:responses`.
-    """
-    capabilities: ModelCapabilitiesView
-    createdAtMs: NotRequired[int | None]
-    """
-    Provider-reported model creation time. Omitted when the provider does
-    not expose one; this is distinct from the discovery fetch time.
-    """
-    displayName: str
-    fetchedAtMs: int
-    model: str
-    providerId: str
-    source: ModelSource
-    """
-    Always `provider`; there is no maintained model catalog.
-    """
+ModelVisibility: TypeAlias = Literal['shown'] | Literal['hidden']
+"""
+Whether pickers offer a model. Denied models are never listed, so they
+have no visibility on the wire.
+"""
 
 
 class PollCursorSpecIdSet(TypedDict):
@@ -2688,7 +2946,7 @@ class PollHttpAuth(TypedDict):
     """
 
     audience: NotRequired[str | None]
-    grantId: str
+    credentialId: str
     header: NotRequired[str | None]
     """
     Header carrying the credential; default `authorization`.
@@ -2801,6 +3059,46 @@ Where a promise's answer comes from.
 """
 
 
+class ProviderInstallationConnectParams(TypedDict):
+    account: NotRequired[str | None]
+    """
+    The installation to connect, by the login of the GitHub user or
+    organization the App is installed on (case-insensitive).
+    """
+    credentialId: NotRequired[str | None]
+    displayName: NotRequired[str | None]
+    exposure: NotRequired[CredentialExposure]
+    installationId: NotRequired[int | None]
+    """
+    The installation to connect, by GitHub's installation id. With
+    neither this nor `account`, the App's only installation is connected,
+    and an App installed on several accounts is refused, naming them.
+    """
+    providerId: str
+    vault: str
+    """
+    The vault: a universe's id for the universe's own vault, or a shared
+    vault's UUID or handle.
+    """
+
+
+class ProviderInstallationConnectResponse(TypedDict):
+    credential: CredentialView
+
+
+class ProviderInstallationListParams(TypedDict):
+    providerId: str
+    vault: str
+    """
+    The vault: a universe's id for the universe's own vault, or a shared
+    vault's UUID or handle.
+    """
+
+
+class ProviderInstallationListResponse(TypedDict):
+    installations: NotRequired[list[GitHubInstallationView]]
+
+
 ProviderNativeToolExecutionView: TypeAlias = Literal['providerHosted', 'clientEffect']
 
 
@@ -2838,12 +3136,21 @@ class RequestHeaderLiteral(TypedDict):
 
 class RequestHeaderCredential(TypedDict):
     """
-    The token of a static-token credential in this universe, resolved at
-    each request and sent raw, without a scheme prefix.
+    The secret of a static-token credential, resolved at each request and
+    sent raw, without a scheme prefix.
     """
 
-    grantId: str
+    credentialId: str
     type: Literal['credential']
+    vault: NotRequired[str | None]
+    """
+    The vault that holds the credential. On an MCP server header:
+    a shared vault's id or handle, or the universe's id for its own
+    vault; omit it to have the credential looked up through the
+    universe's vaults when the server is written. Reads return the
+    vault id. Not accepted on a model provider's endpoint header,
+    whose credential is always in the provider's own vault.
+    """
 
 
 RequestHeader: TypeAlias = RequestHeaderLiteral | RequestHeaderCredential
@@ -2909,6 +3216,29 @@ class RunListParams(TypedDict):
     """
     limit: NotRequired[int | None]
     sessionId: str
+
+
+class RunModelFactsView(TypedDict):
+    """
+    Model facts a run recorded when it was accepted. Later catalog changes
+    apply from the next run on.
+    """
+
+    defaults: NotRequired[ModelSettingDefaultsView]
+    """
+    The model's defaults for settings the session and run left unset.
+    """
+    inputLimitTokens: NotRequired[int | None]
+    """
+    The input limit known for the run's model. Omitted when unknown, and
+    when the session declares its own limit for that model, which then
+    applies.
+    """
+    inputTypes: NotRequired[list[ModelInputType] | None]
+    """
+    Input types the model accepts, in the order text, image, pdf. Omitted
+    when unknown.
+    """
 
 
 class RunReadParams(TypedDict):
@@ -3855,6 +4185,10 @@ class SessionStartResponse(TypedDict):
     session: SessionMutationView
 
 
+class SessionUnshareParams(TypedDict):
+    sessionId: str
+
+
 SkillCatalogAvailability: TypeAlias = Literal['available', 'stale', 'unavailable']
 
 
@@ -4209,6 +4543,38 @@ UniverseDeletionStep: TypeAlias = Literal[
 ]
 
 
+class UniverseVaultListParams(TypedDict):
+    pass
+
+
+VaultAction: TypeAlias = Literal['read', 'configure']
+"""
+What a vault method does to the vault it addresses, for gates built on
+this contract.
+"""
+
+
+class VaultView(TypedDict):
+    """
+    A shared vault. Values are never part of a view.
+    """
+
+    createdAtMs: int
+    displayName: NotRequired[str | None]
+    handle: str
+    """
+    The vault's deployment-unique name. Requests may address the vault
+    by it wherever they may by UUID.
+    """
+    metadata: NotRequired[dict[str, str]]
+    universes: int
+    """
+    How many universes have the vault in their list.
+    """
+    updatedAtMs: int
+    vaultId: str
+
+
 class VfsPromptsConfig(TypedDict):
     roots: NotRequired[list[str] | None]
     """
@@ -4306,8 +4672,9 @@ class VfsWorkspaceView(TypedDict):
 
 Visibility: TypeAlias = Literal['universe', 'restricted']
 """
-Who sees a root's tree. Sessions start unshared (`restricted`) and are
-shared with the universe once, one way; everything else is shared.
+Who sees a root's tree. Sessions start unshared (`restricted`), may be
+shared with the universe, and may be made unshared again; everything
+else is shared.
 """
 
 
@@ -4336,7 +4703,7 @@ class WebhookVerificationToken(TypedDict):
     """
     How an inbound webhook proves it comes from the sender: possession of
     the URL token, or additionally an HMAC-SHA256 over the raw body with a
-    secret leased from a retrievable grant.
+    secret leased from a retrievable credential.
     """
 
     scheme: Literal['token']
@@ -4346,11 +4713,11 @@ class WebhookVerificationHmacSha256(TypedDict):
     """
     How an inbound webhook proves it comes from the sender: possession of
     the URL token, or additionally an HMAC-SHA256 over the raw body with a
-    secret leased from a retrievable grant.
+    secret leased from a retrievable credential.
     """
 
     audience: NotRequired[str | None]
-    grantId: str
+    credentialId: str
     header: str
     prefix: NotRequired[str | None]
     scheme: Literal['hmac-sha256']
@@ -4362,7 +4729,7 @@ WebhookVerification: TypeAlias = (
 """
 How an inbound webhook proves it comes from the sender: possession of
 the URL token, or additionally an HMAC-SHA256 over the raw body with a
-secret leased from a retrievable grant.
+secret leased from a retrievable credential.
 """
 
 
@@ -5245,94 +5612,92 @@ class ContextReplaceResult(TypedDict):
     status: ContextReplaceStatus
 
 
-class CredentialClientCreateParams(TypedDict):
-    """
-    Register an OAuth client configuration. `client_secret` is the second
-    deliberate inbound-plaintext path after `credentials/grants/import`: it is
-    encrypted on receipt and never returned by any method. `Debug` output
-    redacts it; request logging must never echo these params.
-    """
-
-    audience: NotRequired[str | None]
-    authorizationEndpoint: str
-    authorizationResponseIssParameterSupported: NotRequired[bool]
-    authorizationServerIssuer: NotRequired[str | None]
-    authorizationServerScopesSupported: NotRequired[list[str]]
-    clientId: NotRequired[str | None]
-    clientSecret: NotRequired[str | None]
-    displayName: NotRequired[str | None]
-    providerId: NotRequired[str | None]
-    providerKind: CredentialProviderKind
-    remoteClientId: str
-    scopesDefault: NotRequired[list[str]]
-    tokenEndpoint: str
-    tokenEndpointAuthMethod: NotRequired[TokenEndpointAuthMethod | None]
+class CredentialCreateResponse(TypedDict):
+    credential: CredentialView
 
 
-class CredentialFlowStartParams(TypedDict):
-    audience: NotRequired[str | None]
-    clientId: str
-    exposure: NotRequired[CredentialGrantExposure]
-    scopes: NotRequired[list[str] | None]
-
-
-class CredentialFlowStatusResponse(TypedDict):
-    flow: CredentialFlowView
-
-
-class CredentialGitHubInstallationGrantParams(TypedDict):
-    displayName: NotRequired[str | None]
-    exposure: NotRequired[CredentialGrantExposure]
-    grantId: NotRequired[str | None]
-    installationId: int
-    providerId: str
-
-
-class CredentialGitHubInstallationListResponse(TypedDict):
-    installations: NotRequired[list[GitHubInstallationView]]
-
-
-class CredentialGrantLeaseResponse(TypedDict):
+class CredentialLeaseResponse(TypedDict):
+    credentialId: str
     expiresAtMs: NotRequired[int | None]
-    grantId: str
     providerKind: CredentialProviderKind
     token: str
 
 
-class CredentialGrantListParams(TypedDict):
-    status: NotRequired[CredentialGrantStatus | None]
+class CredentialListParams(TypedDict):
+    status: NotRequired[CredentialStatus | None]
+    vault: str
+    """
+    The vault: a universe's id for the universe's own vault, or a shared
+    vault's UUID or handle.
+    """
 
 
-class CredentialGrantView(TypedDict):
-    audience: NotRequired[str | None]
-    createdAtMs: int
-    createdBy: Attribution
+class CredentialListResponse(TypedDict):
+    credentials: NotRequired[list[CredentialView]]
+
+
+class CredentialOAuthSettings(TypedDict):
     """
-    Who created the grant. Attribution only; it confers no access.
+    The renewal settings of an OAuth token set created through
+    `credentials/create`. `refreshToken` and `clientSecret` are encrypted on
+    receipt and never returned; `Debug` output redacts them.
     """
-    displayName: NotRequired[str | None]
-    expiresAtMs: NotRequired[int | None]
-    exposure: CredentialGrantExposure
-    grantId: str
-    hasAccessToken: bool
+
+    authorizationEndpoint: str
+    clientId: str
     """
-    Whether the credential holds a value. False for a token credential
-    declared without one: every use of it fails until a value is set.
+    Client id the authorization server issued (or the client-id metadata
+    document URL).
     """
-    hasRefreshToken: bool
-    lastLeasedAtMs: NotRequired[int | None]
-    leaseCount: int
-    metadata: NotRequired[Any]
+    clientSecret: NotRequired[str | None]
+    issuer: NotRequired[str | None]
     """
-    Non-secret provider-specific metadata (for GitHub App installation
-    grants: installation id, account, permissions, repository selection).
+    The authorization server's issuer identifier.
     """
-    providerId: str
-    providerKind: CredentialProviderKind
-    scopes: NotRequired[list[str]]
-    status: CredentialGrantStatus
-    subjectHint: NotRequired[str | None]
-    updatedAtMs: int
+    kind: CredentialOAuthKind
+    """
+    `mcp` refreshes by the MCP authorization profile (resource-bound);
+    `custom` by a plain refresh-token grant.
+    """
+    refreshToken: NotRequired[str | None]
+    """
+    Without it the credential cannot be refreshed and needs a new sign-in
+    once the access token expires.
+    """
+    scopesSupported: NotRequired[list[str]]
+    """
+    Scopes the authorization server advertises.
+    """
+    tokenEndpoint: str
+    tokenEndpointAuthMethod: NotRequired[TokenEndpointAuthMethod | None]
+    """
+    Defaults to `clientSecretBasic` with a secret, `none` without.
+    """
+
+
+class CredentialPutResponse(TypedDict):
+    created: bool
+    """
+    False when the credential already existed.
+    """
+    credential: CredentialView
+    """
+    The credential as declared: as it is now, or as it would be for a
+    dry run.
+    """
+    secretReplaced: bool
+    """
+    True when the secret of a credential that already existed changed:
+    it held a different one, or it had none and `secret` set its first.
+    """
+
+
+class CredentialReadResponse(TypedDict):
+    credential: CredentialView
+
+
+class CredentialRevokeResponse(TypedDict):
+    credential: CredentialView
 
 
 class DeploymentEnvironmentProviderDeleteResponse(TypedDict):
@@ -5362,6 +5727,23 @@ class DeploymentProviderBindingPutResponse(TypedDict):
 class DeploymentUniverseDeleteResponse(TypedDict):
     state: UniverseDeletionState
     universeId: str
+
+
+class DeploymentVaultCreateResponse(TypedDict):
+    created: bool
+    """
+    False when a vault with the handle already existed (create is
+    idempotent by handle).
+    """
+    vault: VaultView
+
+
+class DeploymentVaultListResponse(TypedDict):
+    vaults: NotRequired[list[VaultView]]
+
+
+class DeploymentVaultReadResponse(TypedDict):
+    vault: VaultView
 
 
 class EnvironmentAgentListResponse(TypedDict):
@@ -5736,6 +6118,9 @@ class GenerationConfig(TypedDict):
     """
 
     maxOutputTokens: NotRequired[int | None]
+    """
+    Omitted, the model's default applies, else the adapter's.
+    """
     parallelToolUse: NotRequired[bool | None]
     """
     Whether the model may call several tools in one turn; absent leaves
@@ -5750,7 +6135,9 @@ class GenerationConfig(TypedDict):
     reasoningEffort: NotRequired[str | None]
     """
     Reasoning effort tier as a provider-native string (e.g. "none",
-    "high", "xhigh", "max"); validated against the session's provider.
+    "high", "xhigh", "max"); validated against the model's
+    `reasoningEfforts` when known, else the API kind's vocabulary. Omitted,
+    the model's default applies, else the provider's.
     """
     toolChoice: NotRequired[ToolChoice | None]
 
@@ -5765,6 +6152,10 @@ class HttpProblem(TypedDict):
     detail: str
     kind: AgentApiErrorKind
     modelDefaultSlot: NotRequired[ModelDefaultSlot | None]
+    modelRefusal: NotRequired[ModelRefusalView | None]
+    """
+    Present for modelNotAllowed: which model was refused, and why.
+    """
     status: int
     submissionId: NotRequired[str | None]
     title: str
@@ -5951,7 +6342,7 @@ class McpServerView(TypedDict):
     headers: NotRequired[dict[str, RequestHeader]]
     """
     Extra request headers, keyed by lowercased name. Credential headers
-    show only the credential id; the token is never returned.
+    show only the credential id; the secret is never returned.
     """
     revision: int
     serverId: str
@@ -5970,12 +6361,76 @@ class MethodAccessUniverse(TypedDict):
     kind: Literal['universe']
 
 
+class MethodAccessVault(TypedDict):
+    """
+    A vault method: it addresses one shared vault, and the action is what
+    it does there.
+    """
+
+    action: VaultAction
+    kind: Literal['vault']
+
+
 MethodAccess: TypeAlias = (
     MethodAccessConnection
     | MethodAccessUniverse
     | MethodAccessService
     | MethodAccessDeployment
+    | MethodAccessVault
 )
+
+
+class ModelCatalogEntryView(TypedDict):
+    """
+    One key of a catalog `models` mapping after every file is applied.
+    Fields are the catalog file's; an absent field is unknown.
+    """
+
+    apiKinds: NotRequired[list[str] | None]
+    """
+    Absent means every API kind of the provider.
+    """
+    defaults: NotRequired[ModelSettingDefaultsView]
+    fieldSources: dict[str, str]
+    """
+    The file that set each known field, by catalog file key path such as
+    `limits.output`, `pricing.cacheRead` or `defaults.reasoningEffort`.
+    """
+    input: NotRequired[list[ModelInputType] | None]
+    key: str
+    """
+    The model id or glob, as the last file that wrote it spells it.
+    """
+    limits: NotRequired[ModelCatalogLimitsView | None]
+    match: NotRequired[list[ModelCatalogPatternView]]
+    """
+    Further ids or globs the entry matches, each with the first file that
+    listed it. A file's fields apply to the key and the patterns that
+    file lists.
+    """
+    name: NotRequired[str | None]
+    parallelToolCalls: NotRequired[bool | None]
+    pricing: NotRequired[ModelPricing | None]
+    providerId: NotRequired[str | None]
+    """
+    The provider section the entry is in; absent for a general entry,
+    which applies whichever provider serves the model.
+    """
+    reason: NotRequired[str | None]
+    """
+    Why the model is hidden or denied.
+    """
+    reasoningEfforts: NotRequired[list[str] | None]
+    """
+    Effort values in the provider's vocabulary; empty means no reasoning
+    control.
+    """
+    released: NotRequired[str | None]
+    """
+    Release date, `YYYY-MM-DD`.
+    """
+    tools: NotRequired[bool | None]
+    visibility: NotRequired[ModelCatalogVisibility | None]
 
 
 class ModelEndpointConfig(TypedDict):
@@ -5991,28 +6446,70 @@ class ModelEndpointConfig(TypedDict):
     """
 
 
-class ModelListResponse(TypedDict):
-    models: NotRequired[list[ModelView]]
-    providers: NotRequired[list[ModelProviderDiscoveryView]]
+class ModelView(TypedDict):
+    """
+    A model route returned directly by a provider API.
+    """
 
-
-class OAuthClientView(TypedDict):
-    audience: NotRequired[str | None]
-    authorizationEndpoint: str
-    authorizationResponseIssParameterSupported: NotRequired[bool]
-    authorizationServerIssuer: NotRequired[str | None]
-    authorizationServerScopesSupported: NotRequired[list[str]]
-    clientId: str
-    createdAtMs: int
-    displayName: NotRequired[str | None]
-    hasClientSecret: bool
+    apiKind: str
+    """
+    Canonical Lightspeed provider API kind, e.g. `openai:responses`.
+    """
+    capabilities: ModelCapabilitiesView
+    createdAtMs: NotRequired[int | None]
+    """
+    Provider-reported model creation time. Omitted when the provider does
+    not expose one; this is distinct from the discovery fetch time.
+    """
+    defaults: NotRequired[ModelSettingDefaultsView]
+    """
+    Values a run uses for settings its session and run leave unset.
+    """
+    displayName: str
+    factSources: NotRequired[list[ModelFactSource]]
+    """
+    Which layers supplied facts about this model, in the order applied.
+    For debugging a wrong value.
+    """
+    fetchedAtMs: int
+    inputTypes: NotRequired[list[ModelInputType] | None]
+    """
+    Input types the model accepts, in the order text, image, pdf. Omitted
+    when unknown, which is not the same as text only: media for such a
+    model is sent as its API kind's defaults allow.
+    """
+    model: str
+    pricing: NotRequired[ModelPricing | None]
+    """
+    Prices this provider charges for the model. Shown only; never totaled
+    or charged.
+    """
     providerId: str
-    providerKind: CredentialProviderKind
-    remoteClientId: str
-    scopesDefault: NotRequired[list[str]]
-    tokenEndpoint: str
-    tokenEndpointAuthMethod: TokenEndpointAuthMethod
-    updatedAtMs: int
+    releasedAt: NotRequired[str | None]
+    """
+    Release date (`YYYY-MM-DD`), for sorting and display, from the
+    provider or the catalog. Distinct from `createdAtMs`.
+    """
+    source: ModelSource
+    """
+    Where the listing came from. Always `provider`: the catalog describes
+    listed models and never adds one.
+    """
+    tools: NotRequired[bool | None]
+    """
+    Whether the model supports tool calling. Omitted when unknown, which
+    counts as supported. Never false on an agent API kind: such models are
+    not listed there.
+    """
+    visibility: NotRequired[ModelVisibility]
+    """
+    `hidden` models appear only in listings without `selectableOnly`; a
+    hidden model can still be named.
+    """
+    visibilityReason: NotRequired[str | None]
+    """
+    The operator's reason for the visibility, when given.
+    """
 
 
 class ProfileDeleteParams(TypedDict):
@@ -6081,7 +6578,9 @@ class RunStartConfig(TypedDict):
     """
     Optional model override within the session's provider identity and API
     kind. Changing either requires a new session, even before the first run.
-    Any model on that route is allowed, whatever context the session retains.
+    Any model on that route may be named, whatever context the session
+    retains; one the deployment does not allow is refused with
+    `modelNotAllowed`.
     """
 
 
@@ -6308,6 +6807,10 @@ class SessionJobStartedView(TypedDict):
 
 
 class SessionShareResponse(TypedDict):
+    access: ResourceAccessSummary
+
+
+class SessionUnshareResponse(TypedDict):
     access: ResourceAccessSummary
 
 
@@ -6915,63 +7418,52 @@ class ContextView(TypedDict):
     revision: int
 
 
-class CredentialClientCreateResponse(TypedDict):
-    client: OAuthClientView
-
-
-class CredentialClientDeleteResponse(TypedDict):
-    client: OAuthClientView
-
-
-class CredentialClientListResponse(TypedDict):
-    clients: NotRequired[list[OAuthClientView]]
-
-
-class CredentialClientReadResponse(TypedDict):
-    client: OAuthClientView
-
-
-class CredentialGitHubInstallationGrantResponse(TypedDict):
-    grant: CredentialGrantView
-
-
-class CredentialGrantImportResponse(TypedDict):
-    grant: CredentialGrantView
-
-
-class CredentialGrantListResponse(TypedDict):
-    grants: NotRequired[list[CredentialGrantView]]
-
-
-class CredentialGrantPutResponse(TypedDict):
-    created: bool
+class CredentialCreateParams(TypedDict):
     """
-    False when the credential already existed.
-    """
-    grant: CredentialGrantView
-    """
-    The credential as declared: as it is now, or as it would be for a
-    dry run.
-    """
-    tokenReplaced: bool
-    """
-    True when the value of a credential that already existed changed:
-    it held a different token, or it had none and `token` set its first.
+    Create a new credential, under the given id or an allocated one; an id
+    already in use is a conflict. Without `oauth` it is a token credential;
+    with it, an OAuth token set the runtime keeps refreshing. Together with
+    [`CredentialPutParams`] this is the deliberate inbound-plaintext path:
+    `secret` and the secrets in `oauth` are encrypted on receipt and never
+    returned by any method. `Debug` output redacts them; request logging must
+    never echo these params.
     """
 
-
-class CredentialGrantReadResponse(TypedDict):
-    grant: CredentialGrantView
-
-
-class CredentialGrantRevokeResponse(TypedDict):
-    grant: CredentialGrantView
+    audience: NotRequired[str | None]
+    credentialId: NotRequired[str | None]
+    displayName: NotRequired[str | None]
+    expiresAtMs: NotRequired[int | None]
+    exposure: NotRequired[CredentialExposure]
+    metadata: NotRequired[Any]
+    """
+    Non-secret, caller-defined metadata stored on the credential and returned
+    by reads (for example which system a pasted token belongs to). Must
+    be a JSON object; never put secret material here.
+    """
+    oauth: NotRequired[CredentialOAuthSettings | None]
+    """
+    Present when the credential is an OAuth token set the caller obtained
+    (for example the Platform after a sign-in). `secret` is then the access
+    token; the runtime refreshes it with these settings.
+    """
+    providerId: NotRequired[str | None]
+    scopes: NotRequired[list[str]]
+    secret: str
+    """
+    The credential's secret.
+    """
+    subjectHint: NotRequired[str | None]
+    vault: str
+    """
+    The vault: a universe's id for the universe's own vault, or a shared
+    vault's UUID or handle.
+    """
 
 
 class CredentialProviderConfigInputModelApiKey(TypedDict):
     """
-    Stored model provider API key; the key arrives via `credential` and is
-    encrypted on receipt. Declared without it (`credentials/providers/put`),
+    Stored model provider API key; the key arrives via `secret` and is
+    encrypted on receipt. Declared without it (`providers/put`),
     the provider waits for its key and every use of it fails until one is
     set.
     """
@@ -6982,13 +7474,14 @@ class CredentialProviderConfigInputModelApiKey(TypedDict):
 
 class CredentialProviderConfigInputModelOAuth(TypedDict):
     """
-    Bind an existing credential grant as a model provider credential. No
-    `credential` is accepted; the grant's tokens stay in the grant store.
+    Bind an existing credential as a model provider credential. No
+    `secret` is accepted; the credential's tokens stay in the
+    credential store.
     """
 
     audience: NotRequired[str | None]
+    credentialId: str
     endpoint: NotRequired[ModelEndpointConfig | None]
-    grantId: str
     type: Literal['modelOAuth']
 
 
@@ -7012,7 +7505,7 @@ CredentialProviderConfigInput: TypeAlias = (
 class CredentialProviderConfigViewModelApiKey(TypedDict):
     """
     Stored model provider API key (`model:<provider_id>` rows). The key itself
-    is the provider credential and never appears in views.
+    is the provider's secret and never appears in views.
     """
 
     endpoint: NotRequired[ModelEndpointConfig | None]
@@ -7021,13 +7514,13 @@ class CredentialProviderConfigViewModelApiKey(TypedDict):
 
 class CredentialProviderConfigViewModelOAuth(TypedDict):
     """
-    OAuth-grant-backed model provider credential: provider calls send the
-    bound grant's access token as an OAuth bearer token.
+    Model provider backed by an OAuth credential: provider calls send the
+    bound credential's access token as an OAuth bearer token.
     """
 
     audience: NotRequired[str | None]
+    credentialId: str
     endpoint: NotRequired[ModelEndpointConfig | None]
-    grantId: str
     type: Literal['modelOAuth']
 
 
@@ -7054,62 +7547,72 @@ variant, not a table.
 
 class CredentialProviderCreateParams(TypedDict):
     """
-    Register a credential provider. `credential` (for GitHub Apps: the private
-    key PEM) is the third deliberate inbound-plaintext path: it is encrypted
+    Register a credential provider. `secret` (a model API key, or for GitHub
+    Apps the private key PEM) is the third deliberate inbound-plaintext path: it is encrypted
     on receipt and never returned by any method. `Debug` output redacts it;
     request logging must never echo these params.
     """
 
+    bindable: NotRequired[bool | None]
+    """
+    Whether a model API key provider's stored key may be bound into an
+    environment. Omit it to allow it: a provider is created only in a
+    universe's own vault, where that is the default.
+    """
     config: CredentialProviderConfigInput
-    credential: NotRequired[str | None]
     displayName: NotRequired[str | None]
     providerId: NotRequired[str | None]
     """
     For a model provider, `openai` and `model:openai` register the same
     credential registry ID, `model:openai`. GitHub App IDs are used as supplied.
     """
+    secret: NotRequired[str | None]
+    vault: str
+    """
+    The vault: a universe's id for the universe's own vault, or a shared
+    vault's UUID or handle.
+    """
 
 
 class CredentialProviderPutParams(TypedDict):
     """
     Declare a provider: its id, its configuration and, optionally, its
-    credential. A provider that is missing is created. One that exists is
+    secret. A provider that is missing is created. One that exists is
     rewritten in place as if it were created again under the same id, where
     it differs: the new settings are validated before anything changes, so a
     rejected declaration leaves the provider as it was, and sessions and
     environment variables referencing the id keep working throughout.
     Declaring it again changes nothing.
 
-    The credential is managed apart from the settings: a declaration without
-    `credential` keeps the stored one, so a provider whose key was set in the
+    The secret is managed apart from the settings: a declaration without
+    `secret` keeps the stored one, so a provider whose key was set in the
     UI keeps it however often its settings are declared. A `modelApiKey`
-    provider may be created without its API key (`hasCredential: false`): it
+    provider may be created without its API key (`hasSecret: false`): it
     can be referenced like any other, but every use of it fails until a key is
-    set by declaring it again with `credential`. A GitHub App cannot be
+    set by declaring it again with `secret`. A GitHub App cannot be
     created without its private key. A provider that needs no key is a
     `modelEndpoint`; changing an existing provider to a kind that takes no
-    credential removes the one it held.
+    secret removes the one it held.
 
-    `credential` is encrypted on receipt and never returned; `Debug` output
+    `secret` is encrypted on receipt and never returned; `Debug` output
     redacts it.
     """
 
-    clearCredential: NotRequired[bool]
+    bindable: NotRequired[bool | None]
     """
-    Remove the stored credential, leaving a `modelApiKey` provider without
+    Whether a model API key provider's stored key may be bound into an
+    environment. Omit it to keep the current setting; a new provider
+    then takes the vault's default: allowed in a universe's own vault,
+    refused in a shared vault.
+    """
+    clearSecret: NotRequired[bool]
+    """
+    Remove the stored secret, leaving a `modelApiKey` provider without
     its API key until one is set again. Only for the kinds that take a
-    credential, and refused for a GitHub App, which needs its private key.
-    Excludes `credential`.
+    secret, and refused for a GitHub App, which needs its private key.
+    Excludes `secret`.
     """
     config: CredentialProviderConfigInput
-    credential: NotRequired[str | None]
-    """
-    The provider's credential (a model API key, or a GitHub App's private
-    key PEM): set, or replaced when the stored one differs. Omit to keep
-    the stored credential; a missing `modelApiKey` provider is then
-    created without its API key. Only the kinds that take a credential
-    accept one. Excludes `clearCredential`.
-    """
     displayName: NotRequired[str | None]
     dryRun: NotRequired[bool]
     """
@@ -7120,16 +7623,35 @@ class CredentialProviderPutParams(TypedDict):
     For a model provider, `openai` and `model:openai` declare the same
     credential registry ID, `model:openai`. GitHub App IDs are used as supplied.
     """
+    secret: NotRequired[str | None]
+    """
+    The provider's secret (a model API key, or a GitHub App's private
+    key PEM): set, or replaced when the stored one differs. Omit to keep
+    the stored secret; a missing `modelApiKey` provider is then
+    created without its API key. Only the kinds that take a secret
+    accept one. Excludes `clearSecret`.
+    """
+    vault: str
+    """
+    The vault: a universe's id for the universe's own vault, or a shared
+    vault's UUID or handle.
+    """
 
 
 class CredentialProviderView(TypedDict):
+    bindable: bool
+    """
+    Whether a model API key provider's stored key may be bound into an
+    environment of a universe that can use the provider.
+    """
     config: CredentialProviderConfigView
     createdAtMs: int
     displayName: NotRequired[str | None]
-    hasCredential: bool
+    hasSecret: bool
     """
-    Whether a credential is stored. False for a `modelApiKey` provider
-    declared without its API key: every use of it fails until one is set.
+    Whether a secret (an API key or a GitHub App's private key) is stored.
+    False for a `modelApiKey` provider declared without its API key: every
+    use of it fails until one is set.
     """
     providerId: str
     """
@@ -7139,6 +7661,35 @@ class CredentialProviderView(TypedDict):
     providerKind: CredentialProviderKind
     status: CredentialProviderStatus
     updatedAtMs: int
+    vault: str
+    """
+    Id of the vault that holds the provider. A universe's own vault has
+    the universe's id.
+    """
+
+
+class DeploymentModelCatalogReadResponse(TypedDict):
+    """
+    The model catalog files merged. It is read from the files alone: which
+    models a provider lists, and the facts it reports for them, are not in it.
+    """
+
+    models: list[ModelCatalogEntryView]
+    """
+    Every `models` entry, merged by key (ignoring ASCII case) across the
+    files: the general entries first, then each provider's entries by
+    provider id; each group by key.
+    """
+    providers: list[ModelCatalogProviderView]
+    """
+    Providers with an allow or deny list, by lowercase provider id.
+    """
+    sources: list[ModelCatalogSourceView]
+    """
+    The files in the order they apply: the built-in files, then the
+    deployment's files (`LIGHTSPEED_MODEL_CATALOG_FILES`) in the order
+    given. A later file overrides only the fields it sets.
+    """
 
 
 class DeploymentUniverseView(TypedDict):
@@ -7274,6 +7825,17 @@ class McpServerPutResponse(TypedDict):
 
 class McpServerReadResponse(TypedDict):
     server: McpServerView
+
+
+class ModelListResponse(TypedDict):
+    apiKinds: NotRequired[list[ModelApiKindView]]
+    """
+    The reasoning effort vocabulary of each agent API kind: what its
+    adapter can send. Clients offer it for a model whose
+    `reasoningEfforts` is unknown.
+    """
+    models: NotRequired[list[ModelView]]
+    providers: NotRequired[list[ModelProviderDiscoveryView]]
 
 
 class RunAcceptedSourceView1(TypedDict):
@@ -7711,6 +8273,37 @@ class TranscriptionResponse(TypedDict):
     transcription: TranscriptionView
 
 
+class UniverseVaultView(TypedDict):
+    """
+    One entry of a universe's vault list, with the non-secret metadata of
+    what the vault holds. Values are never part of a view.
+    """
+
+    credentials: NotRequired[list[CredentialView]]
+    """
+    The vault's credentials.
+    """
+    displayName: NotRequired[str | None]
+    handle: NotRequired[str | None]
+    """
+    A shared vault's handle; absent for the universe's own vault.
+    """
+    own: bool
+    """
+    The universe's own vault, whose id is the universe's.
+    """
+    position: int
+    """
+    Lookup order: the universe's own vault is 0, its shared vaults
+    follow from 1.
+    """
+    providers: NotRequired[list[CredentialProviderView]]
+    """
+    The vault's model providers and GitHub Apps.
+    """
+    vaultId: str
+
+
 class WorkflowToolDeclarationInput(TypedDict):
     completion: WorkflowToolCompletionInput
     definition: WorkflowToolDefinitionInput
@@ -7829,18 +8422,18 @@ class CredentialProviderPutResponse(TypedDict):
     """
     False when the provider already existed.
     """
-    credentialReplaced: bool
-    """
-    True when the credential of a provider that already existed changed:
-    it held a different one, it had none and `credential` set its first,
-    or it lost the one it held (`clearCredential`, or a change to a kind
-    that takes none). False when `credential` was left out and the stored
-    one kept.
-    """
     provider: CredentialProviderView
     """
     The provider as declared: as it is now, or as it would be for a dry
     run.
+    """
+    secretReplaced: bool
+    """
+    True when the secret of a provider that already existed changed:
+    it held a different one, it had none and `secret` set its first,
+    or it lost the one it held (`clearSecret`, or a change to a kind
+    that takes none). False when `secret` was left out and the stored
+    one kept.
     """
 
 
@@ -7938,6 +8531,14 @@ class RunView(TypedDict):
     completed, failed, or cancelled event. Absent for non-terminal runs.
     """
     id: str
+    modelFacts: NotRequired[RunModelFactsView | None]
+    """
+    What was known about the run's model when the run was prepared, and the
+    defaults it ran with where its session and run left a setting unset.
+    Omitted when the run recorded none, as for external engines; runs
+    recorded before the other facts were kept show at most their input
+    limit.
+    """
     output: NotRequired[ContentRefView | None]
     """
     Authoritative terminal output, retained independently of active context.
@@ -8157,6 +8758,14 @@ class SessionView(TypedDict):
     sessions acquire this capability when the current agent negotiates it.
     """
     updatedAtMs: int
+
+
+class UniverseVaultListResponse(TypedDict):
+    """
+    A universe's vaults in lookup order, its own first.
+    """
+
+    vaults: NotRequired[list[UniverseVaultView]]
 
 
 class BotStateReadResponse(TypedDict):

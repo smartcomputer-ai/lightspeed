@@ -870,16 +870,31 @@ pub struct EnvironmentCredentialView {
     rename_all_fields = "camelCase"
 )]
 pub enum EnvironmentCredentialSourceView {
-    /// A credential grant. It must be retrievable: a bound value is handed
-    /// to the commands of the machine in plain form, which is exactly what
-    /// a brokered grant promises never to do.
-    #[serde(rename = "authGrant")]
-    CredentialGrant { grant_id: String },
+    /// A credential. It must be retrievable: a bound value is handed to
+    /// the commands of the machine in plain form, which is exactly what a
+    /// brokered credential promises never to do.
+    Credential {
+        credential_id: String,
+        /// The vault that holds the credential: a shared vault's id or
+        /// handle, or the universe's id for its own vault. Omit it to have
+        /// the credential looked up through the universe's vaults when it is
+        /// bound. Reads return the vault id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vault: Option<String>,
+    },
     /// The stored API key of a model API key provider. No other provider
     /// kind can be bound; this is the one source whose plain value reaches
-    /// a machine without a retrievable grant.
-    #[serde(rename = "authProviderCredential")]
-    CredentialProviderCredential { provider_id: String },
+    /// a machine without a retrievable credential. The provider must allow
+    /// it (`bindable`).
+    ProviderKey {
+        provider_id: String,
+        /// The vault that holds the provider: a shared vault's id or
+        /// handle, or the universe's id for its own vault. Omit it to have
+        /// the provider looked up through the universe's vaults when it is
+        /// bound. Reads return the vault id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vault: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

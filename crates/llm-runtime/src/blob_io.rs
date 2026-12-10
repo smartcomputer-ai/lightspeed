@@ -21,19 +21,6 @@ pub fn media_announcement(entry: &harness::ContextEntry) -> String {
     harness::media::media_announcement(&entry.content, entry.preview.as_deref())
 }
 
-/// The text a route that accepts text only sends in place of media it omits:
-/// `[image · media:3f9a2c1d4e7b · image/png omitted: this model accepts text
-/// only]`. The handle stays, so the model can still name the media, and the
-/// text is a pure function of the entry, so it never changes between requests.
-pub fn text_only_omission(entry: &harness::ContextEntry) -> String {
-    let announcement = media_announcement(entry);
-    let inner = announcement
-        .strip_prefix('[')
-        .and_then(|rest| rest.strip_suffix(']'))
-        .unwrap_or(&announcement);
-    format!("[{inner} omitted: this model accepts text only]")
-}
-
 /// A user-message entry carrying an inbound document.
 ///
 /// Only a user message with no provider kind can be one: that is the shape of

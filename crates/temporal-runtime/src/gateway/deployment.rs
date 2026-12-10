@@ -45,12 +45,27 @@ impl GatewayDeploymentApi {
         Self { runtime }
     }
 
-    fn pool(&self) -> &sqlx::PgPool {
+    pub(super) fn pool(&self) -> &sqlx::PgPool {
         self.runtime.stores().pool()
     }
 
+    pub(super) fn runtime(&self) -> &Arc<UniverseRuntime> {
+        &self.runtime
+    }
+
+    /// The gateway API serving the contents of a shared vault named by UUID
+    /// or handle, for callers inside the process. Its vault methods admit a
+    /// request as they do over HTTP: it must address the deployment.
+    pub async fn shared_vault_api(
+        &self,
+        reference: &str,
+    ) -> Result<Arc<super::GatewayAgentApi>, AgentApiError> {
+        let vault_id = self.resolve_shared_vault(reference).await?;
+        Ok(self.runtime.vault_api(vault_id))
+    }
+
     /// Deployment handlers require an explicit deployment request target.
-    async fn admitted<T>(
+    pub(super) async fn admitted<T>(
         &self,
         method: &str,
         operation: impl Future<Output = Result<T, AgentApiError>>,
@@ -67,6 +82,28 @@ impl GatewayDeploymentApi {
             .await
             .map_err(map_store_error)?;
         Ok(stats.map(universe_view))
+    }
+
+    /// The shared vault a request names by UUID or handle.
+    pub(super) async fn resolve_shared_vault(
+        &self,
+        reference: &str,
+    ) -> Result<Uuid, AgentApiError> {
+        store_pg::resolve_shared_vault(self.pool(), reference.trim())
+            .await
+            .map_err(super::vaults::map_vault_store_error)
+    }
+
+    /// Shared vaults named by UUID or handle, in order.
+    async fn resolve_shared_vaults(
+        &self,
+        references: &[String],
+    ) -> Result<Vec<Uuid>, AgentApiError> {
+        let mut vaults = Vec::with_capacity(references.len());
+        for reference in references {
+            vaults.push(self.resolve_shared_vault(reference).await?);
+        }
+        Ok(vaults)
     }
 
     /// The existing universe a request names by UUID or handle.
@@ -174,6 +211,21 @@ impl DeploymentApiService for GatewayDeploymentApi {
             if let Some(handle) = &params.handle {
                 validate_universe_handle(handle)?;
             }
+            // The vault list applies only to a universe this call creates;
+            // for an existing one it is ignored, so a vault it names that
+            // has since gone must not fail the repeated create. A create
+            // racing this check is harmless: the store ignores the list for
+            // a universe that already exists.
+            let exists =
+                store_pg::resolve_universe_reference(self.pool(), &universe_id.to_string())
+                    .await
+                    .map_err(map_store_error)?
+                    .is_some();
+            let shared_vaults = if exists {
+                Vec::new()
+            } else {
+                self.resolve_shared_vaults(&params.vaults).await?
+            };
             let created = store_pg::create_universe_with_configuration(
                 self.pool(),
                 universe_id,
@@ -181,6 +233,7 @@ impl DeploymentApiService for GatewayDeploymentApi {
                 &params.metadata,
                 params.protected,
                 expiry_i64(params.expires_at_ms)?,
+                &shared_vaults,
             )
             .await
             .map_err(map_universe_store_error)?;
@@ -290,6 +343,16 @@ impl DeploymentApiService for GatewayDeploymentApi {
             Ok(DeploymentEnvironmentProviderListResponse {
                 providers: providers.iter().map(environment_provider_view).collect(),
             })
+        })
+        .await
+    }
+
+    async fn read_model_catalog(
+        &self,
+        _params: api::DeploymentModelCatalogReadParams,
+    ) -> Result<api::DeploymentModelCatalogReadResponse, AgentApiError> {
+        self.admitted(api::METHOD_DEPLOYMENT_MODEL_CATALOG_READ, async {
+            Ok(model_catalog_response(self.runtime.model_catalog()))
         })
         .await
     }
@@ -521,6 +584,152 @@ impl DeploymentApiService for GatewayDeploymentApi {
         .await
     }
 
+    async fn create_vault(
+        &self,
+        params: api::DeploymentVaultCreateParams,
+    ) -> Result<api::DeploymentVaultCreateResponse, AgentApiError> {
+        self.admitted(api::METHOD_DEPLOYMENT_VAULTS_CREATE, async {
+            let vault_id = params
+                .vault_id
+                .as_deref()
+                .map(|value| {
+                    Uuid::parse_str(value.trim()).map_err(|error| {
+                        AgentApiError::invalid_request(format!("invalid vault id: {error}"))
+                    })
+                })
+                .transpose()?;
+            let (record, created) = store_pg::create_vault(
+                self.pool(),
+                vault_id,
+                &params.handle,
+                params.display_name.as_deref(),
+                &params.metadata,
+            )
+            .await
+            .map_err(super::vaults::map_vault_store_error)?;
+            Ok(api::DeploymentVaultCreateResponse {
+                vault: super::vaults::vault_view(record),
+                created,
+            })
+        })
+        .await
+    }
+
+    async fn list_vaults(
+        &self,
+        params: api::DeploymentVaultListParams,
+    ) -> Result<api::DeploymentVaultListResponse, AgentApiError> {
+        self.admitted(api::METHOD_DEPLOYMENT_VAULTS_LIST, async {
+            let vaults = store_pg::list_vaults(self.pool(), &params.metadata)
+                .await
+                .map_err(super::vaults::map_vault_store_error)?;
+            Ok(api::DeploymentVaultListResponse {
+                vaults: vaults.into_iter().map(super::vaults::vault_view).collect(),
+            })
+        })
+        .await
+    }
+
+    async fn read_vault(
+        &self,
+        params: api::DeploymentVaultReadParams,
+    ) -> Result<api::DeploymentVaultReadResponse, AgentApiError> {
+        self.admitted(api::METHOD_DEPLOYMENT_VAULTS_READ, async {
+            let vault_id = self.resolve_shared_vault(&params.vault).await?;
+            let record = store_pg::read_vault(self.pool(), vault_id)
+                .await
+                .map_err(super::vaults::map_vault_store_error)?
+                .ok_or_else(|| unknown_vault(&params.vault))?;
+            Ok(api::DeploymentVaultReadResponse {
+                vault: super::vaults::vault_view(record),
+            })
+        })
+        .await
+    }
+
+    async fn put_vault(
+        &self,
+        params: api::DeploymentVaultPutParams,
+    ) -> Result<api::DeploymentVaultReadResponse, AgentApiError> {
+        self.admitted(api::METHOD_DEPLOYMENT_VAULTS_PUT, async {
+            let vault_id = self.resolve_shared_vault(&params.vault).await?;
+            let record = store_pg::put_vault(
+                self.pool(),
+                vault_id,
+                params.handle.as_deref(),
+                params.display_name.as_deref(),
+                params.metadata.as_ref(),
+            )
+            .await
+            .map_err(super::vaults::map_vault_store_error)?
+            .ok_or_else(|| unknown_vault(&params.vault))?;
+            Ok(api::DeploymentVaultReadResponse {
+                vault: super::vaults::vault_view(record),
+            })
+        })
+        .await
+    }
+
+    async fn delete_vault(
+        &self,
+        params: api::DeploymentVaultDeleteParams,
+    ) -> Result<api::DeploymentVaultDeleteResponse, AgentApiError> {
+        self.admitted(api::METHOD_DEPLOYMENT_VAULTS_DELETE, async {
+            let reference = params.vault.trim();
+            let vault_id = match store_pg::resolve_shared_vault(self.pool(), reference).await {
+                Ok(vault_id) => vault_id,
+                // Deleting by id is idempotent; an unknown handle names nothing.
+                Err(store_pg::PgStoreError::VaultNotFound { .. }) => {
+                    let Ok(vault_id) = Uuid::parse_str(reference) else {
+                        return Err(unknown_vault(reference));
+                    };
+                    // A universe's own vault has the universe's id and is not
+                    // a shared vault: it is not found here, never "already
+                    // gone", since it still holds the universe's credentials.
+                    let own_vault = !store_pg::read_universe_vaults(self.pool(), vault_id)
+                        .await
+                        .map_err(super::vaults::map_vault_store_error)?
+                        .is_empty();
+                    if own_vault {
+                        return Err(AgentApiError::not_found(format!(
+                            "credential vault {reference} is a universe's own vault, not a shared \
+                             vault; it is deleted with its universe"
+                        )));
+                    }
+                    return Ok(api::DeploymentVaultDeleteResponse {
+                        vault_id: vault_id.to_string(),
+                        deleted: false,
+                    });
+                }
+                Err(error) => return Err(super::vaults::map_vault_store_error(error)),
+            };
+            let deleted = store_pg::delete_vault(self.pool(), vault_id)
+                .await
+                .map_err(super::vaults::map_vault_store_error)?;
+            self.runtime.evict_vault(vault_id);
+            Ok(api::DeploymentVaultDeleteResponse {
+                vault_id: vault_id.to_string(),
+                deleted,
+            })
+        })
+        .await
+    }
+
+    async fn put_universe_vaults(
+        &self,
+        params: api::DeploymentUniverseVaultsPutParams,
+    ) -> Result<api::UniverseVaultListResponse, AgentApiError> {
+        self.admitted(api::METHOD_DEPLOYMENT_UNIVERSES_VAULTS_PUT, async {
+            let universe_id = self.resolve_universe(&params.universe).await?;
+            let shared = self.resolve_shared_vaults(&params.vaults).await?;
+            let vaults = store_pg::put_universe_vaults(self.pool(), universe_id, &shared)
+                .await
+                .map_err(super::vaults::map_vault_store_error)?;
+            super::service::universe_vault_views(self.runtime().vaults(), vaults).await
+        })
+        .await
+    }
+
     async fn list_deleted_universes(
         &self,
         params: api::DeploymentDeletedUniversesListParams,
@@ -590,7 +799,14 @@ fn validate_universe_handle(handle: &str) -> Result<(), AgentApiError> {
     Ok(())
 }
 
+fn unknown_vault(reference: &str) -> AgentApiError {
+    AgentApiError::not_found(format!("credential vault {reference} does not exist"))
+}
+
 fn map_universe_store_error(error: store_pg::PgStoreError) -> AgentApiError {
+    if super::vaults::is_vault_store_error(&error) {
+        return super::vaults::map_vault_store_error(error);
+    }
     if matches!(error, store_pg::PgStoreError::UniverseDeleted { .. }) {
         return AgentApiError::conflict(error.to_string());
     }
@@ -602,7 +818,7 @@ fn map_universe_store_error(error: store_pg::PgStoreError) -> AgentApiError {
     map_store_error(error)
 }
 
-fn map_store_error(error: store_pg::PgStoreError) -> AgentApiError {
+pub(super) fn map_store_error(error: store_pg::PgStoreError) -> AgentApiError {
     match error {
         store_pg::PgStoreError::UniverseProtected { .. }
         | store_pg::PgStoreError::UniverseProtectionExpiryConflict => {
@@ -624,8 +840,18 @@ fn expiry_i64(value: Option<u64>) -> Result<Option<i64>, AgentApiError> {
         .transpose()
 }
 
+/// The static catalog as the runtime loaded it at startup. It reads no
+/// provider: discovery and reported facts stay with `models/list`.
+fn model_catalog_response(
+    catalog: &llm_catalog::ModelCatalog,
+) -> api::DeploymentModelCatalogReadResponse {
+    super::service::model_catalog_view(catalog.snapshot())
+}
+
 /// A deployment method requires an explicit deployment request target.
-fn admit(_method: &str) -> Result<super::request_context::RequestContext, AgentApiError> {
+pub(super) fn admit(
+    _method: &str,
+) -> Result<super::request_context::RequestContext, AgentApiError> {
     let context = super::request_context::request_context()?;
     if context.scope != AccessScope::Deployment {
         return Err(AgentApiError::forbidden());
@@ -636,6 +862,128 @@ fn admit(_method: &str) -> Result<super::request_context::RequestContext, AgentA
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn site_catalog() -> llm_catalog::ModelCatalog {
+        llm_catalog::ModelCatalog::with_deployment_files(&[llm_catalog::CatalogSource {
+            name: "/etc/lightspeed/site.yaml",
+            text: "version: 1\n\
+                models:\n  \
+                  gpt-5.5:\n    \
+                    limits: { output: 64000 }\n\
+                providers:\n  \
+                  litellm:\n    \
+                    deny: [\"*-preview\"]\n    \
+                    models:\n      \
+                      zeta-1: { visibility: hidden, reason: Testing, pricing: { input: 0.5 } }\n",
+        }])
+        .expect("valid catalog file")
+    }
+
+    #[test]
+    fn the_model_catalog_reads_the_merged_files_with_their_sources() {
+        let response = model_catalog_response(&site_catalog());
+
+        let sources: Vec<_> = response
+            .sources
+            .iter()
+            .map(|source| (source.name.as_str(), source.kind))
+            .collect();
+        assert_eq!(
+            sources,
+            [
+                (
+                    "builtin/models-dev.yaml",
+                    api::ModelCatalogSourceKind::BuiltIn
+                ),
+                (
+                    "builtin/lightspeed.yaml",
+                    api::ModelCatalogSourceKind::BuiltIn
+                ),
+                (
+                    "/etc/lightspeed/site.yaml",
+                    api::ModelCatalogSourceKind::Deployment
+                ),
+            ]
+        );
+        assert!(response.sources[0].revision.is_some());
+        assert_eq!(
+            response.providers,
+            [api::ModelCatalogProviderView {
+                provider_id: "litellm".to_owned(),
+                allow: None,
+                deny: Some(api::ModelCatalogPatternListView {
+                    patterns: vec!["*-preview".to_owned()],
+                    source: "/etc/lightspeed/site.yaml".to_owned(),
+                }),
+            }]
+        );
+
+        let general = response
+            .models
+            .iter()
+            .find(|entry| entry.provider_id.is_none() && entry.key == "gpt-5.5")
+            .expect("the general gpt-5.5 entry");
+        assert_eq!(general.limits.as_ref().unwrap().output, Some(64000));
+        assert_eq!(
+            general.field_sources["limits.output"],
+            "/etc/lightspeed/site.yaml"
+        );
+        assert_eq!(
+            general.field_sources["reasoningEfforts"],
+            "builtin/lightspeed.yaml"
+        );
+        assert!(general.reasoning_efforts.is_some());
+        let provider = response
+            .models
+            .iter()
+            .find(|entry| entry.provider_id.as_deref() == Some("litellm"))
+            .expect("the litellm entry");
+        assert_eq!(provider.key, "zeta-1");
+        assert_eq!(
+            provider.visibility,
+            Some(api::ModelCatalogVisibility::Hidden)
+        );
+        assert_eq!(provider.reason.as_deref(), Some("Testing"));
+        assert_eq!(
+            provider
+                .pricing
+                .as_ref()
+                .and_then(|pricing| pricing.input.as_deref()),
+            Some("0.5")
+        );
+        // General entries come before provider entries.
+        let first_provider = response
+            .models
+            .iter()
+            .position(|entry| entry.provider_id.is_some())
+            .unwrap();
+        assert!(
+            response.models[first_provider..]
+                .iter()
+                .all(|entry| entry.provider_id.is_some())
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_model_catalog_is_admitted_only_for_the_deployment() {
+        use super::super::request_context::{RequestContext, with_request_context};
+        let method = api::METHOD_DEPLOYMENT_MODEL_CATALOG_READ;
+        let deployment =
+            with_request_context(RequestContext::local(AccessScope::Deployment), async {
+                admit(method)
+            })
+            .await;
+        assert!(deployment.is_ok(), "{deployment:?}");
+        let universe = with_request_context(
+            RequestContext::local(AccessScope::Universe {
+                universe_id: Uuid::nil(),
+            }),
+            async { admit(method) },
+        )
+        .await
+        .expect_err("a universe request is refused");
+        assert_eq!(universe.kind, api::AgentApiErrorKind::Forbidden);
+    }
 
     #[test]
     fn a_handle_the_store_refuses_is_an_invalid_request() {

@@ -113,7 +113,7 @@ async fn exercise(pool: &sqlx::PgPool) {
                         "session/delete",
                         "transcriptions/read",
                         "transcriptions/cancel",
-                        "credentials/grants/lease",
+                        "credentials/lease",
                     ] {
                         let context =
                             authenticate(&tokens, pool, secret, Some(&reference), actor, method)

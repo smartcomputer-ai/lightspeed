@@ -705,7 +705,7 @@ checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
 
 [[package]]
 name = "cli"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "api",
@@ -1380,7 +1380,7 @@ dependencies = [
 
 [[package]]
 name = "environment-daemon"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "acp",
  "anyhow",
@@ -1437,7 +1437,7 @@ dependencies = [
 
 [[package]]
 name = "environment-provider-incus"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2726,6 +2726,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "11d3d7f243d5c5a8b9bb5d6dd2b1602c0cb0b9db1621bafc7ed66e35ff9fe092"
 
 [[package]]
+name = "llm-catalog"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_yaml",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "llm-clients"
 version = "0.1.0"
 dependencies = [
@@ -2829,6 +2838,7 @@ dependencies = [
  "strsim",
  "thiserror 2.0.21",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -4282,7 +4292,7 @@ dependencies = [
 
 [[package]]
 name = "release-info"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "tempfile",
 ]
@@ -5395,7 +5405,7 @@ dependencies = [
 
 [[package]]
 name = "temporal-runtime"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "acp",
  "anyhow",
@@ -5423,6 +5433,7 @@ dependencies = [
  "http",
  "http-body-util",
  "jsonschema",
+ "llm-catalog",
  "llm-clients",
  "llm-runtime",
  "mcp",

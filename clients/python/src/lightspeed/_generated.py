@@ -25,6 +25,7 @@ OPERATIONS = (
     'session/close',
     'session/delete',
     'session/share',
+    'session/unshare',
     'session/events/follow',
     'session/events/read',
     'session/context/append',
@@ -92,30 +93,12 @@ OPERATIONS = (
     'vfs/workspaces/update',
     'vfs/workspaces/delete',
     'mcp/servers/put',
-    'mcp/servers/auth/discover',
     'mcp/servers/tools/discover',
     'mcp/servers/read',
     'mcp/servers/list',
     'mcp/servers/delete',
-    'credentials/grants/import',
-    'credentials/grants/lease',
-    'credentials/grants/read',
-    'credentials/grants/list',
-    'credentials/grants/put',
-    'credentials/grants/revoke',
-    'credentials/clients/create',
-    'credentials/clients/read',
-    'credentials/clients/list',
-    'credentials/clients/delete',
-    'credentials/flows/start',
-    'credentials/flows/read',
-    'credentials/providers/create',
-    'credentials/providers/put',
-    'credentials/providers/read',
-    'credentials/providers/list',
-    'credentials/providers/delete',
-    'credentials/github/installations/list',
-    'credentials/github/installations/grant',
+    'vaults/list',
+    'credentials/lease',
     'bots/create',
     'bots/put',
     'bots/read',
@@ -151,6 +134,25 @@ OPERATIONS = (
     'deployment/environment-providers/delete',
     'deployment/environment-providers/bindings/put',
     'deployment/environment-providers/bindings/delete',
+    'deployment/vaults/create',
+    'deployment/vaults/list',
+    'deployment/vaults/read',
+    'deployment/vaults/put',
+    'deployment/vaults/delete',
+    'deployment/universes/vaults/put',
+    'deployment/model-catalog/read',
+    'credentials/create',
+    'credentials/list',
+    'credentials/read',
+    'credentials/put',
+    'credentials/revoke',
+    'providers/create',
+    'providers/list',
+    'providers/read',
+    'providers/put',
+    'providers/delete',
+    'providers/installations/list',
+    'providers/installations/connect',
     'blobs/upload',
 )
 
@@ -183,13 +185,14 @@ OPERATION_INFO = {
     'session/restart': {'scope': 'universe', 'access': {'action': 'configureSession', 'kind': 'universe'}, 'summary': 'Restart a stopped session', 'description': 'Starts a new workflow execution for an open session whose last one stopped, from its log. A run that was not parked fails, a parked run keeps waiting, and queued runs start afterwards. A running session is left alone. Refused for a closed session and for one with no run history.', 'streaming': False, 'notifications': []},
     'session/close': {'scope': 'universe', 'access': {'action': 'closeSession', 'kind': 'universe'}, 'summary': 'Close a session', 'description': 'Closes an idle session and detaches its environment bindings. Without force, active work of any kind, including a pending detached promise, rejects the call. Force mode cancels active work, drops queued runs, and can recover a session whose workflow is unavailable.', 'streaming': False, 'notifications': []},
     'session/delete': {'scope': 'universe', 'access': {'action': 'deleteSession', 'kind': 'universe'}, 'summary': 'Delete closed sessions', 'description': 'Permanently deletes a closed retention-tree leaf, or its closed delegated-child subtree when cascade is true. Set softDelete to true to hide sessions while retaining records and history until a deployment administrator purges them. Prior soft deletion is not required for permanent deletion.', 'streaming': False, 'notifications': []},
-    'session/share': {'scope': 'universe', 'access': {'action': 'shareSession', 'kind': 'universe'}, 'summary': 'Share a session with the universe', 'description': "Moves an unshared root session to universe visibility, one way; its delegated children follow it. Refused on a bot's session, a delegated child, and a session already shared. Core applies it for any caller of the method; who may share is the caller's gate's decision.", 'streaming': False, 'notifications': []},
+    'session/share': {'scope': 'universe', 'access': {'action': 'shareSession', 'kind': 'universe'}, 'summary': 'Share a session with the universe', 'description': "Moves an unshared root session to universe visibility; its delegated children follow it. session/unshare moves it back. Refused on a bot's session, a delegated child, and a session already shared. Core applies it for any caller of the method; who may share is the caller's gate's decision.", 'streaming': False, 'notifications': []},
+    'session/unshare': {'scope': 'universe', 'access': {'action': 'shareSession', 'kind': 'universe'}, 'summary': 'Make a shared session unshared', 'description': "Moves a shared root session back to restricted visibility; its delegated children follow it. Open event streams are not cut off. Refused on a bot's session, a delegated child, and a session that is not shared. Core applies it for any caller of the method; who may unshare is the caller's gate's decision.", 'streaming': False, 'notifications': []},
     'session/events/follow': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Follow one session transcript', 'description': 'Requires Accept: text/event-stream. Apply durable events and then draft changes before rendering. A frame that commits an item removes its draft. On disconnect, reconnect after the last applied sequence and rebuild drafts from the new stream. Streams rotate after 15 minutes.', 'streaming': True, 'notifications': ['session/follow/read', 'session/follow/update']},
     'session/events/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read the session event stream', 'description': 'Returns chronological events. Forward (default) follows after and supports long-polling. Backward reads the latest window below before (or the head); pass nextCursor as before until complete. Follow live events after the initial backward headCursor. Windows may split runs/tool batches; keep historical reconstruction separate from live controls.', 'streaming': False, 'notifications': []},
     'session/context/append': {'scope': 'universe', 'access': {'action': 'controlSession', 'kind': 'universe'}, 'summary': 'Append keyed session context', 'description': 'Admits a batch of keyed context entries with per-entry results. The same content under a key is a no-op. Different content replaces the earlier entry, which leaves active context, and goes last under a new id; a catalog supersedes instead. Invalid input can fail one entry without discarding successful entries.', 'streaming': False, 'notifications': []},
     'session/context/remove': {'scope': 'universe', 'access': {'action': 'controlSession', 'kind': 'universe'}, 'summary': 'Remove keyed session context', 'description': 'Removes active entries by stable key with per-key results. Missing keys are idempotent no-ops; runtime-reserved run keys cannot be removed.', 'streaming': False, 'notifications': []},
     'session/context/replace': {'scope': 'universe', 'access': {'action': 'controlSession', 'kind': 'universe'}, 'summary': 'Replace session context entries', 'description': 'Replaces active tool results and user messages in place by entry id, with per-entry results, e.g. to withdraw content the provider rejects. Entries keep their ids, positions, and kinds, so a tool result takes only text and its call stays answered. Refused while a run is active; ids no longer in context report absent.', 'streaming': False, 'notifications': []},
-    'session/context/compact': {'scope': 'universe', 'access': {'action': 'controlSession', 'kind': 'universe'}, 'summary': 'Compact session context', 'description': 'Performs one standalone compaction in any automatic mode, including Disabled, and waits for its outcome. Active work queues it until a safe turn boundary. A failed compaction leaves the context unchanged and fails the call with its reason. A wait that runs out fails with operationPending while it can still complete; session events report the outcome.', 'streaming': False, 'notifications': []},
+    'session/context/compact': {'scope': 'universe', 'access': {'action': 'controlSession', 'kind': 'universe'}, 'summary': 'Compact session context', 'description': 'Requests one standalone compaction in any automatic mode, including Disabled. Returns once it is accepted, running or queued until a safe turn boundary, not when it finishes. A refusal, such as one already pending, fails the call. Session events report the outcome; a failed one leaves the context unchanged. A wait that runs out fails with operationPending.', 'streaming': False, 'notifications': []},
     'session/runs/start': {'scope': 'universe', 'access': {'action': 'controlSession', 'kind': 'universe'}, 'summary': 'Start an agent run', 'description': 'Returns once the run is accepted — queued behind an active run, or running — not when it finishes. A compacting session holds the request; if the wait runs out the call fails with operationPending and the submission id, and the run still starts later. Retrying with that id cannot start a second run. Follow session events or reread the session.', 'streaming': False, 'notifications': []},
     'session/runs/list': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'List session runs', 'description': "Returns a newest-first keyset page of bounded run summaries, from current state for recent runs and from the session's log for older ones.", 'streaming': False, 'notifications': []},
     'session/runs/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read one session run', 'description': "Projects one run from its events. A run past the server's detail limit keeps its opening and its most recent turns and sets earlierEventsOmitted; session/events/read has the rest.", 'streaming': False, 'notifications': []},
@@ -200,9 +203,9 @@ OPERATION_INFO = {
     'session/profiles/apply': {'scope': 'universe', 'access': {'action': 'configureSession', 'kind': 'universe'}, 'summary': 'Apply a profile to a session', 'description': "Applies a named or inline profile's config, instructions, and environment setup to an existing session; mutating profile sections require it to be open and idle. Pass current revisions to guard concurrent changes.", 'streaming': False, 'notifications': []},
     'session/environments/activate': {'scope': 'universe', 'access': {'action': 'configureSession', 'kind': 'universe'}, 'summary': 'Activate a session environment', 'description': 'Selects an attached, live universe environment for environment-targeted tools while the session is idle.', 'streaming': False, 'notifications': []},
     'session/environments/deactivate': {'scope': 'universe', 'access': {'action': 'configureSession', 'kind': 'universe'}, 'summary': 'Deactivate the session environment', 'description': 'Clears active environment selection without changing or closing the universe environment.', 'streaming': False, 'notifications': []},
-    'environments/credentials/bind': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Bind a credential into an environment', 'description': "Maps an environment variable name to a retrievable credential grant or to a model API key provider's stored key. Commands in the environment receive the plain value, so a brokered grant and any other provider credential are refused. Requires configuring resources in the universe. The response exposes only the source handle, never secret material.", 'streaming': False, 'notifications': []},
+    'environments/credentials/bind': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Bind a credential into an environment', 'description': "Maps an environment variable name to a retrievable credential or to a bindable model API key provider's stored key, from one of the universe's vaults. Commands in the environment receive the plain value, so a brokered credential and any other provider credential are refused. The response names the source and its vault, never secret material.", 'streaming': False, 'notifications': []},
     'environments/credentials/list': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'List environment credential bindings', 'description': 'Returns variable names and credential source handles for a universe environment; resolved secret values are never returned.', 'streaming': False, 'notifications': []},
-    'environments/credentials/unbind': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Unbind an environment credential', 'description': 'Removes one variable-to-credential mapping without deleting the underlying grant or provider credential.', 'streaming': False, 'notifications': []},
+    'environments/credentials/unbind': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Unbind an environment credential', 'description': 'Removes one variable-to-credential mapping without deleting the credential or provider it names.', 'streaming': False, 'notifications': []},
     'environments/create': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Create an environment', 'description': "Creates a provisioned environment, attributed to the caller, from a template of a provider enabled for the universe. Idempotent per requestId: same inputs, same environment; others conflict. Provisioning until the target's first envd handshake, then open; idle overrides the template default.", 'streaming': False, 'notifications': []},
     'environments/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read an environment', 'description': 'Returns one environment: its source, lifecycle state, derived display status, state message, close reason, daemon build, and the latest provider observation.', 'streaming': False, 'notifications': []},
     'environments/agents/list': {'scope': 'universe', 'access': {'action': 'useResource', 'kind': 'universe'}, 'summary': 'List environment agents', 'description': 'Reads the configured agents advertised by the live environment daemon. An environment without configured agents returns an empty list. A powered-down environment can wake on this handshake.', 'streaming': False, 'notifications': []},
@@ -231,9 +234,9 @@ OPERATION_INFO = {
     'transcriptions/start': {'scope': 'universe', 'access': {'action': 'useResource', 'kind': 'universe'}, 'summary': 'Start transcription', 'description': 'Admit or rejoin a requester-scoped audio transcription. The resolved model is immutable. No session or run is created.', 'streaming': False, 'notifications': []},
     'transcriptions/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read transcription', 'description': 'Read status and transcript text. Caller visibility is enforced by the external gate. Unsubmitted CAS results may expire.', 'streaming': False, 'notifications': []},
     'transcriptions/cancel': {'scope': 'universe', 'access': {'action': 'useResource', 'kind': 'universe'}, 'summary': 'Cancel transcription', 'description': 'Cancel unfinished transcription. Repeated cancellation is safe; completed results remain unchanged. Caller ownership is enforced by the external gate.', 'streaming': False, 'notifications': []},
-    'models/defaults/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read universe model defaults', 'description': 'Returns the revision and independent agentRun and speechToText selections. Revision zero means no update has been made. Does not contact model providers.', 'streaming': False, 'notifications': []},
-    'models/defaults/put': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Set a universe model default', 'description': 'Sets or explicitly clears one purpose slot. With expectedRevision the write is refused if the defaults changed since. Existing sessions and admitted work keep their model. Validates the purpose and protocol without contacting provider discovery.', 'streaming': False, 'notifications': []},
-    'models/list': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Discover available models', 'description': 'Queries supported providers directly, with a brief process-local burst cache, and returns best-effort selectable routes. One provider failure does not discard successful results from others.', 'streaming': False, 'notifications': []},
+    'models/defaults/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read universe model defaults', 'description': "Returns the revision and the universe's agentRun and speechToText selections; an unset slot is null. Revision zero means no update has been made. Does not contact model providers.", 'streaming': False, 'notifications': []},
+    'models/defaults/put': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Set a universe model default', 'description': 'Sets or explicitly clears one purpose slot; once cleared, a session naming no model is refused with modelDefaultUnset. With expectedRevision the write is refused if the defaults changed since. Existing sessions and admitted work keep their model. A model the deployment does not allow is refused with modelNotAllowed. Does not contact provider discovery.', 'streaming': False, 'notifications': []},
+    'models/list': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Discover available models', 'description': "Queries each provider directly, with a brief process-local cache, and merges the model facts of built-in data, the provider and the deployment's catalog files. Denied and disallowed models, and on agent APIs models without tool support, are never listed. Each provider names the vault it resolved from; one provider failure does not discard the others.", 'streaming': False, 'notifications': []},
     'profiles/create': {'scope': 'universe', 'access': {'action': 'createProfile', 'kind': 'universe'}, 'summary': 'Create an agent profile', 'description': 'Creates a new universe-scoped reusable profile document; use profiles/put for create-or-replace revision semantics.', 'streaming': False, 'notifications': []},
     'profiles/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read an agent profile', 'description': 'Returns the complete profile document and current revision.', 'streaming': False, 'notifications': []},
     'profiles/list': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'List agent profiles', 'description': 'Returns lightweight summaries of universe-scoped reusable profiles.', 'streaming': False, 'notifications': []},
@@ -250,31 +253,13 @@ OPERATION_INFO = {
     'vfs/workspaces/list': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'List VFS workspaces', 'description': 'Lists the mutable universe workspaces with head snapshots, sizes, and revisions.', 'streaming': False, 'notifications': []},
     'vfs/workspaces/update': {'scope': 'universe', 'access': {'action': 'useResource', 'kind': 'universe'}, 'summary': 'Update a VFS workspace', 'description': 'Moves the workspace head to an existing snapshot, which requires use of the workspace, and updates its display name, which requires configuring it. Pass expectedRevision from a read to prevent lost updates.', 'streaming': False, 'notifications': []},
     'vfs/workspaces/delete': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Delete a VFS workspace', 'description': 'Deletes the mutable workspace record; immutable snapshots and blobs remain content-addressed resources.', 'streaming': False, 'notifications': []},
-    'mcp/servers/put': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Create or replace an MCP server record', 'description': 'Stores the complete catalog document with its optional credential grant. A new server is attributed to the caller. Use expectedRevision when replacing; token material is never accepted or returned, but serverUrl is stored and shown as written, so keep secrets out of it.', 'streaming': False, 'notifications': []},
-    'mcp/servers/auth/discover': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Discover MCP server authentication', 'description': 'Looks for standards-based OAuth protected-resource metadata without creating a server, OAuth client, flow, or grant. An absent OAuth result is inconclusive and callers must allow manual auth selection.', 'streaming': False, 'notifications': []},
+    'mcp/servers/put': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Create or replace an MCP server record', 'description': "Stores the complete catalog document with its optional credential from one of the universe's vaults. A new server is attributed to the caller. Use expectedRevision when replacing; token material is never accepted or returned, but serverUrl is stored and shown as written, so keep secrets out of it.", 'streaming': False, 'notifications': []},
     'mcp/servers/tools/discover': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Discover MCP server tools', 'description': 'Connects directly to the configured MCP server with its current universe credential and returns one bounded live tools/list result. The inventory is never persisted or cached and no tool is invoked.', 'streaming': False, 'notifications': []},
-    'mcp/servers/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read an MCP server record', 'description': 'Returns one catalog document with defaults, auth policy, non-secret grant binding, status, and revision; no credential value is exposed.', 'streaming': False, 'notifications': []},
+    'mcp/servers/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read an MCP server record', 'description': 'Returns one catalog document with defaults, auth policy, non-secret credential binding, status, and revision; no credential value is exposed.', 'streaming': False, 'notifications': []},
     'mcp/servers/list': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'List MCP server records', 'description': 'Lists the universe catalog entries, optionally filtered by lifecycle/configuration status.', 'streaming': False, 'notifications': []},
     'mcp/servers/delete': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Delete an MCP server record', 'description': 'Deletes the catalog document. Existing session configs that reference it are not silently rewritten and may need explicit reconfiguration.', 'streaming': False, 'notifications': []},
-    'credentials/grants/import': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Import a token credential', 'description': 'Accepts a plaintext token, encrypts it immediately, and returns only grant metadata/token-presence flags. Brokered is the default; exposure is immutable, and only a retrievable credential can be leased to a service or bound into an environment.', 'streaming': False, 'notifications': []},
-    'credentials/grants/lease': {'scope': 'service', 'access': {'kind': 'service'}, 'summary': 'Lease a retrievable credential grant', 'description': 'Service callers only. Resolves the current access token through the broker, records the lease, and returns it once. Cache only in memory until expiry minus margin (or at most five minutes without expiry), re-lease after target 401/403, and never persist or place the token in workflow payloads.', 'streaming': False, 'notifications': []},
-    'credentials/grants/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read credential grant metadata', 'description': 'Returns creator attribution, provider binding, scopes, audience, expiry, status, and token-presence flags; access and refresh token values are never returned.', 'streaming': False, 'notifications': []},
-    'credentials/grants/list': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'List credential grants', 'description': 'Lists non-secret grant metadata for the universe, optionally filtered by status.', 'streaming': False, 'notifications': []},
-    'credentials/grants/put': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Declare a token credential', 'description': 'Makes the token credential of this id exist with these settings. A supplied token is encrypted and replaces a different stored one; without one the value is kept, or a missing credential is created without one and fails every use until it is set. Repeating it changes nothing. Conflict: another kind of grant, a revoked one, or changed exposure.', 'streaming': False, 'notifications': []},
-    'credentials/grants/revoke': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Revoke a credential grant', 'description': 'Marks the grant unusable by token consumers while retaining non-secret audit metadata.', 'streaming': False, 'notifications': []},
-    'credentials/clients/create': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Register an OAuth client', 'description': 'Stores provider endpoints and client identity; an optional plaintext client secret is encrypted and represented thereafter only by hasClientSecret.', 'streaming': False, 'notifications': []},
-    'credentials/clients/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read OAuth client metadata', 'description': 'Returns endpoints, public client identity, defaults, and secret-presence state; the client secret is never returned.', 'streaming': False, 'notifications': []},
-    'credentials/clients/list': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'List OAuth clients', 'description': 'Lists non-secret OAuth client registrations in the universe.', 'streaming': False, 'notifications': []},
-    'credentials/clients/delete': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Delete an OAuth client', 'description': 'Deletes the client registration and its stored client secret; grants already created from it remain separate records.', 'streaming': False, 'notifications': []},
-    'credentials/flows/start': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Start an OAuth authorization flow', 'description': 'Creates a short-lived PKCE flow carrying the immutable grant exposure choice and returns a browser authorization URL containing one-time state. Treat the URL as sensitive and poll credentials/flows/read for completion.', 'streaming': False, 'notifications': []},
-    'credentials/flows/read': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Read OAuth flow status', 'description': "Polls a flow's pending/completed/failed/expired state and returns the resulting grant id when authorization succeeds; no token value is exposed.", 'streaming': False, 'notifications': []},
-    'credentials/providers/create': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Register a credential provider', 'description': 'Creates a model or GitHub credential source. Plaintext API keys/private keys are encrypted on receipt and later represented only by configuration plus hasCredential.', 'streaming': False, 'notifications': []},
-    'credentials/providers/put': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Declare a credential provider', 'description': 'Makes the provider of this id exist with this configuration and, if given, this credential; one left out is kept, removed only by clearCredential. A missing provider is created, a model API key provider possibly without its key; one that differs is rewritten in place after the new settings validate, atomically. Repeating it changes nothing.', 'streaming': False, 'notifications': []},
-    'credentials/providers/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read credential provider metadata', 'description': 'Returns provider kind, non-secret configuration, credential-presence state, and status; stored credentials are never returned.', 'streaming': False, 'notifications': []},
-    'credentials/providers/list': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'List credential providers', 'description': 'Lists non-secret model/GitHub provider registrations for the universe.', 'streaming': False, 'notifications': []},
-    'credentials/providers/delete': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Delete a credential provider', 'description': 'Deletes the provider registration and its directly stored credential; separately stored grants remain independent records.', 'streaming': False, 'notifications': []},
-    'credentials/github/installations/list': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'List GitHub App installations', 'description': 'Uses the registered GitHub App provider credential to query accessible installations and returns account/permission metadata without tokens.', 'streaming': False, 'notifications': []},
-    'credentials/github/installations/grant': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Grant access to a GitHub App installation', 'description': 'Creates or refreshes a universe credential grant for one accessible installation. This method never returns a token: the broker mints short-lived installation tokens when the grant is used. Brokered is the default; only a grant created retrievable can be bound into an environment or leased to a service.', 'streaming': False, 'notifications': []},
+    'vaults/list': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': "List the universe's vaults", 'description': "Returns the vaults the universe uses in lookup order, its own first and then its shared vaults, each with the non-secret metadata of its credentials and providers. A model provider is looked up in this order and the first record with its id is used whole. Values are never returned. Each vault's contents are managed through the vault methods.", 'streaming': False, 'notifications': []},
+    'credentials/lease': {'scope': 'service', 'access': {'kind': 'service'}, 'summary': 'Lease a retrievable credential', 'description': "Service callers only. Resolves the current access token of a credential in the universe's own vault through the broker, records the lease, and returns it once. Cache only in memory until expiry minus margin (or at most five minutes without expiry), re-lease after target 401/403, and never persist or place the token in workflow payloads.", 'streaming': False, 'notifications': []},
     'bots/create': {'scope': 'universe', 'access': {'action': 'createBot', 'kind': 'universe'}, 'summary': 'Create a bot', 'description': "Creates the bot record, optionally with its triggers, and starts its controller. Fails if the bot id exists; a trigger failure rolls the bot back. Returns the created webhook triggers' ingest paths by trigger id.", 'streaming': False, 'notifications': []},
     'bots/put': {'scope': 'universe', 'access': {'action': 'manageBot', 'kind': 'universe'}, 'summary': 'Create or replace a bot document', 'description': 'Replaces the mutable configuration whole and signals the controller, which applies it at its next idle boundary. Pass expectedRevision when replacing; a closed bot accepts label-only edits.', 'streaming': False, 'notifications': []},
     'bots/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read a bot', 'description': 'Returns the bot record, its current revision, and lifecycle columns.', 'streaming': False, 'notifications': []},
@@ -283,7 +268,7 @@ OPERATION_INFO = {
     'bots/delete': {'scope': 'universe', 'access': {'action': 'manageBot', 'kind': 'universe'}, 'summary': 'Delete a bot', 'description': 'Closes the bot if needed, waits for its controller to complete, retains its session history, and removes the record so the bot id is free again.', 'streaming': False, 'notifications': []},
     'bots/state/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read bot controller state', 'description': "Queries the controller workflow for its live snapshot (sessions, buffers, active and recent deliveries, budget) and lists sub-agent descendants. The controller is absent until the bot's first event.", 'streaming': False, 'notifications': []},
     'bots/sessions/rotate': {'scope': 'universe', 'access': {'action': 'manageBot', 'kind': 'universe'}, 'summary': 'Rotate a bot session', 'description': "Asks the controller to close one of the bot's sessions at its next idle boundary and continue on a fresh generation; queued deliveries follow.", 'streaming': False, 'notifications': []},
-    'bots/triggers/put': {'scope': 'universe', 'access': {'action': 'manageBot', 'kind': 'universe'}, 'summary': 'Create or replace a trigger', 'description': "Validates the trigger document (CEL parses, grants exist, one inbox per bot), reconciles its Temporal Schedule, and stores it. A poll spec edit resets the cursor; a webhook keeps its URL token. Returns a webhook's ingest path beside the view.", 'streaming': False, 'notifications': []},
+    'bots/triggers/put': {'scope': 'universe', 'access': {'action': 'manageBot', 'kind': 'universe'}, 'summary': 'Create or replace a trigger', 'description': "Validates the trigger document (CEL parses, credentials exist, one inbox per bot), reconciles its Temporal Schedule, and stores it. A poll spec edit resets the cursor; a webhook keeps its URL token. Returns a webhook's ingest path beside the view.", 'streaming': False, 'notifications': []},
     'bots/triggers/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read a trigger', 'description': "Returns one trigger with its incidents and cursor. Read a webhook's ingest path through bots/triggers/secrets/read.", 'streaming': False, 'notifications': []},
     'bots/triggers/list': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': "List a bot's triggers", 'description': 'Returns every trigger of the bot ordered by id, without ingest paths.', 'streaming': False, 'notifications': []},
     'bots/triggers/secrets/read': {'scope': 'universe', 'access': {'action': 'manageBot', 'kind': 'universe'}, 'summary': "Read a trigger's secrets", 'description': 'Returns the webhook ingest path. Its token lets the holder post events to the bot. Requires bot-management permission.', 'streaming': False, 'notifications': []},
@@ -297,7 +282,7 @@ OPERATION_INFO = {
     'deployment/sessions/deleted/list': {'scope': 'deployment', 'access': {'kind': 'deployment'}, 'summary': 'List deleted sessions', 'description': 'Administrative metadata for soft-deleted sessions, ordered by session ID. Unavailable through universe-scoped methods.', 'streaming': False, 'notifications': []},
     'deployment/sessions/purge': {'scope': 'deployment', 'access': {'kind': 'deployment'}, 'summary': 'Permanently delete a session', 'description': 'Removes a soft-deleted session and its soft-deleted history subtree. Rejects any selected session that has not been soft-deleted. Releases event, checkpoint and blob references; unreferenced blobs follow normal garbage collection. Does not delete external workspaces, environments, backups or Temporal history.', 'streaming': False, 'notifications': []},
     'deployment/environment-provider-bindings/list': {'scope': 'deployment', 'access': {'kind': 'deployment'}, 'summary': "List a universe's deployment provider bindings", 'description': "Deployment configuration inventory of one universe's provider bindings.", 'streaming': False, 'notifications': []},
-    'deployment/universes/create': {'scope': 'deployment', 'access': {'kind': 'deployment'}, 'summary': 'Create a universe', 'description': 'Creates a universe for an explicit UUID with optional handle, metadata, protection and future expiry. Protection and expiry are mutually exclusive. Idempotent: existing universes retain all settings. A claimed handle or deleting/deleted UUID returns conflict.', 'streaming': False, 'notifications': []},
+    'deployment/universes/create': {'scope': 'deployment', 'access': {'kind': 'deployment'}, 'summary': 'Create a universe', 'description': 'Creates a universe for an explicit UUID with optional handle, metadata, protection, future expiry and shared vaults. Protection and expiry are mutually exclusive. Idempotent: existing universes retain all settings. A claimed handle or deleting/deleted UUID returns conflict.', 'streaming': False, 'notifications': []},
     'deployment/universes/list': {'scope': 'deployment', 'access': {'kind': 'deployment'}, 'summary': 'List universes', 'description': 'Returns deployment-wide summaries, including metadata, protection, expiry and deleting universes. The metadata filter requires every supplied key/value pair. Aggregate counts and last session activity are approximate.', 'streaming': False, 'notifications': []},
     'deployment/universes/read': {'scope': 'deployment', 'access': {'kind': 'deployment'}, 'summary': 'Read a universe', 'description': 'Returns one deployment tenant summary, addressed by UUID or active handle, with aggregate session, workspace, profile, and blob usage. Deleting universes remain readable by UUID. A permanently deleted UUID returns gone with its deletion record; an unknown UUID returns notFound.', 'streaming': False, 'notifications': []},
     'deployment/universes/configuration/put': {'scope': 'deployment', 'access': {'kind': 'deployment'}, 'summary': 'Update universe configuration', 'description': 'Updates supplied displayName, metadata and protected. Omitted fields retain their values; metadata replaces the complete map. Protection refuses deletion and cannot coexist with an expiry. Clearing protection is explicit and never implied by deletion.', 'streaming': False, 'notifications': []},
@@ -310,6 +295,25 @@ OPERATION_INFO = {
     'deployment/environment-providers/delete': {'scope': 'deployment', 'access': {'kind': 'deployment'}, 'summary': 'Delete an environment provider', 'description': 'Deletes a deployment provider only when no universe binding and no non-closed environment references it.', 'streaming': False, 'notifications': []},
     'deployment/environment-providers/bindings/put': {'scope': 'deployment', 'access': {'kind': 'deployment'}, 'summary': 'Put an environment provider binding', 'description': 'Allows one universe to use a deployment provider that is not available to all universes. Repeating it changes nothing.', 'streaming': False, 'notifications': []},
     'deployment/environment-providers/bindings/delete': {'scope': 'deployment', 'access': {'kind': 'deployment'}, 'summary': 'Delete an environment provider binding', 'description': 'Stops a universe from using a provider that is not available to all universes. Its open environments on the provider lose access until it is bound again.', 'streaming': False, 'notifications': []},
+    'deployment/vaults/create': {'scope': 'deployment', 'access': {'kind': 'deployment'}, 'summary': 'Create a shared vault', 'description': 'Creates a vault of credentials and model providers that universes can be given, under a deployment-unique handle, with optional UUID, display name and metadata. Idempotent by handle: an existing vault with the handle is returned unchanged with created false. A UUID that belongs to a universe or another vault returns conflict.', 'streaming': False, 'notifications': []},
+    'deployment/vaults/list': {'scope': 'deployment', 'access': {'kind': 'deployment'}, 'summary': 'List shared vaults', 'description': "Returns every shared vault ordered by handle, with how many universes have it. The metadata filter requires every supplied key/value pair. A universe's own vault is not listed.", 'streaming': False, 'notifications': []},
+    'deployment/vaults/read': {'scope': 'deployment', 'access': {'kind': 'deployment'}, 'summary': 'Read a shared vault', 'description': "Returns one shared vault, addressed by UUID or handle, with how many universes have it. A universe's own vault is not addressed here; the vault methods reach it by the universe's id.", 'streaming': False, 'notifications': []},
+    'deployment/vaults/put': {'scope': 'deployment', 'access': {'kind': 'deployment'}, 'summary': 'Update a shared vault', 'description': "Updates the supplied handle, displayName and metadata. Omitted fields keep their values; metadata replaces the complete map. A new handle releases the previous one, so requests using it stop reaching the vault. Claiming another vault's handle returns conflict.", 'streaming': False, 'notifications': []},
+    'deployment/vaults/delete': {'scope': 'deployment', 'access': {'kind': 'deployment'}, 'summary': 'Delete a shared vault', 'description': 'Deletes a shared vault with every provider and credential it holds. Refused while any universe has the vault; remove it from their vault lists first.', 'streaming': False, 'notifications': []},
+    'deployment/universes/vaults/put': {'scope': 'deployment', 'access': {'kind': 'deployment'}, 'summary': "Set a universe's shared vaults", 'description': "Replaces the shared vaults a universe uses, by UUID or handle, in lookup order after its own vault, which is never listed. At most seven. Refused when it would remove a vault that one of the universe's MCP servers or environment bindings still refers to; the error names them. Applies from the next request. Returns the universe's list as vaults/list does.", 'streaming': False, 'notifications': []},
+    'deployment/model-catalog/read': {'scope': 'deployment', 'access': {'kind': 'deployment'}, 'summary': 'Read the model catalog', 'description': "Returns the built-in model catalog merged with the deployment's catalog files: the files in the order they apply, default models, provider allow and deny lists, and every entry with the file that set each field. Reads the files only and never contacts a provider, so it shows no listed models or reported facts.", 'streaming': False, 'notifications': []},
+    'credentials/create': {'scope': 'vault', 'access': {'action': 'configure', 'kind': 'vault'}, 'summary': 'Create a credential', 'description': 'Encrypts the secret on receipt and returns only metadata; an id in use is a conflict. With oauth, the secret is an access token the runtime refreshes through the given token endpoint. Brokered is the default and exposure is immutable; only a retrievable credential can be leased or bound. In a shared vault a brokered credential needs an audience.', 'streaming': False, 'notifications': []},
+    'credentials/list': {'scope': 'vault', 'access': {'action': 'read', 'kind': 'vault'}, 'summary': 'List credentials', 'description': "Lists non-secret metadata of the vault's credentials, optionally filtered by status.", 'streaming': False, 'notifications': []},
+    'credentials/read': {'scope': 'vault', 'access': {'action': 'read', 'kind': 'vault'}, 'summary': 'Read credential metadata', 'description': 'Returns creator attribution, provider binding, scopes, audience, expiry, status, and secret-presence flags; the secret and any refresh token are never returned.', 'streaming': False, 'notifications': []},
+    'credentials/put': {'scope': 'vault', 'access': {'action': 'configure', 'kind': 'vault'}, 'summary': 'Declare a token credential', 'description': 'Makes the token credential of this id exist with these settings. A supplied secret replaces a different stored one; without one the stored secret is kept, or a new credential has none and fails every use until set. In a shared vault a brokered credential needs an audience. Conflict: another kind of credential, a revoked one, or changed exposure.', 'streaming': False, 'notifications': []},
+    'credentials/revoke': {'scope': 'vault', 'access': {'action': 'configure', 'kind': 'vault'}, 'summary': 'Revoke a credential', 'description': 'Marks the credential unusable by token consumers while retaining non-secret audit metadata. In a shared vault this applies to every universe that has the vault, from its next request.', 'streaming': False, 'notifications': []},
+    'providers/create': {'scope': 'vault', 'access': {'action': 'configure', 'kind': 'vault'}, 'summary': 'Register a credential provider', 'description': 'Creates a model provider or GitHub App under the given id or an allocated one; an id in use is a conflict. API keys and private keys are encrypted on receipt and later shown only as hasSecret. A shared vault refuses a model provider that authenticates with a sign-in credential, and a new provider there is not bindable unless set.', 'streaming': False, 'notifications': []},
+    'providers/list': {'scope': 'vault', 'access': {'action': 'read', 'kind': 'vault'}, 'summary': 'List credential providers', 'description': 'Lists non-secret model provider and GitHub App records of the vault.', 'streaming': False, 'notifications': []},
+    'providers/read': {'scope': 'vault', 'access': {'action': 'read', 'kind': 'vault'}, 'summary': 'Read credential provider metadata', 'description': 'Returns provider kind, non-secret configuration, secret-presence state, bindable setting and status; stored secrets are never returned.', 'streaming': False, 'notifications': []},
+    'providers/put': {'scope': 'vault', 'access': {'action': 'configure', 'kind': 'vault'}, 'summary': 'Declare a credential provider', 'description': 'Makes the provider of this id exist with this configuration and, if given, this secret; one left out is kept, removed only by clearSecret. One that differs is rewritten in place after validation. Endpoint header credentials come from the same vault. A shared vault refuses a model provider that signs in, and a new provider there is not bindable unless set.', 'streaming': False, 'notifications': []},
+    'providers/delete': {'scope': 'vault', 'access': {'action': 'configure', 'kind': 'vault'}, 'summary': 'Delete a credential provider', 'description': 'Deletes the provider record and its directly stored secret; separately stored credentials remain independent records. Universes that use the provider stop finding it from their next request.', 'streaming': False, 'notifications': []},
+    'providers/installations/list': {'scope': 'vault', 'access': {'action': 'configure', 'kind': 'vault'}, 'summary': 'List GitHub App installations', 'description': 'Uses the private key of a GitHub App registered in the vault to query the installations it can reach and returns their account and permission metadata without tokens.', 'streaming': False, 'notifications': []},
+    'providers/installations/connect': {'scope': 'vault', 'access': {'action': 'configure', 'kind': 'vault'}, 'summary': 'Connect a GitHub App installation', 'description': "Creates or refreshes a vault credential for one installation of a GitHub App in the vault: the one named by id or account, else its only one. No token is returned; the broker mints short-lived ones on use. Only a retrievable credential can be bound or leased. In a shared vault every universe that has the vault gets tokens with the installation's full reach.", 'streaming': False, 'notifications': []},
     'blobs/upload': {'scope': 'universe', 'access': {'action': 'useResource', 'kind': 'universe'}, 'summary': 'Upload a content-addressed blob', 'description': "Streams bytes into immutable universe storage. The path is the expected content digest; Content-Length is required and both length and digest are verified. An identical upload is idempotent. Admission refreshes the blob's collection grace period.", 'streaming': False, 'notifications': []},
 }
 
@@ -323,6 +327,7 @@ CLIENT_HELPERS = {
     'get_session_config_options': 'session/config/options',
     'put_session_config': 'session/config/put',
     'share_session': 'session/share',
+    'unshare_session': 'session/unshare',
     'restart_session': 'session/restart',
     'close_session': 'session/close',
     'delete_session': 'session/delete',
@@ -396,28 +401,22 @@ CLIENT_HELPERS = {
     'read_snapshot': 'vfs/snapshots/read',
     'update_workspace': 'vfs/workspaces/update',
     'put_mcp_server': 'mcp/servers/put',
-    'discover_mcp_server_auth': 'mcp/servers/auth/discover',
     'discover_mcp_server_tools': 'mcp/servers/tools/discover',
     'delete_mcp_server': 'mcp/servers/delete',
-    'import_credential_grant': 'credentials/grants/import',
-    'lease_credential_grant': 'credentials/grants/lease',
-    'read_credential_grant': 'credentials/grants/read',
-    'list_credential_grants': 'credentials/grants/list',
-    'put_credential_grant': 'credentials/grants/put',
-    'revoke_credential_grant': 'credentials/grants/revoke',
-    'create_credential_client': 'credentials/clients/create',
-    'read_credential_client': 'credentials/clients/read',
-    'list_credential_clients': 'credentials/clients/list',
-    'delete_credential_client': 'credentials/clients/delete',
-    'start_credential_flow': 'credentials/flows/start',
-    'read_credential_flow': 'credentials/flows/read',
-    'create_credential_provider': 'credentials/providers/create',
-    'put_credential_provider': 'credentials/providers/put',
-    'read_credential_provider': 'credentials/providers/read',
-    'list_credential_providers': 'credentials/providers/list',
-    'delete_credential_provider': 'credentials/providers/delete',
-    'list_github_installations': 'credentials/github/installations/list',
-    'grant_github_installation': 'credentials/github/installations/grant',
+    'list_universe_vaults': 'vaults/list',
+    'lease_credential': 'credentials/lease',
+    'create_credential': 'credentials/create',
+    'list_credentials': 'credentials/list',
+    'read_credential': 'credentials/read',
+    'put_credential': 'credentials/put',
+    'revoke_credential': 'credentials/revoke',
+    'create_provider': 'providers/create',
+    'list_providers': 'providers/list',
+    'read_provider': 'providers/read',
+    'put_provider': 'providers/put',
+    'delete_provider': 'providers/delete',
+    'list_provider_installations': 'providers/installations/list',
+    'connect_provider_installation': 'providers/installations/connect',
     'create_bot': 'bots/create',
     'put_bot': 'bots/put',
     'close_bot': 'bots/close',
@@ -443,12 +442,19 @@ CLIENT_HELPERS = {
     'put_universe_expiry': 'deployment/universes/expiry/put',
     'put_universe_handle': 'deployment/universes/handle/put',
     'delete_universe': 'deployment/universes/delete',
+    'put_universe_vaults': 'deployment/universes/vaults/put',
+    'create_vault': 'deployment/vaults/create',
+    'list_vaults': 'deployment/vaults/list',
+    'read_vault': 'deployment/vaults/read',
+    'put_vault': 'deployment/vaults/put',
+    'delete_vault': 'deployment/vaults/delete',
     'put_environment_provider': 'deployment/environment-providers/put',
     'list_environment_providers': 'deployment/environment-providers/list',
     'read_environment_provider': 'deployment/environment-providers/read',
     'delete_environment_provider': 'deployment/environment-providers/delete',
     'put_universe_environment_provider_binding': 'deployment/environment-providers/bindings/put',
     'delete_universe_environment_provider_binding': 'deployment/environment-providers/bindings/delete',
+    'read_model_catalog': 'deployment/model-catalog/read',
     'watch': 'universe/watch',
     'follow_session': 'session/events/follow',
     'start_run': 'session/runs/start',
@@ -521,6 +527,9 @@ class GeneratedClient:
     @overload
     async def call(self, method: Literal['session/share'], params: Api.SessionShareParams,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.SessionShareResponse: ...
+    @overload
+    async def call(self, method: Literal['session/unshare'], params: Api.SessionUnshareParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.SessionUnshareResponse: ...
     @overload
     async def call(self, method: Literal['session/events/follow'], params: Api.SessionFollowParams,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Never: ...
@@ -723,9 +732,6 @@ class GeneratedClient:
     async def call(self, method: Literal['mcp/servers/put'], params: Api.McpServerPutParams,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.McpServerPutResponse: ...
     @overload
-    async def call(self, method: Literal['mcp/servers/auth/discover'], params: Api.McpServerAuthDiscoverParams,
-                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.McpServerAuthDiscoverResponse: ...
-    @overload
     async def call(self, method: Literal['mcp/servers/tools/discover'], params: Api.McpServerToolsDiscoverParams,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.McpServerToolsDiscoverResponse: ...
     @overload
@@ -738,62 +744,11 @@ class GeneratedClient:
     async def call(self, method: Literal['mcp/servers/delete'], params: Api.McpServerDeleteParams,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.McpServerDeleteResponse: ...
     @overload
-    async def call(self, method: Literal['credentials/grants/import'], params: Api.CredentialGrantImportParams,
-                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.CredentialGrantImportResponse: ...
+    async def call(self, method: Literal['vaults/list'], params: Api.UniverseVaultListParams | None = None,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.UniverseVaultListResponse: ...
     @overload
-    async def call(self, method: Literal['credentials/grants/lease'], params: Api.CredentialGrantLeaseParams,
-                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.CredentialGrantLeaseResponse: ...
-    @overload
-    async def call(self, method: Literal['credentials/grants/read'], params: Api.CredentialGrantReadParams,
-                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.CredentialGrantReadResponse: ...
-    @overload
-    async def call(self, method: Literal['credentials/grants/list'], params: Api.CredentialGrantListParams | None = None,
-                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.CredentialGrantListResponse: ...
-    @overload
-    async def call(self, method: Literal['credentials/grants/put'], params: Api.CredentialGrantPutParams,
-                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.CredentialGrantPutResponse: ...
-    @overload
-    async def call(self, method: Literal['credentials/grants/revoke'], params: Api.CredentialGrantRevokeParams,
-                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.CredentialGrantRevokeResponse: ...
-    @overload
-    async def call(self, method: Literal['credentials/clients/create'], params: Api.CredentialClientCreateParams,
-                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.CredentialClientCreateResponse: ...
-    @overload
-    async def call(self, method: Literal['credentials/clients/read'], params: Api.CredentialClientReadParams,
-                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.CredentialClientReadResponse: ...
-    @overload
-    async def call(self, method: Literal['credentials/clients/list'], params: Api.CredentialClientListParams | None = None,
-                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.CredentialClientListResponse: ...
-    @overload
-    async def call(self, method: Literal['credentials/clients/delete'], params: Api.CredentialClientDeleteParams,
-                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.CredentialClientDeleteResponse: ...
-    @overload
-    async def call(self, method: Literal['credentials/flows/start'], params: Api.CredentialFlowStartParams,
-                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.CredentialFlowStartResponse: ...
-    @overload
-    async def call(self, method: Literal['credentials/flows/read'], params: Api.CredentialFlowStatusParams,
-                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.CredentialFlowStatusResponse: ...
-    @overload
-    async def call(self, method: Literal['credentials/providers/create'], params: Api.CredentialProviderCreateParams,
-                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.CredentialProviderCreateResponse: ...
-    @overload
-    async def call(self, method: Literal['credentials/providers/put'], params: Api.CredentialProviderPutParams,
-                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.CredentialProviderPutResponse: ...
-    @overload
-    async def call(self, method: Literal['credentials/providers/read'], params: Api.CredentialProviderReadParams,
-                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.CredentialProviderReadResponse: ...
-    @overload
-    async def call(self, method: Literal['credentials/providers/list'], params: Api.CredentialProviderListParams | None = None,
-                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.CredentialProviderListResponse: ...
-    @overload
-    async def call(self, method: Literal['credentials/providers/delete'], params: Api.CredentialProviderDeleteParams,
-                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.CredentialProviderDeleteResponse: ...
-    @overload
-    async def call(self, method: Literal['credentials/github/installations/list'], params: Api.CredentialGitHubInstallationListParams,
-                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.CredentialGitHubInstallationListResponse: ...
-    @overload
-    async def call(self, method: Literal['credentials/github/installations/grant'], params: Api.CredentialGitHubInstallationGrantParams,
-                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.CredentialGitHubInstallationGrantResponse: ...
+    async def call(self, method: Literal['credentials/lease'], params: Api.CredentialLeaseParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.CredentialLeaseResponse: ...
     @overload
     async def call(self, method: Literal['bots/create'], params: Api.BotCreateParams,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.BotCreateResponse: ...
@@ -899,6 +854,63 @@ class GeneratedClient:
     @overload
     async def call(self, method: Literal['deployment/environment-providers/bindings/delete'], params: Api.DeploymentProviderBindingDeleteParams,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.DeploymentProviderBindingDeleteResponse: ...
+    @overload
+    async def call(self, method: Literal['deployment/vaults/create'], params: Api.DeploymentVaultCreateParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.DeploymentVaultCreateResponse: ...
+    @overload
+    async def call(self, method: Literal['deployment/vaults/list'], params: Api.DeploymentVaultListParams | None = None,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.DeploymentVaultListResponse: ...
+    @overload
+    async def call(self, method: Literal['deployment/vaults/read'], params: Api.DeploymentVaultReadParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.DeploymentVaultReadResponse: ...
+    @overload
+    async def call(self, method: Literal['deployment/vaults/put'], params: Api.DeploymentVaultPutParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.DeploymentVaultReadResponse: ...
+    @overload
+    async def call(self, method: Literal['deployment/vaults/delete'], params: Api.DeploymentVaultDeleteParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.DeploymentVaultDeleteResponse: ...
+    @overload
+    async def call(self, method: Literal['deployment/universes/vaults/put'], params: Api.DeploymentUniverseVaultsPutParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.UniverseVaultListResponse: ...
+    @overload
+    async def call(self, method: Literal['deployment/model-catalog/read'], params: Api.DeploymentModelCatalogReadParams | None = None,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.DeploymentModelCatalogReadResponse: ...
+    @overload
+    async def call(self, method: Literal['credentials/create'], params: Api.CredentialCreateParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.CredentialCreateResponse: ...
+    @overload
+    async def call(self, method: Literal['credentials/list'], params: Api.CredentialListParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.CredentialListResponse: ...
+    @overload
+    async def call(self, method: Literal['credentials/read'], params: Api.CredentialReadParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.CredentialReadResponse: ...
+    @overload
+    async def call(self, method: Literal['credentials/put'], params: Api.CredentialPutParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.CredentialPutResponse: ...
+    @overload
+    async def call(self, method: Literal['credentials/revoke'], params: Api.CredentialRevokeParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.CredentialRevokeResponse: ...
+    @overload
+    async def call(self, method: Literal['providers/create'], params: Api.CredentialProviderCreateParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.CredentialProviderCreateResponse: ...
+    @overload
+    async def call(self, method: Literal['providers/list'], params: Api.CredentialProviderListParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.CredentialProviderListResponse: ...
+    @overload
+    async def call(self, method: Literal['providers/read'], params: Api.CredentialProviderReadParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.CredentialProviderReadResponse: ...
+    @overload
+    async def call(self, method: Literal['providers/put'], params: Api.CredentialProviderPutParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.CredentialProviderPutResponse: ...
+    @overload
+    async def call(self, method: Literal['providers/delete'], params: Api.CredentialProviderDeleteParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.CredentialProviderDeleteResponse: ...
+    @overload
+    async def call(self, method: Literal['providers/installations/list'], params: Api.ProviderInstallationListParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.ProviderInstallationListResponse: ...
+    @overload
+    async def call(self, method: Literal['providers/installations/connect'], params: Api.ProviderInstallationConnectParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.ProviderInstallationConnectResponse: ...
     @overload
     async def call(self, method: Literal['blobs/upload'], params: Api.BlobUploadParams,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.BlobPutResult: ...
@@ -1013,6 +1025,54 @@ class GeneratedClient:
     @overload
     async def call(self, method: Literal['platform/universes/access-policy/put'], params: Platform.PlatformUniversesAccessPolicyPutParams,
                    *, headers: HeadersInput | None = None) -> Platform.PlatformUniversesAccessPolicyPutResult: ...
+    @overload
+    async def call(self, method: Literal['platform/vaults/rules/list'], params: Platform.PlatformVaultsRulesListParams | None = None,
+                   *, headers: HeadersInput | None = None) -> Platform.PlatformVaultsRulesListResult: ...
+    @overload
+    async def call(self, method: Literal['platform/vaults/rules/read'], params: Platform.PlatformVaultsRulesReadParams,
+                   *, headers: HeadersInput | None = None) -> Platform.PlatformVaultsRulesReadResult: ...
+    @overload
+    async def call(self, method: Literal['platform/vaults/rules/put'], params: Platform.PlatformVaultsRulesPutParams,
+                   *, headers: HeadersInput | None = None) -> Platform.PlatformVaultsRulesPutResult: ...
+    @overload
+    async def call(self, method: Literal['platform/universes/vaults/read'], params: Platform.PlatformUniversesVaultsReadParams,
+                   *, headers: HeadersInput | None = None) -> Platform.PlatformUniversesVaultsReadResult: ...
+    @overload
+    async def call(self, method: Literal['platform/universes/vaults/put'], params: Platform.PlatformUniversesVaultsPutParams,
+                   *, headers: HeadersInput | None = None) -> Platform.PlatformUniversesVaultsPutResult: ...
+    @overload
+    async def call(self, method: Literal['platform/templates/list'], params: Platform.PlatformTemplatesListParams | None = None,
+                   *, headers: HeadersInput | None = None) -> Platform.PlatformTemplatesListResult: ...
+    @overload
+    async def call(self, method: Literal['platform/templates/read'], params: Platform.PlatformTemplatesReadParams,
+                   *, headers: HeadersInput | None = None) -> Platform.PlatformTemplatesReadResult: ...
+    @overload
+    async def call(self, method: Literal['platform/templates/put'], params: Platform.PlatformTemplatesPutParams,
+                   *, headers: HeadersInput | None = None) -> Platform.PlatformTemplatesPutResult: ...
+    @overload
+    async def call(self, method: Literal['platform/templates/delete'], params: Platform.PlatformTemplatesDeleteParams,
+                   *, headers: HeadersInput | None = None) -> Platform.PlatformTemplatesDeleteResult: ...
+    @overload
+    async def call(self, method: Literal['platform/templates/apply'], params: Platform.PlatformTemplatesApplyParams,
+                   *, headers: HeadersInput | None = None) -> Platform.PlatformTemplatesApplyResult: ...
+    @overload
+    async def call(self, method: Literal['platform/universes/templates/read'], params: Platform.PlatformUniversesTemplatesReadParams,
+                   *, headers: HeadersInput | None = None) -> Platform.PlatformUniversesTemplatesReadResult: ...
+    @overload
+    async def call(self, method: Literal['platform/universes/templates/put'], params: Platform.PlatformUniversesTemplatesPutParams,
+                   *, headers: HeadersInput | None = None) -> Platform.PlatformUniversesTemplatesPutResult: ...
+    @overload
+    async def call(self, method: Literal['platform/universes/templates/apply'], params: Platform.PlatformUniversesTemplatesApplyParams,
+                   *, headers: HeadersInput | None = None) -> Platform.PlatformUniversesTemplatesApplyResult: ...
+    @overload
+    async def call(self, method: Literal['platform/universes/document/read'], params: Platform.PlatformUniversesDocumentReadParams,
+                   *, headers: HeadersInput | None = None) -> Platform.PlatformUniversesDocumentReadResult: ...
+    @overload
+    async def call(self, method: Literal['platform/universes/document/put'], params: Platform.PlatformUniversesDocumentPutParams,
+                   *, headers: HeadersInput | None = None) -> Platform.PlatformUniversesDocumentPutResult: ...
+    @overload
+    async def call(self, method: Literal['platform/universes/document/delete'], params: Platform.PlatformUniversesDocumentDeleteParams,
+                   *, headers: HeadersInput | None = None) -> Platform.PlatformUniversesDocumentDeleteResult: ...
 
     async def call(self, method: str, params: object = None,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Any:
@@ -1202,13 +1262,26 @@ class GeneratedClient:
     async def share_session(self, session_id: str, *, headers: HeadersInput | None = None) -> Api.SessionShareResponse:
         """Share a session with the universe
 
-        Moves an unshared root session to universe visibility, one way; its delegated children
-        follow it. Refused on a bot's session, a delegated child, and a session already shared. Core
-        applies it for any caller of the method; who may share is the caller's gate's decision.
+        Moves an unshared root session to universe visibility; its delegated children follow it.
+        session/unshare moves it back. Refused on a bot's session, a delegated child, and a session
+        already shared. Core applies it for any caller of the method; who may share is the caller's
+        gate's decision.
         """
         params: dict[str, Any] = {}
         params['sessionId'] = session_id
         return cast(Api.SessionShareResponse, await self._invoke('session/share', params, headers))
+
+    async def unshare_session(self, session_id: str, *, headers: HeadersInput | None = None) -> Api.SessionUnshareResponse:
+        """Make a shared session unshared
+
+        Moves a shared root session back to restricted visibility; its delegated children follow it.
+        Open event streams are not cut off. Refused on a bot's session, a delegated child, and a
+        session that is not shared. Core applies it for any caller of the method; who may unshare is
+        the caller's gate's decision.
+        """
+        params: dict[str, Any] = {}
+        params['sessionId'] = session_id
+        return cast(Api.SessionUnshareResponse, await self._invoke('session/unshare', params, headers))
 
     async def restart_session(self, session_id: str, *, headers: HeadersInput | None = None) -> Api.SessionRestartResponse:
         """Restart a stopped session
@@ -1336,10 +1409,10 @@ class GeneratedClient:
     async def compact_context(self, session_id: str, *, headers: HeadersInput | None = None) -> Api.ContextCompactResponse:
         """Compact session context
 
-        Performs one standalone compaction in any automatic mode, including Disabled, and waits for
-        its outcome. Active work queues it until a safe turn boundary. A failed compaction leaves
-        the context unchanged and fails the call with its reason. A wait that runs out fails with
-        operationPending while it can still complete; session events report the outcome.
+        Requests one standalone compaction in any automatic mode, including Disabled. Returns once
+        it is accepted, running or queued until a safe turn boundary, not when it finishes. A
+        refusal, such as one already pending, fails the call. Session events report the outcome; a
+        failed one leaves the context unchanged. A wait that runs out fails with operationPending.
         """
         params: dict[str, Any] = {}
         params['sessionId'] = session_id
@@ -1448,17 +1521,15 @@ class GeneratedClient:
     async def list_models(self, *, selectable_only: bool | Unset = UNSET, headers: HeadersInput | None = None) -> Api.ModelListResponse:
         """Discover available models
 
-        Queries supported providers directly, with a brief process-local burst cache, and returns
-        best-effort selectable routes. One provider failure does not discard successful results from
-        others.
+        Queries each provider directly, with a brief process-local cache, and merges the model facts
+        of built-in data, the provider and the deployment's catalog files. Denied and disallowed
+        models, and on agent APIs models without tool support, are never listed. Each provider names
+        the vault it resolved from; one provider failure does not discard the others.
 
         Args:
-            selectable_only: Apply Lightspeed's small, conservative selectable-model policy. It
-                keeps supported file-transcription routes and filters clearly unrelated OpenAI
-                families from agent suggestions (embeddings, moderation, image/video, speech
-                synthesis, and realtime). Agent suggestions also have an age limit. Clients select
-                routes by API kind for their intended use. This is an ID policy, not a provider
-                capability claim.
+            selectable_only: Omit models the catalog marks hidden. Models that cannot be used
+                (denied, outside their provider's allow list or inside its deny list, and on agent
+                API kinds those without tool support) are omitted from every listing.
         """
         params: dict[str, Any] = {}
         if selectable_only is not UNSET:
@@ -1468,8 +1539,8 @@ class GeneratedClient:
     async def read_model_defaults(self, *, headers: HeadersInput | None = None) -> Api.ModelDefaultsResponse:
         """Read universe model defaults
 
-        Returns the revision and independent agentRun and speechToText selections. Revision zero
-        means no update has been made. Does not contact model providers.
+        Returns the revision and the universe's agentRun and speechToText selections; an unset slot
+        is null. Revision zero means no update has been made. Does not contact model providers.
         """
         params: dict[str, Any] = {}
         return cast(Api.ModelDefaultsResponse, await self._invoke('models/defaults/read', params, headers))
@@ -1649,8 +1720,8 @@ class GeneratedClient:
     async def read_mcp_server(self, server_id: str, *, headers: HeadersInput | None = None) -> Api.McpServerReadResponse:
         """Read an MCP server record
 
-        Returns one catalog document with defaults, auth policy, non-secret grant binding, status,
-        and revision; no credential value is exposed.
+        Returns one catalog document with defaults, auth policy, non-secret credential binding,
+        status, and revision; no credential value is exposed.
         """
         params: dict[str, Any] = {}
         params['serverId'] = server_id
@@ -1765,10 +1836,10 @@ class GeneratedClient:
     async def bind_environment_credential(self, environment_id: str, env_name: str, *, source: Api.EnvironmentCredentialSourceView, headers: HeadersInput | None = None) -> Api.EnvironmentCredentialBindResponse:
         """Bind a credential into an environment
 
-        Maps an environment variable name to a retrievable credential grant or to a model API key
-        provider's stored key. Commands in the environment receive the plain value, so a brokered
-        grant and any other provider credential are refused. Requires configuring resources in the
-        universe. The response exposes only the source handle, never secret material.
+        Maps an environment variable name to a retrievable credential or to a bindable model API key
+        provider's stored key, from one of the universe's vaults. Commands in the environment
+        receive the plain value, so a brokered credential and any other provider credential are
+        refused. The response names the source and its vault, never secret material.
         """
         params: dict[str, Any] = {}
         params['envName'] = env_name
@@ -1789,8 +1860,8 @@ class GeneratedClient:
     async def unbind_environment_credential(self, environment_id: str, env_name: str, *, headers: HeadersInput | None = None) -> Api.EnvironmentCredentialUnbindResponse:
         """Unbind an environment credential
 
-        Removes one variable-to-credential mapping without deleting the underlying grant or provider
-        credential.
+        Removes one variable-to-credential mapping without deleting the credential or provider it
+        names.
         """
         params: dict[str, Any] = {}
         params['envName'] = env_name
@@ -2192,9 +2263,10 @@ class GeneratedClient:
     async def put_model_defaults(self, *, expected_revision: int | None | Unset = UNSET, model: Api.ModelConfig | None, slot: Api.ModelDefaultSlot, headers: HeadersInput | None = None) -> Api.ModelDefaultsResponse:
         """Set a universe model default
 
-        Sets or explicitly clears one purpose slot. With expectedRevision the write is refused if
-        the defaults changed since. Existing sessions and admitted work keep their model. Validates
-        the purpose and protocol without contacting provider discovery.
+        Sets or explicitly clears one purpose slot; once cleared, a session naming no model is
+        refused with modelDefaultUnset. With expectedRevision the write is refused if the defaults
+        changed since. Existing sessions and admitted work keep their model. A model the deployment
+        does not allow is refused with modelNotAllowed. Does not contact provider discovery.
 
         Args:
             expected_revision: Write only if the defaults are still at this revision, as returned by
@@ -2289,10 +2361,10 @@ class GeneratedClient:
     async def put_mcp_server(self, *, expected_revision: int | None | Unset = UNSET, server: Api.McpServerInput, headers: HeadersInput | None = None) -> Api.McpServerPutResponse:
         """Create or replace an MCP server record
 
-        Stores the complete catalog document with its optional credential grant. A new server is
-        attributed to the caller. Use expectedRevision when replacing; token material is never
-        accepted or returned, but serverUrl is stored and shown as written, so keep secrets out of
-        it.
+        Stores the complete catalog document with its optional credential from one of the universe's
+        vaults. A new server is attributed to the caller. Use expectedRevision when replacing; token
+        material is never accepted or returned, but serverUrl is stored and shown as written, so
+        keep secrets out of it.
 
         Args:
             expected_revision: Checked only when the server already exists; absent replaces (or
@@ -2303,17 +2375,6 @@ class GeneratedClient:
             params['expectedRevision'] = expected_revision
         params['server'] = server
         return cast(Api.McpServerPutResponse, await self._invoke('mcp/servers/put', params, headers))
-
-    async def discover_mcp_server_auth(self, *, server_url: str, headers: HeadersInput | None = None) -> Api.McpServerAuthDiscoverResponse:
-        """Discover MCP server authentication
-
-        Looks for standards-based OAuth protected-resource metadata without creating a server, OAuth
-        client, flow, or grant. An absent OAuth result is inconclusive and callers must allow manual
-        auth selection.
-        """
-        params: dict[str, Any] = {}
-        params['serverUrl'] = server_url
-        return cast(Api.McpServerAuthDiscoverResponse, await self._invoke('mcp/servers/auth/discover', params, headers))
 
     async def discover_mcp_server_tools(self, server_id: str, *, headers: HeadersInput | None = None) -> Api.McpServerToolsDiscoverResponse:
         """Discover MCP server tools
@@ -2336,97 +2397,131 @@ class GeneratedClient:
         params['serverId'] = server_id
         return cast(Api.McpServerDeleteResponse, await self._invoke('mcp/servers/delete', params, headers))
 
-    async def import_credential_grant(self, *, audience: str | None | Unset = UNSET, display_name: str | None | Unset = UNSET, expires_at_ms: int | None | Unset = UNSET, exposure: Api.CredentialGrantExposure | Unset = UNSET, grant_id: str | None | Unset = UNSET, metadata: Any | Unset = UNSET, provider_id: str | None | Unset = UNSET, scopes: list[str] | Unset = UNSET, subject_hint: str | None | Unset = UNSET, token: str, headers: HeadersInput | None = None) -> Api.CredentialGrantImportResponse:
-        """Import a token credential
+    async def list_universe_vaults(self, *, headers: HeadersInput | None = None) -> Api.UniverseVaultListResponse:
+        """List the universe's vaults
 
-        Accepts a plaintext token, encrypts it immediately, and returns only grant
-        metadata/token-presence flags. Brokered is the default; exposure is immutable, and only a
-        retrievable credential can be leased to a service or bound into an environment.
+        Returns the vaults the universe uses in lookup order, its own first and then its shared
+        vaults, each with the non-secret metadata of its credentials and providers. A model provider
+        is looked up in this order and the first record with its id is used whole. Values are never
+        returned. Each vault's contents are managed through the vault methods.
+        """
+        params: dict[str, Any] = {}
+        return cast(Api.UniverseVaultListResponse, await self._invoke('vaults/list', params, headers))
 
-        Args:
-            metadata: Non-secret, caller-defined metadata stored on the grant and returned by reads
-                (for example which system a pasted token belongs to). Must be a JSON object; never
-                put secret material here.
+    async def lease_credential(self, credential_id: str, *, audience: str | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.CredentialLeaseResponse:
+        """Lease a retrievable credential
+
+        Service callers only. Resolves the current access token of a credential in the universe's
+        own vault through the broker, records the lease, and returns it once. Cache only in memory
+        until expiry minus margin (or at most five minutes without expiry), re-lease after target
+        401/403, and never persist or place the token in workflow payloads.
         """
         params: dict[str, Any] = {}
         if audience is not UNSET:
             params['audience'] = audience
+        params['credentialId'] = credential_id
+        return cast(Api.CredentialLeaseResponse, await self._invoke('credentials/lease', params, headers))
+
+    async def create_credential(self, vault: str, *, audience: str | None | Unset = UNSET, credential_id: str | None | Unset = UNSET, display_name: str | None | Unset = UNSET, expires_at_ms: int | None | Unset = UNSET, exposure: Api.CredentialExposure | Unset = UNSET, metadata: Any | Unset = UNSET, oauth: Api.CredentialOAuthSettings | None | Unset = UNSET, provider_id: str | None | Unset = UNSET, scopes: list[str] | Unset = UNSET, secret: str, subject_hint: str | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.CredentialCreateResponse:
+        """Create a credential
+
+        Encrypts the secret on receipt and returns only metadata; an id in use is a conflict. With
+        oauth, the secret is an access token the runtime refreshes through the given token endpoint.
+        Brokered is the default and exposure is immutable; only a retrievable credential can be
+        leased or bound. In a shared vault a brokered credential needs an audience.
+
+        Args:
+            vault: The vault: a universe's id for the universe's own vault, or a shared vault's UUID
+                or handle.
+            metadata: Non-secret, caller-defined metadata stored on the credential and returned by
+                reads (for example which system a pasted token belongs to). Must be a JSON object;
+                never put secret material here.
+            oauth: Present when the credential is an OAuth token set the caller obtained (for
+                example the Platform after a sign-in). `secret` is then the access token; the
+                runtime refreshes it with these settings.
+            secret: The credential's secret.
+        """
+        params: dict[str, Any] = {}
+        if audience is not UNSET:
+            params['audience'] = audience
+        if credential_id is not UNSET:
+            params['credentialId'] = credential_id
         if display_name is not UNSET:
             params['displayName'] = display_name
         if expires_at_ms is not UNSET:
             params['expiresAtMs'] = expires_at_ms
         if exposure is not UNSET:
             params['exposure'] = exposure
-        if grant_id is not UNSET:
-            params['grantId'] = grant_id
         if metadata is not UNSET:
             params['metadata'] = metadata
+        if oauth is not UNSET:
+            params['oauth'] = oauth
         if provider_id is not UNSET:
             params['providerId'] = provider_id
         if scopes is not UNSET:
             params['scopes'] = scopes
+        params['secret'] = secret
         if subject_hint is not UNSET:
             params['subjectHint'] = subject_hint
-        params['token'] = token
-        return cast(Api.CredentialGrantImportResponse, await self._invoke('credentials/grants/import', params, headers))
+        params['vault'] = vault
+        return cast(Api.CredentialCreateResponse, await self._invoke('credentials/create', params, headers))
 
-    async def lease_credential_grant(self, grant_id: str, *, audience: str | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.CredentialGrantLeaseResponse:
-        """Lease a retrievable credential grant
+    async def list_credentials(self, vault: str, *, status: Api.CredentialStatus | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.CredentialListResponse:
+        """List credentials
 
-        Service callers only. Resolves the current access token through the broker, records the
-        lease, and returns it once. Cache only in memory until expiry minus margin (or at most five
-        minutes without expiry), re-lease after target 401/403, and never persist or place the token
-        in workflow payloads.
-        """
-        params: dict[str, Any] = {}
-        if audience is not UNSET:
-            params['audience'] = audience
-        params['grantId'] = grant_id
-        return cast(Api.CredentialGrantLeaseResponse, await self._invoke('credentials/grants/lease', params, headers))
+        Lists non-secret metadata of the vault's credentials, optionally filtered by status.
 
-    async def read_credential_grant(self, grant_id: str, *, headers: HeadersInput | None = None) -> Api.CredentialGrantReadResponse:
-        """Read credential grant metadata
-
-        Returns creator attribution, provider binding, scopes, audience, expiry, status, and
-        token-presence flags; access and refresh token values are never returned.
-        """
-        params: dict[str, Any] = {}
-        params['grantId'] = grant_id
-        return cast(Api.CredentialGrantReadResponse, await self._invoke('credentials/grants/read', params, headers))
-
-    async def list_credential_grants(self, *, status: Api.CredentialGrantStatus | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.CredentialGrantListResponse:
-        """List credential grants
-
-        Lists non-secret grant metadata for the universe, optionally filtered by status.
+        Args:
+            vault: The vault: a universe's id for the universe's own vault, or a shared vault's UUID
+                or handle.
         """
         params: dict[str, Any] = {}
         if status is not UNSET:
             params['status'] = status
-        return cast(Api.CredentialGrantListResponse, await self._invoke('credentials/grants/list', params, headers))
+        params['vault'] = vault
+        return cast(Api.CredentialListResponse, await self._invoke('credentials/list', params, headers))
 
-    async def put_credential_grant(self, grant_id: str, *, audience: str | None | Unset = UNSET, display_name: str | None | Unset = UNSET, dry_run: bool | Unset = UNSET, expires_at_ms: int | None | Unset = UNSET, exposure: Api.CredentialGrantExposure | Unset = UNSET, metadata: Any | Unset = UNSET, provider_id: str | None | Unset = UNSET, scopes: list[str] | Unset = UNSET, subject_hint: str | None | Unset = UNSET, token: str | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.CredentialGrantPutResponse:
-        """Declare a token credential
+    async def read_credential(self, vault: str, credential_id: str, *, headers: HeadersInput | None = None) -> Api.CredentialReadResponse:
+        """Read credential metadata
 
-        Makes the token credential of this id exist with these settings. A supplied token is
-        encrypted and replaces a different stored one; without one the value is kept, or a missing
-        credential is created without one and fails every use until it is set. Repeating it changes
-        nothing. Conflict: another kind of grant, a revoked one, or changed exposure.
+        Returns creator attribution, provider binding, scopes, audience, expiry, status, and
+        secret-presence flags; the secret and any refresh token are never returned.
 
         Args:
+            vault: The vault: a universe's id for the universe's own vault, or a shared vault's UUID
+                or handle.
+        """
+        params: dict[str, Any] = {}
+        params['credentialId'] = credential_id
+        params['vault'] = vault
+        return cast(Api.CredentialReadResponse, await self._invoke('credentials/read', params, headers))
+
+    async def put_credential(self, vault: str, credential_id: str, *, audience: str | None | Unset = UNSET, display_name: str | None | Unset = UNSET, dry_run: bool | Unset = UNSET, expires_at_ms: int | None | Unset = UNSET, exposure: Api.CredentialExposure | Unset = UNSET, metadata: Any | Unset = UNSET, provider_id: str | None | Unset = UNSET, scopes: list[str] | Unset = UNSET, secret: str | None | Unset = UNSET, subject_hint: str | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.CredentialPutResponse:
+        """Declare a token credential
+
+        Makes the token credential of this id exist with these settings. A supplied secret replaces
+        a different stored one; without one the stored secret is kept, or a new credential has none
+        and fails every use until set. In a shared vault a brokered credential needs an audience.
+        Conflict: another kind of credential, a revoked one, or changed exposure.
+
+        Args:
+            vault: The vault: a universe's id for the universe's own vault, or a shared vault's UUID
+                or handle.
             dry_run: Report what the declaration would do without doing it.
-            expires_at_ms: When the token expires. Absent means it does not expire.
-            exposure: Whether the plain token may be leased to a service or bound into an
+            expires_at_ms: When the secret expires. Absent means it does not expire.
+            exposure: Whether the plain secret may be leased to a service or bound into an
                 environment. It cannot be changed afterwards.
             metadata: Non-secret, caller-defined metadata. Must be a JSON object; never put secret
                 material here.
             provider_id: Label recorded on the credential; `static` when absent. It cannot be
                 changed afterwards.
-            token: The credential's value. Absent creates a missing credential without a value and
-                keeps the value of one that exists.
+            secret: The credential's secret. Absent creates a missing credential without one and
+                keeps the secret of one that exists.
         """
         params: dict[str, Any] = {}
         if audience is not UNSET:
             params['audience'] = audience
+        params['credentialId'] = credential_id
         if display_name is not UNSET:
             params['displayName'] = display_name
         if dry_run is not UNSET:
@@ -2435,225 +2530,195 @@ class GeneratedClient:
             params['expiresAtMs'] = expires_at_ms
         if exposure is not UNSET:
             params['exposure'] = exposure
-        params['grantId'] = grant_id
         if metadata is not UNSET:
             params['metadata'] = metadata
         if provider_id is not UNSET:
             params['providerId'] = provider_id
         if scopes is not UNSET:
             params['scopes'] = scopes
+        if secret is not UNSET:
+            params['secret'] = secret
         if subject_hint is not UNSET:
             params['subjectHint'] = subject_hint
-        if token is not UNSET:
-            params['token'] = token
-        return cast(Api.CredentialGrantPutResponse, await self._invoke('credentials/grants/put', params, headers))
+        params['vault'] = vault
+        return cast(Api.CredentialPutResponse, await self._invoke('credentials/put', params, headers))
 
-    async def revoke_credential_grant(self, grant_id: str, *, headers: HeadersInput | None = None) -> Api.CredentialGrantRevokeResponse:
-        """Revoke a credential grant
+    async def revoke_credential(self, vault: str, credential_id: str, *, headers: HeadersInput | None = None) -> Api.CredentialRevokeResponse:
+        """Revoke a credential
 
-        Marks the grant unusable by token consumers while retaining non-secret audit metadata.
-        """
-        params: dict[str, Any] = {}
-        params['grantId'] = grant_id
-        return cast(Api.CredentialGrantRevokeResponse, await self._invoke('credentials/grants/revoke', params, headers))
-
-    async def create_credential_client(self, *, audience: str | None | Unset = UNSET, authorization_endpoint: str, authorization_response_iss_parameter_supported: bool | Unset = UNSET, authorization_server_issuer: str | None | Unset = UNSET, authorization_server_scopes_supported: list[str] | Unset = UNSET, client_id: str | None | Unset = UNSET, client_secret: str | None | Unset = UNSET, display_name: str | None | Unset = UNSET, provider_id: str | None | Unset = UNSET, provider_kind: Api.CredentialProviderKind, remote_client_id: str, scopes_default: list[str] | Unset = UNSET, token_endpoint: str, token_endpoint_auth_method: Api.TokenEndpointAuthMethod | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.CredentialClientCreateResponse:
-        """Register an OAuth client
-
-        Stores provider endpoints and client identity; an optional plaintext client secret is
-        encrypted and represented thereafter only by hasClientSecret.
-        """
-        params: dict[str, Any] = {}
-        if audience is not UNSET:
-            params['audience'] = audience
-        params['authorizationEndpoint'] = authorization_endpoint
-        if authorization_response_iss_parameter_supported is not UNSET:
-            params['authorizationResponseIssParameterSupported'] = authorization_response_iss_parameter_supported
-        if authorization_server_issuer is not UNSET:
-            params['authorizationServerIssuer'] = authorization_server_issuer
-        if authorization_server_scopes_supported is not UNSET:
-            params['authorizationServerScopesSupported'] = authorization_server_scopes_supported
-        if client_id is not UNSET:
-            params['clientId'] = client_id
-        if client_secret is not UNSET:
-            params['clientSecret'] = client_secret
-        if display_name is not UNSET:
-            params['displayName'] = display_name
-        if provider_id is not UNSET:
-            params['providerId'] = provider_id
-        params['providerKind'] = provider_kind
-        params['remoteClientId'] = remote_client_id
-        if scopes_default is not UNSET:
-            params['scopesDefault'] = scopes_default
-        params['tokenEndpoint'] = token_endpoint
-        if token_endpoint_auth_method is not UNSET:
-            params['tokenEndpointAuthMethod'] = token_endpoint_auth_method
-        return cast(Api.CredentialClientCreateResponse, await self._invoke('credentials/clients/create', params, headers))
-
-    async def read_credential_client(self, client_id: str, *, headers: HeadersInput | None = None) -> Api.CredentialClientReadResponse:
-        """Read OAuth client metadata
-
-        Returns endpoints, public client identity, defaults, and secret-presence state; the client
-        secret is never returned.
-        """
-        params: dict[str, Any] = {}
-        params['clientId'] = client_id
-        return cast(Api.CredentialClientReadResponse, await self._invoke('credentials/clients/read', params, headers))
-
-    async def list_credential_clients(self, *, headers: HeadersInput | None = None) -> Api.CredentialClientListResponse:
-        """List OAuth clients
-
-        Lists non-secret OAuth client registrations in the universe.
-        """
-        params: dict[str, Any] = {}
-        return cast(Api.CredentialClientListResponse, await self._invoke('credentials/clients/list', params, headers))
-
-    async def delete_credential_client(self, client_id: str, *, headers: HeadersInput | None = None) -> Api.CredentialClientDeleteResponse:
-        """Delete an OAuth client
-
-        Deletes the client registration and its stored client secret; grants already created from it
-        remain separate records.
-        """
-        params: dict[str, Any] = {}
-        params['clientId'] = client_id
-        return cast(Api.CredentialClientDeleteResponse, await self._invoke('credentials/clients/delete', params, headers))
-
-    async def start_credential_flow(self, client_id: str, *, audience: str | None | Unset = UNSET, exposure: Api.CredentialGrantExposure | Unset = UNSET, scopes: list[str] | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.CredentialFlowStartResponse:
-        """Start an OAuth authorization flow
-
-        Creates a short-lived PKCE flow carrying the immutable grant exposure choice and returns a
-        browser authorization URL containing one-time state. Treat the URL as sensitive and poll
-        credentials/flows/read for completion.
-        """
-        params: dict[str, Any] = {}
-        if audience is not UNSET:
-            params['audience'] = audience
-        params['clientId'] = client_id
-        if exposure is not UNSET:
-            params['exposure'] = exposure
-        if scopes is not UNSET:
-            params['scopes'] = scopes
-        return cast(Api.CredentialFlowStartResponse, await self._invoke('credentials/flows/start', params, headers))
-
-    async def read_credential_flow(self, flow_id: str, *, headers: HeadersInput | None = None) -> Api.CredentialFlowStatusResponse:
-        """Read OAuth flow status
-
-        Polls a flow's pending/completed/failed/expired state and returns the resulting grant id
-        when authorization succeeds; no token value is exposed.
-        """
-        params: dict[str, Any] = {}
-        params['flowId'] = flow_id
-        return cast(Api.CredentialFlowStatusResponse, await self._invoke('credentials/flows/read', params, headers))
-
-    async def create_credential_provider(self, *, config: Api.CredentialProviderConfigInput, credential: str | None | Unset = UNSET, display_name: str | None | Unset = UNSET, provider_id: str | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.CredentialProviderCreateResponse:
-        """Register a credential provider
-
-        Creates a model or GitHub credential source. Plaintext API keys/private keys are encrypted
-        on receipt and later represented only by configuration plus hasCredential.
+        Marks the credential unusable by token consumers while retaining non-secret audit metadata.
+        In a shared vault this applies to every universe that has the vault, from its next request.
 
         Args:
+            vault: The vault: a universe's id for the universe's own vault, or a shared vault's UUID
+                or handle.
+        """
+        params: dict[str, Any] = {}
+        params['credentialId'] = credential_id
+        params['vault'] = vault
+        return cast(Api.CredentialRevokeResponse, await self._invoke('credentials/revoke', params, headers))
+
+    async def create_provider(self, vault: str, *, bindable: bool | None | Unset = UNSET, config: Api.CredentialProviderConfigInput, display_name: str | None | Unset = UNSET, provider_id: str | None | Unset = UNSET, secret: str | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.CredentialProviderCreateResponse:
+        """Register a credential provider
+
+        Creates a model provider or GitHub App under the given id or an allocated one; an id in use
+        is a conflict. API keys and private keys are encrypted on receipt and later shown only as
+        hasSecret. A shared vault refuses a model provider that authenticates with a sign-in
+        credential, and a new provider there is not bindable unless set.
+
+        Args:
+            vault: The vault: a universe's id for the universe's own vault, or a shared vault's UUID
+                or handle.
+            bindable: Whether a model API key provider's stored key may be bound into an
+                environment. Omit it to allow it: a provider is created only in a universe's own
+                vault, where that is the default.
             provider_id: For a model provider, `openai` and `model:openai` register the same
                 credential registry ID, `model:openai`. GitHub App IDs are used as supplied.
         """
         params: dict[str, Any] = {}
+        if bindable is not UNSET:
+            params['bindable'] = bindable
         params['config'] = config
-        if credential is not UNSET:
-            params['credential'] = credential
         if display_name is not UNSET:
             params['displayName'] = display_name
         if provider_id is not UNSET:
             params['providerId'] = provider_id
-        return cast(Api.CredentialProviderCreateResponse, await self._invoke('credentials/providers/create', params, headers))
+        if secret is not UNSET:
+            params['secret'] = secret
+        params['vault'] = vault
+        return cast(Api.CredentialProviderCreateResponse, await self._invoke('providers/create', params, headers))
 
-    async def put_credential_provider(self, provider_id: str, *, clear_credential: bool | Unset = UNSET, config: Api.CredentialProviderConfigInput, credential: str | None | Unset = UNSET, display_name: str | None | Unset = UNSET, dry_run: bool | Unset = UNSET, headers: HeadersInput | None = None) -> Api.CredentialProviderPutResponse:
-        """Declare a credential provider
+    async def list_providers(self, vault: str, *, headers: HeadersInput | None = None) -> Api.CredentialProviderListResponse:
+        """List credential providers
 
-        Makes the provider of this id exist with this configuration and, if given, this credential;
-        one left out is kept, removed only by clearCredential. A missing provider is created, a
-        model API key provider possibly without its key; one that differs is rewritten in place
-        after the new settings validate, atomically. Repeating it changes nothing.
+        Lists non-secret model provider and GitHub App records of the vault.
 
         Args:
-            provider_id: For a model provider, `openai` and `model:openai` declare the same
-                credential registry ID, `model:openai`. GitHub App IDs are used as supplied.
-            clear_credential: Remove the stored credential, leaving a `modelApiKey` provider without
-                its API key until one is set again. Only for the kinds that take a credential, and
-                refused for a GitHub App, which needs its private key. Excludes `credential`.
-            credential: The provider's credential (a model API key, or a GitHub App's private key
-                PEM): set, or replaced when the stored one differs. Omit to keep the stored
-                credential; a missing `modelApiKey` provider is then created without its API key.
-                Only the kinds that take a credential accept one. Excludes `clearCredential`.
-            dry_run: Report what the declaration would do without doing it.
+            vault: The vault: a universe's id for the universe's own vault, or a shared vault's UUID
+                or handle.
         """
         params: dict[str, Any] = {}
-        if clear_credential is not UNSET:
-            params['clearCredential'] = clear_credential
+        params['vault'] = vault
+        return cast(Api.CredentialProviderListResponse, await self._invoke('providers/list', params, headers))
+
+    async def read_provider(self, vault: str, provider_id: str, *, headers: HeadersInput | None = None) -> Api.CredentialProviderReadResponse:
+        """Read credential provider metadata
+
+        Returns provider kind, non-secret configuration, secret-presence state, bindable setting and
+        status; stored secrets are never returned.
+
+        Args:
+            vault: The vault: a universe's id for the universe's own vault, or a shared vault's UUID
+                or handle.
+        """
+        params: dict[str, Any] = {}
+        params['providerId'] = provider_id
+        params['vault'] = vault
+        return cast(Api.CredentialProviderReadResponse, await self._invoke('providers/read', params, headers))
+
+    async def put_provider(self, vault: str, provider_id: str, *, bindable: bool | None | Unset = UNSET, clear_secret: bool | Unset = UNSET, config: Api.CredentialProviderConfigInput, display_name: str | None | Unset = UNSET, dry_run: bool | Unset = UNSET, secret: str | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.CredentialProviderPutResponse:
+        """Declare a credential provider
+
+        Makes the provider of this id exist with this configuration and, if given, this secret; one
+        left out is kept, removed only by clearSecret. One that differs is rewritten in place after
+        validation. Endpoint header credentials come from the same vault. A shared vault refuses a
+        model provider that signs in, and a new provider there is not bindable unless set.
+
+        Args:
+            vault: The vault: a universe's id for the universe's own vault, or a shared vault's UUID
+                or handle.
+            provider_id: For a model provider, `openai` and `model:openai` declare the same
+                credential registry ID, `model:openai`. GitHub App IDs are used as supplied.
+            bindable: Whether a model API key provider's stored key may be bound into an
+                environment. Omit it to keep the current setting; a new provider then takes the
+                vault's default: allowed in a universe's own vault, refused in a shared vault.
+            clear_secret: Remove the stored secret, leaving a `modelApiKey` provider without its API
+                key until one is set again. Only for the kinds that take a secret, and refused for a
+                GitHub App, which needs its private key. Excludes `secret`.
+            dry_run: Report what the declaration would do without doing it.
+            secret: The provider's secret (a model API key, or a GitHub App's private key PEM): set,
+                or replaced when the stored one differs. Omit to keep the stored secret; a missing
+                `modelApiKey` provider is then created without its API key. Only the kinds that take
+                a secret accept one. Excludes `clearSecret`.
+        """
+        params: dict[str, Any] = {}
+        if bindable is not UNSET:
+            params['bindable'] = bindable
+        if clear_secret is not UNSET:
+            params['clearSecret'] = clear_secret
         params['config'] = config
-        if credential is not UNSET:
-            params['credential'] = credential
         if display_name is not UNSET:
             params['displayName'] = display_name
         if dry_run is not UNSET:
             params['dryRun'] = dry_run
         params['providerId'] = provider_id
-        return cast(Api.CredentialProviderPutResponse, await self._invoke('credentials/providers/put', params, headers))
+        if secret is not UNSET:
+            params['secret'] = secret
+        params['vault'] = vault
+        return cast(Api.CredentialProviderPutResponse, await self._invoke('providers/put', params, headers))
 
-    async def read_credential_provider(self, provider_id: str, *, headers: HeadersInput | None = None) -> Api.CredentialProviderReadResponse:
-        """Read credential provider metadata
-
-        Returns provider kind, non-secret configuration, credential-presence state, and status;
-        stored credentials are never returned.
-        """
-        params: dict[str, Any] = {}
-        params['providerId'] = provider_id
-        return cast(Api.CredentialProviderReadResponse, await self._invoke('credentials/providers/read', params, headers))
-
-    async def list_credential_providers(self, *, headers: HeadersInput | None = None) -> Api.CredentialProviderListResponse:
-        """List credential providers
-
-        Lists non-secret model/GitHub provider registrations for the universe.
-        """
-        params: dict[str, Any] = {}
-        return cast(Api.CredentialProviderListResponse, await self._invoke('credentials/providers/list', params, headers))
-
-    async def delete_credential_provider(self, provider_id: str, *, headers: HeadersInput | None = None) -> Api.CredentialProviderDeleteResponse:
+    async def delete_provider(self, vault: str, provider_id: str, *, headers: HeadersInput | None = None) -> Api.CredentialProviderDeleteResponse:
         """Delete a credential provider
 
-        Deletes the provider registration and its directly stored credential; separately stored
-        grants remain independent records.
+        Deletes the provider record and its directly stored secret; separately stored credentials
+        remain independent records. Universes that use the provider stop finding it from their next
+        request.
+
+        Args:
+            vault: The vault: a universe's id for the universe's own vault, or a shared vault's UUID
+                or handle.
         """
         params: dict[str, Any] = {}
         params['providerId'] = provider_id
-        return cast(Api.CredentialProviderDeleteResponse, await self._invoke('credentials/providers/delete', params, headers))
+        params['vault'] = vault
+        return cast(Api.CredentialProviderDeleteResponse, await self._invoke('providers/delete', params, headers))
 
-    async def list_github_installations(self, provider_id: str, *, headers: HeadersInput | None = None) -> Api.CredentialGitHubInstallationListResponse:
+    async def list_provider_installations(self, vault: str, provider_id: str, *, headers: HeadersInput | None = None) -> Api.ProviderInstallationListResponse:
         """List GitHub App installations
 
-        Uses the registered GitHub App provider credential to query accessible installations and
-        returns account/permission metadata without tokens.
+        Uses the private key of a GitHub App registered in the vault to query the installations it
+        can reach and returns their account and permission metadata without tokens.
+
+        Args:
+            vault: The vault: a universe's id for the universe's own vault, or a shared vault's UUID
+                or handle.
         """
         params: dict[str, Any] = {}
         params['providerId'] = provider_id
-        return cast(Api.CredentialGitHubInstallationListResponse, await self._invoke('credentials/github/installations/list', params, headers))
+        params['vault'] = vault
+        return cast(Api.ProviderInstallationListResponse, await self._invoke('providers/installations/list', params, headers))
 
-    async def grant_github_installation(self, provider_id: str, *, display_name: str | None | Unset = UNSET, exposure: Api.CredentialGrantExposure | Unset = UNSET, grant_id: str | None | Unset = UNSET, installation_id: int, headers: HeadersInput | None = None) -> Api.CredentialGitHubInstallationGrantResponse:
-        """Grant access to a GitHub App installation
+    async def connect_provider_installation(self, vault: str, provider_id: str, *, account: str | None | Unset = UNSET, credential_id: str | None | Unset = UNSET, display_name: str | None | Unset = UNSET, exposure: Api.CredentialExposure | Unset = UNSET, installation_id: int | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.ProviderInstallationConnectResponse:
+        """Connect a GitHub App installation
 
-        Creates or refreshes a universe credential grant for one accessible installation. This
-        method never returns a token: the broker mints short-lived installation tokens when the
-        grant is used. Brokered is the default; only a grant created retrievable can be bound into
-        an environment or leased to a service.
+        Creates or refreshes a vault credential for one installation of a GitHub App in the vault:
+        the one named by id or account, else its only one. No token is returned; the broker mints
+        short-lived ones on use. Only a retrievable credential can be bound or leased. In a shared
+        vault every universe that has the vault gets tokens with the installation's full reach.
+
+        Args:
+            vault: The vault: a universe's id for the universe's own vault, or a shared vault's UUID
+                or handle.
+            account: The installation to connect, by the login of the GitHub user or organization
+                the App is installed on (case-insensitive).
+            installation_id: The installation to connect, by GitHub's installation id. With neither
+                this nor `account`, the App's only installation is connected, and an App installed
+                on several accounts is refused, naming them.
         """
         params: dict[str, Any] = {}
+        if account is not UNSET:
+            params['account'] = account
+        if credential_id is not UNSET:
+            params['credentialId'] = credential_id
         if display_name is not UNSET:
             params['displayName'] = display_name
         if exposure is not UNSET:
             params['exposure'] = exposure
-        if grant_id is not UNSET:
-            params['grantId'] = grant_id
-        params['installationId'] = installation_id
+        if installation_id is not UNSET:
+            params['installationId'] = installation_id
         params['providerId'] = provider_id
-        return cast(Api.CredentialGitHubInstallationGrantResponse, await self._invoke('credentials/github/installations/grant', params, headers))
+        params['vault'] = vault
+        return cast(Api.ProviderInstallationConnectResponse, await self._invoke('providers/installations/connect', params, headers))
 
     async def create_bot(self, *, bot: Api.BotInput, triggers: list[Api.BotTriggerInput] | Unset = UNSET, headers: HeadersInput | None = None) -> Api.BotCreateResponse:
         """Create a bot
@@ -2738,9 +2803,9 @@ class GeneratedClient:
     async def put_bot_trigger(self, bot_id: Api.BotId, *, expected_revision: int | None | Unset = UNSET, trigger: Api.BotTriggerInput, headers: HeadersInput | None = None) -> Api.BotTriggerPutResponse:
         """Create or replace a trigger
 
-        Validates the trigger document (CEL parses, grants exist, one inbox per bot), reconciles its
-        Temporal Schedule, and stores it. A poll spec edit resets the cursor; a webhook keeps its
-        URL token. Returns a webhook's ingest path beside the view.
+        Validates the trigger document (CEL parses, credentials exist, one inbox per bot),
+        reconciles its Temporal Schedule, and stores it. A poll spec edit resets the cursor; a
+        webhook keeps its URL token. Returns a webhook's ingest path beside the view.
 
         Args:
             expected_revision: Checked only when the trigger already exists; absent replaces (or
@@ -2893,12 +2958,12 @@ class GeneratedClient:
         params['universe'] = universe
         return cast(Api.EnvironmentProviderBindingListResponse, await self._invoke('deployment/environment-provider-bindings/list', params, headers))
 
-    async def create_universe(self, universe_id: str, *, expires_at_ms: int | None | Unset = UNSET, handle: str | None | Unset = UNSET, metadata: dict[str, str] | Unset = UNSET, protected: bool | Unset = UNSET, headers: HeadersInput | None = None) -> Api.DeploymentUniverseCreateResponse:
+    async def create_universe(self, universe_id: str, *, expires_at_ms: int | None | Unset = UNSET, handle: str | None | Unset = UNSET, metadata: dict[str, str] | Unset = UNSET, protected: bool | Unset = UNSET, vaults: list[str] | Unset = UNSET, headers: HeadersInput | None = None) -> Api.DeploymentUniverseCreateResponse:
         """Create a universe
 
-        Creates a universe for an explicit UUID with optional handle, metadata, protection and
-        future expiry. Protection and expiry are mutually exclusive. Idempotent: existing universes
-        retain all settings. A claimed handle or deleting/deleted UUID returns conflict.
+        Creates a universe for an explicit UUID with optional handle, metadata, protection, future
+        expiry and shared vaults. Protection and expiry are mutually exclusive. Idempotent: existing
+        universes retain all settings. A claimed handle or deleting/deleted UUID returns conflict.
 
         Args:
             expires_at_ms: Future Unix time in milliseconds. Incompatible with protection.
@@ -2907,6 +2972,9 @@ class GeneratedClient:
                 one derived from the UUID. Ignored when the universe already exists.
             metadata: At most 32 string entries; keys up to 64 bytes, values up to 256 bytes. Caller
                 keys cannot start with lightspeed.
+            vaults: Shared vaults the new universe uses, by UUID or handle, in lookup order after
+                its own vault. At most seven, each once. Ignored when the universe already exists;
+                change them with `deployment/universes/vaults/put`.
         """
         params: dict[str, Any] = {}
         if expires_at_ms is not UNSET:
@@ -2918,6 +2986,8 @@ class GeneratedClient:
         if protected is not UNSET:
             params['protected'] = protected
         params['universeId'] = universe_id
+        if vaults is not UNSET:
+            params['vaults'] = vaults
         return cast(Api.DeploymentUniverseCreateResponse, await self._invoke('deployment/universes/create', params, headers))
 
     async def list_universes(self, *, metadata: dict[str, str] | Unset = UNSET, headers: HeadersInput | None = None) -> Api.DeploymentUniverseListResponse:
@@ -3015,6 +3085,114 @@ class GeneratedClient:
         params['universe'] = universe
         return cast(Api.DeploymentUniverseDeleteResponse, await self._invoke('deployment/universes/delete', params, headers))
 
+    async def put_universe_vaults(self, universe: str, *, vaults: list[str] | Unset = UNSET, headers: HeadersInput | None = None) -> Api.UniverseVaultListResponse:
+        """Set a universe's shared vaults
+
+        Replaces the shared vaults a universe uses, by UUID or handle, in lookup order after its own
+        vault, which is never listed. At most seven. Refused when it would remove a vault that one
+        of the universe's MCP servers or environment bindings still refers to; the error names them.
+        Applies from the next request. Returns the universe's list as vaults/list does.
+
+        Args:
+            universe: The universe's UUID or handle.
+            vaults: The shared vaults the universe uses, by UUID or handle, in lookup order after
+                its own vault, which is never listed. At most seven, each once. An empty list
+                detaches every shared vault.
+        """
+        params: dict[str, Any] = {}
+        params['universe'] = universe
+        if vaults is not UNSET:
+            params['vaults'] = vaults
+        return cast(Api.UniverseVaultListResponse, await self._invoke('deployment/universes/vaults/put', params, headers))
+
+    async def create_vault(self, *, display_name: str | None | Unset = UNSET, handle: str, metadata: dict[str, str] | Unset = UNSET, vault_id: str | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.DeploymentVaultCreateResponse:
+        """Create a shared vault
+
+        Creates a vault of credentials and model providers that universes can be given, under a
+        deployment-unique handle, with optional UUID, display name and metadata. Idempotent by
+        handle: an existing vault with the handle is returned unchanged with created false. A UUID
+        that belongs to a universe or another vault returns conflict.
+
+        Args:
+            handle: The vault's handle: 1-63 lowercase letters, digits and hyphens, starting and
+                ending with a letter or digit, and not in the form of a UUID. Unique among vaults.
+            metadata: At most 32 string entries; keys up to 64 bytes, values up to 256 bytes. Caller
+                keys cannot start with lightspeed. Nothing in the runtime acts on them.
+            vault_id: UUID for the new vault; omit it to have one allocated. It must not be a
+                universe's id.
+        """
+        params: dict[str, Any] = {}
+        if display_name is not UNSET:
+            params['displayName'] = display_name
+        params['handle'] = handle
+        if metadata is not UNSET:
+            params['metadata'] = metadata
+        if vault_id is not UNSET:
+            params['vaultId'] = vault_id
+        return cast(Api.DeploymentVaultCreateResponse, await self._invoke('deployment/vaults/create', params, headers))
+
+    async def list_vaults(self, *, metadata: dict[str, str] | Unset = UNSET, headers: HeadersInput | None = None) -> Api.DeploymentVaultListResponse:
+        """List shared vaults
+
+        Returns every shared vault ordered by handle, with how many universes have it. The metadata
+        filter requires every supplied key/value pair. A universe's own vault is not listed.
+
+        Args:
+            metadata: Return vaults containing every supplied key/value pair.
+        """
+        params: dict[str, Any] = {}
+        if metadata is not UNSET:
+            params['metadata'] = metadata
+        return cast(Api.DeploymentVaultListResponse, await self._invoke('deployment/vaults/list', params, headers))
+
+    async def read_vault(self, vault: str, *, headers: HeadersInput | None = None) -> Api.DeploymentVaultReadResponse:
+        """Read a shared vault
+
+        Returns one shared vault, addressed by UUID or handle, with how many universes have it. A
+        universe's own vault is not addressed here; the vault methods reach it by the universe's id.
+
+        Args:
+            vault: The shared vault's UUID or handle.
+        """
+        params: dict[str, Any] = {}
+        params['vault'] = vault
+        return cast(Api.DeploymentVaultReadResponse, await self._invoke('deployment/vaults/read', params, headers))
+
+    async def put_vault(self, vault: str, *, display_name: str | None | Unset = UNSET, handle: str | None | Unset = UNSET, metadata: dict[str, Any] | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.DeploymentVaultReadResponse:
+        """Update a shared vault
+
+        Updates the supplied handle, displayName and metadata. Omitted fields keep their values;
+        metadata replaces the complete map. A new handle releases the previous one, so requests
+        using it stop reaching the vault. Claiming another vault's handle returns conflict.
+
+        Args:
+            vault: The shared vault's UUID or current handle.
+            handle: A new handle, in the same format as at creation. The previous one is released.
+            metadata: Replaces the complete map; bounded as at creation.
+        """
+        params: dict[str, Any] = {}
+        if display_name is not UNSET:
+            params['displayName'] = display_name
+        if handle is not UNSET:
+            params['handle'] = handle
+        if metadata is not UNSET:
+            params['metadata'] = metadata
+        params['vault'] = vault
+        return cast(Api.DeploymentVaultReadResponse, await self._invoke('deployment/vaults/put', params, headers))
+
+    async def delete_vault(self, vault: str, *, headers: HeadersInput | None = None) -> Api.DeploymentVaultDeleteResponse:
+        """Delete a shared vault
+
+        Deletes a shared vault with every provider and credential it holds. Refused while any
+        universe has the vault; remove it from their vault lists first.
+
+        Args:
+            vault: The shared vault's UUID or handle.
+        """
+        params: dict[str, Any] = {}
+        params['vault'] = vault
+        return cast(Api.DeploymentVaultDeleteResponse, await self._invoke('deployment/vaults/delete', params, headers))
+
     async def put_environment_provider(self, provider_id: str, *, available_to_all_universes: bool | None | Unset = UNSET, clear_credential: bool | Unset = UNSET, controller_endpoint: str, credential: str | None | Unset = UNSET, data_route_base: str | None | Unset = UNSET, display_name: str | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.DeploymentEnvironmentProviderPutResponse:
         """Put an environment provider
 
@@ -3106,3 +3284,14 @@ class GeneratedClient:
         params['providerId'] = provider_id
         params['universe'] = universe
         return cast(Api.DeploymentProviderBindingDeleteResponse, await self._invoke('deployment/environment-providers/bindings/delete', params, headers))
+
+    async def read_model_catalog(self, *, headers: HeadersInput | None = None) -> Api.DeploymentModelCatalogReadResponse:
+        """Read the model catalog
+
+        Returns the built-in model catalog merged with the deployment's catalog files: the files in
+        the order they apply, default models, provider allow and deny lists, and every entry with
+        the file that set each field. Reads the files only and never contacts a provider, so it
+        shows no listed models or reported facts.
+        """
+        params: dict[str, Any] = {}
+        return cast(Api.DeploymentModelCatalogReadResponse, await self._invoke('deployment/model-catalog/read', params, headers))

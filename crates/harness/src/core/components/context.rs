@@ -130,8 +130,8 @@ pub struct ContextCompactionState {
     pub failure_floor: Option<CompactionFailureFloor>,
 }
 
-/// A manual compaction has a caller waiting on it, and a failed one leaves the
-/// context as it was. So the outcome is kept, not only the fact that it finished.
+/// A failed manual compaction leaves the context as it was, so the outcome is
+/// kept, not only the fact that it finished.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManualCompactionOutcome {
     pub revision: u64,
@@ -184,10 +184,19 @@ pub enum ContextCompactionPhase {
     Pending(ContextCompactionPlan),
 }
 
+/// What the last successful generation ran with. An idle session has no run to ask,
+/// so manual compaction reads its model and facts from here.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextGenerationMetadata {
     pub model: crate::ModelSelection,
+    /// The limit that applied: the one the session declared, else the run's resolved one.
     pub input_limit_tokens: Option<u32>,
+    /// What the generation's model reads, as its run recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_types: Option<BTreeSet<crate::ModelInputType>>,
+    /// The setting defaults its run recorded for the model.
+    #[serde(default, skip_serializing_if = "crate::ModelSettingDefaults::is_empty")]
+    pub model_defaults: crate::ModelSettingDefaults,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -665,7 +674,7 @@ pub fn compaction_input_limit_tokens(state: &CoreAgentState) -> Option<u32> {
         })
         .or(state.context.last_generation_model())
         .unwrap_or(&config.model);
-    run.and_then(|run| run.input_limit_tokens)
+    run.and_then(|run| run.model_facts.input_limit_tokens)
         .or_else(|| {
             (model == &config.model)
                 .then_some(config.context.input_limit_tokens)
@@ -1085,12 +1094,64 @@ pub(crate) fn manual_compaction_requested_proposal(
     compaction_requested_proposal(state, ContextCompactionTrigger::Manual, None)
 }
 
+/// Where the compaction policy that applies came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompactionModeSource {
+    /// The session's own `context.compaction`.
+    Session,
+    /// The default recorded for the run's model: the active run's, or while idle the
+    /// last generation's.
+    Model,
+    /// Neither sets one: standalone compaction with no thresholds of its own.
+    Engine,
+}
+
+/// The compaction policy that applies now, and where it came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EffectiveCompaction {
+    pub policy: CompactionPolicy,
+    pub source: CompactionModeSource,
+}
+
+/// The compaction policy that applies now: the session's own, else the default
+/// recorded for the active run's model (while idle, the last generation's), else
+/// standalone compaction. `None` only before the session has a config. Planning and
+/// the API projection both read it, so what a session shows is what it does.
+pub fn effective_compaction_policy(state: &CoreAgentState) -> Option<EffectiveCompaction> {
+    let config = state.lifecycle.config.as_ref()?;
+    if let Some(policy) = &config.context.compaction {
+        return Some(EffectiveCompaction {
+            policy: policy.clone(),
+            source: CompactionModeSource::Session,
+        });
+    }
+    let model_default = match state.runs.active.as_ref() {
+        Some(run) => run.model_facts.model_defaults.compaction.as_ref(),
+        None => state
+            .context
+            .last_generation
+            .as_ref()
+            .and_then(|generation| generation.model_defaults.compaction.as_ref()),
+    };
+    Some(match model_default {
+        Some(policy) => EffectiveCompaction {
+            policy: policy.clone(),
+            source: CompactionModeSource::Model,
+        },
+        None => EffectiveCompaction {
+            policy: CompactionPolicy::ProviderStandalone {
+                compact_threshold_tokens: None,
+                target_tokens: None,
+            },
+            source: CompactionModeSource::Engine,
+        },
+    })
+}
+
 /// Whether the planner may compact on its own. A manual request needs no policy.
-pub(crate) fn compaction_enabled(config: &crate::SessionConfig) -> bool {
-    !matches!(
-        config.context.compaction,
-        None | Some(CompactionPolicy::Disabled)
-    )
+pub(crate) fn compaction_enabled(state: &CoreAgentState) -> bool {
+    effective_compaction_policy(state)
+        .is_some_and(|effective| effective.policy != CompactionPolicy::Disabled)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1109,11 +1170,7 @@ pub(crate) fn entry_guard(state: &CoreAgentState, run: &crate::ActiveRun) -> Ent
         return EntryGuard::Clear;
     }
     if !run.entry_guard_attempted
-        && state
-            .lifecycle
-            .config
-            .as_ref()
-            .is_some_and(compaction_enabled)
+        && compaction_enabled(state)
         && !standalone_prefix_ids(state).is_empty()
     {
         return EntryGuard::Compact;
@@ -1139,7 +1196,7 @@ fn next_compaction_proposal(state: &CoreAgentState) -> Option<CoreAgentEventProp
             None,
         ));
     }
-    let config = state.lifecycle.config.as_ref()?;
+    state.lifecycle.config.as_ref()?;
     let recovery = state.runs.active.as_ref().map(|run| &run.context_recovery);
     let latest = state
         .runs
@@ -1169,7 +1226,7 @@ fn next_compaction_proposal(state: &CoreAgentState) -> Option<CoreAgentEventProp
                 != Some(turn.turn_id)
     });
     if overflow {
-        if compaction_enabled(config)
+        if compaction_enabled(state)
             && recovery.is_none_or(|recovery| recovery.attempts < MAX_CONTEXT_RECOVERY_ATTEMPTS)
             && !standalone_prefix_ids(state).is_empty()
         {
@@ -1181,16 +1238,14 @@ fn next_compaction_proposal(state: &CoreAgentState) -> Option<CoreAgentEventProp
         }
         return None;
     }
-    high_watermark_compaction_proposal(state, config)
+    high_watermark_compaction_proposal(state)
 }
 
 /// Proactive compaction: enough context that it is worth making room before the
 /// provider has to refuse a request.
-fn high_watermark_compaction_proposal(
-    state: &CoreAgentState,
-    config: &crate::SessionConfig,
-) -> Option<CoreAgentEventProposal> {
-    if !compaction_enabled(config) {
+fn high_watermark_compaction_proposal(state: &CoreAgentState) -> Option<CoreAgentEventProposal> {
+    let policy = effective_compaction_policy(state)?.policy;
+    if policy == CompactionPolicy::Disabled {
         return None;
     }
     // Room is worth paying for only when a run will use it, so a run ending over the
@@ -1222,27 +1277,25 @@ fn high_watermark_compaction_proposal(
             high_watermark_token_estimate(state),
         ));
     }
-    if !matches!(
-        config.context.compaction,
-        Some(CompactionPolicy::ProviderStandalone { .. })
-    ) && !state.context.entries.iter().any(|entry| {
-        entry.content.provider_kind.as_deref() == Some(ANTHROPIC_MESSAGES_COMPACTION_PROVIDER_KIND)
-            && matches!(entry.kind, ContextEntryKind::ProviderOpaque)
-            && is_standalone_prefix(entry)
-    }) {
+    if !matches!(policy, CompactionPolicy::ProviderStandalone { .. })
+        && !state.context.entries.iter().any(|entry| {
+            entry.content.provider_kind.as_deref()
+                == Some(ANTHROPIC_MESSAGES_COMPACTION_PROVIDER_KIND)
+                && matches!(entry.kind, ContextEntryKind::ProviderOpaque)
+                && is_standalone_prefix(entry)
+        })
+    {
         return None;
     }
-    let threshold = match config.context.compaction {
-        Some(
-            CompactionPolicy::ProviderStandalone {
-                compact_threshold_tokens,
-                ..
-            }
-            | CompactionPolicy::ProviderTriggered {
-                compact_threshold_tokens,
-            },
-        ) => compact_threshold_tokens,
-        _ => None,
+    let threshold = match policy {
+        CompactionPolicy::ProviderStandalone {
+            compact_threshold_tokens,
+            ..
+        }
+        | CompactionPolicy::ProviderTriggered {
+            compact_threshold_tokens,
+        } => compact_threshold_tokens,
+        CompactionPolicy::Disabled => None,
     }
     .or_else(|| compaction_input_limit_tokens(state).map(|limit| limit.saturating_mul(4) / 5))?;
     let tokens = high_watermark_token_estimate(state)?;

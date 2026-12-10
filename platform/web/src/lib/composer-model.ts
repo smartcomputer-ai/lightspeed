@@ -1,6 +1,7 @@
-import { reasoningEffortTiers, type MessageRunOptions } from "@lightspeed-ai/platform-shared";
-import type { ModelConfig, ModelOption } from "@/api";
+import type { MessageRunOptions } from "@lightspeed-ai/platform-shared";
+import type { ModelApiKindView, ModelConfig, ModelInputType, ModelOption, ModelSettingDefaultsView } from "@/api";
 import { modelFromConfig } from "@/lib/model-defaults";
+import { modelSummary } from "@/lib/model-summary";
 
 /// What the composer's model pill has chosen for the messages it sends.
 /// Each field is an override of the session configuration; an absent field
@@ -19,8 +20,14 @@ export interface ComposerModelChoice {
   reasoningEffort?: string;
   session: { model: string; reasoningEffort?: string };
   /// Models on the session's provider and API, the session model first.
-  models: Array<{ model: string; displayName: string }>;
+  /// `description` is a short summary of the model's limit and price.
+  models: Array<{ model: string; displayName: string; description?: string }>;
+  /// The chosen model's efforts, else its API kind's vocabulary.
   efforts: readonly string[];
+  /// Input types the chosen model reads; undefined when unknown.
+  inputTypes?: readonly ModelInputType[];
+  /// Values the chosen model's catalog entry gives for unset settings.
+  modelDefaults: ModelSettingDefaultsView;
   /// The overrides to send with a message; undefined when the choice
   /// matches the session configuration.
   options?: MessageRunOptions;
@@ -30,12 +37,25 @@ function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" ? value as Record<string, unknown> : {};
 }
 
+/// The effort values to offer for a model: its own when known, else what its
+/// API kind's adapter can send, else none.
+export function modelEfforts(
+  option: Pick<ModelOption, "capabilities"> | undefined,
+  apiKind: string,
+  apiKinds: readonly ModelApiKindView[] | undefined,
+): readonly string[] {
+  const own = option?.capabilities.reasoningEfforts;
+  if (own?.length) return own;
+  return apiKinds?.find((kind) => kind.apiKind === apiKind)?.reasoningEfforts ?? [];
+}
+
 /// Resolves the pill's state from the session config, discovered models, and
 /// the stored choice. Returns null when the session has no model route.
 export function composerModelChoice(
   config: unknown,
   discovered: readonly ModelOption[] | undefined,
   choice: RunChoice,
+  apiKinds?: readonly ModelApiKindView[],
 ): ComposerModelChoice | null {
   const route = modelFromConfig(config);
   if (!route) return null;
@@ -46,11 +66,16 @@ export function composerModelChoice(
   };
   const sameRoute = (discovered ?? []).filter((option) => option.providerId === route.providerId && option.apiKind === route.apiKind);
   const model = choice.model ?? session.model;
-  const models = new Map<string, string>();
-  models.set(session.model, sameRoute.find((option) => option.model === session.model)?.displayName ?? session.model);
-  for (const option of sameRoute) if (!models.has(option.model)) models.set(option.model, option.displayName || option.model);
-  if (!models.has(model)) models.set(model, model);
-  const discoveredEfforts = sameRoute.find((option) => option.model === model)?.capabilities.reasoningEfforts;
+  const models = new Map<string, { displayName: string; description?: string }>();
+  const entry = (option: ModelOption) => {
+    const description = modelSummary(option);
+    return { displayName: option.displayName || option.model, ...(description ? { description } : {}) };
+  };
+  const sessionOption = sameRoute.find((option) => option.model === session.model);
+  models.set(session.model, sessionOption ? entry(sessionOption) : { displayName: session.model });
+  for (const option of sameRoute) if (!models.has(option.model)) models.set(option.model, entry(option));
+  if (!models.has(model)) models.set(model, { displayName: model });
+  const chosen = sameRoute.find((option) => option.model === model);
   const reasoningEffort = choice.reasoningEffort ?? session.reasoningEffort;
   const options: MessageRunOptions = {
     ...(model !== session.model ? { model: { ...route, model } } : {}),
@@ -59,11 +84,13 @@ export function composerModelChoice(
   return {
     route,
     model,
-    modelLabel: models.get(model) ?? model,
+    modelLabel: models.get(model)?.displayName ?? model,
     ...(reasoningEffort ? { reasoningEffort } : {}),
     session,
-    models: [...models].map(([name, displayName]) => ({ model: name, displayName })),
-    efforts: discoveredEfforts?.length ? discoveredEfforts : reasoningEffortTiers(route.apiKind),
+    models: [...models].map(([name, item]) => ({ model: name, ...item })),
+    efforts: modelEfforts(chosen, route.apiKind, apiKinds),
+    ...(chosen?.inputTypes ? { inputTypes: chosen.inputTypes } : {}),
+    modelDefaults: chosen?.defaults ?? {},
     ...(Object.keys(options).length ? { options } : {}),
   };
 }

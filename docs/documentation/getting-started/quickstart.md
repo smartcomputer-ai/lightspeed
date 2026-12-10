@@ -74,7 +74,7 @@ processes or a shell. Running plain `./dev.sh` also starts a local daemon;
 sessions still need an environment configured before they can use it.
 
 The launcher reads a root `.env` if one exists. A fresh installation can start
-without deployment-wide model credentials because you will add a key through
+without model API keys because you will add a key through
 the web app below.
 
 ## Sign in and create a universe

@@ -24,6 +24,8 @@ impl GatewayAgentApi {
         &self,
         params: ProfileCreateParams,
     ) -> Result<ProfileCreateResponse, AgentApiError> {
+        self.validate_profile_model_effort(&params.profile.document)
+            .await?;
         let created_at_ms = now_ms()?;
         let profile = self
             .store
@@ -61,6 +63,8 @@ impl GatewayAgentApi {
         &self,
         params: ProfilePutParams,
     ) -> Result<ProfilePutResponse, AgentApiError> {
+        self.validate_profile_model_effort(&params.profile.document)
+            .await?;
         let profile = self
             .store
             .put_agent_profile(params.profile, params.expected_revision, now_ms()?)
@@ -101,10 +105,16 @@ impl GatewayAgentApi {
                 "expected config revision {expected}, got {revision}"
             )));
         }
-        let profile = Self::profile_intent(
-            &resolved,
-            Some(model_defaults::current_session_model(&loaded.state)?),
-        )?;
+        let current_model = model_defaults::current_session_model(&loaded.state)?;
+        let profile = Self::profile_intent(&resolved, Some(current_model.clone()))?;
+        if let Some(config) = &profile.config {
+            let effort = config.generation.reasoning_effort.as_deref();
+            if config.model == current_model {
+                self.validate_model_effort(&config.model, effort).await?;
+            } else {
+                self.admit_model(&config.model, effort).await?;
+            }
+        }
         let applied = self
             .prepare_session_operation(
                 &session_id,

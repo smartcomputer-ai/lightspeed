@@ -41,9 +41,8 @@ pub use params::{
     ThinkingPrefixMismatch,
 };
 pub use provider_keys::{
-    ModelProviderResolver, NoStoredModelProviders, NoStoredProviderKeys, ProviderAuthScheme,
-    ProviderKeyError, ResolvedEndpoint, ResolvedModelProvider, ResolvedProviderAuth,
-    StaticModelProviders, StaticProviderKeys, resolve_provider_route,
+    ModelProviderResolver, ProviderAuthScheme, ProviderKeyError, ResolvedEndpoint,
+    ResolvedModelProvider, ResolvedProviderAuth, StaticModelProviders, resolve_provider_route,
 };
 pub use result::{LlmDebugDumps, LlmGenerationExecution, failed_generation_result};
 pub use secrets::{

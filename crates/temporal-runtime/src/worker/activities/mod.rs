@@ -45,6 +45,7 @@ mod context_refresh;
 mod environment_jobs;
 mod external_session;
 mod llm;
+mod model_facts;
 mod transcriptions;
 pub use context_refresh::subagent_catalog_snapshot;
 pub(crate) use external_session::import::seal_open_items;
@@ -59,6 +60,7 @@ pub use audio::{
     AudioTranscriber, AudioTranscription, AudioTranscriptionError, AudioTranscriptionRequest,
     FfmpegAudioTranscoder, default_audio_transcoder_from_env,
 };
+pub(crate) use state::default_vaults;
 pub use state::{
     ActivityState, AudioActivityDeps, LlmActivityDeps, RuntimeProjectionActivityDeps,
     StorageActivityDeps, ToolActivityDeps,
@@ -486,6 +488,7 @@ mod tests {
                 output_limit: None,
                 compaction: None,
                 params: None,
+                input_types: None,
             },
         }
     }
@@ -751,13 +754,25 @@ impl WorkerActivities {
         {
             return preparation_activity_result(Err(error));
         }
+        let config = request.source.config.clone();
         let mut prepared = service.prepare_toolset(&session_id, request.source).await;
         if let (Ok(prepared), Some(model), Some(discovery)) = (
             prepared.as_mut(),
-            request.input_capacity_model.as_ref(),
+            request.run_model.as_ref(),
             state.model_discovery.as_ref(),
         ) {
-            prepared.input_limit_tokens = discovery.input_limit(model).await;
+            // The authoritative check of the run's model: fresh provider
+            // facts join the static ones. A refusal fails the run's
+            // admission, so no run is created.
+            match discovery
+                .model_facts(model, crate::gateway::service::FactsLookup::Fetch)
+                .await
+            {
+                Ok(resolved) => {
+                    prepared.model_facts = model_facts::run_model_facts(&resolved, model, &config);
+                }
+                Err(error) => return preparation_activity_result(Err(error)),
+            }
         }
         preparation_activity_result(prepared)
     }

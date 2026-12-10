@@ -2,10 +2,8 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use async_trait::async_trait;
 use credentials::{
-    CredentialGrantRecord, CredentialGrantStore, CredentialProviderKind, CredentialProviderStatus,
-    CredentialProviderStore, CredentialTokenBroker, DEFAULT_GITHUB_API_BASE_URL, GitHubAppRuntime,
-    GrantRefreshLock, HttpGitHubApiClient, HttpOAuthTokenClient, OAuthClientStore,
-    OAuthRefreshRuntime, RegistryTokenBroker, SecretStore, TokenAudience,
+    CredentialProviderKind, CredentialProviderStatus, CredentialRecord,
+    DEFAULT_GITHUB_API_BASE_URL, TokenAudience,
 };
 use environment_protocol::{
     bytes::SecretString,
@@ -19,10 +17,13 @@ use environment_protocol::{
 };
 use environments::{
     EnvironmentCredentialSource, EnvironmentCredentialSourceRefusal, EnvironmentCredentialStore,
-    EnvironmentId, ListEnvironmentCredentials, require_bindable_grant, require_bindable_provider,
+    EnvironmentId, ListEnvironmentCredentials, require_bindable_credential,
+    require_bindable_provider,
 };
 use store_pg::PgStore;
 use thiserror::Error;
+
+use crate::credential_vaults::VaultDirectory;
 use tools::environment::{
     EnvironmentToolContext,
     jobs::{JobError, JobExecResult, JobExecutor},
@@ -32,39 +33,28 @@ use tools::environment::{
     },
 };
 
+/// Resolves an environment's credential bindings to the values its
+/// commands receive. Bindings belong to the universe; each names the vault
+/// of its credential or provider, which serves it.
 #[derive(Clone)]
 pub(crate) struct EnvironmentCredentialResolver {
     credentials: Arc<dyn EnvironmentCredentialStore>,
-    grants: Arc<dyn CredentialGrantStore>,
-    providers: Arc<dyn CredentialProviderStore>,
-    secrets: Arc<dyn SecretStore>,
-    broker: Option<Arc<dyn CredentialTokenBroker>>,
+    vaults: Arc<dyn VaultDirectory>,
 }
 
 impl EnvironmentCredentialResolver {
     pub(crate) fn new(
         credentials: Arc<dyn EnvironmentCredentialStore>,
-        grants: Arc<dyn CredentialGrantStore>,
-        providers: Arc<dyn CredentialProviderStore>,
-        secrets: Arc<dyn SecretStore>,
-        broker: Option<Arc<dyn CredentialTokenBroker>>,
+        vaults: Arc<dyn VaultDirectory>,
     ) -> Self {
         Self {
             credentials,
-            grants,
-            providers,
-            secrets,
-            broker,
+            vaults,
         }
     }
 
-    pub(crate) fn from_pg_store(store: Arc<PgStore>) -> Self {
-        let credentials: Arc<dyn EnvironmentCredentialStore> = store.clone();
-        let grants: Arc<dyn CredentialGrantStore> = store.clone();
-        let providers: Arc<dyn CredentialProviderStore> = store.clone();
-        let secrets: Arc<dyn SecretStore> = store.clone();
-        let broker = registry_token_broker(store);
-        Self::new(credentials, grants, providers, secrets, broker)
+    pub(crate) fn from_pg_store(store: Arc<PgStore>, vaults: Arc<dyn VaultDirectory>) -> Self {
+        Self::new(store, vaults)
     }
 
     pub(crate) async fn resolve_secret_env(
@@ -107,7 +97,7 @@ impl EnvironmentCredentialResolver {
 
     /// Resolves one binding to the plain value its command receives. The
     /// rules for what may be bound are checked again here, against the
-    /// grant or provider as it is stored now: a binding is refused when it
+    /// credential or provider as it is stored now: a binding is refused when it
     /// was made before a rule existed, and no change to a record after the
     /// binding can route a credential the rules keep in the runtime.
     async fn resolve_source(
@@ -116,73 +106,61 @@ impl EnvironmentCredentialResolver {
         source: &EnvironmentCredentialSource,
         environment_id: &EnvironmentId,
     ) -> Result<SecretString, EnvironmentCredentialResolutionError> {
+        let source_error = |message: String| EnvironmentCredentialResolutionError::Source {
+            env_name: env_name.to_owned(),
+            message,
+        };
+        let refused = |refusal| EnvironmentCredentialResolutionError::Refused {
+            env_name: env_name.to_owned(),
+            refusal,
+        };
+        let vault = self.vaults.vault(source.vault_id());
         match source {
-            EnvironmentCredentialSource::CredentialGrant { grant_id } => {
-                let grant = self.grants.read_grant(grant_id).await.map_err(|error| {
-                    EnvironmentCredentialResolutionError::Source {
-                        env_name: env_name.to_owned(),
-                        message: error.to_string(),
-                    }
-                })?;
-                require_bindable_grant(&grant.grant_id, grant.exposure).map_err(|refusal| {
-                    EnvironmentCredentialResolutionError::Refused {
-                        env_name: env_name.to_owned(),
-                        refusal,
-                    }
-                })?;
-                let audience = token_audience_for_grant(&grant, environment_id);
-                let Some(broker) = &self.broker else {
-                    return Err(EnvironmentCredentialResolutionError::Source {
-                        env_name: env_name.to_owned(),
-                        message: "auth token broker is not configured".to_owned(),
-                    });
-                };
-                let value = broker
-                    .bearer_token(grant_id, &audience)
+            EnvironmentCredentialSource::Credential { credential_id, .. } => {
+                let credential = vault
+                    .credentials()
+                    .read_credential(credential_id)
                     .await
-                    .map_err(|error| EnvironmentCredentialResolutionError::Source {
-                        env_name: env_name.to_owned(),
-                        message: error.to_string(),
-                    })?;
+                    .map_err(|error| source_error(error.to_string()))?;
+                require_bindable_credential(&credential.credential_id, credential.exposure)
+                    .map_err(refused)?;
+                let audience = token_audience_for_credential(&credential, environment_id);
+                let value = vault
+                    .broker()
+                    .bearer_token(credential_id, &audience)
+                    .await
+                    .map_err(|error| source_error(error.to_string()))?;
                 Ok(SecretString::new(value.expose()))
             }
-            EnvironmentCredentialSource::CredentialProviderCredential { provider_id } => {
-                let provider = self
-                    .providers
+            EnvironmentCredentialSource::ProviderKey { provider_id, .. } => {
+                let provider = vault
+                    .providers()
                     .read_credential_provider(provider_id)
                     .await
-                    .map_err(|error| EnvironmentCredentialResolutionError::Source {
-                        env_name: env_name.to_owned(),
-                        message: error.to_string(),
-                    })?;
+                    .map_err(|error| source_error(error.to_string()))?;
                 if provider.status != CredentialProviderStatus::Active {
-                    return Err(EnvironmentCredentialResolutionError::Source {
-                        env_name: env_name.to_owned(),
-                        message: format!("credential provider is not active: {provider_id}"),
-                    });
+                    return Err(source_error(format!(
+                        "credential provider is not active: {provider_id}"
+                    )));
                 }
-                require_bindable_provider(&provider.provider_id, provider.provider_kind).map_err(
-                    |refusal| EnvironmentCredentialResolutionError::Refused {
-                        env_name: env_name.to_owned(),
-                        refusal,
-                    },
-                )?;
+                require_bindable_provider(
+                    &provider.provider_id,
+                    provider.provider_kind,
+                    provider.bindable,
+                )
+                .map_err(refused)?;
                 // Only a model API key binds, and it may be declared before
                 // its key is set.
                 let Some(secret_id) = provider.credential_secret else {
-                    return Err(EnvironmentCredentialResolutionError::Source {
-                        env_name: env_name.to_owned(),
-                        message: credentials::model_api_key_not_set_message(provider_id.as_str()),
-                    });
+                    return Err(source_error(credentials::model_api_key_not_set_message(
+                        provider_id.as_str(),
+                    )));
                 };
-                let (_, value) = self
-                    .secrets
+                let (_, value) = vault
+                    .secrets()
                     .read_secret(&secret_id)
                     .await
-                    .map_err(|error| EnvironmentCredentialResolutionError::Source {
-                        env_name: env_name.to_owned(),
-                        message: error.to_string(),
-                    })?;
+                    .map_err(|error| source_error(error.to_string()))?;
                 Ok(SecretString::new(value.expose()))
             }
         }
@@ -294,53 +272,25 @@ impl JobExecutor for CredentialInjectingJobExecutor {
     }
 }
 
-fn registry_token_broker(store: Arc<PgStore>) -> Option<Arc<dyn CredentialTokenBroker>> {
-    let grants: Arc<dyn CredentialGrantStore> = store.clone();
-    let secrets: Arc<dyn SecretStore> = store.clone();
-    let clients: Arc<dyn OAuthClientStore> = store.clone();
-    let providers: Arc<dyn CredentialProviderStore> = store.clone();
-    let locks: Arc<dyn GrantRefreshLock> = store;
-    // An MCP OAuth grant leased here is refreshed under the same
-    // private-network list as one used by a session, so a grant that works in
-    // a run does not fail only when an environment asks for it.
-    let oauth_http = crate::worker::mcp::McpPrivateNetworkPolicy::from_env()
-        .ok()?
-        .oauth_http_client();
-    let token_client = HttpOAuthTokenClient::new_with_mcp_http(Arc::new(oauth_http)).ok()?;
-    let github_api = HttpGitHubApiClient::new().ok()?;
-    let broker = RegistryTokenBroker::new(grants.clone(), secrets.clone(), locks)
-        .with_oauth_refresh(OAuthRefreshRuntime::new(clients, Arc::new(token_client)))
-        .with_token_source(
-            CredentialProviderKind::GitHubApp,
-            Arc::new(GitHubAppRuntime::new(
-                providers,
-                Arc::new(github_api),
-                grants,
-                secrets,
-            )),
-        );
-    Some(Arc::new(broker))
-}
-
-fn token_audience_for_grant(
-    grant: &CredentialGrantRecord,
+fn token_audience_for_credential(
+    credential: &CredentialRecord,
     environment_id: &EnvironmentId,
 ) -> TokenAudience {
-    match grant.provider_kind {
+    match credential.provider_kind {
         CredentialProviderKind::GitHubApp => TokenAudience::GitHubApi(
-            grant
+            credential
                 .audience
                 .clone()
                 .unwrap_or_else(|| DEFAULT_GITHUB_API_BASE_URL.to_owned()),
         ),
         CredentialProviderKind::ModelOAuth => TokenAudience::ModelProvider(
-            grant
+            credential
                 .audience
                 .clone()
-                .unwrap_or_else(|| format!("model:{}", grant.provider_id)),
+                .unwrap_or_else(|| format!("model:{}", credential.provider_id)),
         ),
         _ => TokenAudience::McpResource(
-            grant
+            credential
                 .audience
                 .clone()
                 .unwrap_or_else(|| format!("environment:{}", environment_id.as_str())),
@@ -352,18 +302,23 @@ fn token_audience_for_grant(
 mod tests {
     use async_trait::async_trait;
     use credentials::{
-        CreateCredentialGrantRecord, CreateCredentialProviderRecord, CredentialGrantExposure,
-        CredentialGrantId, CredentialProviderConfig, CredentialProviderId,
-        InMemoryCredentialGrantStore, InMemoryCredentialProviderStore, InMemorySecretStore,
-        ModelApiKeyConfig, PutSecretRecord, SECRET_KIND_STATIC_TOKEN, SecretId, SecretStore,
-        SecretValue,
+        CreateCredentialProviderRecord, CreateCredentialRecord, CredentialExposure, CredentialId,
+        CredentialProviderConfig, CredentialProviderId, CredentialProviderStore, CredentialStore,
+        CredentialTokenBroker, ModelApiKeyConfig, PutSecretRecord, SECRET_KIND_STATIC_TOKEN,
+        SecretId, SecretStore, SecretValue,
     };
     use environments::{
         EnvironmentCredentialRecord, EnvironmentRegistryError, ListEnvironmentCredentials,
         PutEnvironmentCredential,
     };
+    use uuid::Uuid;
 
     use super::*;
+    use crate::credential_vaults::testing::{MemoryVault, MemoryVaults};
+
+    /// The universe whose own vault the bindings use unless they name another.
+    const UNIVERSE: Uuid = Uuid::from_u128(1);
+    const SHARED: Uuid = Uuid::from_u128(10);
 
     struct FixedCredentialStore {
         credentials: Vec<EnvironmentCredentialRecord>,
@@ -401,36 +356,51 @@ mod tests {
 
     const MODEL_PROVIDER: &str = "model:openai";
 
-    /// Stores holding one active model API key provider whose key is
-    /// `environment-token`.
-    async fn model_api_key_stores() -> (
-        Arc<InMemoryCredentialProviderStore>,
-        Arc<InMemorySecretStore>,
-    ) {
+    /// Declare the model API key provider in `vault`, holding `key` when
+    /// one is given.
+    async fn declare_model_api_key(vault: &MemoryVault, key: Option<&str>, bindable: Option<bool>) {
         let secret_id = SecretId::new("secret_1");
-        let secrets = Arc::new(InMemorySecretStore::new());
-        secrets
-            .put_secret(PutSecretRecord {
-                secret_id: secret_id.clone(),
-                secret_kind: SECRET_KIND_STATIC_TOKEN.to_owned(),
-                value: SecretValue::new("environment-token"),
-                created_at_ms: 1,
-            })
-            .await
-            .expect("store secret");
-        let providers = Arc::new(InMemoryCredentialProviderStore::new());
-        providers
+        if let Some(key) = key {
+            vault
+                .secrets
+                .put_secret(PutSecretRecord {
+                    secret_id: secret_id.clone(),
+                    secret_kind: SECRET_KIND_STATIC_TOKEN.to_owned(),
+                    value: SecretValue::new(key),
+                    created_at_ms: 1,
+                })
+                .await
+                .expect("store secret");
+        }
+        vault
+            .providers
             .create_credential_provider(CreateCredentialProviderRecord {
                 provider_id: CredentialProviderId::new(MODEL_PROVIDER),
                 display_name: None,
                 config: CredentialProviderConfig::ModelApiKey(ModelApiKeyConfig::default()),
-                credential_secret: Some(secret_id),
+                credential_secret: key.map(|_| secret_id),
                 status: CredentialProviderStatus::Active,
+                bindable,
                 created_at_ms: 1,
             })
             .await
             .expect("create model provider");
-        (providers, secrets)
+    }
+
+    /// Vaults where the universe's own vault holds one active model API key
+    /// provider whose key is `environment-token`.
+    async fn model_api_key_vaults() -> Arc<MemoryVaults> {
+        let vaults = Arc::new(MemoryVaults::new());
+        vaults.attach(UNIVERSE, &[]);
+        declare_model_api_key(&vaults.memory(UNIVERSE), Some("environment-token"), None).await;
+        vaults
+    }
+
+    fn resolver(
+        vaults: Arc<MemoryVaults>,
+        credentials: Vec<EnvironmentCredentialRecord>,
+    ) -> EnvironmentCredentialResolver {
+        EnvironmentCredentialResolver::new(Arc::new(FixedCredentialStore { credentials }), vaults)
     }
 
     fn binding(
@@ -451,18 +421,35 @@ mod tests {
         binding(
             environment_id,
             "OPENAI_API_KEY",
-            EnvironmentCredentialSource::CredentialProviderCredential {
+            EnvironmentCredentialSource::ProviderKey {
                 provider_id: CredentialProviderId::new(MODEL_PROVIDER),
+                vault_id: UNIVERSE,
             },
         )
     }
 
-    fn static_token_grant(
-        grant_id: &str,
-        exposure: CredentialGrantExposure,
-    ) -> CreateCredentialGrantRecord {
-        CreateCredentialGrantRecord {
-            grant_id: CredentialGrantId::new(grant_id),
+    fn credential_binding(
+        environment_id: &EnvironmentId,
+        env_name: &str,
+        credential_id: &str,
+        vault_id: Uuid,
+    ) -> EnvironmentCredentialRecord {
+        binding(
+            environment_id,
+            env_name,
+            EnvironmentCredentialSource::Credential {
+                credential_id: CredentialId::new(credential_id),
+                vault_id,
+            },
+        )
+    }
+
+    fn static_token_credential(
+        credential_id: &str,
+        exposure: CredentialExposure,
+    ) -> CreateCredentialRecord {
+        CreateCredentialRecord {
+            credential_id: CredentialId::new(credential_id),
             provider_id: "static".to_owned(),
             provider_kind: CredentialProviderKind::StaticToken,
             exposure,
@@ -471,47 +458,53 @@ mod tests {
             subject_hint: None,
             scopes: Vec::new(),
             audience: None,
-            access_token_secret: Some(SecretId::new(format!("{grant_id}_access"))),
+            access_token_secret: Some(SecretId::new(format!("{credential_id}_access"))),
             refresh_token_secret: None,
             oauth_client: None,
             expires_at_ms: None,
-            status: credentials::CredentialGrantStatus::Active,
+            status: credentials::CredentialStatus::Active,
             metadata: serde_json::Value::Object(Default::default()),
             created_at_ms: 1,
         }
     }
 
     /// A broker that returns one fixed token and counts how often it is asked.
-    #[derive(Default)]
     struct CountingBroker {
+        token: &'static str,
         calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountingBroker {
+        fn new(token: &'static str) -> Arc<Self> {
+            Arc::new(Self {
+                token,
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
     }
 
     #[async_trait]
     impl CredentialTokenBroker for CountingBroker {
         async fn bearer_token(
             &self,
-            _grant_id: &CredentialGrantId,
+            _credential_id: &CredentialId,
             _audience: &TokenAudience,
         ) -> Result<SecretValue, credentials::CredentialBrokerError> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(SecretValue::new("grant-token"))
+            Ok(SecretValue::new(self.token))
         }
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn resolves_credentials_from_environment_without_session_scope() {
         let environment_id = EnvironmentId::new("environment_1");
-        let (providers, secrets) = model_api_key_stores().await;
-        let credentials = Arc::new(FixedCredentialStore {
-            credentials: vec![model_api_key_binding(&environment_id)],
-        });
-        let resolver = EnvironmentCredentialResolver::new(
-            credentials,
-            Arc::new(InMemoryCredentialGrantStore::new()),
-            providers,
-            secrets,
-            None,
+        let resolver = resolver(
+            model_api_key_vaults().await,
+            vec![model_api_key_binding(&environment_id)],
         );
 
         let resolved = resolver
@@ -523,66 +516,130 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn resolves_a_retrievable_grant_through_the_broker() {
+    async fn resolves_a_retrievable_credential_through_the_broker() {
         let environment_id = EnvironmentId::new("environment_1");
-        let grants = Arc::new(InMemoryCredentialGrantStore::new());
-        grants
-            .create_grant(static_token_grant(
-                "authgrant_repo",
-                CredentialGrantExposure::Retrievable,
+        let vaults = Arc::new(MemoryVaults::new());
+        let broker = CountingBroker::new("credential-token");
+        let own = vaults.memory_with_broker(UNIVERSE, broker.clone());
+        own.credentials
+            .create_credential(static_token_credential(
+                "cred_repo",
+                CredentialExposure::Retrievable,
             ))
             .await
-            .expect("create grant");
-        let broker = Arc::new(CountingBroker::default());
-        let resolver = EnvironmentCredentialResolver::new(
-            Arc::new(FixedCredentialStore {
-                credentials: vec![binding(
-                    &environment_id,
-                    "GH_TOKEN",
-                    EnvironmentCredentialSource::CredentialGrant {
-                        grant_id: CredentialGrantId::new("authgrant_repo"),
-                    },
-                )],
-            }),
-            grants,
-            Arc::new(InMemoryCredentialProviderStore::new()),
-            Arc::new(InMemorySecretStore::new()),
-            Some(broker.clone()),
+            .expect("create credential");
+        let resolver = resolver(
+            vaults,
+            vec![credential_binding(
+                &environment_id,
+                "GH_TOKEN",
+                "cred_repo",
+                UNIVERSE,
+            )],
         );
 
         let resolved = resolver
             .resolve_secret_env(&environment_id, &BTreeMap::new())
             .await
-            .expect("resolve retrievable grant");
+            .expect("resolve retrievable credential");
 
-        assert_eq!(resolved["GH_TOKEN"].expose(), "grant-token");
-        assert_eq!(broker.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(resolved["GH_TOKEN"].expose(), "credential-token");
+        assert_eq!(broker.calls(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_credential_resolves_through_the_vault_its_binding_names() {
+        let environment_id = EnvironmentId::new("environment_1");
+        let vaults = Arc::new(MemoryVaults::new());
+        let own_broker = CountingBroker::new("own-token");
+        let shared_broker = CountingBroker::new("shared-token");
+        for (vault_id, broker) in [(UNIVERSE, &own_broker), (SHARED, &shared_broker)] {
+            vaults
+                .memory_with_broker(vault_id, broker.clone())
+                .credentials
+                .create_credential(static_token_credential(
+                    "cred_repo",
+                    CredentialExposure::Retrievable,
+                ))
+                .await
+                .expect("create credential");
+        }
+        vaults.attach(UNIVERSE, &[SHARED]);
+        // Two bindings of the same credential id in different vaults: neither
+        // is mistaken for the other's already-resolved value.
+        let resolver = resolver(
+            vaults,
+            vec![
+                credential_binding(&environment_id, "OWN_TOKEN", "cred_repo", UNIVERSE),
+                credential_binding(&environment_id, "SHARED_TOKEN", "cred_repo", SHARED),
+                credential_binding(&environment_id, "AGAIN_TOKEN", "cred_repo", SHARED),
+            ],
+        );
+
+        let resolved = resolver
+            .resolve_secret_env(&environment_id, &BTreeMap::new())
+            .await
+            .expect("resolve both vaults");
+
+        assert_eq!(resolved["OWN_TOKEN"].expose(), "own-token");
+        assert_eq!(resolved["SHARED_TOKEN"].expose(), "shared-token");
+        assert_eq!(resolved["AGAIN_TOKEN"].expose(), "shared-token");
+        assert_eq!((own_broker.calls(), shared_broker.calls()), (1, 1));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_provider_that_is_not_bindable_is_refused_without_reading_its_key() {
+        let environment_id = EnvironmentId::new("environment_1");
+        let vaults = Arc::new(MemoryVaults::new());
+        // The key is absent: a refusal after the read would surface as a
+        // missing secret instead.
+        let shared = vaults.shared(SHARED, "team");
+        shared
+            .providers
+            .create_credential_provider(CreateCredentialProviderRecord {
+                provider_id: CredentialProviderId::new(MODEL_PROVIDER),
+                display_name: None,
+                config: CredentialProviderConfig::ModelApiKey(ModelApiKeyConfig::default()),
+                credential_secret: Some(SecretId::new("absent")),
+                status: CredentialProviderStatus::Active,
+                bindable: Some(false),
+                created_at_ms: 1,
+            })
+            .await
+            .expect("create model provider");
+        vaults.attach(UNIVERSE, &[SHARED]);
+        let resolver = resolver(
+            vaults,
+            vec![binding(
+                &environment_id,
+                "OPENAI_API_KEY",
+                EnvironmentCredentialSource::ProviderKey {
+                    provider_id: CredentialProviderId::new(MODEL_PROVIDER),
+                    vault_id: SHARED,
+                },
+            )],
+        );
+
+        let error = resolver
+            .resolve_secret_env(&environment_id, &BTreeMap::new())
+            .await
+            .expect_err("a provider kept from machines never reaches one");
+
+        assert!(matches!(
+            error,
+            EnvironmentCredentialResolutionError::Refused {
+                ref env_name,
+                refusal: EnvironmentCredentialSourceRefusal::ProviderNotBindable { ref provider_id },
+            } if env_name == "OPENAI_API_KEY" && provider_id.as_str() == MODEL_PROVIDER
+        ));
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn a_bound_model_provider_without_its_key_says_so_when_a_command_runs() {
         let environment_id = EnvironmentId::new("environment_1");
-        let providers = Arc::new(InMemoryCredentialProviderStore::new());
-        providers
-            .create_credential_provider(CreateCredentialProviderRecord {
-                provider_id: CredentialProviderId::new(MODEL_PROVIDER),
-                display_name: None,
-                config: CredentialProviderConfig::ModelApiKey(ModelApiKeyConfig::default()),
-                credential_secret: None,
-                status: CredentialProviderStatus::Active,
-                created_at_ms: 1,
-            })
-            .await
-            .expect("create model provider");
-        let resolver = EnvironmentCredentialResolver::new(
-            Arc::new(FixedCredentialStore {
-                credentials: vec![model_api_key_binding(&environment_id)],
-            }),
-            Arc::new(InMemoryCredentialGrantStore::new()),
-            providers,
-            Arc::new(InMemorySecretStore::new()),
-            None,
-        );
+        let vaults = Arc::new(MemoryVaults::new());
+        declare_model_api_key(&vaults.memory(UNIVERSE), None, None).await;
+        let resolver = resolver(vaults, vec![model_api_key_binding(&environment_id)]);
 
         let error = resolver
             .resolve_secret_env(&environment_id, &BTreeMap::new())
@@ -602,30 +659,24 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_bound_credential_without_a_value_says_so_when_a_command_runs() {
         let environment_id = EnvironmentId::new("environment_1");
-        let grants = Arc::new(InMemoryCredentialGrantStore::new());
-        let mut grant = static_token_grant("tracker-token", CredentialGrantExposure::Retrievable);
-        grant.access_token_secret = None;
-        grants.create_grant(grant).await.expect("create grant");
-        let secrets = Arc::new(InMemorySecretStore::new());
-        let broker = Arc::new(credentials::RegistryTokenBroker::new(
-            grants.clone(),
-            secrets.clone(),
-            Arc::new(credentials::InMemoryGrantLocks::new()),
-        ));
-        let resolver = EnvironmentCredentialResolver::new(
-            Arc::new(FixedCredentialStore {
-                credentials: vec![binding(
-                    &environment_id,
-                    "TRACKER_TOKEN",
-                    EnvironmentCredentialSource::CredentialGrant {
-                        grant_id: CredentialGrantId::new("tracker-token"),
-                    },
-                )],
-            }),
-            grants,
-            Arc::new(InMemoryCredentialProviderStore::new()),
-            secrets,
-            Some(broker),
+        let vaults = Arc::new(MemoryVaults::new());
+        let mut credential =
+            static_token_credential("tracker-token", CredentialExposure::Retrievable);
+        credential.access_token_secret = None;
+        vaults
+            .memory(UNIVERSE)
+            .credentials
+            .create_credential(credential)
+            .await
+            .expect("create credential");
+        let resolver = resolver(
+            vaults,
+            vec![credential_binding(
+                &environment_id,
+                "TRACKER_TOKEN",
+                "tracker-token",
+                UNIVERSE,
+            )],
         );
 
         let error = resolver
@@ -644,53 +695,51 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn a_bound_brokered_grant_is_refused_before_the_broker_is_asked() {
+    async fn a_bound_brokered_credential_is_refused_before_the_broker_is_asked() {
         let environment_id = EnvironmentId::new("environment_1");
-        let grants = Arc::new(InMemoryCredentialGrantStore::new());
-        grants
-            .create_grant(static_token_grant(
-                "authgrant_repo",
-                CredentialGrantExposure::Brokered,
+        let vaults = Arc::new(MemoryVaults::new());
+        let broker = CountingBroker::new("credential-token");
+        vaults
+            .memory_with_broker(UNIVERSE, broker.clone())
+            .credentials
+            .create_credential(static_token_credential(
+                "cred_repo",
+                CredentialExposure::Brokered,
             ))
             .await
-            .expect("create grant");
-        let broker = Arc::new(CountingBroker::default());
-        let resolver = EnvironmentCredentialResolver::new(
-            Arc::new(FixedCredentialStore {
-                credentials: vec![binding(
-                    &environment_id,
-                    "GH_TOKEN",
-                    EnvironmentCredentialSource::CredentialGrant {
-                        grant_id: CredentialGrantId::new("authgrant_repo"),
-                    },
-                )],
-            }),
-            grants,
-            Arc::new(InMemoryCredentialProviderStore::new()),
-            Arc::new(InMemorySecretStore::new()),
-            Some(broker.clone()),
+            .expect("create credential");
+        let resolver = resolver(
+            vaults,
+            vec![credential_binding(
+                &environment_id,
+                "GH_TOKEN",
+                "cred_repo",
+                UNIVERSE,
+            )],
         );
 
         let error = resolver
             .resolve_secret_env(&environment_id, &BTreeMap::new())
             .await
-            .expect_err("a brokered grant never reaches a machine");
+            .expect_err("a brokered credential never reaches a machine");
 
         assert!(matches!(
             error,
             EnvironmentCredentialResolutionError::Refused {
                 ref env_name,
-                refusal: EnvironmentCredentialSourceRefusal::BrokeredGrant { ref grant_id },
-            } if env_name == "GH_TOKEN" && grant_id.as_str() == "authgrant_repo"
+                refusal: EnvironmentCredentialSourceRefusal::BrokeredCredential { ref credential_id },
+            } if env_name == "GH_TOKEN" && credential_id.as_str() == "cred_repo"
         ));
-        assert_eq!(broker.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(broker.calls(), 0);
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn a_bound_github_app_provider_is_refused_without_reading_its_key() {
         let environment_id = EnvironmentId::new("environment_1");
-        let providers = Arc::new(InMemoryCredentialProviderStore::new());
-        providers
+        let vaults = Arc::new(MemoryVaults::new());
+        vaults
+            .memory(UNIVERSE)
+            .providers
             .create_credential_provider(CreateCredentialProviderRecord {
                 provider_id: CredentialProviderId::new("github"),
                 display_name: None,
@@ -703,24 +752,21 @@ mod tests {
                 // missing secret instead.
                 credential_secret: Some(SecretId::new("authsec_github_key")),
                 status: CredentialProviderStatus::Active,
+                bindable: None,
                 created_at_ms: 1,
             })
             .await
             .expect("create github app provider");
-        let resolver = EnvironmentCredentialResolver::new(
-            Arc::new(FixedCredentialStore {
-                credentials: vec![binding(
-                    &environment_id,
-                    "GITHUB_APP_KEY",
-                    EnvironmentCredentialSource::CredentialProviderCredential {
-                        provider_id: CredentialProviderId::new("github"),
-                    },
-                )],
-            }),
-            Arc::new(InMemoryCredentialGrantStore::new()),
-            providers,
-            Arc::new(InMemorySecretStore::new()),
-            None,
+        let resolver = resolver(
+            vaults,
+            vec![binding(
+                &environment_id,
+                "GITHUB_APP_KEY",
+                EnvironmentCredentialSource::ProviderKey {
+                    provider_id: CredentialProviderId::new("github"),
+                    vault_id: UNIVERSE,
+                },
+            )],
         );
 
         let error = resolver
@@ -776,15 +822,9 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn job_wrapper_injects_credentials_into_each_command_and_keeps_limits() {
         let environment_id = EnvironmentId::new("environment_1");
-        let (providers, secrets) = model_api_key_stores().await;
-        let resolver = EnvironmentCredentialResolver::new(
-            Arc::new(FixedCredentialStore {
-                credentials: vec![model_api_key_binding(&environment_id)],
-            }),
-            Arc::new(InMemoryCredentialGrantStore::new()),
-            providers,
-            secrets,
-            None,
+        let resolver = resolver(
+            model_api_key_vaults().await,
+            vec![model_api_key_binding(&environment_id)],
         );
         let inner = Arc::new(RecordingJobExecutor::default());
         let wrapper = CredentialInjectingJobExecutor {
@@ -830,12 +870,12 @@ mod tests {
     }
 
     #[test]
-    fn default_grant_audience_is_environment_scoped() {
-        let grant = CredentialGrantRecord {
-            grant_id: credentials::CredentialGrantId::new("grant_1"),
+    fn default_credential_audience_is_environment_scoped() {
+        let credential = CredentialRecord {
+            credential_id: credentials::CredentialId::new("cred_1"),
             provider_id: "static".to_owned(),
             provider_kind: CredentialProviderKind::StaticToken,
-            exposure: credentials::CredentialGrantExposure::Retrievable,
+            exposure: credentials::CredentialExposure::Retrievable,
             created_by: api::Attribution::Local,
             display_name: None,
             subject_hint: None,
@@ -845,7 +885,7 @@ mod tests {
             refresh_token_secret: None,
             oauth_client: None,
             expires_at_ms: None,
-            status: credentials::CredentialGrantStatus::Active,
+            status: credentials::CredentialStatus::Active,
             metadata: serde_json::Value::Object(Default::default()),
             last_leased_at_ms: None,
             lease_count: 0,
@@ -854,7 +894,7 @@ mod tests {
         };
 
         assert_eq!(
-            token_audience_for_grant(&grant, &EnvironmentId::new("environment_1")),
+            token_audience_for_credential(&credential, &EnvironmentId::new("environment_1")),
             TokenAudience::McpResource("environment:environment_1".to_owned())
         );
     }

@@ -1,6 +1,6 @@
 use anyhow::Result;
 
-use crate::chat::protocol::{ReasoningEffort, parse_reasoning_effort};
+use crate::chat::protocol::parse_reasoning_effort;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SlashCommand {
@@ -60,7 +60,8 @@ pub(crate) enum SlashCommandKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SlashEffort {
     Pick,
-    Set(Option<ReasoningEffort>),
+    /// `None` returns to the session or model default.
+    Set(Option<String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -436,14 +437,20 @@ mod tests {
     #[test]
     fn parses_direct_setting_commands() {
         assert_eq!(
-            parse_slash_command("/model gpt-5.4").unwrap(),
-            Some(SlashCommand::Model(Some("gpt-5.4".into())))
+            parse_slash_command("/model gpt-6.1-terra").unwrap(),
+            Some(SlashCommand::Model(Some("gpt-6.1-terra".into())))
         );
         assert_eq!(
             parse_slash_command("/effort high").unwrap(),
-            Some(SlashCommand::Effort(SlashEffort::Set(Some(
-                ReasoningEffort::High
-            ))))
+            Some(SlashCommand::Effort(SlashEffort::Set(Some("high".into()))))
+        );
+        assert_eq!(
+            parse_slash_command("/effort xhigh").unwrap(),
+            Some(SlashCommand::Effort(SlashEffort::Set(Some("xhigh".into()))))
+        );
+        assert_eq!(
+            parse_slash_command("/effort default").unwrap(),
+            Some(SlashCommand::Effort(SlashEffort::Set(None)))
         );
         assert_eq!(
             parse_slash_command("/max-tokens none").unwrap(),

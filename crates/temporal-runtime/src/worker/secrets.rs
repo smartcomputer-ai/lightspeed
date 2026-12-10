@@ -1,16 +1,18 @@
 //! Broker-backed secret resolution for the worker LLM runtime.
 //!
-//! Adapts the auth token broker to `llm-runtime`'s [`SecretResolver`] boundary.
-//! Resolution runs only inside activity execution; resolved values never enter
-//! Temporal history, harness events, or persisted provider request blobs.
+//! Adapts the credential vaults' token brokers to `llm-runtime`'s
+//! [`SecretResolver`] boundary. Resolution runs only inside activity
+//! execution; resolved values never enter Temporal history, harness events,
+//! or persisted provider request blobs.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use credentials::{
-    CredentialBrokerError, CredentialHeaderError, CredentialProviderConfig, CredentialProviderId,
-    CredentialProviderStatus, CredentialProviderStore, CredentialRegistryError,
-    CredentialTokenBroker, RequestHeaderValue, SecretStore, TokenAudience, model_auth_provider_id,
+    CredentialBrokerError, CredentialHeaderError, CredentialId, CredentialProviderConfig,
+    CredentialProviderId, CredentialProviderStatus, CredentialProviderStore,
+    CredentialRegistryError, CredentialTokenBroker, RequestHeaderValue, SecretStore, TokenAudience,
+    model_auth_provider_id,
 };
 use llm_runtime::provider_keys::{
     ModelProviderResolver, ProviderKeyError, ResolvedEndpoint, ResolvedModelProvider,
@@ -24,27 +26,46 @@ use mcp::{
     McpRegistryError, McpRegistryStore, McpServerAuthPolicy, McpServerId, McpServerRecord,
     McpServerStatus,
 };
+use uuid::Uuid;
+
+use crate::credential_vaults::VaultDirectory;
 
 /// Dispatches on `SecretRef.namespace`: `mcp_server` loads the configured
-/// universe server's current grant and resolves it through the token broker;
-/// `mcp_server_header` does the same for one of its credential headers; `env`
-/// falls back to environment variables for development.
+/// universe server's current credential and resolves it through the token broker
+/// of the vault the server names; `mcp_server_header` does the same for one
+/// of its credential headers; `env` falls back to environment variables for
+/// development.
 pub struct BrokerSecretResolver {
-    broker: Arc<dyn CredentialTokenBroker>,
+    vaults: Arc<dyn VaultDirectory>,
     mcp_servers: Arc<dyn McpRegistryStore>,
     env: EnvSecretResolver,
 }
 
 impl BrokerSecretResolver {
-    pub fn new(
-        broker: Arc<dyn CredentialTokenBroker>,
-        mcp_servers: Arc<dyn McpRegistryStore>,
-    ) -> Self {
+    pub fn new(vaults: Arc<dyn VaultDirectory>, mcp_servers: Arc<dyn McpRegistryStore>) -> Self {
         Self {
-            broker,
+            vaults,
             mcp_servers,
             env: EnvSecretResolver,
         }
+    }
+
+    /// The broker of the vault a stored reference names. Every stored
+    /// reference names its vault; one that does not cannot be resolved.
+    fn broker(
+        &self,
+        secret_ref: &SecretRef,
+        credential_id: &CredentialId,
+        vault_id: Option<Uuid>,
+    ) -> Result<Arc<dyn CredentialTokenBroker>, SecretResolveError> {
+        let Some(vault_id) = vault_id else {
+            return Err(SecretResolveError::Backend {
+                namespace: secret_ref.namespace.clone(),
+                id: secret_ref.id.clone(),
+                message: format!("credential {credential_id} is stored without its vault"),
+            });
+        };
+        Ok(self.vaults.vault(vault_id).broker().clone())
     }
 
     /// The server's live record, provided it is usable and still at the URL
@@ -110,24 +131,24 @@ impl SecretResolver for BrokerSecretResolver {
                     .live_server(secret_ref, secret_ref.id.as_str(), audience)
                     .await?;
                 let audience = server.server_url.as_str();
-                let (grant_id, required) = match server.auth_policy {
+                let (credential_id, required) = match server.auth_policy {
                     McpServerAuthPolicy::None => (None, false),
                     McpServerAuthPolicy::OptionalBearer
                     | McpServerAuthPolicy::OptionalOAuth { .. } => {
-                        (server.auth_grant_id.clone(), false)
+                        (server.credential_id.clone(), false)
                     }
                     McpServerAuthPolicy::RequiredBearer
                     | McpServerAuthPolicy::RequiredOAuth { .. } => {
-                        (server.auth_grant_id.clone(), true)
+                        (server.credential_id.clone(), true)
                     }
                 };
-                let Some(grant_id) = grant_id else {
+                let Some(credential_id) = credential_id else {
                     if required {
                         return Err(SecretResolveError::Backend {
                             namespace: secret_ref.namespace.clone(),
                             id: secret_ref.id.clone(),
                             message: format!(
-                                "MCP server {} requires a credential grant",
+                                "MCP server {} requires a credential",
                                 server.server_id
                             ),
                         });
@@ -137,9 +158,12 @@ impl SecretResolver for BrokerSecretResolver {
                         id: secret_ref.id.clone(),
                     });
                 };
-                let token = self
-                    .broker
-                    .bearer_token(&grant_id, &TokenAudience::McpResource(audience.to_owned()))
+                let broker = self.broker(secret_ref, &credential_id, server.credential_vault_id)?;
+                let token = broker
+                    .bearer_token(
+                        &credential_id,
+                        &TokenAudience::McpResource(audience.to_owned()),
+                    )
                     .await
                     .map_err(|error| broker_error_to_resolve_error(secret_ref, error))?;
                 Ok(ResolvedSecretValue::new(token.expose()))
@@ -156,8 +180,11 @@ impl SecretResolver for BrokerSecretResolver {
                     ));
                 };
                 let server = self.live_server(secret_ref, server_id, audience).await?;
-                let grant_id = match server.headers.get(header) {
-                    Some(RequestHeaderValue::Credential { grant_id }) => grant_id.clone(),
+                let (credential_id, vault_id) = match server.headers.get(header) {
+                    Some(RequestHeaderValue::Credential {
+                        credential_id,
+                        vault_id,
+                    }) => (credential_id.clone(), *vault_id),
                     Some(RequestHeaderValue::Literal { .. }) => {
                         return Err(backend(format!(
                             "MCP header {header:?} is a plain value, not a credential"
@@ -170,9 +197,10 @@ impl SecretResolver for BrokerSecretResolver {
                         });
                     }
                 };
+                let broker = self.broker(secret_ref, &credential_id, vault_id)?;
                 let value = credentials::resolve_credential_header(
-                    self.broker.as_ref(),
-                    &grant_id,
+                    broker.as_ref(),
+                    &credential_id,
                     &TokenAudience::McpResource(server.server_url.clone()),
                 )
                 .await
@@ -192,18 +220,21 @@ impl SecretResolver for BrokerSecretResolver {
     }
 }
 
-/// Resolves stored model provider credentials from `model:<provider_id>`
-/// credential provider rows. An absent row resolves to `None` so
-/// adapters fall back to the env-configured client key; a row that exists but
-/// is disabled, of the wrong kind, missing its credential, or bound to an
-/// unusable grant fails resolution instead of silently falling back.
+/// Resolves the model providers of one vault from its `model:<provider_id>`
+/// credential provider rows. An absent row resolves to `None`: the vault
+/// does not hold the provider. A row that exists but is disabled, of the
+/// wrong kind, missing its credential, or bound to an unusable credential fails
+/// resolution. A universe looks a provider up through its vault list with
+/// [`crate::credential_vaults::UniverseModelProviders`], which delegates to
+/// this resolver of the first vault that holds it.
 ///
 /// Two row kinds resolve a credential of their own: `model_api_key` reads the
 /// row's encrypted credential secret (sent in the provider's native key
-/// header), and `model_oauth` resolves the bound grant through the token
-/// broker (refresh included) and sends it as an OAuth bearer token. Any kind
-/// with an endpoint also resolves the endpoint's credential headers through
-/// the broker, at every request.
+/// header), and `model_oauth` resolves the bound credential through the vault's
+/// token broker (refresh included) and sends it as an OAuth bearer token. Any
+/// kind with an endpoint also resolves the endpoint's credential headers
+/// through the same broker, at every request: references inside a vault stay
+/// inside it.
 pub struct StoredModelProviderResolver {
     providers: Arc<dyn CredentialProviderStore>,
     secrets: Arc<dyn SecretStore>,
@@ -282,7 +313,10 @@ impl ModelProviderResolver for StoredModelProviderResolver {
                     .unwrap_or_else(|| model_auth_provider_id(provider_id));
                 let token = self
                     .broker
-                    .bearer_token(&config.grant_id, &TokenAudience::ModelProvider(audience))
+                    .bearer_token(
+                        &config.credential_id,
+                        &TokenAudience::ModelProvider(audience),
+                    )
                     .await
                     .map_err(|error| match error {
                         CredentialBrokerError::Store { message } => ProviderKeyError::Backend {
@@ -354,22 +388,27 @@ impl StoredModelProviderResolver {
         // audience must cover the endpoint's base URL.
         let audience = TokenAudience::ModelProvider(resolved.transport.base_url().to_string());
         for (name, value) in &endpoint.headers {
-            let RequestHeaderValue::Credential { grant_id } = value else {
+            // The credential is in this provider's vault: a model endpoint's
+            // header never names another.
+            let RequestHeaderValue::Credential { credential_id, .. } = value else {
                 continue;
             };
-            let value =
-                credentials::resolve_credential_header(self.broker.as_ref(), grant_id, &audience)
-                    .await
-                    .map_err(|error| match error {
-                        CredentialHeaderError::Store { message } => ProviderKeyError::Backend {
-                            provider_id: provider_id.to_owned(),
-                            message,
-                        },
-                        other => ProviderKeyError::NotUsable {
-                            provider_id: provider_id.to_owned(),
-                            message: format!("model endpoint header {name:?}: {other}"),
-                        },
-                    })?;
+            let value = credentials::resolve_credential_header(
+                self.broker.as_ref(),
+                credential_id,
+                &audience,
+            )
+            .await
+            .map_err(|error| match error {
+                CredentialHeaderError::Store { message } => ProviderKeyError::Backend {
+                    provider_id: provider_id.to_owned(),
+                    message,
+                },
+                other => ProviderKeyError::NotUsable {
+                    provider_id: provider_id.to_owned(),
+                    message: format!("model endpoint header {name:?}: {other}"),
+                },
+            })?;
             resolved.transport = resolved
                 .transport
                 .with_credential_header(name, value)
@@ -386,17 +425,19 @@ fn broker_error_to_resolve_error(
     error: CredentialBrokerError,
 ) -> SecretResolveError {
     match error {
-        CredentialBrokerError::GrantNotFound { .. } => SecretResolveError::Backend {
+        CredentialBrokerError::CredentialNotFound { .. } => SecretResolveError::Backend {
             namespace: secret_ref.namespace.clone(),
             id: secret_ref.id.clone(),
-            message: "MCP server is bound to a credential grant that no longer exists".to_owned(),
+            message: "MCP server is bound to a credential that no longer exists".to_owned(),
         },
-        // This text can reach the model, so it names the grant and not the URL.
-        CredentialBrokerError::AudienceMismatch { grant_id, .. } => SecretResolveError::Backend {
-            namespace: secret_ref.namespace.clone(),
-            id: secret_ref.id.clone(),
-            message: format!("credential grant {grant_id} does not cover this MCP server's URL"),
-        },
+        // This text can reach the model, so it names the credential and not the URL.
+        CredentialBrokerError::AudienceMismatch { credential_id, .. } => {
+            SecretResolveError::Backend {
+                namespace: secret_ref.namespace.clone(),
+                id: secret_ref.id.clone(),
+                message: format!("credential {credential_id} does not cover this MCP server's URL"),
+            }
+        }
         other => SecretResolveError::Backend {
             namespace: secret_ref.namespace.clone(),
             id: secret_ref.id.clone(),
@@ -410,10 +451,10 @@ mod tests {
     use std::sync::Arc;
 
     use credentials::{
-        CreateCredentialGrantRecord, CredentialGrantId, CredentialGrantStatus,
-        CredentialGrantStore, CredentialProviderKind, InMemoryCredentialGrantStore,
-        InMemoryGrantLocks, InMemorySecretStore, PutSecretRecord, RegistryTokenBroker,
-        SECRET_KIND_STATIC_TOKEN, SecretId, SecretStore, SecretValue,
+        CreateCredentialRecord, CredentialId, CredentialProviderKind, CredentialStatus,
+        CredentialStore, InMemoryCredentialLocks, InMemoryCredentialStore, InMemorySecretStore,
+        PutSecretRecord, RegistryTokenBroker, SECRET_KIND_STATIC_TOKEN, SecretId, SecretStore,
+        SecretValue,
     };
     use mcp::{
         InMemoryMcpRegistryStore, McpApprovalPolicy, McpRegistryStore, McpServerAuthPolicy,
@@ -422,46 +463,73 @@ mod tests {
 
     use super::*;
 
+    use crate::credential_vaults::testing::MemoryVaults;
+
+    /// The universe whose own vault the fixtures use.
+    const UNIVERSE: Uuid = Uuid::from_u128(1);
+
     struct McpResolverFixture {
         resolver: BrokerSecretResolver,
-        grants: Arc<InMemoryCredentialGrantStore>,
+        vaults: Arc<MemoryVaults>,
+        credentials: Arc<InMemoryCredentialStore>,
         secrets: Arc<InMemorySecretStore>,
         mcp_servers: Arc<InMemoryMcpRegistryStore>,
     }
 
-    async fn resolver_with_grant(audience: Option<&str>) -> McpResolverFixture {
-        let grants = Arc::new(InMemoryCredentialGrantStore::new());
-        let secrets = Arc::new(InMemorySecretStore::new());
-        grants
-            .create_grant(CreateCredentialGrantRecord {
-                grant_id: CredentialGrantId::new("authgrant_1"),
-                provider_id: "static".to_owned(),
-                provider_kind: CredentialProviderKind::StaticToken,
-                exposure: credentials::CredentialGrantExposure::Brokered,
-                created_by: api::Attribution::Local,
-                display_name: None,
-                subject_hint: None,
-                scopes: Vec::new(),
-                audience: audience.map(str::to_owned),
-                access_token_secret: Some(SecretId::new("authsec_1")),
-                refresh_token_secret: None,
-                oauth_client: None,
-                expires_at_ms: None,
-                status: CredentialGrantStatus::Active,
-                metadata: serde_json::Value::Object(Default::default()),
-                created_at_ms: 10,
-            })
+    fn static_credential(
+        credential_id: &str,
+        secret_id: &str,
+        audience: Option<&str>,
+    ) -> CreateCredentialRecord {
+        CreateCredentialRecord {
+            credential_id: CredentialId::new(credential_id),
+            provider_id: "static".to_owned(),
+            provider_kind: CredentialProviderKind::StaticToken,
+            exposure: credentials::CredentialExposure::Brokered,
+            created_by: api::Attribution::Local,
+            display_name: None,
+            subject_hint: None,
+            scopes: Vec::new(),
+            audience: audience.map(str::to_owned),
+            access_token_secret: Some(SecretId::new(secret_id)),
+            refresh_token_secret: None,
+            oauth_client: None,
+            expires_at_ms: None,
+            status: CredentialStatus::Active,
+            metadata: serde_json::Value::Object(Default::default()),
+            created_at_ms: 10,
+        }
+    }
+
+    async fn put_credential(
+        credentials: &InMemoryCredentialStore,
+        secrets: &InMemorySecretStore,
+        credential_id: &str,
+        token: &str,
+        audience: Option<&str>,
+    ) {
+        let secret_id = credential_id.replacen("cred_", "authsec_", 1);
+        credentials
+            .create_credential(static_credential(credential_id, &secret_id, audience))
             .await
-            .expect("create grant");
+            .expect("create credential");
         secrets
             .put_secret(PutSecretRecord {
-                secret_id: SecretId::new("authsec_1"),
+                secret_id: SecretId::new(secret_id),
                 secret_kind: SECRET_KIND_STATIC_TOKEN.to_owned(),
-                value: SecretValue::new("token-123"),
+                value: SecretValue::new(token),
                 created_at_ms: 10,
             })
             .await
             .expect("put secret");
+    }
+
+    async fn resolver_with_credential(audience: Option<&str>) -> McpResolverFixture {
+        let vaults = Arc::new(MemoryVaults::new());
+        vaults.attach(UNIVERSE, &[]);
+        let own = vaults.memory(UNIVERSE);
+        let (credentials, secrets) = (own.credentials.clone(), own.secrets.clone());
+        put_credential(&credentials, &secrets, "cred_1", "token-123", audience).await;
         let mcp_servers = Arc::new(InMemoryMcpRegistryStore::new());
         mcp_servers
             .put_server(
@@ -479,7 +547,8 @@ mod tests {
                     defer_loading: None,
                     allow_private_network: false,
                     auth_policy: McpServerAuthPolicy::RequiredBearer,
-                    auth_grant_id: Some(CredentialGrantId::new("authgrant_1")),
+                    credential_id: Some(CredentialId::new("cred_1")),
+                    credential_vault_id: Some(UNIVERSE),
                     headers: Default::default(),
                     status: McpServerStatus::Active,
                     now_ms: 10,
@@ -488,17 +557,11 @@ mod tests {
             )
             .await
             .expect("put MCP server");
-        let resolver = BrokerSecretResolver::new(
-            Arc::new(RegistryTokenBroker::new(
-                grants.clone(),
-                secrets.clone(),
-                Arc::new(InMemoryGrantLocks::new()),
-            )),
-            mcp_servers.clone(),
-        );
+        let resolver = BrokerSecretResolver::new(vaults.clone(), mcp_servers.clone());
         McpResolverFixture {
             resolver,
-            grants,
+            vaults,
+            credentials,
             secrets,
             mcp_servers,
         }
@@ -512,21 +575,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolves_mcp_server_refs_through_the_bound_grant() {
-        let fixture = resolver_with_grant(Some("https://crm.example.com")).await;
+    async fn resolves_mcp_server_refs_through_the_bound_credential() {
+        let fixture = resolver_with_credential(Some("https://crm.example.com")).await;
 
         let value = fixture
             .resolver
             .resolve(&mcp_server_ref("crm"), Some("https://crm.example.com/mcp"))
             .await
-            .expect("resolve grant");
+            .expect("resolve credential");
 
         assert_eq!(value.expose(), "token-123");
     }
 
     #[tokio::test]
     async fn requires_an_audience_for_mcp_server_refs() {
-        let fixture = resolver_with_grant(None).await;
+        let fixture = resolver_with_credential(None).await;
 
         let error = fixture
             .resolver
@@ -539,7 +602,7 @@ mod tests {
 
     #[tokio::test]
     async fn maps_unknown_mcp_servers_to_not_found() {
-        let fixture = resolver_with_grant(None).await;
+        let fixture = resolver_with_credential(None).await;
 
         let error = fixture
             .resolver
@@ -548,14 +611,14 @@ mod tests {
                 Some("https://crm.example.com/mcp"),
             )
             .await
-            .expect_err("unknown grant must fail");
+            .expect_err("unknown credential must fail");
 
         assert!(matches!(error, SecretResolveError::NotFound { .. }));
     }
 
     #[tokio::test]
     async fn rejects_unknown_namespaces() {
-        let fixture = resolver_with_grant(None).await;
+        let fixture = resolver_with_credential(None).await;
 
         let error = fixture
             .resolver
@@ -600,7 +663,8 @@ mod tests {
             defer_loading: current.defer_loading,
             allow_private_network: current.allow_private_network,
             auth_policy: current.auth_policy,
-            auth_grant_id: current.auth_grant_id,
+            credential_id: current.credential_id,
+            credential_vault_id: current.credential_vault_id,
             headers: current.headers,
             status: current.status,
             now_ms: 20,
@@ -615,13 +679,14 @@ mod tests {
 
     #[tokio::test]
     async fn the_record_decides_whether_a_credential_is_needed() {
-        let fixture = resolver_with_grant(None).await;
+        let fixture = resolver_with_credential(None).await;
         let secret_ref = mcp_server_ref("crm");
         let audience = "https://crm.example.com/mcp";
 
         edit_crm_server(&fixture, |record| {
             record.auth_policy = McpServerAuthPolicy::RequiredBearer;
-            record.auth_grant_id = None;
+            record.credential_id = None;
+            record.credential_vault_id = None;
         })
         .await;
         let required = fixture
@@ -659,7 +724,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolution_errors_never_echo_a_url_that_may_hold_a_token() {
-        let fixture = resolver_with_grant(Some("https://crm.example.com/allowed")).await;
+        let fixture = resolver_with_credential(Some("https://crm.example.com/allowed")).await;
         let secret_ref = mcp_server_ref("crm");
         let token_url = "https://other.example.com/s/SECRET/mcp?api_key=SECRET";
         edit_crm_server(&fixture, |record| {
@@ -667,7 +732,7 @@ mod tests {
         })
         .await;
 
-        // The grant does not cover the record's new URL.
+        // The credential does not cover the record's new URL.
         let uncovered = fixture
             .resolver
             .resolve(&secret_ref, Some(token_url))
@@ -686,7 +751,7 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_server_rebinding_is_observed_without_changing_the_runtime_reference() {
-        let fixture = resolver_with_grant(Some("https://crm.example.com")).await;
+        let fixture = resolver_with_credential(Some("https://crm.example.com")).await;
         let secret_ref = mcp_server_ref("crm");
         let audience = "https://crm.example.com/mcp";
 
@@ -697,41 +762,17 @@ mod tests {
             .expect("resolve initial binding");
         assert_eq!(initial.expose(), "token-123");
 
-        fixture
-            .grants
-            .create_grant(CreateCredentialGrantRecord {
-                grant_id: CredentialGrantId::new("authgrant_2"),
-                provider_id: "static".to_owned(),
-                provider_kind: CredentialProviderKind::StaticToken,
-                exposure: credentials::CredentialGrantExposure::Brokered,
-                created_by: api::Attribution::Local,
-                display_name: None,
-                subject_hint: None,
-                scopes: Vec::new(),
-                audience: Some("https://crm.example.com".to_owned()),
-                access_token_secret: Some(SecretId::new("authsec_2")),
-                refresh_token_secret: None,
-                oauth_client: None,
-                expires_at_ms: None,
-                status: CredentialGrantStatus::Active,
-                metadata: serde_json::Value::Object(Default::default()),
-                created_at_ms: 20,
-            })
-            .await
-            .expect("create replacement grant");
-        fixture
-            .secrets
-            .put_secret(PutSecretRecord {
-                secret_id: SecretId::new("authsec_2"),
-                secret_kind: SECRET_KIND_STATIC_TOKEN.to_owned(),
-                value: SecretValue::new("token-456"),
-                created_at_ms: 20,
-            })
-            .await
-            .expect("put replacement secret");
+        put_credential(
+            &fixture.credentials,
+            &fixture.secrets,
+            "cred_2",
+            "token-456",
+            Some("https://crm.example.com"),
+        )
+        .await;
 
         edit_crm_server(&fixture, |record| {
-            record.auth_grant_id = Some(CredentialGrantId::new("authgrant_2"));
+            record.credential_id = Some(CredentialId::new("cred_2"));
         })
         .await;
 
@@ -751,14 +792,15 @@ mod tests {
     }
 
     /// Moves the fixture server to runtime execution with one credential
-    /// header (bound to the fixture grant) and one plain header.
+    /// header (bound to the fixture credential) and one plain header.
     async fn add_crm_headers(fixture: &McpResolverFixture) {
         edit_crm_server(fixture, |record| {
             record.execution = mcp::McpExecution::Runtime;
             record.headers.insert(
                 "x-upstream-token".to_owned(),
                 RequestHeaderValue::Credential {
-                    grant_id: CredentialGrantId::new("authgrant_1"),
+                    credential_id: CredentialId::new("cred_1"),
+                    vault_id: Some(UNIVERSE),
                 },
             );
             record.headers.insert(
@@ -772,8 +814,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolves_mcp_header_refs_through_the_header_grant() {
-        let fixture = resolver_with_grant(Some("https://crm.example.com")).await;
+    async fn resolves_mcp_header_refs_through_the_header_credential() {
+        let fixture = resolver_with_credential(Some("https://crm.example.com")).await;
         add_crm_headers(&fixture).await;
         let audience = "https://crm.example.com/mcp";
 
@@ -818,7 +860,7 @@ mod tests {
 
     #[tokio::test]
     async fn revoked_or_uncovering_header_credentials_fail() {
-        let fixture = resolver_with_grant(Some("https://crm.example.com")).await;
+        let fixture = resolver_with_credential(Some("https://crm.example.com")).await;
         add_crm_headers(&fixture).await;
         let secret_ref = mcp_header_ref("crm/x-upstream-token");
 
@@ -830,7 +872,7 @@ mod tests {
             .resolver
             .resolve(&secret_ref, Some("https://other.example.com/mcp"))
             .await
-            .expect_err("the grant's audience does not cover the new URL");
+            .expect_err("the credential's audience does not cover the new URL");
         assert!(matches!(uncovered, SecretResolveError::Backend { .. }));
 
         edit_crm_server(&fixture, |record| {
@@ -838,14 +880,10 @@ mod tests {
         })
         .await;
         fixture
-            .grants
-            .update_grant_status(
-                &CredentialGrantId::new("authgrant_1"),
-                CredentialGrantStatus::Revoked,
-                30,
-            )
+            .credentials
+            .update_credential_status(&CredentialId::new("cred_1"), CredentialStatus::Revoked, 30)
             .await
-            .expect("revoke grant");
+            .expect("revoke credential");
         let revoked = fixture
             .resolver
             .resolve(&secret_ref, Some("https://crm.example.com/mcp"))
@@ -856,7 +894,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn a_header_credential_that_is_not_a_header_value_is_refused_without_being_echoed() {
-        let fixture = resolver_with_grant(None).await;
+        let fixture = resolver_with_credential(None).await;
         add_crm_headers(&fixture).await;
         fixture
             .secrets
@@ -890,12 +928,15 @@ mod tests {
         "has no value yet; set it under Credentials or with lightspeed credential replace";
 
     /// Turns a token credential into one declared without its value.
-    async fn clear_value(grants: &InMemoryCredentialGrantStore, grant_id: &str) {
-        let grant_id = CredentialGrantId::new(grant_id);
-        let current = grants.read_grant(&grant_id).await.expect("read grant");
-        grants
+    async fn clear_value(credentials: &InMemoryCredentialStore, credential_id: &str) {
+        let credential_id = CredentialId::new(credential_id);
+        let current = credentials
+            .read_credential(&credential_id)
+            .await
+            .expect("read credential");
+        credentials
             .update_token_credential(
-                &grant_id,
+                &credential_id,
                 current.access_token_secret.as_ref(),
                 credentials::TokenCredentialUpdate {
                     access_token_secret: None,
@@ -915,9 +956,9 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn mcp_credentials_without_a_value_say_so_when_used() {
-        let fixture = resolver_with_grant(None).await;
+        let fixture = resolver_with_credential(None).await;
         add_crm_headers(&fixture).await;
-        clear_value(&fixture.grants, "authgrant_1").await;
+        clear_value(&fixture.credentials, "cred_1").await;
         let audience = Some("https://crm.example.com/mcp");
 
         let bearer = fixture
@@ -928,7 +969,7 @@ mod tests {
         let SecretResolveError::Backend { message, .. } = bearer else {
             panic!("unexpected error: {bearer:?}");
         };
-        assert_eq!(message, format!("credential authgrant_1 {NO_VALUE_YET}"));
+        assert_eq!(message, format!("credential cred_1 {NO_VALUE_YET}"));
 
         let header = fixture
             .resolver
@@ -940,15 +981,15 @@ mod tests {
         };
         assert_eq!(
             message,
-            format!("MCP header \"x-upstream-token\": credential authgrant_1 {NO_VALUE_YET}")
+            format!("MCP header \"x-upstream-token\": credential cred_1 {NO_VALUE_YET}")
         );
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn model_endpoint_header_credentials_without_a_value_say_so_when_used() {
-        let (resolver, grants, _secrets) =
+        let (resolver, credentials, _secrets) =
             endpoint_header_resolver("https://router.example/v1", None).await;
-        clear_value(&grants, "authgrant_router").await;
+        clear_value(&credentials, "cred_router").await;
 
         let error = resolver
             .resolve_model_provider("router")
@@ -959,9 +1000,7 @@ mod tests {
         };
         assert_eq!(
             message,
-            format!(
-                "model endpoint header \"x-api-key\": credential authgrant_router {NO_VALUE_YET}"
-            )
+            format!("model endpoint header \"x-api-key\": credential cred_router {NO_VALUE_YET}")
         );
     }
 
@@ -969,9 +1008,9 @@ mod tests {
     /// never consult it.
     fn empty_broker() -> Arc<dyn CredentialTokenBroker> {
         Arc::new(RegistryTokenBroker::new(
-            Arc::new(InMemoryCredentialGrantStore::new()),
+            Arc::new(InMemoryCredentialStore::new()),
             Arc::new(InMemorySecretStore::new()),
-            Arc::new(InMemoryGrantLocks::new()),
+            Arc::new(InMemoryCredentialLocks::new()),
         ))
     }
 
@@ -998,6 +1037,7 @@ mod tests {
                 ),
                 credential_secret: Some(SecretId::new("authsec_llm")),
                 status,
+                bindable: None,
                 created_at_ms: 10,
             })
             .await
@@ -1023,6 +1063,8 @@ mod tests {
         );
     }
 
+    /// A vault without the row does not hold the provider; the universe's
+    /// lookup moves on to its next vault.
     #[tokio::test]
     async fn absent_llm_provider_rows_resolve_to_none() {
         let resolver = provider_key_resolver(CredentialProviderStatus::Active).await;
@@ -1058,6 +1100,7 @@ mod tests {
                 ),
                 credential_secret: None,
                 status: CredentialProviderStatus::Active,
+                bindable: None,
                 created_at_ms: 10,
             })
             .await
@@ -1092,36 +1135,36 @@ mod tests {
     /// token, with the stores the test needs to change the token afterwards.
     async fn endpoint_header_resolver(
         base_url: &str,
-        grant_audience: Option<&str>,
+        credential_audience: Option<&str>,
     ) -> (
         StoredProviderKeyResolver,
-        Arc<InMemoryCredentialGrantStore>,
+        Arc<InMemoryCredentialStore>,
         Arc<InMemorySecretStore>,
     ) {
         let providers = Arc::new(credentials::InMemoryCredentialProviderStore::new());
-        let grants = Arc::new(InMemoryCredentialGrantStore::new());
+        let credentials = Arc::new(InMemoryCredentialStore::new());
         let secrets = Arc::new(InMemorySecretStore::new());
-        grants
-            .create_grant(CreateCredentialGrantRecord {
-                grant_id: CredentialGrantId::new("authgrant_router"),
+        credentials
+            .create_credential(CreateCredentialRecord {
+                credential_id: CredentialId::new("cred_router"),
                 provider_id: "static".to_owned(),
                 provider_kind: CredentialProviderKind::StaticToken,
-                exposure: credentials::CredentialGrantExposure::Brokered,
+                exposure: credentials::CredentialExposure::Brokered,
                 created_by: api::Attribution::Local,
                 display_name: None,
                 subject_hint: None,
                 scopes: Vec::new(),
-                audience: grant_audience.map(str::to_owned),
+                audience: credential_audience.map(str::to_owned),
                 access_token_secret: Some(SecretId::new("authsec_router")),
                 refresh_token_secret: None,
                 oauth_client: None,
                 expires_at_ms: None,
-                status: CredentialGrantStatus::Active,
+                status: CredentialStatus::Active,
                 metadata: serde_json::Value::Object(Default::default()),
                 created_at_ms: 10,
             })
             .await
-            .expect("create grant");
+            .expect("create credential");
         secrets
             .put_secret(PutSecretRecord {
                 secret_id: SecretId::new("authsec_router"),
@@ -1149,7 +1192,8 @@ mod tests {
                                 (
                                     "x-api-key".to_owned(),
                                     RequestHeaderValue::Credential {
-                                        grant_id: CredentialGrantId::new("authgrant_router"),
+                                        credential_id: CredentialId::new("cred_router"),
+                                        vault_id: None,
                                     },
                                 ),
                             ]),
@@ -1159,27 +1203,28 @@ mod tests {
                 ),
                 credential_secret: None,
                 status: CredentialProviderStatus::Active,
+                bindable: None,
                 created_at_ms: 10,
             })
             .await
             .expect("create provider");
         let broker: Arc<dyn CredentialTokenBroker> = Arc::new(RegistryTokenBroker::new(
-            grants.clone(),
+            credentials.clone(),
             secrets.clone(),
-            Arc::new(InMemoryGrantLocks::new()),
+            Arc::new(InMemoryCredentialLocks::new()),
         ));
         (
             StoredProviderKeyResolver::new(providers, secrets.clone(), broker),
-            grants,
+            credentials,
             secrets,
         )
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn endpoint_credential_headers_resolve_beside_plain_ones() {
-        for grant_audience in [None, Some("https://router.example")] {
-            let (resolver, _grants, _secrets) =
-                endpoint_header_resolver("https://router.example/v1", grant_audience).await;
+        for credential_audience in [None, Some("https://router.example")] {
+            let (resolver, _credentials, _secrets) =
+                endpoint_header_resolver("https://router.example/v1", credential_audience).await;
 
             let provider = resolver
                 .resolve_model_provider("router")
@@ -1198,23 +1243,23 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn endpoint_credential_headers_fail_the_request_when_the_credential_cannot_be_used() {
         // Revoked after the provider was configured.
-        let (resolver, grants, _secrets) =
+        let (resolver, credentials, _secrets) =
             endpoint_header_resolver("https://router.example/v1", None).await;
-        grants
-            .update_grant_status(
-                &CredentialGrantId::new("authgrant_router"),
-                CredentialGrantStatus::Revoked,
+        credentials
+            .update_credential_status(
+                &CredentialId::new("cred_router"),
+                CredentialStatus::Revoked,
                 20,
             )
             .await
-            .expect("revoke grant");
+            .expect("revoke credential");
         assert!(matches!(
             resolver.resolve_model_provider("router").await,
             Err(ProviderKeyError::NotUsable { .. })
         ));
 
         // Bound to another host than the endpoint.
-        let (resolver, _grants, _secrets) =
+        let (resolver, _credentials, _secrets) =
             endpoint_header_resolver("https://router.example/v1", Some("https://other.example"))
                 .await;
         assert!(matches!(
@@ -1233,7 +1278,7 @@ mod tests {
         ));
 
         // A token that is not a header value is refused without being echoed.
-        let (resolver, _grants, secrets) =
+        let (resolver, _credentials, secrets) =
             endpoint_header_resolver("https://router.example/v1", None).await;
         secrets
             .delete_secret(&SecretId::new("authsec_router"))
@@ -1280,6 +1325,7 @@ mod tests {
                 ),
                 credential_secret: None,
                 status: CredentialProviderStatus::Active,
+                bindable: None,
                 created_at_ms: 10,
             })
             .await
@@ -1290,7 +1336,7 @@ mod tests {
             empty_broker(),
         );
 
-        // No fallback to a deployment key: the declared provider has none yet.
+        // The declared provider has no key yet; nothing else stands in.
         let error = resolver
             .resolve_model_provider("openai")
             .await
@@ -1332,6 +1378,7 @@ mod tests {
                 }),
                 credential_secret: Some(SecretId::new("authsec_pem")),
                 status: CredentialProviderStatus::Active,
+                bindable: None,
                 created_at_ms: 10,
             })
             .await
@@ -1346,36 +1393,36 @@ mod tests {
         assert!(matches!(error, ProviderKeyError::NotUsable { .. }));
     }
 
-    /// Build a resolver with a `model_oauth` row bound to a grant whose
+    /// Build a resolver with a `model_oauth` row bound to a credential whose
     /// access token lives in the shared secret store.
     async fn model_oauth_resolver(
-        grant_audience: Option<&str>,
+        credential_audience: Option<&str>,
         binding_audience: Option<&str>,
     ) -> StoredProviderKeyResolver {
         let providers = Arc::new(credentials::InMemoryCredentialProviderStore::new());
-        let grants = Arc::new(InMemoryCredentialGrantStore::new());
+        let credentials = Arc::new(InMemoryCredentialStore::new());
         let secrets = Arc::new(InMemorySecretStore::new());
-        grants
-            .create_grant(CreateCredentialGrantRecord {
-                grant_id: CredentialGrantId::new("authgrant_model"),
+        credentials
+            .create_credential(CreateCredentialRecord {
+                credential_id: CredentialId::new("cred_model"),
                 provider_id: "custom".to_owned(),
                 provider_kind: CredentialProviderKind::CustomOAuth,
-                exposure: credentials::CredentialGrantExposure::Brokered,
+                exposure: credentials::CredentialExposure::Brokered,
                 created_by: api::Attribution::Local,
                 display_name: None,
                 subject_hint: None,
                 scopes: Vec::new(),
-                audience: grant_audience.map(str::to_owned),
+                audience: credential_audience.map(str::to_owned),
                 access_token_secret: Some(SecretId::new("authsec_access")),
                 refresh_token_secret: None,
                 oauth_client: None,
                 expires_at_ms: None,
-                status: CredentialGrantStatus::Active,
+                status: CredentialStatus::Active,
                 metadata: serde_json::Value::Object(Default::default()),
                 created_at_ms: 10,
             })
             .await
-            .expect("create grant");
+            .expect("create credential");
         secrets
             .put_secret(PutSecretRecord {
                 secret_id: SecretId::new("authsec_access"),
@@ -1390,26 +1437,27 @@ mod tests {
                 provider_id: CredentialProviderId::new(model_auth_provider_id("anthropic")),
                 display_name: None,
                 config: CredentialProviderConfig::ModelOAuth(credentials::ModelOAuthConfig {
-                    grant_id: CredentialGrantId::new("authgrant_model"),
+                    credential_id: CredentialId::new("cred_model"),
                     audience: binding_audience.map(str::to_owned),
                     endpoint: None,
                 }),
                 credential_secret: None,
                 status: CredentialProviderStatus::Active,
+                bindable: None,
                 created_at_ms: 10,
             })
             .await
             .expect("create provider");
         let broker: Arc<dyn CredentialTokenBroker> = Arc::new(RegistryTokenBroker::new(
-            grants,
+            credentials,
             secrets.clone(),
-            Arc::new(InMemoryGrantLocks::new()),
+            Arc::new(InMemoryCredentialLocks::new()),
         ));
         StoredProviderKeyResolver::new(providers, secrets, broker)
     }
 
     #[tokio::test]
-    async fn model_oauth_rows_resolve_grant_tokens_as_bearer_auth() {
+    async fn model_oauth_rows_resolve_credential_tokens_as_bearer_auth() {
         let resolver = model_oauth_resolver(
             Some("https://api.anthropic.com"),
             Some("https://api.anthropic.com"),
@@ -1435,7 +1483,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn model_oauth_bindings_without_audience_only_cover_unrestricted_grants() {
+    async fn model_oauth_bindings_without_audience_only_cover_unrestricted_credentials() {
         let resolver = model_oauth_resolver(None, None).await;
         let auth = resolver
             .resolve_model_provider("anthropic")
@@ -1445,14 +1493,14 @@ mod tests {
         let auth = auth.auth.expect("provider auth");
         assert_eq!(auth.value.expose(), "oauth-access-token");
 
-        // An audience-bound grant must not resolve through an audience-less
-        // binding: the sentinel `model:<provider_id>` is not a URL the grant
+        // An audience-bound credential must not resolve through an audience-less
+        // binding: the sentinel `model:<provider_id>` is not a URL the credential
         // audience can cover.
         let resolver = model_oauth_resolver(Some("https://api.anthropic.com"), None).await;
         let error = resolver
             .resolve_model_provider("anthropic")
             .await
-            .expect_err("audience-bound grant must fail without binding audience");
+            .expect_err("audience-bound credential must fail without binding audience");
         assert!(matches!(error, ProviderKeyError::NotUsable { .. }));
     }
 
@@ -1470,5 +1518,111 @@ mod tests {
             .expect_err("mismatched audience must fail");
 
         assert!(matches!(error, ProviderKeyError::NotUsable { .. }));
+    }
+
+    /// The fixture's server, switched to the credential `cred_1` of `vault`.
+    async fn point_crm_at(fixture: &McpResolverFixture, vault_id: Uuid) {
+        edit_crm_server(fixture, |record| {
+            record.credential_vault_id = Some(vault_id);
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_same_credential_id_in_two_vaults_resolves_by_the_vault_the_reference_names() {
+        let fixture = resolver_with_credential(Some("https://crm.example.com")).await;
+        let shared = Uuid::from_u128(10);
+        let vault = fixture.vaults.shared(shared, "team");
+        put_credential(
+            &vault.credentials,
+            &vault.secrets,
+            "cred_1",
+            "shared-token",
+            Some("https://crm.example.com"),
+        )
+        .await;
+        fixture.vaults.attach(UNIVERSE, &[shared]);
+        let secret_ref = mcp_server_ref("crm");
+        let audience = Some("https://crm.example.com/mcp");
+
+        let own = fixture
+            .resolver
+            .resolve(&secret_ref, audience)
+            .await
+            .expect("own vault");
+        assert_eq!(own.expose(), "token-123");
+
+        point_crm_at(&fixture, shared).await;
+        let from_shared = fixture
+            .resolver
+            .resolve(&secret_ref, audience)
+            .await
+            .expect("shared vault");
+        assert_eq!(from_shared.expose(), "shared-token");
+
+        // Headers follow the vault they name, too.
+        edit_crm_server(&fixture, |record| {
+            record.execution = mcp::McpExecution::Runtime;
+            record.headers.insert(
+                "x-own".to_owned(),
+                RequestHeaderValue::Credential {
+                    credential_id: CredentialId::new("cred_1"),
+                    vault_id: Some(UNIVERSE),
+                },
+            );
+            record.headers.insert(
+                "x-shared".to_owned(),
+                RequestHeaderValue::Credential {
+                    credential_id: CredentialId::new("cred_1"),
+                    vault_id: Some(shared),
+                },
+            );
+        })
+        .await;
+        for (header, token) in [("x-own", "token-123"), ("x-shared", "shared-token")] {
+            let value = fixture
+                .resolver
+                .resolve(&mcp_header_ref(&format!("crm/{header}")), audience)
+                .await
+                .expect("header");
+            assert_eq!(value.expose(), token, "{header}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_shared_brokered_credential_is_refused_outside_its_audience() {
+        let fixture = resolver_with_credential(None).await;
+        let shared = Uuid::from_u128(10);
+        let vault = fixture.vaults.shared(shared, "team");
+        put_credential(
+            &vault.credentials,
+            &vault.secrets,
+            "cred_1",
+            "shared-token",
+            Some("https://crm.example.com"),
+        )
+        .await;
+        fixture.vaults.attach(UNIVERSE, &[shared]);
+        point_crm_at(&fixture, shared).await;
+        edit_crm_server(&fixture, |record| {
+            record.server_url = "https://other.example.com/mcp".to_owned();
+        })
+        .await;
+
+        let error = fixture
+            .resolver
+            .resolve(
+                &mcp_server_ref("crm"),
+                Some("https://other.example.com/mcp"),
+            )
+            .await
+            .expect_err("the shared credential does not cover this URL");
+        let SecretResolveError::Backend { message, .. } = error else {
+            panic!("unexpected error: {error:?}");
+        };
+        assert_eq!(
+            message,
+            "credential cred_1 does not cover this MCP server's URL"
+        );
     }
 }

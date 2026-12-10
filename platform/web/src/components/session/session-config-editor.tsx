@@ -1,6 +1,6 @@
-import { AGENT_MODEL_API_KINDS } from "@lightspeed-ai/platform-shared";
+import { AGENT_MODEL_API_KINDS, type TemplateOwnedResource } from "@lightspeed-ai/platform-shared";
 import { createContext, useContext, useEffect, useId, useState, type ReactNode } from "react";
-import type { WorkspaceAttachmentDraft } from "@/api";
+import type { ModelApiKindView, ModelConfig, ModelOption as DiscoveredModel, WorkspaceAttachmentDraft } from "@/api";
 import { AddIcon, CodeModeIcon, CollapseIcon, DeleteIcon, EnvironmentIcon, ExpandIcon, MetadataIcon, RetentionIcon, SubAgentIcon, TimerIcon, ToolsIcon, WebIcon, WorkspaceIcon } from "@/icons";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -29,7 +29,10 @@ import {
 import { SettingsDisclosure, SettingsGroup } from "@/components/ui/settings-disclosure";
 import { Switch } from "@/components/ui/switch";
 import { supportsOpenAiProcessingTier } from "@/lib/sessions/run-options";
+import { modelEfforts } from "@/lib/composer-model";
+import { formatInputTypes, formatModelPrice, formatReleasedAt, modelReleaseMs, modelSummary } from "@/lib/model-summary";
 import { cn } from "@/lib/utils";
+import { ownerName } from "@/lib/templates";
 import { resourceFeatureDisableReasons, selectableEnvironments } from "@/lib/sessions/resource-features";
 import { McpToolPicker } from "@/components/mcp/tool-picker";
 import type { McpToolDiscoverySource } from "@/lib/mcp/tool-discovery";
@@ -48,21 +51,14 @@ export type McpServerOption = {
 export type WorkspaceOption = {
   workspaceId: string;
   displayName?: string | null;
+  /** The template or universe document that manages the workspace's
+   * files: a managed workspace is attached read only. */
+  managedBy?: TemplateOwnedResource;
 };
 
-export type ModelOption = {
-  providerId: string;
-  apiKind: string;
-  model: string;
-  displayName: string;
-  createdAtMs?: number | null;
-  capabilities: {
-    maxInputTokens?: number | null;
-    maxOutputTokens?: number | null;
-    parallelToolUse?: boolean | null;
-    reasoningEfforts?: string[] | null;
-  };
-};
+/// The parts of a discovered model the editor reads.
+export type ModelOption = Pick<DiscoveredModel, "providerId" | "apiKind" | "model" | "displayName" | "createdAtMs" | "capabilities">
+  & Partial<Pick<DiscoveredModel, "inputTypes" | "pricing" | "releasedAt" | "defaults">>;
 
 export type ProfileOption = {
   profileId: string;
@@ -86,7 +82,13 @@ type Props = {
   workspaces?: WorkspaceOption[];
   workspacesLoading?: boolean;
   models?: ModelOption[];
+  /// Each agent API kind's effort vocabulary, offered when a model's own
+  /// efforts are unknown.
+  apiKinds?: readonly ModelApiKindView[];
   defaultModelLabel?: string;
+  /// The model a config that leaves the model unset runs with; its catalog
+  /// defaults are shown as placeholders.
+  defaultModel?: ModelConfig | null;
   profiles?: ProfileOption[];
   environments?: EnvironmentOption[];
   allowInherit?: boolean;
@@ -534,6 +536,23 @@ export function workspaceAttachmentsError(attachments: WorkspaceAttachmentDraft[
   return null;
 }
 
+/// The refusal of an `edit` attachment of a managed workspace, as the
+/// Platform refuses it: a managed workspace is read-only.
+export function managedWorkspaceAttachmentError(config: unknown, workspaces: readonly WorkspaceOption[]): string | null {
+  const attachments = record(record(record(config).features).vfs).workspaces;
+  for (const item of Array.isArray(attachments) ? attachments : []) {
+    const attachment = record(item);
+    if (attachment.access !== "edit") continue;
+    const owner = workspaces.find((workspace) => workspace.workspaceId === attachment.workspaceId)?.managedBy;
+    if (owner) return managedWorkspaceEditMessage(string(attachment.workspaceId), owner);
+  }
+  return null;
+}
+
+function managedWorkspaceEditMessage(workspaceId: string, owner: TemplateOwnedResource): string {
+  return `Workspace ${workspaceId} is managed by ${ownerName(owner)} and attaches read only.`;
+}
+
 export function mcpAttachmentError(config: unknown, servers: McpServerOption[]): string | null {
   const attachments = record(record(record(config).features).mcp).servers;
   for (const item of Array.isArray(attachments) ? attachments : []) {
@@ -572,7 +591,9 @@ export function SessionConfigEditor({
   workspaces = [],
   workspacesLoading = false,
   models = [],
+  apiKinds,
   defaultModelLabel = "Universe default",
+  defaultModel,
   profiles = [],
   environments = [],
   allowInherit = false,
@@ -591,8 +612,15 @@ export function SessionConfigEditor({
     if (!readOnly) onConfigChange(next);
   };
   const config = normalizeSessionConfig(value) ?? {};
-  const error = configError(config, pinnedApiKind, allowInherit, pinnedProviderId) ?? mcpAttachmentError(config, mcpServers);
+  const error = configError(config, pinnedApiKind, allowInherit, pinnedProviderId) ?? mcpAttachmentError(config, mcpServers)
+    ?? managedWorkspaceAttachmentError(config, workspaces);
   const [manualModel, setManualModel] = useState(false);
+  // The model the config runs with, for its catalog defaults and limits: the
+  // configured one, else the default model when the config leaves it unset.
+  const configuredModel = record(config.model);
+  const runModel = Object.keys(configuredModel).length
+    ? findModel(models, configuredModel)
+    : defaultModel ? findModel(models, defaultModel) : undefined;
 
   useEffect(() => onValidityChange?.(error), [error, onValidityChange]);
 
@@ -639,6 +667,8 @@ export function SessionConfigEditor({
           <ModelFields
             config={config}
             models={models}
+            apiKinds={apiKinds}
+            runModel={runModel}
             defaultModelLabel={defaultModelLabel}
             manualModel={manualModel}
             onManualModelChange={setManualModel}
@@ -646,7 +676,7 @@ export function SessionConfigEditor({
             pinnedProviderId={pinnedProviderId}
             change={change}
           />
-          <AdvancedFields config={config} change={change} />
+          <AdvancedFields config={config} change={change} model={runModel} />
         </section>
 
         <section className="grid min-w-0 gap-4">
@@ -833,9 +863,14 @@ function EnvironmentFeatureEditor({
   );
 }
 
-function ModelFields({ config, models, defaultModelLabel, manualModel, onManualModelChange, pinnedApiKind, pinnedProviderId, change }: {
+function ModelFields({ config, models, apiKinds, runModel, defaultModelLabel, manualModel, onManualModelChange, pinnedApiKind, pinnedProviderId, change }: {
   config: RecordValue;
   models: ModelOption[];
+  apiKinds?: readonly ModelApiKindView[];
+  /// The model the config runs with: the configured one, else the default
+  /// model when the config leaves it unset. Its efforts and default effort
+  /// are offered.
+  runModel?: ModelOption;
   defaultModelLabel: string;
   manualModel: boolean;
   onManualModelChange: (enabled: boolean) => void;
@@ -845,12 +880,7 @@ function ModelFields({ config, models, defaultModelLabel, manualModel, onManualM
 }) {
   const readOnly = useContext(ConfigReadOnlyContext);
   const model = record(config.model);
-  const currentModel = models.find(
-    (option) =>
-      option.providerId === string(model.providerId) &&
-      option.apiKind === string(model.apiKind) &&
-      option.model === string(model.model),
-  );
+  const currentModel = findModel(models, model);
   const hasModel = Object.keys(model).length > 0;
   const selected = currentModel
     ? modelOptionKey(currentModel)
@@ -896,12 +926,15 @@ function ModelFields({ config, models, defaultModelLabel, manualModel, onManualM
     });
   const generation = record(config.generation);
   const reasoningEffort = string(generation.reasoningEffort);
+  const knownEfforts = runModel?.capabilities.reasoningEfforts ?? [];
+  const apiKind = runModel?.apiKind ?? (string(model.apiKind) || pinnedApiKind);
   const reasoningOptions = [
     ...new Set([
-      ...(currentModel?.capabilities.reasoningEfforts ?? []),
+      ...(apiKind ? modelEfforts(runModel, apiKind, apiKinds) : []),
       ...(reasoningEffort ? [reasoningEffort] : []),
     ]),
   ];
+  const modelEffort = runModel?.defaults?.reasoningEffort;
   const reasoningOptionsId = useId();
   const updateReasoningEffort = (value: string | undefined) =>
     change((next) => {
@@ -981,10 +1014,13 @@ function ModelFields({ config, models, defaultModelLabel, manualModel, onManualM
                             ? choice.option.model + " · "
                             : ""}
                           {choice.option.apiKind}
-                          {choice.option.createdAtMs
-                            ? " · created " +
-                              formatModelCreatedAt(choice.option.createdAtMs)
-                            : ""}
+                          {modelSummary(choice.option) ? " · " + modelSummary(choice.option) : ""}
+                          {choice.option.releasedAt
+                            ? " · released " + formatReleasedAt(choice.option.releasedAt)
+                            : choice.option.createdAtMs
+                              ? " · created " +
+                                formatModelCreatedAt(choice.option.createdAtMs)
+                              : ""}
                         </span>
                       )}
                     </span>
@@ -1009,7 +1045,7 @@ function ModelFields({ config, models, defaultModelLabel, manualModel, onManualM
             value={reasoningEffort}
             list={reasoningOptions.length ? reasoningOptionsId : undefined}
             onChange={(e) => updateReasoningEffort(e.target.value || undefined)}
-            placeholder="Provider default"
+            placeholder={modelEffort ? `Model default: ${modelEffort}` : "Provider default"}
           />
           {reasoningOptions.length > 0 && (
             <datalist id={reasoningOptionsId}>
@@ -1019,9 +1055,11 @@ function ModelFields({ config, models, defaultModelLabel, manualModel, onManualM
             </datalist>
           )}
           <FieldDescription className="text-xs">
-            {currentModel?.capabilities.reasoningEfforts?.length
-              ? "Choose a known tier or enter any provider-supported value."
-              : "No tiers are known. Enter a provider-supported value, or leave unset for its default."}
+            {knownEfforts.length
+              ? "Choose a value the model accepts, or leave unset for its default."
+              : reasoningOptions.length
+                ? "This model's values are unknown; these are what its API accepts. Leave unset for its default."
+                : "No values are known. Enter a provider-supported value, or leave unset for its default."}
           </FieldDescription>
         </Field>
       </div>
@@ -1029,10 +1067,20 @@ function ModelFields({ config, models, defaultModelLabel, manualModel, onManualM
         <div className="grid gap-3 sm:grid-cols-3">
           <Field><FieldLabel>Provider id</FieldLabel><Input readOnly={readOnly} value={pinnedProviderId ?? string(model.providerId)} disabled={Boolean(pinnedProviderId)} onChange={(e) => update("providerId", e.target.value)} placeholder="openai" /></Field>
           <Field><FieldLabel>API kind</FieldLabel><Input readOnly={readOnly} value={pinnedApiKind ?? string(model.apiKind)} disabled={Boolean(pinnedApiKind)} onChange={(e) => update("apiKind", e.target.value)} placeholder="openai:responses" /></Field>
-          <Field><FieldLabel>Model</FieldLabel><Input readOnly={readOnly} value={string(model.model)} onChange={(e) => update("model", e.target.value)} placeholder="gpt-5.5" /></Field>
+          <Field><FieldLabel>Model</FieldLabel><Input readOnly={readOnly} value={string(model.model)} onChange={(e) => update("model", e.target.value)} placeholder="gpt-6.2-sol" /></Field>
         </div>
       )}
     </div>
+  );
+}
+
+function findModel(models: readonly ModelOption[], route: Record<string, unknown> | ModelConfig): ModelOption | undefined {
+  const fields = route as Record<string, unknown>;
+  return models.find(
+    (option) =>
+      option.providerId === string(fields.providerId) &&
+      option.apiKind === string(fields.apiKind) &&
+      option.model === string(fields.model),
   );
 }
 
@@ -1076,13 +1124,16 @@ export function modelPickerOptions(
   return [...catalog.values()].sort(compareModelOptions);
 }
 
-/** Prefer the provider's newest models while keeping ordering deterministic. */
+/**
+ * Prefer the newest models (by release date, else the provider's creation
+ * time) while keeping ordering deterministic.
+ */
 export function compareModelOptions(
   left: ModelOption,
   right: ModelOption,
 ): number {
-  const leftCreated = left.createdAtMs ?? null;
-  const rightCreated = right.createdAtMs ?? null;
+  const leftCreated = modelReleaseMs(left) ?? null;
+  const rightCreated = modelReleaseMs(right) ?? null;
   if (
     leftCreated !== null &&
     rightCreated !== null &&
@@ -1108,11 +1159,16 @@ function formatModelCreatedAt(createdAtMs: number): string {
 }
 
 function ModelCapabilities({ option }: { option: ModelOption }) {
+  const price = formatModelPrice(option.pricing, { long: true });
   const details = [
-    option.createdAtMs ? `created ${formatModelCreatedAt(option.createdAtMs)}` : null,
+    option.releasedAt
+      ? `released ${formatReleasedAt(option.releasedAt)}`
+      : option.createdAtMs ? `created ${formatModelCreatedAt(option.createdAtMs)}` : null,
     option.capabilities.maxInputTokens ? `${option.capabilities.maxInputTokens.toLocaleString()} input tokens` : null,
     option.capabilities.maxOutputTokens ? `${option.capabilities.maxOutputTokens.toLocaleString()} output tokens` : null,
+    formatInputTypes(option.inputTypes) ?? null,
     option.capabilities.parallelToolUse === true ? "parallel tools" : null,
+    price ?? null,
   ].filter(Boolean);
   return (
     <p className="text-xs text-muted-foreground">
@@ -1141,7 +1197,7 @@ function runControlsSummary(config: SessionConfig): string[] {
   ].filter((part): part is string => Boolean(part));
 }
 
-function AdvancedFields({ config, change }: { config: RecordValue; change: (fn: (next: RecordValue) => void) => void }) {
+function AdvancedFields({ config, change, model }: { config: RecordValue; change: (fn: (next: RecordValue) => void) => void; model?: ModelOption }) {
   const parts = runControlsSummary(config);
   const toolChoice = record(record(config.generation).toolChoice);
   return (
@@ -1153,19 +1209,19 @@ function AdvancedFields({ config, change }: { config: RecordValue; change: (fn: 
       contentClassName="gap-6"
     >
       <SettingsGroup title="Generation" description="Defaults applied to every run.">
-        <GenerationFields config={config} change={change} />
+        <GenerationFields config={config} change={change} model={model} />
       </SettingsGroup>
       <SettingsGroup title="Run limits" description="Leave unset to use the engine budget.">
         <LimitsFields config={config} change={change} />
       </SettingsGroup>
       <SettingsGroup title="Context compaction" description="Control how long sessions compact prior context.">
-        <ContextFields config={config} change={change} />
+        <ContextFields config={config} change={change} model={model} />
       </SettingsGroup>
     </SettingsDisclosure>
   );
 }
 
-function GenerationFields({ config, change }: { config: RecordValue; change: (fn: (next: RecordValue) => void) => void }) {
+function GenerationFields({ config, change, model }: { config: RecordValue; change: (fn: (next: RecordValue) => void) => void; model?: ModelOption }) {
   const readOnly = useContext(ConfigReadOnlyContext);
   const generation = record(config.generation);
   const supportsProcessingTier = supportsOpenAiProcessingTier({ model: record(config.model) });
@@ -1185,9 +1241,12 @@ function GenerationFields({ config, change }: { config: RecordValue; change: (fn
         <Input readOnly={readOnly}
           type="number"
           min="0"
+          max={model?.capabilities.maxOutputTokens ?? undefined}
           value={numberString(generation.maxOutputTokens)}
           onChange={(e) => update("maxOutputTokens", parseNumber(e.target.value))}
-          placeholder="Provider default"
+          placeholder={model?.defaults?.maxOutputTokens
+            ? `Model default: ${model.defaults.maxOutputTokens.toLocaleString()}`
+            : "Provider default"}
         />
       </Field>
       <Field>
@@ -1267,11 +1326,12 @@ function LimitsFields({ config, change }: { config: RecordValue; change: (fn: (n
   return <div className="grid gap-3 sm:grid-cols-2"><Field><FieldLabel>Max turns</FieldLabel><Input readOnly={readOnly} type="number" min="1" value={numberString(limits.maxTurns)} onChange={(e) => update("maxTurns", e.target.value)} /></Field></div>;
 }
 
-function ContextFields({ config, change }: { config: RecordValue; change: (fn: (next: RecordValue) => void) => void }) {
+function ContextFields({ config, change, model }: { config: RecordValue; change: (fn: (next: RecordValue) => void) => void; model?: ModelOption }) {
   const readOnly = useContext(ConfigReadOnlyContext);
   const context = record(config.context);
   const compaction = record(context.compaction);
   const mode = string(compaction.mode) || "default";
+  const modelCompaction = model?.defaults?.compaction?.mode;
   const update = (key: string, value: unknown) => change((next) => {
     const context = record(next.context);
     const compact = record(context.compaction);
@@ -1280,7 +1340,7 @@ function ContextFields({ config, change }: { config: RecordValue; change: (fn: (
     if (Object.keys(compact).length) context.compaction = compact; else delete context.compaction;
     if (Object.keys(context).length) next.context = context; else delete next.context;
   });
-  return <div className="grid gap-3 sm:grid-cols-2"><Field><FieldLabel>Mode</FieldLabel><Select disabled={readOnly} value={mode} onValueChange={(value) => update("mode", value === "default" ? undefined : value)}><SelectTrigger className="w-full"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="default">Engine default</SelectItem><SelectItem value="disabled">Disabled</SelectItem><SelectItem value="providerTriggered">Provider triggered</SelectItem><SelectItem value="providerStandalone">Engine managed standalone</SelectItem></SelectContent></Select><FieldDescription>Engine default uses standalone compaction. Unknown context limits recover when the provider reports a full context window.</FieldDescription></Field><Field><FieldLabel>Input limit tokens</FieldLabel><Input readOnly={readOnly} type="number" min="1" value={numberString(context.inputLimitTokens)} onChange={(e) => change((next) => { const updated = record(next.context); const value = parseNumber(e.target.value); if (value === undefined) delete updated.inputLimitTokens; else updated.inputLimitTokens = value; if (Object.keys(updated).length) next.context = updated; else delete next.context; })} /><FieldDescription>Override the usable input capacity. Leave blank to use reported capacity or error-driven recovery.</FieldDescription></Field>{mode === "providerTriggered" || mode === "providerStandalone" ? <Field><FieldLabel>Compact threshold tokens</FieldLabel><Input readOnly={readOnly} type="number" min="0" value={numberString(compaction.compactThresholdTokens)} onChange={(e) => update("compactThresholdTokens", parseNumber(e.target.value))} /></Field> : null}{mode === "providerStandalone" ? <Field><FieldLabel>Target tokens</FieldLabel><Input readOnly={readOnly} type="number" min="0" value={numberString(compaction.targetTokens)} onChange={(e) => update("targetTokens", parseNumber(e.target.value))} /></Field> : null}</div>;
+  return <div className="grid gap-3 sm:grid-cols-2"><Field><FieldLabel>Mode</FieldLabel><Select disabled={readOnly} value={mode} onValueChange={(value) => update("mode", value === "default" ? undefined : value)}><SelectTrigger className="w-full"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="default">{modelCompaction ? `Model default (${compactionModeLabels[modelCompaction] ?? modelCompaction})` : "Engine default (standalone)"}</SelectItem><SelectItem value="disabled">Disabled</SelectItem><SelectItem value="providerTriggered">Provider triggered</SelectItem><SelectItem value="providerStandalone">Engine managed standalone</SelectItem></SelectContent></Select><FieldDescription>Unset uses the model&apos;s default compaction, else standalone. Unknown context limits recover when the provider reports a full context window.</FieldDescription></Field><Field><FieldLabel>Input limit tokens</FieldLabel><Input readOnly={readOnly} type="number" min="1" value={numberString(context.inputLimitTokens)} placeholder={model?.capabilities.maxInputTokens ? `Model limit: ${model.capabilities.maxInputTokens.toLocaleString()}` : undefined} onChange={(e) => change((next) => { const updated = record(next.context); const value = parseNumber(e.target.value); if (value === undefined) delete updated.inputLimitTokens; else updated.inputLimitTokens = value; if (Object.keys(updated).length) next.context = updated; else delete next.context; })} /><FieldDescription>Override the usable input capacity. Leave blank to use the model&apos;s known limit or error-driven recovery.</FieldDescription></Field>{mode === "providerTriggered" || mode === "providerStandalone" ? <Field><FieldLabel>Compact threshold tokens</FieldLabel><Input readOnly={readOnly} type="number" min="0" value={numberString(compaction.compactThresholdTokens)} onChange={(e) => update("compactThresholdTokens", parseNumber(e.target.value))} /></Field> : null}{mode === "providerStandalone" ? <Field><FieldLabel>Target tokens</FieldLabel><Input readOnly={readOnly} type="number" min="0" value={numberString(compaction.targetTokens)} onChange={(e) => update("targetTokens", parseNumber(e.target.value))} /></Field> : null}</div>;
 }
 
 function FeaturePanel({
@@ -1416,7 +1476,7 @@ function VfsFields({
               ...attachments,
               {
                 path: nextPath,
-                access: "edit",
+                access: nextWorkspace.managedBy ? "read" : "edit",
                 workspaceId: nextWorkspace.workspaceId,
               },
             ])}
@@ -1430,6 +1490,9 @@ function VfsFields({
         )}
         {attachments.map((attachment, index) => {
           const snapshot = "snapshotRef" in attachment;
+          // A managed workspace is read-only: only read access is offered.
+          const managedBy = snapshot ? undefined : workspaceOptions.get(string(attachment.workspaceId))?.managedBy;
+          const access = string(attachment.access) || "edit";
           return (
             <div
               key={index}
@@ -1456,6 +1519,7 @@ function VfsFields({
                         disabled={readOnly || workspacesLoading}
                         onValueChange={(workspaceId) => updateAttachment(index, (next) => {
                           next.workspaceId = workspaceId;
+                          if (workspaceId && workspaceOptions.get(workspaceId)?.managedBy) next.access = "read";
                         })}
                       >
                         <SelectTrigger className="w-full">
@@ -1503,18 +1567,25 @@ function VfsFields({
                 <Field>
                   <FieldLabel>Access</FieldLabel>
                   <Select
-                    value={string(attachment.access) || "edit"}
-                    disabled={readOnly || snapshot}
+                    value={access}
+                    disabled={readOnly || snapshot || (managedBy !== undefined && access === "read")}
                     onValueChange={(access) => updateAttachment(index, (next) => {
                       next.access = access;
                     })}
                   >
-                    <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
+                    <SelectTrigger className="w-full" aria-label="Access"><SelectValue /></SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="edit">Read and write</SelectItem>
+                      {(!managedBy || access === "edit") && <SelectItem value="edit" disabled={managedBy !== undefined}>Read and write</SelectItem>}
                       <SelectItem value="read">Read only</SelectItem>
                     </SelectContent>
                   </Select>
+                  {managedBy && (
+                    <p className={cn("text-xs", access === "edit" ? "text-destructive" : "text-muted-foreground")}>
+                      {access === "edit"
+                        ? managedWorkspaceEditMessage(string(attachment.workspaceId), managedBy)
+                        : `Managed by ${ownerName(managedBy)}: read only.`}
+                    </p>
+                  )}
                 </Field>
               </div>
               <Button disabled={readOnly}

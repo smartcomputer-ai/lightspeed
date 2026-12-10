@@ -1,10 +1,11 @@
-//! Generic credential registry contracts: grants, secrets, and the token broker.
+//! Generic credential registry contracts: credentials, secrets, and the token broker.
 //!
 //! This crate owns provider-independent control-plane models and store traits
 //! for the credential substrate. Concrete persistence adapters, such as
-//! `store-pg`, implement these traits outside this crate; OAuth and provider
-//! drivers arrive in later milestones. Secret values only ever cross these
-//! boundaries wrapped in [`SecretValue`], whose `Debug` output is redacted.
+//! `store-pg`, implement these traits outside this crate. OAuth tokens are
+//! obtained outside the runtime; this crate stores, refreshes, and serves
+//! them. Secret values only ever cross these boundaries wrapped in
+//! [`SecretValue`], whose `Debug` output is redacted.
 
 use harness::{StringIdError, validate_general_string_id};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
@@ -90,73 +91,66 @@ macro_rules! credential_string_id {
     };
 }
 
-credential_string_id!(CredentialGrantId);
+credential_string_id!(CredentialId);
 credential_string_id!(SecretId);
 credential_string_id!(OAuthClientId);
-credential_string_id!(CredentialFlowId);
 credential_string_id!(CredentialProviderId);
 
 mod broker;
-mod flow;
 mod github;
-mod grants;
 mod headers;
 mod locks;
 mod mcp_oauth;
 mod memory;
 mod oauth;
 mod providers;
+mod records;
 mod safe_http;
 mod secrets;
 
 pub use broker::{
-    CredentialBrokerError, CredentialTokenBroker, DEFAULT_REFRESH_EXPIRY_MARGIN_MS,
-    GrantTokenSource, OAuthRefreshRuntime, RegistryTokenBroker, TokenAudience, audience_covers,
-};
-pub use flow::{
-    CredentialCallback, DEFAULT_CREDENTIAL_FLOW_TTL_MS, OAuthFlowService, StartCredentialFlow,
-    StartedCredentialFlow,
+    CredentialBrokerError, CredentialTokenBroker, CredentialTokenSource,
+    DEFAULT_REFRESH_EXPIRY_MARGIN_MS, OAuthRefreshRuntime, RegistryTokenBroker, TokenAudience,
+    audience_covers,
 };
 pub use github::{
     DEFAULT_GITHUB_API_BASE_URL, GitHubApiClient, GitHubAppError, GitHubAppRuntime,
-    GitHubInstallation, GitHubInstallationGrantMetadata, GitHubInstallationToken,
+    GitHubInstallation, GitHubInstallationCredentialMetadata, GitHubInstallationToken,
     HttpGitHubApiClient, SECRET_KIND_GITHUB_APP_PRIVATE_KEY, sign_github_app_jwt,
     validate_github_app_private_key,
-};
-pub use grants::{
-    CreateCredentialGrantRecord, CredentialGrantExposure, CredentialGrantRecord,
-    CredentialGrantStatus, CredentialGrantStore, CredentialGrantTokenRefresh,
-    CredentialProviderKind, ListCredentialGrants, TokenCredentialUpdate,
 };
 pub use headers::{
     CredentialHeaderError, HeaderCredentialError, REQUEST_HEADER_NAME_MAX_LEN,
     REQUEST_HEADER_VALUE_MAX_LEN, REQUEST_HEADERS_MAX, RequestHeaderError, RequestHeaderPolicy,
     RequestHeaderValue, RequestHeaders, credential_header_value, resolve_credential_header,
 };
-pub use locks::{GrantLockGuard, GrantRefreshLock, InMemoryGrantLocks};
+pub use locks::{CredentialLockGuard, CredentialRefreshLock, InMemoryCredentialLocks};
 pub use mcp_oauth::{
-    CimdConfig, HttpOAuthMetadataClient, McpOAuthChallenge, McpOAuthDriver, McpOAuthError,
-    McpOAuthTarget, McpOAuthTokenContext, OAuthMetadataClient, ProtectedResourceMetadata,
-    mcp_oauth_client_id, parse_mcp_oauth_challenge,
+    HttpOAuthMetadataClient, McpOAuthChallenge, McpOAuthError, McpOAuthTokenContext,
+    OAuthMetadataClient, parse_mcp_oauth_challenge,
 };
 pub use memory::{
-    InMemoryCredentialFlowStore, InMemoryCredentialGrantStore, InMemoryCredentialProviderStore,
-    InMemoryOAuthClientStore, InMemorySecretStore,
+    InMemoryCredentialProviderStore, InMemoryCredentialStore, InMemoryOAuthClientStore,
+    InMemorySecretStore,
 };
 pub use oauth::{
-    CreateCredentialFlowRecord, CreateOAuthClientRecord, CredentialFlowRecord,
-    CredentialFlowStatus, CredentialFlowStore, FinishCredentialFlow, HttpOAuthTokenClient,
-    OAuthClientRecord, OAuthClientStore, OAuthTokenClient, OAuthTokenError, OAuthTokenGrant,
-    OAuthTokenRequest, OAuthTokenResponse, SECRET_KIND_OAUTH_ACCESS_TOKEN,
-    SECRET_KIND_OAUTH_CLIENT_SECRET, SECRET_KIND_OAUTH_PKCE_VERIFIER,
-    SECRET_KIND_OAUTH_REFRESH_TOKEN, TokenEndpointAuthMethod, build_authorization_url,
-    generate_pkce_verifier, generate_state, pkce_challenge_s256, state_hash,
+    CreateOAuthClientRecord, HttpOAuthTokenClient, OAuthClientRecord, OAuthClientStore,
+    OAuthTokenClient, OAuthTokenError, OAuthTokenGrant, OAuthTokenRequest, OAuthTokenResponse,
+    SECRET_KIND_OAUTH_ACCESS_TOKEN, SECRET_KIND_OAUTH_CLIENT_SECRET,
+    SECRET_KIND_OAUTH_REFRESH_TOKEN, TokenEndpointAuthMethod,
 };
 pub use providers::{
     CreateCredentialProviderRecord, CredentialProviderConfig, CredentialProviderRecord,
     CredentialProviderStatus, CredentialProviderStore, GitHubAppConfig,
     MODEL_ENDPOINT_HEADER_POLICY, ModelApiKeyConfig, ModelEndpointConfig, ModelEndpointOnlyConfig,
-    ModelOAuthConfig, model_api_key_not_set_message, model_auth_provider_id,
+    ModelOAuthConfig, OWN_VAULT_PROVIDER_BINDABLE_DEFAULT, ReplaceCredentialProviderRecord,
+    model_api_key_not_set_message, model_auth_provider_id,
+};
+pub use records::{
+    CreateCredentialRecord, CredentialExposure, CredentialProviderKind, CredentialRecord,
+    CredentialStatus, CredentialStore, CredentialTokenRefresh, ListCredentials,
+    SHARED_VAULT_BROKERED_AUDIENCE_REQUIRED, TokenCredentialUpdate,
+    validate_shared_vault_credential,
 };
 pub use safe_http::{
     DEFAULT_OAUTH_HTTP_MAX_BODY_BYTES, DEFAULT_OAUTH_HTTP_MAX_HEADER_BYTES,
@@ -170,11 +164,11 @@ pub use secrets::{
 };
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum CredentialRegistryError {
-    #[error("credential grant already exists: {grant_id}")]
-    GrantAlreadyExists { grant_id: CredentialGrantId },
+    #[error("credential already exists: {credential_id}")]
+    CredentialAlreadyExists { credential_id: CredentialId },
 
-    #[error("credential grant not found: {grant_id}")]
-    GrantNotFound { grant_id: CredentialGrantId },
+    #[error("credential not found: {credential_id}")]
+    CredentialNotFound { credential_id: CredentialId },
 
     #[error("secret already exists: {secret_id}")]
     SecretAlreadyExists { secret_id: SecretId },
@@ -193,24 +187,6 @@ pub enum CredentialRegistryError {
 
     #[error("credential provider not found: {provider_id}")]
     ProviderNotFound { provider_id: CredentialProviderId },
-
-    #[error("credential flow already exists: {flow_id}")]
-    FlowAlreadyExists { flow_id: CredentialFlowId },
-
-    #[error("credential flow not found: {flow_id}")]
-    FlowNotFound { flow_id: CredentialFlowId },
-
-    #[error("credential flow was already consumed: {flow_id}")]
-    FlowAlreadyConsumed { flow_id: CredentialFlowId },
-
-    #[error("credential flow was already completed: {flow_id}")]
-    FlowAlreadyCompleted { flow_id: CredentialFlowId },
-
-    #[error("credential flow is expired: {flow_id}")]
-    FlowExpired { flow_id: CredentialFlowId },
-
-    #[error("authorization callback state is unknown or no longer valid")]
-    UnknownCallbackState,
 
     #[error("invalid credential registry request: {message}")]
     InvalidInput { message: String },

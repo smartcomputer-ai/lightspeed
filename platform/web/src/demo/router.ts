@@ -7,6 +7,8 @@ import { watchRoutes } from "./routes/watch";
 import { Hono } from "hono";
 import type { DemoStore } from "./store";
 import { adminRoutes } from "./routes/admin";
+import { universeVaultRoutes, vaultAdminRoutes, vaultRuleRoutes } from "./routes/vaults";
+import { templateRoutes } from "./routes/templates";
 import { authRoutes } from "./routes/auth";
 import { botRoutes, hookRoutes } from "./routes/bots";
 import { environmentRoutes } from "./routes/environments";
@@ -82,6 +84,7 @@ export function createDemoRouter(store: DemoStore): Hono {
   const api = new Hono();
   api.route("/", platformRoutes(store));
   api.route("/", adminRoutes(store));
+  api.route("/", vaultAdminRoutes(store));
   for (const routes of [
     sessionRoutes,
     transcriptionRoutes,
@@ -91,11 +94,14 @@ export function createDemoRouter(store: DemoStore): Hono {
     mcpRoutes,
     secretRoutes,
     botRoutes,
+    universeVaultRoutes,
   ]) {
     api.route("/universes", routes(store));
   }
   app.route("/api/ui", api);
   app.route("/api/v1/platform", organizationRoutes(store));
+  app.route("/api/v1/platform", vaultRuleRoutes(store));
+  app.route("/api/v1/platform", templateRoutes(store));
   app.route("/api/v1/universes", watchRoutes(store));
   app.route("/api/v1/universes", demoBlobContent(store));
 

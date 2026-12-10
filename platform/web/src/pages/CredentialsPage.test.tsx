@@ -5,7 +5,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { SecretGrant } from "@/api";
+import type { SecretCredential } from "@/api";
 import { PermissionIdentityProvider } from "@/lib/permissions";
 import { CredentialsPage, isReplaceable } from "./CredentialsPage";
 import { settleQueries } from "@/test/settle-queries";
@@ -14,26 +14,26 @@ const mocks = vi.hoisted(() => ({ api: vi.fn() }));
 vi.mock("@/api", async (original) => ({ ...await original<typeof import("@/api")>(), api: mocks.api }));
 vi.mock("@/lib/universes", () => ({ useActiveUniverse: () => ({ universe: { id: "universe", role: "operator", actions: [...universeActions(["operator"])], handle: "test", name: "Test" }, handle: "test", isLoading: false }) }));
 
-function grant(grantId: string, providerKind: string, extra: Partial<SecretGrant> = {}): SecretGrant {
+function credential(credentialId: string, providerKind: string, extra: Partial<SecretCredential> = {}): SecretCredential {
   return {
-    grantId, providerId: grantId, providerKind, displayName: `${grantId} credential`, status: "active", exposure: "brokered",
-    createdBy: { kind: "local" }, hasAccessToken: true, hasRefreshToken: false, leaseCount: 0, createdAtMs: 1, updatedAtMs: 1, ...extra,
+    credentialId, providerId: credentialId, providerKind, displayName: `${credentialId} credential`, status: "active", exposure: "brokered",
+    createdBy: { kind: "local" }, hasSecret: true, hasRefreshToken: false, leaseCount: 0, createdAtMs: 1, updatedAtMs: 1, ...extra,
   };
 }
 const reusable = [
-  grant("bearer", "staticToken"),
-  grant("environment", "staticToken", { providerId: "environment-secret" }),
-  grant("installation", "gitHubApp", { providerId: "github-app:1" }),
-  grant("oauth", "customOAuth", { hasRefreshToken: true }),
+  credential("bearer", "staticToken"),
+  credential("environment", "staticToken", { providerId: "environment-secret" }),
+  credential("installation", "gitHubApp", { providerId: "github-app:1" }),
+  credential("oauth", "customOAuth", { hasRefreshToken: true }),
 ];
 const hidden = [
-  grant("mcp-login", "mcpOAuth"),
-  grant("model-login", "modelOAuth"),
-  grant("model-key", "modelApiKey"),
-  grant("model-endpoint", "modelEndpoint"),
+  credential("mcp-login", "mcpOAuth"),
+  credential("model-login", "modelOAuth"),
+  credential("model-key", "modelApiKey"),
+  credential("model-endpoint", "modelEndpoint"),
 ];
 const app = {
-  providerId: "github-app:1", providerKind: "gitHubApp", displayName: "Acme App", hasCredential: true, status: "active",
+  providerId: "github-app:1", providerKind: "gitHubApp", displayName: "Acme App", hasSecret: true, status: "active",
   config: { type: "githubApp", appId: "1", apiBaseUrl: "https://api.github.com" }, createdAtMs: 1, updatedAtMs: 1,
 };
 let root: Root;
@@ -44,8 +44,8 @@ beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   mocks.api.mockReset().mockImplementation(async (_method: string, path: string) => {
     if (path.endsWith("/access")) return { actions: ["read", "configureResource"], resources: [] };
-    if (path.endsWith("/secrets")) return { providers: [], grants: [...hidden, ...reusable] };
-    if (path.endsWith("/integrations/github")) return { apps: [app], grants: [reusable[2]] };
+    if (path.endsWith("/secrets")) return { providers: [], credentials: [...hidden, ...reusable] };
+    if (path.endsWith("/integrations/github")) return { apps: [app], credentials: [reusable[2]] };
     throw new Error(`Unexpected request: ${path}`);
   });
   client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
@@ -61,6 +61,18 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
+/// The topmost open dialog.
+const topDialog = () => [...document.body.querySelectorAll<HTMLElement>('[role="dialog"]')].at(-1)!;
+const buttonIn = (scope: ParentNode, label: string) => [...scope.querySelectorAll<HTMLButtonElement>("button")].find((node) => node.textContent?.trim() === label);
+/// Opens a credential's details from its row.
+async function openDetails(name: string) {
+  const trigger = container.querySelector<HTMLButtonElement>(`[aria-label="Details for ${name}"]`);
+  expect(trigger, `Missing details for ${name}`).not.toBeNull();
+  await act(async () => trigger!.click());
+  await settleQueries(client);
+  return topDialog();
+}
+
 it("lists reusable credentials only and points model and MCP logins at their pages", async () => {
   await act(async () => root.render(
     <QueryClientProvider client={client}><PermissionIdentityProvider userId="user" platformAdmin={false}><MemoryRouter>
@@ -71,8 +83,8 @@ it("lists reusable credentials only and points model and MCP logins at their pag
 
   const table = container.querySelector("table")!;
   expect(table.querySelectorAll("tbody tr")).toHaveLength(reusable.length);
-  for (const credential of reusable) expect(table.textContent).toContain(`${credential.grantId} credential`);
-  for (const credential of hidden) expect(container.textContent).not.toContain(`${credential.grantId} credential`);
+  for (const credential of reusable) expect(table.textContent).toContain(`${credential.credentialId} credential`);
+  for (const credential of hidden) expect(container.textContent).not.toContain(`${credential.credentialId} credential`);
   expect(table.textContent).toContain("Environment secret");
   expect(table.textContent).toContain("GitHub App");
 
@@ -80,16 +92,23 @@ it("lists reusable credentials only and points model and MCP logins at their pag
   expect(links).toMatchObject({ Models: "/u/test/models", "MCP servers": "/u/test/mcp-servers" });
   expect(container.textContent).toContain("GitHub Apps");
   expect(container.textContent).toContain("Acme App");
-  expect(container.textContent).toContain("1 installation granted");
-  expect(container.querySelector('[aria-label="Revoke bearer credential"]')).not.toBeNull();
+  expect(container.textContent).toContain("1 installation connected");
+  // Registered and connected with the CLI: nothing here configures an App.
+  expect(container.querySelector('table[aria-label="GitHub Apps"] button')).toBeNull();
+  expect(container.textContent).not.toContain("Connect a GitHub App");
+  // A row opens its details, whose footer holds the credential's actions.
+  const details = await openDetails("bearer credential");
+  expect(details.textContent).toContain("bearer");
+  expect(buttonIn(details, "Revoke credential")).toBeTruthy();
+  expect(buttonIn(details, "Replace value")).toBeTruthy();
 });
 
 it("offers a new value only for active tokens and environment secrets", () => {
-  expect(isReplaceable(grant("bearer", "staticToken"))).toBe(true);
-  expect(isReplaceable(grant("environment", "staticToken", { providerId: "environment-secret" }))).toBe(true);
-  expect(isReplaceable(grant("revoked", "staticToken", { status: "revoked" }))).toBe(false);
-  expect(isReplaceable(grant("installation", "gitHubApp"))).toBe(false);
-  expect(isReplaceable(grant("oauth", "customOAuth"))).toBe(false);
+  expect(isReplaceable(credential("bearer", "staticToken"))).toBe(true);
+  expect(isReplaceable(credential("environment", "staticToken", { providerId: "environment-secret" }))).toBe(true);
+  expect(isReplaceable(credential("revoked", "staticToken", { status: "revoked" }))).toBe(false);
+  expect(isReplaceable(credential("installation", "gitHubApp"))).toBe(false);
+  expect(isReplaceable(credential("oauth", "customOAuth"))).toBe(false);
 });
 
 it("replaces an environment secret's value exactly, under the same credential", async () => {
@@ -105,14 +124,23 @@ it("replaces an environment secret's value exactly, under the same credential", 
   ));
   await settleQueries(client);
 
-  // GitHub App installations and OAuth have no such action.
+  // GitHub App installations and OAuth have no such action, in their row or details.
   expect(container.querySelector('[aria-label="Replace value of installation credential"]')).toBeNull();
   expect(container.querySelector('[aria-label="Replace value of oauth credential"]')).toBeNull();
-  const trigger = container.querySelector<HTMLButtonElement>('[aria-label="Replace value of environment credential"]')!;
-  expect(trigger).not.toBeNull();
-  await act(async () => trigger.click());
+  expect(buttonIn(await openDetails("installation credential"), "Replace value")).toBeUndefined();
+  await act(async () => { await client.invalidateQueries(); });
+  root.render(<></>);
+  await act(async () => root.render(
+    <QueryClientProvider client={client}><PermissionIdentityProvider userId="user" platformAdmin={false}><MemoryRouter>
+      <CredentialsPage />
+    </MemoryRouter></PermissionIdentityProvider></QueryClientProvider>,
+  ));
+  await settleQueries(client);
+  // The value dialog opens over the details.
+  await act(async () => buttonIn(await openDetails("environment credential"), "Replace value")!.click());
+  await settleQueries(client);
 
-  const dialog = [...document.body.querySelectorAll<HTMLElement>('[role="dialog"]')].at(-1)!;
+  const dialog = topDialog();
   expect(dialog.textContent).toContain("keeps its ID");
   const field = dialog.querySelector<HTMLTextAreaElement>("textarea#replace-value")!;
   expect(field).not.toBeNull();
@@ -126,31 +154,31 @@ it("replaces an environment secret's value exactly, under the same credential", 
   await settleQueries(client);
 
   const call = mocks.api.mock.calls.find(([method, path]) => method === "POST" && (path as string).endsWith("/replace"));
-  expect(call?.[1]).toBe("/api/ui/universes/universe/secrets/grants/environment/replace");
-  expect(call?.[2]).toEqual({ value });
+  expect(call?.[1]).toBe("/api/ui/universes/universe/secrets/credentials/environment/replace");
+  expect(call?.[2]).toEqual({ secret: value });
 });
 
 
-const tracker = grant("tracker", "staticToken", { providerId: "static", displayName: "Issue tracker token", hasAccessToken: false });
-const crm = grant("crm-token", "staticToken", { providerId: "static", displayName: null, hasAccessToken: false });
+const tracker = credential("tracker", "staticToken", { providerId: "static", displayName: "Issue tracker token", hasSecret: false });
+const crm = credential("crm-token", "staticToken", { providerId: "static", displayName: null, hasSecret: false });
 const trackerServer = {
   serverId: "tracker", displayName: "Tracker", serverUrl: "https://tracker.example/mcp", defaultServerLabel: "tracker",
   execution: "runtime", exposure: "inject", approval: "never", allowPrivateNetwork: false, authPolicy: { type: "none" },
-  headers: { "x-api-key": { type: "credential", grantId: "tracker" } }, status: "active", revision: 1, createdAtMs: 1, updatedAtMs: 1,
+  headers: { "x-api-key": { type: "credential", credentialId: "tracker" } }, status: "active", revision: 1, createdAtMs: 1, updatedAtMs: 1,
 };
-const bearerServer = { ...trackerServer, serverId: "crm", displayName: null, headers: null, authPolicy: { type: "requiredBearer" }, credential: { type: "authGrant", grantId: "crm-token" } };
+const bearerServer = { ...trackerServer, serverId: "crm", displayName: null, headers: null, authPolicy: { type: "requiredBearer" }, credential: { type: "credential", credentialId: "crm-token" } };
 const gateway = {
-  providerId: "gateway", credentialId: "model:gateway", usableForModels: true, providerKind: "modelEndpoint", displayName: "Gateway",
-  config: { type: "modelEndpoint", endpoint: { baseUrl: "https://gateway.example/v1", apiKinds: ["openai:completions"], headers: { "x-tenant-key": { type: "credential", grantId: "tracker" } } } },
-  hasCredential: true, status: "active", createdAtMs: 1, updatedAtMs: 1,
+  providerId: "gateway", providerRowId: "model:gateway", usableForModels: true, providerKind: "modelEndpoint", displayName: "Gateway",
+  config: { type: "modelEndpoint", endpoint: { baseUrl: "https://gateway.example/v1", apiKinds: ["openai:completions"], headers: { "x-tenant-key": { type: "credential", credentialId: "tracker" } } } },
+  hasSecret: true, status: "active", createdAtMs: 1, updatedAtMs: 1,
 };
 
-async function renderWithMissingValues(grants: SecretGrant[]) {
+async function renderWithMissingValues(credentials: SecretCredential[]) {
   mocks.api.mockImplementation(async (method: string, path: string) => {
-    if (path.endsWith("/secrets")) return { providers: [gateway], grants: [...reusable, ...grants] };
+    if (path.endsWith("/secrets")) return { providers: [gateway], credentials: [...reusable, ...credentials] };
     if (path.endsWith("/mcp-servers")) return [trackerServer, bearerServer];
-    if (path.endsWith("/integrations/github")) return { apps: [], grants: [] };
-    if (method === "POST" && path.endsWith("/replace")) return { ...tracker, hasAccessToken: true };
+    if (path.endsWith("/integrations/github")) return { apps: [], credentials: [] };
+    if (method === "POST" && path.endsWith("/replace")) return { ...tracker, hasSecret: true };
     throw new Error(`Unexpected request: ${path}`);
   });
   await act(async () => root.render(
@@ -170,9 +198,15 @@ it("marks each credential without a value and lists them at the top with where t
   const row = (name: string) => rows.find((candidate) => candidate.textContent?.includes(name))!;
   expect(row("Issue tracker token").textContent).toContain("No value yet");
   expect(row("bearer credential").textContent).not.toContain("No value yet");
-  const rowAction = row("Issue tracker token").querySelector<HTMLButtonElement>('[aria-label="Set value of Issue tracker token"]')!;
-  expect(rowAction.title).toBe("Set value");
+  // Its row offers to set it; a token with a value, to replace it.
+  expect(row("Issue tracker token").querySelector('[aria-label="Set value of Issue tracker token"]')?.textContent).toBe("Set value");
   expect(row("bearer credential").querySelector('[aria-label="Replace value of bearer credential"]')).not.toBeNull();
+  // Its details say so and offer to set it, not to replace it.
+  const details = await openDetails("Issue tracker token");
+  expect(details.textContent).toContain("Anything that uses it fails until its value is set.");
+  expect(details.textContent).toContain("Used by");
+  expect(buttonIn(details, "Set value")).toBeTruthy();
+  expect(buttonIn(details, "Replace value")).toBeUndefined();
 
   expect(callout()!.textContent).toContain("1 credential needs a value");
   const entries = [...callout()!.querySelectorAll("li")];
@@ -215,6 +249,48 @@ it("sets the first value of a credential from the callout, without talk of repla
   await settleQueries(client);
 
   const call = mocks.api.mock.calls.find(([method, path]) => method === "POST" && (path as string).endsWith("/replace"));
-  expect(call?.[1]).toBe("/api/ui/universes/universe/secrets/grants/tracker/replace");
-  expect(call?.[2]).toEqual({ value: "tracker-secret" });
+  expect(call?.[1]).toBe("/api/ui/universes/universe/secrets/credentials/tracker/replace");
+  expect(call?.[2]).toEqual({ secret: "tracker-secret" });
+});
+
+it("lists what shared vaults hold in the same table, marked with their vault and with no way to change them", async () => {
+  const TEAM = "6c696768-7473-4065-8064-0000000000a1";
+  const implementation = mocks.api.getMockImplementation()!;
+  mocks.api.mockImplementation(async (method: string, path: string) => {
+    if (path.endsWith("/secrets")) return {
+      providers: [], credentials: [reusable[0]],
+      shared: { providers: [], credentials: [
+        credential("tracker", "staticToken", { displayName: "Tracker token", vault: TEAM, audience: "https://tracker.example.com" }),
+        credential("deploy", "staticToken", { displayName: "Deploy key", vault: TEAM, exposure: "retrievable", hasSecret: false }),
+        credential("gone", "staticToken", { displayName: "Gone token", vault: TEAM, status: "revoked" }),
+      ] },
+    };
+    if (path.endsWith("/vaults")) return { vaults: [{ vaultId: "universe", own: true, position: 0, handle: null, displayName: null }, { vaultId: TEAM, own: false, position: 1, handle: "team", displayName: null }] };
+    return implementation(method, path);
+  });
+  await act(async () => root.render(
+    <QueryClientProvider client={client}><PermissionIdentityProvider userId="user" platformAdmin={false}><MemoryRouter>
+      <CredentialsPage />
+    </MemoryRouter></PermissionIdentityProvider></QueryClientProvider>,
+  ));
+  await settleQueries(client);
+  expect(container.textContent).not.toContain("Shared with this universe");
+  expect(container.querySelector('table[aria-label="Shared credentials"]')).toBeNull();
+  const rows = [...container.querySelector("table")!.querySelectorAll("tbody tr")];
+  const shared = rows.filter((row) => row.textContent!.includes("Shared from"));
+  // A vault without a display name is named by its handle; a revoked one is left out.
+  expect(shared.map((row) => row.querySelector("td .font-medium")!.textContent)).toEqual(["Tracker token", "Deploy key"]);
+  expect(shared.map((row) => row.textContent!.includes("Shared from vault team"))).toEqual([true, true]);
+  expect(shared[1]!.textContent).toContain("No value yet");
+  // Neither their rows nor their details offer anything to change.
+  expect(shared.some((row) => row.querySelector('[aria-label^="Replace value"], [aria-label^="Set value"]'))).toBe(false);
+  const details = await openDetails("Tracker token");
+  expect(details.textContent).toContain("From the shared vault team");
+  expect(details.textContent).toContain("https://tracker.example.com");
+  expect(buttonIn(details, "Revoke credential")).toBeUndefined();
+  expect(buttonIn(details, "Replace value")).toBeUndefined();
+  expect(buttonIn(details, "Set value")).toBeUndefined();
+  // The universe's own credential comes first.
+  expect(rows[0]!.textContent).not.toContain("Shared from");
+  expect(container.textContent).not.toContain("Gone token");
 });

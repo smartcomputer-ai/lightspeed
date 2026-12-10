@@ -143,7 +143,7 @@ async fn descriptions_match_call_results_without_changing_provider_input_contrac
                 model: if api_kind == ProviderApiKind::AnthropicMessages {
                     "claude-opus-4-8"
                 } else {
-                    "gpt-5.1"
+                    "gpt-6.1-terra"
                 }
                 .into(),
             },
@@ -163,6 +163,7 @@ async fn descriptions_match_call_results_without_changing_provider_input_contrac
             processing_tier: None,
             compaction: None,
             params: None,
+            input_types: None,
         };
         let ordinary = render(&blobs, &request).await;
         request.code_mode = Some(CodeModePresentation {

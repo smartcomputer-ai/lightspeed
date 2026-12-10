@@ -23,7 +23,12 @@ const literalValueKeywords = new Set([
   "uniqueItems",
   "writeOnly",
 ]);
-const universeMethods = (manifest.operations ?? []).filter((entry) => entry.scope === "universe");
+// Vault methods address a vault named by the `vault` path field. A tool
+// always works on the universe's own vault, whose id is the universe's, so
+// the field is bound from the request's universe rather than advertised.
+const universeMethods = (manifest.operations ?? []).filter(
+  (entry) => entry.scope === "universe" || entry.scope === "vault",
+);
 for (const entry of universeMethods) {
   if (typeof entry.summary !== "string" || entry.summary.trim().length === 0) {
     throw new Error(`method ${entry.operationId} is missing summary documentation`);
@@ -56,12 +61,19 @@ const tools = methods.map((entry) => {
     description: entry.description,
     paramsType: entry.params.type,
     resultType: entry.result.type,
-    inputSchema: standaloneSchema(entry.params.schema, entry.operationId, "params", excludeParams.get(entry.operationId)),
+    ...(entry.scope === "vault" ? { ownVault: true } : {}),
+    inputSchema: standaloneSchema(
+      entry.params.schema,
+      entry.operationId,
+      "params",
+      excludeParams.get(entry.operationId),
+      entry.scope === "vault" ? ownVaultField(entry) : undefined,
+    ),
   };
 });
 
 for (const entry of manifest.operations ?? []) {
-  if (entry.scope !== "universe" && tools.some((tool) => tool.method === entry.operationId)) {
+  if (entry.scope !== "universe" && entry.scope !== "vault" && tools.some((tool) => tool.method === entry.operationId)) {
     throw new Error(`${entry.scope} method leaked into MCP tools: ${entry.operationId}`);
   }
 }
@@ -140,15 +152,31 @@ function validateExcludedParams(value, universeEntries, excludedMethods) {
 }
 
 function toolName(method) {
-  // Leave room for the first-party MCP server label within the model tool limit.
-  const name = method.replace(/^credentials\/github\/installations\//, "credentials/github/installs/");
-  return `lightspeed_${name.replaceAll(/[^A-Za-z0-9_-]/g, "_")}`;
+  return `lightspeed_${method.replaceAll(/[^A-Za-z0-9_-]/g, "_")}`;
 }
 
-function standaloneSchema(schema, method, side, excludedProperties = []) {
+/// The params field a vault method binds to the universe's own vault.
+function ownVaultField(entry) {
+  const field = entry.pathFields?.find((candidate) => candidate.parameter === "vault")?.field;
+  if (field !== "vault") {
+    throw new Error(`vault method ${entry.operationId} does not take its vault as the vault field`);
+  }
+  return field;
+}
+
+function standaloneSchema(schema, method, side, excludedProperties = [], boundProperty = undefined) {
   const root = dereferenceRoot(schema, method, side);
   for (const name of excludedProperties) {
     delete root.properties[name];
+  }
+  if (boundProperty !== undefined) {
+    if (!Object.hasOwn(root.properties ?? {}, boundProperty)) {
+      throw new Error(`${method} ${side} has no ${boundProperty} property to bind`);
+    }
+    delete root.properties[boundProperty];
+    if (Array.isArray(root.required)) {
+      root.required = root.required.filter((name) => name !== boundProperty);
+    }
   }
   const reachable = new Set();
   collectDefinitionRefs(root, reachable);

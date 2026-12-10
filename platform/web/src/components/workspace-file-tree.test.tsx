@@ -30,7 +30,8 @@ vi.mock("./workspace-transfers", () => ({
         actions: [],
       }
     : null,
-  useWorkspaceEntryDrag: () => ({ draggable: false, onDragStart: () => {} }),
+  useWorkspaceEntryDrag: () => ({ draggable: () => false, onDragStart: () => {} }),
+  useWorkspaceLock: () => ({ owner: undefined, readOnly: false }),
   // Says what its menu is for, and counts the right-clicks that open it.
   WorkspaceContextMenu: ({
     target,

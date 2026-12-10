@@ -395,6 +395,47 @@ async fn exercise(pool: &sqlx::PgPool) {
             .unwrap()
             .is_none()
     );
+
+    // Unsharing moves a shared root back, and its children with it; a bot's
+    // session and a delegated child stay as they are.
+    assert!(
+        !store
+            .unshare_session(universe, "agent_child")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .unshare_session(universe, "bot:v1:helper:main")
+            .await
+            .unwrap()
+    );
+    assert!(store.unshare_session(universe, "draft").await.unwrap());
+    assert!(!store.unshare_session(universe, "draft").await.unwrap());
+    for session in ["draft", "agent_child"] {
+        assert_eq!(
+            store
+                .session_access(universe, session)
+                .await
+                .unwrap()
+                .unwrap()
+                .audience
+                .visibility,
+            Visibility::Restricted
+        );
+    }
+    assert_eq!(
+        store
+            .session_access(universe, "bot:v1:helper:main")
+            .await
+            .unwrap()
+            .unwrap()
+            .audience
+            .visibility,
+        Visibility::Universe
+    );
+    // It can be shared again.
+    assert!(store.share_session(universe, "draft").await.unwrap());
 }
 
 fn activity_event(kind: &str) -> CoreAgentEvent {

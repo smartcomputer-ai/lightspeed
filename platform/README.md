@@ -89,6 +89,14 @@ the universe's **Settings → General → Features**. The Platform gate enforces
 the switch for member requests. Admitted work can continue after a
 switch changes.
 
+Platform Admins manage shared vaults and universe templates under **Admin →
+Platform**; an Owner installs the offered ones under **Settings → General**. A
+template declares credentials (without values), model defaults, MCP servers and
+profiles once. [`backend/src/templates.ts`](backend/src/templates.ts) writes
+its entries into every universe it is installed in, again whenever its content
+changes, and records which template owns each resource it wrote. See
+[Universe templates](../docs/documentation/deployment/universe-templates.md).
+
 ## People, universes and access
 
 Platform manages accounts, organizations, memberships, and API keys. See
@@ -256,7 +264,8 @@ LIGHTSPEED_PLATFORM_MIGRATION_TEST_URL=postgres://... npm run test:migrations
 
 With `./dev.sh full` running and the Rust CLI built, exercise real Platform
 authentication, runtime forwarding, key restrictions, organization/service-user
-authority, CLI browser approval, and declarative universe creation:
+authority, CLI browser approval, declarative universe creation, and where
+shared vaults apply (rules, choices, and a vault document's `appliesTo`):
 
 ```bash
 source scripts/dev/env.sh
@@ -274,7 +283,8 @@ These opt-in checks use the seeded admin and operator logins and create
 `LIGHTSPEED_PLATFORM_LIVE_PASSWORD` when the seed password differs from the
 development default. The first check saves dedicated CLI/API-key connections
 in the private directory; the second exercises both SDKs and revokes those
-credentials. Test organizations and universes remain available for inspection.
+credentials. Test organizations and universes remain available for inspection;
+the `live-*` shared vaults and their rules are removed again.
 The renewal database option ages only the dedicated CLI session so the SDK
 check can prove real session renewal and credential-file persistence.
 

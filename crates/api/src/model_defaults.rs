@@ -45,6 +45,8 @@ impl ModelDefaultSlot {
 
 /// Persisted universe defaults. Revision zero means no update has been made.
 /// Clearing a slot still advances the revision, so setup cannot undo a clear.
+/// An unset slot has no fallback: a session that names no model, directly or
+/// through its profile, is refused with `modelDefaultUnset`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModelDefaults {

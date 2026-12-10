@@ -83,7 +83,7 @@ struct RunArgs {
     #[arg(long, env = "LIGHTSPEED_GATEWAY_BIND", default_value = DEFAULT_GATEWAY_BIND)]
     bind: SocketAddr,
 
-    /// Public OAuth callback, client metadata, and bot webhook listener.
+    /// Public bot webhook listener.
     #[arg(long, env = "LIGHTSPEED_PUBLIC_BIND", default_value = DEFAULT_PUBLIC_BIND)]
     public_bind: SocketAddr,
 
@@ -161,7 +161,7 @@ struct RunArgs {
     )]
     max_blob_upload_bytes: usize,
 
-    /// Externally reachable URL for OAuth callbacks and webhook ingest.
+    /// Externally reachable URL for bot webhook ingest.
     /// Defaults to http://{public-bind}.
     #[arg(long, env = "LIGHTSPEED_PUBLIC_BASE_URL")]
     public_base_url: Option<String>,
@@ -251,6 +251,7 @@ impl RunArgs {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let retired_provider_keys = temporal_runtime::config::retired_provider_keys_in_process_env();
     let _ = dotenvy::dotenv();
     init_logging()?;
     let cli = Cli::parse();
@@ -259,7 +260,7 @@ async fn main() -> anyhow::Result<()> {
         Some(Command::SchemaVersion) => run_schema_version().await,
         Some(Command::CasSweep { dry_run }) => run_cas_sweep(dry_run).await,
         Some(Command::Universe(command)) => run_universe_command(command).await,
-        None => run_roles(cli.run).await,
+        None => run_roles(cli.run, &retired_provider_keys).await,
     }
 }
 
@@ -380,11 +381,13 @@ async fn run_universe_command(command: UniverseCommand) -> anyhow::Result<()> {
 /// one Temporal client, and one blob cache. Every worker role is its own
 /// Temporal worker on its own task queue; the gateway role adds the HTTP
 /// server and the deployment reconcilers.
-async fn run_roles(args: RunArgs) -> anyhow::Result<()> {
+async fn run_roles(args: RunArgs, retired_provider_keys: &[&str]) -> anyhow::Result<()> {
     temporal_runtime::config::validate_model_environment()?;
+    temporal_runtime::config::warn_about_model_environment(retired_provider_keys);
     let roles = args.roles()?;
     let task_queues = args.task_queues()?;
     let mode = gateway_auth_mode_from_env()?;
+    let model_catalog = temporal_runtime::config::model_catalog_from_env()?;
     let listener_specs = args.listeners(&roles)?;
     // Validate the machine origin before connecting to dependencies.
     let registration_origins = if roles.has(Role::EnvironmentGateway) {
@@ -421,7 +424,8 @@ async fn run_roles(args: RunArgs) -> anyhow::Result<()> {
                     .unwrap_or_else(|| format!("http://{}", args.environment_bind))
             }),
         )?
-        .with_task_queues(task_queues.clone()),
+        .with_task_queues(task_queues.clone())
+        .with_model_catalog(model_catalog),
     );
     prewarm_single_universe(&mode, &universes).await?;
 

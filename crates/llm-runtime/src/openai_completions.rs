@@ -28,9 +28,9 @@ use crate::{
     error::{LlmAdapterError, LlmAdapterResult},
     executor::{LlmCompactionAdapter, LlmGenerationAdapter},
     mcp::{McpInventoryResolver, UnconfiguredMcpInventoryResolver, injected_runtime_tools},
-    media::{MediaRoute, MediaTreatment},
+    media::{HistoryMedia, MediaInputs, MediaRoute, MediaTreatment},
     params::{openai_completions_params, validate_openai_reasoning_effort},
-    provider_keys::{ModelProviderResolver, NoStoredModelProviders, resolve_model_provider},
+    provider_keys::{ModelProviderResolver, resolve_model_provider},
     result::{
         LlmGenerationExecution, PositionForm, RequestPositions, cited_positions,
         debug_dump_request, entries_at_positions, fail_on_invalid_response, log_input_rejection,
@@ -111,23 +111,46 @@ impl CompletionDialect {
         matches!(self, Self::OpenAi | Self::OpenRouter)
     }
 
-    /// How this route takes images and PDFs, for a request generated for
-    /// `current_run` (`None` when the request belongs to no run).
+    /// How this route takes images and PDFs when nothing records what the
+    /// run's model reads, for a request generated for `current_run` (`None`
+    /// when the request belongs to no run). Recorded input types replace this
+    /// default, see [`crate::media::route_for`].
     ///
-    /// This is the one place that knows a Chat Completions route to be
-    /// text-only: DeepSeek's API takes text content on every model. A route is
-    /// named here only when that is certain. On every other route the
-    /// provider judges what its model reads, since an OpenAI-compatible
-    /// endpoint says nothing about the models behind it.
+    /// This is a fact about the endpoint's wire format, not about any model:
+    /// which models read images is the model catalog's to say. DeepSeek and
+    /// other compatible endpoints are not sent PDFs: the `file` content part
+    /// is OpenAI's own extension, which most compatible servers reject, while
+    /// `image_url` parts are widely accepted. OpenAI and OpenRouter take
+    /// both. Otherwise the provider judges what its model reads.
     fn media_route(self, model: &ModelSelection, current_run: Option<RunId>) -> MediaRoute<'_> {
         match self {
-            Self::DeepSeek => MediaRoute::TextOnly {
+            Self::DeepSeek | Self::Compatible => MediaRoute::Limited {
                 model: &model.model,
+                accepts: MediaInputs::IMAGES,
                 current_run,
             },
-            Self::OpenAi | Self::OpenRouter | Self::Compatible => MediaRoute::Native,
+            Self::OpenAi | Self::OpenRouter => MediaRoute::Native,
         }
     }
+}
+
+/// The route of a request on `model`: what the run records the model reads
+/// when known, else the dialect's default, see [`CompletionDialect::media_route`],
+/// with media the run did not bring treated as `history` says.
+fn request_media_route<'a>(
+    dialect: CompletionDialect,
+    model: &'a ModelSelection,
+    input_types: Option<&std::collections::BTreeSet<harness::ModelInputType>>,
+    current_run: Option<RunId>,
+    history: HistoryMedia,
+) -> MediaRoute<'a> {
+    crate::media::route_for(
+        &model.model,
+        input_types,
+        dialect.media_route(model, current_run),
+        current_run,
+    )
+    .with_history_media(history, &model.model, current_run)
 }
 
 #[async_trait]
@@ -182,7 +205,9 @@ pub struct OpenAiCompletionsLlmAdapter {
     /// unrooted debug blobs. Off by default: each request carries the whole
     /// context, so the dumps grow quadratically with turn count.
     debug_dumps: bool,
-    provider_keys: Arc<dyn ModelProviderResolver>,
+    /// Strict provider resolution: auth always comes from the resolver. Left
+    /// unset, requests carry the key the client was configured with.
+    provider_keys: Option<Arc<dyn ModelProviderResolver>>,
     inventory: Arc<dyn McpInventoryResolver>,
 }
 
@@ -192,7 +217,7 @@ impl OpenAiCompletionsLlmAdapter {
             client,
             blobs,
             debug_dumps: false,
-            provider_keys: Arc::new(NoStoredModelProviders),
+            provider_keys: None,
             inventory: Arc::new(UnconfiguredMcpInventoryResolver),
         }
     }
@@ -203,14 +228,14 @@ impl OpenAiCompletionsLlmAdapter {
         &self,
         request: &LlmGenerationRequest,
         rejection: &llm_clients::ProviderHttpError,
+        route: MediaRoute<'_>,
     ) -> Vec<harness::ContextEntryId> {
-        let model = &request.request.model;
-        let dialect = CompletionDialect::for_provider(&model.provider_id);
+        let dialect = CompletionDialect::for_provider(&request.request.model.provider_id);
         match materialize_messages_tracked(
             self.blobs.as_ref(),
             &request.request.context.entries,
             dialect,
-            dialect.media_route(model, Some(request.run_id)),
+            route,
         )
         .await
         {
@@ -239,7 +264,7 @@ impl OpenAiCompletionsLlmAdapter {
         mut self,
         provider_keys: Arc<dyn ModelProviderResolver>,
     ) -> Self {
-        self.provider_keys = provider_keys;
+        self.provider_keys = Some(provider_keys);
         self
     }
 
@@ -272,8 +297,9 @@ impl OpenAiCompletionsLlmAdapter {
 impl LlmGenerationAdapter for OpenAiCompletionsLlmAdapter {
     async fn generate_previewed(
         &self,
-        request: LlmGenerationRequest,
+        request: &LlmGenerationRequest,
         preview: &mut DraftPreview,
+        history_media: HistoryMedia,
     ) -> LlmAdapterResult<LlmGenerationExecution> {
         if request.request.model.api_kind != ProviderApiKind::OpenAiCompletions {
             return Err(LlmAdapterError::RequestKindMismatch {
@@ -296,9 +322,10 @@ impl LlmGenerationAdapter for OpenAiCompletionsLlmAdapter {
             &request.request,
             &mut catalog,
             Some(request.run_id),
+            history_media,
         )
         .await
-        .inspect_err(|error| log_input_rejection(&request, error))?;
+        .inspect_err(|error| log_input_rejection(request, error))?;
         let notice = mcp
             .notice(self.blobs.as_ref(), &request.request.context)
             .await?;
@@ -312,7 +339,7 @@ impl LlmGenerationAdapter for OpenAiCompletionsLlmAdapter {
         provider_request.prompt_cache_key =
             Some(crate::prompt_cache::prompt_cache_key(&request.session_id));
         let provider =
-            resolve_model_provider(self.provider_keys.as_ref(), &request.request.model).await?;
+            resolve_model_provider(self.provider_keys.as_deref(), &request.request.model).await?;
         let request_dump = debug_dump_request(self.debug_dumps, &provider_request)?;
         let response = match self
             .client
@@ -336,22 +363,34 @@ impl LlmGenerationAdapter for OpenAiCompletionsLlmAdapter {
         let response = match response {
             Ok(response) => response,
             Err(error) => {
+                // The same route as the rejected request, so positions line up.
+                let route = request_media_route(
+                    CompletionDialect::for_provider(&request.request.model.provider_id),
+                    &request.request.model,
+                    request.request.input_types.as_ref(),
+                    Some(request.run_id),
+                    history_media,
+                );
                 let rejected_entry_ids = match error.request_rejection() {
-                    Some(rejection) => self.rejected_entries(&request, rejection).await,
+                    Some(rejection) => self.rejected_entries(request, rejection, route).await,
                     None => Vec::new(),
                 };
                 return Err(LlmAdapterError::Provider {
                     source: Box::new(error),
                     rejected_entry_ids,
+                    sent_history_media: route.sends_history_media(
+                        &request.request.context.entries,
+                        Some(request.run_id),
+                    ),
                 });
             }
         };
         reject_failure_finish(&response)?;
-        let parsed = result_from_response(self.blobs.as_ref(), &request, &response).await;
+        let parsed = result_from_response(self.blobs.as_ref(), request, &response).await;
         let mut result = fail_on_invalid_response(
             parsed,
             self.blobs.as_ref(),
-            &request,
+            request,
             &response.parsed.id,
             response.parsed.usage.as_ref().map(llm_usage),
         )
@@ -364,7 +403,7 @@ impl LlmGenerationAdapter for OpenAiCompletionsLlmAdapter {
             self.blobs.as_ref(),
             request_dump,
             &response.raw_json,
-            &request,
+            request,
             "openai_completions",
         )
         .await?;
@@ -393,27 +432,46 @@ impl LlmCompactionAdapter for OpenAiCompletionsLlmAdapter {
                 ),
             });
         }
-        let provider_request = self.materialize_compact_request(&request.request).await?;
+        let mut provider_request = self.materialize_compact_request(&request.request).await?;
         let provider =
-            resolve_model_provider(self.provider_keys.as_ref(), &request.request.model).await?;
-        let response = self
-            .client
-            .create(
-                provider_request,
-                provider.as_ref().map(|provider| provider.as_request_auth()),
-                provider
-                    .as_ref()
-                    .and_then(|provider| provider.endpoint.as_ref())
-                    .map(|endpoint| &endpoint.transport),
-            )
-            .await?;
+            resolve_model_provider(self.provider_keys.as_deref(), &request.request.model).await?;
+        let auth = || provider.as_ref().map(|provider| provider.as_request_auth());
+        let endpoint = provider
+            .as_ref()
+            .and_then(|provider| provider.endpoint.as_ref())
+            .map(|endpoint| &endpoint.transport);
+        let thinking_key = compaction_thinking_off(
+            CompletionDialect::for_provider(&request.request.model.provider_id),
+            &request.request.model.model,
+        )
+        .map(|(key, _)| key);
+        let response = match thinking_key {
+            None => {
+                self.client
+                    .create(provider_request, auth(), endpoint)
+                    .await?
+            }
+            Some(key) => match self
+                .client
+                .create(provider_request.clone(), auth(), endpoint)
+                .await
+            {
+                Err(error) if refuses_as_invalid(&error) => {
+                    provider_request.extra.remove(key);
+                    self.client
+                        .create(provider_request, auth(), endpoint)
+                        .await?
+                }
+                result => result?,
+            },
+        };
         reject_failure_finish(&response)?;
         result_from_compact_response(self.blobs.as_ref(), &request, &response).await
     }
 }
 
 /// The provider request for `request` outside any run. With no current run,
-/// a text-only route has nothing to refuse and omits all media.
+/// a limited route has nothing to refuse and omits all media it does not take.
 pub async fn materialize_create_request(
     blobs: &dyn BlobStore,
     request: &LlmRequest,
@@ -428,17 +486,27 @@ async fn materialize_create_request_with_inventory(
     request: &LlmRequest,
 ) -> LlmAdapterResult<oai_c::CreateCompletionRequest> {
     let mut catalog = crate::tool_catalog::ToolCatalog::resolve_for_request(blobs, request).await?;
-    materialize_request_with_catalog(blobs, inventory, request, &mut catalog, None).await
+    materialize_request_with_catalog(
+        blobs,
+        inventory,
+        request,
+        &mut catalog,
+        None,
+        HistoryMedia::Sent,
+    )
+    .await
 }
 
 /// `current_run` is the run the request is generated for, which decides what
-/// a text-only route refuses, see [`MediaRoute`].
+/// a limited route refuses, see [`MediaRoute`]; `history` says what becomes
+/// of media that run did not bring.
 async fn materialize_request_with_catalog(
     blobs: &dyn BlobStore,
     inventory: &dyn McpInventoryResolver,
     request: &LlmRequest,
     catalog: &mut crate::tool_catalog::ToolCatalog,
     current_run: Option<RunId>,
+    history: HistoryMedia,
 ) -> LlmAdapterResult<oai_c::CreateCompletionRequest> {
     if matches!(
         request.compaction,
@@ -450,7 +518,13 @@ async fn materialize_request_with_catalog(
     }
 
     let dialect = CompletionDialect::for_provider(&request.model.provider_id);
-    let media_route = dialect.media_route(&request.model, current_run);
+    let media_route = request_media_route(
+        dialect,
+        &request.model,
+        request.input_types.as_ref(),
+        current_run,
+        history,
+    );
     let params = openai_completions_params(request.params.as_ref())?;
     validate_dialect_capabilities(request, &params, dialect)?;
     media_route.reject_current_run_media(&request.context.entries)?;
@@ -460,12 +534,8 @@ async fn materialize_request_with_catalog(
             &request.model.provider_id,
             request.processing_tier,
         )?);
-    let reasoning_effort = materialize_reasoning_effort(
-        request.reasoning_effort.as_deref(),
-        &request.model.model,
-        dialect,
-        &mut extra,
-    )?;
+    let reasoning_effort =
+        materialize_reasoning_effort(request.reasoning_effort.as_deref(), dialect, &mut extra)?;
     let parallel_tool_calls = params.parallel_tool_calls.or(request.parallel_tool_use);
 
     let tools = materialize_tools(inventory, catalog).await?;
@@ -508,9 +578,15 @@ pub async fn materialize_compact_request(
     task: &ContextCompactionTask,
 ) -> LlmAdapterResult<oai_c::CreateCompletionRequest> {
     let dialect = CompletionDialect::for_provider(&task.model.provider_id);
-    // Compaction belongs to no run, so a text-only route omits every media
-    // entry it covers and refuses none.
-    let media_route = dialect.media_route(&task.model, None);
+    // Compaction belongs to no run, so a limited route omits every media
+    // entry it does not take and refuses none.
+    let media_route = request_media_route(
+        dialect,
+        &task.model,
+        task.input_types.as_ref(),
+        None,
+        HistoryMedia::Sent,
+    );
     let mut messages =
         materialize_messages(blobs, &task.context.entries, dialect, media_route).await?;
     messages.push(oai_c::CompletionMessage::user(compaction_instruction(
@@ -526,10 +602,10 @@ pub async fn materialize_compact_request(
     } else {
         (output_limit, None)
     };
-    let mut extra = BTreeMap::new();
-    if dialect == CompletionDialect::DeepSeek {
-        extra.insert("thinking".to_owned(), json!({"type":"disabled"}));
-    }
+    let extra = compaction_thinking_off(dialect, &task.model.model)
+        .map(|(key, value)| (key.to_owned(), value))
+        .into_iter()
+        .collect();
     Ok(oai_c::CreateCompletionRequest {
         model: task.model.model.clone(),
         messages,
@@ -539,6 +615,44 @@ pub async fn materialize_compact_request(
         extra,
         ..Default::default()
     })
+}
+
+/// The provider parameter that turns thinking off for a compaction, when the
+/// model is known to think by default. Thinking slows a summary down and spends
+/// its output budget, and the call is not streamed, so a long one runs silent.
+/// Off the DeepSeek route the model name decides: a proxy such as LiteLLM serves
+/// these models under a provider id of its own. Each family takes its own switch,
+/// and a backend that refuses it gets the request again without it.
+fn compaction_thinking_off(
+    dialect: CompletionDialect,
+    model: &str,
+) -> Option<(&'static str, Value)> {
+    let disabled = || ("thinking", json!({"type": "disabled"}));
+    match dialect {
+        CompletionDialect::DeepSeek => return Some(disabled()),
+        CompletionDialect::Compatible => {}
+        CompletionDialect::OpenAi | CompletionDialect::OpenRouter => return None,
+    }
+    let name = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
+    if name.starts_with("deepseek") || name.starts_with("glm-") {
+        Some(disabled())
+    } else if name.starts_with("qwen3") {
+        Some(("enable_thinking", json!(false)))
+    } else {
+        None
+    }
+}
+
+/// A refusal of the request as invalid, which an unknown parameter draws. A
+/// context overflow is not one: rolling compaction answers it with a smaller chunk.
+fn refuses_as_invalid(error: &llm_clients::LlmApiError) -> bool {
+    error
+        .request_rejection()
+        .is_some_and(|rejection| rejection.kind == llm_clients::ProviderFailureKind::InvalidRequest)
 }
 
 fn compaction_instruction(target_tokens: Option<u32>) -> String {
@@ -859,7 +973,7 @@ async fn materialize_message(
             // whoever produced it. Media the current run brought never gets
             // here: the request is refused before it is lowered.
             let content = if media_route.treatment(entry) != MediaTreatment::Lower {
-                oai_c::CompletionMessageContent::Text(crate::blob_io::text_only_omission(entry))
+                oai_c::CompletionMessageContent::Text(media_route.omission_note(entry))
             } else if media.is_omitted(entry) {
                 oai_c::CompletionMessageContent::Text(crate::media::omission_placeholder(entry))
             } else if let Some(mime) =
@@ -1107,7 +1221,6 @@ fn validate_dialect_capabilities(
 
 fn materialize_reasoning_effort(
     effort: Option<&str>,
-    model: &str,
     dialect: CompletionDialect,
     extra: &mut BTreeMap<String, Value>,
 ) -> LlmAdapterResult<Option<String>> {
@@ -1141,23 +1254,17 @@ fn materialize_reasoning_effort(
             }
             Ok((effort != "none").then(|| effort.to_owned()))
         }
-        CompletionDialect::OpenAi
-            if model.to_ascii_lowercase().starts_with("gpt-5.5")
-                && matches!(effort, "minimal" | "max") =>
-        {
-            Err(LlmAdapterError::InvalidProviderRequest {
-                message: format!(
-                    "OpenAI model {model} does not support reasoning effort {effort}; use none, low, medium, high, or xhigh"
-                ),
-            })
-        }
+        // Which efforts a model takes is the model catalog's to say, checked
+        // when the session or run is admitted; the adapter sends any effort
+        // of its vocabulary.
         _ => Ok(Some(effort.to_owned())),
     }
 }
 
 fn is_openai_reasoning_model(model: &str) -> bool {
     let model = model.to_ascii_lowercase();
-    model.starts_with("gpt-5")
+    model.starts_with("gpt-6")
+        || model.starts_with("gpt-5")
         || model.starts_with("o1")
         || model.starts_with("o3")
         || model.starts_with("o4")
@@ -1834,7 +1941,7 @@ mod tests {
         ModelSelection {
             api_kind: ProviderApiKind::OpenAiCompletions,
             provider_id: "openai".to_owned(),
-            model: "gpt-5.1".to_owned(),
+            model: "gpt-6.1-terra".to_owned(),
         }
     }
 
@@ -1865,6 +1972,7 @@ mod tests {
             processing_tier: None,
             compaction: None,
             params: None,
+            input_types: None,
         }
     }
 
@@ -1896,10 +2004,16 @@ mod tests {
     fn no_run_route(dialect: CompletionDialect) -> MediaRoute<'static> {
         match dialect.media_route(&model(), None) {
             MediaRoute::Native => MediaRoute::Native,
-            MediaRoute::TextOnly { current_run, .. } => MediaRoute::TextOnly {
+            MediaRoute::Limited {
+                accepts,
+                current_run,
+                ..
+            } => MediaRoute::Limited {
                 model: "test-model",
+                accepts,
                 current_run,
             },
+            MediaRoute::Withholding { .. } => unreachable!("a dialect's default sends all media"),
         }
     }
 
@@ -1995,7 +2109,7 @@ mod tests {
         let api = fake_api();
         let adapter = OpenAiCompletionsLlmAdapter::new(api.clone(), blobs)
             .with_provider_key_resolver(Arc::new(
-                crate::provider_keys::StaticProviderKeys::new().with_key("openai", "stored-key"),
+                crate::provider_keys::StaticModelProviders::new().with_key("openai", "stored-key"),
             ));
 
         adapter
@@ -2015,7 +2129,7 @@ mod tests {
         let api = fake_api();
         let adapter = OpenAiCompletionsLlmAdapter::new(api.clone(), blobs)
             .with_provider_key_resolver(Arc::new(
-                crate::provider_keys::StaticProviderKeys::new()
+                crate::provider_keys::StaticModelProviders::new()
                     .with_bearer("openai", "oauth-token"),
             ));
 
@@ -2027,6 +2141,49 @@ mod tests {
         assert_eq!(
             api.seen_auth.lock().expect("lock").as_slice(),
             [Some("bearer:oauth-token".to_owned())]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn generate_without_a_resolver_uses_the_client_key() {
+        let blobs = Arc::new(InMemoryBlobStore::new());
+        let api = fake_api();
+        let adapter = OpenAiCompletionsLlmAdapter::new(api.clone(), blobs);
+
+        adapter
+            .generate(generation_request(request(Vec::new())))
+            .await
+            .expect("generate");
+
+        assert_eq!(api.seen_auth.lock().expect("lock").as_slice(), [None]);
+        assert_eq!(api.seen_endpoint.lock().expect("lock").as_slice(), [false]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn generate_fails_before_provider_io_when_the_provider_is_not_configured() {
+        let blobs = Arc::new(InMemoryBlobStore::new());
+        let api = fake_api();
+        let adapter = OpenAiCompletionsLlmAdapter::new(api.clone(), blobs)
+            .with_provider_key_resolver(
+                Arc::new(crate::provider_keys::StaticModelProviders::new()),
+            );
+
+        let error = adapter
+            .generate(generation_request(request(Vec::new())))
+            .await
+            .expect_err("an undeclared provider must fail generation");
+
+        assert!(matches!(
+            error,
+            LlmAdapterError::ProviderNotConfigured { .. }
+        ));
+        assert_eq!(
+            error.to_string(),
+            "model provider openai is not configured for this universe; add it under Models"
+        );
+        assert!(
+            api.seen_auth.lock().expect("lock").is_empty(),
+            "no provider call may happen without a provider record"
         );
     }
 
@@ -2157,6 +2314,7 @@ mod tests {
             request_fingerprint: "sha256:deepseek-compact".to_owned(),
             context: deepseek_request.context,
             target_tokens: Some(128),
+            input_types: None,
         };
         let compact = materialize_compact_request(&blobs, &task)
             .await
@@ -2215,7 +2373,7 @@ mod tests {
 
         let error = materialize_create_request(&blobs, &stop_request)
             .await
-            .expect_err("gpt-5 stop must be rejected");
+            .expect_err("reasoning-model stop must be rejected");
         assert!(matches!(
             error,
             LlmAdapterError::InvalidProviderRequest { .. }
@@ -2223,7 +2381,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn deepseek_none_reasoning_disables_thinking_and_gpt_5_5_rejects_unsupported_tiers() {
+    async fn deepseek_none_reasoning_disables_thinking() {
         let blobs = InMemoryBlobStore::new();
         let mut deepseek = request(Vec::new());
         deepseek.model = model_for("deepseek", "deepseek-v4-pro");
@@ -2233,15 +2391,19 @@ mod tests {
             .expect("non-thinking DeepSeek request");
         assert_eq!(materialized.reasoning_effort, None);
         assert_eq!(materialized.extra["thinking"], json!({"type":"disabled"}));
+    }
 
-        for effort in ["minimal", "max"] {
+    #[tokio::test(flavor = "current_thread")]
+    async fn openai_completions_forwards_every_vocabulary_effort() {
+        let blobs = InMemoryBlobStore::new();
+        for &effort in crate::params::OPENAI_COMPLETIONS_REASONING_EFFORT_TIERS {
             let mut openai = request(Vec::new());
-            openai.model = model_for("openai", "gpt-5.5");
+            openai.model = model_for("openai", "gpt-6.1-terra");
             openai.reasoning_effort = Some(effort.to_owned());
-            assert!(matches!(
-                materialize_create_request(&blobs, &openai).await,
-                Err(LlmAdapterError::InvalidProviderRequest { .. })
-            ));
+            let materialized = materialize_create_request(&blobs, &openai)
+                .await
+                .unwrap_or_else(|error| panic!("{effort}: {error}"));
+            assert_eq!(materialized.reasoning_effort.as_deref(), Some(effort));
         }
     }
 
@@ -3108,6 +3270,7 @@ mod tests {
             )])
             .context,
             target_tokens: Some(256),
+            input_types: None,
         };
         let materialized = materialize_compact_request(&blobs, &task)
             .await
@@ -3161,6 +3324,121 @@ mod tests {
                 .as_deref(),
             Some(summary.trim())
         );
+    }
+
+    async fn compaction_task(
+        blobs: &InMemoryBlobStore,
+        model: ModelSelection,
+    ) -> ContextCompactionTask {
+        let user_ref = blobs.insert_text("Long conversation").await;
+        ContextCompactionTask {
+            covered_entry_ids: Vec::new(),
+            tools: Vec::new(),
+            input_limit_tokens: None,
+            model,
+            request_fingerprint: "sha256:compact".to_owned(),
+            context: request(vec![entry(
+                1,
+                ContextEntryKind::Message {
+                    role: ContextMessageRole::User,
+                },
+                ContextEntrySource::ContextEdit,
+                user_ref,
+            )])
+            .context,
+            target_tokens: None,
+            input_types: None,
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn compaction_turns_thinking_off_by_model_name_behind_any_provider_id() {
+        let blobs = InMemoryBlobStore::new();
+        let disabled = Some(json!({"type": "disabled"}));
+        for (provider, name, thinking, enable_thinking) in [
+            ("litellm", "deepseek-v4-flash", disabled.clone(), None),
+            ("litellm", "glm-4.6", disabled.clone(), None),
+            ("litellm", "zai/GLM-5", disabled.clone(), None),
+            (
+                "litellm",
+                "dashscope/qwen3-235b-a22b",
+                None,
+                Some(json!(false)),
+            ),
+            ("litellm", "llama-4-maverick", None, None),
+            ("openrouter", "z-ai/glm-4.6", None, None),
+            ("openai", "gpt-6.1-terra", None, None),
+        ] {
+            let task = compaction_task(&blobs, model_for(provider, name)).await;
+            let materialized = materialize_compact_request(&blobs, &task)
+                .await
+                .expect("compaction request");
+            let value = serde_json::to_value(materialized).expect("json");
+            assert_eq!(
+                value.get("thinking").cloned(),
+                thinking,
+                "{provider} {name}"
+            );
+            assert_eq!(
+                value.get("enable_thinking").cloned(),
+                enable_thinking,
+                "{provider} {name}"
+            );
+        }
+    }
+
+    /// A compatible backend that refuses every parameter it does not know.
+    struct StrictParamsApi {
+        served: Arc<FakeOpenAiCompletionsApi>,
+        sent: Mutex<Vec<Value>>,
+    }
+
+    #[async_trait]
+    impl OpenAiCompletionsApi for StrictParamsApi {
+        async fn create(
+            &self,
+            request: oai_c::CreateCompletionRequest,
+            auth: Option<llm_clients::RequestAuth<'_>>,
+            endpoint: Option<&llm_clients::EndpointOverride>,
+        ) -> Result<ApiResponse<oai_c::Completion>, llm_clients::LlmApiError> {
+            let value = serde_json::to_value(&request).expect("json");
+            let unknown = ["thinking", "enable_thinking"]
+                .into_iter()
+                .find(|key| value.get(key).is_some());
+            self.sent.lock().expect("lock").push(value);
+            if let Some(key) = unknown {
+                return Err(crate::result::request_rejection_for_tests(
+                    &format!("Unrecognized request argument supplied: {key}"),
+                    None,
+                )
+                .into());
+            }
+            self.served.create(request, auth, endpoint).await
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn compaction_refused_for_its_thinking_switch_is_sent_again_without_it() {
+        let blobs = Arc::new(InMemoryBlobStore::new());
+        let api = Arc::new(StrictParamsApi {
+            served: fake_api(),
+            sent: Mutex::new(Vec::new()),
+        });
+        let adapter = OpenAiCompletionsLlmAdapter::new(api.clone(), blobs.clone());
+        let request = ContextCompactionRequest {
+            session_id: SessionId::try_new("session_test").expect("session id"),
+            request: compaction_task(&blobs, model_for("litellm", "qwen3-max")).await,
+        };
+
+        let result = LlmCompactionAdapter::compact_context(&adapter, request)
+            .await
+            .expect("the request without the switch is served");
+
+        assert_eq!(result.status, ContextCompactionStatus::Succeeded);
+        let sent = api.sent.lock().expect("lock").clone();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(sent[0]["enable_thinking"], false);
+        assert!(sent[1].get("enable_thinking").is_none());
     }
 
     /// A tool result followed by the media its tool produced: an image and a
@@ -3270,7 +3548,15 @@ mod tests {
         assert_eq!(parts[3]["file"]["filename"], "report.pdf");
     }
 
-    const TEXT_ONLY_MODEL: &str = "deepseek-v4-flash";
+    /// A model the catalog describes as reading text only. Its route is
+    /// limited by the input types the run records, not by its provider.
+    const TEXT_ONLY_MODEL: &str = "deepseek-v4-pro";
+
+    /// `request` on [`TEXT_ONLY_MODEL`], as run preparation records it.
+    fn on_text_only_model(request: &mut LlmRequest) {
+        request.model = model_for("deepseek", TEXT_ONLY_MODEL);
+        request.input_types = known_input_types(&[harness::ModelInputType::Text]);
+    }
 
     /// The request `request` lowers to when it is generated for run `run`.
     async fn materialize_for_run(
@@ -3286,6 +3572,7 @@ mod tests {
             request,
             &mut catalog,
             Some(RunId::new(run)),
+            HistoryMedia::Sent,
         )
         .await
     }
@@ -3328,7 +3615,7 @@ mod tests {
 
     fn text_only_note(entry: &ContextEntry, head: &str) -> String {
         format!(
-            "[{head} · {} · {} omitted: this model accepts text only]",
+            "[{head} · {} · {} not shown: this model accepts text only. Do not load it again.]",
             harness::media::media_handle(&entry.content.content_ref),
             entry.content.media_type.as_deref().expect("media type"),
         )
@@ -3379,7 +3666,7 @@ mod tests {
     async fn a_text_only_route_omits_tool_media_with_a_note() {
         let blobs = InMemoryBlobStore::new();
         let mut tool_request = request(tool_result_with_media(&blobs).await);
-        tool_request.model = model_for("deepseek", TEXT_ONLY_MODEL);
+        on_text_only_model(&mut tool_request);
         // The tool ran in run 1: its media is omitted in that run and after it.
         for run in [1, 2] {
             let value = serde_json::to_value(
@@ -3392,7 +3679,7 @@ mod tests {
             assert_eq!(messages.len(), 2, "{messages:?}");
             let user = serde_json::to_string(&messages[1]).expect("user");
             assert!(
-                user.contains("omitted: this model accepts text only"),
+                user.contains("not shown: this model accepts text only. Do not load it again."),
                 "{user}"
             );
             assert!(!user.contains("image_url"), "{user}");
@@ -3407,7 +3694,7 @@ mod tests {
         let blobs = InMemoryBlobStore::new();
         let entries = history_with_media(&blobs).await;
         let mut history_request = request(entries.clone());
-        history_request.model = model_for("deepseek", TEXT_ONLY_MODEL);
+        on_text_only_model(&mut history_request);
 
         let materialized = materialize_for_run(&blobs, &history_request, 2)
             .await
@@ -3436,7 +3723,7 @@ mod tests {
             let blobs = &blobs;
             async move {
                 let mut refused_request = request(entries);
-                refused_request.model = model_for("deepseek", TEXT_ONLY_MODEL);
+                on_text_only_model(&mut refused_request);
                 match materialize_for_run(blobs, &refused_request, 2).await {
                     Err(LlmAdapterError::InputRejected { entry_ids, message }) => (
                         entry_ids.iter().map(|id| id.as_u64()).collect::<Vec<_>>(),
@@ -3453,7 +3740,7 @@ mod tests {
             refused(with_input.clone()).await,
             (
                 vec![7],
-                "deepseek-v4-flash accepts text only, so the attached image/png was not sent"
+                "deepseek-v4-pro accepts text only, so the attached image/png was not sent"
                     .to_owned()
             )
         );
@@ -3469,7 +3756,7 @@ mod tests {
             refused(with_steering).await,
             (
                 vec![7],
-                "deepseek-v4-flash accepts text only, so the attached application/pdf was not sent"
+                "deepseek-v4-pro accepts text only, so the attached application/pdf was not sent"
                     .to_owned()
             )
         );
@@ -3486,7 +3773,7 @@ mod tests {
             refused(with_both).await,
             (
                 vec![7, 8, 9],
-                "deepseek-v4-flash accepts text only, so the 3 attachments (image/png, \
+                "deepseek-v4-pro accepts text only, so the 3 attachments (image/png, \
                  application/pdf) were not sent"
                     .to_owned()
             )
@@ -3505,7 +3792,7 @@ mod tests {
             "image/png",
             "[image]",
         )]);
-        refused_request.model = model_for("deepseek", TEXT_ONLY_MODEL);
+        on_text_only_model(&mut refused_request);
 
         let error = adapter
             .generate(generation_request(refused_request))
@@ -3534,6 +3821,7 @@ mod tests {
             request_fingerprint: "sha256:compact".to_owned(),
             context: request(entries.clone()).context,
             target_tokens: None,
+            input_types: known_input_types(&[harness::ModelInputType::Text]),
         };
 
         let compact = materialize_compact_request(&blobs, &task)
@@ -3562,7 +3850,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn routes_not_known_to_be_text_only_send_media_of_every_run() {
+    async fn openai_and_openrouter_send_images_and_pdfs_of_every_run() {
         let blobs = InMemoryBlobStore::new();
         let user = ContextEntryKind::Message {
             role: ContextMessageRole::User,
@@ -3585,7 +3873,7 @@ mod tests {
         );
         current.content.media_type = Some("application/pdf".to_owned());
 
-        for provider in ["openai", "openrouter", "some-compatible-endpoint"] {
+        for provider in ["openai", "openrouter"] {
             let mut media_request = request(vec![earlier.clone(), current.clone()]);
             media_request.model = model_for(provider, "test-model");
             let value = serde_json::to_value(
@@ -3604,12 +3892,387 @@ mod tests {
         }
     }
 
+    const COMPATIBLE_PROVIDER: &str = "local-vllm";
+    const COMPATIBLE_MODEL: &str = "qwen3-vl";
+
+    fn no_pdf_note(entry: &ContextEntry, head: &str) -> String {
+        format!(
+            "[{head} · {} · application/pdf not shown: this model does not accept PDFs. Do not load it again.]",
+            harness::media::media_handle(&entry.content.content_ref),
+        )
+    }
+
+    #[test]
+    fn each_dialect_names_the_media_its_route_takes() {
+        let model = model_for("any", "m");
+        let run = Some(RunId::new(2));
+        assert_eq!(
+            CompletionDialect::OpenAi.media_route(&model, run),
+            MediaRoute::Native
+        );
+        assert_eq!(
+            CompletionDialect::OpenRouter.media_route(&model, run),
+            MediaRoute::Native
+        );
+        // Which models read images is the catalog's to say; the endpoint
+        // decides only that PDFs do not go as OpenAI's `file` part.
+        for dialect in [CompletionDialect::DeepSeek, CompletionDialect::Compatible] {
+            assert_eq!(
+                dialect.media_route(&model, run),
+                MediaRoute::Limited {
+                    model: "m",
+                    accepts: MediaInputs::IMAGES,
+                    current_run: run,
+                }
+            );
+        }
+        assert_eq!(
+            CompletionDialect::for_provider(COMPATIBLE_PROVIDER),
+            CompletionDialect::Compatible
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_compatible_route_sends_tool_images_and_omits_tool_pdfs_with_a_note() {
+        let blobs = InMemoryBlobStore::new();
+        let entries = tool_result_with_media(&blobs).await;
+        let mut tool_request = request(entries.clone());
+        tool_request.model = model_for(COMPATIBLE_PROVIDER, COMPATIBLE_MODEL);
+        // The tool ran in run 1: its PDF is omitted in that run and after it.
+        for run in [1, 2] {
+            let value = serde_json::to_value(
+                materialize_for_run(&blobs, &tool_request, run)
+                    .await
+                    .expect("a tool PDF never fails a compatible request"),
+            )
+            .expect("json");
+            let messages = value["messages"].as_array().expect("messages");
+            assert_eq!(messages.len(), 2, "{messages:?}");
+            let parts = messages[1]["content"].as_array().expect("parts");
+            let kinds = parts
+                .iter()
+                .map(|part| part["type"].as_str().unwrap_or_default())
+                .collect::<Vec<_>>();
+            assert_eq!(kinds, ["text", "image_url", "text"], "run {run}");
+            assert_eq!(
+                parts[2]["text"],
+                no_pdf_note(&entries[2], "document: report.pdf")
+            );
+            let user = serde_json::to_string(&messages[1]).expect("user");
+            assert!(!user.contains("file_data"), "{user}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_compatible_route_refuses_only_pdfs_the_current_run_brought() {
+        let blobs = InMemoryBlobStore::new();
+        let mut compatible_request = request(vec![
+            unread_media(1, run_input(1, 0), "application/pdf", "[document: old.pdf]"),
+            unread_media(2, run_input(2, 0), "application/pdf", "[document: a.pdf]"),
+            unread_media(3, run_input(2, 1), "image/png", "[image]"),
+            unread_media(4, steering(2), "application/pdf", "[document: b.pdf]"),
+        ]);
+        compatible_request.model = model_for(COMPATIBLE_PROVIDER, COMPATIBLE_MODEL);
+
+        match materialize_for_run(&blobs, &compatible_request, 2).await {
+            Err(LlmAdapterError::InputRejected { entry_ids, message }) => {
+                assert_eq!(
+                    entry_ids.iter().map(|id| id.as_u64()).collect::<Vec<_>>(),
+                    [2, 4]
+                );
+                assert_eq!(
+                    message,
+                    "qwen3-vl does not accept PDFs, so the 2 attachments (application/pdf) \
+                     were not sent"
+                );
+            }
+            other => panic!("expected the PDFs to be refused, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn compaction_on_a_compatible_route_omits_pdfs_and_keeps_images() {
+        let blobs = InMemoryBlobStore::new();
+        let user = ContextEntryKind::Message {
+            role: ContextMessageRole::User,
+        };
+        let mut image = entry(
+            1,
+            user,
+            run_input(2, 0),
+            blobs.put_bytes(vec![1, 2, 3]).await.expect("image"),
+        );
+        image.content.media_type = Some("image/png".to_owned());
+        // Media of the newest run is history to a compaction as well.
+        let pdf = unread_media(2, run_input(2, 1), "application/pdf", "[document: a.pdf]");
+        let task = ContextCompactionTask {
+            covered_entry_ids: Vec::new(),
+            tools: Vec::new(),
+            input_limit_tokens: None,
+            model: model_for(COMPATIBLE_PROVIDER, COMPATIBLE_MODEL),
+            request_fingerprint: "sha256:compact".to_owned(),
+            context: request(vec![image, pdf.clone()]).context,
+            target_tokens: None,
+            input_types: None,
+        };
+
+        let compact = materialize_compact_request(&blobs, &task)
+            .await
+            .expect("a PDF never fails a compatible compaction");
+
+        let messages = serde_json::to_value(&compact.messages).expect("json");
+        let parts = messages[0]["content"].as_array().expect("parts");
+        let kinds = parts
+            .iter()
+            .map(|part| part["type"].as_str().unwrap_or_default())
+            .collect::<Vec<_>>();
+        assert_eq!(kinds, ["text", "image_url", "text"]);
+        assert_eq!(parts[2]["text"], no_pdf_note(&pdf, "document: a.pdf"));
+    }
+
+    fn known_input_types(
+        types: &[harness::ModelInputType],
+    ) -> Option<std::collections::BTreeSet<harness::ModelInputType>> {
+        Some(types.iter().copied().collect())
+    }
+
+    /// The kinds of the user parts the tool media of run 1 lowers to on
+    /// `provider`, when the run records `input_types`.
+    async fn tool_media_parts(
+        provider: &str,
+        model: &str,
+        input_types: Option<std::collections::BTreeSet<harness::ModelInputType>>,
+    ) -> Vec<Value> {
+        let blobs = InMemoryBlobStore::new();
+        let mut tool_request = request(tool_result_with_media(&blobs).await);
+        tool_request.model = model_for(provider, model);
+        tool_request.input_types = input_types;
+        let value = serde_json::to_value(
+            materialize_for_run(&blobs, &tool_request, 2)
+                .await
+                .expect("tool media never fails a request"),
+        )
+        .expect("json");
+        value["messages"][1]["content"]
+            .as_array()
+            .expect("parts")
+            .clone()
+    }
+
+    fn part_kinds(parts: &[Value]) -> Vec<&str> {
+        parts
+            .iter()
+            .map(|part| part["type"].as_str().unwrap_or_default())
+            .collect()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn known_pdf_input_reopens_pdfs_on_a_compatible_route() {
+        use harness::ModelInputType::{Image, Pdf, Text};
+        let parts = tool_media_parts(
+            COMPATIBLE_PROVIDER,
+            COMPATIBLE_MODEL,
+            known_input_types(&[Text, Image, Pdf]),
+        )
+        .await;
+        assert_eq!(part_kinds(&parts), ["text", "image_url", "text", "file"]);
+        assert_eq!(parts[3]["file"]["filename"], "report.pdf");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn deepseek_sends_images_unless_the_run_records_text_only() {
+        use harness::ModelInputType::{Image, Text};
+        for input_types in [None, known_input_types(&[Text, Image])] {
+            let parts = tool_media_parts("deepseek", "deepseek-v4-flash", input_types).await;
+            assert_eq!(part_kinds(&parts), ["text", "image_url", "text"]);
+            assert!(
+                parts[2]["text"].as_str().expect("note").ends_with(
+                    "not shown: this model does not accept PDFs. Do not load it again.]"
+                )
+            );
+        }
+        let parts = tool_media_parts("deepseek", TEXT_ONLY_MODEL, known_input_types(&[Text])).await;
+        assert_eq!(part_kinds(&parts), ["text", "text"]);
+    }
+
+    const NOT_MULTIMODAL: &str = "litellm.BadRequestError: OpenAIException - \
+                                  deepseek-v4-flash-0731 is not a multimodal model";
+
+    /// A compatible endpoint whose model reads no images, which nothing
+    /// describes: it rejects every request that carries one.
+    struct NoImagesApi {
+        served: Arc<FakeOpenAiCompletionsApi>,
+        sent: Mutex<Vec<Value>>,
+    }
+
+    #[async_trait]
+    impl OpenAiCompletionsApi for NoImagesApi {
+        async fn create(
+            &self,
+            request: oai_c::CreateCompletionRequest,
+            auth: Option<llm_clients::RequestAuth<'_>>,
+            endpoint: Option<&llm_clients::EndpointOverride>,
+        ) -> Result<ApiResponse<oai_c::Completion>, llm_clients::LlmApiError> {
+            let value = serde_json::to_value(&request).expect("json");
+            let carries_image = value.to_string().contains("image_url");
+            self.sent.lock().expect("lock").push(value);
+            if carries_image {
+                return Err(
+                    crate::result::request_rejection_for_tests(NOT_MULTIMODAL, None).into(),
+                );
+            }
+            self.served.create(request, auth, endpoint).await
+        }
+    }
+
+    /// Generates `generation` through the runtime against [`NoImagesApi`],
+    /// returning the outcome and every request the provider saw.
+    async fn generate_without_image_support(
+        blobs: Arc<InMemoryBlobStore>,
+        generation: LlmRequest,
+    ) -> (
+        Result<harness::LlmGenerationResult, harness::CoreAgentIoError>,
+        Vec<Value>,
+    ) {
+        let api = Arc::new(NoImagesApi {
+            served: fake_api(),
+            sent: Mutex::new(Vec::new()),
+        });
+        let adapter = OpenAiCompletionsLlmAdapter::new(api.clone(), blobs);
+        let runtime = crate::executor::LlmRuntime::new(
+            crate::executor::LlmAdapterRegistry::new()
+                .with_generation_adapter(ProviderApiKind::OpenAiCompletions, Arc::new(adapter)),
+        );
+        let result =
+            harness::CoreAgentLlm::generate(&runtime, generation_request(generation)).await;
+        let sent = api.sent.lock().expect("lock").clone();
+        (result, sent)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_request_rejected_with_tool_images_is_sent_again_without_them() {
+        let blobs = Arc::new(InMemoryBlobStore::new());
+        let entries = tool_result_with_media(&blobs).await;
+        let mut tool_request = request(entries.clone());
+        tool_request.model = model_for(COMPATIBLE_PROVIDER, "deepseek-v4-flash-0731");
+
+        let (result, sent) = generate_without_image_support(blobs, tool_request).await;
+
+        result.expect("the request without the tool's image is served");
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        let parts = sent[1]["messages"][1]["content"]
+            .as_array()
+            .expect("parts")
+            .clone();
+        assert_eq!(part_kinds(&parts), ["text", "text"]);
+        let handle =
+            |entry: &ContextEntry| harness::media::media_handle(&entry.content.content_ref);
+        assert_eq!(
+            parts[0]["text"],
+            format!(
+                "[image · {} · image/png not shown: the provider rejected a request that \
+                 carried it. Do not load it again.]",
+                handle(&entries[1])
+            )
+        );
+        // Media the route never takes keeps the note that says why.
+        assert!(
+            parts[1]["text"]
+                .as_str()
+                .expect("note")
+                .ends_with("not shown: this model does not accept PDFs. Do not load it again.]")
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_image_the_current_run_brought_is_never_withheld() {
+        let blobs = Arc::new(InMemoryBlobStore::new());
+        let mut image = entry(
+            1,
+            ContextEntryKind::Message {
+                role: ContextMessageRole::User,
+            },
+            run_input(2, 0),
+            blobs
+                .put_bytes(vec![0x89, 0x50, 0x4e, 0x47])
+                .await
+                .expect("store image"),
+        );
+        image.content.media_type = Some("image/png".to_owned());
+        let mut image_request = request(vec![image]);
+        image_request.model = model_for(COMPATIBLE_PROVIDER, "deepseek-v4-flash-0731");
+
+        let (result, sent) = generate_without_image_support(blobs, image_request).await;
+
+        // Whoever attached it learns the provider refused it.
+        assert_eq!(
+            result,
+            Err(harness::CoreAgentIoError::Rejected {
+                message: NOT_MULTIMODAL.to_owned(),
+                entry_ids: Vec::new(),
+            })
+        );
+        assert_eq!(sent.len(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn known_text_only_input_withholds_media_on_a_native_route() {
+        use harness::ModelInputType::Text;
+        for provider in ["openai", "openrouter"] {
+            let parts = tool_media_parts(provider, "text-model", known_input_types(&[Text])).await;
+            assert_eq!(part_kinds(&parts), ["text", "text"], "{provider}");
+            let user = serde_json::to_string(&parts).expect("parts");
+            assert!(
+                user.contains("not shown: this model accepts text only"),
+                "{user}"
+            );
+        }
+        // Unknown input types keep the dialect's default.
+        let parts = tool_media_parts("openai", "text-model", None).await;
+        assert_eq!(part_kinds(&parts), ["text", "image_url", "text", "file"]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn compaction_routes_media_by_the_recorded_input_types() {
+        use harness::ModelInputType::{Image, Pdf, Text};
+        let blobs = InMemoryBlobStore::new();
+        let entries = tool_result_with_media(&blobs).await;
+        let task = |input_types| ContextCompactionTask {
+            covered_entry_ids: Vec::new(),
+            tools: Vec::new(),
+            input_limit_tokens: None,
+            model: model_for(COMPATIBLE_PROVIDER, COMPATIBLE_MODEL),
+            request_fingerprint: "sha256:compact".to_owned(),
+            context: request(entries.clone()).context,
+            target_tokens: None,
+            input_types,
+        };
+        let kinds = |compact: oai_c::CreateCompletionRequest| {
+            let messages = serde_json::to_value(&compact.messages).expect("json");
+            messages[1]["content"]
+                .as_array()
+                .expect("parts")
+                .iter()
+                .map(|part| part["type"].as_str().unwrap_or_default().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let known =
+            materialize_compact_request(&blobs, &task(known_input_types(&[Text, Image, Pdf])))
+                .await
+                .expect("compact");
+        assert_eq!(kinds(known), ["text", "image_url", "text", "file"]);
+        let unknown = materialize_compact_request(&blobs, &task(None))
+            .await
+            .expect("compact");
+        assert_eq!(kinds(unknown), ["text", "image_url", "text"]);
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn omitted_media_lowers_to_the_same_bytes_on_every_request() {
         let blobs = InMemoryBlobStore::new();
         let entries = history_with_media(&blobs).await;
         let mut history_request = request(entries.clone());
-        history_request.model = model_for("deepseek", TEXT_ONLY_MODEL);
+        on_text_only_model(&mut history_request);
         let bytes = async |request: &LlmRequest, run: u64| {
             serde_json::to_vec(
                 &materialize_for_run(&blobs, request, run)
@@ -3637,7 +4300,7 @@ mod tests {
             blobs.insert_text("Still a cat.").await,
         ));
         let mut next_request = request(next_entries);
-        next_request.model = model_for("deepseek", TEXT_ONLY_MODEL);
+        on_text_only_model(&mut next_request);
         let earlier_messages = materialize_for_run(&blobs, &history_request, 2)
             .await
             .expect("run 2")
@@ -3737,6 +4400,7 @@ mod tests {
                 covered_entry_ids: vec![],
                 tools: vec![],
                 input_limit_tokens: None,
+                input_types: None,
             };
             let compact = materialize_compact_request(&blobs, &task).await.unwrap();
             assert!(

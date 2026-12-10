@@ -80,6 +80,7 @@ fn intent_request(fingerprint: &str, entries: Vec<ContextEntry>) -> LlmRequest {
         processing_tier: None,
         compaction: None,
         params: None,
+        input_types: None,
     }
 }
 
@@ -1446,6 +1447,7 @@ async fn check_adapter_context_compaction(model: ModelSelection, native: bool) {
                 token_estimate: None,
             },
             target_tokens: Some(300),
+            input_types: None,
         },
     };
 
@@ -1779,6 +1781,7 @@ async fn anthropic_messages_live_adapter_continues_after_an_image_edit() {
                 token_estimate: None,
             },
             target_tokens: Some(300),
+            input_types: None,
         },
     };
     let strict_compacted = strict

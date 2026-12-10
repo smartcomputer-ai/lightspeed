@@ -19,8 +19,7 @@ use std::{collections::BTreeMap, fmt, str::FromStr};
 
 use async_trait::async_trait;
 use credentials::{
-    CredentialGrantExposure, CredentialGrantId, CredentialProviderId, CredentialProviderKind,
-    SecretValue,
+    CredentialExposure, CredentialId, CredentialProviderId, CredentialProviderKind, SecretValue,
 };
 pub use environment_protocol::{
     control::target::{PowerState, TargetPhase},
@@ -2499,13 +2498,28 @@ impl PutEnvironmentCredential {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EnvironmentCredentialSource {
-    /// A retrievable credential grant; the broker mints or returns its
+    /// A retrievable credential; the broker mints or returns its
     /// token for the machine's commands.
-    #[serde(rename = "auth_grant")]
-    CredentialGrant { grant_id: CredentialGrantId },
+    Credential {
+        credential_id: CredentialId,
+        /// The vault holding the credential, one of the universe's vaults.
+        vault_id: Uuid,
+    },
     /// The stored API key of a model API key provider.
-    #[serde(rename = "auth_provider_credential")]
-    CredentialProviderCredential { provider_id: CredentialProviderId },
+    ProviderKey {
+        provider_id: CredentialProviderId,
+        /// The vault holding the provider, one of the universe's vaults.
+        vault_id: Uuid,
+    },
+}
+
+impl EnvironmentCredentialSource {
+    /// The vault the source's credential is read from.
+    pub fn vault_id(&self) -> Uuid {
+        match self {
+            Self::Credential { vault_id, .. } | Self::ProviderKey { vault_id, .. } => *vault_id,
+        }
+    }
 }
 
 /// Why a credential source may not supply a variable of an environment.
@@ -2513,16 +2527,16 @@ pub enum EnvironmentCredentialSource {
 /// A bound value is handed to the commands of the machine in plain form, so
 /// binding is a way to read a credential. The sources that may be bound are
 /// therefore the ones whose plain value is already meant to leave the
-/// runtime: retrievable grants, and the API key of a model provider.
+/// runtime: retrievable credentials, and the API key of a model provider.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum EnvironmentCredentialSourceRefusal {
     #[error(
-        "credential {grant_id} is brokered, so its value never leaves the runtime and it cannot be bound into an environment; create a credential with retrievable exposure and bind that one"
+        "credential {credential_id} is brokered, so its value never leaves the runtime and it cannot be bound into an environment; create a credential with retrievable exposure and bind that one"
     )]
-    BrokeredGrant { grant_id: CredentialGrantId },
+    BrokeredCredential { credential_id: CredentialId },
 
     #[error(
-        "provider {provider_id} is a GitHub App, whose private key cannot be bound into an environment; bind a retrievable GitHub App installation grant instead, which supplies a short-lived installation token"
+        "provider {provider_id} is a GitHub App, whose private key cannot be bound into an environment; bind a retrievable GitHub App installation credential instead, which supplies a short-lived installation token"
     )]
     GitHubAppProvider { provider_id: CredentialProviderId },
 
@@ -2530,20 +2544,25 @@ pub enum EnvironmentCredentialSourceRefusal {
         "provider {provider_id} is not a model API key provider; only the stored API key of a model provider can be bound into an environment"
     )]
     NotModelApiKeyProvider { provider_id: CredentialProviderId },
+
+    #[error(
+        "provider {provider_id} does not allow its API key to be bound into an environment; whoever manages its vault can make it bindable"
+    )]
+    ProviderNotBindable { provider_id: CredentialProviderId },
 }
 
-/// A grant may be bound into an environment only when it is retrievable.
+/// A credential may be bound into an environment only when it is retrievable.
 /// Checked when the binding is made and again each time it is resolved, so
 /// a binding that predates the rule is refused too.
-pub fn require_bindable_grant(
-    grant_id: &CredentialGrantId,
-    exposure: CredentialGrantExposure,
+pub fn require_bindable_credential(
+    credential_id: &CredentialId,
+    exposure: CredentialExposure,
 ) -> Result<(), EnvironmentCredentialSourceRefusal> {
     match exposure {
-        CredentialGrantExposure::Retrievable => Ok(()),
-        CredentialGrantExposure::Brokered => {
-            Err(EnvironmentCredentialSourceRefusal::BrokeredGrant {
-                grant_id: grant_id.clone(),
+        CredentialExposure::Retrievable => Ok(()),
+        CredentialExposure::Brokered => {
+            Err(EnvironmentCredentialSourceRefusal::BrokeredCredential {
+                credential_id: credential_id.clone(),
             })
         }
     }
@@ -2551,16 +2570,26 @@ pub fn require_bindable_grant(
 
 /// A provider's stored credential may be bound into an environment only
 /// when the provider is a model API key provider. This is the one source
-/// whose plain value reaches a machine without a retrievable grant: the key
+/// whose plain value reaches a machine without a retrievable credential: the key
 /// exists to call the model provider, and commands on the machine make the
 /// same calls. Any other provider credential is long-lived authority to
 /// mint tokens (a GitHub App private key) and stays in the runtime.
+///
+/// The provider must also be `bindable`: whoever manages a shared vault
+/// decides whether its keys reach the machines of the universes that have
+/// it.
 pub fn require_bindable_provider(
     provider_id: &CredentialProviderId,
     provider_kind: CredentialProviderKind,
+    bindable: bool,
 ) -> Result<(), EnvironmentCredentialSourceRefusal> {
     match provider_kind {
-        CredentialProviderKind::ModelApiKey => Ok(()),
+        CredentialProviderKind::ModelApiKey if bindable => Ok(()),
+        CredentialProviderKind::ModelApiKey => {
+            Err(EnvironmentCredentialSourceRefusal::ProviderNotBindable {
+                provider_id: provider_id.clone(),
+            })
+        }
         CredentialProviderKind::GitHubApp => {
             Err(EnvironmentCredentialSourceRefusal::GitHubAppProvider {
                 provider_id: provider_id.clone(),

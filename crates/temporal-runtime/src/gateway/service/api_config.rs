@@ -70,6 +70,8 @@ impl GatewayAgentApi {
         config
             .validate()
             .map_err(|error| AgentApiError::invalid_request(error.message()))?;
+        self.admit_model(&config.model, config.generation.reasoning_effort.as_deref())
+            .await?;
         let named = if request_names_features {
             NewlyNamed::in_document(&config.features, None)
         } else {
@@ -522,13 +524,7 @@ pub(super) fn validate_reasoning_effort(
     api_kind: &ProviderApiKind,
     effort: &str,
 ) -> Result<(), AgentApiError> {
-    let supported: &[&str] = match api_kind {
-        ProviderApiKind::OpenAiResponses => llm_runtime::params::OPENAI_REASONING_EFFORT_TIERS,
-        ProviderApiKind::AnthropicMessages => llm_runtime::params::ANTHROPIC_REASONING_EFFORT_TIERS,
-        ProviderApiKind::OpenAiCompletions => {
-            llm_runtime::params::OPENAI_COMPLETIONS_REASONING_EFFORT_TIERS
-        }
-    };
+    let supported = reasoning_effort_vocabulary(api_kind);
     if supported.contains(&effort) {
         Ok(())
     } else {
@@ -536,6 +532,35 @@ pub(super) fn validate_reasoning_effort(
             "unsupported reasoning effort {effort:?} for {api_kind:?}; supported: {}",
             supported.join(", ")
         )))
+    }
+}
+
+/// The reasoning effort tiers the adapter of `api_kind` can send: the union
+/// over the API's models.
+pub(super) fn reasoning_effort_vocabulary(api_kind: &ProviderApiKind) -> &'static [&'static str] {
+    llm_runtime::params::reasoning_effort_tiers(api_kind)
+}
+
+/// The effort against the model's own efforts, when the catalog knows them.
+/// The API kind's vocabulary is checked separately, and always.
+pub(super) fn validate_model_reasoning_effort(
+    model: &ModelSelection,
+    effort: &str,
+    model_efforts: Option<&[String]>,
+) -> Result<(), AgentApiError> {
+    match model_efforts {
+        Some([]) => Err(AgentApiError::invalid_request(format!(
+            "{} takes no reasoning effort setting; leave reasoning effort unset",
+            model.model
+        ))),
+        Some(efforts) if !efforts.iter().any(|known| known == effort) => {
+            Err(AgentApiError::invalid_request(format!(
+                "{} does not support reasoning effort {effort:?}; supported: {}",
+                model.model,
+                efforts.join(", ")
+            )))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -626,6 +651,42 @@ mod tests {
             validate_reasoning_effort(&ProviderApiKind::OpenAiCompletions, effort)
                 .unwrap_or_else(|error| panic!("{effort} should be supported: {error}"));
         }
+    }
+
+    #[test]
+    fn responses_accepts_max() {
+        validate_reasoning_effort(&ProviderApiKind::OpenAiResponses, "max").unwrap();
+    }
+
+    #[test]
+    fn effort_outside_the_models_efforts_is_refused() {
+        let model = ModelSelection {
+            provider_id: "openai".into(),
+            api_kind: ProviderApiKind::OpenAiResponses,
+            model: "gpt-6.2-sol".into(),
+        };
+        let efforts = ["low", "medium", "high", "xhigh", "max"].map(str::to_owned);
+
+        validate_model_reasoning_effort(&model, "max", Some(&efforts)).unwrap();
+        let error = validate_model_reasoning_effort(&model, "none", Some(&efforts)).unwrap_err();
+        assert_eq!(error.kind, api::AgentApiErrorKind::InvalidRequest);
+        assert!(error.message.contains("gpt-6.2-sol"), "{}", error.message);
+        assert!(error.message.contains("xhigh"), "{}", error.message);
+        let error = validate_model_reasoning_effort(&model, "low", Some(&[])).unwrap_err();
+        assert_eq!(error.kind, api::AgentApiErrorKind::InvalidRequest);
+    }
+
+    #[test]
+    fn unknown_model_efforts_fall_back_to_the_vocabulary() {
+        let model = ModelSelection {
+            provider_id: "litellm".into(),
+            api_kind: ProviderApiKind::OpenAiCompletions,
+            model: "acme".into(),
+        };
+        // Unknown model efforts accept anything; the vocabulary is checked
+        // on its own.
+        validate_model_reasoning_effort(&model, "max", None).unwrap();
+        assert!(validate_reasoning_effort(&model.api_kind, "ultra").is_err());
     }
 
     #[test]

@@ -789,12 +789,12 @@ HTTP_OPERATIONS: dict[str, Any] = {'universe/watch': {'access': {'action': 'read
                     'transfer': 'json'},
  'session/share': {'access': {'action': 'shareSession', 'kind': 'universe'},
                    'description': 'Moves an unshared root session to universe '
-                                  'visibility, one way; its delegated children '
-                                  "follow it. Refused on a bot's session, a "
-                                  'delegated child, and a session already '
-                                  'shared. Core applies it for any caller of '
-                                  "the method; who may share is the caller's "
-                                  "gate's decision.",
+                                  'visibility; its delegated children follow '
+                                  'it. session/unshare moves it back. Refused '
+                                  "on a bot's session, a delegated child, and "
+                                  'a session already shared. Core applies it '
+                                  'for any caller of the method; who may share '
+                                  "is the caller's gate's decision.",
                    'events': None,
                    'group': 'session',
                    'method': 'POST',
@@ -823,6 +823,44 @@ HTTP_OPERATIONS: dict[str, Any] = {'universe/watch': {'access': {'action': 'read
                    'summary': 'Share a session with the universe',
                    'target': 'sessionId',
                    'transfer': 'json'},
+ 'session/unshare': {'access': {'action': 'shareSession', 'kind': 'universe'},
+                     'description': 'Moves a shared root session back to '
+                                    'restricted visibility; its delegated '
+                                    'children follow it. Open event streams '
+                                    "are not cut off. Refused on a bot's "
+                                    'session, a delegated child, and a session '
+                                    'that is not shared. Core applies it for '
+                                    'any caller of the method; who may unshare '
+                                    "is the caller's gate's decision.",
+                     'events': None,
+                     'group': 'session',
+                     'method': 'POST',
+                     'operationId': 'session/unshare',
+                     'parameters': [{'in': 'path',
+                                     'name': 'universe',
+                                     'required': True,
+                                     'schema': {'description': 'Universe UUID '
+                                                               'or active '
+                                                               'handle.',
+                                                'type': 'string'}},
+                                    {'in': 'path',
+                                     'name': 'sessionId',
+                                     'required': True,
+                                     'schema': {'type': 'string'}}],
+                     'params': {'schema': {'$ref': 'api.schema.json#/definitions/SessionUnshareParams'},
+                                'type': 'SessionUnshareParams'},
+                     'path': '/api/v1/universes/{universe}/sessions/{sessionId}/unshare',
+                     'pathFields': [{'field': 'sessionId',
+                                     'parameter': 'sessionId'}],
+                     'queryFields': [],
+                     'result': {'schema': {'$ref': 'api.schema.json#/definitions/SessionUnshareResponse'},
+                                'type': 'SessionUnshareResponse'},
+                     'role': 'contributor',
+                     'scope': 'universe',
+                     'success': 'ok',
+                     'summary': 'Make a shared session unshared',
+                     'target': 'sessionId',
+                     'transfer': 'json'},
  'session/events/follow': {'access': {'action': 'read', 'kind': 'universe'},
                            'description': 'Requires Accept: text/event-stream. '
                                           'Apply durable events and then draft '
@@ -1163,18 +1201,18 @@ HTTP_OPERATIONS: dict[str, Any] = {'universe/watch': {'access': {'action': 'read
                              'transfer': 'json'},
  'session/context/compact': {'access': {'action': 'controlSession',
                                         'kind': 'universe'},
-                             'description': 'Performs one standalone '
+                             'description': 'Requests one standalone '
                                             'compaction in any automatic mode, '
-                                            'including Disabled, and waits for '
-                                            'its outcome. Active work queues '
-                                            'it until a safe turn boundary. A '
-                                            'failed compaction leaves the '
-                                            'context unchanged and fails the '
-                                            'call with its reason. A wait that '
+                                            'including Disabled. Returns once '
+                                            'it is accepted, running or queued '
+                                            'until a safe turn boundary, not '
+                                            'when it finishes. A refusal, such '
+                                            'as one already pending, fails the '
+                                            'call. Session events report the '
+                                            'outcome; a failed one leaves the '
+                                            'context unchanged. A wait that '
                                             'runs out fails with '
-                                            'operationPending while it can '
-                                            'still complete; session events '
-                                            'report the outcome.',
+                                            'operationPending.',
                              'events': None,
                              'group': 'session',
                              'method': 'POST',
@@ -1657,19 +1695,18 @@ HTTP_OPERATIONS: dict[str, Any] = {'universe/watch': {'access': {'action': 'read
                                               'kind': 'universe'},
                                    'description': 'Maps an environment '
                                                   'variable name to a '
-                                                  'retrievable credential '
-                                                  'grant or to a model API key '
-                                                  "provider's stored key. "
-                                                  'Commands in the environment '
-                                                  'receive the plain value, so '
-                                                  'a brokered grant and any '
-                                                  'other provider credential '
-                                                  'are refused. Requires '
-                                                  'configuring resources in '
-                                                  'the universe. The response '
-                                                  'exposes only the source '
-                                                  'handle, never secret '
-                                                  'material.',
+                                                  'retrievable credential or '
+                                                  'to a bindable model API key '
+                                                  "provider's stored key, from "
+                                                  "one of the universe's "
+                                                  'vaults. Commands in the '
+                                                  'environment receive the '
+                                                  'plain value, so a brokered '
+                                                  'credential and any other '
+                                                  'provider credential are '
+                                                  'refused. The response names '
+                                                  'the source and its vault, '
+                                                  'never secret material.',
                                    'events': None,
                                    'group': 'environments',
                                    'method': 'PUT',
@@ -1752,8 +1789,8 @@ HTTP_OPERATIONS: dict[str, Any] = {'universe/watch': {'access': {'action': 'read
                                      'description': 'Removes one '
                                                     'variable-to-credential '
                                                     'mapping without deleting '
-                                                    'the underlying grant or '
-                                                    'provider credential.',
+                                                    'the credential or '
+                                                    'provider it names.',
                                      'events': None,
                                      'group': 'environments',
                                      'method': 'DELETE',
@@ -3143,11 +3180,12 @@ HTTP_OPERATIONS: dict[str, Any] = {'universe/watch': {'access': {'action': 'read
                            'target': None,
                            'transfer': 'json'},
  'models/defaults/read': {'access': {'action': 'read', 'kind': 'universe'},
-                          'description': 'Returns the revision and independent '
-                                         'agentRun and speechToText '
-                                         'selections. Revision zero means no '
-                                         'update has been made. Does not '
-                                         'contact model providers.',
+                          'description': 'Returns the revision and the '
+                                         "universe's agentRun and speechToText "
+                                         'selections; an unset slot is null. '
+                                         'Revision zero means no update has '
+                                         'been made. Does not contact model '
+                                         'providers.',
                           'events': None,
                           'group': 'models',
                           'method': 'GET',
@@ -3176,12 +3214,16 @@ HTTP_OPERATIONS: dict[str, Any] = {'universe/watch': {'access': {'action': 'read
  'models/defaults/put': {'access': {'action': 'configureResource',
                                     'kind': 'universe'},
                          'description': 'Sets or explicitly clears one purpose '
-                                        'slot. With expectedRevision the write '
-                                        'is refused if the defaults changed '
-                                        'since. Existing sessions and admitted '
-                                        'work keep their model. Validates the '
-                                        'purpose and protocol without '
-                                        'contacting provider discovery.',
+                                        'slot; once cleared, a session naming '
+                                        'no model is refused with '
+                                        'modelDefaultUnset. With '
+                                        'expectedRevision the write is refused '
+                                        'if the defaults changed since. '
+                                        'Existing sessions and admitted work '
+                                        'keep their model. A model the '
+                                        'deployment does not allow is refused '
+                                        'with modelNotAllowed. Does not '
+                                        'contact provider discovery.',
                          'events': None,
                          'group': 'models',
                          'method': 'PUT',
@@ -3212,11 +3254,15 @@ HTTP_OPERATIONS: dict[str, Any] = {'universe/watch': {'access': {'action': 'read
                          'target': None,
                          'transfer': 'json'},
  'models/list': {'access': {'action': 'read', 'kind': 'universe'},
-                 'description': 'Queries supported providers directly, with a '
-                                'brief process-local burst cache, and returns '
-                                'best-effort selectable routes. One provider '
-                                'failure does not discard successful results '
-                                'from others.',
+                 'description': 'Queries each provider directly, with a brief '
+                                'process-local cache, and merges the model '
+                                'facts of built-in data, the provider and the '
+                                "deployment's catalog files. Denied and "
+                                'disallowed models, and on agent APIs models '
+                                'without tool support, are never listed. Each '
+                                'provider names the vault it resolved from; '
+                                'one provider failure does not discard the '
+                                'others.',
                  'events': None,
                  'group': 'models',
                  'method': 'GET',
@@ -3231,34 +3277,22 @@ HTTP_OPERATIONS: dict[str, Any] = {'universe/watch': {'access': {'action': 'read
                                  'in': 'query',
                                  'name': 'selectableOnly',
                                  'required': False,
-                                 'schema': {'description': "Apply Lightspeed's "
-                                                           'small, '
-                                                           'conservative '
-                                                           'selectable-model '
-                                                           'policy. It\n'
-                                                           'keeps supported '
-                                                           'file-transcription '
-                                                           'routes and filters '
-                                                           'clearly unrelated\n'
-                                                           'OpenAI families '
-                                                           'from agent '
-                                                           'suggestions '
-                                                           '(embeddings, '
-                                                           'moderation, '
-                                                           'image/video,\n'
-                                                           'speech synthesis, '
-                                                           'and realtime). '
-                                                           'Agent suggestions '
-                                                           'also have an age '
-                                                           'limit.\n'
-                                                           'Clients select '
-                                                           'routes by API kind '
-                                                           'for their intended '
-                                                           'use. This is an '
-                                                           'ID\n'
-                                                           'policy, not a '
-                                                           'provider '
-                                                           'capability claim.',
+                                 'schema': {'description': 'Omit models the '
+                                                           'catalog marks '
+                                                           'hidden. Models '
+                                                           'that cannot be '
+                                                           'used\n'
+                                                           '(denied, outside '
+                                                           "their provider's "
+                                                           'allow list or '
+                                                           'inside its deny '
+                                                           'list,\n'
+                                                           'and on agent API '
+                                                           'kinds those '
+                                                           'without tool '
+                                                           'support) are '
+                                                           'omitted from\n'
+                                                           'every listing.',
                                             'type': 'boolean'},
                                  'style': 'form',
                                  'x-lightspeed-encoding': 'scalar'}],
@@ -3803,8 +3837,9 @@ HTTP_OPERATIONS: dict[str, Any] = {'universe/watch': {'access': {'action': 'read
  'mcp/servers/put': {'access': {'action': 'configureResource',
                                 'kind': 'universe'},
                      'description': 'Stores the complete catalog document with '
-                                    'its optional credential grant. A new '
-                                    'server is attributed to the caller. Use '
+                                    'its optional credential from one of the '
+                                    "universe's vaults. A new server is "
+                                    'attributed to the caller. Use '
                                     'expectedRevision when replacing; token '
                                     'material is never accepted or returned, '
                                     'but serverUrl is stored and shown as '
@@ -3838,41 +3873,6 @@ HTTP_OPERATIONS: dict[str, Any] = {'universe/watch': {'access': {'action': 'read
                      'summary': 'Create or replace an MCP server record',
                      'target': None,
                      'transfer': 'json'},
- 'mcp/servers/auth/discover': {'access': {'action': 'configureResource',
-                                          'kind': 'universe'},
-                               'description': 'Looks for standards-based OAuth '
-                                              'protected-resource metadata '
-                                              'without creating a server, '
-                                              'OAuth client, flow, or grant. '
-                                              'An absent OAuth result is '
-                                              'inconclusive and callers must '
-                                              'allow manual auth selection.',
-                               'events': None,
-                               'group': 'mcp',
-                               'method': 'POST',
-                               'operationId': 'mcp/servers/auth/discover',
-                               'parameters': [{'in': 'path',
-                                               'name': 'universe',
-                                               'required': True,
-                                               'schema': {'description': 'Universe '
-                                                                         'UUID '
-                                                                         'or '
-                                                                         'active '
-                                                                         'handle.',
-                                                          'type': 'string'}}],
-                               'params': {'schema': {'$ref': 'api.schema.json#/definitions/McpServerAuthDiscoverParams'},
-                                          'type': 'McpServerAuthDiscoverParams'},
-                               'path': '/api/v1/universes/{universe}/mcp/auth/discover',
-                               'pathFields': [],
-                               'queryFields': [],
-                               'result': {'schema': {'$ref': 'api.schema.json#/definitions/McpServerAuthDiscoverResponse'},
-                                          'type': 'McpServerAuthDiscoverResponse'},
-                               'role': 'operator',
-                               'scope': 'universe',
-                               'success': 'ok',
-                               'summary': 'Discover MCP server authentication',
-                               'target': None,
-                               'transfer': 'json'},
  'mcp/servers/tools/discover': {'access': {'action': 'configureResource',
                                            'kind': 'universe'},
                                 'description': 'Connects directly to the '
@@ -3916,9 +3916,10 @@ HTTP_OPERATIONS: dict[str, Any] = {'universe/watch': {'access': {'action': 'read
                                 'transfer': 'json'},
  'mcp/servers/read': {'access': {'action': 'read', 'kind': 'universe'},
                       'description': 'Returns one catalog document with '
-                                     'defaults, auth policy, non-secret grant '
-                                     'binding, status, and revision; no '
-                                     'credential value is exposed.',
+                                     'defaults, auth policy, non-secret '
+                                     'credential binding, status, and '
+                                     'revision; no credential value is '
+                                     'exposed.',
                       'events': None,
                       'group': 'mcp',
                       'method': 'GET',
@@ -4020,765 +4021,74 @@ HTTP_OPERATIONS: dict[str, Any] = {'universe/watch': {'access': {'action': 'read
                         'summary': 'Delete an MCP server record',
                         'target': None,
                         'transfer': 'json'},
- 'credentials/grants/import': {'access': {'action': 'configureResource',
-                                          'kind': 'universe'},
-                               'description': 'Accepts a plaintext token, '
-                                              'encrypts it immediately, and '
-                                              'returns only grant '
-                                              'metadata/token-presence flags. '
-                                              'Brokered is the default; '
-                                              'exposure is immutable, and only '
-                                              'a retrievable credential can be '
-                                              'leased to a service or bound '
-                                              'into an environment.',
-                               'events': None,
-                               'group': 'credentials',
-                               'method': 'POST',
-                               'operationId': 'credentials/grants/import',
-                               'parameters': [{'in': 'path',
-                                               'name': 'universe',
-                                               'required': True,
-                                               'schema': {'description': 'Universe '
-                                                                         'UUID '
-                                                                         'or '
-                                                                         'active '
-                                                                         'handle.',
-                                                          'type': 'string'}}],
-                               'params': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialGrantImportParams'},
-                                          'type': 'CredentialGrantImportParams'},
-                               'path': '/api/v1/universes/{universe}/credentials/grants/actions/import',
-                               'pathFields': [],
-                               'queryFields': [],
-                               'result': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialGrantImportResponse'},
-                                          'type': 'CredentialGrantImportResponse'},
-                               'role': 'operator',
-                               'scope': 'universe',
-                               'success': 'ok',
-                               'summary': 'Import a token credential',
-                               'target': None,
-                               'transfer': 'json'},
- 'credentials/grants/lease': {'access': {'kind': 'service'},
-                              'description': 'Service callers only. Resolves '
-                                             'the current access token through '
-                                             'the broker, records the lease, '
-                                             'and returns it once. Cache only '
-                                             'in memory until expiry minus '
-                                             'margin (or at most five minutes '
-                                             'without expiry), re-lease after '
-                                             'target 401/403, and never '
-                                             'persist or place the token in '
-                                             'workflow payloads.',
-                              'events': None,
-                              'group': 'credentials/lease',
-                              'method': 'POST',
-                              'operationId': 'credentials/grants/lease',
-                              'parameters': [{'in': 'path',
-                                              'name': 'universe',
-                                              'required': True,
-                                              'schema': {'description': 'Universe '
-                                                                        'UUID '
-                                                                        'or '
-                                                                        'active '
-                                                                        'handle.',
-                                                         'type': 'string'}},
-                                             {'in': 'path',
-                                              'name': 'grantId',
-                                              'required': True,
-                                              'schema': {'type': 'string'}}],
-                              'params': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialGrantLeaseParams'},
-                                         'type': 'CredentialGrantLeaseParams'},
-                              'path': '/api/v1/universes/{universe}/credentials/grants/{grantId}/lease',
-                              'pathFields': [{'field': 'grantId',
-                                              'parameter': 'grantId'}],
-                              'queryFields': [],
-                              'result': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialGrantLeaseResponse'},
-                                         'type': 'CredentialGrantLeaseResponse'},
-                              'role': None,
-                              'scope': 'service',
-                              'success': 'ok',
-                              'summary': 'Lease a retrievable credential grant',
-                              'target': None,
-                              'transfer': 'json'},
- 'credentials/grants/read': {'access': {'action': 'read', 'kind': 'universe'},
-                             'description': 'Returns creator attribution, '
-                                            'provider binding, scopes, '
-                                            'audience, expiry, status, and '
-                                            'token-presence flags; access and '
-                                            'refresh token values are never '
-                                            'returned.',
-                             'events': None,
-                             'group': 'credentials',
-                             'method': 'GET',
-                             'operationId': 'credentials/grants/read',
-                             'parameters': [{'in': 'path',
-                                             'name': 'universe',
-                                             'required': True,
-                                             'schema': {'description': 'Universe '
-                                                                       'UUID '
-                                                                       'or '
-                                                                       'active '
-                                                                       'handle.',
-                                                        'type': 'string'}},
-                                            {'in': 'path',
-                                             'name': 'grantId',
-                                             'required': True,
-                                             'schema': {'type': 'string'}}],
-                             'params': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialGrantReadParams'},
-                                        'type': 'CredentialGrantReadParams'},
-                             'path': '/api/v1/universes/{universe}/credentials/grants/{grantId}',
-                             'pathFields': [{'field': 'grantId',
-                                             'parameter': 'grantId'}],
-                             'queryFields': [],
-                             'result': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialGrantReadResponse'},
-                                        'type': 'CredentialGrantReadResponse'},
-                             'role': 'viewer',
-                             'scope': 'universe',
-                             'success': 'ok',
-                             'summary': 'Read credential grant metadata',
-                             'target': None,
-                             'transfer': 'json'},
- 'credentials/grants/list': {'access': {'action': 'read', 'kind': 'universe'},
-                             'description': 'Lists non-secret grant metadata '
-                                            'for the universe, optionally '
-                                            'filtered by status.',
-                             'events': None,
-                             'group': 'credentials',
-                             'method': 'GET',
-                             'operationId': 'credentials/grants/list',
-                             'parameters': [{'in': 'path',
-                                             'name': 'universe',
-                                             'required': True,
-                                             'schema': {'description': 'Universe '
-                                                                       'UUID '
-                                                                       'or '
-                                                                       'active '
-                                                                       'handle.',
-                                                        'type': 'string'}},
-                                            {'explode': True,
-                                             'in': 'query',
-                                             'name': 'status',
-                                             'required': False,
-                                             'schema': {'anyOf': [{'$ref': '#/schemas/CredentialGrantStatus'},
-                                                                  {'type': 'null'}]},
-                                             'style': 'form',
-                                             'x-lightspeed-encoding': 'scalar'}],
-                             'params': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialGrantListParams'},
-                                        'type': 'CredentialGrantListParams'},
-                             'path': '/api/v1/universes/{universe}/credentials/grants',
-                             'pathFields': [],
-                             'queryFields': ['status'],
-                             'result': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialGrantListResponse'},
-                                        'type': 'CredentialGrantListResponse'},
-                             'role': 'viewer',
-                             'scope': 'universe',
-                             'success': 'ok',
-                             'summary': 'List credential grants',
-                             'target': None,
-                             'transfer': 'json'},
- 'credentials/grants/put': {'access': {'action': 'configureResource',
-                                       'kind': 'universe'},
-                            'description': 'Makes the token credential of this '
-                                           'id exist with these settings. A '
-                                           'supplied token is encrypted and '
-                                           'replaces a different stored one; '
-                                           'without one the value is kept, or '
-                                           'a missing credential is created '
-                                           'without one and fails every use '
-                                           'until it is set. Repeating it '
-                                           'changes nothing. Conflict: another '
-                                           'kind of grant, a revoked one, or '
-                                           'changed exposure.',
-                            'events': None,
-                            'group': 'credentials',
-                            'method': 'PUT',
-                            'operationId': 'credentials/grants/put',
-                            'parameters': [{'in': 'path',
-                                            'name': 'universe',
-                                            'required': True,
-                                            'schema': {'description': 'Universe '
-                                                                      'UUID or '
-                                                                      'active '
-                                                                      'handle.',
-                                                       'type': 'string'}},
-                                           {'in': 'path',
-                                            'name': 'grantId',
-                                            'required': True,
-                                            'schema': {'type': 'string'}}],
-                            'params': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialGrantPutParams'},
-                                       'type': 'CredentialGrantPutParams'},
-                            'path': '/api/v1/universes/{universe}/credentials/grants/{grantId}',
-                            'pathFields': [{'field': 'grantId',
-                                            'parameter': 'grantId'}],
-                            'queryFields': [],
-                            'result': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialGrantPutResponse'},
-                                       'type': 'CredentialGrantPutResponse'},
-                            'role': 'operator',
-                            'scope': 'universe',
-                            'success': 'ok',
-                            'summary': 'Declare a token credential',
-                            'target': None,
-                            'transfer': 'json'},
- 'credentials/grants/revoke': {'access': {'action': 'configureResource',
-                                          'kind': 'universe'},
-                               'description': 'Marks the grant unusable by '
-                                              'token consumers while retaining '
-                                              'non-secret audit metadata.',
-                               'events': None,
-                               'group': 'credentials',
-                               'method': 'POST',
-                               'operationId': 'credentials/grants/revoke',
-                               'parameters': [{'in': 'path',
-                                               'name': 'universe',
-                                               'required': True,
-                                               'schema': {'description': 'Universe '
-                                                                         'UUID '
-                                                                         'or '
-                                                                         'active '
-                                                                         'handle.',
-                                                          'type': 'string'}},
-                                              {'in': 'path',
-                                               'name': 'grantId',
-                                               'required': True,
-                                               'schema': {'type': 'string'}}],
-                               'params': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialGrantRevokeParams'},
-                                          'type': 'CredentialGrantRevokeParams'},
-                               'path': '/api/v1/universes/{universe}/credentials/grants/{grantId}/revoke',
-                               'pathFields': [{'field': 'grantId',
-                                               'parameter': 'grantId'}],
-                               'queryFields': [],
-                               'result': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialGrantRevokeResponse'},
-                                          'type': 'CredentialGrantRevokeResponse'},
-                               'role': 'operator',
-                               'scope': 'universe',
-                               'success': 'ok',
-                               'summary': 'Revoke a credential grant',
-                               'target': None,
-                               'transfer': 'json'},
- 'credentials/clients/create': {'access': {'action': 'configureResource',
-                                           'kind': 'universe'},
-                                'description': 'Stores provider endpoints and '
-                                               'client identity; an optional '
-                                               'plaintext client secret is '
-                                               'encrypted and represented '
-                                               'thereafter only by '
-                                               'hasClientSecret.',
-                                'events': None,
-                                'group': 'credentials',
-                                'method': 'POST',
-                                'operationId': 'credentials/clients/create',
-                                'parameters': [{'in': 'path',
-                                                'name': 'universe',
-                                                'required': True,
-                                                'schema': {'description': 'Universe '
-                                                                          'UUID '
-                                                                          'or '
-                                                                          'active '
-                                                                          'handle.',
-                                                           'type': 'string'}}],
-                                'params': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialClientCreateParams'},
-                                           'type': 'CredentialClientCreateParams'},
-                                'path': '/api/v1/universes/{universe}/credentials/clients',
-                                'pathFields': [],
-                                'queryFields': [],
-                                'result': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialClientCreateResponse'},
-                                           'type': 'CredentialClientCreateResponse'},
-                                'role': 'operator',
-                                'scope': 'universe',
-                                'success': 'ok',
-                                'summary': 'Register an OAuth client',
-                                'target': None,
-                                'transfer': 'json'},
- 'credentials/clients/read': {'access': {'action': 'read', 'kind': 'universe'},
-                              'description': 'Returns endpoints, public client '
-                                             'identity, defaults, and '
-                                             'secret-presence state; the '
-                                             'client secret is never returned.',
-                              'events': None,
-                              'group': 'credentials',
-                              'method': 'GET',
-                              'operationId': 'credentials/clients/read',
-                              'parameters': [{'in': 'path',
-                                              'name': 'universe',
-                                              'required': True,
-                                              'schema': {'description': 'Universe '
-                                                                        'UUID '
-                                                                        'or '
-                                                                        'active '
-                                                                        'handle.',
-                                                         'type': 'string'}},
-                                             {'in': 'path',
-                                              'name': 'clientId',
-                                              'required': True,
-                                              'schema': {'type': 'string'}}],
-                              'params': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialClientReadParams'},
-                                         'type': 'CredentialClientReadParams'},
-                              'path': '/api/v1/universes/{universe}/credentials/clients/{clientId}',
-                              'pathFields': [{'field': 'clientId',
-                                              'parameter': 'clientId'}],
-                              'queryFields': [],
-                              'result': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialClientReadResponse'},
-                                         'type': 'CredentialClientReadResponse'},
-                              'role': 'viewer',
-                              'scope': 'universe',
-                              'success': 'ok',
-                              'summary': 'Read OAuth client metadata',
-                              'target': None,
-                              'transfer': 'json'},
- 'credentials/clients/list': {'access': {'action': 'read', 'kind': 'universe'},
-                              'description': 'Lists non-secret OAuth client '
-                                             'registrations in the universe.',
-                              'events': None,
-                              'group': 'credentials',
-                              'method': 'GET',
-                              'operationId': 'credentials/clients/list',
-                              'parameters': [{'in': 'path',
-                                              'name': 'universe',
-                                              'required': True,
-                                              'schema': {'description': 'Universe '
-                                                                        'UUID '
-                                                                        'or '
-                                                                        'active '
-                                                                        'handle.',
-                                                         'type': 'string'}}],
-                              'params': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialClientListParams'},
-                                         'type': 'CredentialClientListParams'},
-                              'path': '/api/v1/universes/{universe}/credentials/clients',
-                              'pathFields': [],
-                              'queryFields': [],
-                              'result': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialClientListResponse'},
-                                         'type': 'CredentialClientListResponse'},
-                              'role': 'viewer',
-                              'scope': 'universe',
-                              'success': 'ok',
-                              'summary': 'List OAuth clients',
-                              'target': None,
-                              'transfer': 'json'},
- 'credentials/clients/delete': {'access': {'action': 'configureResource',
-                                           'kind': 'universe'},
-                                'description': 'Deletes the client '
-                                               'registration and its stored '
-                                               'client secret; grants already '
-                                               'created from it remain '
-                                               'separate records.',
-                                'events': None,
-                                'group': 'credentials',
-                                'method': 'DELETE',
-                                'operationId': 'credentials/clients/delete',
-                                'parameters': [{'in': 'path',
-                                                'name': 'universe',
-                                                'required': True,
-                                                'schema': {'description': 'Universe '
-                                                                          'UUID '
-                                                                          'or '
-                                                                          'active '
-                                                                          'handle.',
-                                                           'type': 'string'}},
-                                               {'in': 'path',
-                                                'name': 'clientId',
-                                                'required': True,
-                                                'schema': {'type': 'string'}}],
-                                'params': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialClientDeleteParams'},
-                                           'type': 'CredentialClientDeleteParams'},
-                                'path': '/api/v1/universes/{universe}/credentials/clients/{clientId}',
-                                'pathFields': [{'field': 'clientId',
-                                                'parameter': 'clientId'}],
-                                'queryFields': [],
-                                'result': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialClientDeleteResponse'},
-                                           'type': 'CredentialClientDeleteResponse'},
-                                'role': 'operator',
-                                'scope': 'universe',
-                                'success': 'ok',
-                                'summary': 'Delete an OAuth client',
-                                'target': None,
-                                'transfer': 'json'},
- 'credentials/flows/start': {'access': {'action': 'configureResource',
-                                        'kind': 'universe'},
-                             'description': 'Creates a short-lived PKCE flow '
-                                            'carrying the immutable grant '
-                                            'exposure choice and returns a '
-                                            'browser authorization URL '
-                                            'containing one-time state. Treat '
-                                            'the URL as sensitive and poll '
-                                            'credentials/flows/read for '
-                                            'completion.',
-                             'events': None,
-                             'group': 'credentials',
-                             'method': 'POST',
-                             'operationId': 'credentials/flows/start',
-                             'parameters': [{'in': 'path',
-                                             'name': 'universe',
-                                             'required': True,
-                                             'schema': {'description': 'Universe '
-                                                                       'UUID '
-                                                                       'or '
-                                                                       'active '
-                                                                       'handle.',
-                                                        'type': 'string'}}],
-                             'params': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialFlowStartParams'},
-                                        'type': 'CredentialFlowStartParams'},
-                             'path': '/api/v1/universes/{universe}/credentials/flows',
-                             'pathFields': [],
-                             'queryFields': [],
-                             'result': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialFlowStartResponse'},
-                                        'type': 'CredentialFlowStartResponse'},
-                             'role': 'operator',
-                             'scope': 'universe',
-                             'success': 'ok',
-                             'summary': 'Start an OAuth authorization flow',
-                             'target': None,
-                             'transfer': 'json'},
- 'credentials/flows/read': {'access': {'action': 'configureResource',
-                                       'kind': 'universe'},
-                            'description': "Polls a flow's "
-                                           'pending/completed/failed/expired '
-                                           'state and returns the resulting '
-                                           'grant id when authorization '
-                                           'succeeds; no token value is '
-                                           'exposed.',
-                            'events': None,
-                            'group': 'credentials',
-                            'method': 'GET',
-                            'operationId': 'credentials/flows/read',
-                            'parameters': [{'in': 'path',
-                                            'name': 'universe',
-                                            'required': True,
-                                            'schema': {'description': 'Universe '
-                                                                      'UUID or '
-                                                                      'active '
-                                                                      'handle.',
-                                                       'type': 'string'}},
-                                           {'in': 'path',
-                                            'name': 'flowId',
-                                            'required': True,
-                                            'schema': {'type': 'string'}}],
-                            'params': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialFlowStatusParams'},
-                                       'type': 'CredentialFlowStatusParams'},
-                            'path': '/api/v1/universes/{universe}/credentials/flows/{flowId}',
-                            'pathFields': [{'field': 'flowId',
-                                            'parameter': 'flowId'}],
-                            'queryFields': [],
-                            'result': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialFlowStatusResponse'},
-                                       'type': 'CredentialFlowStatusResponse'},
-                            'role': 'operator',
-                            'scope': 'universe',
-                            'success': 'ok',
-                            'summary': 'Read OAuth flow status',
-                            'target': None,
-                            'transfer': 'json'},
- 'credentials/providers/create': {'access': {'action': 'configureResource',
-                                             'kind': 'universe'},
-                                  'description': 'Creates a model or GitHub '
-                                                 'credential source. Plaintext '
-                                                 'API keys/private keys are '
-                                                 'encrypted on receipt and '
-                                                 'later represented only by '
-                                                 'configuration plus '
-                                                 'hasCredential.',
-                                  'events': None,
-                                  'group': 'credentials',
-                                  'method': 'POST',
-                                  'operationId': 'credentials/providers/create',
-                                  'parameters': [{'in': 'path',
-                                                  'name': 'universe',
-                                                  'required': True,
-                                                  'schema': {'description': 'Universe '
-                                                                            'UUID '
-                                                                            'or '
-                                                                            'active '
-                                                                            'handle.',
-                                                             'type': 'string'}}],
-                                  'params': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialProviderCreateParams'},
-                                             'type': 'CredentialProviderCreateParams'},
-                                  'path': '/api/v1/universes/{universe}/credentials/providers',
-                                  'pathFields': [],
-                                  'queryFields': [],
-                                  'result': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialProviderCreateResponse'},
-                                             'type': 'CredentialProviderCreateResponse'},
-                                  'role': 'operator',
-                                  'scope': 'universe',
-                                  'success': 'ok',
-                                  'summary': 'Register a credential provider',
-                                  'target': None,
-                                  'transfer': 'json'},
- 'credentials/providers/put': {'access': {'action': 'configureResource',
-                                          'kind': 'universe'},
-                               'description': 'Makes the provider of this id '
-                                              'exist with this configuration '
-                                              'and, if given, this credential; '
-                                              'one left out is kept, removed '
-                                              'only by clearCredential. A '
-                                              'missing provider is created, a '
-                                              'model API key provider possibly '
-                                              'without its key; one that '
-                                              'differs is rewritten in place '
-                                              'after the new settings '
-                                              'validate, atomically. Repeating '
-                                              'it changes nothing.',
-                               'events': None,
-                               'group': 'credentials',
-                               'method': 'PUT',
-                               'operationId': 'credentials/providers/put',
-                               'parameters': [{'in': 'path',
-                                               'name': 'universe',
-                                               'required': True,
-                                               'schema': {'description': 'Universe '
-                                                                         'UUID '
-                                                                         'or '
-                                                                         'active '
-                                                                         'handle.',
-                                                          'type': 'string'}},
-                                              {'in': 'path',
-                                               'name': 'providerId',
-                                               'required': True,
-                                               'schema': {'description': 'For '
-                                                                         'a '
-                                                                         'model '
-                                                                         'provider, '
-                                                                         '`openai` '
-                                                                         'and '
-                                                                         '`model:openai` '
-                                                                         'declare '
-                                                                         'the '
-                                                                         'same\n'
-                                                                         'credential '
-                                                                         'registry '
-                                                                         'ID, '
-                                                                         '`model:openai`. '
-                                                                         'GitHub '
-                                                                         'App '
-                                                                         'IDs '
-                                                                         'are '
-                                                                         'used '
-                                                                         'as '
-                                                                         'supplied.',
-                                                          'type': 'string'}}],
-                               'params': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialProviderPutParams'},
-                                          'type': 'CredentialProviderPutParams'},
-                               'path': '/api/v1/universes/{universe}/credentials/providers/{providerId}',
-                               'pathFields': [{'field': 'providerId',
-                                               'parameter': 'providerId'}],
-                               'queryFields': [],
-                               'result': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialProviderPutResponse'},
-                                          'type': 'CredentialProviderPutResponse'},
-                               'role': 'operator',
-                               'scope': 'universe',
-                               'success': 'ok',
-                               'summary': 'Declare a credential provider',
-                               'target': None,
-                               'transfer': 'json'},
- 'credentials/providers/read': {'access': {'action': 'read',
-                                           'kind': 'universe'},
-                                'description': 'Returns provider kind, '
-                                               'non-secret configuration, '
-                                               'credential-presence state, and '
-                                               'status; stored credentials are '
-                                               'never returned.',
-                                'events': None,
-                                'group': 'credentials',
-                                'method': 'GET',
-                                'operationId': 'credentials/providers/read',
-                                'parameters': [{'in': 'path',
-                                                'name': 'universe',
-                                                'required': True,
-                                                'schema': {'description': 'Universe '
-                                                                          'UUID '
-                                                                          'or '
-                                                                          'active '
-                                                                          'handle.',
-                                                           'type': 'string'}},
-                                               {'in': 'path',
-                                                'name': 'providerId',
-                                                'required': True,
-                                                'schema': {'type': 'string'}}],
-                                'params': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialProviderReadParams'},
-                                           'type': 'CredentialProviderReadParams'},
-                                'path': '/api/v1/universes/{universe}/credentials/providers/{providerId}',
-                                'pathFields': [{'field': 'providerId',
-                                                'parameter': 'providerId'}],
-                                'queryFields': [],
-                                'result': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialProviderReadResponse'},
-                                           'type': 'CredentialProviderReadResponse'},
-                                'role': 'viewer',
-                                'scope': 'universe',
-                                'success': 'ok',
-                                'summary': 'Read credential provider metadata',
-                                'target': None,
-                                'transfer': 'json'},
- 'credentials/providers/list': {'access': {'action': 'read',
-                                           'kind': 'universe'},
-                                'description': 'Lists non-secret model/GitHub '
-                                               'provider registrations for the '
-                                               'universe.',
-                                'events': None,
-                                'group': 'credentials',
-                                'method': 'GET',
-                                'operationId': 'credentials/providers/list',
-                                'parameters': [{'in': 'path',
-                                                'name': 'universe',
-                                                'required': True,
-                                                'schema': {'description': 'Universe '
-                                                                          'UUID '
-                                                                          'or '
-                                                                          'active '
-                                                                          'handle.',
-                                                           'type': 'string'}}],
-                                'params': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialProviderListParams'},
-                                           'type': 'CredentialProviderListParams'},
-                                'path': '/api/v1/universes/{universe}/credentials/providers',
-                                'pathFields': [],
-                                'queryFields': [],
-                                'result': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialProviderListResponse'},
-                                           'type': 'CredentialProviderListResponse'},
-                                'role': 'viewer',
-                                'scope': 'universe',
-                                'success': 'ok',
-                                'summary': 'List credential providers',
-                                'target': None,
-                                'transfer': 'json'},
- 'credentials/providers/delete': {'access': {'action': 'configureResource',
-                                             'kind': 'universe'},
-                                  'description': 'Deletes the provider '
-                                                 'registration and its '
-                                                 'directly stored credential; '
-                                                 'separately stored grants '
-                                                 'remain independent records.',
-                                  'events': None,
-                                  'group': 'credentials',
-                                  'method': 'DELETE',
-                                  'operationId': 'credentials/providers/delete',
-                                  'parameters': [{'in': 'path',
-                                                  'name': 'universe',
-                                                  'required': True,
-                                                  'schema': {'description': 'Universe '
-                                                                            'UUID '
-                                                                            'or '
-                                                                            'active '
-                                                                            'handle.',
-                                                             'type': 'string'}},
-                                                 {'in': 'path',
-                                                  'name': 'providerId',
-                                                  'required': True,
-                                                  'schema': {'type': 'string'}}],
-                                  'params': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialProviderDeleteParams'},
-                                             'type': 'CredentialProviderDeleteParams'},
-                                  'path': '/api/v1/universes/{universe}/credentials/providers/{providerId}',
-                                  'pathFields': [{'field': 'providerId',
-                                                  'parameter': 'providerId'}],
-                                  'queryFields': [],
-                                  'result': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialProviderDeleteResponse'},
-                                             'type': 'CredentialProviderDeleteResponse'},
-                                  'role': 'operator',
-                                  'scope': 'universe',
-                                  'success': 'ok',
-                                  'summary': 'Delete a credential provider',
-                                  'target': None,
-                                  'transfer': 'json'},
- 'credentials/github/installations/list': {'access': {'action': 'configureResource',
-                                                      'kind': 'universe'},
-                                           'description': 'Uses the registered '
-                                                          'GitHub App provider '
-                                                          'credential to query '
-                                                          'accessible '
-                                                          'installations and '
-                                                          'returns '
-                                                          'account/permission '
-                                                          'metadata without '
-                                                          'tokens.',
-                                           'events': None,
-                                           'group': 'credentials',
-                                           'method': 'GET',
-                                           'operationId': 'credentials/github/installations/list',
-                                           'parameters': [{'in': 'path',
-                                                           'name': 'universe',
-                                                           'required': True,
-                                                           'schema': {'description': 'Universe '
-                                                                                     'UUID '
-                                                                                     'or '
-                                                                                     'active '
-                                                                                     'handle.',
-                                                                      'type': 'string'}},
-                                                          {'in': 'path',
-                                                           'name': 'providerId',
-                                                           'required': True,
-                                                           'schema': {'type': 'string'}}],
-                                           'params': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialGitHubInstallationListParams'},
-                                                      'type': 'CredentialGitHubInstallationListParams'},
-                                           'path': '/api/v1/universes/{universe}/credentials/providers/{providerId}/github/installations',
-                                           'pathFields': [{'field': 'providerId',
-                                                           'parameter': 'providerId'}],
-                                           'queryFields': [],
-                                           'result': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialGitHubInstallationListResponse'},
-                                                      'type': 'CredentialGitHubInstallationListResponse'},
-                                           'role': 'operator',
-                                           'scope': 'universe',
-                                           'success': 'ok',
-                                           'summary': 'List GitHub App '
-                                                      'installations',
-                                           'target': None,
-                                           'transfer': 'json'},
- 'credentials/github/installations/grant': {'access': {'action': 'configureResource',
-                                                       'kind': 'universe'},
-                                            'description': 'Creates or '
-                                                           'refreshes a '
-                                                           'universe '
-                                                           'credential grant '
-                                                           'for one accessible '
-                                                           'installation. This '
-                                                           'method never '
-                                                           'returns a token: '
-                                                           'the broker mints '
-                                                           'short-lived '
-                                                           'installation '
-                                                           'tokens when the '
-                                                           'grant is used. '
-                                                           'Brokered is the '
-                                                           'default; only a '
-                                                           'grant created '
-                                                           'retrievable can be '
-                                                           'bound into an '
-                                                           'environment or '
-                                                           'leased to a '
-                                                           'service.',
-                                            'events': None,
-                                            'group': 'credentials',
-                                            'method': 'POST',
-                                            'operationId': 'credentials/github/installations/grant',
-                                            'parameters': [{'in': 'path',
-                                                            'name': 'universe',
-                                                            'required': True,
-                                                            'schema': {'description': 'Universe '
-                                                                                      'UUID '
-                                                                                      'or '
-                                                                                      'active '
-                                                                                      'handle.',
-                                                                       'type': 'string'}},
-                                                           {'in': 'path',
-                                                            'name': 'providerId',
-                                                            'required': True,
-                                                            'schema': {'type': 'string'}},
-                                                           {'in': 'path',
-                                                            'name': 'installationId',
-                                                            'required': True,
-                                                            'schema': {'format': 'int64',
-                                                                       'type': 'integer'}}],
-                                            'params': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialGitHubInstallationGrantParams'},
-                                                       'type': 'CredentialGitHubInstallationGrantParams'},
-                                            'path': '/api/v1/universes/{universe}/credentials/providers/{providerId}/github/installations/{installationId}/grant',
-                                            'pathFields': [{'field': 'providerId',
-                                                            'parameter': 'providerId'},
-                                                           {'field': 'installationId',
-                                                            'parameter': 'installationId'}],
-                                            'queryFields': [],
-                                            'result': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialGitHubInstallationGrantResponse'},
-                                                       'type': 'CredentialGitHubInstallationGrantResponse'},
-                                            'role': 'operator',
-                                            'scope': 'universe',
-                                            'success': 'ok',
-                                            'summary': 'Grant access to a '
-                                                       'GitHub App '
-                                                       'installation',
-                                            'target': None,
-                                            'transfer': 'json'},
+ 'vaults/list': {'access': {'action': 'read', 'kind': 'universe'},
+                 'description': 'Returns the vaults the universe uses in '
+                                'lookup order, its own first and then its '
+                                'shared vaults, each with the non-secret '
+                                'metadata of its credentials and providers. A '
+                                'model provider is looked up in this order and '
+                                'the first record with its id is used whole. '
+                                "Values are never returned. Each vault's "
+                                'contents are managed through the vault '
+                                'methods.',
+                 'events': None,
+                 'group': 'vaults',
+                 'method': 'GET',
+                 'operationId': 'vaults/list',
+                 'parameters': [{'in': 'path',
+                                 'name': 'universe',
+                                 'required': True,
+                                 'schema': {'description': 'Universe UUID or '
+                                                           'active handle.',
+                                            'type': 'string'}}],
+                 'params': {'schema': {'$ref': 'api.schema.json#/definitions/UniverseVaultListParams'},
+                            'type': 'UniverseVaultListParams'},
+                 'path': '/api/v1/universes/{universe}/vaults',
+                 'pathFields': [],
+                 'queryFields': [],
+                 'result': {'schema': {'$ref': 'api.schema.json#/definitions/UniverseVaultListResponse'},
+                            'type': 'UniverseVaultListResponse'},
+                 'role': 'viewer',
+                 'scope': 'universe',
+                 'success': 'ok',
+                 'summary': "List the universe's vaults",
+                 'target': None,
+                 'transfer': 'json'},
+ 'credentials/lease': {'access': {'kind': 'service'},
+                       'description': 'Service callers only. Resolves the '
+                                      'current access token of a credential in '
+                                      "the universe's own vault through the "
+                                      'broker, records the lease, and returns '
+                                      'it once. Cache only in memory until '
+                                      'expiry minus margin (or at most five '
+                                      'minutes without expiry), re-lease after '
+                                      'target 401/403, and never persist or '
+                                      'place the token in workflow payloads.',
+                       'events': None,
+                       'group': 'credentials/lease',
+                       'method': 'POST',
+                       'operationId': 'credentials/lease',
+                       'parameters': [{'in': 'path',
+                                       'name': 'universe',
+                                       'required': True,
+                                       'schema': {'description': 'Universe '
+                                                                 'UUID or '
+                                                                 'active '
+                                                                 'handle.',
+                                                  'type': 'string'}}],
+                       'params': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialLeaseParams'},
+                                  'type': 'CredentialLeaseParams'},
+                       'path': '/api/v1/universes/{universe}/credential-leases',
+                       'pathFields': [],
+                       'queryFields': [],
+                       'result': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialLeaseResponse'},
+                                  'type': 'CredentialLeaseResponse'},
+                       'role': None,
+                       'scope': 'service',
+                       'success': 'ok',
+                       'summary': 'Lease a retrievable credential',
+                       'target': None,
+                       'transfer': 'json'},
  'bots/create': {'access': {'action': 'createBot', 'kind': 'universe'},
                  'description': 'Creates the bot record, optionally with its '
                                 'triggers, and starts its controller. Fails if '
@@ -5045,12 +4355,12 @@ HTTP_OPERATIONS: dict[str, Any] = {'universe/watch': {'access': {'action': 'read
                           'transfer': 'json'},
  'bots/triggers/put': {'access': {'action': 'manageBot', 'kind': 'universe'},
                        'description': 'Validates the trigger document (CEL '
-                                      'parses, grants exist, one inbox per '
-                                      'bot), reconciles its Temporal Schedule, '
-                                      'and stores it. A poll spec edit resets '
-                                      'the cursor; a webhook keeps its URL '
-                                      "token. Returns a webhook's ingest path "
-                                      'beside the view.',
+                                      'parses, credentials exist, one inbox '
+                                      'per bot), reconciles its Temporal '
+                                      'Schedule, and stores it. A poll spec '
+                                      'edit resets the cursor; a webhook keeps '
+                                      "its URL token. Returns a webhook's "
+                                      'ingest path beside the view.',
                        'events': None,
                        'group': 'bots',
                        'method': 'PUT',
@@ -5627,11 +4937,12 @@ HTTP_OPERATIONS: dict[str, Any] = {'universe/watch': {'access': {'action': 'read
  'deployment/universes/create': {'access': {'kind': 'deployment'},
                                  'description': 'Creates a universe for an '
                                                 'explicit UUID with optional '
-                                                'handle, metadata, protection '
-                                                'and future expiry. Protection '
-                                                'and expiry are mutually '
-                                                'exclusive. Idempotent: '
-                                                'existing universes retain all '
+                                                'handle, metadata, protection, '
+                                                'future expiry and shared '
+                                                'vaults. Protection and expiry '
+                                                'are mutually exclusive. '
+                                                'Idempotent: existing '
+                                                'universes retain all '
                                                 'settings. A claimed handle or '
                                                 'deleting/deleted UUID returns '
                                                 'conflict.',
@@ -6129,6 +5440,798 @@ HTTP_OPERATIONS: dict[str, Any] = {'universe/watch': {'access': {'action': 'read
                                                                  'binding',
                                                       'target': None,
                                                       'transfer': 'json'},
+ 'deployment/vaults/create': {'access': {'kind': 'deployment'},
+                              'description': 'Creates a vault of credentials '
+                                             'and model providers that '
+                                             'universes can be given, under a '
+                                             'deployment-unique handle, with '
+                                             'optional UUID, display name and '
+                                             'metadata. Idempotent by handle: '
+                                             'an existing vault with the '
+                                             'handle is returned unchanged '
+                                             'with created false. A UUID that '
+                                             'belongs to a universe or another '
+                                             'vault returns conflict.',
+                              'events': None,
+                              'group': 'deployment/vaults',
+                              'method': 'POST',
+                              'operationId': 'deployment/vaults/create',
+                              'parameters': [],
+                              'params': {'schema': {'$ref': 'api.schema.json#/definitions/DeploymentVaultCreateParams'},
+                                         'type': 'DeploymentVaultCreateParams'},
+                              'path': '/api/v1/vaults',
+                              'pathFields': [],
+                              'queryFields': [],
+                              'result': {'schema': {'$ref': 'api.schema.json#/definitions/DeploymentVaultCreateResponse'},
+                                         'type': 'DeploymentVaultCreateResponse'},
+                              'role': None,
+                              'scope': 'deployment',
+                              'success': 'createdFlag',
+                              'summary': 'Create a shared vault',
+                              'target': None,
+                              'transfer': 'json'},
+ 'deployment/vaults/list': {'access': {'kind': 'deployment'},
+                            'description': 'Returns every shared vault ordered '
+                                           'by handle, with how many universes '
+                                           'have it. The metadata filter '
+                                           'requires every supplied key/value '
+                                           "pair. A universe's own vault is "
+                                           'not listed.',
+                            'events': None,
+                            'group': 'deployment/vaults',
+                            'method': 'GET',
+                            'operationId': 'deployment/vaults/list',
+                            'parameters': [{'content': {'application/json': {'schema': {'additionalProperties': {'type': 'string'},
+                                                                                        'default': {},
+                                                                                        'description': 'Return '
+                                                                                                       'vaults '
+                                                                                                       'containing '
+                                                                                                       'every '
+                                                                                                       'supplied '
+                                                                                                       'key/value '
+                                                                                                       'pair.',
+                                                                                        'type': 'object'}}},
+                                            'in': 'query',
+                                            'name': 'metadata',
+                                            'required': False,
+                                            'x-lightspeed-encoding': 'json'}],
+                            'params': {'schema': {'$ref': 'api.schema.json#/definitions/DeploymentVaultListParams'},
+                                       'type': 'DeploymentVaultListParams'},
+                            'path': '/api/v1/vaults',
+                            'pathFields': [],
+                            'queryFields': ['metadata'],
+                            'result': {'schema': {'$ref': 'api.schema.json#/definitions/DeploymentVaultListResponse'},
+                                       'type': 'DeploymentVaultListResponse'},
+                            'role': None,
+                            'scope': 'deployment',
+                            'success': 'ok',
+                            'summary': 'List shared vaults',
+                            'target': None,
+                            'transfer': 'json'},
+ 'deployment/vaults/read': {'access': {'kind': 'deployment'},
+                            'description': 'Returns one shared vault, '
+                                           'addressed by UUID or handle, with '
+                                           'how many universes have it. A '
+                                           "universe's own vault is not "
+                                           'addressed here; the vault methods '
+                                           "reach it by the universe's id.",
+                            'events': None,
+                            'group': 'deployment/vaults',
+                            'method': 'GET',
+                            'operationId': 'deployment/vaults/read',
+                            'parameters': [{'in': 'path',
+                                            'name': 'vault',
+                                            'required': True,
+                                            'schema': {'description': 'The '
+                                                                      'shared '
+                                                                      "vault's "
+                                                                      'UUID or '
+                                                                      'handle.',
+                                                       'type': 'string'}}],
+                            'params': {'schema': {'$ref': 'api.schema.json#/definitions/DeploymentVaultReadParams'},
+                                       'type': 'DeploymentVaultReadParams'},
+                            'path': '/api/v1/vaults/{vault}',
+                            'pathFields': [{'field': 'vault',
+                                            'parameter': 'vault'}],
+                            'queryFields': [],
+                            'result': {'schema': {'$ref': 'api.schema.json#/definitions/DeploymentVaultReadResponse'},
+                                       'type': 'DeploymentVaultReadResponse'},
+                            'role': None,
+                            'scope': 'deployment',
+                            'success': 'ok',
+                            'summary': 'Read a shared vault',
+                            'target': None,
+                            'transfer': 'json'},
+ 'deployment/vaults/put': {'access': {'kind': 'deployment'},
+                           'description': 'Updates the supplied handle, '
+                                          'displayName and metadata. Omitted '
+                                          'fields keep their values; metadata '
+                                          'replaces the complete map. A new '
+                                          'handle releases the previous one, '
+                                          'so requests using it stop reaching '
+                                          "the vault. Claiming another vault's "
+                                          'handle returns conflict.',
+                           'events': None,
+                           'group': 'deployment/vaults',
+                           'method': 'PUT',
+                           'operationId': 'deployment/vaults/put',
+                           'parameters': [{'in': 'path',
+                                           'name': 'vault',
+                                           'required': True,
+                                           'schema': {'description': 'The '
+                                                                     'shared '
+                                                                     "vault's "
+                                                                     'UUID or '
+                                                                     'current '
+                                                                     'handle.',
+                                                      'type': 'string'}}],
+                           'params': {'schema': {'$ref': 'api.schema.json#/definitions/DeploymentVaultPutParams'},
+                                      'type': 'DeploymentVaultPutParams'},
+                           'path': '/api/v1/vaults/{vault}',
+                           'pathFields': [{'field': 'vault',
+                                           'parameter': 'vault'}],
+                           'queryFields': [],
+                           'result': {'schema': {'$ref': 'api.schema.json#/definitions/DeploymentVaultReadResponse'},
+                                      'type': 'DeploymentVaultReadResponse'},
+                           'role': None,
+                           'scope': 'deployment',
+                           'success': 'ok',
+                           'summary': 'Update a shared vault',
+                           'target': None,
+                           'transfer': 'json'},
+ 'deployment/vaults/delete': {'access': {'kind': 'deployment'},
+                              'description': 'Deletes a shared vault with '
+                                             'every provider and credential it '
+                                             'holds. Refused while any '
+                                             'universe has the vault; remove '
+                                             'it from their vault lists first.',
+                              'events': None,
+                              'group': 'deployment/vaults',
+                              'method': 'DELETE',
+                              'operationId': 'deployment/vaults/delete',
+                              'parameters': [{'in': 'path',
+                                              'name': 'vault',
+                                              'required': True,
+                                              'schema': {'description': 'The '
+                                                                        'shared '
+                                                                        "vault's "
+                                                                        'UUID '
+                                                                        'or '
+                                                                        'handle.',
+                                                         'type': 'string'}}],
+                              'params': {'schema': {'$ref': 'api.schema.json#/definitions/DeploymentVaultDeleteParams'},
+                                         'type': 'DeploymentVaultDeleteParams'},
+                              'path': '/api/v1/vaults/{vault}',
+                              'pathFields': [{'field': 'vault',
+                                              'parameter': 'vault'}],
+                              'queryFields': [],
+                              'result': {'schema': {'$ref': 'api.schema.json#/definitions/DeploymentVaultDeleteResponse'},
+                                         'type': 'DeploymentVaultDeleteResponse'},
+                              'role': None,
+                              'scope': 'deployment',
+                              'success': 'ok',
+                              'summary': 'Delete a shared vault',
+                              'target': None,
+                              'transfer': 'json'},
+ 'deployment/universes/vaults/put': {'access': {'kind': 'deployment'},
+                                     'description': 'Replaces the shared '
+                                                    'vaults a universe uses, '
+                                                    'by UUID or handle, in '
+                                                    'lookup order after its '
+                                                    'own vault, which is never '
+                                                    'listed. At most seven. '
+                                                    'Refused when it would '
+                                                    'remove a vault that one '
+                                                    "of the universe's MCP "
+                                                    'servers or environment '
+                                                    'bindings still refers to; '
+                                                    'the error names them. '
+                                                    'Applies from the next '
+                                                    'request. Returns the '
+                                                    "universe's list as "
+                                                    'vaults/list does.',
+                                     'events': None,
+                                     'group': 'deployment/vaults',
+                                     'method': 'PUT',
+                                     'operationId': 'deployment/universes/vaults/put',
+                                     'parameters': [{'in': 'path',
+                                                     'name': 'universe',
+                                                     'required': True,
+                                                     'schema': {'description': 'The '
+                                                                               "universe's "
+                                                                               'UUID '
+                                                                               'or '
+                                                                               'handle.',
+                                                                'type': 'string'}}],
+                                     'params': {'schema': {'$ref': 'api.schema.json#/definitions/DeploymentUniverseVaultsPutParams'},
+                                                'type': 'DeploymentUniverseVaultsPutParams'},
+                                     'path': '/api/v1/universes/{universe}/vaults',
+                                     'pathFields': [{'field': 'universe',
+                                                     'parameter': 'universe'}],
+                                     'queryFields': [],
+                                     'result': {'schema': {'$ref': 'api.schema.json#/definitions/UniverseVaultListResponse'},
+                                                'type': 'UniverseVaultListResponse'},
+                                     'role': None,
+                                     'scope': 'deployment',
+                                     'success': 'ok',
+                                     'summary': "Set a universe's shared "
+                                                'vaults',
+                                     'target': None,
+                                     'transfer': 'json'},
+ 'deployment/model-catalog/read': {'access': {'kind': 'deployment'},
+                                   'description': 'Returns the built-in model '
+                                                  'catalog merged with the '
+                                                  "deployment's catalog files: "
+                                                  'the files in the order they '
+                                                  'apply, default models, '
+                                                  'provider allow and deny '
+                                                  'lists, and every entry with '
+                                                  'the file that set each '
+                                                  'field. Reads the files only '
+                                                  'and never contacts a '
+                                                  'provider, so it shows no '
+                                                  'listed models or reported '
+                                                  'facts.',
+                                   'events': None,
+                                   'group': 'deployment/model-catalog',
+                                   'method': 'GET',
+                                   'operationId': 'deployment/model-catalog/read',
+                                   'parameters': [],
+                                   'params': {'schema': {'$ref': 'api.schema.json#/definitions/DeploymentModelCatalogReadParams'},
+                                              'type': 'DeploymentModelCatalogReadParams'},
+                                   'path': '/api/v1/model-catalog',
+                                   'pathFields': [],
+                                   'queryFields': [],
+                                   'result': {'schema': {'$ref': 'api.schema.json#/definitions/DeploymentModelCatalogReadResponse'},
+                                              'type': 'DeploymentModelCatalogReadResponse'},
+                                   'role': None,
+                                   'scope': 'deployment',
+                                   'success': 'ok',
+                                   'summary': 'Read the model catalog',
+                                   'target': None,
+                                   'transfer': 'json'},
+ 'credentials/create': {'access': {'action': 'configure', 'kind': 'vault'},
+                        'description': 'Encrypts the secret on receipt and '
+                                       'returns only metadata; an id in use is '
+                                       'a conflict. With oauth, the secret is '
+                                       'an access token the runtime refreshes '
+                                       'through the given token endpoint. '
+                                       'Brokered is the default and exposure '
+                                       'is immutable; only a retrievable '
+                                       'credential can be leased or bound. In '
+                                       'a shared vault a brokered credential '
+                                       'needs an audience.',
+                        'events': None,
+                        'group': 'credentials',
+                        'method': 'POST',
+                        'operationId': 'credentials/create',
+                        'parameters': [{'in': 'path',
+                                        'name': 'vault',
+                                        'required': True,
+                                        'schema': {'description': 'The vault: '
+                                                                  'a '
+                                                                  "universe's "
+                                                                  'id for the '
+                                                                  "universe's "
+                                                                  'own vault, '
+                                                                  'or a '
+                                                                  'shared\n'
+                                                                  "vault's "
+                                                                  'UUID or '
+                                                                  'handle.',
+                                                   'type': 'string'}}],
+                        'params': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialCreateParams'},
+                                   'type': 'CredentialCreateParams'},
+                        'path': '/api/v1/vaults/{vault}/credentials',
+                        'pathFields': [{'field': 'vault',
+                                        'parameter': 'vault'}],
+                        'queryFields': [],
+                        'result': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialCreateResponse'},
+                                   'type': 'CredentialCreateResponse'},
+                        'role': None,
+                        'scope': 'vault',
+                        'success': 'ok',
+                        'summary': 'Create a credential',
+                        'target': None,
+                        'transfer': 'json'},
+ 'credentials/list': {'access': {'action': 'read', 'kind': 'vault'},
+                      'description': "Lists non-secret metadata of the vault's "
+                                     'credentials, optionally filtered by '
+                                     'status.',
+                      'events': None,
+                      'group': 'credentials',
+                      'method': 'GET',
+                      'operationId': 'credentials/list',
+                      'parameters': [{'in': 'path',
+                                      'name': 'vault',
+                                      'required': True,
+                                      'schema': {'description': 'The vault: a '
+                                                                "universe's id "
+                                                                'for the '
+                                                                "universe's "
+                                                                'own vault, or '
+                                                                'a shared\n'
+                                                                "vault's UUID "
+                                                                'or handle.',
+                                                 'type': 'string'}},
+                                     {'explode': True,
+                                      'in': 'query',
+                                      'name': 'status',
+                                      'required': False,
+                                      'schema': {'anyOf': [{'$ref': '#/schemas/CredentialStatus'},
+                                                           {'type': 'null'}]},
+                                      'style': 'form',
+                                      'x-lightspeed-encoding': 'scalar'}],
+                      'params': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialListParams'},
+                                 'type': 'CredentialListParams'},
+                      'path': '/api/v1/vaults/{vault}/credentials',
+                      'pathFields': [{'field': 'vault', 'parameter': 'vault'}],
+                      'queryFields': ['status'],
+                      'result': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialListResponse'},
+                                 'type': 'CredentialListResponse'},
+                      'role': None,
+                      'scope': 'vault',
+                      'success': 'ok',
+                      'summary': 'List credentials',
+                      'target': None,
+                      'transfer': 'json'},
+ 'credentials/read': {'access': {'action': 'read', 'kind': 'vault'},
+                      'description': 'Returns creator attribution, provider '
+                                     'binding, scopes, audience, expiry, '
+                                     'status, and secret-presence flags; the '
+                                     'secret and any refresh token are never '
+                                     'returned.',
+                      'events': None,
+                      'group': 'credentials',
+                      'method': 'GET',
+                      'operationId': 'credentials/read',
+                      'parameters': [{'in': 'path',
+                                      'name': 'vault',
+                                      'required': True,
+                                      'schema': {'description': 'The vault: a '
+                                                                "universe's id "
+                                                                'for the '
+                                                                "universe's "
+                                                                'own vault, or '
+                                                                'a shared\n'
+                                                                "vault's UUID "
+                                                                'or handle.',
+                                                 'type': 'string'}},
+                                     {'in': 'path',
+                                      'name': 'credentialId',
+                                      'required': True,
+                                      'schema': {'type': 'string'}}],
+                      'params': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialReadParams'},
+                                 'type': 'CredentialReadParams'},
+                      'path': '/api/v1/vaults/{vault}/credentials/{credentialId}',
+                      'pathFields': [{'field': 'vault', 'parameter': 'vault'},
+                                     {'field': 'credentialId',
+                                      'parameter': 'credentialId'}],
+                      'queryFields': [],
+                      'result': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialReadResponse'},
+                                 'type': 'CredentialReadResponse'},
+                      'role': None,
+                      'scope': 'vault',
+                      'success': 'ok',
+                      'summary': 'Read credential metadata',
+                      'target': None,
+                      'transfer': 'json'},
+ 'credentials/put': {'access': {'action': 'configure', 'kind': 'vault'},
+                     'description': 'Makes the token credential of this id '
+                                    'exist with these settings. A supplied '
+                                    'secret replaces a different stored one; '
+                                    'without one the stored secret is kept, or '
+                                    'a new credential has none and fails every '
+                                    'use until set. In a shared vault a '
+                                    'brokered credential needs an audience. '
+                                    'Conflict: another kind of credential, a '
+                                    'revoked one, or changed exposure.',
+                     'events': None,
+                     'group': 'credentials',
+                     'method': 'PUT',
+                     'operationId': 'credentials/put',
+                     'parameters': [{'in': 'path',
+                                     'name': 'vault',
+                                     'required': True,
+                                     'schema': {'description': 'The vault: a '
+                                                               "universe's id "
+                                                               'for the '
+                                                               "universe's own "
+                                                               'vault, or a '
+                                                               'shared\n'
+                                                               "vault's UUID "
+                                                               'or handle.',
+                                                'type': 'string'}},
+                                    {'in': 'path',
+                                     'name': 'credentialId',
+                                     'required': True,
+                                     'schema': {'type': 'string'}}],
+                     'params': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialPutParams'},
+                                'type': 'CredentialPutParams'},
+                     'path': '/api/v1/vaults/{vault}/credentials/{credentialId}',
+                     'pathFields': [{'field': 'vault', 'parameter': 'vault'},
+                                    {'field': 'credentialId',
+                                     'parameter': 'credentialId'}],
+                     'queryFields': [],
+                     'result': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialPutResponse'},
+                                'type': 'CredentialPutResponse'},
+                     'role': None,
+                     'scope': 'vault',
+                     'success': 'ok',
+                     'summary': 'Declare a token credential',
+                     'target': None,
+                     'transfer': 'json'},
+ 'credentials/revoke': {'access': {'action': 'configure', 'kind': 'vault'},
+                        'description': 'Marks the credential unusable by token '
+                                       'consumers while retaining non-secret '
+                                       'audit metadata. In a shared vault this '
+                                       'applies to every universe that has the '
+                                       'vault, from its next request.',
+                        'events': None,
+                        'group': 'credentials',
+                        'method': 'POST',
+                        'operationId': 'credentials/revoke',
+                        'parameters': [{'in': 'path',
+                                        'name': 'vault',
+                                        'required': True,
+                                        'schema': {'description': 'The vault: '
+                                                                  'a '
+                                                                  "universe's "
+                                                                  'id for the '
+                                                                  "universe's "
+                                                                  'own vault, '
+                                                                  'or a '
+                                                                  'shared\n'
+                                                                  "vault's "
+                                                                  'UUID or '
+                                                                  'handle.',
+                                                   'type': 'string'}},
+                                       {'in': 'path',
+                                        'name': 'credentialId',
+                                        'required': True,
+                                        'schema': {'type': 'string'}}],
+                        'params': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialRevokeParams'},
+                                   'type': 'CredentialRevokeParams'},
+                        'path': '/api/v1/vaults/{vault}/credentials/{credentialId}/revoke',
+                        'pathFields': [{'field': 'vault', 'parameter': 'vault'},
+                                       {'field': 'credentialId',
+                                        'parameter': 'credentialId'}],
+                        'queryFields': [],
+                        'result': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialRevokeResponse'},
+                                   'type': 'CredentialRevokeResponse'},
+                        'role': None,
+                        'scope': 'vault',
+                        'success': 'ok',
+                        'summary': 'Revoke a credential',
+                        'target': None,
+                        'transfer': 'json'},
+ 'providers/create': {'access': {'action': 'configure', 'kind': 'vault'},
+                      'description': 'Creates a model provider or GitHub App '
+                                     'under the given id or an allocated one; '
+                                     'an id in use is a conflict. API keys and '
+                                     'private keys are encrypted on receipt '
+                                     'and later shown only as hasSecret. A '
+                                     'shared vault refuses a model provider '
+                                     'that authenticates with a sign-in '
+                                     'credential, and a new provider there is '
+                                     'not bindable unless set.',
+                      'events': None,
+                      'group': 'providers',
+                      'method': 'POST',
+                      'operationId': 'providers/create',
+                      'parameters': [{'in': 'path',
+                                      'name': 'vault',
+                                      'required': True,
+                                      'schema': {'description': 'The vault: a '
+                                                                "universe's id "
+                                                                'for the '
+                                                                "universe's "
+                                                                'own vault, or '
+                                                                'a shared\n'
+                                                                "vault's UUID "
+                                                                'or handle.',
+                                                 'type': 'string'}}],
+                      'params': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialProviderCreateParams'},
+                                 'type': 'CredentialProviderCreateParams'},
+                      'path': '/api/v1/vaults/{vault}/providers',
+                      'pathFields': [{'field': 'vault', 'parameter': 'vault'}],
+                      'queryFields': [],
+                      'result': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialProviderCreateResponse'},
+                                 'type': 'CredentialProviderCreateResponse'},
+                      'role': None,
+                      'scope': 'vault',
+                      'success': 'ok',
+                      'summary': 'Register a credential provider',
+                      'target': None,
+                      'transfer': 'json'},
+ 'providers/list': {'access': {'action': 'read', 'kind': 'vault'},
+                    'description': 'Lists non-secret model provider and GitHub '
+                                   'App records of the vault.',
+                    'events': None,
+                    'group': 'providers',
+                    'method': 'GET',
+                    'operationId': 'providers/list',
+                    'parameters': [{'in': 'path',
+                                    'name': 'vault',
+                                    'required': True,
+                                    'schema': {'description': 'The vault: a '
+                                                              "universe's id "
+                                                              'for the '
+                                                              "universe's own "
+                                                              'vault, or a '
+                                                              'shared\n'
+                                                              "vault's UUID or "
+                                                              'handle.',
+                                               'type': 'string'}}],
+                    'params': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialProviderListParams'},
+                               'type': 'CredentialProviderListParams'},
+                    'path': '/api/v1/vaults/{vault}/providers',
+                    'pathFields': [{'field': 'vault', 'parameter': 'vault'}],
+                    'queryFields': [],
+                    'result': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialProviderListResponse'},
+                               'type': 'CredentialProviderListResponse'},
+                    'role': None,
+                    'scope': 'vault',
+                    'success': 'ok',
+                    'summary': 'List credential providers',
+                    'target': None,
+                    'transfer': 'json'},
+ 'providers/read': {'access': {'action': 'read', 'kind': 'vault'},
+                    'description': 'Returns provider kind, non-secret '
+                                   'configuration, secret-presence state, '
+                                   'bindable setting and status; stored '
+                                   'secrets are never returned.',
+                    'events': None,
+                    'group': 'providers',
+                    'method': 'GET',
+                    'operationId': 'providers/read',
+                    'parameters': [{'in': 'path',
+                                    'name': 'vault',
+                                    'required': True,
+                                    'schema': {'description': 'The vault: a '
+                                                              "universe's id "
+                                                              'for the '
+                                                              "universe's own "
+                                                              'vault, or a '
+                                                              'shared\n'
+                                                              "vault's UUID or "
+                                                              'handle.',
+                                               'type': 'string'}},
+                                   {'in': 'path',
+                                    'name': 'providerId',
+                                    'required': True,
+                                    'schema': {'type': 'string'}}],
+                    'params': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialProviderReadParams'},
+                               'type': 'CredentialProviderReadParams'},
+                    'path': '/api/v1/vaults/{vault}/providers/{providerId}',
+                    'pathFields': [{'field': 'vault', 'parameter': 'vault'},
+                                   {'field': 'providerId',
+                                    'parameter': 'providerId'}],
+                    'queryFields': [],
+                    'result': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialProviderReadResponse'},
+                               'type': 'CredentialProviderReadResponse'},
+                    'role': None,
+                    'scope': 'vault',
+                    'success': 'ok',
+                    'summary': 'Read credential provider metadata',
+                    'target': None,
+                    'transfer': 'json'},
+ 'providers/put': {'access': {'action': 'configure', 'kind': 'vault'},
+                   'description': 'Makes the provider of this id exist with '
+                                  'this configuration and, if given, this '
+                                  'secret; one left out is kept, removed only '
+                                  'by clearSecret. One that differs is '
+                                  'rewritten in place after validation. '
+                                  'Endpoint header credentials come from the '
+                                  'same vault. A shared vault refuses a model '
+                                  'provider that signs in, and a new provider '
+                                  'there is not bindable unless set.',
+                   'events': None,
+                   'group': 'providers',
+                   'method': 'PUT',
+                   'operationId': 'providers/put',
+                   'parameters': [{'in': 'path',
+                                   'name': 'vault',
+                                   'required': True,
+                                   'schema': {'description': 'The vault: a '
+                                                             "universe's id "
+                                                             'for the '
+                                                             "universe's own "
+                                                             'vault, or a '
+                                                             'shared\n'
+                                                             "vault's UUID or "
+                                                             'handle.',
+                                              'type': 'string'}},
+                                  {'in': 'path',
+                                   'name': 'providerId',
+                                   'required': True,
+                                   'schema': {'description': 'For a model '
+                                                             'provider, '
+                                                             '`openai` and '
+                                                             '`model:openai` '
+                                                             'declare the '
+                                                             'same\n'
+                                                             'credential '
+                                                             'registry ID, '
+                                                             '`model:openai`. '
+                                                             'GitHub App IDs '
+                                                             'are used as '
+                                                             'supplied.',
+                                              'type': 'string'}}],
+                   'params': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialProviderPutParams'},
+                              'type': 'CredentialProviderPutParams'},
+                   'path': '/api/v1/vaults/{vault}/providers/{providerId}',
+                   'pathFields': [{'field': 'vault', 'parameter': 'vault'},
+                                  {'field': 'providerId',
+                                   'parameter': 'providerId'}],
+                   'queryFields': [],
+                   'result': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialProviderPutResponse'},
+                              'type': 'CredentialProviderPutResponse'},
+                   'role': None,
+                   'scope': 'vault',
+                   'success': 'ok',
+                   'summary': 'Declare a credential provider',
+                   'target': None,
+                   'transfer': 'json'},
+ 'providers/delete': {'access': {'action': 'configure', 'kind': 'vault'},
+                      'description': 'Deletes the provider record and its '
+                                     'directly stored secret; separately '
+                                     'stored credentials remain independent '
+                                     'records. Universes that use the provider '
+                                     'stop finding it from their next request.',
+                      'events': None,
+                      'group': 'providers',
+                      'method': 'DELETE',
+                      'operationId': 'providers/delete',
+                      'parameters': [{'in': 'path',
+                                      'name': 'vault',
+                                      'required': True,
+                                      'schema': {'description': 'The vault: a '
+                                                                "universe's id "
+                                                                'for the '
+                                                                "universe's "
+                                                                'own vault, or '
+                                                                'a shared\n'
+                                                                "vault's UUID "
+                                                                'or handle.',
+                                                 'type': 'string'}},
+                                     {'in': 'path',
+                                      'name': 'providerId',
+                                      'required': True,
+                                      'schema': {'type': 'string'}}],
+                      'params': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialProviderDeleteParams'},
+                                 'type': 'CredentialProviderDeleteParams'},
+                      'path': '/api/v1/vaults/{vault}/providers/{providerId}',
+                      'pathFields': [{'field': 'vault', 'parameter': 'vault'},
+                                     {'field': 'providerId',
+                                      'parameter': 'providerId'}],
+                      'queryFields': [],
+                      'result': {'schema': {'$ref': 'api.schema.json#/definitions/CredentialProviderDeleteResponse'},
+                                 'type': 'CredentialProviderDeleteResponse'},
+                      'role': None,
+                      'scope': 'vault',
+                      'success': 'ok',
+                      'summary': 'Delete a credential provider',
+                      'target': None,
+                      'transfer': 'json'},
+ 'providers/installations/list': {'access': {'action': 'configure',
+                                             'kind': 'vault'},
+                                  'description': 'Uses the private key of a '
+                                                 'GitHub App registered in the '
+                                                 'vault to query the '
+                                                 'installations it can reach '
+                                                 'and returns their account '
+                                                 'and permission metadata '
+                                                 'without tokens.',
+                                  'events': None,
+                                  'group': 'providers',
+                                  'method': 'GET',
+                                  'operationId': 'providers/installations/list',
+                                  'parameters': [{'in': 'path',
+                                                  'name': 'vault',
+                                                  'required': True,
+                                                  'schema': {'description': 'The '
+                                                                            'vault: '
+                                                                            'a '
+                                                                            "universe's "
+                                                                            'id '
+                                                                            'for '
+                                                                            'the '
+                                                                            "universe's "
+                                                                            'own '
+                                                                            'vault, '
+                                                                            'or '
+                                                                            'a '
+                                                                            'shared\n'
+                                                                            "vault's "
+                                                                            'UUID '
+                                                                            'or '
+                                                                            'handle.',
+                                                             'type': 'string'}},
+                                                 {'in': 'path',
+                                                  'name': 'providerId',
+                                                  'required': True,
+                                                  'schema': {'type': 'string'}}],
+                                  'params': {'schema': {'$ref': 'api.schema.json#/definitions/ProviderInstallationListParams'},
+                                             'type': 'ProviderInstallationListParams'},
+                                  'path': '/api/v1/vaults/{vault}/providers/{providerId}/installations',
+                                  'pathFields': [{'field': 'vault',
+                                                  'parameter': 'vault'},
+                                                 {'field': 'providerId',
+                                                  'parameter': 'providerId'}],
+                                  'queryFields': [],
+                                  'result': {'schema': {'$ref': 'api.schema.json#/definitions/ProviderInstallationListResponse'},
+                                             'type': 'ProviderInstallationListResponse'},
+                                  'role': None,
+                                  'scope': 'vault',
+                                  'success': 'ok',
+                                  'summary': 'List GitHub App installations',
+                                  'target': None,
+                                  'transfer': 'json'},
+ 'providers/installations/connect': {'access': {'action': 'configure',
+                                                'kind': 'vault'},
+                                     'description': 'Creates or refreshes a '
+                                                    'vault credential for one '
+                                                    'installation of a GitHub '
+                                                    'App in the vault: the one '
+                                                    'named by id or account, '
+                                                    'else its only one. No '
+                                                    'token is returned; the '
+                                                    'broker mints short-lived '
+                                                    'ones on use. Only a '
+                                                    'retrievable credential '
+                                                    'can be bound or leased. '
+                                                    'In a shared vault every '
+                                                    'universe that has the '
+                                                    'vault gets tokens with '
+                                                    "the installation's full "
+                                                    'reach.',
+                                     'events': None,
+                                     'group': 'providers',
+                                     'method': 'POST',
+                                     'operationId': 'providers/installations/connect',
+                                     'parameters': [{'in': 'path',
+                                                     'name': 'vault',
+                                                     'required': True,
+                                                     'schema': {'description': 'The '
+                                                                               'vault: '
+                                                                               'a '
+                                                                               "universe's "
+                                                                               'id '
+                                                                               'for '
+                                                                               'the '
+                                                                               "universe's "
+                                                                               'own '
+                                                                               'vault, '
+                                                                               'or '
+                                                                               'a '
+                                                                               'shared\n'
+                                                                               "vault's "
+                                                                               'UUID '
+                                                                               'or '
+                                                                               'handle.',
+                                                                'type': 'string'}},
+                                                    {'in': 'path',
+                                                     'name': 'providerId',
+                                                     'required': True,
+                                                     'schema': {'type': 'string'}}],
+                                     'params': {'schema': {'$ref': 'api.schema.json#/definitions/ProviderInstallationConnectParams'},
+                                                'type': 'ProviderInstallationConnectParams'},
+                                     'path': '/api/v1/vaults/{vault}/providers/{providerId}/installations/connect',
+                                     'pathFields': [{'field': 'vault',
+                                                     'parameter': 'vault'},
+                                                    {'field': 'providerId',
+                                                     'parameter': 'providerId'}],
+                                     'queryFields': [],
+                                     'result': {'schema': {'$ref': 'api.schema.json#/definitions/ProviderInstallationConnectResponse'},
+                                                'type': 'ProviderInstallationConnectResponse'},
+                                     'role': None,
+                                     'scope': 'vault',
+                                     'success': 'ok',
+                                     'summary': 'Connect a GitHub App '
+                                                'installation',
+                                     'target': None,
+                                     'transfer': 'json'},
  'blobs/upload': {'access': {'action': 'useResource', 'kind': 'universe'},
                   'description': 'Streams bytes into immutable universe '
                                  'storage. The path is the expected content '

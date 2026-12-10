@@ -38,6 +38,22 @@ export interface PlatformOperationMap {
   "platform/universes/read": { params: T.PlatformUniversesReadParams; result: T.PlatformUniversesReadResult };
   "platform/universes/access-policy/read": { params: T.PlatformUniversesAccessPolicyReadParams; result: T.PlatformUniversesAccessPolicyReadResult };
   "platform/universes/access-policy/put": { params: T.PlatformUniversesAccessPolicyPutParams; result: T.PlatformUniversesAccessPolicyPutResult };
+  "platform/vaults/rules/list": { params: T.PlatformVaultsRulesListParams; result: T.PlatformVaultsRulesListResult };
+  "platform/vaults/rules/read": { params: T.PlatformVaultsRulesReadParams; result: T.PlatformVaultsRulesReadResult };
+  "platform/vaults/rules/put": { params: T.PlatformVaultsRulesPutParams; result: T.PlatformVaultsRulesPutResult };
+  "platform/universes/vaults/read": { params: T.PlatformUniversesVaultsReadParams; result: T.PlatformUniversesVaultsReadResult };
+  "platform/universes/vaults/put": { params: T.PlatformUniversesVaultsPutParams; result: T.PlatformUniversesVaultsPutResult };
+  "platform/templates/list": { params: T.PlatformTemplatesListParams; result: T.PlatformTemplatesListResult };
+  "platform/templates/read": { params: T.PlatformTemplatesReadParams; result: T.PlatformTemplatesReadResult };
+  "platform/templates/put": { params: T.PlatformTemplatesPutParams; result: T.PlatformTemplatesPutResult };
+  "platform/templates/delete": { params: T.PlatformTemplatesDeleteParams; result: T.PlatformTemplatesDeleteResult };
+  "platform/templates/apply": { params: T.PlatformTemplatesApplyParams; result: T.PlatformTemplatesApplyResult };
+  "platform/universes/templates/read": { params: T.PlatformUniversesTemplatesReadParams; result: T.PlatformUniversesTemplatesReadResult };
+  "platform/universes/templates/put": { params: T.PlatformUniversesTemplatesPutParams; result: T.PlatformUniversesTemplatesPutResult };
+  "platform/universes/templates/apply": { params: T.PlatformUniversesTemplatesApplyParams; result: T.PlatformUniversesTemplatesApplyResult };
+  "platform/universes/document/read": { params: T.PlatformUniversesDocumentReadParams; result: T.PlatformUniversesDocumentReadResult };
+  "platform/universes/document/put": { params: T.PlatformUniversesDocumentPutParams; result: T.PlatformUniversesDocumentPutResult };
+  "platform/universes/document/delete": { params: T.PlatformUniversesDocumentDeleteParams; result: T.PlatformUniversesDocumentDeleteResult };
 }
 export type PlatformOperationId = keyof PlatformOperationMap;
 export type PlatformOperationParams<K extends PlatformOperationId> = PlatformOperationMap[K]["params"];
@@ -190,5 +206,69 @@ export const PLATFORM_OPERATIONS = {
   "platform/universes/access-policy/put": {
     "method": "PUT",
     "path": "/api/v1/platform/universes/{universe}/access-policy"
+  },
+  "platform/vaults/rules/list": {
+    "method": "GET",
+    "path": "/api/v1/platform/vault-rules"
+  },
+  "platform/vaults/rules/read": {
+    "method": "GET",
+    "path": "/api/v1/platform/vaults/{vault}/rules"
+  },
+  "platform/vaults/rules/put": {
+    "method": "PUT",
+    "path": "/api/v1/platform/vaults/{vault}/rules"
+  },
+  "platform/universes/vaults/read": {
+    "method": "GET",
+    "path": "/api/v1/platform/universes/{universe}/vaults"
+  },
+  "platform/universes/vaults/put": {
+    "method": "PUT",
+    "path": "/api/v1/platform/universes/{universe}/vaults"
+  },
+  "platform/templates/list": {
+    "method": "GET",
+    "path": "/api/v1/platform/templates"
+  },
+  "platform/templates/read": {
+    "method": "GET",
+    "path": "/api/v1/platform/templates/{template}"
+  },
+  "platform/templates/put": {
+    "method": "PUT",
+    "path": "/api/v1/platform/templates/{template}"
+  },
+  "platform/templates/delete": {
+    "method": "DELETE",
+    "path": "/api/v1/platform/templates/{template}"
+  },
+  "platform/templates/apply": {
+    "method": "POST",
+    "path": "/api/v1/platform/templates/{template}/apply"
+  },
+  "platform/universes/templates/read": {
+    "method": "GET",
+    "path": "/api/v1/platform/universes/{universe}/templates"
+  },
+  "platform/universes/templates/put": {
+    "method": "PUT",
+    "path": "/api/v1/platform/universes/{universe}/templates"
+  },
+  "platform/universes/templates/apply": {
+    "method": "POST",
+    "path": "/api/v1/platform/universes/{universe}/templates/apply"
+  },
+  "platform/universes/document/read": {
+    "method": "GET",
+    "path": "/api/v1/platform/universes/{universe}/document"
+  },
+  "platform/universes/document/put": {
+    "method": "PUT",
+    "path": "/api/v1/platform/universes/{universe}/document"
+  },
+  "platform/universes/document/delete": {
+    "method": "DELETE",
+    "path": "/api/v1/platform/universes/{universe}/document"
   }
 } as const;

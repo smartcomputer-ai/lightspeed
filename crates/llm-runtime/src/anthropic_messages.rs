@@ -19,8 +19,8 @@ use harness::{
     ContextEntryInput, ContextEntryKind, ContextMessageRole, LlmFinish, LlmGenerationFacts,
     LlmGenerationRequest, LlmGenerationResult, LlmGenerationStatus, LlmRequest, LlmUsage,
     ObservedToolCall, ProviderApiKind, ProviderNativeToolExecution, RemoteMcpApprovalPolicy,
-    RemoteMcpExecution, RemoteMcpExposure, RemoteMcpToolSpec, TokenEstimate, TokenEstimateQuality,
-    ToolCallId, ToolKind, ToolName, ToolSpec, storage::BlobStore,
+    RemoteMcpExecution, RemoteMcpExposure, RemoteMcpToolSpec, RunId, TokenEstimate,
+    TokenEstimateQuality, ToolCallId, ToolKind, ToolName, ToolSpec, storage::BlobStore,
 };
 use llm_clients::content::{
     ANTHROPIC_MESSAGES_MCP_TOOL_RESULT_PROVIDER_KIND,
@@ -38,12 +38,13 @@ use crate::{
     error::{LlmAdapterError, LlmAdapterResult},
     executor::{LlmCompactionAdapter, LlmGenerationAdapter},
     mcp::{McpInventoryResolver, UnconfiguredMcpInventoryResolver, injected_runtime_tools},
+    media::{HistoryMedia, MediaRoute, MediaTreatment},
     params::{
         ThinkingPrefixMismatch, anthropic_messages_params, anthropic_thinking_from_effort,
         anthropic_thinks_by_default, default_anthropic_block_binding,
         default_anthropic_thinking_display,
     },
-    provider_keys::{ModelProviderResolver, NoStoredModelProviders, resolve_model_provider},
+    provider_keys::{ModelProviderResolver, resolve_model_provider},
     result::{
         LlmGenerationExecution, PositionForm, RequestPositions, cited_positions,
         debug_dump_request, entries_at_positions, fail_on_invalid_response, log_request_rejection,
@@ -147,7 +148,9 @@ pub struct AnthropicMessagesLlmAdapter {
     /// context, so the dumps grow quadratically with turn count.
     debug_dumps: bool,
     secrets: Arc<dyn SecretResolver>,
-    provider_keys: Arc<dyn ModelProviderResolver>,
+    /// Strict provider resolution: auth always comes from the resolver. Left
+    /// unset, requests carry the key the client was configured with.
+    provider_keys: Option<Arc<dyn ModelProviderResolver>>,
     inventory: Arc<dyn McpInventoryResolver>,
     thinking_prefix_mismatch: ThinkingPrefixMismatch,
 }
@@ -159,7 +162,7 @@ impl AnthropicMessagesLlmAdapter {
             blobs,
             debug_dumps: false,
             secrets: Arc::new(UnconfiguredSecretResolver),
-            provider_keys: Arc::new(NoStoredModelProviders),
+            provider_keys: None,
             inventory: Arc::new(UnconfiguredMcpInventoryResolver),
             thinking_prefix_mismatch: ThinkingPrefixMismatch::default(),
         }
@@ -171,9 +174,14 @@ impl AnthropicMessagesLlmAdapter {
         &self,
         request: &LlmGenerationRequest,
         rejection: &llm_clients::ProviderHttpError,
+        route: MediaRoute<'_>,
     ) -> Vec<harness::ContextEntryId> {
-        match materialize_messages_tracked(self.blobs.as_ref(), &message_entries(&request.request))
-            .await
+        match materialize_messages_tracked(
+            self.blobs.as_ref(),
+            &message_entries(&request.request),
+            route,
+        )
+        .await
         {
             Ok((_, positions)) => {
                 let cited =
@@ -212,7 +220,7 @@ impl AnthropicMessagesLlmAdapter {
         mut self,
         provider_keys: Arc<dyn ModelProviderResolver>,
     ) -> Self {
-        self.provider_keys = provider_keys;
+        self.provider_keys = Some(provider_keys);
         self
     }
 
@@ -252,8 +260,9 @@ impl AnthropicMessagesLlmAdapter {
 impl LlmGenerationAdapter for AnthropicMessagesLlmAdapter {
     async fn generate_previewed(
         &self,
-        request: LlmGenerationRequest,
+        request: &LlmGenerationRequest,
         preview: &mut DraftPreview,
+        history_media: HistoryMedia,
     ) -> LlmAdapterResult<LlmGenerationExecution> {
         if request.request.model.api_kind != ProviderApiKind::AnthropicMessages {
             return Err(LlmAdapterError::RequestKindMismatch {
@@ -277,6 +286,8 @@ impl LlmGenerationAdapter for AnthropicMessagesLlmAdapter {
             &request.request,
             &mut catalog,
             self.thinking_prefix_mismatch,
+            Some(request.run_id),
+            history_media,
         )
         .await?;
         let notice = mcp
@@ -293,7 +304,7 @@ impl LlmGenerationAdapter for AnthropicMessagesLlmAdapter {
         let (mut send_request, mut redacted_request) =
             inject_remote_mcp_auth(&mcp, &request.request.tools, provider_request)?;
         let provider =
-            resolve_model_provider(self.provider_keys.as_ref(), &request.request.model).await?;
+            resolve_model_provider(self.provider_keys.as_deref(), &request.request.model).await?;
         let mut request_dumps = Vec::new();
         let mut responses: Vec<ApiResponse<am::Message>> = Vec::new();
         let continued = loop {
@@ -318,17 +329,24 @@ impl LlmGenerationAdapter for AnthropicMessagesLlmAdapter {
             let response = match response {
                 Ok(response) => response,
                 Err(error) => {
+                    // The same route as the rejected request, so positions
+                    // line up.
+                    let route = native_route(&request.request, Some(request.run_id), history_media);
                     let rejected_entry_ids = match error.request_rejection() {
-                        Some(rejection) => self.rejected_entries(&request, rejection).await,
+                        Some(rejection) => self.rejected_entries(request, rejection, route).await,
                         None => Vec::new(),
                     };
                     return Err(LlmAdapterError::Provider {
                         source: Box::new(error),
                         rejected_entry_ids,
+                        sent_history_media: route.sends_history_media(
+                            &request.request.context.entries,
+                            Some(request.run_id),
+                        ),
                     });
                 }
             };
-            log_input_transformations(&request, &response.raw_json);
+            log_input_transformations(request, &response.raw_json);
             let paused = response.parsed.stop_reason == Some(am::StopReason::PauseTurn);
             let continuation = if !paused {
                 Ok(None)
@@ -353,7 +371,7 @@ impl LlmGenerationAdapter for AnthropicMessagesLlmAdapter {
             }
         };
         let parsed = match continued {
-            Ok(()) => result_from_responses(self.blobs.as_ref(), &request, &responses).await,
+            Ok(()) => result_from_responses(self.blobs.as_ref(), request, &responses).await,
             Err(error) => Err(error),
         };
         let mut usage = None;
@@ -363,7 +381,7 @@ impl LlmGenerationAdapter for AnthropicMessagesLlmAdapter {
         }
         let response_id = responses.last().map_or("", |last| last.parsed.id.as_str());
         let mut result =
-            fail_on_invalid_response(parsed, self.blobs.as_ref(), &request, response_id, usage)
+            fail_on_invalid_response(parsed, self.blobs.as_ref(), request, response_id, usage)
                 .await?;
         catalog.normalize(&mut result);
         if let Some((_, entry)) = notice {
@@ -388,7 +406,7 @@ impl LlmGenerationAdapter for AnthropicMessagesLlmAdapter {
             self.blobs.as_ref(),
             request_dump,
             &raw_response_dump,
-            &request,
+            request,
             "anthropic_messages",
         )
         .await?;
@@ -472,7 +490,7 @@ impl LlmCompactionAdapter for AnthropicMessagesLlmAdapter {
             provider_request
         };
         let provider =
-            resolve_model_provider(self.provider_keys.as_ref(), &request.request.model).await?;
+            resolve_model_provider(self.provider_keys.as_deref(), &request.request.model).await?;
         let response = self
             .client
             .create(
@@ -542,22 +560,49 @@ async fn materialize_create_request_with_inventory(
         request,
         &mut catalog,
         thinking_prefix_mismatch,
+        None,
+        HistoryMedia::Sent,
     )
     .await
 }
 
+/// The media route of `request`: native, unless the run records that its
+/// model reads less. `current_run` is the run the request is generated for
+/// (`None` outside a run), which decides what a limited route refuses;
+/// `history` says what becomes of media that run did not bring.
+fn native_route(
+    request: &LlmRequest,
+    current_run: Option<RunId>,
+    history: HistoryMedia,
+) -> MediaRoute<'_> {
+    crate::media::route_for(
+        &request.model.model,
+        request.input_types.as_ref(),
+        MediaRoute::Native,
+        current_run,
+    )
+    .with_history_media(history, &request.model.model, current_run)
+}
+
+/// `current_run` is the run the request is generated for, which decides what
+/// a limited route refuses, see [`MediaRoute`]; `history` says what becomes
+/// of media that run did not bring.
 async fn materialize_request_with_catalog(
     blobs: &dyn BlobStore,
     inventory: &dyn McpInventoryResolver,
     request: &LlmRequest,
     catalog: &mut crate::tool_catalog::ToolCatalog,
     thinking_prefix_mismatch: ThinkingPrefixMismatch,
+    current_run: Option<RunId>,
+    history: HistoryMedia,
 ) -> LlmAdapterResult<am::CreateMessageRequest> {
     if request.processing_tier.is_some() {
         return Err(LlmAdapterError::InvalidProviderRequest {
             message: "processing tier is not supported by Anthropic Messages".to_owned(),
         });
     }
+    let route = native_route(request, current_run, history);
+    route.reject_current_run_media(&request.context.entries)?;
     let mut params = anthropic_messages_params(request.params.as_ref())?;
     // Materialize the intent reasoning effort into provider params. Params set
     // directly on the request win: derived values never overwrite fields the
@@ -620,7 +665,7 @@ async fn materialize_request_with_catalog(
     // detail; nothing in the planned request or the session log changes.
     let cache_control = prompt_cache_control(params.prompt_cache_ttl.as_deref());
     let system = materialize_system(blobs, &request.context.entries, &cache_control).await?;
-    let mut messages = materialize_messages(blobs, &message_entries(request)).await?;
+    let mut messages = materialize_messages(blobs, &message_entries(request), route).await?;
     place_message_breakpoint(&mut messages, &cache_control);
     let (mut tools, mcp_servers) =
         materialize_tools(inventory, &request.model.model, catalog).await?;
@@ -690,6 +735,7 @@ async fn materialize_compact_request_with_binding(
             processing_tier: None,
             compaction: Some(CompactionPolicy::Disabled),
             params: None,
+            input_types: task.input_types.clone(),
         };
         let mut native = materialize_create_request_with_inventory(
             blobs,
@@ -730,7 +776,15 @@ async fn materialize_summary_request(
         );
         thinking
     });
-    let mut messages = materialize_messages(blobs, &task.context.entries).await?;
+    // Compaction belongs to no run, so a limited route omits every media
+    // entry it does not take and refuses none.
+    let route = crate::media::route_for(
+        &task.model.model,
+        task.input_types.as_ref(),
+        MediaRoute::Native,
+        None,
+    );
+    let mut messages = materialize_messages(blobs, &task.context.entries, route).await?;
     messages.push(am::MessageParam::user(compaction_instruction(
         task.target_tokens,
     )));
@@ -921,20 +975,20 @@ fn place_message_breakpoint(messages: &mut [am::MessageParam], cache_control: &V
 async fn materialize_messages(
     blobs: &dyn BlobStore,
     entries: &[ContextEntry],
+    route: MediaRoute<'_>,
 ) -> LlmAdapterResult<Vec<am::MessageParam>> {
-    Ok(materialize_messages_tracked(blobs, entries).await?.0)
+    Ok(materialize_messages_tracked(blobs, entries, route).await?.0)
 }
 
 /// [`materialize_messages`] plus the message each entry landed in.
 async fn materialize_messages_tracked(
     blobs: &dyn BlobStore,
     entries: &[ContextEntry],
+    route: MediaRoute<'_>,
 ) -> LlmAdapterResult<(Vec<am::MessageParam>, RequestPositions)> {
     let mut messages: Vec<am::MessageParam> = Vec::new();
     let mut positions = RequestPositions::with_capacity(entries.len());
-    let mut media =
-        crate::media::RequestMedia::prepare(blobs, entries, crate::media::MediaRoute::Native)
-            .await?;
+    let mut media = crate::media::RequestMedia::prepare(blobs, entries, route).await?;
     for entry in entries {
         if is_raw_input_message(entry) {
             let (role, blocks) = materialize_input_message(blobs, entry).await?;
@@ -957,7 +1011,7 @@ async fn materialize_messages_tracked(
             positions.push((entry.entry_id, messages.len().saturating_sub(1)));
             continue;
         }
-        let (role, blocks) = materialize_block(blobs, entry, &mut media).await?;
+        let (role, blocks) = materialize_block(blobs, entry, route, &mut media).await?;
         for block in blocks {
             push_block(&mut messages, role, block)?;
         }
@@ -1073,6 +1127,7 @@ async fn materialize_input_message(
 async fn materialize_block(
     blobs: &dyn BlobStore,
     entry: &ContextEntry,
+    route: MediaRoute<'_>,
     media: &mut crate::media::RequestMedia,
 ) -> LlmAdapterResult<(am::MessageRole, Vec<am::ContentBlockParam>)> {
     match &entry.kind {
@@ -1081,6 +1136,15 @@ async fn materialize_block(
                 ContextMessageRole::User => am::MessageRole::User,
                 ContextMessageRole::Assistant => am::MessageRole::Assistant,
             };
+            // Media the route does not take lowers as a note in its place,
+            // whoever produced it. Media the current run brought never gets
+            // here: the request is refused before it is lowered.
+            if route.treatment(entry) != MediaTreatment::Lower {
+                return Ok((
+                    role,
+                    vec![am::ContentBlockParam::text(route.omission_note(entry))],
+                ));
+            }
             if media.is_omitted(entry) {
                 return Ok((
                     role,
@@ -2472,6 +2536,7 @@ mod tests {
                     tools: vec![],
                     input_limit_tokens: None,
                     covered_entry_ids: vec![],
+                    input_types: None,
                 },
             },
         )
@@ -2523,6 +2588,7 @@ mod tests {
                     tools: vec![],
                     input_limit_tokens: None,
                     covered_entry_ids: vec![],
+                    input_types: None,
                 },
             },
         )
@@ -2612,6 +2678,7 @@ mod tests {
             processing_tier: None,
             compaction: None,
             params: None,
+            input_types: None,
         }
     }
 
@@ -3703,7 +3770,8 @@ mod tests {
         let api = fake_api(completed_text_response_json());
         let adapter = AnthropicMessagesLlmAdapter::new(api.clone(), blobs)
             .with_provider_key_resolver(Arc::new(
-                crate::provider_keys::StaticProviderKeys::new().with_key("anthropic", "stored-key"),
+                crate::provider_keys::StaticModelProviders::new()
+                    .with_key("anthropic", "stored-key"),
             ));
 
         LlmGenerationAdapter::generate(&adapter, generation_request())
@@ -3722,7 +3790,7 @@ mod tests {
         let api = fake_api(completed_text_response_json());
         let adapter = AnthropicMessagesLlmAdapter::new(api.clone(), blobs)
             .with_provider_key_resolver(Arc::new(
-                crate::provider_keys::StaticProviderKeys::new()
+                crate::provider_keys::StaticModelProviders::new()
                     .with_bearer("anthropic", "oauth-token"),
             ));
 
@@ -3737,7 +3805,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn generate_uses_client_key_when_no_stored_provider_key_exists() {
+    async fn generate_without_a_resolver_uses_the_client_key() {
         let blobs = Arc::new(InMemoryBlobStore::new());
         let api = fake_api(completed_text_response_json());
         let adapter = AnthropicMessagesLlmAdapter::new(api.clone(), blobs);
@@ -3747,6 +3815,33 @@ mod tests {
             .expect("generate");
 
         assert_eq!(api.seen_api_keys.lock().expect("lock").clone(), vec![None]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn generate_fails_before_provider_io_when_the_provider_is_not_configured() {
+        let blobs = Arc::new(InMemoryBlobStore::new());
+        let api = fake_api(completed_text_response_json());
+        let adapter = AnthropicMessagesLlmAdapter::new(api.clone(), blobs)
+            .with_provider_key_resolver(
+                Arc::new(crate::provider_keys::StaticModelProviders::new()),
+            );
+
+        let error = LlmGenerationAdapter::generate(&adapter, generation_request())
+            .await
+            .expect_err("an undeclared provider must fail generation");
+
+        assert!(matches!(
+            error,
+            LlmAdapterError::ProviderNotConfigured { .. }
+        ));
+        assert_eq!(
+            error.to_string(),
+            "model provider anthropic is not configured for this universe; add it under Models"
+        );
+        assert!(
+            api.seen.lock().expect("lock").is_empty(),
+            "no provider call may happen without a provider record"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -4636,6 +4731,7 @@ mod tests {
             covered_entry_ids: vec![],
             target_tokens: None,
             input_limit_tokens: None,
+            input_types: None,
         };
         let compact = materialize_compact_request(&blobs, &task).await.unwrap();
         let normal = materialize_create_request(&blobs, &generation)
@@ -4748,6 +4844,7 @@ mod tests {
                     token_estimate: None,
                 },
                 target_tokens: Some(128),
+                input_types: None,
             },
         };
 
@@ -4865,9 +4962,10 @@ mod tests {
             supersedes: None,
         };
 
-        let (role, blocks) = materialize_block(&blobs, &entry, &mut Default::default())
-            .await
-            .expect("materialize image entry");
+        let (role, blocks) =
+            materialize_block(&blobs, &entry, MediaRoute::Native, &mut Default::default())
+                .await
+                .expect("materialize image entry");
 
         assert_eq!(role, am::MessageRole::User);
         assert_eq!(blocks.len(), 2, "announcement then image");
@@ -4921,9 +5019,10 @@ mod tests {
             supersedes: None,
         };
 
-        let (role, blocks) = materialize_block(&blobs, &entry, &mut Default::default())
-            .await
-            .expect("materialize pdf entry");
+        let (role, blocks) =
+            materialize_block(&blobs, &entry, MediaRoute::Native, &mut Default::default())
+                .await
+                .expect("materialize pdf entry");
 
         assert_eq!(role, am::MessageRole::User);
         assert_eq!(blocks.len(), 2, "announcement then document");
@@ -4972,9 +5071,10 @@ mod tests {
             supersedes: None,
         };
 
-        let (role, blocks) = materialize_block(&blobs, &entry, &mut Default::default())
-            .await
-            .expect("materialize markdown entry");
+        let (role, blocks) =
+            materialize_block(&blobs, &entry, MediaRoute::Native, &mut Default::default())
+                .await
+                .expect("materialize markdown entry");
 
         assert_eq!(role, am::MessageRole::User);
         assert_eq!(
@@ -5016,9 +5116,10 @@ mod tests {
             supersedes: None,
         };
 
-        let (_, blocks) = materialize_block(&blobs, &entry, &mut Default::default())
-            .await
-            .expect("materialize text entry");
+        let (_, blocks) =
+            materialize_block(&blobs, &entry, MediaRoute::Native, &mut Default::default())
+                .await
+                .expect("materialize text entry");
 
         assert_eq!(blocks.len(), 1);
         let block = &blocks[0];
@@ -5322,7 +5423,7 @@ mod tests {
             }
         }
         entries.extend(second);
-        let messages = materialize_messages(&blobs, &entries)
+        let messages = materialize_messages(&blobs, &entries, MediaRoute::Native)
             .await
             .expect("materialize");
         assert_eq!(messages.len(), 1, "{messages:?}");
@@ -5355,7 +5456,7 @@ mod tests {
     async fn tool_media_entries_follow_the_tool_result_in_one_user_message() {
         let blobs = InMemoryBlobStore::new();
         let entries = tool_result_with_media(&blobs).await;
-        let messages = materialize_messages(&blobs, &entries)
+        let messages = materialize_messages(&blobs, &entries, MediaRoute::Native)
             .await
             .expect("materialize");
         assert_eq!(messages.len(), 1, "one user message: {messages:?}");
@@ -5549,6 +5650,7 @@ mod tests {
                 token_estimate: None,
             },
             target_tokens: None,
+            input_types: None,
         };
 
         let native = materialize_compact_request(&blobs, &task("claude-opus-5-5"))
@@ -5586,9 +5688,10 @@ mod tests {
             user_entry(4, text),
         ];
 
-        let (messages, positions) = materialize_messages_tracked(&blobs, &entries)
-            .await
-            .expect("materialize");
+        let (messages, positions) =
+            materialize_messages_tracked(&blobs, &entries, MediaRoute::Native)
+                .await
+                .expect("materialize");
 
         assert_eq!(
             messages.len(),
@@ -5709,5 +5812,172 @@ mod tests {
                 "{message}"
             );
         }
+    }
+
+    fn input_types(
+        types: &[harness::ModelInputType],
+    ) -> Option<std::collections::BTreeSet<harness::ModelInputType>> {
+        Some(types.iter().copied().collect())
+    }
+
+    /// [`tool_result_with_media`] with a PDF whose blob is in no store, so
+    /// lowering fails if anything reads it.
+    async fn tool_media_with_unread_pdf(blobs: &InMemoryBlobStore) -> Vec<ContextEntry> {
+        let mut entries = tool_result_with_media(blobs).await;
+        entries[2].content.content_ref = BlobRef::from_bytes(b"a PDF no request reads");
+        entries
+    }
+
+    fn block_kinds(message: &Value) -> Vec<&str> {
+        message["content"]
+            .as_array()
+            .expect("blocks")
+            .iter()
+            .map(|block| block["type"].as_str().unwrap_or_default())
+            .collect()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_images_only_model_gets_a_note_for_a_tool_pdf() {
+        use harness::ModelInputType::{Image, Text};
+        let blobs = InMemoryBlobStore::new();
+        let entries = tool_media_with_unread_pdf(&blobs).await;
+        let mut request = intent_request(entries.clone());
+        request.input_types = input_types(&[Text, Image]);
+
+        let materialized = materialize_create_request(&blobs, &request)
+            .await
+            .expect("a tool PDF never fails the request");
+
+        let message =
+            without_cache_control(serde_json::to_value(&materialized.messages[0]).expect("json"));
+        assert_eq!(
+            block_kinds(&message),
+            ["tool_result", "text", "image", "text"]
+        );
+        assert_eq!(
+            message["content"][3]["text"],
+            format!(
+                "[document: report.pdf · {} · application/pdf not shown: this model does not \
+                 accept PDFs. Do not load it again.]",
+                harness::media::media_handle(&entries[2].content.content_ref)
+            )
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_text_only_model_refuses_media_the_run_attached() {
+        use harness::ModelInputType::Text;
+        let blobs = InMemoryBlobStore::new();
+        let mut pdf = ContextEntry {
+            entry_id: ContextEntryId::new(1),
+            key: None,
+            kind: ContextEntryKind::Message {
+                role: ContextMessageRole::User,
+            },
+            source: ContextEntrySource::RunInput {
+                run_id: RunId::new(2),
+                input_index: 0,
+            },
+            content: harness::ContentRef {
+                content_ref: BlobRef::from_bytes(b"a PDF no request reads"),
+                media_type: Some("application/pdf".to_owned()),
+                provider_kind: None,
+            },
+            preview: Some("[document: a.pdf]".to_owned()),
+            origin: None,
+            provenance_ref: None,
+            token_estimate: None,
+            supersedes: None,
+        };
+        let mut request = intent_request(vec![pdf.clone()]);
+        request.input_types = input_types(&[Text]);
+        let lower = |request: LlmRequest, run: u64| {
+            let blobs = &blobs;
+            async move {
+                let mut catalog =
+                    crate::tool_catalog::ToolCatalog::resolve_for_request(blobs, &request).await?;
+                materialize_request_with_catalog(
+                    blobs,
+                    &UnconfiguredMcpInventoryResolver,
+                    &request,
+                    &mut catalog,
+                    ThinkingPrefixMismatch::default(),
+                    Some(RunId::new(run)),
+                    HistoryMedia::Sent,
+                )
+                .await
+            }
+        };
+
+        match lower(request.clone(), 2).await {
+            Err(LlmAdapterError::InputRejected { entry_ids, message }) => {
+                assert_eq!(entry_ids, [ContextEntryId::new(1)]);
+                assert_eq!(
+                    message,
+                    "claude-opus-4-8 accepts text only, so the attached application/pdf was not \
+                     sent"
+                );
+            }
+            other => panic!("expected the PDF to be refused, got {other:?}"),
+        }
+
+        // A later run reads the same PDF as a note.
+        let later = lower(request, 3).await.expect("earlier media is omitted");
+        let messages = serde_json::to_string(&later.messages).expect("json");
+        assert!(
+            messages.contains("not shown: this model accepts text only. Do not load it again."),
+            "{messages}"
+        );
+
+        // Unknown input types keep the native route.
+        pdf.content.content_ref = blobs.put_bytes(b"%PDF-1.4".to_vec()).await.expect("pdf");
+        let unknown = lower(intent_request(vec![pdf]), 2)
+            .await
+            .expect("native route");
+        let messages = serde_json::to_string(&unknown.messages).expect("json");
+        assert!(messages.contains("\"document\""), "{messages}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rejected_entries_map_with_the_same_route() {
+        use harness::ModelInputType::{Image, Text};
+        let blobs = Arc::new(InMemoryBlobStore::new());
+        let mut request = intent_request(tool_media_with_unread_pdf(&blobs).await);
+        request.input_types = input_types(&[Text, Image]);
+        let api = fake_api(json!({
+            "id": "unused",
+            "type": "message",
+            "role": "assistant",
+            "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": "unused"}],
+        }));
+        let adapter = AnthropicMessagesLlmAdapter::new(api, blobs);
+        let generation = LlmGenerationRequest {
+            session_id: SessionId::new("session-a"),
+            run_id: RunId::new(2),
+            turn_id: TurnId::new(1),
+            request,
+        };
+        let rejection = crate::result::request_rejection_for_tests(
+            "messages.0.content.2.image.source.base64: image exceeds 5 MB maximum",
+            None,
+        );
+
+        // The native route would read the PDF and fail to map the rejection.
+        assert_eq!(
+            adapter
+                .rejected_entries(
+                    &generation,
+                    &rejection,
+                    native_route(
+                        &generation.request,
+                        Some(generation.run_id),
+                        HistoryMedia::Sent
+                    ),
+                )
+                .await,
+            [1, 2, 3].map(ContextEntryId::new)
+        );
     }
 }

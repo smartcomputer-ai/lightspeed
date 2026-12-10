@@ -192,7 +192,7 @@ mod tests {
                     }],
                 },
                 run_config: RunConfig::default(),
-                input_limit_tokens: None,
+                model_facts: Default::default(),
             }))
             .await;
             loop {
@@ -334,7 +334,7 @@ mod tests {
                     }],
                 },
                 run_config: RunConfig::default(),
-                input_limit_tokens: None,
+                model_facts: Default::default(),
             })
         };
         session.admit(request(1)).await;

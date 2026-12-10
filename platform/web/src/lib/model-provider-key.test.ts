@@ -3,24 +3,24 @@ import type { ModelListResponse, ModelOption, SecretProvider } from "@/api";
 import { modelProviderNeedsKey, modelProvidersNeedingKey, usableModelDiscovery } from "./model-provider-key";
 
 const provider: SecretProvider = {
-  providerId: "gateway", credentialId: "model:gateway", usableForModels: true, providerKind: "modelApiKey",
+  providerId: "gateway", providerRowId: "model:gateway", usableForModels: true, providerKind: "modelApiKey",
   config: { type: "modelApiKey", endpoint: { baseUrl: "https://gateway.example/v1", apiKinds: ["openai:completions"] } },
-  status: "active", hasCredential: false, createdAtMs: 1, updatedAtMs: 1,
+  status: "active", hasSecret: false, createdAtMs: 1, updatedAtMs: 1,
 };
 
 it("asks for a key only for an active API-key provider without one", () => {
   expect(modelProviderNeedsKey(provider)).toBe(true);
-  expect(modelProviderNeedsKey({ ...provider, hasCredential: true })).toBe(false);
+  expect(modelProviderNeedsKey({ ...provider, hasSecret: true })).toBe(false);
   expect(modelProviderNeedsKey({ ...provider, status: "disabled" })).toBe(false);
   expect(modelProviderNeedsKey({ ...provider, usableForModels: false })).toBe(false);
   // An endpoint without authentication needs no key.
   expect(modelProviderNeedsKey({ ...provider, config: { type: "modelEndpoint", endpoint: { baseUrl: "http://localhost:11434/v1", apiKinds: ["openai:completions"] } } })).toBe(false);
-  expect(modelProviderNeedsKey({ ...provider, config: { type: "modelOAuth", grantId: "login" } })).toBe(false);
+  expect(modelProviderNeedsKey({ ...provider, config: { type: "modelOAuth", credentialId: "login" } })).toBe(false);
 });
 
 it("lists the providers in an inventory that need a key", () => {
-  const keyed = { ...provider, providerId: "openai", credentialId: "model:openai", hasCredential: true };
-  expect(modelProvidersNeedingKey({ providers: [keyed, provider], grants: [] }).map((entry) => entry.providerId)).toEqual(["gateway"]);
+  const keyed = { ...provider, providerId: "openai", providerRowId: "model:openai", hasSecret: true };
+  expect(modelProvidersNeedingKey({ providers: [keyed, provider], credentials: [] }).map((entry) => entry.providerId)).toEqual(["gateway"]);
   expect(modelProvidersNeedingKey(undefined)).toEqual([]);
 });
 

@@ -159,7 +159,12 @@ pub struct ContextView {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ContextCompactionView {
+    /// The mode that applies: the session's, else the default recorded for the
+    /// run's model, else standalone. Sessions opened before model defaults keep
+    /// the standalone policy written into their settings.
     pub requested_mode: ContextCompactionMode,
+    /// Where `requestedMode` came from.
+    pub mode_source: ContextCompactionModeSource,
     /// Standalone when the context already holds a window from a native standalone
     /// compaction, whatever was requested.
     pub effective_mode: ContextCompactionMode,
@@ -188,6 +193,18 @@ pub enum ContextCompactionMode {
     ProviderStandalone,
 }
 
+/// Where the compaction mode that applies came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum ContextCompactionModeSource {
+    /// The session's own settings, from its document or profile.
+    Session,
+    /// The default recorded for the run's model.
+    Model,
+    /// Neither sets one: engine-managed standalone compaction.
+    Engine,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum ContextCompactionStrategy {
@@ -202,7 +219,8 @@ pub enum ContextCompactionStrategy {
 #[serde(rename_all = "camelCase")]
 pub enum ContextCompactionThresholdSource {
     Disabled,
-    /// The session's own `compactThresholdTokens`.
+    /// A `compactThresholdTokens` in the policy that applies, whether the
+    /// session's or the model's default.
     Override,
     /// The provider decides, and no threshold is known.
     ProviderDefault,
@@ -271,6 +289,32 @@ pub struct RunView {
     /// between them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub earlier_events_omitted: bool,
+    /// What was known about the run's model when the run was prepared, and the
+    /// defaults it ran with where its session and run left a setting unset.
+    /// Omitted when the run recorded none, as for external engines; runs
+    /// recorded before the other facts were kept show at most their input
+    /// limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_facts: Option<RunModelFactsView>,
+}
+
+/// Model facts a run recorded when it was accepted. Later catalog changes
+/// apply from the next run on.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RunModelFactsView {
+    /// The input limit known for the run's model. Omitted when unknown, and
+    /// when the session declares its own limit for that model, which then
+    /// applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_limit_tokens: Option<u32>,
+    /// Input types the model accepts, in the order text, image, pdf. Omitted
+    /// when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_types: Option<Vec<ModelInputType>>,
+    /// The model's defaults for settings the session and run left unset.
+    #[serde(default, skip_serializing_if = "ModelSettingDefaultsView::is_empty")]
+    pub defaults: ModelSettingDefaultsView,
 }
 
 /// A request a run raised for a response from outside the run. An approval

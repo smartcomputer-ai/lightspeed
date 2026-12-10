@@ -43,23 +43,23 @@ They do not configure the TypeScript Platform backend.
 | `LIGHTSPEED_POSTGRES_URL` | **Required**; falls back to `LIGHTSPEED_TEST_POSTGRES_URL` | PostgreSQL connection URL used by the runtime, migration commands, and schema diagnostics. Production must use this name. TLS is supported; use `sslmode=verify-full` for remote databases to verify the certificate and hostname. |
 | `LIGHTSPEED_POSTGRES_AUTH_MODE` | `password` | `password` or `workload_identity`. With `workload_identity`, the Runtime logs in with a Microsoft Entra token using the [`AZURE_*` settings](#object-storage). The URL must name the identity as its user, hold no password, and set `sslmode=verify-full`. |
 | `LIGHTSPEED_PG_UNIVERSE_ID` | **Required in `single` auth mode** | UUID of the sole universe in a single-tenant deployment. Not used to auto-create universes in multi-tenant modes. |
-| `LIGHTSPEED_ROLES` | `gateway,environment-gateway,sessions,bots,code` | Roles this process runs, a comma-separated subset of `gateway` (private HTTP API plus a separate public OAuth callback/webhook listener), `environment-gateway` (worker environment routes, the public daemon registration routes, the lifecycle reconciler that creates and closes provisioned environments, and the registered-environment sweep), `sessions` (session workflows plus the promise-repair reaper, the session-retention reaper, both every five minutes, and the hourly CAS blob sweeper), `bots`, `code` (isolated JavaScript execution; also `--roles`). Each worker role polls its own task queue with that subsystem's workflows, activities, and background loops. Environment gateway replicas require individual peer URLs and a shared gateway token. |
+| `LIGHTSPEED_ROLES` | `gateway,environment-gateway,sessions,bots,code` | Roles this process runs, a comma-separated subset of `gateway` (private HTTP API plus a separate public bot webhook listener), `environment-gateway` (worker environment routes, the public daemon registration routes, the lifecycle reconciler that creates and closes provisioned environments, and the registered-environment sweep), `sessions` (session workflows plus the promise-repair reaper, the session-retention reaper, both every five minutes, and the hourly CAS blob sweeper), `bots`, `code` (isolated JavaScript execution; also `--roles`). Each worker role polls its own task queue with that subsystem's workflows, activities, and background loops. Environment gateway replicas require individual peer URLs and a shared gateway token. |
 | `LIGHTSPEED_TASK_QUEUE` | `lightspeed-sessions` | Sessions task queue shared by the gateway and the `sessions` role. Deployments sharing a Temporal namespace must use distinct queues. |
 | `LIGHTSPEED_TASK_QUEUE_BOTS` | `lightspeed-bots` | Task queue of the `bots` role (bot controllers, trigger fires, bot activities). |
 | `TEMPORAL_ADDRESS` | `localhost:7233` | Temporal frontend address as `host:port` (also `--temporal-target`). An `http://` or `https://` URL is accepted too, and `https://` turns TLS on. The address names a host and port only: user information, a path, or a query is a startup error. Written without a port, a bare host uses `7233` and a URL the default port of its scheme (`80` or `443`). |
 | `TEMPORAL_NAMESPACE` | `default` | Temporal namespace (also `--namespace`). |
 | `TEMPORAL_TLS`, `TEMPORAL_TLS_*`, `TEMPORAL_API_KEY`, `TEMPORAL_API_KEY_FILE` | Unset: unencrypted, unauthenticated | TLS, client certificate, and API key for the Temporal connection. See [Temporal connection security](#temporal-connection-security). |
 | `LIGHTSPEED_GATEWAY_BIND` | `127.0.0.1:18080` | Private HTTP API listener (`--bind`), started by the `gateway` role. Admit only trusted components and operators. |
-| `LIGHTSPEED_PUBLIC_BIND` | `127.0.0.1:18082` | OAuth callback, client metadata and bot webhook listener (`--public-bind`), started by the `gateway` role. Never serves `/api/v1`. |
-| `LIGHTSPEED_ENVIRONMENT_GATEWAY_BIND` | `127.0.0.1:18083` | Environment daemon, worker and replica-peer listener (`--environment-bind`), started by `environment-gateway`. Never serves application API or public callback routes. |
+| `LIGHTSPEED_PUBLIC_BIND` | `127.0.0.1:18082` | Bot webhook listener (`--public-bind`), started by the `gateway` role. Never serves `/api/v1`. |
+| `LIGHTSPEED_ENVIRONMENT_GATEWAY_BIND` | `127.0.0.1:18083` | Environment daemon, worker and replica-peer listener (`--environment-bind`), started by `environment-gateway`. Never serves application API or public webhook routes. |
 | `LIGHTSPEED_GATEWAY_MAX_REQUEST_BODY_BYTES` | `67108864` | Maximum gateway request body size in bytes. In `authenticated` mode the gateway reads an API body only after the request presented a valid configured API token; a request without one is answered HTTP 401 with its body unread. |
 | `LIGHTSPEED_GATEWAY_MAX_BLOB_UPLOAD_BYTES` | `536870912` (512 MiB) | Largest body one streamed blob upload (`blobs/upload`) may carry. The body is spooled to a temporary file rather than held in memory, so this can exceed the general request limit; it needs that much free temporary disk per concurrent upload. Larger files are uploaded as parts of at most this size and joined with `blobs/compose`; the CLI uses 256 MiB parts (`--part-bytes`). |
-| `LIGHTSPEED_PUBLIC_BASE_URL` | `http://{LIGHTSPEED_PUBLIC_BIND}` | Externally reachable URL for `/ingress/credentials/callback`, `/ingress/credentials/client-metadata.json`, and `/ingress/webhooks/bots/…` (`--public-base-url`). Hosted deployments should set it explicitly. This URL does not configure the environment gateway. |
+| `LIGHTSPEED_PUBLIC_BASE_URL` | `http://{LIGHTSPEED_PUBLIC_BIND}` | Externally reachable URL for `/ingress/webhooks/bots/…` (`--public-base-url`). Hosted deployments should set it explicitly. This URL does not configure the environment gateway. |
 | `LIGHTSPEED_ENVIRONMENT_PUBLIC_BASE_URL` | `http://{LIGHTSPEED_ENVIRONMENT_GATEWAY_BIND}` for loopback; otherwise it or registration URLs are required | Origin registered daemons dial and sign (`--environment-public-base-url`). Also supplies the local environment route default when this process runs `environment-gateway`; workers may override it with `LIGHTSPEED_ENVIRONMENT_GATEWAY_URL`. A non-loopback environment listener requires this or `LIGHTSPEED_ENVIRONMENT_REGISTRATION_URLS`. |
 | `LIGHTSPEED_ENVIRONMENT_REGISTRATION_URLS` | Unset | Comma-separated further gateway URLs registered daemons may dial and sign (also `--environment-registration-urls`), for example a cluster-internal Service address such as `ws://lightspeed-environment-gateway.lightspeed.svc:18083/environments/connect`. Only each URL's origin counts; an entry without a WebSocket origin is a startup error. Read only by a process running `environment-gateway`. |
-| `LIGHTSPEED_MCP_PRIVATE_NETWORKS` | Empty (`localhost,127.0.0.1,::1` in `dev.sh` profiles and `scripts/dev/env.sh`) | Comma-separated exact hostnames and CIDR ranges that outbound requests may reach on private networks: runtime MCP discovery and execution (where the MCP server record must also opt in with `allowPrivateNetwork`), MCP OAuth (metadata, client registration, token exchange, and refresh), and bot URL polls. A listed hostname is allowed wherever it resolves. A range admits any server, named by hostname or by IP, whose resolved address falls inside it; for example `10.0.0.0/8,172.16.0.0/12,192.168.0.0/16` covers the usual internal networks while leaving loopback and link-local addresses blocked. Plain HTTP is accepted only for a listed hostname or an address inside a listed range. OAuth requests are decided for each URL separately, redirects included, and do not consult the record's opt-in: an authorization server is a different host from the MCP server it protects, so an internal one must be covered by the list in its own right. All other targets retain public-only HTTPS/SSRF policy. |
+| `LIGHTSPEED_MCP_PRIVATE_NETWORKS` | Empty (`localhost,127.0.0.1,::1` in `dev.sh` profiles and `scripts/dev/env.sh`) | Comma-separated exact hostnames and CIDR ranges that outbound requests may reach on private networks: runtime MCP discovery and execution (where the MCP server record must also opt in with `allowPrivateNetwork`), MCP OAuth token refresh, and bot URL polls. The sign-in itself runs in the Platform and follows `LIGHTSPEED_PLATFORM_OAUTH_PRIVATE_NETWORKS`. A listed hostname is allowed wherever it resolves. A range admits any server, named by hostname or by IP, whose resolved address falls inside it; for example `10.0.0.0/8,172.16.0.0/12,192.168.0.0/16` covers the usual internal networks while leaving loopback and link-local addresses blocked. Plain HTTP is accepted only for a listed hostname or an address inside a listed range. Token refresh is decided for each URL separately, redirects included, and does not consult the record's opt-in: an authorization server is a different host from the MCP server it protects, so an internal one must be covered by the list in its own right. All other targets retain public-only HTTPS/SSRF policy. |
 | `LIGHTSPEED_AUTH_MODE` | **Required** | `single` for private local development (no credential check, one configured universe for ordinary operations) or `authenticated` (configured API tokens with full deployment authority). |
-| `LIGHTSPEED_SECRETS_MASTER_KEY` | Unset | Base64-encoded 32-byte AES key for encrypted secret values and grant tokens. Required before encrypted secret material can be persisted or resolved. Keep stable across restarts. |
+| `LIGHTSPEED_SECRETS_MASTER_KEY` | Unset | Base64-encoded 32-byte AES key for encrypted secret values, including credentials and provider keys. Required before encrypted secret material can be persisted or resolved. Keep stable across restarts. |
 | `LIGHTSPEED_BLOB_CACHE_BYTES` | `268435456` | Per-process CAS blob-cache budget. `0` disables the cache. |
 | `LIGHTSPEED_CAS_SWEEP_GRACE_MS` | `604800000` (seven days) | Minimum time since a blob's last put or API admission before an unheld blob is eligible for collection; reads do not refresh it. `0` disables background collection. One elected `sessions` process examines up to 100,000 old catalog rows per universe per hourly pass in pages of at most 1,024 rows, resuming its cursor next time. Passes have a soft 10-minute budget between pages; database statements have a five-second timeout and a one-second lock timeout. `lightspeed-runtime cas-sweep [--dry-run]` runs one bounded pass; deletion yields to an active background leader. Profiles and uncommitted workflow handoffs do not retain blobs; a handoff stalled beyond grace may require resubmission. |
 | `LIGHTSPEED_LLM_DEBUG_DUMPS` | `false` | Store every generation's raw provider request (credentials redacted) and raw response as unreferenced CAS blobs and log their refs at debug level. Nothing references the dumps, so they are collected after one grace period. Each request carries the whole context; leave this off outside debugging. |
@@ -76,8 +76,9 @@ from runtime configuration. A nonempty value prevents startup.
 
 In authenticated mode, a token authenticates a trusted component with full
 deployment authority. Universe resources select their UUID or handle in
-`/api/v1/universes/{universe}/…`; connection discovery and deployment resources
-use their own paths. The HTTP API rejects `x-lightspeed-universe`. Any token
+`/api/v1/universes/{universe}/…`. Vault contents use `/api/v1/vaults/{vault}/…`,
+where a universe's own vault is its UUID. Connection discovery and deployment
+resources use their own paths. The HTTP API rejects `x-lightspeed-universe`. Any token
 may supply `x-lightspeed-actor` for attribution. Single mode rejects credential
 and actor headers and only serves its configured universe. See
 [API keys and runtime tokens](../access-and-security/api-keys-and-service-access.md).
@@ -129,25 +130,27 @@ restart after each configuration change. There is no database key provisioning.
 
 ### Default model and provider transport
 
-Provider keys in the environment are deployment-wide fallback credentials.
-They may be omitted when every request resolves a stored, universe-scoped
-provider credential.
+The runtime does not read provider keys from its environment, and warns when
+`OPENAI_API_KEY` or `ANTHROPIC_API_KEY` is set. Store each key with its
+provider in the universe or in a shared vault attached to it; see
+[Models and credentials](../using-lightspeed/models-and-credentials.md#understand-shared-vaults).
 
 Model selections belong to each universe. Set **Agent runs** and
 **Speech-to-text** under **Models → Defaults**, or use
-[`lightspeed model defaults`](../using-lightspeed/cli.md#configure-universe-model-defaults).
+[`lightspeed model defaults`](../using-lightspeed/cli.md#configure-universe-model-defaults),
+or give many universes the same defaults with a
+[template](../deployment/universe-templates.md). There is no deployment-wide
+default model.
 `LIGHTSPEED_CHAT_PROVIDER` and `LIGHTSPEED_CHAT_MODEL` are retired: setting
 either prevents runtime startup. Remove them and save the intended complete
-provider/API/model route in each universe that needs it. Credential fallback
-does not supply an unset model default.
+provider/API/model route in each universe that needs it.
 
 | Variable | Requirement/default | Purpose |
 | --- | --- | --- |
-| `OPENAI_API_KEY` | Conditional | Default OpenAI Responses, Chat Completions, and audio-transcription credential. |
+| `LIGHTSPEED_MODEL_CATALOG_FILES` | Unset: built-in data only | Comma-separated [model catalog files](../deployment/configuration.md#describe-models), applied in order after the built-in data. A directory reads its `*.yaml` files in name order. Read at startup; a missing or invalid file stops startup, as does a file that still sets `defaultModels`. |
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Deployment fallback URL for the built-in `openai` provider, shared by Responses, Chat Completions, and audio transcription. Custom universe providers use their stored endpoint instead. |
 | `OPENAI_ORG_ID` | Unset | Optional `OpenAI-Organization` header. |
 | `OPENAI_PROJECT_ID` | Unset | Optional `OpenAI-Project` header. |
-| `ANTHROPIC_API_KEY` | Conditional | Default Anthropic Messages credential. |
 | `ANTHROPIC_BASE_URL` | `https://api.anthropic.com/v1` | Anthropic-compatible API base URL. |
 | `ANTHROPIC_VERSION` | `2023-06-01` | Anthropic API version header. |
 | `ANTHROPIC_BETA` | Unset | Comma-separated Anthropic beta headers. Anthropic provider-mode MCP requires `mcp-client-2025-11-20`; runtime MCP does not. Betas a request body needs, such as `thinking-binding-controls-2026-08-01` for `thinking.block_binding`, are added per request. |
@@ -255,7 +258,7 @@ sends no `Authorization` header to the provider.
 
 These variables configure the `lightspeed` CLI, not the server. Command-line
 flags override their corresponding environment values. `lightspeed chat` uses
-the deployment default model unless `--provider`, `--api-kind`, and `--model`
+the universe's default model unless `--provider`, `--api-kind`, and `--model`
 are given together.
 
 | Variable | Requirement/default | Purpose |
@@ -374,8 +377,9 @@ acceptance checks, follow [Company sign-in (SSO)](../access-and-security/single-
 | `LIGHTSPEED_PLATFORM_DATABASE_URL` | **Required** | Platform PostgreSQL connection URL. |
 | `LIGHTSPEED_PLATFORM_DATABASE_AUTH_MODE` | `password` | `password` or `workload_identity`. With `workload_identity`, the Platform logs in with a Microsoft Entra token using the [`AZURE_*` settings](#object-storage). The URL must name the identity as its user, hold no password, and set `sslmode=verify-full`. |
 | `LIGHTSPEED_PLATFORM_AUTH_SECRET` | **Required** | Better Auth signing/encryption secret. Use a strong, stable deployment secret. |
-| `LIGHTSPEED_PLATFORM_BASE_URL` | `http://localhost:3000` (`http://localhost:5173` under `dev.sh`) | Public Platform origin used by authentication, CLI device approval, and trusted-origin checks. |
+| `LIGHTSPEED_PLATFORM_BASE_URL` | `http://localhost:3000` (`http://localhost:5173` under `dev.sh`) | Public Platform origin used by authentication, CLI device approval, MCP sign-in callbacks (`/api/oauth/callback`), and trusted-origin checks. |
 | `LIGHTSPEED_PLATFORM_TRUSTED_ORIGINS` | Empty list | Comma-separated additional browser origins accepted by Better Auth. The development supervisor supplies both `http://127.0.0.1:5173` and `http://localhost:5173`. |
+| `LIGHTSPEED_PLATFORM_OAUTH_PRIVATE_NETWORKS` | Empty (`localhost,127.0.0.1,::1` in the `dev.sh` full profile) | Comma-separated hostnames, IP addresses, and CIDR ranges that MCP sign-in may reach on private networks. The Platform discovers the authorization server, registers its client, and exchanges the code; each request resolves its host and refuses loopback, private, link-local, unique-local, shared (CGNAT), unspecified, and multicast addresses unless the host or address is listed. A listed hostname is allowed wherever it resolves; a range admits a server whose resolved address falls inside it, over HTTPS. Plain HTTP is narrower than in the runtime: it needs the hostname listed by name, or a URL with a literal IP address inside a listed range, so a range alone never admits `http://` to a named host. Redirects are refused. The list applies to every sign-in in the deployment, whatever the MCP server record's **Allow private-network egress** setting says: any member who may configure MCP servers can make the Platform contact a listed destination, and sign-in discovery returns parts of what it fetched. List only the specific MCP and authorization hosts, not broad ranges. The runtime's later token refresh follows `LIGHTSPEED_MCP_PRIVATE_NETWORKS`, so an internal authorization server belongs in both lists, and if it is reached over plain HTTP, by its hostname in this one. |
 | `PORT` | `3000` | Platform HTTP listen port. |
 | `LIGHTSPEED_PLATFORM_ADMIN_EMAIL` | Unset | Seeds an emergency local admin with the password when the users table is empty. Also designates an existing local password admin as emergency access, without elevating roles or resetting its password. |
 | `LIGHTSPEED_PLATFORM_ADMIN_PASSWORD` | Unset | Bootstrap administrator password. Applied only with the email and only while the users table is empty. |
@@ -384,7 +388,7 @@ acceptance checks, follow [Company sign-in (SSO)](../access-and-security/single-
 | `LIGHTSPEED_PLATFORM_API_KEY_MAX_EXPIRY_DAYS` | Unset | Maximum key lifetime. Unset means no maximum, and keys may be created without expiry when chosen explicitly; set, it also refuses keys without expiry. Both expiry settings accept 1–3650 days. |
 | `LIGHTSPEED_PLATFORM_SESSION_IDLE_DAYS` | `30` | Local browser and CLI session inactivity lifetime, from 1 to 365 days. |
 | `LIGHTSPEED_PLATFORM_SESSION_MAX_DAYS` | `90` | Absolute local browser and CLI session lifetime, from 1 to 3,650 days. Company sign-in uses its own admission window. |
-| `LIGHTSPEED_PLATFORM_FEDERATION_FILE` | Unset | Path to the YAML [workload federation and enrollment policy](../deployment/configuration.md#enroll-organizations-with-workload-identity), read at Platform startup. |
+| `LIGHTSPEED_PLATFORM_FEDERATION_FILE` | Unset | Path to the YAML workload federation file, read at Platform startup: trusted issuers, [enrollment rules](../deployment/configuration.md#enroll-organizations-with-workload-identity), and [deployment workloads](../deployment/configuration.md#manage-shared-vaults-and-templates-from-a-pipeline). An invalid file fails startup. |
 | `LIGHTSPEED_PLATFORM_OIDC_ISSUER` | Unset | Exact OIDC issuer. Setting any OIDC variable enables configuration validation; incomplete configuration fails startup. HTTPS is required except loopback HTTP for development. |
 | `LIGHTSPEED_PLATFORM_OIDC_DISCOVERY_URL` | `<issuer>/.well-known/openid-configuration` | Metadata URL override, including providers with a separate discovery path. Must describe the exact issuer. HTTPS except loopback HTTP. |
 | `LIGHTSPEED_PLATFORM_OIDC_CLIENT_ID` | Required with OIDC | Confidential application client ID. |
@@ -469,11 +473,14 @@ Never reuse their credentials in a deployed environment.
 The supervisor also honors runtime, Platform, and Configurator variables
 documented above.
 
-The `full` and `runtime` development profiles warn when neither
-`OPENAI_API_KEY` nor `ANTHROPIC_API_KEY` is set: they still start, and provider
+The `full` and `runtime` development profiles store `OPENAI_API_KEY` and
+`ANTHROPIC_API_KEY` from `.env` in the shared vault `development` and attach it
+to the development universe. When the Platform development seed runs and the
+vault holds a key but has no rule, the seed makes it required for every
+Platform universe.
+They warn when neither key is set: they still start, and provider
 API keys can be added per universe from the Platform UI (**Models → Add provider**); the Sessions view shows a banner until a usable key exists.
-Provider credentials are configured per universe; they are separate from runtime
-API tokens.
+Provider credentials are separate from runtime API tokens.
 
 ### Web UI debug mode
 
@@ -536,6 +543,7 @@ fixtures. Ordinary unit tests do not require them.
 | `LIGHTSPEED_TEST_ENVD_BINARY` | Absolute path to the extracted Windows envd executable, set by release acceptance. Windows live fixtures otherwise use Cargo's built executable; an invalid override fails the tests. |
 | `LIGHTSPEED_TEST_ACP_ARGV` | Required by the [installed ACP adapter tests](../development/testing-and-evaluation.md#test-acp-sessions). Set it to the command and arguments for an authenticated adapter as a JSON array, for example `["opencode","acp"]`. |
 | `LIGHTSPEED_PLATFORM_MIGRATION_TEST_URL` | Scratch PostgreSQL URL used by the Platform empty-install and upgrade migration test. |
+| `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` | Provider keys for live suites and evaluations. Hosted runtime live suites store them in a test-owned shared vault, `live-tests`. |
 | `LIGHTSPEED_OPENAI_MODEL` | First-choice model override in hosted runtime live tests. |
 | `OPENAI_LIVE_MODEL` | Shared fallback model for OpenAI live suites. |
 | `OPENAI_RESPONSES_MODEL` | OpenAI Responses live-test model. |

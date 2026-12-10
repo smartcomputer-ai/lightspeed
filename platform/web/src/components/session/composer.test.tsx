@@ -29,15 +29,15 @@ afterEach(async () => {
 });
 
 const config = {
-  model: { providerId: "openai", apiKind: "openai:responses", model: "gpt-5.5" },
+  model: { providerId: "openai", apiKind: "openai:responses", model: "gpt-6.2-sol" },
   generation: { reasoningEffort: "high", maxOutputTokens: 4000 },
 };
-const models: ModelOption[] = ["gpt-5.5", "gpt-5.5-mini"].map((model) => ({
+const models: ModelOption[] = ["gpt-6.2-sol", "gpt-6-cyber"].map((model) => ({
   providerId: "openai", apiKind: "openai:responses", model, displayName: model,
   capabilities: { reasoningEfforts: ["low", "medium", "high"] }, source: "provider", fetchedAtMs: 0,
 }));
 
-async function setup({ runActive = true, canSteer = true, steeringUnavailableReason = undefined as string | undefined, text = "  Change direction  ", onSaveDefault = vi.fn(async () => {}) } = {}) {
+async function setup({ runActive = true, canSteer = true, steeringUnavailableReason = undefined as string | undefined, text = "  Change direction  ", onSaveDefault = vi.fn(async () => {}), options = models } = {}) {
   localStorage.setItem("composer-test", text);
   container = document.createElement("div");
   document.body.append(container);
@@ -48,7 +48,7 @@ async function setup({ runActive = true, canSteer = true, steeringUnavailableRea
   await act(async () => root.render(<SessionComposer ref={handle} onDraftChange={onDraftChange} draftKey="composer-test" runActive={runActive}
     canSteer={canSteer} steeringUnavailableReason={steeringUnavailableReason} error={null} onSend={onSend} onStop={vi.fn()}
     attachments={{ universeId: "u1", apiKind: "anthropic:messages" }}
-    model={{ config, models, canSaveDefault: true, onSaveDefault }} />));
+    model={{ config, models: options, canSaveDefault: true, onSaveDefault }} />));
   return { onSend, onSaveDefault, onDraftChange, handle };
 }
 const button = (label: string) =>
@@ -166,23 +166,23 @@ it("restores ready attachments with the draft", async () => {
 it("sends model choices as run options and saves them as the session default", async () => {
   const { onSend, onSaveDefault } = await setup({ runActive: false });
   const pill = [...container.querySelectorAll("button")].find((node) => node.getAttribute("aria-label")?.startsWith("Model:"))!;
-  expect(pill.textContent).toContain("gpt-5.5");
+  expect(pill.textContent).toContain("gpt-6.2-sol");
   expect(pill.textContent).toContain("High");
-  await act(async () => button("gpt-5.5-mini").click());
+  await act(async () => button("gpt-6-cyber").click());
   await act(async () => button("Low").click());
   expect(document.body.textContent).toContain("Applies to each message you send from here.");
   await act(async () => button("Save as session default").click());
   expect(onSaveDefault).toHaveBeenCalledWith({
-    model: { providerId: "openai", apiKind: "openai:responses", model: "gpt-5.5-mini" },
+    model: { providerId: "openai", apiKind: "openai:responses", model: "gpt-6-cyber" },
     generation: { reasoningEffort: "low", maxOutputTokens: 4000 },
   });
   // Saving clears the override; choose again and send with it.
-  await act(async () => button("gpt-5.5-mini").click());
+  await act(async () => button("gpt-6-cyber").click());
   await act(async () => button("Send message").click());
   expect(onSend).toHaveBeenCalledWith({
     text: "Change direction",
     attachments: [],
-    options: { model: { providerId: "openai", apiKind: "openai:responses", model: "gpt-5.5-mini" } },
+    options: { model: { providerId: "openai", apiKind: "openai:responses", model: "gpt-6-cyber" } },
   }, null);
 });
 
@@ -237,4 +237,51 @@ it("keeps the draft it holds when asked to refill", async () => {
   expect(refilled).toBe(false);
   expect(textarea().value).toBe("  Change direction  ");
   expect(container.querySelector('[aria-label="Attachments"]')).toBeNull();
+});
+
+// gpt-6.2-sol reads images and PDFs; gpt-6-cyber reads images only.
+const readers: ModelOption[] = models.map((option) => ({
+  ...option, inputTypes: option.model === "gpt-6.2-sol" ? ["text", "image", "pdf"] : ["text", "image"],
+}));
+const pdf = (name = "offer.pdf") => new File([new Uint8Array(3)], name, { type: "application/pdf" });
+
+it("limits the file picker to what the model reads", async () => {
+  await setup({ runActive: false, options: readers });
+  expect(container.querySelector('input[type="file"]')!.getAttribute("accept")).toContain("application/pdf");
+  await act(async () => button("gpt-6-cyber").click());
+  const accept = container.querySelector('input[type="file"]')!.getAttribute("accept")!;
+  expect(accept).not.toContain("application/pdf");
+  expect(accept).toContain("image/png");
+  expect(button("Attach files").getAttribute("title")).toBe("Attach files. Images (PNG, JPEG, WebP, GIF) and text files (TXT, Markdown, CSV, JSON). You can also drop or paste them.");
+  await attach(pdf());
+  expect(mocks.api).not.toHaveBeenCalled();
+  expect(container.textContent).toContain("offer.pdf: gpt-6-cyber cannot read PDFs.");
+});
+
+it("blocks sending an attachment the newly chosen model cannot read", async () => {
+  const { onSend } = await setup({ runActive: false, options: readers });
+  await attach(pdf());
+  await waitForUi(() => expect(uploads).toHaveLength(1));
+  await act(async () => uploads[0]!(`sha256:${"e".repeat(64)}`));
+  await act(async () => button("gpt-6-cyber").click());
+  expect(container.textContent).toContain("Remove the PDFs: gpt-6-cyber cannot read PDFs.");
+  await act(async () => button("Send message").click());
+  expect(onSend).not.toHaveBeenCalled();
+  await act(async () => button("Remove offer.pdf").click());
+  expect(container.textContent).not.toContain("cannot read PDFs");
+  await act(async () => button("Send message").click());
+  expect(onSend).toHaveBeenCalledWith(expect.objectContaining({ attachments: [] }), null);
+});
+
+it("labels the model's default effort when nothing is chosen", async () => {
+  const withDefault = models.map((option) => ({ ...option, defaults: { reasoningEffort: "medium" } }));
+  container = document.createElement("div");
+  document.body.append(container);
+  root = createRoot(container);
+  await act(async () => root.render(<SessionComposer draftKey="composer-default" runActive={false} canSteer={false} error={null}
+    onSend={vi.fn()} onStop={vi.fn()}
+    model={{ config: { model: config.model }, models: withDefault, canSaveDefault: false, onSaveDefault: vi.fn() }} />));
+  const pill = [...container.querySelectorAll("button")].find((node) => node.getAttribute("aria-label")?.startsWith("Model:"))!;
+  expect(pill.textContent).toContain("Medium");
+  expect(button("Model default · Medium")).toBeDefined();
 });

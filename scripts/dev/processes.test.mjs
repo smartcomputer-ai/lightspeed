@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import test from "node:test";
-import { launchCommand, stopCommands } from "./processes.mjs";
+import { exitDescription, launchCommand, nextRestart, stopCommands } from "./processes.mjs";
 import { formatFailure } from "./errors.mjs";
 
 const plan = (code) => ({ name: "fixture", command: process.execPath, args: ["-e", code], cwd: process.cwd(), env: process.env });
@@ -79,4 +79,26 @@ test("a crashed watcher is reported even if its child keeps output pipes open", 
   await assert.rejects(record.done, /Command failed: fixture/);
   await stopCommands([record], { graceMs: 200, write() {} });
   assert.match(output, /descendant stopped/);
+});
+
+test("restarts back off and give up after too many within the window", () => {
+  const policy = { delaysMs: [1_000, 5_000], windowMs: 60_000 };
+  const history = [];
+  assert.equal(nextRestart(history, 0, policy), 1_000);
+  assert.equal(nextRestart(history, 10_000, policy), 5_000);
+  assert.equal(nextRestart(history, 20_000, policy), null);
+  // Restarts older than the window no longer count against the process.
+  assert.equal(nextRestart(history, 65_000, policy), 5_000);
+  assert.equal(nextRestart(history, 200_000, policy), 1_000);
+});
+
+test("an exit is described by its status or signal", async () => {
+  const exited = launchCommand(plan("process.exitCode = 3"), { write() {} });
+  await assert.rejects(exited.done);
+  assert.equal(exitDescription(exited), "exited with code 3");
+  const killed = launchCommand(plan("setInterval(() => {}, 1000)"), { write() {} });
+  await once(killed.child, "spawn");
+  killed.child.kill("SIGTERM");
+  await assert.rejects(killed.done);
+  assert.equal(exitDescription(killed), "terminated by SIGTERM");
 });

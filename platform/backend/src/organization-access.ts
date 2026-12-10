@@ -1,4 +1,4 @@
-import { and, eq, getTableColumns, inArray } from "drizzle-orm";
+import { and, eq, getTableColumns, inArray, isNotNull } from "drizzle-orm";
 import { schema } from "@lightspeed-ai/platform-db";
 import { ORGANIZATION_ROLES, highestRole, organizationActions, organizationRoleSchema, type OrganizationAction, type OrganizationRole, type UniverseRole } from "@lightspeed-ai/platform-shared";
 import { deploymentAllows, type AuthContext } from "./auth-context.js";
@@ -23,9 +23,13 @@ export function declaredPrincipalRole<Role extends string>(policy: Policy<Role> 
   return role;
 }
 
+/** Whether the credential may reach a resource inside this organization at all.
+ * A deployment workload reaches none, unless it manages personal universes;
+ * organization access then admits it to personal organizations only. */
 export function resourceScopeAllowed(auth: AuthContext, organizationId: string, universeId?: string): boolean {
   const limits = auth.credential.restrictions;
-  return !(auth.principal.kind === "serviceUser" && auth.principal.organizationId !== organizationId)
+  return (auth.principal.kind !== "deploymentWorkload" || auth.principal.actions.has("managePersonalUniverses"))
+    && !(auth.principal.kind === "serviceUser" && auth.principal.organizationId !== organizationId)
     && (!limits.organizationIds || limits.organizationIds.includes(organizationId))
     && (!universeId || !limits.universeIds || limits.universeIds.includes(universeId));
 }
@@ -59,10 +63,11 @@ export interface OrganizationAccess {
 }
 
 /** A principal's organization authority: the union of the role it holds
- * there and, for a deployment administrator, the Admin bundle. */
+ * there and, for a deployment administrator, the Admin bundle: in every
+ * organization, or in personal ones for whoever manages personal universes. */
 function organizationAccess(auth: AuthContext, { enrollment, ...organization }: OrganizationRow, held: OrganizationRole | undefined): OrganizationAccess | null {
   const roles: OrganizationRole[] = held ? [held] : [];
-  if (deploymentAllows(auth, "administerOrganizations")) roles.push("admin");
+  if (deploymentAllows(auth, "administerOrganizations") || (organization.personalUserId && deploymentAllows(auth, "managePersonalUniverses"))) roles.push("admin");
   const role = highestRole(ORGANIZATION_ROLES, roles);
   return role ? { organization, enrollment: enrollment ?? undefined, role, actions: organizationActions(roles), member: held !== undefined, held } : null;
 }
@@ -76,6 +81,8 @@ export async function organizationForPrincipal(ctx: AppContext, auth: AuthContex
   }
   const [organization] = await selectOrganizations(ctx, auth, includeEnrollment).where(eq(schema.organization.id, organizationId)).limit(1);
   if (!organization) return null;
+  // A deployment workload holds no role of its own anywhere.
+  if (auth.principal.kind === "deploymentWorkload") return organizationAccess(auth, organization, undefined);
   if (auth.principal.kind === "serviceUser") {
     const [serviceUser] = await ctx.db.select().from(schema.serviceUsers).where(and(eq(schema.serviceUsers.id, auth.principal.id), eq(schema.serviceUsers.organizationId, organizationId))).limit(1);
     return organizationAccess(auth, organization, serviceUser?.enabled ? serviceUser.role : undefined);
@@ -119,7 +126,13 @@ export async function refusePersonalOrganization(db: AppContext["db"], organizat
 /** Resolve organization inventory with a bounded query count, including declarations.
  * Directory policies are evaluated locally; no query is issued per organization. */
 export async function listOrganizationsForPrincipal(ctx: AppContext, auth: AuthContext, { includeEnrollment = false } = {}): Promise<OrganizationAccess[]> {
-  const organizations = await selectOrganizations(ctx, auth, includeEnrollment);
+  // A deployment workload holds no organization membership; it reaches
+  // personal organizations only, and only if it manages personal universes.
+  const principal = auth.principal;
+  if (principal.kind === "deploymentWorkload" && !principal.actions.has("managePersonalUniverses")) return [];
+  const organizations = principal.kind === "deploymentWorkload"
+    ? await ctx.db.select().from(schema.organization).where(isNotNull(schema.organization.personalUserId))
+    : await selectOrganizations(ctx, auth, includeEnrollment);
   const memberships = auth.principal.kind === "user"
     ? await ctx.db.select().from(schema.member).where(eq(schema.member.userId, auth.principal.id)) : [];
   const membershipRoles = new Map(memberships.map(member => [member.organizationId, organizationRoleSchema.safeParse(member.role).data]));
@@ -128,9 +141,10 @@ export async function listOrganizationsForPrincipal(ctx: AppContext, auth: AuthC
   const scopedOrganizations = limitedUniverses ? new Set((limitedUniverses.length ? await ctx.db.select({ organizationId: schema.universes.organizationId }).from(schema.universes).where(inArray(schema.universes.lightspeedUniverseId, limitedUniverses)) : []).map(universe => universe.organizationId)) : null;
   return organizations.flatMap(organization => {
     if (!resourceScopeAllowed(auth, organization.id) || (scopedOrganizations && !scopedOrganizations.has(organization.id))) return [];
-    const held = auth.principal.kind === "serviceUser"
-      ? (serviceUser?.enabled && serviceUser.organizationId === organization.id ? serviceUser.role : undefined)
-      : declaredPrincipalRole(organization.membershipPolicy, auth.principal.user, ORGANIZATION_ROLES, membershipRoles.get(organization.id));
+    const held = principal.kind === "deploymentWorkload" ? undefined
+      : principal.kind === "serviceUser"
+        ? (serviceUser?.enabled && serviceUser.organizationId === organization.id ? serviceUser.role : undefined)
+        : declaredPrincipalRole(organization.membershipPolicy, principal.user, ORGANIZATION_ROLES, membershipRoles.get(organization.id));
     const access = organizationAccess(auth, organization, held);
     return access ? [access] : [];
   });

@@ -247,7 +247,7 @@ async fn anthropic_messages_live_uses_vfs_prompt_instructions() {
                     }],
                 },
                 run_config: run_config(),
-                input_limit_tokens: None,
+                model_facts: Default::default(),
             }),
             max_steps: Some(64),
         })

@@ -1,7 +1,7 @@
 import { useEffect, useImperativeHandle, useRef, useState, type DragEvent, type KeyboardEvent, type ReactNode, type Ref } from "react";
 import { AttachIcon, DismissIcon, DropdownCaretIcon, LoadingIcon, LockedIcon, QueueIcon, SteerIcon, StopIcon, SubmitIcon, WarningIcon } from "@/icons";
-import { ATTACHMENT_ACCEPT, ATTACHMENT_SUMMARY, type MessageRunOptions } from "@lightspeed-ai/platform-shared";
-import type { ModelOption } from "@/api";
+import { attachmentAccept, attachmentSummary, type MessageRunOptions } from "@lightspeed-ai/platform-shared";
+import type { ModelApiKindView, ModelInputType, ModelOption } from "@/api";
 import { useDictation } from "@/lib/use-dictation";
 import { isDemoDictation } from "@/lib/audio-capture";
 import { useComposerAttachments, type SentAttachment } from "@/lib/composer-attachments";
@@ -82,13 +82,17 @@ export function SessionComposer({
   draftKey: string;
   dictation?: { universeId: string; disabledReason?: string; settingsHref?: string };
   /// Enables images and documents. `apiKind` is the session's agent API,
-  /// which decides some size limits.
-  attachments?: { universeId: string; apiKind?: string };
+  /// which decides some size limits; `inputTypes` are what the session's
+  /// model reads (absent when unknown), and `modelLabel` names it in
+  /// refusals. The model pill's choice, when there is one, takes precedence.
+  attachments?: { universeId: string; apiKind?: string; inputTypes?: readonly ModelInputType[]; modelLabel?: string };
   externalSettings?: { universeId: string; sessionId: string; idle: boolean; onOpenSettings: () => void };
   /// Enables the model pill for the session's configured route.
   model?: {
     config: unknown;
     models?: readonly ModelOption[];
+    /// Effort vocabularies per API kind, for models whose efforts are unknown.
+    apiKinds?: readonly ModelApiKindView[];
     canSaveDefault: boolean;
     /// Stores a complete session config with the pill's choice folded in.
     onSaveDefault: (config: Record<string, unknown>) => Promise<void>;
@@ -144,11 +148,15 @@ export function SessionComposer({
     });
   };
 
-  const files = useComposerAttachments(attachmentOptions?.universeId, attachmentOptions?.apiKind, draftKey);
-  const canAttach = Boolean(attachmentOptions) && !disabled;
-
   const [storedChoice, setStoredChoice] = useSetting(SETTINGS.composerRunChoice(draftKey));
-  const modelChoice = model ? composerModelChoice(model.config, model.models, storedChoice) : null;
+  const modelChoice = model ? composerModelChoice(model.config, model.models, storedChoice, model.apiKinds) : null;
+  // What the model the next message runs with reads: the pill's choice when
+  // there is one, else the session's model.
+  const reader = modelChoice
+    ? { inputTypes: modelChoice.inputTypes, label: modelChoice.modelLabel }
+    : { inputTypes: attachmentOptions?.inputTypes, label: attachmentOptions?.modelLabel };
+  const files = useComposerAttachments(attachmentOptions?.universeId, attachmentOptions?.apiKind, draftKey, reader.inputTypes, reader.label);
+  const canAttach = Boolean(attachmentOptions) && !disabled;
   const changeChoice = (next: RunChoice) => {
     const normalized = modelChoice ? normalizeRunChoice(next, modelChoice.session) : next;
     setStoredChoice(normalized);
@@ -239,6 +247,11 @@ export function SessionComposer({
     if (files.failed) {
       setPendingSubmit(null);
       setNotice("Remove or retry the attachments that failed to upload.");
+      return;
+    }
+    // The runtime would refuse the message; the notice above says why.
+    if (files.unreadable) {
+      setPendingSubmit(null);
       return;
     }
     if (files.uploading) {
@@ -344,6 +357,7 @@ export function SessionComposer({
     error ? { key: "error", tone: "error" as const, text: error, dismiss: onDismissError } : null,
     notice ? { key: "notice", tone: "warn" as const, text: notice, dismiss: () => setNotice(undefined) } : null,
     files.notice ? { key: "files", tone: "warn" as const, text: files.notice, dismiss: files.dismissNotice } : null,
+    files.unreadable ? { key: "unreadable", tone: "warn" as const, text: files.unreadable, dismiss: undefined } : null,
   ].filter((value) => value !== null);
   const showToolbar = !disabled || (runActive && canStop) || Boolean(externalSettings);
 
@@ -404,14 +418,14 @@ export function SessionComposer({
             <div className="flex min-w-0 items-center gap-1 px-2 pb-2">
               {canAttach && (
                 <>
-                  <input ref={fileInput} type="file" multiple accept={ATTACHMENT_ACCEPT} className="hidden" tabIndex={-1} aria-hidden
+                  <input ref={fileInput} type="file" multiple accept={attachmentAccept(reader.inputTypes)} className="hidden" tabIndex={-1} aria-hidden
                     onChange={(event) => {
                       files.add([...(event.target.files ?? [])]);
                       event.target.value = "";
                       textarea.current?.focus();
                     }} />
                   <Button type="button" variant="ghost" size="icon-sm" aria-label="Attach files"
-                    title={`Attach files. ${ATTACHMENT_SUMMARY}. You can also drop or paste them.`}
+                    title={`Attach files. ${attachmentSummary(reader.inputTypes)}. You can also drop or paste them.`}
                     className="text-muted-foreground hover:text-foreground" onClick={() => fileInput.current?.click()}>
                     <AttachIcon />
                   </Button>
@@ -488,7 +502,7 @@ export function SessionComposer({
           )}
           {dragging && (
             <div className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-[inherit] border-2 border-dashed border-ring bg-background/85 text-sm font-medium text-foreground backdrop-blur-sm">
-              Drop images, PDFs, or text files
+              Drop {dropLabel(reader.inputTypes)}
             </div>
           )}
           <span role="status" aria-live="polite" className="sr-only">
@@ -501,4 +515,13 @@ export function SessionComposer({
       </div>
     </div>
   );
+}
+
+/// What the drop target invites, limited to what the model reads.
+function dropLabel(inputTypes: readonly ModelInputType[] | undefined): string {
+  const media = [
+    ...(!inputTypes || inputTypes.includes("image") ? ["images"] : []),
+    ...(!inputTypes || inputTypes.includes("pdf") ? ["PDFs"] : []),
+  ];
+  return media.length === 2 ? "images, PDFs, or text files" : media.length === 1 ? `${media[0]} or text files` : "text files";
 }

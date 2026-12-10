@@ -81,8 +81,8 @@ accepts only requests without authorization or actor headers.
 
 Every runtime token can call every operation, select any universe, and
 access private sessions. Keep the runtime application listener private to
-trusted components and operators. Public callbacks, bot webhooks, and
-environment connections have separate listeners. See [Public URLs and
+trusted components and operators. Bot webhooks and environment connections
+have separate listeners. See [Public URLs and
 internal routes](../deployment/configuration.md#distinguish-public-urls-from-internal-routes).
 
 ## Configure runtime tokens
@@ -109,7 +109,9 @@ agent tools, workspaces, and execution environments.
 
 For a trusted client calling the runtime directly, send
 `Authorization: Bearer <token>` and use a universe UUID or handle in
-`/api/v1/universes/{universe}/…` for universe operations. An optional
+`/api/v1/universes/{universe}/…` for universe operations. Credentials and
+providers use `/api/v1/vaults/{vault}/…`, with the universe's UUID for its own
+vault or a shared vault's UUID or handle. An optional
 `x-lightspeed-actor` header labels who requested the operation. The token
 supplies all authority. See [Authenticated runtime from the
 CLI](../using-lightspeed/cli.md#configure-an-authenticated-runtime-without-platform).

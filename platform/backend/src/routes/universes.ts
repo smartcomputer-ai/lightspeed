@@ -5,12 +5,14 @@ import { LightspeedApiError } from "@lightspeed-ai/sdk";
 import { UNIVERSE_ROLES, ORGANIZATION_ROLES, organizationRoleSchema, highestRole, universeActions, organizationActions, organizationUniverseAdoptSchema, organizationUniverseCreateSchema, effectiveFeatures, mergeFeatureOverrides, universeHandleFromName, universeHandleSchema, universeUpdateSchema, type OrganizationAction, type OrganizationRole, type PrincipalRef, type UniverseAction, type UniverseRole } from "@lightspeed-ai/platform-shared";
 import { z } from "zod";
 import type { AppContext, ApiVariables } from "../context.js";
-import { deploymentAllows, enforceRestrictions, getAuth, type AuthContext } from "../auth-context.js";
+import { deploymentAllows, enforceRestrictions, getAuth, principalRef, type AuthContext } from "../auth-context.js";
 import { organizationForPrincipal, listOrganizationsForPrincipal, declaredPrincipalRole, declaredUniverseRole, resourceScopeAllowed, type OrganizationAccess } from "../organization-access.js";
 import { auditAsSubject } from "../identity-audit.js";
 import { effectiveUniverseQuota, platformSettings, registrationKeysAdminOnly } from "../platform-settings.js";
 import { deploymentClient, GateRefusal, type UniverseCaller } from "../runtime-client.js";
 import { requireAvailableCachedHandle, UniverseHandleCacheConflict } from "../universe-handles.js";
+import { adoptSharedVaults, applySharedVaults, initialSharedVaults, managedUniverse } from "../vault-attachments.js";
+import { applyNewUniverseTemplates, deleteTemplatesLeftByDeletedUniverses, linkAdoptedUniverse, reapplyRepairedUniverse } from "../templates.js";
 import { parseBody, withApiErrors } from "../http.js";
 import { PEOPLE_LOOKUP_LIMIT, universePeople } from "../universe-people.js";
 
@@ -43,7 +45,7 @@ export function universeView(access: UniverseAccess) {
     canMintRegistrationKeys: access.actions.has("configureResource") && access.caller.mintsRegistrationKeys,
     protected: configuration.protected === true, expiresAtMs: typeof configuration.expiresAtMs === "number" ? configuration.expiresAtMs : null,
     createdBy: universe.createdBy, deletion: configuration.deletion, features: effectiveFeatures(universe.features),
-    icon: universe.icon, iconColor: universe.iconColor, createdAt: universe.createdAt, updatedAt: universe.updatedAt,
+    icon: universe.icon, iconColor: universe.iconColor, defaultProfileId: universe.defaultProfileId, createdAt: universe.createdAt, updatedAt: universe.updatedAt,
     runtimeConfiguration: access.actions.has("administer") ? configuration : { displayName: configuration.displayName, protected: configuration.protected, expiresAtMs: configuration.expiresAtMs },
   };
 }
@@ -67,11 +69,21 @@ export async function universeForPrincipal(ctx: AppContext, auth: AuthContext, r
     || !resourceScopeAllowed(auth, universe.organizationId, universe.lightspeedUniverseId)) return null;
   const organization = await organizationForPrincipal(ctx, auth, universe.organizationId);
   if (!organization) return null;
+  const held = grantsHeld(auth);
   const [[grant], adminOnly] = await Promise.all([
-    ctx.db.select().from(schema.universeGrants).where(and(eq(schema.universeGrants.universeId, universe.id), auth.principal.kind === "user" ? eq(schema.universeGrants.userId, auth.principal.id) : eq(schema.universeGrants.serviceUserId, auth.principal.id))).limit(1),
+    held ? ctx.db.select().from(schema.universeGrants).where(and(eq(schema.universeGrants.universeId, universe.id), held)).limit(1) : [],
     registrationKeysAdminOnly(ctx.db, ctx.env),
   ]);
   return universeAccess(auth, universe, organization, grant?.role, adminOnly);
+}
+
+/** The grants a principal holds, as a condition on `universe_grants`; none
+ * for a deployment workload, which can hold none and reaches a universe only
+ * through organization administration. */
+function grantsHeld(auth: AuthContext) {
+  const principal = principalRef(auth.principal);
+  if (!principal) return null;
+  return principal.kind === "user" ? eq(schema.universeGrants.userId, principal.id) : eq(schema.universeGrants.serviceUserId, principal.id);
 }
 
 /** A principal's universe authority is the union of every role it holds
@@ -100,12 +112,13 @@ export async function universeForRequest(ctx: AppContext, c: ApiContext, referen
  * base role; a Creator's authority to create never does. */
 export async function listUniverseAccesses(ctx: AppContext, auth: AuthContext, allowInactive = false): Promise<UniverseAccess[]> {
   const organizations = await listOrganizationsForPrincipal(ctx, auth);
+  const held = grantsHeld(auth);
   if (!organizations.length) return [];
   const organizationMap = new Map(organizations.map(access => [access.organization.id, access]));
   const allowedIds = auth.credential.restrictions.universeIds;
   if (allowedIds && !allowedIds.length) return [];
   const rows = await ctx.db.select().from(schema.universes).where(and(inArray(schema.universes.organizationId, [...organizationMap.keys()]), ...(allowedIds ? [inArray(schema.universes.lightspeedUniverseId, allowedIds)] : [])));
-  const grants = await ctx.db.select().from(schema.universeGrants).where(auth.principal.kind === "user" ? eq(schema.universeGrants.userId, auth.principal.id) : eq(schema.universeGrants.serviceUserId, auth.principal.id));
+  const grants = held ? await ctx.db.select().from(schema.universeGrants).where(held) : [];
   const grantRoles = new Map(grants.map(grant => [grant.universeId, grant.role]));
   const adminOnly = await registrationKeysAdminOnly(ctx.db, ctx.env);
   return rows.flatMap(universe => {
@@ -161,10 +174,13 @@ export async function createManagedUniverse(ctx: AppContext, auth: AuthContext, 
   const access = await organizationForPrincipal(ctx, auth, organizationId);
   if (!access) throw new GateRefusal(404, "organization not found");
   if (!access.actions.has("createUniverse")) throw new GateRefusal(403, "organization permission required: createUniverse");
-  // An administrator acting from outside the organization cannot be its Owner.
-  if (!access.member && !input.initialOwner) throw new GateRefusal(400, "provisioning requires an explicit initial Owner");
-  const owner = input.initialOwner ?? { kind: auth.principal.kind, id: auth.principal.id };
-  if ((owner.kind !== auth.principal.kind || owner.id !== auth.principal.id) && !access.actions.has("administerUniverses")) throw new GateRefusal(403, "organization permission required to appoint another initial Owner: administerUniverses");
+  // An administrator acting from outside the organization cannot be its
+  // Owner. In a personal organization the Owner is then its person.
+  const self = principalRef(auth.principal);
+  const personal = access.organization.personalUserId;
+  const owner = input.initialOwner ?? (access.member ? self : personal ? { kind: "user" as const, id: personal } : null);
+  if (!owner) throw new GateRefusal(400, "provisioning requires an explicit initial Owner");
+  if ((owner.kind !== self?.kind || owner.id !== self.id) && !access.actions.has("administerUniverses")) throw new GateRefusal(403, "organization permission required to appoint another initial Owner: administerUniverses");
   await requireOrganizationPrincipal(ctx, organizationId, owner);
   const protectedValue = input.protected ?? (access.organization.requireProtected || access.organization.defaultProtected);
   if (access.organization.requireProtected && !protectedValue) throw new GateRefusal(403, "organization policy requires deletion protection");
@@ -202,22 +218,28 @@ export async function createManagedUniverse(ctx: AppContext, auth: AuthContext, 
     await auditAsSubject(tx, auth, { action: "universe.create", targetId: runtimeId, universeId: universe!.id, details: { organizationId } });
     return universe!;
   });
+  let view: Awaited<ReturnType<typeof finishManagedUniverse>>;
   try {
-    return await finishManagedUniverse(ctx, auth, organizationId, row, runtimeId, client);
+    view = await finishManagedUniverse(ctx, auth, organizationId, row, runtimeId, client);
   } catch (error) {
     if (!(error instanceof RuntimeCreationRefused)) throw error;
     // The runtime created nothing, so the reservation would only hold the
     // handle and a quota slot: release it so a retry can choose again.
     await ctx.db.delete(schema.universes).where(and(eq(schema.universes.id, row.id), eq(schema.universes.status, "provisioning")));
     const refusal = error.cause;
-    if (refusal.kind === "conflict" && /handle/i.test(refusal.message)) throw new UniverseHandleCacheConflict(row.handle);
+    if (refusal instanceof LightspeedApiError && refusal.kind === "conflict" && /handle/i.test(refusal.message)) throw new UniverseHandleCacheConflict(row.handle);
     throw refusal;
   }
+  // The templates its rules require arrive with the universe, within a time
+  // limit; creation succeeds whatever they do.
+  await applyNewUniverseTemplates(ctx, row.id);
+  return view;
 }
 
-/** The runtime refused to create the universe; nothing exists there. */
+/** The runtime refused to create the universe, or the Platform refused the
+ * shared vaults of one the runtime does not have; nothing exists there. */
 class RuntimeCreationRefused extends Error {
-  constructor(override readonly cause: LightspeedApiError) { super(cause.message); }
+  constructor(override readonly cause: LightspeedApiError | GateRefusal) { super(cause.message); }
 }
 
 async function finishManagedUniverse(ctx: AppContext, auth: AuthContext, organizationId: string, row: UniverseRow, runtimeId: string, client: ReturnType<typeof deploymentClient>) {
@@ -235,8 +257,21 @@ async function finishManagedUniverse(ctx: AppContext, auth: AuthContext, organiz
       const protection = organization.requireProtected || reservation.runtimeConfiguration.protected === true;
       const expiresAtMs = protection ? null : typeof reservation.runtimeConfiguration.expiresAtMs === "number" ? reservation.runtimeConfiguration.expiresAtMs : null;
       const options = { headers: { "x-lightspeed-actor": auth.actorId }, signal: AbortSignal.timeout(30000) };
-      const created = await client.call("deployment/universes/create", { universeId: runtimeId, handle: reservation.handle, metadata: reservation.runtimeConfiguration.metadata as Record<string, string> | undefined, protected: protection, expiresAtMs }, options)
+      // A new universe starts with the shared vaults its rules give it; a
+      // retry of one the runtime already has gets them written instead.
+      const target = managedUniverse(reservation, organization.personalUserId);
+      const vaults = await initialSharedVaults(ctx, tx, target).catch(async error => {
+        if (!(error instanceof GateRefusal)) throw error;
+        // An earlier attempt may have created the universe at the runtime;
+        // then the reservation stays so a retry after the rules change
+        // finishes it.
+        const exists = await client.call("deployment/universes/read", { universe: runtimeId }, options)
+          .then(() => true, (readError: unknown) => { if (readError instanceof LightspeedApiError && readError.kind === "notFound") return false; throw readError; });
+        throw exists ? error : new RuntimeCreationRefused(error);
+      });
+      const created = await client.call("deployment/universes/create", { universeId: runtimeId, handle: reservation.handle, metadata: reservation.runtimeConfiguration.metadata as Record<string, string> | undefined, protected: protection, expiresAtMs, ...(vaults.length ? { vaults } : {}) }, options)
         .catch(error => { throw error instanceof LightspeedApiError && (error.kind === "conflict" || error.kind === "invalidRequest") ? new RuntimeCreationRefused(error) : error; });
+      if (!created.created) await applySharedVaults(ctx, target, vaults, auth.actorId);
       const configured = await client.call("deployment/universes/configuration/put", { universe: runtimeId, displayName: reservation.name, ...(organization.requireProtected ? { protected: true } : {}) }, options);
       await tx.update(schema.universes).set({ status: "active", handle: created.universe.handle, runtimeConfiguration: { ...configured.universe } }).where(eq(schema.universes.id, row.id));
     }
@@ -258,7 +293,7 @@ export async function adoptManagedUniverse(ctx: AppContext, auth: AuthContext, o
   const [linked] = await ctx.db.select().from(schema.universes).where(eitherUniverseId(runtime.universeId)).limit(1);
   if (linked) throw new GateRefusal(409, "runtime universe already belongs to an organization");
   await requireAvailableCachedHandle(ctx, runtime.handle);
-    const row = await ctx.db.transaction(async tx => {
+  const row = await ctx.db.transaction(async tx => {
     const [locked] = await tx.select().from(schema.organization).where(eq(schema.organization.id, organizationId)).for("update");
     if (!locked) throw new GateRefusal(404, "organization not found");
     const [allocation] = await tx.select({ total: count() }).from(schema.universes).where(eq(schema.universes.organizationId, organizationId));
@@ -268,9 +303,21 @@ export async function adoptManagedUniverse(ctx: AppContext, auth: AuthContext, o
     if (locked.requireProtected && !runtime.protected) await client.call("deployment/universes/configuration/put", { universe: runtime.universeId, protected: true }, { headers: { "x-lightspeed-actor": auth.actorId }, signal: AbortSignal.timeout(30000) });
     const [created] = await tx.insert(schema.universes).values({ organizationId: organizationId, lightspeedUniverseId: runtime.universeId, name: input.name, handle: runtime.handle, createdBy: auth.actorId, runtimeConfiguration: { ...runtime, protected: runtime.protected || locked.requireProtected } }).returning();
     await tx.insert(schema.universeGrants).values({ universeId: created!.id, role: "owner", ...(input.initialOwner.kind === "user" ? { userId: input.initialOwner.id } : { serviceUserId: input.initialOwner.id }) });
+    // From now on the rules decide the universe's shared vaults. An offered
+    // vault it has stays chosen; one no rule gives it is detached, which the
+    // runtime refuses while something in the universe still uses it.
+    const target = managedUniverse(created!, locked.personalUserId);
+    try { await adoptSharedVaults(ctx, tx, target, auth.actorId); }
+    catch (error) {
+      if (!(error instanceof LightspeedApiError && (error.kind === "conflict" || error.kind === "invalidRequest"))) throw error;
+      throw new GateRefusal(409, `Adopting ${runtime.handle} would detach a shared vault it still uses, and no rule offers or requires that vault for it. Offer or require the vault for this universe first. ${error.message}`);
+    }
     await auditAsSubject(tx, auth, { action: "universe.adopt", targetId: runtime.universeId, universeId: created!.id, details: { organizationId } });
     return created!;
   });
+  // The rules link its templates; it has content, so each rule's takeover
+  // decides what an id already taken does. The background loop applies them.
+  await linkAdoptedUniverse(ctx, row.id);
   return universeView((await universeForPrincipal(ctx, auth, { platformId: row.id }))!);
 }
 
@@ -300,7 +347,7 @@ export async function updateUniverseLifecycle(ctx: AppContext, access: UniverseA
 
 export async function deleteManagedUniverse(ctx: AppContext, access: UniverseAccess) {
   enforceRestrictions(access.auth, { operation: "deployment/universes/delete", organizationId: access.organization.id, universeId: access.universe.lightspeedUniverseId, write: true });
-  return ctx.db.transaction(async tx => {
+  const result = await ctx.db.transaction(async tx => {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(731845920114)`);
     const [organization] = await tx.select().from(schema.organization).where(eq(schema.organization.id, access.organization.id)).for("update");
     await tx.select({ id: schema.universes.id }).from(schema.universes).where(eq(schema.universes.id, access.universe.id)).for("update");
@@ -325,6 +372,9 @@ export async function deleteManagedUniverse(ctx: AppContext, access: UniverseAcc
     else await tx.update(schema.universes).set({ status: "deleting", handle: `_deleting-${current.universe.lightspeedUniverseId}`, runtimeConfiguration: { ...current.universe.runtimeConfiguration, deletionHandle: current.handle } }).where(eq(schema.universes.id, current.universe.id));
     return result;
   });
+  // The deleted row took its template links with it.
+  if (result.state === "deleted") await deleteTemplatesLeftByDeletedUniverses(ctx);
+  return result;
 }
 
 export async function renameManagedUniverse(ctx: AppContext, access: UniverseAccess, handle: string) {
@@ -364,7 +414,7 @@ export function universeRoutes(ctx: AppContext) {
   app.post("/:id/engine", c => withApiErrors(c, async () => {
     const auth = getAuth(c); if (!deploymentAllows(auth, "manageUnclaimedUniverses")) throw new GateRefusal(403, "deployment permission required: manageUnclaimedUniverses");
     const access = await universeForRequest(ctx, c, c.req.param("id"), true); if (!access) throw new GateRefusal(404, "universe not found");
-    return ctx.db.transaction(async tx => {
+    const repaired = await ctx.db.transaction(async tx => {
       await tx.select({ id: schema.organization.id }).from(schema.organization).where(eq(schema.organization.id, access.organization.id)).for("update");
       await tx.select({ id: schema.universes.id }).from(schema.universes).where(eq(schema.universes.id, access.universe.id)).for("update");
       const current = await universeForPrincipal({ ...ctx, db: tx as unknown as AppContext["db"] }, auth, { platformId: access.universe.id }, true);
@@ -373,12 +423,19 @@ export function universeRoutes(ctx: AppContext) {
       const configuration = current.universe.runtimeConfiguration;
       const protectedValue = current.organization.requireProtected || configuration.protected === true;
       const options = { headers: { "x-lightspeed-actor": auth.actorId }, signal: AbortSignal.timeout(30000) };
-      const created = await client.call("deployment/universes/create", { universeId: current.universe.lightspeedUniverseId, handle: current.handle, protected: protectedValue, expiresAtMs: protectedValue ? null : typeof configuration.expiresAtMs === "number" ? configuration.expiresAtMs : null, metadata: configuration.metadata as Record<string, string> | undefined }, options);
+      const target = managedUniverse({ ...current.universe, handle: current.handle }, current.organization.personalUserId);
+      const vaults = await initialSharedVaults(ctx, tx, target);
+      const created = await client.call("deployment/universes/create", { universeId: current.universe.lightspeedUniverseId, handle: current.handle, protected: protectedValue, expiresAtMs: protectedValue ? null : typeof configuration.expiresAtMs === "number" ? configuration.expiresAtMs : null, metadata: configuration.metadata as Record<string, string> | undefined, ...(vaults.length ? { vaults } : {}) }, options);
       if (created.created) await client.call("deployment/universes/configuration/put", { universe: current.universe.lightspeedUniverseId, displayName: current.universe.name }, options);
+      else await applySharedVaults(ctx, target, vaults, auth.actorId);
       await tx.update(schema.universes).set({ handle: created.universe.handle, status: "active", runtimeConfiguration: { ...created.universe } }).where(eq(schema.universes.id, current.universe.id));
       await auditAsSubject(tx, auth, { action: "universe.repair", targetId: current.universe.lightspeedUniverseId, universeId: current.universe.id });
-      return c.json({ created: created.created });
+      return { created: created.created };
     });
+    // Its ownership rows stay; applying every link again recreates what the
+    // templates wrote.
+    await reapplyRepairedUniverse(ctx, access.universe.id);
+    return c.json(repaired);
   }));
   app.delete("/engine/:lightspeedUniverseId", c => withApiErrors(c, async () => {
     const auth = getAuth(c); if (!deploymentAllows(auth, "manageUnclaimedUniverses")) throw new GateRefusal(403, "deployment permission required: manageUnclaimedUniverses");

@@ -7,16 +7,38 @@ export interface PlatformApi {}
  */
 export interface PlatformConnectionDetails {
   principal: {
-    kind: "user" | "serviceUser";
+    /**
+     * A person, an organization's service user, or a deployment workload: a pipeline the federation file names, which holds only the deployment actions the file gives it.
+     */
+    kind: "user" | "serviceUser" | "deploymentWorkload";
     id: string;
     name: string;
     /**
      * Whether the principal is a Platform Admin. Credential restrictions still apply to every operation.
      */
     platformAdmin: boolean;
+    /**
+     * The deployment actions the principal holds: all of them for a Platform Admin, those the federation file gives a deployment workload, none otherwise. Credential restrictions still apply. An older Platform leaves this out; clients then fall back to platformAdmin.
+     */
+    deploymentActions?: (
+      | "administerOrganizations"
+      | "createOrganization"
+      | "setUniverseQuota"
+      | "manageUsers"
+      | "readAudit"
+      | "configureDeployment"
+      | "manageVaults"
+      | "manageTemplates"
+      | "managePersonalUniverses"
+      | "manageUnclaimedUniverses"
+      | "purgeSessions"
+    )[];
   };
   credential: {
     kind: "session" | "cliSession" | "personalKey" | "serviceUserKey" | "federated";
+    /**
+     * The credential's id; for a deployment workload, its name.
+     */
     id: string;
   };
   organizations: {
@@ -56,13 +78,19 @@ export interface PlatformSessionReadParams {}
  */
 export interface PlatformSessionReadResult {
   principal: {
-    kind: "user" | "serviceUser";
+    /**
+     * A person, an organization's service user, or a deployment workload: a pipeline the federation file names, which holds only the deployment actions the file gives it.
+     */
+    kind: "user" | "serviceUser" | "deploymentWorkload";
     id: string;
     name: string;
     email: string | null;
   };
   credential: {
     kind: "session" | "cliSession" | "personalKey" | "serviceUserKey" | "federated";
+    /**
+     * The credential's id; for a deployment workload, its name.
+     */
     id: string;
   };
   session: {
@@ -676,76 +704,89 @@ export interface PlatformOrganizationsListParams {}
  * via the `definition` "PlatformOrganizationsListResult".
  */
 export interface PlatformOrganizationsListResult {
-  organizations: {
-    id: string;
-    name: string;
-    /**
-     * The organization's deployment-unique name.
-     */
-    handle: string;
-    personal: boolean;
-    /**
-     * The highest organization role the caller holds, for display.
-     */
-    role: ("member" | "creator" | "admin") | null;
-    /**
-     * Whether the caller holds a role here itself, rather than only through platform administration. Absent means it does.
-     */
-    direct?: boolean;
-    /**
-     * What the caller may do in the organization: the union of every role it holds there.
-     */
-    actions: ("createUniverse" | "administerUniverses" | "manageMembers" | "manageServiceUsers" | "managePolicy")[];
-    /**
-     * How many universes the organization may hold.
-     */
-    universeQuota: number;
-    /**
-     * Whether the organization has its own universe limit, or follows the deployment default for its kind.
-     */
-    universeQuotaSource: "organization" | "deployment";
-    /**
-     * Whether the caller may create a universe here now: it holds createUniverse and the organization is under its universe limit.
-     */
-    canCreateUniverse: boolean;
-    universeCount?: number;
-    /**
-     * The universe role every member person holds on every universe in the organization; null gives members access only through grants.
-     */
-    baseUniverseRole: ("viewer" | "contributor" | "operator" | "owner") | null;
-    defaultProtected: boolean;
-    requireProtected: boolean;
-    membershipPolicy?: {
-      /**
-       * @maxItems 1000
-       */
-      members?: (
-        | {
-            email: string;
-            role: "member" | "creator" | "admin";
-          }
-        | {
+  /**
+   * The organizations the caller holds a role in, or administers. A deployment workload that manages vaults or templates gets every organization as its id, handle and name only.
+   */
+  organizations: (
+    | {
+        id: string;
+        name: string;
+        /**
+         * The organization's deployment-unique name.
+         */
+        handle: string;
+        personal: boolean;
+        /**
+         * The highest organization role the caller holds, for display.
+         */
+        role: ("member" | "creator" | "admin") | null;
+        /**
+         * Whether the caller holds a role here itself, rather than only through platform administration. Absent means it does.
+         */
+        direct?: boolean;
+        /**
+         * What the caller may do in the organization: the union of every role it holds there.
+         */
+        actions: ("createUniverse" | "administerUniverses" | "manageMembers" | "manageServiceUsers" | "managePolicy")[];
+        /**
+         * How many universes the organization may hold.
+         */
+        universeQuota: number;
+        /**
+         * Whether the organization has its own universe limit, or follows the deployment default for its kind.
+         */
+        universeQuotaSource: "organization" | "deployment";
+        /**
+         * Whether the caller may create a universe here now: it holds createUniverse and the organization is under its universe limit.
+         */
+        canCreateUniverse: boolean;
+        universeCount?: number;
+        /**
+         * The universe role every member person holds on every universe in the organization; null gives members access only through grants.
+         */
+        baseUniverseRole: ("viewer" | "contributor" | "operator" | "owner") | null;
+        defaultProtected: boolean;
+        requireProtected: boolean;
+        membershipPolicy?: {
+          /**
+           * @maxItems 1000
+           */
+          members?: (
+            | {
+                email: string;
+                role: "member" | "creator" | "admin";
+              }
+            | {
+                issuer: string;
+                subject: string;
+                role: "member" | "creator" | "admin";
+              }
+          )[];
+          /**
+           * @maxItems 1000
+           */
+          directoryGroupMappings?: {
             issuer: string;
-            subject: string;
+            group: string;
             role: "member" | "creator" | "admin";
-          }
-      )[];
-      /**
-       * @maxItems 1000
-       */
-      directoryGroupMappings?: {
-        issuer: string;
-        group: string;
-        role: "member" | "creator" | "admin";
-      }[];
-    };
-    enrollment?: {
-      issuer: string;
-      subject: string;
-      subjectPattern: string;
-    };
-    createdAt: string;
-  }[];
+          }[];
+        };
+        enrollment?: {
+          issuer: string;
+          subject: string;
+          subjectPattern: string;
+        };
+        createdAt: string;
+      }
+    | {
+        id: string;
+        name: string;
+        /**
+         * The organization's deployment-unique name.
+         */
+        handle: string;
+      }
+  )[];
   canCreate: boolean;
 }
 /**
@@ -1734,5 +1775,3197 @@ export interface PlatformUniversesAccessPolicyPutResult {
       group: string;
       role: "viewer" | "contributor" | "operator" | "owner";
     }[];
+  };
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformVaultsRulesListParams".
+ */
+export interface PlatformVaultsRulesListParams {}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformVaultsRulesListResult".
+ */
+export interface PlatformVaultsRulesListResult {
+  rules: {
+    vaultId: string;
+    scope: "deployment" | "organization" | "personalOrganizations";
+    organizationId: string | null;
+    organizationHandle: string | null;
+    mode: "required" | "offered";
+    position: number;
+  }[];
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformVaultsRulesReadParams".
+ */
+export interface PlatformVaultsRulesReadParams {
+  /**
+   * Shared vault id or handle
+   */
+  vault: string;
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformVaultsRulesReadResult".
+ */
+export interface PlatformVaultsRulesReadResult {
+  vaultId: string;
+  rules: {
+    vaultId: string;
+    scope: "deployment" | "organization" | "personalOrganizations";
+    organizationId: string | null;
+    organizationHandle: string | null;
+    mode: "required" | "offered";
+    position: number;
+  }[];
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformVaultsRulesPutParams".
+ */
+export interface PlatformVaultsRulesPutParams {
+  /**
+   * Shared vault id or handle
+   */
+  vault: string;
+  /**
+   * Every rule of the vault; an empty list removes them all.
+   *
+   * @maxItems 50
+   */
+  rules: {
+    scope: "deployment" | "organization" | "personalOrganizations";
+    /**
+     * Organization id or handle; required for, and only for, the organization scope.
+     */
+    organization?: string;
+    mode: "required" | "offered";
+    /**
+     * Orders required vaults within one scope; lower first. Default 0.
+     */
+    position?: number;
+  }[];
+  /**
+   * Compute the result and the universes it would change without writing anything.
+   */
+  dryRun?: boolean;
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformVaultsRulesPutResult".
+ */
+export interface PlatformVaultsRulesPutResult {
+  vaultId: string;
+  rules: {
+    vaultId: string;
+    scope: "deployment" | "organization" | "personalOrganizations";
+    organizationId: string | null;
+    organizationHandle: string | null;
+    mode: "required" | "offered";
+    position: number;
+  }[];
+  /**
+   * The universes whose shared vaults change.
+   */
+  changes: {
+    /**
+     * Platform universe id
+     */
+    universeId: string;
+    handle: string;
+    organizationId: string;
+    /**
+     * Shared vault ids before, in lookup order
+     */
+    before: string[];
+    /**
+     * Shared vault ids after, in lookup order
+     */
+    after: string[];
+  }[];
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformUniversesVaultsReadParams".
+ */
+export interface PlatformUniversesVaultsReadParams {
+  universe: string;
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformUniversesVaultsReadResult".
+ */
+export interface PlatformUniversesVaultsReadResult {
+  /**
+   * Attached vaults in lookup order, then offered vaults not chosen, by handle.
+   */
+  vaults: {
+    vaultId: string;
+    handle: string;
+    displayName: string | null;
+    mode: "required" | "offered";
+    scope: "deployment" | "organization" | "personalOrganizations";
+    /**
+     * For an offered vault: whether the universe chose it. Always false for a required vault.
+     */
+    chosen: boolean;
+    /**
+     * Whether the vault is in the universe's list.
+     */
+    attached: boolean;
+    /**
+     * 1-based place in the universe's shared vaults, or null when not attached.
+     */
+    position: number | null;
+    /**
+     * The templates installed in the universe that list the vault, in link order. A vault attached only because of them is attached but not chosen.
+     */
+    templates: {
+      templateId: string;
+      handle: string;
+      displayName: string | null;
+    }[];
+  }[];
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformUniversesVaultsPutParams".
+ */
+export interface PlatformUniversesVaultsPutParams {
+  universe: string;
+  /**
+   * The chosen offered vaults, by id or handle, in lookup order.
+   *
+   * @maxItems 7
+   */
+  vaults:
+    | []
+    | [string]
+    | [string, string]
+    | [string, string, string]
+    | [string, string, string, string]
+    | [string, string, string, string, string]
+    | [string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string];
+  /**
+   * Compute the result and the universes it would change without writing anything.
+   */
+  dryRun?: boolean;
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformUniversesVaultsPutResult".
+ */
+export interface PlatformUniversesVaultsPutResult {
+  vaults: {
+    vaultId: string;
+    handle: string;
+    displayName: string | null;
+    mode: "required" | "offered";
+    scope: "deployment" | "organization" | "personalOrganizations";
+    /**
+     * For an offered vault: whether the universe chose it. Always false for a required vault.
+     */
+    chosen: boolean;
+    /**
+     * Whether the vault is in the universe's list.
+     */
+    attached: boolean;
+    /**
+     * 1-based place in the universe's shared vaults, or null when not attached.
+     */
+    position: number | null;
+    /**
+     * The templates installed in the universe that list the vault, in link order. A vault attached only because of them is attached but not chosen.
+     */
+    templates: {
+      templateId: string;
+      handle: string;
+      displayName: string | null;
+    }[];
+  }[];
+  /**
+   * The universes whose shared vaults change.
+   */
+  changes: {
+    /**
+     * Platform universe id
+     */
+    universeId: string;
+    handle: string;
+    organizationId: string;
+    /**
+     * Shared vault ids before, in lookup order
+     */
+    before: string[];
+    /**
+     * Shared vault ids after, in lookup order
+     */
+    after: string[];
+  }[];
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformTemplatesListParams".
+ */
+export interface PlatformTemplatesListParams {
+  /**
+   * Only templates with this tag.
+   */
+  tag?: string;
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformTemplatesListResult".
+ */
+export interface PlatformTemplatesListResult {
+  templates: {
+    id: string;
+    handle: string;
+    displayName: string | null;
+    description: string | null;
+    tags: string[];
+    metadata: {
+      [k: string]: string;
+    };
+    contentHash: string;
+    /**
+     * Entries across all sections: each model default slot and each workspace counts as one; vaults do not.
+     */
+    entryCount: number;
+    rules: {
+      scope: "deployment" | "organization" | "personalOrganizations";
+      organizationId: string | null;
+      organizationHandle: string | null;
+      mode: "required" | "offered";
+      takeOver: boolean;
+      starter: boolean;
+    }[];
+    linkCount: number;
+    pendingCount: number;
+    incompleteCount: number;
+    /**
+     * Who last changed the template: a person's or service user's name, or the name of the process that did.
+     */
+    updatedBy: string | null;
+    updatedAt: string;
+  }[];
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformTemplatesReadParams".
+ */
+export interface PlatformTemplatesReadParams {
+  /**
+   * Template id or handle
+   */
+  template: string;
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformTemplatesReadResult".
+ */
+export interface PlatformTemplatesReadResult {
+  /**
+   * The template. A Platform Admin sees every rule; anyone else sees only the rules that reach a universe they can see, and no `updatedBy`.
+   */
+  template: {
+    id: string;
+    handle: string;
+    displayName: string | null;
+    description: string | null;
+    tags: string[];
+    metadata: {
+      [k: string]: string;
+    };
+    contentHash: string;
+    /**
+     * Entries across all sections: each model default slot and each workspace counts as one; vaults do not.
+     */
+    entryCount: number;
+    rules: {
+      scope: "deployment" | "organization" | "personalOrganizations";
+      organizationId: string | null;
+      organizationHandle: string | null;
+      mode: "required" | "offered";
+      takeOver: boolean;
+      starter: boolean;
+    }[];
+    linkCount: number;
+    pendingCount: number;
+    incompleteCount: number;
+    /**
+     * Who last changed the template: a person's or service user's name, or the name of the process that did.
+     */
+    updatedBy: string | null;
+    updatedAt: string;
+    content: {
+      displayName?: string;
+      description?: string;
+      /**
+       * Free labels for grouping and filtering; the Platform gives them no meaning.
+       *
+       * @maxItems 16
+       */
+      tags?:
+        | []
+        | [string]
+        | [string, string]
+        | [string, string, string]
+        | [string, string, string, string]
+        | [string, string, string, string, string]
+        | [string, string, string, string, string, string]
+        | [string, string, string, string, string, string, string]
+        | [string, string, string, string, string, string, string, string]
+        | [string, string, string, string, string, string, string, string, string]
+        | [string, string, string, string, string, string, string, string, string, string]
+        | [string, string, string, string, string, string, string, string, string, string, string]
+        | [string, string, string, string, string, string, string, string, string, string, string, string]
+        | [string, string, string, string, string, string, string, string, string, string, string, string, string]
+        | [
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string
+          ]
+        | [
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string
+          ]
+        | [
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string
+          ];
+      /**
+       * Facts about the template that something displays or reads, with the rules of a universe's metadata.
+       */
+      metadata?: {
+        [k: string]: string;
+      };
+      /**
+       * Token credentials, as a universe document's `credentials` entries, never with a secret.
+       */
+      credentials?: {
+        [k: string]: unknown;
+      }[];
+      /**
+       * The universe's model defaults, by slot.
+       */
+      modelDefaults?: {
+        agentRun?: {
+          providerId: string;
+          apiKind: string;
+          model: string;
+        };
+        speechToText?: {
+          providerId: string;
+          apiKind: string;
+          model: string;
+        };
+      };
+      /**
+       * MCP servers, as a universe document's `mcpServers` entries.
+       */
+      mcpServers?: {
+        [k: string]: unknown;
+      }[];
+      /**
+       * Profiles, as a universe document's `profiles` entries, with includes already inlined.
+       */
+      profiles?: {
+        [k: string]: unknown;
+      }[];
+      /**
+       * Workspaces, owned whole, with their files inline or as a snapshot.
+       */
+      workspaces?: {
+        workspaceId: string;
+        /**
+         * The workspace's name, set at every apply.
+         */
+        displayName?: string;
+        /**
+         * `managed`: `files` are the whole workspace, which is read-only, attached with `read` only, and deleted when the declaration goes. `open`: `files` seed a missing workspace once; later applies never touch its files, and it is released when the declaration goes. Default `open`.
+         */
+        contents?: "managed" | "open";
+        /**
+         * Files relative to the workspace root, each a file or a directory, given inline. No two overlap. With `managed` they are the whole workspace, and none means an empty one; with `open` they are the seed files.
+         *
+         * @maxItems 1000
+         */
+        files?: (
+          | {
+              path: string;
+              /**
+               * The file's content, as UTF-8 text without a NUL character.
+               */
+              content: string;
+              /**
+               * Whether the file is executable. Default false.
+               */
+              executable?: boolean;
+            }
+          | {
+              path: string;
+              /**
+               * The file's content, base64 encoded.
+               */
+              contentBase64: string;
+              /**
+               * Whether the file is executable. Default false.
+               */
+              executable?: boolean;
+            }
+          | {
+              path: string;
+              /**
+               * Every file in the directory, with paths relative to it. The folders their paths imply are created.
+               *
+               * @maxItems 1000
+               */
+              directory: (
+                | {
+                    path: string;
+                    /**
+                     * The file's content, as UTF-8 text without a NUL character.
+                     */
+                    content: string;
+                    /**
+                     * Whether the file is executable. Default false.
+                     */
+                    executable?: boolean;
+                  }
+                | {
+                    path: string;
+                    /**
+                     * The file's content, base64 encoded.
+                     */
+                    contentBase64: string;
+                    /**
+                     * Whether the file is executable. Default false.
+                     */
+                    executable?: boolean;
+                  }
+              )[];
+            }
+        )[];
+        /**
+         * The workspace's files as one committed VFS snapshot, in place of `files`: for a template, a snapshot in the template store; for a universe document, one in the universe itself. Uploaded before the put; a dry run accepts one not uploaded yet.
+         */
+        snapshotRef?: string;
+      }[];
+      /**
+       * Shared vaults, by handle or id, that the template attaches while it is installed, where a rule of the vault offers or requires it for the universe. A starter copy makes them the universe's own choices.
+       *
+       * @maxItems 7
+       */
+      vaults?:
+        | []
+        | [string]
+        | [string, string]
+        | [string, string, string]
+        | [string, string, string, string]
+        | [string, string, string, string, string]
+        | [string, string, string, string, string, string]
+        | [string, string, string, string, string, string, string];
+    };
+  };
+  /**
+   * Every link of the template; given to Platform Admins only, empty otherwise.
+   */
+  links: {
+    /**
+     * Platform universe id
+     */
+    universeId: string;
+    universeHandle: string;
+    organizationId: string;
+    templateId: string;
+    templateHandle: string;
+    /**
+     * Required by a rule, or chosen by the universe from an offered template.
+     */
+    mode: "required" | "offered";
+    takeOver: boolean;
+    /**
+     * Whether the winning rule hands the template out as a copy rather than installing it.
+     */
+    starter: boolean;
+    status: "pending" | "applied" | "incomplete" | "copied" | "removing";
+    /**
+     * Whether the last apply wrote the template's current content. A copy keeps the content it was made from.
+     */
+    upToDate: boolean;
+    appliedAt: string | null;
+    nextAttemptAt: string | null;
+    attempts: number;
+    report: {
+      /**
+       * The content hash this apply wrote.
+       */
+      hash: string;
+      startedAt: string;
+      finishedAt: string;
+      entries: {
+        kind: "credential" | "modelDefault" | "mcpServer" | "profile" | "workspace" | "vault";
+        resourceId: string;
+        /**
+         * `removed`: a resource the template no longer declares, or that an uninstall ends, was removed. `released`: an open workspace the template no longer declares, or that an uninstall ends, stays as an ordinary workspace and is no longer owned. `present`: a starter copy found the id taken and left it alone, which is not a failure.
+         */
+        outcome:
+          "created" | "updated" | "unchanged" | "takenOver" | "skipped" | "failed" | "removed" | "released" | "present";
+        /**
+         * For a skipped entry: the handle of the template that owns the id, or null when a resource no template owns holds it.
+         */
+        heldByTemplate?: string | null;
+        /**
+         * Why an entry was skipped or failed, or that a resource changed outside the Platform was replaced.
+         */
+        message?: string;
+      }[];
+      /**
+       * A failure that stopped the apply before its entries, such as the runtime being unreachable.
+       */
+      error?: string;
+    } | null;
+  }[];
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformTemplatesPutParams".
+ */
+export interface PlatformTemplatesPutParams {
+  /**
+   * Template id or handle
+   */
+  template: string;
+  /**
+   * The complete document; replaces the stored one. Required to create a template.
+   */
+  content?: {
+    displayName?: string;
+    description?: string;
+    /**
+     * Free labels for grouping and filtering; the Platform gives them no meaning.
+     *
+     * @maxItems 16
+     */
+    tags?:
+      | []
+      | [string]
+      | [string, string]
+      | [string, string, string]
+      | [string, string, string, string]
+      | [string, string, string, string, string]
+      | [string, string, string, string, string, string]
+      | [string, string, string, string, string, string, string]
+      | [string, string, string, string, string, string, string, string]
+      | [string, string, string, string, string, string, string, string, string]
+      | [string, string, string, string, string, string, string, string, string, string]
+      | [string, string, string, string, string, string, string, string, string, string, string]
+      | [string, string, string, string, string, string, string, string, string, string, string, string]
+      | [string, string, string, string, string, string, string, string, string, string, string, string, string]
+      | [string, string, string, string, string, string, string, string, string, string, string, string, string, string]
+      | [
+          string,
+          string,
+          string,
+          string,
+          string,
+          string,
+          string,
+          string,
+          string,
+          string,
+          string,
+          string,
+          string,
+          string,
+          string
+        ]
+      | [
+          string,
+          string,
+          string,
+          string,
+          string,
+          string,
+          string,
+          string,
+          string,
+          string,
+          string,
+          string,
+          string,
+          string,
+          string,
+          string
+        ];
+    /**
+     * Facts about the template that something displays or reads, with the rules of a universe's metadata.
+     */
+    metadata?: {
+      [k: string]: string;
+    };
+    /**
+     * Token credentials, as a universe document's `credentials` entries, never with a secret.
+     */
+    credentials?: {
+      [k: string]: unknown;
+    }[];
+    /**
+     * The universe's model defaults, by slot.
+     */
+    modelDefaults?: {
+      agentRun?: {
+        providerId: string;
+        apiKind: string;
+        model: string;
+      };
+      speechToText?: {
+        providerId: string;
+        apiKind: string;
+        model: string;
+      };
+    };
+    /**
+     * MCP servers, as a universe document's `mcpServers` entries.
+     */
+    mcpServers?: {
+      [k: string]: unknown;
+    }[];
+    /**
+     * Profiles, as a universe document's `profiles` entries, with includes already inlined.
+     */
+    profiles?: {
+      [k: string]: unknown;
+    }[];
+    /**
+     * Workspaces, owned whole, with their files inline or as a snapshot.
+     */
+    workspaces?: {
+      workspaceId: string;
+      /**
+       * The workspace's name, set at every apply.
+       */
+      displayName?: string;
+      /**
+       * `managed`: `files` are the whole workspace, which is read-only, attached with `read` only, and deleted when the declaration goes. `open`: `files` seed a missing workspace once; later applies never touch its files, and it is released when the declaration goes. Default `open`.
+       */
+      contents?: "managed" | "open";
+      /**
+       * Files relative to the workspace root, each a file or a directory, given inline. No two overlap. With `managed` they are the whole workspace, and none means an empty one; with `open` they are the seed files.
+       *
+       * @maxItems 1000
+       */
+      files?: (
+        | {
+            path: string;
+            /**
+             * The file's content, as UTF-8 text without a NUL character.
+             */
+            content: string;
+            /**
+             * Whether the file is executable. Default false.
+             */
+            executable?: boolean;
+          }
+        | {
+            path: string;
+            /**
+             * The file's content, base64 encoded.
+             */
+            contentBase64: string;
+            /**
+             * Whether the file is executable. Default false.
+             */
+            executable?: boolean;
+          }
+        | {
+            path: string;
+            /**
+             * Every file in the directory, with paths relative to it. The folders their paths imply are created.
+             *
+             * @maxItems 1000
+             */
+            directory: (
+              | {
+                  path: string;
+                  /**
+                   * The file's content, as UTF-8 text without a NUL character.
+                   */
+                  content: string;
+                  /**
+                   * Whether the file is executable. Default false.
+                   */
+                  executable?: boolean;
+                }
+              | {
+                  path: string;
+                  /**
+                   * The file's content, base64 encoded.
+                   */
+                  contentBase64: string;
+                  /**
+                   * Whether the file is executable. Default false.
+                   */
+                  executable?: boolean;
+                }
+            )[];
+          }
+      )[];
+      /**
+       * The workspace's files as one committed VFS snapshot, in place of `files`: for a template, a snapshot in the template store; for a universe document, one in the universe itself. Uploaded before the put; a dry run accepts one not uploaded yet.
+       */
+      snapshotRef?: string;
+    }[];
+    /**
+     * Shared vaults, by handle or id, that the template attaches while it is installed, where a rule of the vault offers or requires it for the universe. A starter copy makes them the universe's own choices.
+     *
+     * @maxItems 7
+     */
+    vaults?:
+      | []
+      | [string]
+      | [string, string]
+      | [string, string, string]
+      | [string, string, string, string]
+      | [string, string, string, string, string]
+      | [string, string, string, string, string, string]
+      | [string, string, string, string, string, string, string];
+  };
+  /**
+   * Every rule of the template; an empty list removes them all. Left out, the rules are kept. A rule switched to starter unlinks the installs it reaches; one switched from starter installs over the earlier copies.
+   *
+   * @maxItems 50
+   */
+  rules?: {
+    scope: "deployment" | "organization" | "personalOrganizations";
+    /**
+     * Organization id or handle; required for, and only for, the organization scope.
+     */
+    organization?: string;
+    mode: "required" | "offered";
+    /**
+     * Replace a resource that already holds one of the template's ids and that no template owns. Only with mode required, and never with starter. Default false.
+     */
+    takeOver?: boolean;
+    /**
+     * Hand the template out as a copy instead of installing it: the ids that are free are created once, nothing is managed afterwards, and later template changes do not arrive. A required rule copies once per universe; an offered one when the Owner adds it. Default false.
+     */
+    starter?: boolean;
+  }[];
+  /**
+   * Unlink the links this change ends instead of uninstalling them: their resources stay as local, editable copies and the vaults the template attached become the universes' own choices. Default false: what the template manages is removed.
+   */
+  unlink?: boolean;
+  /**
+   * Compute the result and the universes it would change without writing anything.
+   */
+  dryRun?: boolean;
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformTemplatesPutResult".
+ */
+export interface PlatformTemplatesPutResult {
+  /**
+   * The template as stored; for a dry run that creates, null.
+   */
+  template: {
+    id: string;
+    handle: string;
+    displayName: string | null;
+    description: string | null;
+    tags: string[];
+    metadata: {
+      [k: string]: string;
+    };
+    contentHash: string;
+    /**
+     * Entries across all sections: each model default slot and each workspace counts as one; vaults do not.
+     */
+    entryCount: number;
+    rules: {
+      scope: "deployment" | "organization" | "personalOrganizations";
+      organizationId: string | null;
+      organizationHandle: string | null;
+      mode: "required" | "offered";
+      takeOver: boolean;
+      starter: boolean;
+    }[];
+    linkCount: number;
+    pendingCount: number;
+    incompleteCount: number;
+    /**
+     * Who last changed the template: a person's or service user's name, or the name of the process that did.
+     */
+    updatedBy: string | null;
+    updatedAt: string;
+    content: {
+      displayName?: string;
+      description?: string;
+      /**
+       * Free labels for grouping and filtering; the Platform gives them no meaning.
+       *
+       * @maxItems 16
+       */
+      tags?:
+        | []
+        | [string]
+        | [string, string]
+        | [string, string, string]
+        | [string, string, string, string]
+        | [string, string, string, string, string]
+        | [string, string, string, string, string, string]
+        | [string, string, string, string, string, string, string]
+        | [string, string, string, string, string, string, string, string]
+        | [string, string, string, string, string, string, string, string, string]
+        | [string, string, string, string, string, string, string, string, string, string]
+        | [string, string, string, string, string, string, string, string, string, string, string]
+        | [string, string, string, string, string, string, string, string, string, string, string, string]
+        | [string, string, string, string, string, string, string, string, string, string, string, string, string]
+        | [
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string
+          ]
+        | [
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string
+          ]
+        | [
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string,
+            string
+          ];
+      /**
+       * Facts about the template that something displays or reads, with the rules of a universe's metadata.
+       */
+      metadata?: {
+        [k: string]: string;
+      };
+      /**
+       * Token credentials, as a universe document's `credentials` entries, never with a secret.
+       */
+      credentials?: {
+        [k: string]: unknown;
+      }[];
+      /**
+       * The universe's model defaults, by slot.
+       */
+      modelDefaults?: {
+        agentRun?: {
+          providerId: string;
+          apiKind: string;
+          model: string;
+        };
+        speechToText?: {
+          providerId: string;
+          apiKind: string;
+          model: string;
+        };
+      };
+      /**
+       * MCP servers, as a universe document's `mcpServers` entries.
+       */
+      mcpServers?: {
+        [k: string]: unknown;
+      }[];
+      /**
+       * Profiles, as a universe document's `profiles` entries, with includes already inlined.
+       */
+      profiles?: {
+        [k: string]: unknown;
+      }[];
+      /**
+       * Workspaces, owned whole, with their files inline or as a snapshot.
+       */
+      workspaces?: {
+        workspaceId: string;
+        /**
+         * The workspace's name, set at every apply.
+         */
+        displayName?: string;
+        /**
+         * `managed`: `files` are the whole workspace, which is read-only, attached with `read` only, and deleted when the declaration goes. `open`: `files` seed a missing workspace once; later applies never touch its files, and it is released when the declaration goes. Default `open`.
+         */
+        contents?: "managed" | "open";
+        /**
+         * Files relative to the workspace root, each a file or a directory, given inline. No two overlap. With `managed` they are the whole workspace, and none means an empty one; with `open` they are the seed files.
+         *
+         * @maxItems 1000
+         */
+        files?: (
+          | {
+              path: string;
+              /**
+               * The file's content, as UTF-8 text without a NUL character.
+               */
+              content: string;
+              /**
+               * Whether the file is executable. Default false.
+               */
+              executable?: boolean;
+            }
+          | {
+              path: string;
+              /**
+               * The file's content, base64 encoded.
+               */
+              contentBase64: string;
+              /**
+               * Whether the file is executable. Default false.
+               */
+              executable?: boolean;
+            }
+          | {
+              path: string;
+              /**
+               * Every file in the directory, with paths relative to it. The folders their paths imply are created.
+               *
+               * @maxItems 1000
+               */
+              directory: (
+                | {
+                    path: string;
+                    /**
+                     * The file's content, as UTF-8 text without a NUL character.
+                     */
+                    content: string;
+                    /**
+                     * Whether the file is executable. Default false.
+                     */
+                    executable?: boolean;
+                  }
+                | {
+                    path: string;
+                    /**
+                     * The file's content, base64 encoded.
+                     */
+                    contentBase64: string;
+                    /**
+                     * Whether the file is executable. Default false.
+                     */
+                    executable?: boolean;
+                  }
+              )[];
+            }
+        )[];
+        /**
+         * The workspace's files as one committed VFS snapshot, in place of `files`: for a template, a snapshot in the template store; for a universe document, one in the universe itself. Uploaded before the put; a dry run accepts one not uploaded yet.
+         */
+        snapshotRef?: string;
+      }[];
+      /**
+       * Shared vaults, by handle or id, that the template attaches while it is installed, where a rule of the vault offers or requires it for the universe. A starter copy makes them the universe's own choices.
+       *
+       * @maxItems 7
+       */
+      vaults?:
+        | []
+        | [string]
+        | [string, string]
+        | [string, string, string]
+        | [string, string, string, string]
+        | [string, string, string, string, string]
+        | [string, string, string, string, string, string]
+        | [string, string, string, string, string, string, string];
+    };
+  } | null;
+  created: boolean;
+  /**
+   * The universes the change reaches: links added, kept, copied, uninstalled or unlinked, and for a dry run what each entry would do, removals included, and what depends on them.
+   */
+  changes: {
+    /**
+     * Platform universe id
+     */
+    universeId: string;
+    handle: string;
+    organizationId: string;
+    /**
+     * Null when the template does not exist yet.
+     */
+    templateId: string | null;
+    templateHandle: string;
+    /**
+     * `added` and `kept`: the template is installed. `copied`: a starter copy is made or kept. `removed`: the template is uninstalled and what it manages is removed. `unlinked`: the link ends and its resources stay as local copies.
+     */
+    link: "added" | "removed" | "kept" | "copied" | "unlinked";
+    entries: {
+      kind: "credential" | "modelDefault" | "mcpServer" | "profile" | "workspace" | "vault";
+      resourceId: string;
+      /**
+       * `remove`: a managed resource is removed. `release`: an open workspace stays as an ordinary workspace and is no longer owned. `present`: a starter copy leaves a taken id alone. `attach`: a shared vault the template lists is attached; one the universe does not get (no rule gives it, no vault has the handle, or the limit is reached) is `skip`, with `message` saying which.
+       */
+      action: "create" | "update" | "unchanged" | "takeOver" | "skip" | "remove" | "release" | "present" | "attach";
+      heldByTemplate?: string | null;
+      /**
+       * For a skipped vault: why the universe does not get it.
+       */
+      message?: string;
+    }[];
+    /**
+     * Local resources that use something this change removes and stop working with it: MCP servers that use a removed credential, and profiles that attach a removed server or workspace or name a removed profile as a subagent. The removal goes ahead.
+     */
+    dependents: {
+      kind: "credential" | "modelDefault" | "mcpServer" | "profile" | "workspace";
+      resourceId: string;
+      dependsOn: {
+        kind: "credential" | "modelDefault" | "mcpServer" | "profile" | "workspace";
+        resourceId: string;
+      };
+    }[];
+    /**
+     * Shared vaults an entry refers to that the universe will not have after the change: neither the template's vaults nor the universe's provide them.
+     */
+    missingVaults: string[];
+    /**
+     * Why the universe's current state could not be read for the plan.
+     */
+    error?: string;
+  }[];
+  /**
+   * Whether `changes` was cut short; `universeCount` gives the full number.
+   */
+  truncated: boolean;
+  universeCount: number;
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformTemplatesDeleteParams".
+ */
+export interface PlatformTemplatesDeleteParams {
+  /**
+   * Template id or handle
+   */
+  template: string;
+  /**
+   * Unlink the links this change ends instead of uninstalling them: their resources stay as local, editable copies and the vaults the template attached become the universes' own choices. Default false: what the template manages is removed.
+   */
+  unlink?: boolean;
+  /**
+   * Compute the result and the universes it would change without writing anything.
+   */
+  dryRun?: boolean;
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformTemplatesDeleteResult".
+ */
+export interface PlatformTemplatesDeleteResult {
+  /**
+   * The links that end. Each install is uninstalled: what the template manages is removed in the background, and the template's handle is free at once. With `unlink`, the resources stay as local copies instead. Starter copies are local already and stay.
+   */
+  changes: {
+    /**
+     * Platform universe id
+     */
+    universeId: string;
+    handle: string;
+    organizationId: string;
+    /**
+     * Null when the template does not exist yet.
+     */
+    templateId: string | null;
+    templateHandle: string;
+    /**
+     * `added` and `kept`: the template is installed. `copied`: a starter copy is made or kept. `removed`: the template is uninstalled and what it manages is removed. `unlinked`: the link ends and its resources stay as local copies.
+     */
+    link: "added" | "removed" | "kept" | "copied" | "unlinked";
+    entries: {
+      kind: "credential" | "modelDefault" | "mcpServer" | "profile" | "workspace" | "vault";
+      resourceId: string;
+      /**
+       * `remove`: a managed resource is removed. `release`: an open workspace stays as an ordinary workspace and is no longer owned. `present`: a starter copy leaves a taken id alone. `attach`: a shared vault the template lists is attached; one the universe does not get (no rule gives it, no vault has the handle, or the limit is reached) is `skip`, with `message` saying which.
+       */
+      action: "create" | "update" | "unchanged" | "takeOver" | "skip" | "remove" | "release" | "present" | "attach";
+      heldByTemplate?: string | null;
+      /**
+       * For a skipped vault: why the universe does not get it.
+       */
+      message?: string;
+    }[];
+    /**
+     * Local resources that use something this change removes and stop working with it: MCP servers that use a removed credential, and profiles that attach a removed server or workspace or name a removed profile as a subagent. The removal goes ahead.
+     */
+    dependents: {
+      kind: "credential" | "modelDefault" | "mcpServer" | "profile" | "workspace";
+      resourceId: string;
+      dependsOn: {
+        kind: "credential" | "modelDefault" | "mcpServer" | "profile" | "workspace";
+        resourceId: string;
+      };
+    }[];
+    /**
+     * Shared vaults an entry refers to that the universe will not have after the change: neither the template's vaults nor the universe's provide them.
+     */
+    missingVaults: string[];
+    /**
+     * Why the universe's current state could not be read for the plan.
+     */
+    error?: string;
+  }[];
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformTemplatesApplyParams".
+ */
+export interface PlatformTemplatesApplyParams {
+  /**
+   * Template id or handle
+   */
+  template: string;
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformTemplatesApplyResult".
+ */
+export interface PlatformTemplatesApplyResult {
+  /**
+   * Installs set to be applied again. Starter copies are not copied again.
+   */
+  links: number;
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformUniversesTemplatesReadParams".
+ */
+export interface PlatformUniversesTemplatesReadParams {
+  universe: string;
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformUniversesTemplatesReadResult".
+ */
+export interface PlatformUniversesTemplatesReadResult {
+  /**
+   * Required templates, then offered ones, by handle.
+   */
+  templates: {
+    templateId: string;
+    handle: string;
+    displayName: string | null;
+    description: string | null;
+    tags: string[];
+    metadata: {
+      [k: string]: string;
+    };
+    mode: "required" | "offered";
+    scope: "deployment" | "organization" | "personalOrganizations";
+    /**
+     * Required templates are always linked; an offered one when the universe chose it.
+     */
+    linked: boolean;
+    takeOver: boolean;
+    /**
+     * How the template comes into this universe, from the winning rule: as a copy (starter) or installed and managed.
+     */
+    starter: boolean;
+    /**
+     * What the template declares, in apply order: each credential, model default slot, MCP server, workspace and profile, then each shared vault it lists, by handle or id.
+     */
+    entries: {
+      kind: "credential" | "modelDefault" | "mcpServer" | "profile" | "workspace" | "vault";
+      resourceId: string;
+    }[];
+    link: {
+      /**
+       * Platform universe id
+       */
+      universeId: string;
+      universeHandle: string;
+      organizationId: string;
+      templateId: string;
+      templateHandle: string;
+      /**
+       * Required by a rule, or chosen by the universe from an offered template.
+       */
+      mode: "required" | "offered";
+      takeOver: boolean;
+      /**
+       * Whether the winning rule hands the template out as a copy rather than installing it.
+       */
+      starter: boolean;
+      status: "pending" | "applied" | "incomplete" | "copied" | "removing";
+      /**
+       * Whether the last apply wrote the template's current content. A copy keeps the content it was made from.
+       */
+      upToDate: boolean;
+      appliedAt: string | null;
+      nextAttemptAt: string | null;
+      attempts: number;
+      report: {
+        /**
+         * The content hash this apply wrote.
+         */
+        hash: string;
+        startedAt: string;
+        finishedAt: string;
+        entries: {
+          kind: "credential" | "modelDefault" | "mcpServer" | "profile" | "workspace" | "vault";
+          resourceId: string;
+          /**
+           * `removed`: a resource the template no longer declares, or that an uninstall ends, was removed. `released`: an open workspace the template no longer declares, or that an uninstall ends, stays as an ordinary workspace and is no longer owned. `present`: a starter copy found the id taken and left it alone, which is not a failure.
+           */
+          outcome:
+            | "created"
+            | "updated"
+            | "unchanged"
+            | "takenOver"
+            | "skipped"
+            | "failed"
+            | "removed"
+            | "released"
+            | "present";
+          /**
+           * For a skipped entry: the handle of the template that owns the id, or null when a resource no template owns holds it.
+           */
+          heldByTemplate?: string | null;
+          /**
+           * Why an entry was skipped or failed, or that a resource changed outside the Platform was replaced.
+           */
+          message?: string;
+        }[];
+        /**
+         * A failure that stopped the apply before its entries, such as the runtime being unreachable.
+         */
+        error?: string;
+      } | null;
+    } | null;
+  }[];
+  /**
+   * The resources in the universe that an installed template manages; they cannot be changed in the universe.
+   */
+  resources: {
+    kind: "credential" | "modelDefault" | "mcpServer" | "profile" | "workspace";
+    resourceId: string;
+    /**
+     * For a workspace: whether its contents are managed or open.
+     */
+    contents?: "managed" | "open";
+    /**
+     * `template`: an installed template manages the resource. `document`: the universe document does; the template fields then name its internal install, which is shown as "the universe document".
+     */
+    owner: "template" | "document";
+    templateId: string;
+    templateHandle: string;
+    templateDisplayName: string | null;
+  }[];
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformUniversesTemplatesPutParams".
+ */
+export interface PlatformUniversesTemplatesPutParams {
+  universe: string;
+  /**
+   * Every offered template the universe installs or adds as a copy. Required templates are linked anyway and are not listed. An offered template left out is uninstalled: what it manages is removed.
+   *
+   * @maxItems 16
+   */
+  templates:
+    | []
+    | [
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        }
+      ]
+    | [
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        }
+      ]
+    | [
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        }
+      ]
+    | [
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        }
+      ]
+    | [
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        }
+      ]
+    | [
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        }
+      ]
+    | [
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        }
+      ]
+    | [
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        }
+      ]
+    | [
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        }
+      ]
+    | [
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        }
+      ]
+    | [
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        }
+      ]
+    | [
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        }
+      ]
+    | [
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        }
+      ]
+    | [
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        }
+      ]
+    | [
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        }
+      ]
+    | [
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        },
+        {
+          /**
+           * Template id or handle
+           */
+          template: string;
+          takeOver?: boolean;
+        }
+      ];
+  /**
+   * Templates the universe chose that `templates` leaves out and that are unlinked instead of uninstalled: their resources stay as local, editable copies. Each must be chosen now and not listed in `templates`.
+   *
+   * @maxItems 16
+   *
+   * Items: Template id or handle
+   */
+  unlink?:
+    | []
+    | [string]
+    | [string, string]
+    | [string, string, string]
+    | [string, string, string, string]
+    | [string, string, string, string, string]
+    | [string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string, string, string, string, string]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ];
+  /**
+   * Compute the result and the universes it would change without writing anything.
+   */
+  dryRun?: boolean;
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformUniversesTemplatesPutResult".
+ */
+export interface PlatformUniversesTemplatesPutResult {
+  templates: {
+    templateId: string;
+    handle: string;
+    displayName: string | null;
+    description: string | null;
+    tags: string[];
+    metadata: {
+      [k: string]: string;
+    };
+    mode: "required" | "offered";
+    scope: "deployment" | "organization" | "personalOrganizations";
+    /**
+     * Required templates are always linked; an offered one when the universe chose it.
+     */
+    linked: boolean;
+    takeOver: boolean;
+    /**
+     * How the template comes into this universe, from the winning rule: as a copy (starter) or installed and managed.
+     */
+    starter: boolean;
+    /**
+     * What the template declares, in apply order: each credential, model default slot, MCP server, workspace and profile, then each shared vault it lists, by handle or id.
+     */
+    entries: {
+      kind: "credential" | "modelDefault" | "mcpServer" | "profile" | "workspace" | "vault";
+      resourceId: string;
+    }[];
+    link: {
+      /**
+       * Platform universe id
+       */
+      universeId: string;
+      universeHandle: string;
+      organizationId: string;
+      templateId: string;
+      templateHandle: string;
+      /**
+       * Required by a rule, or chosen by the universe from an offered template.
+       */
+      mode: "required" | "offered";
+      takeOver: boolean;
+      /**
+       * Whether the winning rule hands the template out as a copy rather than installing it.
+       */
+      starter: boolean;
+      status: "pending" | "applied" | "incomplete" | "copied" | "removing";
+      /**
+       * Whether the last apply wrote the template's current content. A copy keeps the content it was made from.
+       */
+      upToDate: boolean;
+      appliedAt: string | null;
+      nextAttemptAt: string | null;
+      attempts: number;
+      report: {
+        /**
+         * The content hash this apply wrote.
+         */
+        hash: string;
+        startedAt: string;
+        finishedAt: string;
+        entries: {
+          kind: "credential" | "modelDefault" | "mcpServer" | "profile" | "workspace" | "vault";
+          resourceId: string;
+          /**
+           * `removed`: a resource the template no longer declares, or that an uninstall ends, was removed. `released`: an open workspace the template no longer declares, or that an uninstall ends, stays as an ordinary workspace and is no longer owned. `present`: a starter copy found the id taken and left it alone, which is not a failure.
+           */
+          outcome:
+            | "created"
+            | "updated"
+            | "unchanged"
+            | "takenOver"
+            | "skipped"
+            | "failed"
+            | "removed"
+            | "released"
+            | "present";
+          /**
+           * For a skipped entry: the handle of the template that owns the id, or null when a resource no template owns holds it.
+           */
+          heldByTemplate?: string | null;
+          /**
+           * Why an entry was skipped or failed, or that a resource changed outside the Platform was replaced.
+           */
+          message?: string;
+        }[];
+        /**
+         * A failure that stopped the apply before its entries, such as the runtime being unreachable.
+         */
+        error?: string;
+      } | null;
+    } | null;
+  }[];
+  changes: {
+    /**
+     * Platform universe id
+     */
+    universeId: string;
+    handle: string;
+    organizationId: string;
+    /**
+     * Null when the template does not exist yet.
+     */
+    templateId: string | null;
+    templateHandle: string;
+    /**
+     * `added` and `kept`: the template is installed. `copied`: a starter copy is made or kept. `removed`: the template is uninstalled and what it manages is removed. `unlinked`: the link ends and its resources stay as local copies.
+     */
+    link: "added" | "removed" | "kept" | "copied" | "unlinked";
+    entries: {
+      kind: "credential" | "modelDefault" | "mcpServer" | "profile" | "workspace" | "vault";
+      resourceId: string;
+      /**
+       * `remove`: a managed resource is removed. `release`: an open workspace stays as an ordinary workspace and is no longer owned. `present`: a starter copy leaves a taken id alone. `attach`: a shared vault the template lists is attached; one the universe does not get (no rule gives it, no vault has the handle, or the limit is reached) is `skip`, with `message` saying which.
+       */
+      action: "create" | "update" | "unchanged" | "takeOver" | "skip" | "remove" | "release" | "present" | "attach";
+      heldByTemplate?: string | null;
+      /**
+       * For a skipped vault: why the universe does not get it.
+       */
+      message?: string;
+    }[];
+    /**
+     * Local resources that use something this change removes and stop working with it: MCP servers that use a removed credential, and profiles that attach a removed server or workspace or name a removed profile as a subagent. The removal goes ahead.
+     */
+    dependents: {
+      kind: "credential" | "modelDefault" | "mcpServer" | "profile" | "workspace";
+      resourceId: string;
+      dependsOn: {
+        kind: "credential" | "modelDefault" | "mcpServer" | "profile" | "workspace";
+        resourceId: string;
+      };
+    }[];
+    /**
+     * Shared vaults an entry refers to that the universe will not have after the change: neither the template's vaults nor the universe's provide them.
+     */
+    missingVaults: string[];
+    /**
+     * Why the universe's current state could not be read for the plan.
+     */
+    error?: string;
+  }[];
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformUniversesTemplatesApplyParams".
+ */
+export interface PlatformUniversesTemplatesApplyParams {
+  universe: string;
+  /**
+   * Apply only this linked template; left out, every link. A starter that was copied is copied again, which creates only what is missing.
+   */
+  template?: string;
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformUniversesTemplatesApplyResult".
+ */
+export interface PlatformUniversesTemplatesApplyResult {
+  templates: {
+    templateId: string;
+    handle: string;
+    displayName: string | null;
+    description: string | null;
+    tags: string[];
+    metadata: {
+      [k: string]: string;
+    };
+    mode: "required" | "offered";
+    scope: "deployment" | "organization" | "personalOrganizations";
+    /**
+     * Required templates are always linked; an offered one when the universe chose it.
+     */
+    linked: boolean;
+    takeOver: boolean;
+    /**
+     * How the template comes into this universe, from the winning rule: as a copy (starter) or installed and managed.
+     */
+    starter: boolean;
+    /**
+     * What the template declares, in apply order: each credential, model default slot, MCP server, workspace and profile, then each shared vault it lists, by handle or id.
+     */
+    entries: {
+      kind: "credential" | "modelDefault" | "mcpServer" | "profile" | "workspace" | "vault";
+      resourceId: string;
+    }[];
+    link: {
+      /**
+       * Platform universe id
+       */
+      universeId: string;
+      universeHandle: string;
+      organizationId: string;
+      templateId: string;
+      templateHandle: string;
+      /**
+       * Required by a rule, or chosen by the universe from an offered template.
+       */
+      mode: "required" | "offered";
+      takeOver: boolean;
+      /**
+       * Whether the winning rule hands the template out as a copy rather than installing it.
+       */
+      starter: boolean;
+      status: "pending" | "applied" | "incomplete" | "copied" | "removing";
+      /**
+       * Whether the last apply wrote the template's current content. A copy keeps the content it was made from.
+       */
+      upToDate: boolean;
+      appliedAt: string | null;
+      nextAttemptAt: string | null;
+      attempts: number;
+      report: {
+        /**
+         * The content hash this apply wrote.
+         */
+        hash: string;
+        startedAt: string;
+        finishedAt: string;
+        entries: {
+          kind: "credential" | "modelDefault" | "mcpServer" | "profile" | "workspace" | "vault";
+          resourceId: string;
+          /**
+           * `removed`: a resource the template no longer declares, or that an uninstall ends, was removed. `released`: an open workspace the template no longer declares, or that an uninstall ends, stays as an ordinary workspace and is no longer owned. `present`: a starter copy found the id taken and left it alone, which is not a failure.
+           */
+          outcome:
+            | "created"
+            | "updated"
+            | "unchanged"
+            | "takenOver"
+            | "skipped"
+            | "failed"
+            | "removed"
+            | "released"
+            | "present";
+          /**
+           * For a skipped entry: the handle of the template that owns the id, or null when a resource no template owns holds it.
+           */
+          heldByTemplate?: string | null;
+          /**
+           * Why an entry was skipped or failed, or that a resource changed outside the Platform was replaced.
+           */
+          message?: string;
+        }[];
+        /**
+         * A failure that stopped the apply before its entries, such as the runtime being unreachable.
+         */
+        error?: string;
+      } | null;
+    } | null;
+  }[];
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformUniversesDocumentReadParams".
+ */
+export interface PlatformUniversesDocumentReadParams {
+  universe: string;
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformUniversesDocumentReadResult".
+ */
+export interface PlatformUniversesDocumentReadResult {
+  /**
+   * The stored document, or null when the universe has none.
+   */
+  document: {
+    content: {
+      /**
+       * Token credentials, as a universe document's `credentials` entries, never with a secret.
+       */
+      credentials?: {
+        [k: string]: unknown;
+      }[];
+      /**
+       * The universe's model defaults, by slot.
+       */
+      modelDefaults?: {
+        agentRun?: {
+          providerId: string;
+          apiKind: string;
+          model: string;
+        };
+        speechToText?: {
+          providerId: string;
+          apiKind: string;
+          model: string;
+        };
+      };
+      /**
+       * MCP servers, as a universe document's `mcpServers` entries.
+       */
+      mcpServers?: {
+        [k: string]: unknown;
+      }[];
+      /**
+       * Profiles, as a universe document's `profiles` entries, with includes already inlined.
+       */
+      profiles?: {
+        [k: string]: unknown;
+      }[];
+      /**
+       * Workspaces, owned whole, with their files inline or as a snapshot.
+       */
+      workspaces?: {
+        workspaceId: string;
+        /**
+         * The workspace's name, set at every apply.
+         */
+        displayName?: string;
+        /**
+         * `managed`: `files` are the whole workspace, which is read-only, attached with `read` only, and deleted when the declaration goes. `open`: `files` seed a missing workspace once; later applies never touch its files, and it is released when the declaration goes. Default `open`.
+         */
+        contents?: "managed" | "open";
+        /**
+         * Files relative to the workspace root, each a file or a directory, given inline. No two overlap. With `managed` they are the whole workspace, and none means an empty one; with `open` they are the seed files.
+         *
+         * @maxItems 1000
+         */
+        files?: (
+          | {
+              path: string;
+              /**
+               * The file's content, as UTF-8 text without a NUL character.
+               */
+              content: string;
+              /**
+               * Whether the file is executable. Default false.
+               */
+              executable?: boolean;
+            }
+          | {
+              path: string;
+              /**
+               * The file's content, base64 encoded.
+               */
+              contentBase64: string;
+              /**
+               * Whether the file is executable. Default false.
+               */
+              executable?: boolean;
+            }
+          | {
+              path: string;
+              /**
+               * Every file in the directory, with paths relative to it. The folders their paths imply are created.
+               *
+               * @maxItems 1000
+               */
+              directory: (
+                | {
+                    path: string;
+                    /**
+                     * The file's content, as UTF-8 text without a NUL character.
+                     */
+                    content: string;
+                    /**
+                     * Whether the file is executable. Default false.
+                     */
+                    executable?: boolean;
+                  }
+                | {
+                    path: string;
+                    /**
+                     * The file's content, base64 encoded.
+                     */
+                    contentBase64: string;
+                    /**
+                     * Whether the file is executable. Default false.
+                     */
+                    executable?: boolean;
+                  }
+              )[];
+            }
+        )[];
+        /**
+         * The workspace's files as one committed VFS snapshot, in place of `files`: for a template, a snapshot in the template store; for a universe document, one in the universe itself. Uploaded before the put; a dry run accepts one not uploaded yet.
+         */
+        snapshotRef?: string;
+      }[];
+    };
+    /**
+     * Whether the document is a starter: copied once, creating only what is missing, and managing nothing afterwards.
+     */
+    starter: boolean;
+    contentHash: string;
+    updatedAt: string;
+  } | null;
+  /**
+   * The document's install: its status and last report.
+   */
+  link: {
+    /**
+     * Platform universe id
+     */
+    universeId: string;
+    universeHandle: string;
+    organizationId: string;
+    templateId: string;
+    templateHandle: string;
+    /**
+     * Required by a rule, or chosen by the universe from an offered template.
+     */
+    mode: "required" | "offered";
+    takeOver: boolean;
+    /**
+     * Whether the winning rule hands the template out as a copy rather than installing it.
+     */
+    starter: boolean;
+    status: "pending" | "applied" | "incomplete" | "copied" | "removing";
+    /**
+     * Whether the last apply wrote the template's current content. A copy keeps the content it was made from.
+     */
+    upToDate: boolean;
+    appliedAt: string | null;
+    nextAttemptAt: string | null;
+    attempts: number;
+    report: {
+      /**
+       * The content hash this apply wrote.
+       */
+      hash: string;
+      startedAt: string;
+      finishedAt: string;
+      entries: {
+        kind: "credential" | "modelDefault" | "mcpServer" | "profile" | "workspace" | "vault";
+        resourceId: string;
+        /**
+         * `removed`: a resource the template no longer declares, or that an uninstall ends, was removed. `released`: an open workspace the template no longer declares, or that an uninstall ends, stays as an ordinary workspace and is no longer owned. `present`: a starter copy found the id taken and left it alone, which is not a failure.
+         */
+        outcome:
+          "created" | "updated" | "unchanged" | "takenOver" | "skipped" | "failed" | "removed" | "released" | "present";
+        /**
+         * For a skipped entry: the handle of the template that owns the id, or null when a resource no template owns holds it.
+         */
+        heldByTemplate?: string | null;
+        /**
+         * Why an entry was skipped or failed, or that a resource changed outside the Platform was replaced.
+         */
+        message?: string;
+      }[];
+      /**
+       * A failure that stopped the apply before its entries, such as the runtime being unreachable.
+       */
+      error?: string;
+    } | null;
+  } | null;
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformUniversesDocumentPutParams".
+ */
+export interface PlatformUniversesDocumentPutParams {
+  universe: string;
+  /**
+   * The document's managed sections; replaces the stored ones. A section left out is released: its resources stay and are no longer managed.
+   */
+  content: {
+    /**
+     * Token credentials, as a universe document's `credentials` entries, never with a secret.
+     */
+    credentials?: {
+      [k: string]: unknown;
+    }[];
+    /**
+     * The universe's model defaults, by slot.
+     */
+    modelDefaults?: {
+      agentRun?: {
+        providerId: string;
+        apiKind: string;
+        model: string;
+      };
+      speechToText?: {
+        providerId: string;
+        apiKind: string;
+        model: string;
+      };
+    };
+    /**
+     * MCP servers, as a universe document's `mcpServers` entries.
+     */
+    mcpServers?: {
+      [k: string]: unknown;
+    }[];
+    /**
+     * Profiles, as a universe document's `profiles` entries, with includes already inlined.
+     */
+    profiles?: {
+      [k: string]: unknown;
+    }[];
+    /**
+     * Workspaces, owned whole, with their files inline or as a snapshot.
+     */
+    workspaces?: {
+      workspaceId: string;
+      /**
+       * The workspace's name, set at every apply.
+       */
+      displayName?: string;
+      /**
+       * `managed`: `files` are the whole workspace, which is read-only, attached with `read` only, and deleted when the declaration goes. `open`: `files` seed a missing workspace once; later applies never touch its files, and it is released when the declaration goes. Default `open`.
+       */
+      contents?: "managed" | "open";
+      /**
+       * Files relative to the workspace root, each a file or a directory, given inline. No two overlap. With `managed` they are the whole workspace, and none means an empty one; with `open` they are the seed files.
+       *
+       * @maxItems 1000
+       */
+      files?: (
+        | {
+            path: string;
+            /**
+             * The file's content, as UTF-8 text without a NUL character.
+             */
+            content: string;
+            /**
+             * Whether the file is executable. Default false.
+             */
+            executable?: boolean;
+          }
+        | {
+            path: string;
+            /**
+             * The file's content, base64 encoded.
+             */
+            contentBase64: string;
+            /**
+             * Whether the file is executable. Default false.
+             */
+            executable?: boolean;
+          }
+        | {
+            path: string;
+            /**
+             * Every file in the directory, with paths relative to it. The folders their paths imply are created.
+             *
+             * @maxItems 1000
+             */
+            directory: (
+              | {
+                  path: string;
+                  /**
+                   * The file's content, as UTF-8 text without a NUL character.
+                   */
+                  content: string;
+                  /**
+                   * Whether the file is executable. Default false.
+                   */
+                  executable?: boolean;
+                }
+              | {
+                  path: string;
+                  /**
+                   * The file's content, base64 encoded.
+                   */
+                  contentBase64: string;
+                  /**
+                   * Whether the file is executable. Default false.
+                   */
+                  executable?: boolean;
+                }
+            )[];
+          }
+      )[];
+      /**
+       * The workspace's files as one committed VFS snapshot, in place of `files`: for a template, a snapshot in the template store; for a universe document, one in the universe itself. Uploaded before the put; a dry run accepts one not uploaded yet.
+       */
+      snapshotRef?: string;
+    }[];
+  };
+  /**
+   * Copy the document once instead of managing it: what is missing is created and nothing is locked. Applying again creates only what is still missing. Default false.
+   */
+  starter?: boolean;
+  /**
+   * Apply only this step: `credentials` writes the credentials and removes nothing; `rest` writes the other sections, then removes dropped entries and releases sections left out. Left out, the whole document is applied.
+   */
+  stage?: "credentials" | "rest";
+  /**
+   * Compute the result and the universes it would change without writing anything.
+   */
+  dryRun?: boolean;
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformUniversesDocumentPutResult".
+ */
+export interface PlatformUniversesDocumentPutResult {
+  /**
+   * What the apply does in the universe, entry by entry, with removals and their dependents.
+   */
+  plan: {
+    /**
+     * Platform universe id
+     */
+    universeId: string;
+    handle: string;
+    organizationId: string;
+    /**
+     * Null when the template does not exist yet.
+     */
+    templateId: string | null;
+    templateHandle: string;
+    /**
+     * `added` and `kept`: the template is installed. `copied`: a starter copy is made or kept. `removed`: the template is uninstalled and what it manages is removed. `unlinked`: the link ends and its resources stay as local copies.
+     */
+    link: "added" | "removed" | "kept" | "copied" | "unlinked";
+    entries: {
+      kind: "credential" | "modelDefault" | "mcpServer" | "profile" | "workspace" | "vault";
+      resourceId: string;
+      /**
+       * `remove`: a managed resource is removed. `release`: an open workspace stays as an ordinary workspace and is no longer owned. `present`: a starter copy leaves a taken id alone. `attach`: a shared vault the template lists is attached; one the universe does not get (no rule gives it, no vault has the handle, or the limit is reached) is `skip`, with `message` saying which.
+       */
+      action: "create" | "update" | "unchanged" | "takeOver" | "skip" | "remove" | "release" | "present" | "attach";
+      heldByTemplate?: string | null;
+      /**
+       * For a skipped vault: why the universe does not get it.
+       */
+      message?: string;
+    }[];
+    /**
+     * Local resources that use something this change removes and stop working with it: MCP servers that use a removed credential, and profiles that attach a removed server or workspace or name a removed profile as a subagent. The removal goes ahead.
+     */
+    dependents: {
+      kind: "credential" | "modelDefault" | "mcpServer" | "profile" | "workspace";
+      resourceId: string;
+      dependsOn: {
+        kind: "credential" | "modelDefault" | "mcpServer" | "profile" | "workspace";
+        resourceId: string;
+      };
+    }[];
+    /**
+     * Shared vaults an entry refers to that the universe will not have after the change: neither the template's vaults nor the universe's provide them.
+     */
+    missingVaults: string[];
+    /**
+     * Why the universe's current state could not be read for the plan.
+     */
+    error?: string;
+  };
+  /**
+   * The document's install after the apply, with its report; for a dry run, the install as it stands, or null when there is none.
+   */
+  link: {
+    /**
+     * Platform universe id
+     */
+    universeId: string;
+    universeHandle: string;
+    organizationId: string;
+    templateId: string;
+    templateHandle: string;
+    /**
+     * Required by a rule, or chosen by the universe from an offered template.
+     */
+    mode: "required" | "offered";
+    takeOver: boolean;
+    /**
+     * Whether the winning rule hands the template out as a copy rather than installing it.
+     */
+    starter: boolean;
+    status: "pending" | "applied" | "incomplete" | "copied" | "removing";
+    /**
+     * Whether the last apply wrote the template's current content. A copy keeps the content it was made from.
+     */
+    upToDate: boolean;
+    appliedAt: string | null;
+    nextAttemptAt: string | null;
+    attempts: number;
+    report: {
+      /**
+       * The content hash this apply wrote.
+       */
+      hash: string;
+      startedAt: string;
+      finishedAt: string;
+      entries: {
+        kind: "credential" | "modelDefault" | "mcpServer" | "profile" | "workspace" | "vault";
+        resourceId: string;
+        /**
+         * `removed`: a resource the template no longer declares, or that an uninstall ends, was removed. `released`: an open workspace the template no longer declares, or that an uninstall ends, stays as an ordinary workspace and is no longer owned. `present`: a starter copy found the id taken and left it alone, which is not a failure.
+         */
+        outcome:
+          "created" | "updated" | "unchanged" | "takenOver" | "skipped" | "failed" | "removed" | "released" | "present";
+        /**
+         * For a skipped entry: the handle of the template that owns the id, or null when a resource no template owns holds it.
+         */
+        heldByTemplate?: string | null;
+        /**
+         * Why an entry was skipped or failed, or that a resource changed outside the Platform was replaced.
+         */
+        message?: string;
+      }[];
+      /**
+       * A failure that stopped the apply before its entries, such as the runtime being unreachable.
+       */
+      error?: string;
+    } | null;
+  } | null;
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformUniversesDocumentDeleteParams".
+ */
+export interface PlatformUniversesDocumentDeleteParams {
+  universe: string;
+  /**
+   * End the install and keep its resources as local, editable copies. Default false: what the document manages is removed in the background.
+   */
+  unlink?: boolean;
+  /**
+   * Compute the result and the universes it would change without writing anything.
+   */
+  dryRun?: boolean;
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformUniversesDocumentDeleteResult".
+ */
+export interface PlatformUniversesDocumentDeleteResult {
+  /**
+   * What ending the install does: `removed` when it uninstalls, `unlinked` when it keeps the resources. A universe without a document is not found.
+   */
+  plan: {
+    /**
+     * Platform universe id
+     */
+    universeId: string;
+    handle: string;
+    organizationId: string;
+    /**
+     * Null when the template does not exist yet.
+     */
+    templateId: string | null;
+    templateHandle: string;
+    /**
+     * `added` and `kept`: the template is installed. `copied`: a starter copy is made or kept. `removed`: the template is uninstalled and what it manages is removed. `unlinked`: the link ends and its resources stay as local copies.
+     */
+    link: "added" | "removed" | "kept" | "copied" | "unlinked";
+    entries: {
+      kind: "credential" | "modelDefault" | "mcpServer" | "profile" | "workspace" | "vault";
+      resourceId: string;
+      /**
+       * `remove`: a managed resource is removed. `release`: an open workspace stays as an ordinary workspace and is no longer owned. `present`: a starter copy leaves a taken id alone. `attach`: a shared vault the template lists is attached; one the universe does not get (no rule gives it, no vault has the handle, or the limit is reached) is `skip`, with `message` saying which.
+       */
+      action: "create" | "update" | "unchanged" | "takeOver" | "skip" | "remove" | "release" | "present" | "attach";
+      heldByTemplate?: string | null;
+      /**
+       * For a skipped vault: why the universe does not get it.
+       */
+      message?: string;
+    }[];
+    /**
+     * Local resources that use something this change removes and stop working with it: MCP servers that use a removed credential, and profiles that attach a removed server or workspace or name a removed profile as a subagent. The removal goes ahead.
+     */
+    dependents: {
+      kind: "credential" | "modelDefault" | "mcpServer" | "profile" | "workspace";
+      resourceId: string;
+      dependsOn: {
+        kind: "credential" | "modelDefault" | "mcpServer" | "profile" | "workspace";
+        resourceId: string;
+      };
+    }[];
+    /**
+     * Shared vaults an entry refers to that the universe will not have after the change: neither the template's vaults nor the universe's provide them.
+     */
+    missingVaults: string[];
+    /**
+     * Why the universe's current state could not be read for the plan.
+     */
+    error?: string;
   };
 }

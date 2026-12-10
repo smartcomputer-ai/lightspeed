@@ -69,6 +69,7 @@ fn request(entries: Vec<ContextEntry>) -> LlmGenerationRequest {
             processing_tier: None,
             compaction: None,
             params: None,
+            input_types: None,
         },
     }
 }

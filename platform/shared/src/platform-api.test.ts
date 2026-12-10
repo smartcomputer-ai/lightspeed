@@ -1,0 +1,60 @@
+import { describe, expect, it } from "vitest";
+import { z } from "zod";
+
+import { templateContentSchema, templateSummarySchema } from "./platform-api.js";
+
+const parse = (content: unknown) => templateContentSchema.safeParse(content);
+const file = (entry: Record<string, unknown>) => ({ workspaces: [{ workspaceId: "w", files: [{ path: "f", ...entry }] }] });
+const messages = (content: unknown) => parse(content).error?.issues.map(issue => issue.message) ?? [];
+
+describe("the template contract's file content", () => {
+  it("refuses text content with a NUL character, which jsonb cannot store, and accepts it as base64", () => {
+    expect(messages(file({ content: "a\u0000b\u0000" }))).toContain("Text content holds no NUL character; give such a file as `contentBase64`.");
+    expect(parse({ workspaces: [{ workspaceId: "w", files: [{ path: "d", directory: [{ path: "x", content: "pad\u0000" }] }] }] }).success).toBe(false);
+    expect(parse(file({ contentBase64: Buffer.from("a\u0000b\u0000").toString("base64") })).success).toBe(true);
+    expect(parse(file({ content: "plain text\n" })).success).toBe(true);
+  });
+
+  it("accepts only canonical base64, whose final symbol carries no bits past the last byte", () => {
+    for (const value of ["", "AA==", "AQ==", "Ag==", "/w==", "AAA=", "AAE=", "//8=", "AAEC", Buffer.from([0, 1, 2, 3, 255]).toString("base64")]) {
+      expect(parse(file({ contentBase64: value })).success, value).toBe(true);
+    }
+    for (const value of ["AB==", "QR==", "AAB=", "//9=", "AAECAB==", "AAEC=", "A===", "AA"]) {
+      expect(parse(file({ contentBase64: value })).success, value).toBe(false);
+    }
+  });
+
+  it("accepts the encoding of every byte value at both padding lengths", () => {
+    for (let byte = 0; byte < 256; byte += 1) {
+      expect(parse(file({ contentBase64: Buffer.from([byte]).toString("base64") })).success).toBe(true);
+      expect(parse(file({ contentBase64: Buffer.from([0, byte]).toString("base64") })).success).toBe(true);
+    }
+  });
+});
+
+describe("the template contract's length limits", () => {
+  const emoji = (count: number) => "\u{1F600}".repeat(count);
+
+  it("counts characters, not UTF-16 units, as the CLI and the configuration schema do", () => {
+    expect(parse({ workspaces: [{ workspaceId: "w", displayName: emoji(100) }] }).success).toBe(true);
+    expect(parse({ workspaces: [{ workspaceId: "w", displayName: emoji(101) }] }).success).toBe(false);
+    expect(parse({ description: emoji(2000) }).success).toBe(true);
+    expect(parse({ description: emoji(2001) }).success).toBe(false);
+    expect(parse({ tags: [emoji(32)] }).success).toBe(true);
+    expect(parse({ tags: [emoji(33)] }).success).toBe(false);
+    expect(parse(file({ path: "x".repeat(4097), content: "" })).success).toBe(false);
+    expect(parse(file({ path: emoji(4096), content: "" })).success).toBe(true);
+    expect(parse(file({ path: emoji(4097), content: "" })).success).toBe(false);
+  });
+
+  it("keeps each limit in the exported schema as maxLength", () => {
+    const json = JSON.stringify(z.toJSONSchema(templateContentSchema, { io: "input", target: "draft-7" }));
+    for (const limit of [100, 2000, 32, 4096]) expect(json).toContain(`"maxLength":${limit}`);
+  });
+});
+
+describe("the template summary", () => {
+  it("describes entryCount by the rule the Platform counts with", () => {
+    expect(templateSummarySchema.shape.entryCount.description).toBe("Entries across all sections: each model default slot and each workspace counts as one; vaults do not.");
+  });
+});

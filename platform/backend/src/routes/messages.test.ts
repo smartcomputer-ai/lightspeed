@@ -16,7 +16,7 @@ afterEach(() => vi.unstubAllGlobals());
 
 const image = { blobRef: `sha256:${"b".repeat(64)}`, mime: "image/png", kind: "image", name: "screen.png" };
 const pdf = { blobRef: `sha256:${"c".repeat(64)}`, mime: "application/pdf", kind: "document", name: "offer.pdf" };
-const route = { providerId: "openai", apiKind: "openai:responses", model: "gpt-5.5-mini" };
+const route = { providerId: "openai", apiKind: "openai:responses", model: "gpt-6.1-terra" };
 
 function fixture(steeringError?: { type: string; title: string; status: number; kind: string; detail: string }, creator = "someone-else") {
   const requests: { method: string; params: Record<string, unknown> }[] = [];
@@ -170,16 +170,16 @@ it("rejects contributor model and reasoning overrides on someone else's session 
 
 it("lets a contributor override the model and reasoning of its own session's run", async () => {
   const f = fixture(undefined, "member");
-  const options = { model: { ...route, model: "gpt-5.5" }, reasoningEffort: "high" };
+  const options = { model: { ...route, model: "gpt-6.2-sol" }, reasoningEffort: "high" };
   expect((await f.call("/sessions/s1/messages", { text: "Hello", submissionId: "sub", options })).status).toBe(200);
   expect(f.requests).toMatchObject([{ method: "session/runs/start", params: {
-    config: { model: { ...route, model: "gpt-5.5" }, generation: { reasoningEffort: "high" } },
+    config: { model: { ...route, model: "gpt-6.2-sol" }, generation: { reasoningEffort: "high" } },
   } }]);
 });
 
 it("saves a contributor's model choice as its own session's default, and nothing else", async () => {
   const f = fixture(undefined, "member");
-  const config = { model: { ...route, model: "gpt-5.5" }, generation: { reasoningEffort: "high" } };
+  const config = { model: { ...route, model: "gpt-6.2-sol" }, generation: { reasoningEffort: "high" } };
   expect((await f.put("/sessions/s1/config", { config, expectedConfigRevision: 1 })).status).toBe(200);
   expect(f.requests).toMatchObject([{ method: "session/config/put", params: { sessionId: "s1", config, expectedConfigRevision: 1 } }]);
   expect((await f.put("/sessions/s1/config", { config: { ...config, features: { web: {} } }, expectedConfigRevision: 1 })).status).toBe(403);

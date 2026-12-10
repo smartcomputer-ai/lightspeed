@@ -1,9 +1,12 @@
 /// Profile registry: whole-document puts guarded by the revision the editor
 /// loaded, like the engine's `profiles/put`. Validation stays loose (id
-/// present and path-consistent); the engine is the validator of record.
+/// present and path-consistent); the engine is the validator of record. A
+/// profile an installed template manages is neither put nor deleted, and no
+/// profile attaches a managed workspace with edit access.
 import { Hono } from "hono";
 import type { ProfileDocument, ProfileSummary } from "@/api";
 import type { DemoStore } from "../store";
+import { managedBy, managedEditAttachment, managedEditRefusal, managedRefusal } from "../template-lock";
 import { badRequest, conflict, notFound, readBody, universeFor } from "./common";
 
 export function profileRoutes(store: DemoStore): Hono {
@@ -35,6 +38,11 @@ export function profileRoutes(store: DemoStore): Hono {
     if (profileId !== c.req.param("profileId")) {
       return badRequest(c, "profileId in document does not match URL");
     }
+    const owner = managedBy(store, universe, "profile", profileId);
+    if (owner) return managedRefusal(c, owner, "profile", profileId);
+    // A managed workspace is read-only: it attaches with read access only.
+    const edit = managedEditAttachment(store, universe, body.config);
+    if (edit) return managedEditRefusal(c, edit.owner, edit.workspaceId);
     const { revision: expectedRevision, ...document } = body;
     const existing = universe.profiles.get(profileId);
     if (
@@ -62,6 +70,8 @@ export function profileRoutes(store: DemoStore): Hono {
   app.delete("/:id/profiles/:profileId", (c) => {
     const universe = universeFor(store, c);
     if (!universe) return notFound(c);
+    const owner = managedBy(store, universe, "profile", c.req.param("profileId"));
+    if (owner) return managedRefusal(c, owner, "profile", c.req.param("profileId"));
     if (!universe.profiles.delete(c.req.param("profileId"))) {
       return notFound(c, "not found in engine");
     }

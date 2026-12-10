@@ -1,6 +1,9 @@
 /** Reviewed operations exposed to signed-in Platform users. New runtime operations
  * are denied until their Platform policy is reviewed and added here. Routes and
- * wire types still come exclusively from the runtime contract. */
+ * wire types still come exclusively from the runtime contract. Vault methods
+ * reach the own vault of a universe the caller can reach, named by the
+ * universe's id; a shared vault only for a principal holding manageVaults
+ * whose credential is not narrowed to some organizations or universes. */
 export const MEMBER_OPERATIONS: ReadonlySet<string> = new Set([
   "universe/watch",
   "vfs/workspaces/files/read",
@@ -16,6 +19,7 @@ export const MEMBER_OPERATIONS: ReadonlySet<string> = new Set([
   "session/close",
   "session/delete",
   "session/share",
+  "session/unshare",
   "session/events/read",
   "session/events/follow",
   "session/context/append",
@@ -83,29 +87,23 @@ export const MEMBER_OPERATIONS: ReadonlySet<string> = new Set([
   "vfs/workspaces/update",
   "vfs/workspaces/delete",
   "mcp/servers/put",
-  "mcp/servers/auth/discover",
   "mcp/servers/tools/discover",
   "mcp/servers/read",
   "mcp/servers/list",
   "mcp/servers/delete",
-  "credentials/grants/import",
-  "credentials/grants/read",
-  "credentials/grants/list",
-  "credentials/grants/put",
-  "credentials/grants/revoke",
-  "credentials/clients/create",
-  "credentials/clients/read",
-  "credentials/clients/list",
-  "credentials/clients/delete",
-  "credentials/flows/start",
-  "credentials/flows/read",
-  "credentials/providers/create",
-  "credentials/providers/put",
-  "credentials/providers/read",
-  "credentials/providers/list",
-  "credentials/providers/delete",
-  "credentials/github/installations/list",
-  "credentials/github/installations/grant",
+  "vaults/list",
+  "credentials/create",
+  "credentials/read",
+  "credentials/list",
+  "credentials/put",
+  "credentials/revoke",
+  "providers/create",
+  "providers/put",
+  "providers/read",
+  "providers/list",
+  "providers/delete",
+  "providers/installations/list",
+  "providers/installations/connect",
   "bots/create",
   "bots/put",
   "bots/read",
@@ -127,8 +125,11 @@ export const MEMBER_OPERATIONS: ReadonlySet<string> = new Set([
   "blobs/upload",
 ]);
 
-/** Deployment administration that has no Platform-owned lifecycle side effect. */
+/** Deployment administration that has no Platform-owned lifecycle side effect.
+ * Shared vault operations need manageVaults, the rest configureDeployment.
+ * Creating a shared vault and changing its settings are audited. */
 export const ADMIN_OPERATIONS: ReadonlySet<string> = new Set([
+  "deployment/vaults/create", "deployment/vaults/list", "deployment/vaults/read", "deployment/vaults/put",
   "deployment/universes/deleted/list",
   "deployment/environment-provider-bindings/list",
   "deployment/environment-providers/put",
@@ -137,18 +138,25 @@ export const ADMIN_OPERATIONS: ReadonlySet<string> = new Set([
   "deployment/environment-providers/delete",
   "deployment/environment-providers/bindings/put",
   "deployment/environment-providers/bindings/delete",
+  "deployment/model-catalog/read",
 ]);
 
-/** Native handlers coordinate runtime and Platform state. */
+/** Native handlers coordinate runtime and Platform state. Deleting a shared
+ * vault removes its rules and detaches it from the universes they reach. */
 export const NATIVE_OPERATIONS: ReadonlySet<string> = new Set([
   "initialize", "deployment/universes/create", "deployment/universes/list",
   "deployment/universes/read", "deployment/universes/delete", "deployment/universes/handle/put",
   "deployment/universes/configuration/put", "deployment/universes/expiry/put",
+  "deployment/vaults/delete",
 ]);
 
-/** Service ingress, grants, purge and declared-universe administration have
- * separate trusted or audited entry points; none are public proxy routes. */
+/** Service ingress, credential leases, purge and declared-universe administration have
+ * separate trusted or audited entry points; none are public proxy routes.
+ * A universe's shared vaults follow from vault rules and its choices, which
+ * the Platform writes itself (vault-attachments.ts), so the list is never
+ * set through this passthrough. */
 export const DENIED_OPERATIONS: ReadonlySet<string> = new Set([
-  "credentials/grants/lease",
+  "credentials/lease",
   "deployment/sessions/deleted/list", "deployment/sessions/purge",
+  "deployment/universes/vaults/put",
 ]);

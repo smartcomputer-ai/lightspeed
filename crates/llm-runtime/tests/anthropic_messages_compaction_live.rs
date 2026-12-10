@@ -185,7 +185,7 @@ fn provider_compaction_run(content_ref: BlobRef) -> CoreAgentCommand {
             }],
         },
         run_config: run_config(),
-        input_limit_tokens: None,
+        model_facts: Default::default(),
     })
 }
 
@@ -322,7 +322,7 @@ async fn anthropic_messages_live_manual_standalone_compaction_preserves_marker()
                     }],
                 },
                 run_config: run_config(),
-                input_limit_tokens: None,
+                model_facts: Default::default(),
             }),
             max_steps: Some(128),
         })

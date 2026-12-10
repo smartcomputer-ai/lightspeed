@@ -92,10 +92,10 @@ export function mcpDiscoveryFailureAction(
   switch (code) {
     case "credentialAbsent":
       return "Connect a credential to this server, then try again.";
-    case "grantNeedsReauth":
+    case "credentialNeedsReauth":
     case "unauthorized":
       return "Reconnect this server to refresh its access.";
-    case "grantAudienceMismatch":
+    case "credentialAudienceMismatch":
       return "Use a credential issued for this exact server address.";
     case "forbidden":
       return "Check the account's scopes and workspace or administrator policy.";

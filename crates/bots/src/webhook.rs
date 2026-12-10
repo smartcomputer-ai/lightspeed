@@ -306,7 +306,7 @@ mod tests {
 
     fn hmac_verification(prefix: Option<&str>) -> WebhookVerification {
         WebhookVerification::HmacSha256 {
-            grant_id: "grant-1".to_owned(),
+            credential_id: "credential-1".to_owned(),
             header: "X-Hub-Signature-256".to_owned(),
             prefix: prefix.map(str::to_owned),
             audience: None,

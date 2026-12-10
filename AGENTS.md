@@ -18,7 +18,8 @@ Read only the material relevant to the change:
 - `platform/README.md` — TypeScript management server, web UI, demo backend,
   connectors, and Configurator MCP.
 - `crates/api/contract/api-reference.md` — generated public API reference.
-- `docs/roadmap/` — detailed decisions and historical context.
+- `private/roadmap/` — detailed decisions and historical context. `private/`
+  exists only in the private development repository and is never published.
 
 When documentation disagrees with executable code or generated contracts,
 verify the intended behavior and propose the documentation fix as part of the
@@ -96,6 +97,20 @@ Avoid running `runs_live_slow`: it waits out production activity budgets and
 takes roughly 30 minutes. Ask for confirmation first if a change affects it
 directly, and then run it by itself.
 
+## Branches
+
+Every branch, whether a person or automation creates it, is named one of:
+
+- `fix/<topic>` for a bug fix.
+- `feat/<topic>` for any other change, including refactoring, documentation,
+  and CI.
+- `release/<version>` for preparing a versioned release, such as
+  `release/0.14.0`.
+
+The topic is lowercase kebab-case: a few words naming the outcome, with no
+roadmap numbers. `main` and `released` are reserved; only the release workflow
+writes `released`.
+
 ## Generated Artifacts
 
 After changing public API wire types or method metadata, regenerate the
@@ -137,7 +152,7 @@ release boundary with `scripts/release/verify-metadata.sh`.
   API documentation, test names/data, or durable documentation.
   Roadmap numbering is unstable; explain the current invariant or rationale in
   self-contained domain language instead. Roadmap files may reference one
-  another inside `docs/roadmap/`.
+  another inside `private/roadmap/`.
 - Update the relevant design or roadmap document when a high-level architecture
   or public capability changes, but check with the user before changing any
   documentation: the user validates and quality-checks every documentation

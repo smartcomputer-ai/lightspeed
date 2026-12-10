@@ -271,3 +271,15 @@ async def test_writable_connection_metadata_is_refused_before_credentials_are_se
     async with httpx.AsyncClient(transport=httpx.MockTransport(never_send)) as http:
         with pytest.raises(ValueError, match="writable"):
             await AsyncLightspeedClient.from_connection(config_dir=directory, http_client=http)
+
+
+async def test_a_deployment_workload_never_matches_a_saved_connection(tmp_path):
+    # A workload authenticates with a token from its environment, not a saved
+    # credential: discovery naming one is refused as a credential mismatch.
+    directory, _, _ = saved(tmp_path, kind="platformApiKey")
+    workload = discovery("federated")
+    workload["platform"]["principal"] = {"kind": "deploymentWorkload", "id": "config-pipeline", "name": "config-pipeline",
+                                         "platformAdmin": False, "deploymentActions": ["manageVaults", "manageTemplates"]}
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=workload))) as http:
+        with pytest.raises(ValueError, match="credential kind does not match"):
+            await AsyncLightspeedClient.from_connection(config_dir=directory, http_client=http)

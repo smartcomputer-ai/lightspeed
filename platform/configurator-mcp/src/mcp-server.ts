@@ -9,7 +9,7 @@ import {
 import AjvModule, { type ErrorObject, type ValidateFunction } from "ajv";
 import addFormatsModule from "ajv-formats";
 import { GENERATED_TOOLS } from "./generated/tools.js";
-import type { RequestAuthContext } from "./request-auth.js";
+import { UUID_PATTERN, type RequestAuthContext } from "./request-auth.js";
 import type { GeneratedToolDescriptor } from "./tool-descriptor.js";
 import { failedToolResult, successfulToolResult } from "./tool-result.js";
 import { requestSignal, type UpstreamClientFactory } from "./upstream-client.js";
@@ -68,6 +68,7 @@ export function createToolRegistry(
             const client = factory(auth);
             const outcome = await callLightspeed(
               client,
+              auth,
               descriptor,
               args,
               requestSignal(ctx.mcpReq.signal, upstreamTimeoutMs),
@@ -122,15 +123,33 @@ function formatValidationErrors(errors: ErrorObject[] | null | undefined): strin
     .join("; ");
 }
 
-function callLightspeed(
+async function callLightspeed(
   client: LightspeedClient,
+  auth: RequestAuthContext,
   descriptor: GeneratedToolDescriptor,
   args: unknown,
   signal: AbortSignal,
 ): Promise<unknown> {
+  const params = descriptor.ownVault
+    ? { ...(args as Record<string, unknown>), vault: await ownVault(client, auth, signal) }
+    : args;
   return client.call(
     descriptor.method,
-    args as OperationParams<typeof descriptor.method>,
+    params as OperationParams<typeof descriptor.method>,
     { signal },
   );
+}
+
+/// The id of the request universe's own vault, which is the universe's id.
+/// A universe named otherwise (a single runtime's default) is looked up.
+async function ownVault(
+  client: LightspeedClient,
+  auth: RequestAuthContext,
+  signal: AbortSignal,
+): Promise<string> {
+  if (auth.universeId && UUID_PATTERN.test(auth.universeId)) return auth.universeId;
+  const { vaults = [] } = await client.call("vaults/list", {}, { signal });
+  const own = vaults.find((vault) => vault.own);
+  if (!own) throw new Error("the universe's own vault is not listed");
+  return own.vaultId;
 }

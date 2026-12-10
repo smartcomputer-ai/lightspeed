@@ -8,6 +8,7 @@ pub(crate) mod checkpoint;
 pub mod code;
 pub mod config;
 pub(crate) mod credential_injection;
+pub mod credential_vaults;
 pub mod environments;
 pub(crate) mod external_log;
 pub mod gateway;

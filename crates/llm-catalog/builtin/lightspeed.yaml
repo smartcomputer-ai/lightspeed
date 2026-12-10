@@ -1,0 +1,193 @@
+# Reviewed Lightspeed data for the built-in model catalog.
+#
+# Applied after models-dev.yaml (generated from models.dev), so a field set
+# here overrides the generated one. Keep facts models.dev carries in the
+# generator; keep here what Lightspeed decides or what models.dev lacks:
+# effort lists in the vocabulary the adapters send, API kinds, visibility and
+# setting defaults. The built-in data sets no allow or deny lists: those are
+# the operator's.
+version: 1
+
+models:
+  # Reasoning efforts of OpenAI families, in OpenAI's vocabulary. A key also
+  # matches its dated snapshots (gpt-5.4-mini-2026-03-17) and one vendor
+  # prefix (openai/gpt-5.5). Agent runs default to medium effort, not the
+  # API's own default (no reasoning on GPT-5.1 and later).
+  gpt-6.1-terra:
+    match: [gpt-6-sol, gpt-6-luna, gpt-5.6, gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna, gpt-5.6-cyber]
+    reasoningEfforts: [none, low, medium, high, xhigh, max]
+    defaults: { reasoningEffort: medium }
+  gpt-6.2-sol:
+    match:
+      - gpt-6.2-sol-healthcare
+      - gpt-6.2-astra
+      - gpt-6.2-astra-healthcare
+      - gpt-6.1-sol
+      - gpt-6.1-sol-healthcare
+      - gpt-6-astra
+      - gpt-6-astra-healthcare
+      - gpt-6-cyber
+    reasoningEfforts: [low, medium, high, xhigh, max]
+    defaults: { reasoningEffort: medium }
+  # GPT-5.2 to GPT-5.5 accept neither minimal nor max.
+  gpt-5.5:
+    match: [gpt-5.4, gpt-5.4-mini, gpt-5.4-nano, gpt-5.3-codex, gpt-5.2]
+    reasoningEfforts: [none, low, medium, high, xhigh]
+    defaults: { reasoningEffort: medium }
+  gpt-5.5-pro:
+    match: [gpt-5.4-pro, gpt-5.2-pro]
+    reasoningEfforts: [medium, high, xhigh]
+  gpt-5.1:
+    reasoningEfforts: [none, low, medium, high]
+    defaults: { reasoningEffort: medium }
+  gpt-5-pro:
+    reasoningEfforts: [high]
+  gpt-5:
+    match: [gpt-5-mini, gpt-5-nano]
+    reasoningEfforts: [minimal, low, medium, high]
+    defaults: { reasoningEffort: medium }
+  o3:
+    match: [o3-pro]
+    reasoningEfforts: [low, medium, high]
+
+  # Compaction defaults. Patterns, so models released later are covered;
+  # a more specific pattern wins. A session or profile that sets compaction
+  # keeps its own setting.
+  #
+  # GPT-6: compact before 272k input tokens, above which OpenAI bills the
+  # whole request at its long-context rate. Under providers.openai this
+  # becomes provider-triggered compaction; on other routes the engine
+  # compacts.
+  "gpt-6*":
+    defaults: { compaction: { mode: providerStandalone, compactThresholdTokens: 200000 } }
+  # Claude: engine-managed compaction, which uses Anthropic's on-demand
+  # compaction where the model supports it. Claude bills long context at the
+  # standard rate, so the threshold is set for answer quality: near where
+  # Anthropic's own agent harness compacts its 1M-token models.
+  "claude-*":
+    defaults: { compaction: { mode: providerStandalone, compactThresholdTokens: 350000 } }
+  # Haiku bills input above 100k tokens at a higher rate.
+  "claude-haiku-*":
+    defaults: { compaction: { mode: providerStandalone, compactThresholdTokens: 90000 } }
+  # Claude 4.5 models have a 200k window: compact at the engine's share of
+  # their input limit instead.
+  "claude-*-4-5*":
+    defaults: { compaction: { mode: providerStandalone } }
+  # DeepSeek bills long context at the standard rate, like Claude.
+  "deepseek-*":
+    defaults: { compaction: { mode: providerStandalone, compactThresholdTokens: 300000 } }
+
+  # Older models, hidden on every provider (OpenRouter's openai/gpt-4o as
+  # well as OpenAI's own gpt-4o). They stay usable by name, so sessions and
+  # profiles that name one keep working.
+  "gpt-3*": &legacy { visibility: hidden, reason: "Legacy model family." }
+  "gpt-4*": *legacy
+  "chatgpt-*": *legacy
+  "babbage-*": *legacy
+  "davinci-*": *legacy
+  "codex-mini-*": *legacy
+  "o1*": *legacy
+  "o4*": *legacy
+  "gpt-5*": &before-gpt-6 { visibility: hidden, reason: "Superseded by GPT-6." }
+  "o3*": *before-gpt-6
+  chat-latest: *before-gpt-6
+  gpt-chat-latest: *before-gpt-6
+  # Earlier versions within a GPT-6 family, with their variants (-pro,
+  # -healthcare). Pickers offer the newest of each: gpt-6.2-sol,
+  # gpt-6.2-astra, gpt-6.1-terra, gpt-6-luna and gpt-6-cyber.
+  "gpt-6-sol*": &superseded-gpt-6 { visibility: hidden, reason: "Superseded by a newer GPT-6 version." }
+  "gpt-6.1-sol*": *superseded-gpt-6
+  "gpt-6-astra*": *superseded-gpt-6
+  # Claude before Claude 5, by family so a later Claude 5.x is never caught.
+  "claude-3*": &before-claude-5 { visibility: hidden, reason: "Superseded by Claude 5." }
+  "claude-opus-4*": *before-claude-5
+  "claude-sonnet-4*": *before-claude-5
+  "claude-haiku-4*": *before-claude-5
+  "gemini-1*": &before-gemini-3 { visibility: hidden, reason: "Superseded by a newer Gemini generation." }
+  "gemini-2*": *before-gemini-3
+  # DeepSeek before V4.
+  "deepseek-chat*": &before-deepseek-v4 { visibility: hidden, reason: "Superseded by DeepSeek V4." }
+  "deepseek-v3*": *before-deepseek-v4
+  "deepseek-r1*": *before-deepseek-v4
+
+  # DeepSeek input types. The flash models read images (they are served by
+  # DeepSeek V4.1 Flash); the pro model reads text only.
+  deepseek-v4-pro:
+    input: [text]
+  deepseek-flash:
+    match: [deepseek-v4-flash, deepseek-v4-flash-vision-exp]
+    input: [text, image]
+
+providers:
+  openai:
+    models:
+      # OpenAI's model list does not say which endpoint a model serves. Every
+      # model runs agents through both APIs, except the transcription models
+      # below; their exact entries win over this wildcard.
+      "*":
+        apiKinds: ["openai:responses", "openai:completions"]
+
+      # Chat Completions refuses function tools on GPT-6 unless reasoning
+      # effort is `none`, so GPT-6 is offered for agents through Responses
+      # only. Naming it on Chat Completions still works.
+      # OpenAI compacts within the request and returns an opaque item, so the
+      # history stays append-only and GPT-6 keeps its earlier reasoning.
+      "gpt-6*":
+        apiKinds: ["openai:responses"]
+        defaults: { compaction: { mode: providerTriggered, compactThresholdTokens: 200000 } }
+
+      # File-transcription models that accept the plain JSON transcription
+      # request the audio adapter sends. Diarization and realtime-only models
+      # need other request options. Pickers offer gpt-transcribe; the older
+      # ones stay usable by name.
+      gpt-transcribe:
+        apiKinds: ["openai:audio-transcriptions"]
+        visibility: shown
+      whisper-1: &older-transcription
+        apiKinds: ["openai:audio-transcriptions"]
+        visibility: hidden
+        reason: "Superseded by gpt-transcribe."
+      gpt-4o-transcribe: *older-transcription
+      gpt-4o-mini-transcribe: *older-transcription
+
+      # Families that cannot be an agent's text-generation route. OpenRouter
+      # lists none of them: its models without tool calling are omitted.
+      "text-embedding-*": &not-generation { visibility: hidden, reason: "Not a text-generation model." }
+      "text-moderation-*": *not-generation
+      "omni-moderation-*": *not-generation
+      "dall-e-*": *not-generation
+      "gpt-image-*": *not-generation
+      "chatgpt-image-*": *not-generation
+      "sora-*": *not-generation
+      "whisper-*": *not-generation
+      "tts-*": *not-generation
+      "gpt-realtime*": *not-generation
+      "gpt-live-*": *not-generation
+      "gpt-transcribe*": *not-generation
+      "realtime-*": *not-generation
+      "gpt-audio*": *not-generation
+      "audio-*": *not-generation
+      "gpt-4o-transcribe*": *not-generation
+      "gpt-4o-mini-transcribe*": *not-generation
+      "gpt-4o-mini-tts*": *not-generation
+      "computer-use-*": *not-generation
+      "*-search-preview*": *not-generation
+      "*-search-api*": *not-generation
+      "*-deep-research*": *not-generation
+
+  openrouter:
+    models:
+      # Variants and aliases of models OpenRouter also lists under their own
+      # ids, and its routers. Usable by name; pickers offer the models.
+      "*:batch": { visibility: hidden, reason: "Batch-only variant." }
+      "*:free": { visibility: hidden, reason: "Rate-limited free variant." }
+      "*:tee": { visibility: hidden, reason: "Variant served in a trusted execution environment." }
+      "~*": { visibility: hidden, reason: "Alias of the latest model in a family." }
+      "openrouter/*": { visibility: hidden, reason: "A router that picks a model per request." }
+
+  deepseek:
+    models:
+      # DeepSeek's effort levels; `none` turns thinking off.
+      deepseek-v4-pro:
+        match: [deepseek-flash, deepseek-v4-flash, deepseek-v4-flash-vision-exp]
+        reasoningEfforts: [none, low, high, max]

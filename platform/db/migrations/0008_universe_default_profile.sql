@@ -1,0 +1,1 @@
+ALTER TABLE "universes" ADD COLUMN "default_profile_id" text;

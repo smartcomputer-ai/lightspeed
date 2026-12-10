@@ -18,7 +18,6 @@ use temporalio_sdk::{Runtime, Worker, WorkerOptions, runtime::RuntimeOptions};
 
 use temporal_workflow::{BotControllerWorkflow, BotTriggerFireWorkflow};
 
-pub(crate) use activities::seal_open_items;
 pub use activities::{
     ActivityState, AudioActivityDeps, AudioTranscodeError, AudioTranscodeOutput,
     AudioTranscodeRequest, AudioTranscoder, AudioTranscriber, AudioTranscription,
@@ -26,6 +25,7 @@ pub use activities::{
     RuntimeProjectionActivityDeps, StorageActivityDeps, ToolActivityDeps, WorkerActivities,
     default_audio_transcoder_from_env, subagent_catalog_snapshot,
 };
+pub(crate) use activities::{default_vaults, seal_open_items};
 pub use bots::BotWorkerActivities;
 pub use code::CodeWorkerActivities;
 pub use fake::{FAKE_TRANSIENT_RETRY_AFTER, FakeLlm, FakeRuntimeCounters, FakeTools};

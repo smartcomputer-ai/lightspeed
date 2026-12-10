@@ -1,29 +1,23 @@
-//! Generic OAuth substrate: client records, authorization flows,
-//! PKCE helpers, and the token-endpoint client used for code exchange and
-//! refresh.
+//! Generic OAuth substrate: the renewal settings of OAuth credentials and the
+//! token-endpoint client that refreshes them.
 //!
-//! Protocol mechanics live here behind the [`OAuthTokenClient`] trait; durable
-//! state crosses the [`OAuthClientStore`]/[`CredentialFlowStore`] traits. Token and
-//! verifier values only ever move inside [`SecretValue`] wrappers.
+//! Tokens are obtained outside the runtime and arrive as token sets; the
+//! runtime only refreshes and serves them. Protocol mechanics live behind the
+//! [`OAuthTokenClient`] trait; durable settings cross the [`OAuthClientStore`]
+//! trait. Token values only ever move inside [`SecretValue`] wrappers.
 
-use api::Attribution;
 use async_trait::async_trait;
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::{
-    CredentialFlowId, CredentialGrantExposure, CredentialGrantId, CredentialProviderKind,
-    CredentialRegistryError, McpOAuthTokenContext, OAuthClientId, SecretId, SecretValue,
-    validate_audience_url, validate_nonempty_optional, validate_nonnegative_i64,
+    CredentialProviderKind, CredentialRegistryError, McpOAuthTokenContext, OAuthClientId, SecretId,
+    SecretValue, validate_audience_url, validate_nonempty_optional, validate_nonnegative_i64,
     validate_oauth_endpoint_url, validate_scopes, validate_token_component,
 };
 
 pub const SECRET_KIND_OAUTH_ACCESS_TOKEN: &str = "auth.oauth.access_token";
 pub const SECRET_KIND_OAUTH_REFRESH_TOKEN: &str = "auth.oauth.refresh_token";
 pub const SECRET_KIND_OAUTH_CLIENT_SECRET: &str = "auth.oauth.client_secret";
-pub const SECRET_KIND_OAUTH_PKCE_VERIFIER: &str = "auth.oauth.pkce_verifier";
 
 /// How the client authenticates against the token endpoint (RFC 6749 §2.3).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,15 +38,17 @@ pub(crate) fn is_oauth_provider_kind(kind: CredentialProviderKind) -> bool {
     )
 }
 
-/// A manually configured OAuth client: authorization/token endpoint metadata
-/// plus the AS-issued client identifier. Discovery, DCR, and CIMD arrive with
-/// the MCP OAuth driver. The client secret, when present, lives in
-/// the secret store and is referenced here by id.
+/// Renewal settings of an OAuth credential: authorization/token endpoint
+/// metadata plus the client identifier the authorization server issued. Each
+/// token-set credential owns one row, keyed by the credential id; credentials
+/// written before sign-in moved out of the runtime share a per-server row. The
+/// client secret, when present, lives in the secret store and is referenced
+/// here by id.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OAuthClientRecord {
     /// Lightspeed catalog id for this client configuration.
     pub client_id: OAuthClientId,
-    /// Logical provider id recorded on grants minted through this client.
+    /// Logical provider id recorded on credentials minted through this client.
     pub provider_id: String,
     pub provider_kind: CredentialProviderKind,
     pub display_name: Option<String>,
@@ -63,11 +59,9 @@ pub struct OAuthClientRecord {
     pub client_secret: Option<SecretId>,
     pub token_endpoint_auth_method: TokenEndpointAuthMethod,
     pub scopes_default: Vec<String>,
-    /// Default resource grants are bound to (RFC 8707 resource).
+    /// Default resource credentials are bound to (RFC 8707 resource).
     pub audience: Option<String>,
-    /// Authorization-server issuer selected during MCP discovery. Frozen on
-    /// the client so authorization callbacks can validate RFC 9207 `iss`
-    /// after a restart or on another gateway instance.
+    /// Authorization-server issuer the token set was obtained from.
     #[serde(default)]
     pub authorization_server_issuer: Option<String>,
     /// Whether the AS advertises the RFC 9207 response issuer parameter.
@@ -212,317 +206,7 @@ pub trait OAuthClientStore: Send + Sync {
     ) -> Result<OAuthClientRecord, CredentialRegistryError>;
 }
 
-/// Derived lifecycle state of an authorization flow.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CredentialFlowStatus {
-    Pending,
-    Completed,
-    Failed,
-    Expired,
-}
-
-/// A one-time-use authorization-code flow. The `state` parameter is never
-/// stored; only its SHA-256 hash is, and the PKCE verifier lives in the
-/// secret store. Completing a flow consumes it: a second callback with the
-/// same state fails, and expired flows cannot be completed.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CredentialFlowRecord {
-    pub flow_id: CredentialFlowId,
-    pub client_id: OAuthClientId,
-    pub provider_id: String,
-    pub provider_kind: CredentialProviderKind,
-    #[serde(default)]
-    pub grant_exposure: CredentialGrantExposure,
-    pub created_by: Attribution,
-    /// Lowercase hex SHA-256 of the `state` query parameter.
-    pub state_hash: String,
-    pub pkce_verifier_secret: SecretId,
-    pub redirect_uri: String,
-    pub scopes: Vec<String>,
-    pub audience: Option<String>,
-    /// Issuer expectation captured when the authorization URL was created.
-    #[serde(default)]
-    pub expected_issuer: Option<String>,
-    /// A missing callback `iss` is an error when the AS advertised RFC 9207.
-    #[serde(default)]
-    pub require_issuer: bool,
-    /// Set when the flow completed successfully.
-    pub grant_id: Option<CredentialGrantId>,
-    /// Set when the flow completed with a failure.
-    pub error: Option<String>,
-    pub expires_at_ms: i64,
-    pub consumed_at_ms: Option<i64>,
-    pub completed_at_ms: Option<i64>,
-    pub created_at_ms: i64,
-    pub updated_at_ms: i64,
-}
-
-impl CredentialFlowRecord {
-    pub fn status(&self, now_ms: i64) -> CredentialFlowStatus {
-        if self.completed_at_ms.is_some() {
-            if self.grant_id.is_some() {
-                CredentialFlowStatus::Completed
-            } else {
-                CredentialFlowStatus::Failed
-            }
-        } else if now_ms >= self.expires_at_ms {
-            CredentialFlowStatus::Expired
-        } else {
-            CredentialFlowStatus::Pending
-        }
-    }
-
-    pub fn validate(&self) -> Result<(), CredentialRegistryError> {
-        validate_token_component("provider id", &self.provider_id)?;
-        if !is_oauth_provider_kind(self.provider_kind) {
-            return Err(CredentialRegistryError::InvalidInput {
-                message: format!(
-                    "provider kind {:?} is not an OAuth kind",
-                    self.provider_kind
-                ),
-            });
-        }
-        validate_token_component("state hash", &self.state_hash)?;
-        validate_audience_url(&self.redirect_uri).map_err(|error| match error {
-            CredentialRegistryError::InvalidInput { message } => {
-                CredentialRegistryError::InvalidInput {
-                    message: format!("redirect uri: {message}"),
-                }
-            }
-            other => other,
-        })?;
-        validate_scopes(&self.scopes)?;
-        if let Some(audience) = &self.audience {
-            validate_audience_url(audience)?;
-        }
-        if let Some(issuer) = &self.expected_issuer {
-            validate_audience_url(issuer).map_err(|error| match error {
-                CredentialRegistryError::InvalidInput { message } => {
-                    CredentialRegistryError::InvalidInput {
-                        message: format!("expected issuer: {message}"),
-                    }
-                }
-                other => other,
-            })?;
-        }
-        if self.require_issuer && self.expected_issuer.is_none() {
-            return Err(CredentialRegistryError::InvalidInput {
-                message: "expected issuer is required when callback issuer validation is enabled"
-                    .to_owned(),
-            });
-        }
-        if self.grant_id.is_some() && self.error.is_some() {
-            return Err(CredentialRegistryError::InvalidInput {
-                message: "credential flow cannot carry both a grant id and an error".to_owned(),
-            });
-        }
-        if (self.grant_id.is_some() || self.error.is_some()) && self.completed_at_ms.is_none() {
-            return Err(CredentialRegistryError::InvalidInput {
-                message: "credential flow outcome requires completed_at_ms".to_owned(),
-            });
-        }
-        validate_nonempty_optional("error", self.error.as_deref())?;
-        validate_nonnegative_i64(self.expires_at_ms, "expires_at_ms")?;
-        validate_nonnegative_i64(self.created_at_ms, "created_at_ms")?;
-        validate_nonnegative_i64(self.updated_at_ms, "updated_at_ms")?;
-        Ok(())
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CreateCredentialFlowRecord {
-    pub flow_id: CredentialFlowId,
-    pub client_id: OAuthClientId,
-    pub provider_id: String,
-    pub provider_kind: CredentialProviderKind,
-    pub grant_exposure: CredentialGrantExposure,
-    pub created_by: Attribution,
-    pub state_hash: String,
-    pub pkce_verifier_secret: SecretId,
-    pub redirect_uri: String,
-    pub scopes: Vec<String>,
-    pub audience: Option<String>,
-    pub expected_issuer: Option<String>,
-    pub require_issuer: bool,
-    pub expires_at_ms: i64,
-    pub created_at_ms: i64,
-}
-
-impl CreateCredentialFlowRecord {
-    pub fn into_record(self) -> CredentialFlowRecord {
-        CredentialFlowRecord {
-            flow_id: self.flow_id,
-            client_id: self.client_id,
-            provider_id: self.provider_id,
-            provider_kind: self.provider_kind,
-            grant_exposure: self.grant_exposure,
-            created_by: self.created_by,
-            state_hash: self.state_hash,
-            pkce_verifier_secret: self.pkce_verifier_secret,
-            redirect_uri: self.redirect_uri,
-            scopes: self.scopes,
-            audience: self.audience,
-            expected_issuer: self.expected_issuer,
-            require_issuer: self.require_issuer,
-            grant_id: None,
-            error: None,
-            expires_at_ms: self.expires_at_ms,
-            consumed_at_ms: None,
-            completed_at_ms: None,
-            created_at_ms: self.created_at_ms,
-            updated_at_ms: self.created_at_ms,
-        }
-    }
-}
-
-/// Terminal outcome for a consumed flow: exactly one of `grant_id` / `error`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FinishCredentialFlow {
-    pub grant_id: Option<CredentialGrantId>,
-    pub error: Option<String>,
-    pub completed_at_ms: i64,
-}
-
-impl FinishCredentialFlow {
-    pub fn validate(&self) -> Result<(), CredentialRegistryError> {
-        if self.grant_id.is_some() == self.error.is_some() {
-            return Err(CredentialRegistryError::InvalidInput {
-                message: "credential flow outcome must set exactly one of grant id or error"
-                    .to_owned(),
-            });
-        }
-        validate_nonempty_optional("error", self.error.as_deref())?;
-        validate_nonnegative_i64(self.completed_at_ms, "completed_at_ms")?;
-        Ok(())
-    }
-}
-
-#[async_trait]
-pub trait CredentialFlowStore: Send + Sync {
-    async fn create_flow(
-        &self,
-        record: CreateCredentialFlowRecord,
-    ) -> Result<CredentialFlowRecord, CredentialRegistryError>;
-
-    async fn read_flow(
-        &self,
-        flow_id: &CredentialFlowId,
-    ) -> Result<CredentialFlowRecord, CredentialRegistryError>;
-
-    async fn read_flow_by_state_hash(
-        &self,
-        state_hash: &str,
-    ) -> Result<Option<CredentialFlowRecord>, CredentialRegistryError>;
-
-    /// Atomically mark the flow consumed. Fails with
-    /// [`CredentialRegistryError::FlowAlreadyConsumed`] when a callback already
-    /// claimed it and [`CredentialRegistryError::FlowExpired`] when past its TTL,
-    /// so duplicate or late callbacks cannot race a code exchange.
-    async fn consume_flow(
-        &self,
-        flow_id: &CredentialFlowId,
-        now_ms: i64,
-    ) -> Result<CredentialFlowRecord, CredentialRegistryError>;
-
-    /// Record the terminal outcome of a consumed flow. Fails with
-    /// [`CredentialRegistryError::FlowAlreadyCompleted`] when an outcome exists.
-    async fn finish_flow(
-        &self,
-        flow_id: &CredentialFlowId,
-        outcome: FinishCredentialFlow,
-    ) -> Result<CredentialFlowRecord, CredentialRegistryError>;
-}
-
-/// Generate the OAuth `state` parameter: 256 bits from the OS RNG,
-/// base64url-encoded. The raw value is returned to the caller (inside the
-/// authorization URL) and only its hash is persisted.
-pub fn generate_state() -> String {
-    random_url_safe(32)
-}
-
-/// Lowercase hex SHA-256 of a `state` value, used as the stored lookup key.
-pub fn state_hash(state: &str) -> String {
-    hex::encode(Sha256::digest(state.as_bytes()))
-}
-
-/// Generate a PKCE code verifier (RFC 7636 §4.1): 256 bits from the OS RNG,
-/// base64url-encoded to 43 characters.
-pub fn generate_pkce_verifier() -> SecretValue {
-    SecretValue::new(random_url_safe(32))
-}
-
-/// S256 code challenge for a PKCE verifier (RFC 7636 §4.2).
-pub fn pkce_challenge_s256(verifier: &SecretValue) -> String {
-    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.expose().as_bytes()))
-}
-
-fn random_url_safe(len: usize) -> String {
-    use rand::TryRng;
-
-    let mut bytes = vec![0u8; len];
-    rand::rngs::SysRng
-        .try_fill_bytes(&mut bytes)
-        .expect("OS random source unavailable");
-    URL_SAFE_NO_PAD.encode(bytes)
-}
-
-/// Build the authorization-code request URL for a client and flow inputs.
-/// Always sends PKCE S256 and `state`; sends `scope` when scopes are present
-/// and `resource` (RFC 8707) when an audience is bound.
-pub fn build_authorization_url(
-    client: &OAuthClientRecord,
-    redirect_uri: &str,
-    scopes: &[String],
-    state: &str,
-    code_challenge: &str,
-    audience: Option<&str>,
-) -> String {
-    let mut params: Vec<(&str, String)> = vec![
-        ("response_type", "code".to_owned()),
-        ("client_id", client.remote_client_id.clone()),
-        ("redirect_uri", redirect_uri.to_owned()),
-        ("state", state.to_owned()),
-        ("code_challenge", code_challenge.to_owned()),
-        ("code_challenge_method", "S256".to_owned()),
-    ];
-    if !scopes.is_empty() {
-        params.push(("scope", scopes.join(" ")));
-    }
-    if let Some(audience) = audience {
-        params.push(("resource", audience.to_owned()));
-    }
-    let separator = if client.authorization_endpoint.contains('?') {
-        '&'
-    } else {
-        '?'
-    };
-    let query = params
-        .iter()
-        .map(|(key, value)| format!("{key}={}", url_encode(value)))
-        .collect::<Vec<_>>()
-        .join("&");
-    format!("{}{separator}{query}", client.authorization_endpoint)
-}
-
-/// Percent-encode a URL query component (RFC 3986 unreserved set).
-pub(crate) fn url_encode(value: &str) -> String {
-    let mut encoded = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                encoded.push(byte as char);
-            }
-            other => {
-                encoded.push('%');
-                encoded.push_str(&format!("{other:02X}"));
-            }
-        }
-    }
-    encoded
-}
-
-/// Token endpoint request: authorization-code exchange or refresh.
+/// Token endpoint request: a refresh-token grant.
 /// All secret-bearing fields are [`SecretValue`]s, so derived `Debug` output
 /// stays redacted.
 #[derive(Clone, Debug)]
@@ -532,7 +216,7 @@ pub struct OAuthTokenRequest {
     pub client_secret: Option<SecretValue>,
     pub auth_method: TokenEndpointAuthMethod,
     pub grant: OAuthTokenGrant,
-    /// RFC 8707 resource indicator, sent when the grant is audience-bound.
+    /// RFC 8707 resource indicator, sent when the credential is audience-bound.
     pub resource: Option<String>,
     /// Present only for MCP OAuth. The official SDK owns these protocol facts
     /// while the surrounding request remains the generic broker contract.
@@ -541,14 +225,7 @@ pub struct OAuthTokenRequest {
 
 #[derive(Clone, Debug)]
 pub enum OAuthTokenGrant {
-    AuthorizationCode {
-        code: SecretValue,
-        redirect_uri: String,
-        code_verifier: SecretValue,
-    },
-    RefreshToken {
-        refresh_token: SecretValue,
-    },
+    RefreshToken { refresh_token: SecretValue },
 }
 
 #[derive(Clone, Debug)]
@@ -564,7 +241,7 @@ pub struct OAuthTokenResponse {
 pub enum OAuthTokenError {
     /// The authorization server rejected the grant itself (`invalid_grant`):
     /// the code or refresh token is invalid, expired, or revoked. Callers
-    /// should mark the grant as needing reauthorization.
+    /// should mark the credential as needing reauthorization.
     #[error("authorization server rejected the grant (invalid_grant){}", format_description(.description))]
     InvalidGrant { description: Option<String> },
 
@@ -617,16 +294,6 @@ pub(crate) fn token_request_wire(
 ) -> Result<TokenRequestWire, OAuthTokenError> {
     let mut form: Vec<(&'static str, String)> = Vec::new();
     match &request.grant {
-        OAuthTokenGrant::AuthorizationCode {
-            code,
-            redirect_uri,
-            code_verifier,
-        } => {
-            form.push(("grant_type", "authorization_code".to_owned()));
-            form.push(("code", code.expose().to_owned()));
-            form.push(("redirect_uri", redirect_uri.clone()));
-            form.push(("code_verifier", code_verifier.expose().to_owned()));
-        }
         OAuthTokenGrant::RefreshToken { refresh_token } => {
             form.push(("grant_type", "refresh_token".to_owned()));
             form.push(("refresh_token", refresh_token.expose().to_owned()));
@@ -915,100 +582,14 @@ mod tests {
     }
 
     #[test]
-    fn pkce_challenge_matches_rfc_7636_appendix_b_vector() {
-        let verifier = SecretValue::new("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk");
-
-        let challenge = pkce_challenge_s256(&verifier);
-
-        assert_eq!(challenge, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
-    }
-
-    #[test]
-    fn generated_state_and_verifier_are_distinct_and_url_safe() {
-        let state = generate_state();
-        let verifier = generate_pkce_verifier();
-
-        assert_eq!(state.len(), 43);
-        assert_eq!(verifier.expose().len(), 43);
-        assert_ne!(state, verifier.expose());
-        assert!(
-            state
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
-        );
-    }
-
-    #[test]
-    fn authorization_urls_carry_pkce_state_scope_and_resource() {
-        let client = client_record();
-
-        let url = build_authorization_url(
-            &client,
-            "https://lightspeed.example.com/ingress/credentials/callback",
-            &["repo".to_owned(), "read:user".to_owned()],
-            "state-123",
-            "challenge-456",
-            Some("https://crm.example.com/mcp"),
-        );
-
-        assert!(url.starts_with("https://github.com/login/oauth/authorize?"));
-        assert!(url.contains("response_type=code"));
-        assert!(url.contains("client_id=Iv1.abc123"));
-        assert!(url.contains(
-            "redirect_uri=https%3A%2F%2Flightspeed.example.com%2Fingress%2Fcredentials%2Fcallback"
-        ));
-        assert!(url.contains("state=state-123"));
-        assert!(url.contains("code_challenge=challenge-456"));
-        assert!(url.contains("code_challenge_method=S256"));
-        assert!(url.contains("scope=repo%20read%3Auser"));
-        assert!(url.contains("resource=https%3A%2F%2Fcrm.example.com%2Fmcp"));
-    }
-
-    #[test]
-    fn flow_status_derives_from_outcome_and_expiry() {
-        let mut flow = CreateCredentialFlowRecord {
-            flow_id: CredentialFlowId::new("authflow_1"),
-            client_id: OAuthClientId::new("github"),
-            provider_id: "github".to_owned(),
-            provider_kind: CredentialProviderKind::CustomOAuth,
-            grant_exposure: CredentialGrantExposure::Brokered,
-            created_by: Attribution::Local,
-            state_hash: state_hash("state-123"),
-            pkce_verifier_secret: SecretId::new("authsec_pkce"),
-            redirect_uri: "https://lightspeed.example.com/ingress/credentials/callback".to_owned(),
-            scopes: Vec::new(),
-            audience: None,
-            expected_issuer: None,
-            require_issuer: false,
-            expires_at_ms: 100,
-            created_at_ms: 10,
-        }
-        .into_record();
-
-        assert_eq!(flow.status(50), CredentialFlowStatus::Pending);
-        assert_eq!(flow.status(100), CredentialFlowStatus::Expired);
-
-        flow.completed_at_ms = Some(60);
-        flow.grant_id = Some(CredentialGrantId::new("authgrant_1"));
-        assert_eq!(flow.status(200), CredentialFlowStatus::Completed);
-
-        flow.grant_id = None;
-        flow.error = Some("access_denied".to_owned());
-        assert_eq!(flow.status(70), CredentialFlowStatus::Failed);
-    }
-
-    #[test]
     fn token_request_wire_encodes_basic_auth_without_body_credentials() {
         let request = OAuthTokenRequest {
             token_endpoint: "https://as.example.com/token".to_owned(),
             remote_client_id: "client-1".to_owned(),
             client_secret: Some(SecretValue::new("secret-1")),
             auth_method: TokenEndpointAuthMethod::ClientSecretBasic,
-            grant: OAuthTokenGrant::AuthorizationCode {
-                code: SecretValue::new("code-1"),
-                redirect_uri: "https://lightspeed.example.com/ingress/credentials/callback"
-                    .to_owned(),
-                code_verifier: SecretValue::new("verifier-1"),
+            grant: OAuthTokenGrant::RefreshToken {
+                refresh_token: SecretValue::new("refresh-1"),
             },
             resource: Some("https://crm.example.com/mcp".to_owned()),
             mcp: None,
@@ -1022,12 +603,11 @@ mod tests {
         );
         assert!(
             wire.form
-                .contains(&("grant_type", "authorization_code".to_owned()))
+                .contains(&("grant_type", "refresh_token".to_owned()))
         );
-        assert!(wire.form.contains(&("code", "code-1".to_owned())));
         assert!(
             wire.form
-                .contains(&("code_verifier", "verifier-1".to_owned()))
+                .contains(&("refresh_token", "refresh-1".to_owned()))
         );
         assert!(
             wire.form

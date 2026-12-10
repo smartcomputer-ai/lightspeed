@@ -6,6 +6,7 @@ use ::mcp::{
 use async_trait::async_trait;
 use credentials::{RequestHeaderValue, RequestHeaders};
 use sqlx::Row;
+use uuid::Uuid;
 
 use crate::PgStore;
 
@@ -163,13 +164,14 @@ impl PgStore {
                 allow_private_network,
                 auth_policy,
                 auth_metadata_json,
-                auth_grant_id,
+                credential_id,
+                credential_vault_id,
                 status,
                 revision,
                 created_at_ms,
                 updated_at_ms
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
             ON CONFLICT (universe_id, server_id) DO NOTHING
             RETURNING server_id
             "#,
@@ -191,17 +193,18 @@ impl PgStore {
         .bind(auth_metadata_json)
         .bind(
             record
-                .auth_grant_id
+                .credential_id
                 .as_ref()
-                .map(|grant_id| grant_id.as_str()),
+                .map(|credential_id| credential_id.as_str()),
         )
+        .bind(record.credential_vault_id)
         .bind(status_to_str(record.status))
         .bind(u64_to_i64(record.revision, "revision")?)
         .bind(record.created_at_ms)
         .bind(record.updated_at_ms)
         .fetch_optional(&mut *tx)
         .await
-        .map_err(|error| mcp_sql_error("insert mcp server", error))?;
+        .map_err(|error| mcp_write_error("insert mcp server", error))?;
 
         if inserted.is_none() {
             return Err(McpRegistryError::AlreadyExists {
@@ -241,11 +244,12 @@ impl PgStore {
                 allow_private_network = $13,
                 auth_policy = $14,
                 auth_metadata_json = $15,
-                auth_grant_id = $16,
-                status = $17,
-                revision = $18,
-                updated_at_ms = $19
-            WHERE universe_id = $1 AND server_id = $2 AND revision = $20
+                credential_id = $16,
+                credential_vault_id = $17,
+                status = $18,
+                revision = $19,
+                updated_at_ms = $20
+            WHERE universe_id = $1 AND server_id = $2 AND revision = $21
             RETURNING server_id
             "#,
         )
@@ -266,17 +270,18 @@ impl PgStore {
         .bind(auth_metadata_json)
         .bind(
             replaced
-                .auth_grant_id
+                .credential_id
                 .as_ref()
-                .map(|grant_id| grant_id.as_str()),
+                .map(|credential_id| credential_id.as_str()),
         )
+        .bind(replaced.credential_vault_id)
         .bind(status_to_str(replaced.status))
         .bind(u64_to_i64(replaced.revision, "revision")?)
         .bind(replaced.updated_at_ms)
         .bind(u64_to_i64(guard_revision, "revision")?)
         .fetch_optional(&mut *tx)
         .await
-        .map_err(|error| mcp_sql_error("write mcp server", error))?;
+        .map_err(|error| mcp_write_error("write mcp server", error))?;
         if updated.is_none() {
             return Ok(None);
         }
@@ -300,45 +305,46 @@ impl PgStore {
         if !record.headers.is_empty() {
             let mut names = Vec::with_capacity(record.headers.len());
             let mut literals = Vec::with_capacity(record.headers.len());
-            let mut grants = Vec::with_capacity(record.headers.len());
+            let mut credentials = Vec::with_capacity(record.headers.len());
+            let mut credential_vaults: Vec<Option<Uuid>> = Vec::with_capacity(record.headers.len());
             for (name, value) in &record.headers {
                 names.push(name.clone());
                 match value {
                     RequestHeaderValue::Literal { value } => {
                         literals.push(Some(value.clone()));
-                        grants.push(None);
+                        credentials.push(None);
+                        credential_vaults.push(None);
                     }
-                    RequestHeaderValue::Credential { grant_id } => {
+                    RequestHeaderValue::Credential {
+                        credential_id,
+                        vault_id,
+                    } => {
                         literals.push(None);
-                        grants.push(Some(grant_id.as_str().to_owned()));
+                        credentials.push(Some(credential_id.as_str().to_owned()));
+                        credential_vaults.push(*vault_id);
                     }
                 }
             }
             sqlx::query(
                 r#"
-                INSERT INTO mcp_server_headers (universe_id, server_id, name, literal_value, grant_id)
-                SELECT $1, $2, header.name, header.literal_value, header.grant_id
-                FROM UNNEST($3::text[], $4::text[], $5::text[])
-                    AS header (name, literal_value, grant_id)
+                INSERT INTO mcp_server_headers (
+                    universe_id, server_id, name, literal_value, credential_id, credential_vault_id
+                )
+                SELECT $1, $2, header.name, header.literal_value, header.credential_id,
+                    header.credential_vault_id
+                FROM UNNEST($3::text[], $4::text[], $5::text[], $6::uuid[])
+                    AS header (name, literal_value, credential_id, credential_vault_id)
                 "#,
             )
             .bind(universe_id)
             .bind(record.server_id.as_str())
             .bind(&names)
             .bind(&literals)
-            .bind(&grants)
+            .bind(&credentials)
+            .bind(&credential_vaults)
             .execute(&mut *tx)
             .await
-            .map_err(|error| {
-                if foreign_key_constraint(&error) == Some(HEADER_GRANT_FK) {
-                    McpRegistryError::InvalidInput {
-                        message: "a custom header references a credential that does not exist"
-                            .to_owned(),
-                    }
-                } else {
-                    mcp_sql_error("write mcp server headers", error)
-                }
-            })?;
+            .map_err(|error| mcp_write_error("write mcp server headers", error))?;
         }
         let written = select_server(&mut *tx, universe_id, &record.server_id, false)
             .await?
@@ -352,7 +358,32 @@ impl PgStore {
     }
 }
 
-const HEADER_GRANT_FK: &str = "mcp_server_headers_grant_fk";
+const SERVER_CREDENTIAL_FK: &str = "mcp_servers_credential_fk";
+const SERVER_CREDENTIAL_VAULT_FK: &str = "mcp_servers_credential_vault_fk";
+const HEADER_CREDENTIAL_FK: &str = "mcp_server_headers_credential_fk";
+const HEADER_CREDENTIAL_VAULT_FK: &str = "mcp_server_headers_credential_vault_fk";
+
+/// The refusal a write of a server or its headers meets when a credential
+/// reference does not hold: the credential is not in the vault it names, or
+/// the vault is not one of the universe's.
+fn mcp_write_error(action: &str, error: sqlx::Error) -> McpRegistryError {
+    let message = match foreign_key_constraint(&error) {
+        Some(SERVER_CREDENTIAL_FK) => "the MCP server's credential does not exist in that vault",
+        Some(SERVER_CREDENTIAL_VAULT_FK) => {
+            "the vault of the MCP server's credential is not attached to this universe"
+        }
+        Some(HEADER_CREDENTIAL_FK) => {
+            "a custom header references a credential that does not exist in that vault"
+        }
+        Some(HEADER_CREDENTIAL_VAULT_FK) => {
+            "a custom header names a credential vault that is not attached to this universe"
+        }
+        _ => return mcp_sql_error(action, error),
+    };
+    McpRegistryError::InvalidInput {
+        message: message.to_owned(),
+    }
+}
 
 /// Every column of a server row plus its header rows folded into one JSON
 /// array, so reads, lists and post-write reads decode the whole document.
@@ -371,7 +402,8 @@ const SERVER_COLUMNS: &str = r#"
     s.allow_private_network,
     s.auth_policy,
     s.auth_metadata_json,
-    s.auth_grant_id,
+    s.credential_id,
+    s.credential_vault_id,
     s.status,
     s.revision,
     s.created_at_ms,
@@ -382,7 +414,8 @@ const SERVER_COLUMNS: &str = r#"
                 jsonb_build_object(
                     'name', h.name,
                     'literal_value', h.literal_value,
-                    'grant_id', h.grant_id
+                    'credential_id', h.credential_id,
+                    'credential_vault_id', h.credential_vault_id
                 )
                 ORDER BY h.name
             )
@@ -432,7 +465,8 @@ fn foreign_key_constraint(error: &sqlx::Error) -> Option<&str> {
 struct HeaderRow {
     name: String,
     literal_value: Option<String>,
-    grant_id: Option<String>,
+    credential_id: Option<String>,
+    credential_vault_id: Option<Uuid>,
 }
 
 fn headers_from_json(value: serde_json::Value) -> Result<RequestHeaders, McpRegistryError> {
@@ -442,14 +476,15 @@ fn headers_from_json(value: serde_json::Value) -> Result<RequestHeaders, McpRegi
         })?;
     rows.into_iter()
         .map(|row| {
-            let value = match (row.literal_value, row.grant_id) {
+            let value = match (row.literal_value, row.credential_id) {
                 (Some(value), None) => RequestHeaderValue::Literal { value },
-                (None, Some(grant_id)) => RequestHeaderValue::Credential {
-                    grant_id: credentials::CredentialGrantId::try_new(grant_id).map_err(
+                (None, Some(credential_id)) => RequestHeaderValue::Credential {
+                    credential_id: credentials::CredentialId::try_new(credential_id).map_err(
                         |error| McpRegistryError::Store {
-                            message: format!("decode mcp header grant id: {error}"),
+                            message: format!("decode mcp header credential id: {error}"),
                         },
                     )?,
+                    vault_id: row.credential_vault_id,
                 },
                 _ => {
                     return Err(McpRegistryError::Store {
@@ -486,9 +521,9 @@ fn server_record_from_row(
     let auth_metadata_json: serde_json::Value = row
         .try_get("auth_metadata_json")
         .map_err(|error| mcp_sql_error("decode mcp auth metadata", error))?;
-    let auth_grant_id: Option<String> = row
-        .try_get("auth_grant_id")
-        .map_err(|error| mcp_sql_error("decode mcp credential grant id", error))?;
+    let credential_id: Option<String> = row
+        .try_get("credential_id")
+        .map_err(|error| mcp_sql_error("decode mcp credential id", error))?;
     let status: String = row
         .try_get("status")
         .map_err(|error| mcp_sql_error("decode mcp status", error))?;
@@ -529,12 +564,15 @@ fn server_record_from_row(
             .try_get("allow_private_network")
             .map_err(|error| mcp_sql_error("decode mcp private-network flag", error))?,
         auth_policy: auth_policy_from_columns(&auth_policy, auth_metadata_json)?,
-        auth_grant_id: auth_grant_id
-            .map(credentials::CredentialGrantId::try_new)
+        credential_id: credential_id
+            .map(credentials::CredentialId::try_new)
             .transpose()
             .map_err(|error| McpRegistryError::Store {
-                message: format!("decode mcp credential grant id: {error}"),
+                message: format!("decode mcp credential id: {error}"),
             })?,
+        credential_vault_id: row
+            .try_get("credential_vault_id")
+            .map_err(|error| mcp_sql_error("decode mcp credential vault id", error))?,
         headers: headers_from_json(headers_json)?,
         status: status_from_str(&status)?,
         revision: i64_to_u64(revision, "revision")?,
@@ -756,6 +794,38 @@ fn mcp_sql_error(action: &str, error: sqlx::Error) -> McpRegistryError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credential_reference_constraints_are_the_migrated_ones() {
+        for constraint in [
+            SERVER_CREDENTIAL_FK,
+            SERVER_CREDENTIAL_VAULT_FK,
+            HEADER_CREDENTIAL_FK,
+            HEADER_CREDENTIAL_VAULT_FK,
+        ] {
+            assert!(
+                crate::migrations::migrated_constraint_exists(constraint),
+                "{constraint}"
+            );
+        }
+    }
+
+    #[test]
+    fn stored_header_rows_carry_their_vault() {
+        let vault_id = Uuid::from_u128(3);
+        let headers = headers_from_json(serde_json::json!([
+            {
+                "name": "x-api-key",
+                "literal_value": null,
+                "credential_id": "cred_1",
+                "credential_vault_id": vault_id,
+            },
+            { "name": "x-title", "literal_value": "Lightspeed", "credential_id": null, "credential_vault_id": null },
+        ]))
+        .expect("decode rows");
+        assert_eq!(headers["x-api-key"].vault_id(), Some(vault_id));
+        assert_eq!(headers["x-title"].vault_id(), None);
+    }
 
     #[test]
     fn stored_execution_values_round_trip_and_pass_the_check() {

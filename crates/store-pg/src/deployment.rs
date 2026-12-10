@@ -90,11 +90,25 @@ pub async fn create_universe_with_handle(
     universe_id: Uuid,
     handle: Option<&str>,
 ) -> Result<bool, PgStoreError> {
-    create_universe_with_configuration(pool, universe_id, handle, &BTreeMap::new(), false, None)
-        .await
+    create_universe_with_configuration(
+        pool,
+        universe_id,
+        handle,
+        &BTreeMap::new(),
+        false,
+        None,
+        &[],
+    )
+    .await
 }
 
 /// Creation settings are atomic and never overwrite an existing universe.
+///
+/// A new universe gets its own vault, with the universe's id, and a vault
+/// list that starts with it and continues with `shared_vaults` in order,
+/// checked as [`put_universe_vaults`](crate::put_universe_vaults) checks
+/// them. `shared_vaults` is ignored when the universe already existed. The
+/// id of a shared vault is refused.
 pub async fn create_universe_with_configuration(
     pool: &PgPool,
     universe_id: Uuid,
@@ -102,12 +116,15 @@ pub async fn create_universe_with_configuration(
     metadata: &BTreeMap<String, String>,
     protected: bool,
     expires_at_ms: Option<i64>,
+    shared_vaults: &[Uuid],
 ) -> Result<bool, PgStoreError> {
     validate_universe_metadata(metadata)?;
     validate_protection_expiry(protected, expires_at_ms)?;
     validate_expiry(expires_at_ms)?;
+    crate::vaults::validate_shared_list(shared_vaults)?;
     let mut tx = pool.begin().await?;
-    // Serialize creation with finalization, including the gap after row deletion.
+    // Serialize creation with finalization, including the gap after row
+    // deletion, and with shared vault creation, which takes the same lock.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(universe_id.to_string())
         .execute(&mut *tx)
@@ -118,6 +135,9 @@ pub async fn create_universe_with_configuration(
     if unavailable {
         return Err(PgStoreError::UniverseDeleted { universe_id });
     }
+    if crate::vaults::shared_vault_exists(&mut tx, universe_id).await? {
+        return Err(PgStoreError::UniverseIdTaken { universe_id });
+    }
     validate_expiry(expires_at_ms)?;
     let result = sqlx::query(
         "INSERT INTO universes (universe_id, handle, metadata_json, protected, expires_at_ms) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (universe_id) DO NOTHING"
@@ -125,8 +145,13 @@ pub async fn create_universe_with_configuration(
         .bind(handle.map_or_else(|| default_universe_handle(universe_id), str::to_owned))
         .bind(serde_json::json!(metadata)).bind(protected).bind(expires_at_ms)
         .execute(&mut *tx).await?;
+    let created = result.rows_affected() > 0;
+    if created {
+        crate::vaults::require_shared_vaults(&mut tx, shared_vaults).await?;
+        crate::vaults::create_own_vault(&mut tx, universe_id, shared_vaults).await?;
+    }
     tx.commit().await?;
-    Ok(result.rows_affected() > 0)
+    Ok(created)
 }
 
 /// Rename a universe without changing its identity; the previous handle is
@@ -239,11 +264,14 @@ pub async fn list_universe_object_keys(
 }
 
 /// Delete the universe row; every universe-scoped table cascades from it,
-/// including its keys. `false` when the universe did not exist.
+/// including its keys, its own credential vault with everything in it, and
+/// its vault list. Shared vaults it had are untouched. `false` when the
+/// universe did not exist.
 ///
 /// Deferrable foreign keys between universe-scoped tables (environments to
-/// registration keys, environment credentials to auth objects) are checked
-/// at commit, so the cascade order between their tables does not matter.
+/// registration keys, references to credentials and to the vault list) are
+/// checked at commit, so the cascade order between their tables does not
+/// matter.
 pub async fn delete_universe(pool: &PgPool, universe_id: Uuid) -> Result<bool, PgStoreError> {
     let mut tx = pool.begin().await?;
     let protected: Option<bool> =
@@ -301,11 +329,14 @@ fn count_to_u64(value: i64) -> u64 {
 }
 
 fn validate_universe_metadata(metadata: &BTreeMap<String, String>) -> Result<(), PgStoreError> {
-    environment_protocol::metadata::validate_caller_metadata(metadata).map_err(|error| {
-        PgStoreError::InvalidUniverseConfiguration {
-            message: error.to_string(),
-        }
-    })
+    validate_metadata(metadata)
+        .map_err(|message| PgStoreError::InvalidUniverseConfiguration { message })
+}
+
+/// The bounded caller metadata universes and shared vaults carry.
+pub(crate) fn validate_metadata(metadata: &BTreeMap<String, String>) -> Result<(), String> {
+    environment_protocol::metadata::validate_caller_metadata(metadata)
+        .map_err(|error| error.to_string())
 }
 fn validate_protection_expiry(protected: bool, expiry: Option<i64>) -> Result<(), PgStoreError> {
     if protected && expiry.is_some() {

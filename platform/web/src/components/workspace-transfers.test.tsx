@@ -1854,3 +1854,63 @@ it("keeps the selection and reports a conflict when the workspace changed", asyn
   expect(mocks.renamed).not.toHaveBeenCalled();
   expect(selectedCount()).toBe("2 selected");
 });
+
+/// Makes an installed template own the workspace, with these contents.
+function own(contents: "managed" | "open") {
+  const reads = mocks.api.getMockImplementation()!;
+  mocks.api.mockImplementation(async (method: string, path: string, ...rest: unknown[]) =>
+    method === "GET" && path === "/api/v1/platform/universes/u/templates"
+      ? {
+          templates: [],
+          resources: [{
+            kind: "workspace", resourceId: "ws", contents, templateId: "t-skills", templateHandle: "skills", templateDisplayName: "Skills kit",
+          }],
+        }
+      : reads(method, path, ...rest));
+}
+async function ownershipRead() {
+  await waitForUi(() => expect(transferClient.getQueryState(["universe-templates", "u"])?.status).toBe("success"));
+}
+const disabled = (...labels: string[]) => labels.map((label) => item(label)?.hasAttribute("disabled"));
+
+it("keeps a managed workspace read-only throughout, and names its template", async () => {
+  own("managed");
+  await render();
+  await ownershipRead();
+  await menu("Folder actions: docs");
+  expect(["New file", "New folder", "Upload files", "Upload folder", "Rename…", "Delete folder…"].map(item)).toEqual([undefined, undefined, undefined, undefined, undefined, undefined]);
+  expect(item("Download as ZIP")?.hasAttribute("disabled")).toBe(false);
+  await menu("Folder actions: docs");
+  await menu("File actions: docs/a #?.txt");
+  expect(["Upload replacement…", "Rename…", "Delete file…"].map(item)).toEqual([undefined, undefined, undefined]);
+  await menu("File actions: docs/a #?.txt");
+  await menu("Workspace actions");
+  expect(item("Select files and folders")).toBeUndefined();
+  expect(disabled("Rename workspace…", "Delete workspace…")).toEqual([true, true]);
+  expect(document.querySelector('[role="menu"]')?.textContent).toContain("Managed by template Skills kit");
+  expect(writes()).toEqual([]);
+});
+
+it("neither drags nor drops into a managed workspace", async () => {
+  own("managed");
+  await render(true);
+  await ownershipRead();
+  expect(["docs", "docs/a #?.txt"].map((path) => treeEntry(path).getAttribute("draggable"))).toEqual(["false", "false"]);
+  expect((await entryDrag("dragstart", treeEntry("docs"), internalTransfer())).defaultPrevented).toBe(true);
+  expect((await drag("dragover", treeEntry("docs"))).dropEffect).toBe("none");
+  await drag("drop", treeEntry("docs"));
+  expect(writes()).toEqual([]);
+});
+
+it("writes an open owned workspace's files, but neither renames nor deletes the workspace", async () => {
+  own("open");
+  await render();
+  await ownershipRead();
+  await menu("Folder actions: docs");
+  expect(disabled("New file", "New folder", "Upload files", "Upload folder", "Rename…", "Delete folder…")).toEqual([false, false, false, false, false, false]);
+  await menu("Folder actions: docs");
+  await menu("Workspace actions");
+  expect(disabled("New file", "Upload files", "Select files and folders", "Rename workspace…", "Delete workspace…")).toEqual([false, false, false, true, true]);
+  expect(document.querySelector('[role="menu"]')?.textContent).toContain("Created by template Skills kit");
+  expect(writes()).toEqual([]);
+});

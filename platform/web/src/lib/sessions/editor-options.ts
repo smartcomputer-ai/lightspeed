@@ -1,9 +1,11 @@
 import { useActionPermissions } from "@/lib/permissions";
 import { useMcpToolDiscoverySource } from "@/lib/mcp/tool-discovery";
 import { useQuery } from "@tanstack/react-query";
-import { modelLabel, useModelDefaults, useModelDiscovery } from "@/lib/model-defaults";
+import { useMemo } from "react";
+import { defaultModelChoiceLabel, useModelDefaults, useModelDiscovery } from "@/lib/model-defaults";
 import { api, type ProfileSummary } from "@/api";
 import { openEnvironmentsQuery } from "@/lib/environments";
+import { useTemplateOwnership } from "@/lib/templates";
 import type {
   McpServerOption,
   WorkspaceOption,
@@ -35,12 +37,23 @@ export function useSessionConfigEditorOptions(
   const environments = useQuery({ ...openEnvironmentsQuery(universeId), enabled });
   const permissions = useActionPermissions(enabled ? universeId : undefined);
   const mcpToolDiscovery = useMcpToolDiscoverySource(universeId);
+  // A managed workspace is offered read only: the Platform refuses an edit
+  // attachment of one.
+  const ownership = useTemplateOwnership(enabled ? universeId : undefined);
+  const managedWorkspaces = useMemo(() => workspaces.data?.map((workspace) => {
+    const owner = ownership.workspaceOwner(workspace.workspaceId);
+    return owner?.contents === "managed" ? { ...workspace, managedBy: owner } : workspace;
+  }), [workspaces.data, ownership]);
   return {
     mcpServers: servers.data,
-    workspaces: workspaces.data,
+    workspaces: managedWorkspaces,
     workspacesLoading: workspaces.isLoading,
     models: models.data?.models,
-    defaultModelLabel: defaults.data?.agentRun ? `Universe default · ${modelLabel(defaults.data.agentRun)}` : "Universe default",
+    apiKinds: models.data?.apiKinds,
+    defaultModelLabel: defaultModelChoiceLabel(defaults.data),
+    /// The model a config that leaves the model unset runs with, for showing
+    /// that model's defaults as placeholders.
+    defaultModel: defaults.data?.agentRun ?? null,
     profiles: profiles.data,
     environments: environments.data,
     mcpToolDiscovery: permissions.can("configureResource") ? mcpToolDiscovery : undefined,

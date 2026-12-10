@@ -54,12 +54,13 @@ the program that will use it.
 
 ## Choose a credential source
 
-The source picker lists the credentials in the universe that can be bound:
+The source picker lists the credentials in the universe and its shared vaults
+that can be bound:
 
 | Source | What the process receives |
 | --- | --- |
 | Environment secret | The stored opaque value. |
-| Retrievable access credential | A bearer value obtained through its grant: a token created with the retrievable option, or a GitHub installation credential, which supplies a short-lived installation token. |
+| Retrievable access credential | A bearer value: a token created with the retrievable option, or a GitHub installation credential, which supplies a short-lived installation token. |
 | Model-provider API key | The stored key of an active model API key provider. |
 
 Every credential has an exposure, chosen when it is created and fixed
@@ -74,7 +75,7 @@ afterwards:
 
 Binding requires a retrievable credential, and the runtime checks this both
 when the binding is made and each time it is resolved for a process or job.
-Environment secrets and GitHub installation credentials granted on the
+Environment secrets and GitHub installation credentials connected on the
 **Credentials** page are created retrievable. For a pasted token, select **Retrievable by environments and
 trusted services** when you create it. A brokered credential does not appear
 in the picker, and the dialog says how many were left out. To use one in an
@@ -122,9 +123,9 @@ access.
 
 Bindings store references rather than secret values. Just before dispatching
 the process or admitting the job group, the runtime resolves the sources.
-Grants are checked for status, expiry, and audience. Suitable OAuth grants can
-refresh through their stored refresh path, and GitHub App installations can
-mint installation tokens. Provider API keys and static imported values are
+Credentials are checked for status, expiry, and audience. Suitable OAuth
+credentials can refresh through their stored refresh path, and GitHub App
+installations can mint installation tokens. Provider API keys and static imported values are
 read from their stored records.
 
 That resolution happens when the runtime submits the work to the environment.
@@ -150,11 +151,11 @@ every variable bound to it supplies the new value to the next process or job
 without any binding changing. Processes already running and jobs already
 admitted keep the old value. Environment secrets and tokens can be replaced;
 OAuth and GitHub App credentials renew themselves instead. From the CLI, use
-`lightspeed credential replace ID --token-stdin`, which keeps the
+`lightspeed credential replace ID --secret-stdin`, which keeps the
 credential's settings. A pipeline that holds the value in a secret store can
-declare the whole credential with `lightspeed credential put ID --token-env
+declare the whole credential with `lightspeed credential put ID --secret-env
 VARIABLE`: it creates the credential when missing, applies changed settings,
-replaces the token only when it differs, and changes nothing when repeated.
+replaces the secret only when it differs, and changes nothing when repeated.
 
 To move a variable to a different credential instead, assign the same
 environment-variable name to that credential and verify a new process. Revoke
@@ -162,7 +163,7 @@ the old credential once its other users no longer need it. Custom credential
 IDs must be unique; a revoked ID cannot be reused.
 
 Choose **Unassign variable** to remove a binding while retaining its stored
-credential. Removing a binding or revoking a grant affects future resolution;
+credential. Removing a binding or revoking a credential affects future resolution;
 it cannot remove a value already held by a running process or admitted job.
 It also does not erase files or other copies the program created.
 
@@ -173,11 +174,11 @@ The effects on the machine depend on its source; see
 ## Use the CLI or API
 
 With the [CLI connection settings](../using-lightspeed/sessions-and-runs.md#continue-from-the-cli)
-configured, bind a stored grant by reference:
+configured, bind a stored credential by reference:
 
 ```bash
 target/debug/lightspeed environment credentials bind "<environment-id>" \
-  --env-name ACORN_RELEASE_TOKEN --grant "<credential-id>"
+  --env-name ACORN_RELEASE_TOKEN --credential "<credential-id>"
 target/debug/lightspeed environment credentials list "<environment-id>"
 ```
 
@@ -195,26 +196,26 @@ The params for `environments/credentials/bind` use the same reference model:
   "environmentId": "<environment-id>",
   "envName": "ACORN_RELEASE_TOKEN",
   "source": {
-    "type": "authGrant",
-    "grantId": "<credential-id>"
+    "type": "credential",
+    "credentialId": "<credential-id>"
   }
 }
 ```
 
-For `authProviderCredential`, the `providerId` field names the credential
+For `providerKey`, the `providerId` field names the credential
 record of a model API key provider, commonly `model:openai`, rather than the
 session's model route ID `openai`. The CLI uses `--provider-id` for that
-source. Supply exactly one of `--grant` and `--provider-id`. Exact types and
+source. Supply exactly one of `--credential` and `--provider-id`. Exact types and
 list/unbind methods are in the
 [API reference](../../../crates/api/contract/api-reference.md).
 
 A credential made from the CLI is brokered unless it is created with
-`--retrievable`, on `lightspeed credential put`, `lightspeed credential
-login` and `lightspeed credential github installation grant`:
+`--retrievable`, on `lightspeed credential put` and `lightspeed credential
+github installation connect`:
 
 ```bash
 target/debug/lightspeed credential put acorn-release-token \
-  --token-env ACORN_RELEASE_TOKEN --retrievable
+  --secret-env ACORN_RELEASE_TOKEN --retrievable
 ```
 
 Declaring an existing credential again with a different exposure is refused;
@@ -243,7 +244,7 @@ checks like the one above rather than printing credentials into the transcript.
 | The variable is absent | Check the target environment and exact name, then start a new process rather than continuing one already running. |
 | Submission reports an environment-variable collision | Remove the bound name from explicit command or job `env`. |
 | Credential resolution fails before execution | Check that the referenced source is active, unexpired, and suitable for the requested audience. A message that the source "may not be bound into an environment" means the credential is brokered or the provider is not a model API key provider: bind a retrievable credential under that variable name. |
-| Resolution fails with `credential ID has no value yet` | The credential was created without a value. Choose **Set value** on its row in **Credentials**, or run `lightspeed credential replace ID --token-stdin`, then start a new process. |
+| Resolution fails with `credential ID has no value yet` | The credential was created without a value. Choose **Set value** on its row in **Credentials**, or run `lightspeed credential replace ID --secret-stdin`, then start a new process. |
 | The credential is missing from the source picker | It is brokered. Add a retrievable credential with the same value and assign that one. |
 | A profile change did not rotate the machine's token | Profiles do not manage credentials. Change the environment binding directly. |
 | A queued job uses an old token | Its values were resolved at admission. Submit new work after updating the binding. |

@@ -1,9 +1,11 @@
 import { z } from "zod";
 import { universeIconSchema, universeIconColorSchema } from "./universe-appearance.js";
 import { universeRoleSchema } from "./access.js";
+import { workspaceIdSchema } from "./workspace-transfers.js";
 export * from "./access.js";
 export * from "./universe-appearance.js";
 export * from "./workspace-transfers.js";
+export * from "./template-files.js";
 
 export const externalSessionEngineSchema = z.strictObject({
   type: z.literal("external"),
@@ -24,6 +26,11 @@ export const universeHandleSchema = z
   .regex(/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/)
   .refine((handle) => !UUID_SHAPED.test(handle));
 
+/// A runtime profile id, mirrored from the runtime's rule so forms can check
+/// before sending: up to 128 bytes of ASCII letters, digits, `_`, `-`, `.`
+/// and `:`, starting with a letter or digit.
+export const profileIdSchema = z.string().max(128).regex(/^[A-Za-z0-9][A-Za-z0-9_.:-]*$/);
+
 export const universeUpdateSchema = z.object({
   name: z.string().min(1).max(100).optional(),
   icon: universeIconSchema.optional(),
@@ -31,6 +38,10 @@ export const universeUpdateSchema = z.object({
   status: z.enum(["active", "archived"]).optional(),
   /// Switches to change; others keep what they were.
   features: z.lazy(() => featureOverridesSchema).optional(),
+  /// The profile new sessions start from in the web UI unless a member
+  /// picks their own; null clears it. Only the Platform keeps it: the
+  /// runtime and API clients do not apply it.
+  defaultProfileId: profileIdSchema.nullable().optional(),
 });
 export type UniverseUpdateInput = z.infer<typeof universeUpdateSchema>;
 
@@ -42,11 +53,7 @@ export type MemberUpdateInput = z.infer<typeof memberUpdateSchema>;
 export const workspaceCreateSchema = z.object({
   /// Gateway workspace id; minted from the display name (or randomly) when
   /// omitted.
-  workspaceId: z
-    .string()
-    .regex(/^[a-z0-9][a-z0-9._-]*$/)
-    .max(80)
-    .optional(),
+  workspaceId: workspaceIdSchema.optional(),
   displayName: z.string().min(1).max(100).optional(),
 });
 export type WorkspaceCreateInput = z.infer<typeof workspaceCreateSchema>;
@@ -187,18 +194,22 @@ export {
   MAX_ANTHROPIC_IMAGE_BYTES,
   MAX_ATTACHMENT_BYTES,
   MAX_MESSAGE_ATTACHMENTS,
+  attachmentAccept,
+  attachmentAllowed,
   attachmentLimit,
+  attachmentNoun,
+  attachmentSummary,
   attachmentType,
   attachmentUploadSchema,
   messageAttachmentSchema,
   messageInputItems,
   messageRunConfig,
   messageRunOptionsSchema,
-  reasoningEffortTiers,
   sessionMessageSchema,
   sessionSteerSchema,
   type AttachmentKind,
   type AttachmentType,
+  type ModelInputType,
   type MessageAttachment,
   type MessageRunOptions,
 } from "./messages.js";

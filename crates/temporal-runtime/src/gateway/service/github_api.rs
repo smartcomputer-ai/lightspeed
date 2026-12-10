@@ -1,6 +1,6 @@
 //! GitHub App provider and installation API helpers.
 //!
-//! The private key in `credentials/providers/create` params is the third deliberate
+//! The private key in `providers/create` params is the third deliberate
 //! inbound-plaintext path: it is validated (must parse as an RSA PEM) and
 //! drafted into an encrypted secret record here, and never appears in views
 //! or logs.
@@ -29,22 +29,22 @@ impl std::fmt::Debug for CredentialProviderCreateDraft {
     }
 }
 
-/// A provider as `credentials/providers/create` registers it: a kind that
-/// takes a credential arrives with it.
+/// A provider as `providers/create` registers it: a kind that
+/// takes a secret arrives with it.
 pub(super) fn credential_provider_create_draft(
     params: CredentialProviderCreateParams,
     now_ms: i64,
 ) -> Result<CredentialProviderCreateDraft, AgentApiError> {
-    if params.credential.is_none() {
+    if params.secret.is_none() {
         match &params.config {
             api::CredentialProviderConfigInput::GitHubApp { .. } => {
                 return Err(AgentApiError::invalid_request(
-                    "github_app providers require the private key PEM as credential",
+                    "github_app providers require the private key PEM as secret",
                 ));
             }
             api::CredentialProviderConfigInput::ModelApiKey { .. } => {
                 return Err(AgentApiError::invalid_request(
-                    "model_api_key providers require the API key as credential",
+                    "model_api_key providers require the API key as secret",
                 ));
             }
             api::CredentialProviderConfigInput::ModelOAuth { .. }
@@ -61,8 +61,8 @@ pub(super) fn credential_provider_create_draft(
     Ok(draft)
 }
 
-/// Whether a provider kind holds a credential of its own.
-fn takes_credential(config: &api::CredentialProviderConfigInput) -> bool {
+/// Whether a provider kind holds a secret of its own.
+fn takes_secret(config: &api::CredentialProviderConfigInput) -> bool {
     matches!(
         config,
         api::CredentialProviderConfigInput::GitHubApp { .. }
@@ -70,9 +70,9 @@ fn takes_credential(config: &api::CredentialProviderConfigInput) -> bool {
     )
 }
 
-/// A provider's settings and, when one is given, its credential, each
-/// validated; a kind that takes no credential refuses one. The record is not
-/// validated as a whole, because a declaration that leaves the credential out
+/// A provider's settings and, when one is given, its secret, each
+/// validated; a kind that takes no secret refuses one. The record is not
+/// validated as a whole, because a declaration that leaves the secret out
 /// keeps the stored one: the caller validates the record it writes.
 fn credential_provider_draft(
     params: CredentialProviderCreateParams,
@@ -105,9 +105,9 @@ fn credential_provider_draft(
             api_base_url,
         } => {
             let secret = params
-                .credential
-                .map(|credential| {
-                    let private_key = credentials::SecretValue::new(credential);
+                .secret
+                .map(|value| {
+                    let private_key = credentials::SecretValue::new(value);
                     // Fail at registration, not at mint time.
                     credentials::validate_github_app_private_key(&private_key)
                         .map_err(|error| AgentApiError::invalid_request(error.to_string()))?;
@@ -124,12 +124,12 @@ fn credential_provider_draft(
         }
         api::CredentialProviderConfigInput::ModelApiKey { endpoint } => {
             let secret = params
-                .credential
-                .map(|credential| {
-                    let api_key = credentials::SecretValue::new(credential);
+                .secret
+                .map(|value| {
+                    let api_key = credentials::SecretValue::new(value);
                     if api_key.expose().trim().is_empty() {
                         return Err(AgentApiError::invalid_request(
-                            "model_api_key credential must not be empty",
+                            "model_api_key secret must not be empty",
                         ));
                     }
                     sealed(api_key, credentials::SECRET_KIND_MODEL_API_KEY)
@@ -143,30 +143,31 @@ fn credential_provider_draft(
             (config, secret)
         }
         api::CredentialProviderConfigInput::ModelOAuth {
-            grant_id,
+            credential_id,
             audience,
             endpoint,
         } => {
-            if params.credential.is_some() {
+            if params.secret.is_some() {
                 return Err(AgentApiError::invalid_request(
-                    "model_ocredential providers bind a grant and accept no credential",
+                    "model_oauth providers bind a credential and accept no secret",
                 ));
             }
-            let grant_id = credentials::CredentialGrantId::try_new(grant_id).map_err(|error| {
-                AgentApiError::invalid_request(format!("invalid credential grant id: {error}"))
-            })?;
+            let credential_id =
+                credentials::CredentialId::try_new(credential_id).map_err(|error| {
+                    AgentApiError::invalid_request(format!("invalid credential id: {error}"))
+                })?;
             let config =
                 credentials::CredentialProviderConfig::ModelOAuth(credentials::ModelOAuthConfig {
-                    grant_id,
+                    credential_id,
                     audience,
                     endpoint: endpoint.map(model_endpoint_config).transpose()?,
                 });
             (config, None)
         }
         api::CredentialProviderConfigInput::ModelEndpoint { endpoint } => {
-            if params.credential.is_some() {
+            if params.secret.is_some() {
                 return Err(AgentApiError::invalid_request(
-                    "model_endpoint providers accept no credential",
+                    "model_endpoint providers accept no secret",
                 ));
             }
             (
@@ -186,54 +187,58 @@ fn credential_provider_draft(
         config,
         credential_secret: secret.as_ref().map(|secret| secret.secret_id.clone()),
         status: credentials::CredentialProviderStatus::Active,
+        bindable: params.bindable,
         created_at_ms: now_ms,
     };
     Ok(CredentialProviderCreateDraft { secret, provider })
 }
 
-/// A provider as `credentials/providers/put` declares it, and whether the
-/// declaration removes the stored credential. Validated as create validates,
-/// so the rules cannot drift, except that the credential may be left out.
+/// A provider as `providers/put` declares it, and whether the
+/// declaration removes the stored secret. Validated as create validates,
+/// so the rules cannot drift, except that the secret may be left out.
 pub(super) fn credential_provider_put_draft(
     params: CredentialProviderPutParams,
     now_ms: i64,
 ) -> Result<(CredentialProviderCreateDraft, bool), AgentApiError> {
-    if params.clear_credential {
-        if params.credential.is_some() {
+    if params.clear_secret {
+        if params.secret.is_some() {
             return Err(AgentApiError::invalid_request(
-                "credential and clearCredential are mutually exclusive",
+                "secret and clearSecret are mutually exclusive",
             ));
         }
-        if !takes_credential(&params.config) {
+        if !takes_secret(&params.config) {
             return Err(AgentApiError::invalid_request(
-                "clearCredential applies only to providers that take a credential (modelApiKey, githubApp)",
+                "clearSecret applies only to providers that take a secret (modelApiKey, githubApp)",
             ));
         }
     }
     let draft = credential_provider_draft(
         CredentialProviderCreateParams {
+            vault: params.vault,
             provider_id: Some(params.provider_id),
             display_name: params.display_name,
             config: params.config,
-            credential: params.credential,
+            secret: params.secret,
+            bindable: params.bindable,
         },
         now_ms,
     )?;
-    Ok((draft, params.clear_credential))
+    Ok((draft, params.clear_secret))
 }
 
 /// Apply a validated declaration of a provider (see
 /// [`CredentialProviderPutParams`]): create it when it is missing, a model
 /// API key provider without its key when none is given; otherwise rewrite it
-/// where it differs. The credential is managed apart from the settings: one
-/// left out is kept, `clear_credential` removes it, and a given one is
+/// where it differs. The secret is managed apart from the settings: one
+/// left out is kept, `clear_secret` removes it, and a given one is
 /// stored when it differs from the stored one or the provider has none.
 pub(super) async fn declare_credential_provider(
     providers: &dyn credentials::CredentialProviderStore,
     secrets: &dyn credentials::SecretStore,
     draft: CredentialProviderCreateDraft,
-    clear_credential: bool,
+    clear_secret: bool,
     dry_run: bool,
+    vault: credentials_api::ProviderVault,
 ) -> Result<CredentialProviderPutResponse, AgentApiError> {
     let provider_id = draft.provider.provider_id.clone();
     let current = match providers.read_credential_provider(&provider_id).await {
@@ -241,24 +246,23 @@ pub(super) async fn declare_credential_provider(
         Err(credentials::CredentialRegistryError::ProviderNotFound { .. }) => None,
         Err(error) => return Err(map_credential_error(error)),
     };
-    let outcome = |record, created, credential_replaced| {
+    let outcome = |record, created, secret_replaced| {
         Ok(CredentialProviderPutResponse {
-            provider: credential_provider_view(record),
+            provider: credential_provider_view(record, vault.vault_id),
             created,
-            credential_replaced,
+            secret_replaced,
         })
     };
     let Some(current) = current else {
-        // Without a credential a model API key provider is created waiting
+        // Without a secret a model API key provider is created waiting
         // for its key; a GitHub App, which needs its private key, is refused.
-        draft
+        let created = draft
             .provider
             .clone()
-            .into_record()
-            .validate()
-            .map_err(map_credential_error)?;
+            .into_record_with_bindable_default(vault.bindable_default);
+        created.validate().map_err(map_credential_error)?;
         if dry_run {
-            return outcome(draft.provider.into_record(), true, false);
+            return outcome(created, true, false);
         }
         // The secret must exist before the provider row: credentials_providers
         // carries a foreign key into credentials_secrets.
@@ -278,13 +282,13 @@ pub(super) async fn declare_credential_provider(
             }
         };
     };
-    let mut declared = draft.provider.into_record();
-    declared.created_at_ms = current.created_at_ms;
-    // A stored credential belongs to its kind: one kind's API key is never
+    // An unset `bindable` keeps the stored setting.
+    let mut declared = draft.provider.into_replacement().into_record(&current);
+    // A stored secret belongs to its kind: one kind's API key is never
     // kept as another's private key, and a kind that takes none drops it.
     let same_kind = current.provider_kind == declared.provider_kind;
-    // The stored credential is compared here, where it can be read.
-    let credential_replaced = match (&draft.secret, &current.credential_secret) {
+    // The stored secret is compared here, where it can be read.
+    let secret_replaced = match (&draft.secret, &current.credential_secret) {
         (Some(_), None) => true,
         (Some(supplied), Some(stored)) if same_kind => {
             let (_, stored) = secrets
@@ -295,16 +299,16 @@ pub(super) async fn declare_credential_provider(
                 != credentials::secret_sha256_hex(supplied.value.expose())
         }
         (Some(_), Some(_)) => true,
-        (None, stored) => stored.is_some() && (clear_credential || !same_kind),
+        (None, stored) => stored.is_some() && (clear_secret || !same_kind),
     };
-    let new_secret = draft.secret.filter(|_| credential_replaced);
+    let new_secret = draft.secret.filter(|_| secret_replaced);
     declared.credential_secret = match &new_secret {
         Some(secret) => Some(secret.secret_id.clone()),
-        None if credential_replaced => None,
+        None if secret_replaced => None,
         None => current.credential_secret.clone(),
     };
     declared.validate().map_err(map_credential_error)?;
-    let unchanged = !credential_replaced && {
+    let unchanged = !secret_replaced && {
         let mut same_time = declared.clone();
         same_time.updated_at_ms = current.updated_at_ms;
         same_time == current
@@ -313,7 +317,7 @@ pub(super) async fn declare_credential_provider(
         return outcome(current, false, false);
     }
     if dry_run {
-        return outcome(declared, false, credential_replaced);
+        return outcome(declared, false, secret_replaced);
     }
     if let Some(secret) = &new_secret {
         secrets
@@ -325,7 +329,7 @@ pub(super) async fn declare_credential_provider(
     // giving a provider without one its first), so two concurrent
     // declarations never strand each other's secrets.
     let written = providers
-        .replace_credential_provider(declared, current.credential_secret.as_ref())
+        .replace_credential_provider(declared.into(), current.credential_secret.as_ref())
         .await;
     let record = match written {
         Ok(Some(record)) => record,
@@ -343,19 +347,23 @@ pub(super) async fn declare_credential_provider(
     };
     // The old credential is unreferenced now. A failed delete leaves an
     // unreachable sealed value behind, never a broken provider.
-    if credential_replaced
+    if secret_replaced
         && let Some(old) = &current.credential_secret
         && let Err(error) = secrets.delete_secret(old).await
     {
         tracing::warn!(provider_id = %provider_id, %error, "could not delete a replaced provider credential");
     }
-    outcome(record, false, credential_replaced)
+    outcome(record, false, secret_replaced)
 }
 
+/// A provider as reads return it, naming the vault that holds it.
 pub(super) fn credential_provider_view(
     record: credentials::CredentialProviderRecord,
+    vault_id: uuid::Uuid,
 ) -> api::CredentialProviderView {
     api::CredentialProviderView {
+        vault: vault_id.to_string(),
+        bindable: record.bindable,
         provider_id: record.provider_id.as_str().to_owned(),
         provider_kind: api_credential_provider_kind(record.provider_kind),
         display_name: record.display_name,
@@ -373,7 +381,7 @@ pub(super) fn credential_provider_view(
             }
             credentials::CredentialProviderConfig::ModelOAuth(config) => {
                 api::CredentialProviderConfigView::ModelOAuth {
-                    grant_id: config.grant_id.as_str().to_owned(),
+                    credential_id: config.credential_id.as_str().to_owned(),
                     audience: config.audience,
                     endpoint: config.endpoint.map(model_endpoint_view),
                 }
@@ -384,7 +392,7 @@ pub(super) fn credential_provider_view(
                 }
             }
         },
-        has_credential: record.credential_secret.is_some(),
+        has_secret: record.credential_secret.is_some(),
         status: match record.status {
             credentials::CredentialProviderStatus::Active => api::CredentialProviderStatus::Active,
             credentials::CredentialProviderStatus::NeedsConfiguration => {
@@ -402,6 +410,13 @@ pub(super) fn credential_provider_view(
 fn model_endpoint_config(
     endpoint: api::ModelEndpointConfig,
 ) -> Result<credentials::ModelEndpointConfig, AgentApiError> {
+    // A provider's header uses a credential of the provider's own vault.
+    if let Some(name) = request_header_vaults(&endpoint.headers).into_keys().next() {
+        return Err(AgentApiError::invalid_request(format!(
+            "model endpoint header {name} names a vault; a model provider's header uses a \
+             credential in the provider's own vault"
+        )));
+    }
     Ok(credentials::ModelEndpointConfig {
         base_url: endpoint.base_url,
         headers: request_headers_from_api(
@@ -431,25 +446,71 @@ pub(super) fn github_installation_view(
     }
 }
 
-/// Draft an installation grant from a verified installation. The grant
+/// The installation a connect names: by id, by account login, or, with
+/// neither, the App's only one. Both given must name the same installation.
+pub(super) fn select_github_installation<'a>(
+    installations: &'a [credentials::GitHubInstallation],
+    provider_id: &str,
+    installation_id: Option<i64>,
+    account: Option<&str>,
+) -> Result<&'a credentials::GitHubInstallation, AgentApiError> {
+    let account = account.map(str::trim).filter(|account| !account.is_empty());
+    if installation_id.is_none() && account.is_none() {
+        return match installations {
+            [only] => Ok(only),
+            [] => Err(AgentApiError::not_found(format!(
+                "github app {provider_id} has no installations; install it on a GitHub account first"
+            ))),
+            several => Err(AgentApiError::invalid_request(format!(
+                "github app {provider_id} is installed on several accounts ({}); name one with account or installationId",
+                several
+                    .iter()
+                    .map(|installation| match &installation.account_login {
+                        Some(login) => login.clone(),
+                        None => format!("installation {}", installation.installation_id),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))),
+        };
+    }
+    installations
+        .iter()
+        .find(|installation| {
+            installation_id.is_none_or(|id| installation.installation_id == id)
+                && account.is_none_or(|account| {
+                    installation
+                        .account_login
+                        .as_deref()
+                        .is_some_and(|login| login.eq_ignore_ascii_case(account))
+                })
+        })
+        .ok_or_else(|| {
+            let named = match (installation_id, account) {
+                (Some(id), Some(account)) => format!("installation {id} on account {account}"),
+                (Some(id), None) => format!("installation {id}"),
+                (None, Some(account)) => format!("an installation on account {account}"),
+                (None, None) => unreachable!("checked above"),
+            };
+            AgentApiError::not_found(format!("github app {provider_id} has no {named}"))
+        })
+}
+
+/// Draft an installation credential from a verified installation. The credential
 /// represents the installation: no stored tokens, audience bound to the
 /// API base URL, metadata carrying the installation facts.
-pub(super) fn github_installation_grant_draft(
+pub(super) fn github_installation_credential_draft(
     provider: &credentials::CredentialProviderRecord,
     installation: &credentials::GitHubInstallation,
-    grant_id: Option<String>,
+    credential_id: Option<String>,
     display_name: Option<String>,
-    exposure: credentials::CredentialGrantExposure,
+    exposure: credentials::CredentialExposure,
     now_ms: i64,
-) -> Result<credentials::CreateCredentialGrantRecord, AgentApiError> {
-    let grant_id = match grant_id {
-        Some(grant_id) => parse_credential_grant_id(grant_id)?,
-        None => {
-            credentials::CredentialGrantId::try_new(credentials::random_credential_id("authgrant_"))
-                .map_err(|error| {
-                    AgentApiError::internal(format!("generate credential grant id: {error}"))
-                })?
-        }
+) -> Result<credentials::CreateCredentialRecord, AgentApiError> {
+    let credential_id = match credential_id {
+        Some(credential_id) => parse_credential_id(credential_id)?,
+        None => credentials::CredentialId::try_new(credentials::random_credential_id("cred_"))
+            .map_err(|error| AgentApiError::internal(format!("generate credential id: {error}")))?,
     };
     let credentials::CredentialProviderConfig::GitHubApp(config) = &provider.config else {
         return Err(AgentApiError::rejected(format!(
@@ -457,11 +518,12 @@ pub(super) fn github_installation_grant_draft(
             provider.provider_id
         )));
     };
-    let metadata = credentials::GitHubInstallationGrantMetadata::from_installation(installation)
-        .to_json()
-        .map_err(map_credential_error)?;
-    let create = credentials::CreateCredentialGrantRecord {
-        grant_id,
+    let metadata =
+        credentials::GitHubInstallationCredentialMetadata::from_installation(installation)
+            .to_json()
+            .map_err(map_credential_error)?;
+    let create = credentials::CreateCredentialRecord {
+        credential_id,
         provider_id: provider.provider_id.as_str().to_owned(),
         provider_kind: credentials::CredentialProviderKind::GitHubApp,
         exposure,
@@ -474,7 +536,7 @@ pub(super) fn github_installation_grant_draft(
         refresh_token_secret: None,
         oauth_client: None,
         expires_at_ms: None,
-        status: credentials::CredentialGrantStatus::Active,
+        status: credentials::CredentialStatus::Active,
         metadata,
         created_at_ms: now_ms,
     };
@@ -493,5 +555,65 @@ pub(super) fn map_github_app_error(error: credentials::GitHubAppError) -> AgentA
             AgentApiError::invalid_request(error.to_string())
         }
         other => AgentApiError::rejected(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn installation(installation_id: i64, login: &str) -> credentials::GitHubInstallation {
+        credentials::GitHubInstallation {
+            installation_id,
+            account_login: Some(login.to_owned()),
+            repository_selection: None,
+            permissions: serde_json::Value::Null,
+        }
+    }
+
+    fn selected(
+        installations: &[credentials::GitHubInstallation],
+        installation_id: Option<i64>,
+        account: Option<&str>,
+    ) -> Result<i64, api::AgentApiErrorKind> {
+        select_github_installation(installations, "github-app:1", installation_id, account)
+            .map(|installation| installation.installation_id)
+            .map_err(|error| error.kind)
+    }
+
+    #[test]
+    fn an_only_installation_needs_no_name() {
+        assert_eq!(selected(&[installation(7, "acme")], None, None), Ok(7));
+        assert_eq!(
+            selected(&[], None, None),
+            Err(api::AgentApiErrorKind::NotFound)
+        );
+    }
+
+    #[test]
+    fn several_installations_need_an_account_or_an_id() {
+        let installations = [installation(7, "acme"), installation(8, "Widgets")];
+        let error =
+            select_github_installation(&installations, "github-app:1", None, None).unwrap_err();
+        assert_eq!(error.kind, api::AgentApiErrorKind::InvalidRequest);
+        assert!(error.message.contains("acme, Widgets"), "{}", error.message);
+        assert_eq!(selected(&installations, None, Some("widgets")), Ok(8));
+        assert_eq!(selected(&installations, Some(7), None), Ok(7));
+        assert_eq!(selected(&installations, Some(8), Some("WIDGETS")), Ok(8));
+    }
+
+    #[test]
+    fn a_name_that_matches_no_installation_is_not_found() {
+        let installations = [installation(7, "acme"), installation(8, "widgets")];
+        for (installation_id, account) in [
+            (Some(9), None),
+            (None, Some("other")),
+            (Some(7), Some("widgets")),
+        ] {
+            assert_eq!(
+                selected(&installations, installation_id, account),
+                Err(api::AgentApiErrorKind::NotFound)
+            );
+        }
     }
 }

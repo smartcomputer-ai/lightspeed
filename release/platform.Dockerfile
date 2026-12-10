@@ -9,11 +9,13 @@ RUN rm -rf /usr/local/lib/node_modules/npm /opt/yarn-* \
 ENV NODE_ENV=production
 ARG LIGHTSPEED_RELEASE_VERSION=0.0.0
 ARG LIGHTSPEED_GIT_SHA=unknown
+# The repository that built the image; release builds come from the public one.
+ARG LIGHTSPEED_SOURCE_URL=https://github.com/smartcomputer-ai/lightspeed
 ENV LIGHTSPEED_RELEASE_VERSION=$LIGHTSPEED_RELEASE_VERSION
 LABEL org.opencontainers.image.title="Lightspeed platform" \
       org.opencontainers.image.version=$LIGHTSPEED_RELEASE_VERSION \
       org.opencontainers.image.revision=$LIGHTSPEED_GIT_SHA \
-      org.opencontainers.image.source="https://github.com/smartcomputer-ai/lightspeed"
+      org.opencontainers.image.source=$LIGHTSPEED_SOURCE_URL
 WORKDIR /app
 ADD --chown=node:node dist/runtime/platform.tar.gz /app/
 # Numeric IDs let Kubernetes verify runAsNonRoot from image metadata.

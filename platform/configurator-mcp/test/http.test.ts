@@ -94,6 +94,51 @@ describe("Streamable HTTP configurator", () => {
     await client.close();
   });
 
+  it("binds vault tools to the request universe's own vault", async () => {
+    const upstream: UpstreamRequest[] = [];
+    const server = await start("authenticated", fakeUpstream(upstream));
+    const { client, transport } = mcpClient(server, { authorization: "Bearer lsr_alpha" });
+    try {
+      await client.connect(transport as Parameters<typeof client.connect>[0]);
+      const listed = await client.listTools();
+      const tool = listed.tools.find((candidate) => candidate.name === "lightspeed_credentials_read");
+      expect(Object.keys(tool?.inputSchema.properties ?? {})).toEqual(["credentialId"]);
+      expect(tool?.inputSchema.required).toEqual(["credentialId"]);
+      const result = await client.callTool({ name: "lightspeed_credentials_read", arguments: { credentialId: "tracker" } });
+      expect(result.isError).toBeUndefined();
+      expect(upstream.find((request) => request.method === "credentials/read")?.params).toEqual({ vault: universeA, credentialId: "tracker" });
+      // A vault the caller names anyway is replaced, never forwarded.
+      await client.callTool({ name: "lightspeed_credentials_read", arguments: { vault: "team", credentialId: "tracker" } });
+      expect(upstream.filter((request) => request.method === "credentials/read").map((request) => request.params))
+        .toEqual([{ vault: universeA, credentialId: "tracker" }, { vault: universeA, credentialId: "tracker" }]);
+    } finally { await client.close(); }
+  });
+
+  it("looks up the own vault of a universe named by handle", async () => {
+    const upstream: UpstreamRequest[] = [];
+    const fallback = fakeUpstream(upstream);
+    const server = await start("single", async (input, init) => {
+      const decoded = decodeHttpRequest(input, init);
+      if (decoded.method === "initialize") {
+        return jsonResponse({ contractRevision: "1", runtime: "runtime", defaultUniverse: "development", serverInfo: { name: "lightspeed-test", version: "1" }, caller: { single: true } });
+      }
+      if (decoded.method === "vaults/list") {
+        upstream.push({ method: decoded.method, params: decoded.params, headers: new Headers(init?.headers), ...(decoded.universe ? { universe: decoded.universe } : {}) });
+        return jsonResponse({ vaults: [{ vaultId: universeB, position: 0, own: true }, { vaultId: universeA, position: 1, own: false, handle: "team" }] });
+      }
+      return fallback(input, init);
+    });
+    const client = new Client({ name: "single-configurator", version: "1" }, { versionNegotiation: { mode: "auto" } });
+    const transport = new StreamableHTTPClientTransport(new URL(`${server.url}/mcp`));
+    try {
+      await client.connect(transport as Parameters<typeof client.connect>[0]);
+      await client.callTool({ name: "lightspeed_providers_list", arguments: {} });
+      expect(upstream.map((request) => request.method)).toEqual(["vaults/list", "providers/list"]);
+      expect(upstream[0]?.universe).toBe("development");
+      expect(upstream[1]?.params).toEqual({ vault: universeB });
+    } finally { await client.close(); }
+  });
+
   it("offers generated tools after authenticating the runtime token", async () => {
     const upstream: UpstreamRequest[] = [];
     const server = await start("authenticated", fakeUpstream(upstream));

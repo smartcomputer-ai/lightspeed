@@ -4,7 +4,16 @@
 //
 // Stateful dependencies run in Docker Compose. Rust and TypeScript processes
 // run from the checkout so cargo, tsx, and Vite retain their normal edit loops.
-import { prepareCliConnection, seedDevelopmentModelDefaults, processEnvironment } from "./cli-connection.mjs";
+import {
+  DEVELOPMENT_VAULT,
+  developmentProviderIds,
+  developmentProviderKeys,
+  prepareCliConnection,
+  developmentModelProvider,
+  processEnvironment,
+  seedDevelopmentModelDefaults,
+  seedDevelopmentVault,
+} from "./cli-connection.mjs";
 import { spawnSync } from "node:child_process";
 import {
   closeSync,
@@ -18,7 +27,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { startProcesses, waitForService as awaitService, tcpUp } from "./startup.mjs";
 import { DevError, formatFailure } from "./errors.mjs";
-import { launchCommand, commandFailure, stopCommands } from "./processes.mjs";
+import { launchCommand, commandFailure, exitDescription, nextRestart, RESTART_POLICY, stopCommands } from "./processes.mjs";
 
 const devDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.join(devDir, "..", "..");
@@ -30,6 +39,10 @@ const debug = process.argv.includes("--debug");
 const children = [];
 let cli;
 let stopping = false;
+// Set once the stack has started: from then on a process marked `restart`
+// is restarted when it exits, rather than stopping the stack.
+let running = false;
+const restartHistory = new Map();
 let phase = "reading command arguments";
 let infrastructureTouched = false;
 
@@ -98,21 +111,42 @@ async function main() {
     }
     plan.cliHandoff = prepared.handoff;
   }
+  // The development vault must exist and hold the .env keys before Platform
+  // starts: its development seed requires the vault for every Platform
+  // universe only when the runtime already has it.
+  let vaultSeeding;
+  const seedVault = () => vaultSeeding ??= (async () => {
+    phase = "seeding the development vault";
+    const { seeded, removed } = await seedDevelopmentVault({ env: plan.env, handoff: plan.cliHandoff });
+    const providers = developmentProviderKeys(plan.env).map(key => key.providerId).join(", ");
+    if (removed.length) console.log(`[vault] Removed the keys no longer in .env (${removed.join(", ")}) from the shared vault ${DEVELOPMENT_VAULT}.`);
+    if (seeded) console.log(`[vault] Stored the .env keys (${providers}) in the shared vault ${DEVELOPMENT_VAULT} and attached it to the development universe.`);
+    else if (providers) console.log("[vault] No development credential available; add provider keys per universe under Models -> Add provider.");
+    return seeded;
+  })();
+  if (plan.profile === "full" || plan.profile === "runtime") {
+    const platform = plan.processes.find(processPlan => processPlan.name === "platform");
+    if (platform) platform.beforeStart = async () => { await seedVault(); };
+  }
   phase = `starting services for ${plan.profile}`;
   await startProcesses(plan.processes, { start: startProcess, wait: waitForService, isStopping: () => stopping });
   if (stopping) return;
   phase = `waiting for ${plan.profile} services to become ready`;
   await waitForReadiness(plan);
   if (!stopping && (plan.profile === "full" || plan.profile === "runtime")) {
+    await seedVault();
+    if (stopping) return;
     phase = "seeding development model defaults";
-    const seeded = await seedDevelopmentModelDefaults({ env: plan.env, handoff: plan.cliHandoff, full: plan.profile === "full" });
-    if (!seeded) console.log("[models] No development credential available; configure universe defaults with lightspeed model defaults set.");
+    const provider = await seedDevelopmentModelDefaults({ env: plan.env, handoff: plan.cliHandoff });
+    if (provider) console.log(`[models] Set the development universe's default models (${provider}).`);
+    else if (!developmentModelProvider(plan.env)) console.log("[models] No development model key; choose universe defaults under Models, or with lightspeed model defaults set.");
   }
   if (!stopping) {
     printRunning(plan);
     if (plan.cliHandoff) console.log("CLI connection ready: lightspeed connect dev");
     else if (plan.profile === "runtime" || plan.profile === "full") console.log("No CLI credential prepared; use lightspeed connect add with your own key.");
     phase = `running the ${plan.profile} profile`;
+    running = true;
   }
 }
 
@@ -246,6 +280,15 @@ function createPlan(profile, sourceEnv) {
       sourceEnv.LIGHTSPEED_PLATFORM_DEV_SEED ??
       (profile === "full" && runtimeAuthMode === "authenticated" ? "true" : "false"),
     TEMPORAL_ADDRESS: temporalAddress,
+    // MCP sign-in runs in the Platform, which refuses private addresses unless
+    // listed. Only the full profile pairs it with a local runtime that can
+    // reach loopback MCP servers, so only it opens loopback to sign-in.
+    ...(profile === "full"
+      ? {
+          LIGHTSPEED_PLATFORM_OAUTH_PRIVATE_NETWORKS:
+            sourceEnv.LIGHTSPEED_PLATFORM_OAUTH_PRIVATE_NETWORKS ?? "localhost,127.0.0.1,::1",
+        }
+      : {}),
     ...(envdEnabled
       ? {
           LIGHTSPEED_ALLOW_EXTERNAL_ENVIRONMENTS: sourceEnv.LIGHTSPEED_ALLOW_EXTERNAL_ENVIRONMENTS ?? "true",
@@ -264,12 +307,15 @@ function createPlan(profile, sourceEnv) {
   const readiness = [];
 
   if (profile === "runtime" || profile === "full") {
+    const runtimeReadiness = [
+      { name: "runtime gateway", url: `http://127.0.0.1:${runtimePort}/health` },
+      { name: "runtime public", url: `http://127.0.0.1:${publicPort}/health` },
+      { name: "environment gateway", url: `http://127.0.0.1:${environmentPort}/health` },
+    ];
     ports.push({ name: "runtime gateway", port: runtimePort });
-    readiness.push({ name: "runtime gateway", url: `http://127.0.0.1:${runtimePort}/health` });
     ports.push({ name: "runtime public", port: publicPort });
-    readiness.push({ name: "runtime public", url: `http://127.0.0.1:${publicPort}/health` });
     ports.push({ name: "environment gateway", port: environmentPort });
-    readiness.push({ name: "environment gateway", url: `http://127.0.0.1:${environmentPort}/health` });
+    readiness.push(...runtimeReadiness);
     preparations.push({
       name: "runtime migration",
       command: "cargo",
@@ -282,6 +328,10 @@ function createPlan(profile, sourceEnv) {
       args: ["run", "-p", "temporal-runtime"],
       cwd: repoRoot,
       env,
+      // The runtime ends itself when it loses its gateway lease, for example
+      // after the host slept past the lease. A fresh process takes a new one.
+      // Its readiness checks run again after each restart.
+      restart: { readiness: runtimeReadiness },
     });
     if (envdEnabled) {
       mkdirSync(envdWorkspace, { recursive: true });
@@ -437,17 +487,16 @@ function validateProviderCredentials(plan, requireApiKeys) {
     }
     return;
   }
-  const configured = [plan.env.OPENAI_API_KEY, plan.env.ANTHROPIC_API_KEY].some(
-    (value) => value?.trim() && !value.startsWith("set_your_"),
-  );
-  if (configured) return;
+  if (developmentProviderKeys(plan.env).length > 0) return;
   if (requireApiKeys) {
     throw new Error(
-      "no OPENAI_API_KEY or ANTHROPIC_API_KEY is configured; set a deployment key in .env or drop --require-api-keys and add keys per universe under Models -> Add provider",
+      `no OPENAI_API_KEY or ANTHROPIC_API_KEY is configured; set one in .env for the shared ${DEVELOPMENT_VAULT} vault or drop --require-api-keys and add keys per universe under Models -> Add provider`,
     );
   }
   console.warn(`
-[credentials] No deployment-wide OPENAI_API_KEY or ANTHROPIC_API_KEY is configured.
+[credentials] No OPENAI_API_KEY or ANTHROPIC_API_KEY is configured in .env, so the
+[credentials] shared ${DEVELOPMENT_VAULT} vault holds no provider keys; startup removes any
+[credentials] key an earlier run stored there.
 [credentials] Starting anyway: add provider API keys per universe in the Platform UI
 [credentials] (Models -> Add provider). Sessions fail until a key exists for their provider.
 [credentials] Pass --require-api-keys to make this fatal (for CI).`);
@@ -644,9 +693,45 @@ function startProcess(processPlan) {
   console.log(`[${processPlan.name}] Starting ${displayCommand(processPlan.command, processPlan.args)}`);
   const record = launchCommand(processPlan);
   children.push(record);
-  record.done.then(() => {
-    if (!stopping) return fail(commandFailure(processPlan, { code: 0, tail: record.tail() }));
-  }, (error) => fail(error));
+  record.done.then(
+    () => processExited(processPlan, record, commandFailure(processPlan, { code: 0, tail: record.tail() })),
+    (error) => processExited(processPlan, record, error),
+  );
+  return record;
+}
+
+function processExited(processPlan, record, error) {
+  if (stopping) return;
+  // Before the stack is running, an exit is a startup failure.
+  if (!processPlan.restart || !running) return fail(error);
+  const history = restartHistory.get(processPlan.name) ?? [];
+  restartHistory.set(processPlan.name, history);
+  const delayMs = nextRestart(history);
+  if (delayMs === null) {
+    error.hint = `${processPlan.name} exited ${RESTART_POLICY.delaysMs.length + 1} times within ${RESTART_POLICY.windowMs / 60_000} minutes, so the launcher stopped restarting it. ${error.hint ?? ""}`.trim();
+    return fail(error);
+  }
+  console.error(`[supervisor] ${processPlan.name} ${exitDescription(record)}; restarting in ${delayMs / 1_000}s (restart ${history.length} of ${RESTART_POLICY.delaysMs.length} allowed within ${RESTART_POLICY.windowMs / 60_000} minutes)`);
+  void restartProcess(processPlan, record, delayMs).catch(fail);
+}
+
+async function restartProcess(processPlan, previous, delayMs) {
+  // Descendants of the exited process may still hold its ports.
+  await stopCommands([previous]);
+  await delay(delayMs);
+  if (stopping) return;
+  const record = startProcess(processPlan);
+  // A restart may rebuild first, so allow it longer than startup. If the new
+  // process exits meanwhile, its own exit handling takes over.
+  const gone = () => stopping || record.closed;
+  try {
+    await Promise.all(processPlan.restart.readiness.map(service =>
+      awaitService(service, { isStopping: gone, timeoutMs: 10 * 60_000 })));
+  } catch (error) {
+    console.error(`[supervisor] ${processPlan.name} restarted but is not ready: ${error.message} Stop and start ./dev.sh if it does not recover.`);
+    return;
+  }
+  if (!gone()) console.log(`[supervisor] ${processPlan.name} is ready again`);
 }
 
 async function shutdown(exitCode) {
@@ -674,15 +759,30 @@ function printPlan(plan) {
     if (processPlan.startAfter) {
       console.log(`  after: ${processPlan.startAfter.name} -> ${processPlan.startAfter.url ?? processPlan.startAfter.port}`);
     }
+    if (processPlan.restart) {
+      console.log(`  restart: when it exits after startup, then waits for ${processPlan.restart.readiness.map(service => service.name).join(", ")}`);
+    }
   }
   for (const service of plan.readiness) {
     console.log(`ready: ${service.name} -> ${service.url ?? service.port}`);
   }
   const configurator = plan.processes.find(process => process.name === "configurator");
   if (configurator) console.log(`configurator upstream: ${configurator.env.LIGHTSPEED_CONFIGURATOR_MCP_API_URL}`);
-  if (plan.processes.some(process => process.name === "platform")) console.log(`platform public URL: ${plan.env.LIGHTSPEED_PLATFORM_BASE_URL}`);
+  const platform = plan.processes.find(process => process.name === "platform");
+  if (platform) {
+    console.log(`platform public URL: ${plan.env.LIGHTSPEED_PLATFORM_BASE_URL}`);
+    console.log(`platform OAuth private networks: ${platform.env.LIGHTSPEED_PLATFORM_OAUTH_PRIVATE_NETWORKS || "none"}`);
+  }
   console.log(`runtime auth: ${plan.env.LIGHTSPEED_AUTH_MODE}`);
   console.log(`development fixtures: ${plan.env.LIGHTSPEED_PLATFORM_DEV_SEED}`);
+  if (plan.profile === "full" || plan.profile === "runtime") {
+    const providers = developmentProviderKeys(plan.env).map(key => key.providerId);
+    // Startup deletes from the vault every launcher key .env no longer sets,
+    // so the plan names those too: a key stored by an earlier run is not kept.
+    const removed = developmentProviderIds().filter(providerId => !providers.includes(providerId));
+    const kept = providers.length ? `${providers.join(", ")} from .env` : "no keys from .env";
+    console.log(`development vault: ${DEVELOPMENT_VAULT} (${kept}${removed.length ? `; startup removes any stored ${removed.join(" or ")} key` : ""})`);
+  }
   console.log(
     `environment daemon: ${plan.envd ? `${plan.envd.endpoint} (workspace ${plan.envd.workspace})` : "off"}`,
   );
@@ -731,9 +831,10 @@ function printHelp() {
   console.log(`Usage:
   ./dev.sh                                 Bootstrap and start the full editable product
   ./dev.sh [start] <profile>               Start full, platform, runtime, demo, docs, or infra
-  ./dev.sh [profile] --require-api-keys    Fail full/runtime startup without provider keys
-                                           (default only warns; keys can be added per
-                                           universe under Models -> Add provider)
+  ./dev.sh [profile] --require-api-keys    Fail full/runtime startup without OPENAI_API_KEY or
+                                           ANTHROPIC_API_KEY in .env, which fill the shared
+                                           development vault (default only warns; keys can be
+                                           added per universe under Models -> Add provider)
   ./dev.sh [profile] --no-token-bootstrap  Use configured or saved runtime tokens; do not generate tokens
   ./dev.sh [profile] --no-envd             Do not start the local environment daemon
                                            (same as LIGHTSPEED_DEV_ENVD=off)

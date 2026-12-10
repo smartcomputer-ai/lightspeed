@@ -2777,7 +2777,7 @@ mod tests {
                         }],
                     },
                     run_config: RunConfig::default(),
-                    input_limit_tokens: None,
+                    model_facts: Default::default(),
                 }),
                 20,
             )

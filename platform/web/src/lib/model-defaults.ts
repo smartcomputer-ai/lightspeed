@@ -33,14 +33,24 @@ export function modelFromConfig(config: unknown): ModelConfig | null {
     ? route as ModelConfig : null;
 }
 
+export type CreationModelSource = "Session model" | "Profile model" | "Universe default";
+
+/// The model a new session uses: its own, else its profile's, else the
+/// universe's default. Null when none names one (`modelDefaultUnset`).
 export function resolveCreationModel(
   explicit: ModelConfig | null | undefined,
   profile: ModelConfig | null | undefined,
   defaults: ModelDefaults | undefined,
-): { model: ModelConfig | null; source: "Session model" | "Profile model" | "Universe default" } {
+): { model: ModelConfig | null; source: CreationModelSource } {
   if (explicit) return { model: explicit, source: "Session model" };
   if (profile) return { model: profile, source: "Profile model" };
   return { model: defaults?.agentRun ?? null, source: "Universe default" };
+}
+
+/// The picker label for "leave the model unset": the universe default.
+export function defaultModelChoiceLabel(defaults: ModelDefaults | undefined): string {
+  const model = defaults?.agentRun;
+  return model ? `Universe default · ${modelLabel(model)}` : "Universe default";
 }
 
 export function modelLabel(model: ModelConfig) {

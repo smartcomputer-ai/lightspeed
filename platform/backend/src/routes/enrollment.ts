@@ -6,27 +6,13 @@ import { schema, type Db } from "@lightspeed-ai/platform-db";
 import { PLATFORM_OPERATIONS, type PlatformOperationParams } from "@lightspeed-ai/platform-shared";
 import { enforceRestrictions } from "../auth-context.js";
 import { resolveFederatedBinding } from "../federated-binding.js";
+import { matchesSubject } from "../federation-config.js";
 import type { WorkloadFederation, WorkloadIdentity } from "../federation.js";
 import { auditIdentity } from "../identity-audit.js";
 import { problem } from "../runtime-http.js";
 
 const operation = "platform/organizations/enroll";
 const spec = PLATFORM_OPERATIONS[operation];
-
-/** Match the full subject. Only '*' is special, and all other characters are literal. */
-function matchesSubject(pattern: string, subject: string) {
-  const [prefix, ...parts] = pattern.split("*");
-  if (!parts.length) return subject === prefix;
-  const suffix = parts.pop()!;
-  if (!subject.startsWith(prefix!) || !subject.endsWith(suffix)) return false;
-  let offset = prefix!.length;
-  for (const part of parts) {
-    const index = subject.indexOf(part, offset);
-    if (index < 0) return false;
-    offset = index + part.length;
-  }
-  return offset <= subject.length - suffix.length;
-}
 
 async function enroll(db: Db, federation: WorkloadFederation, identity: WorkloadIdentity, input: PlatformOperationParams<typeof operation>) {
   const { organization, organizationEnrollments, serviceUsers, federatedCredentials } = schema;
@@ -80,6 +66,8 @@ export function enrollmentRoutes(db: Db, federation: WorkloadFederation) {
     const token = /^Bearer ([^\s,]+)$/i.exec(c.req.header("authorization") ?? "")?.[1];
     const identity = token && await federation.verify(token);
     if (!identity) return problem(c, 401, "unauthenticated", "Verified workload token required");
+    // A binding stored before the subject was declared would otherwise still name its organization.
+    if (federation.declaredWorkload(identity)) return problem(c, 403, "forbidden", "This workload is declared as a deployment workload in the federation file; it cannot enroll an organization");
     const input = spec.params.safeParse(await c.req.json().catch(() => null));
     if (!input.success) return problem(c, 400, "invalidRequest", "A valid organization handle and name are required");
     const result = await enroll(db, federation, identity, input.data);

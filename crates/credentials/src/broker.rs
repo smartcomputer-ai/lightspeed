@@ -6,15 +6,15 @@ use async_trait::async_trait;
 use thiserror::Error;
 
 use crate::{
-    CredentialGrantId, CredentialGrantRecord, CredentialGrantStatus, CredentialGrantStore,
-    CredentialGrantTokenRefresh, CredentialProviderKind, CredentialRegistryError, GrantRefreshLock,
+    CredentialId, CredentialProviderKind, CredentialRecord, CredentialRefreshLock,
+    CredentialRegistryError, CredentialStatus, CredentialStore, CredentialTokenRefresh,
     McpOAuthTokenContext, OAuthClientStore, OAuthTokenClient, OAuthTokenError, OAuthTokenGrant,
     OAuthTokenRequest, PutSecretRecord, SECRET_KIND_OAUTH_ACCESS_TOKEN,
     SECRET_KIND_OAUTH_REFRESH_TOKEN, SecretId, SecretStore, SecretValue, random_credential_id,
 };
 
 /// The resource a resolved token is about to be sent to. Audience enforcement
-/// is the broker's job: a grant bound to an audience only resolves for
+/// is the broker's job: a credential bound to an audience only resolves for
 /// resources that audience covers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TokenAudience {
@@ -25,9 +25,9 @@ pub enum TokenAudience {
     /// Model provider API base URL an LLM/model call is about to hit
     /// for model-provider OAuth. Bindings without a configured audience
     /// request a non-URL `model:<provider_id>` sentinel, which only
-    /// audience-unrestricted grants cover.
+    /// audience-unrestricted credentials cover.
     ModelProvider(String),
-    /// Resource asserted by a trusted service requesting a retrievable-grant
+    /// Resource asserted by a trusted service requesting a retrievable-credential
     /// lease. Provider-specific callers still use the variants above.
     ServiceLease(String),
 }
@@ -45,49 +45,51 @@ impl TokenAudience {
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum CredentialBrokerError {
-    #[error("credential grant not found: {grant_id}")]
-    GrantNotFound { grant_id: CredentialGrantId },
+    #[error("credential not found: {credential_id}")]
+    CredentialNotFound { credential_id: CredentialId },
 
-    #[error("credential grant {grant_id} is not active: {status:?}")]
-    GrantNotActive {
-        grant_id: CredentialGrantId,
-        status: CredentialGrantStatus,
+    #[error("credential {credential_id} is not active: {status:?}")]
+    CredentialNotActive {
+        credential_id: CredentialId,
+        status: CredentialStatus,
     },
 
-    #[error("credential grant {grant_id} is expired")]
-    GrantExpired { grant_id: CredentialGrantId },
+    #[error("credential {credential_id} is expired")]
+    CredentialExpired { credential_id: CredentialId },
 
-    #[error("credential grant {grant_id} does not cover audience {requested}")]
+    #[error("credential {credential_id} does not cover audience {requested}")]
     AudienceMismatch {
-        grant_id: CredentialGrantId,
+        credential_id: CredentialId,
         requested: String,
     },
 
     /// A token credential declared without its value, which is set later.
     #[error(
-        "credential {grant_id} has no value yet; set it under Credentials or with lightspeed credential replace"
+        "credential {credential_id} has no value yet; set it under Credentials or with lightspeed credential replace"
     )]
-    ValueNotSet { grant_id: CredentialGrantId },
+    ValueNotSet { credential_id: CredentialId },
 
-    /// The grant names a stored token that cannot be read.
-    #[error("credential grant {grant_id} has no resolvable token secret")]
-    SecretMissing { grant_id: CredentialGrantId },
+    /// The credential names a stored token that cannot be read.
+    #[error("credential {credential_id} has no resolvable token secret")]
+    SecretMissing { credential_id: CredentialId },
 
-    #[error("credential grant {grant_id} token refresh failed: {message}")]
+    #[error("credential {credential_id} token refresh failed: {message}")]
     RefreshFailed {
-        grant_id: CredentialGrantId,
+        credential_id: CredentialId,
         message: String,
     },
 
-    #[error("credential grant {grant_id} token mint failed: {message}")]
+    #[error("credential {credential_id} token mint failed: {message}")]
     MintFailed {
-        grant_id: CredentialGrantId,
+        credential_id: CredentialId,
         message: String,
     },
 
-    #[error("no token source is configured for provider kind {provider_kind:?} (grant {grant_id})")]
+    #[error(
+        "no token source is configured for provider kind {provider_kind:?} (credential {credential_id})"
+    )]
     SourceNotConfigured {
-        grant_id: CredentialGrantId,
+        credential_id: CredentialId,
         provider_kind: CredentialProviderKind,
     },
 
@@ -97,38 +99,38 @@ pub enum CredentialBrokerError {
 
 #[async_trait]
 pub trait CredentialTokenBroker: Send + Sync {
-    /// Resolve a current bearer token for `grant_id`, enforcing grant status,
+    /// Resolve a current bearer token for `credential_id`, enforcing credential status,
     /// expiry, and audience, renewing (refreshing/minting) when needed. Fails
     /// with a typed error; never returns a silent absence. Whether a credential
     /// may be absent is decided from the server record before the broker is asked.
     async fn bearer_token(
         &self,
-        grant_id: &CredentialGrantId,
+        credential_id: &CredentialId,
         audience: &TokenAudience,
     ) -> Result<SecretValue, CredentialBrokerError>;
 }
 
 /// Provider-kind-specific token resolution behind the generic broker. The
-/// broker owns grant loading, status/audience enforcement, and per-grant
+/// broker owns credential loading, status/audience enforcement, and per-credential
 /// single-flight locking; sources own how a token is obtained for their
 /// provider kind (stored secret, OAuth refresh, on-demand mint, ...).
 #[async_trait]
-pub trait GrantTokenSource: Send + Sync {
-    /// Fast path, called without the per-grant lock: return a token that is
+pub trait CredentialTokenSource: Send + Sync {
+    /// Fast path, called without the per-credential lock: return a token that is
     /// currently valid (outside any expiry margin), `None` when renewal is
-    /// needed, or a typed error when the grant cannot resolve at all.
+    /// needed, or a typed error when the credential cannot resolve at all.
     async fn current_token(
         &self,
-        grant: &CredentialGrantRecord,
+        credential: &CredentialRecord,
         now_ms: i64,
     ) -> Result<Option<SecretValue>, CredentialBrokerError>;
 
-    /// Slow path, called with the per-grant lock held after the grant was
+    /// Slow path, called with the per-credential lock held after the credential was
     /// re-read and `current_token` re-checked. Implementations own their
-    /// provider-specific grant-status transitions (`NeedsReauth`, `Failed`).
+    /// provider-specific credential-status transitions (`NeedsReauth`, `Failed`).
     async fn renew_token(
         &self,
-        grant: &CredentialGrantRecord,
+        credential: &CredentialRecord,
         now_ms: i64,
     ) -> Result<SecretValue, CredentialBrokerError>;
 }
@@ -151,7 +153,7 @@ pub fn audience_covers(audience: &str, resource: &str) -> bool {
 pub const DEFAULT_REFRESH_EXPIRY_MARGIN_MS: i64 = 60_000;
 
 /// OAuth refresh dependencies for [`RegistryTokenBroker`]. Without this
-/// configuration the broker resolves stored tokens only and OAuth grants
+/// configuration the broker resolves stored tokens only and OAuth credentials
 /// expire instead of refreshing.
 #[derive(Clone)]
 pub struct OAuthRefreshRuntime {
@@ -178,7 +180,7 @@ impl OAuthRefreshRuntime {
     }
 }
 
-/// Provider kinds whose grants carry a stored access token (optionally
+/// Provider kinds whose credentials carry a stored access token (optionally
 /// refreshable through OAuth). Served by [`StoredTokenSource`].
 const STORED_TOKEN_KINDS: [CredentialProviderKind; 3] = [
     CredentialProviderKind::StaticToken,
@@ -186,12 +188,12 @@ const STORED_TOKEN_KINDS: [CredentialProviderKind; 3] = [
     CredentialProviderKind::CustomOAuth,
 ];
 
-/// Token source for grants with stored access tokens: static bearer imports
-/// and OAuth grants. With an [`OAuthRefreshRuntime`] configured, expiring
+/// Token source for credentials with stored access tokens: static bearer imports
+/// and OAuth credentials. With an [`OAuthRefreshRuntime`] configured, expiring
 /// OAuth tokens refresh (with rotation persisted atomically); without one,
 /// stored tokens are served until they expire.
 struct StoredTokenSource {
-    grants: Arc<dyn CredentialGrantStore>,
+    credentials: Arc<dyn CredentialStore>,
     secrets: Arc<dyn SecretStore>,
     refresh: Option<OAuthRefreshRuntime>,
 }
@@ -199,19 +201,19 @@ struct StoredTokenSource {
 impl StoredTokenSource {
     async fn read_access_token(
         &self,
-        grant: &CredentialGrantRecord,
+        credential: &CredentialRecord,
     ) -> Result<SecretValue, CredentialBrokerError> {
-        let Some(secret_id) = &grant.access_token_secret else {
+        let Some(secret_id) = &credential.access_token_secret else {
             // A token credential may be declared before its value is set;
-            // an OAuth grant always holds the token its flow returned.
+            // an OAuth credential always holds the token of its token set.
             return Err(
-                if grant.provider_kind == CredentialProviderKind::StaticToken {
+                if credential.provider_kind == CredentialProviderKind::StaticToken {
                     CredentialBrokerError::ValueNotSet {
-                        grant_id: grant.grant_id.clone(),
+                        credential_id: credential.credential_id.clone(),
                     }
                 } else {
                     CredentialBrokerError::SecretMissing {
-                        grant_id: grant.grant_id.clone(),
+                        credential_id: credential.credential_id.clone(),
                     }
                 },
             );
@@ -223,7 +225,7 @@ impl StoredTokenSource {
                 .map_err(|error| match error {
                     CredentialRegistryError::SecretNotFound { .. } => {
                         CredentialBrokerError::SecretMissing {
-                            grant_id: grant.grant_id.clone(),
+                            credential_id: credential.credential_id.clone(),
                         }
                     }
                     other => CredentialBrokerError::Store {
@@ -235,54 +237,54 @@ impl StoredTokenSource {
 
     /// The stored access token can be served as-is: it exists and is not
     /// inside the refresh margin.
-    fn token_is_fresh(grant: &CredentialGrantRecord, now_ms: i64, margin_ms: i64) -> bool {
-        grant.access_token_secret.is_some()
-            && grant
+    fn token_is_fresh(credential: &CredentialRecord, now_ms: i64, margin_ms: i64) -> bool {
+        credential.access_token_secret.is_some()
+            && credential
                 .expires_at_ms
                 .is_none_or(|expires_at_ms| now_ms < expires_at_ms.saturating_sub(margin_ms))
     }
 
-    fn token_is_usable(grant: &CredentialGrantRecord, now_ms: i64) -> bool {
-        grant.access_token_secret.is_some()
-            && grant
+    fn token_is_usable(credential: &CredentialRecord, now_ms: i64) -> bool {
+        credential.access_token_secret.is_some()
+            && credential
                 .expires_at_ms
                 .is_none_or(|expires_at_ms| now_ms < expires_at_ms)
     }
 
-    fn refresh_available(&self, grant: &CredentialGrantRecord) -> bool {
+    fn refresh_available(&self, credential: &CredentialRecord) -> bool {
         self.refresh.is_some()
-            && grant.refresh_token_secret.is_some()
-            && grant.oauth_client.is_some()
+            && credential.refresh_token_secret.is_some()
+            && credential.oauth_client.is_some()
     }
 
-    /// Refresh the grant's tokens. Caller holds the per-grant lock and has
+    /// Refresh the credential's tokens. Caller holds the per-credential lock and has
     /// re-checked freshness. Returns the new access token.
-    async fn refresh_grant(
+    async fn refresh_credential(
         &self,
-        grant: &CredentialGrantRecord,
+        credential: &CredentialRecord,
         oauth: &OAuthRefreshRuntime,
         now_ms: i64,
     ) -> Result<SecretValue, CredentialBrokerError> {
-        let grant_id = grant.grant_id.clone();
+        let credential_id = credential.credential_id.clone();
         let store_error = |message: String| CredentialBrokerError::Store { message };
         let refresh_error = |message: String| CredentialBrokerError::RefreshFailed {
-            grant_id: grant_id.clone(),
+            credential_id: credential_id.clone(),
             message,
         };
 
-        let client_id = grant
+        let client_id = credential
             .oauth_client
             .as_ref()
-            .ok_or_else(|| refresh_error("grant has no oauth client reference".to_owned()))?;
+            .ok_or_else(|| refresh_error("credential has no oauth client reference".to_owned()))?;
         let client = oauth
             .clients
             .read_oauth_client(client_id)
             .await
             .map_err(|error| refresh_error(format!("load oauth client: {error}")))?;
-        let refresh_secret_id = grant
+        let refresh_secret_id = credential
             .refresh_token_secret
             .clone()
-            .ok_or_else(|| refresh_error("grant has no refresh token".to_owned()))?;
+            .ok_or_else(|| refresh_error("credential has no refresh token".to_owned()))?;
         let (_, refresh_token) = self
             .secrets
             .read_secret(&refresh_secret_id)
@@ -305,16 +307,14 @@ impl StoredTokenSource {
             client_secret,
             auth_method: client.token_endpoint_auth_method,
             grant: OAuthTokenGrant::RefreshToken { refresh_token },
-            resource: grant.audience.clone(),
-            mcp: (grant.provider_kind == CredentialProviderKind::McpOAuth).then(|| {
+            resource: credential.audience.clone(),
+            mcp: (credential.provider_kind == CredentialProviderKind::McpOAuth).then(|| {
                 McpOAuthTokenContext {
                     authorization_endpoint: client.authorization_endpoint.clone(),
                     issuer: client.authorization_server_issuer.clone(),
                     require_issuer: client.authorization_response_iss_parameter_supported,
                     scopes_supported: client.authorization_server_scopes_supported.clone(),
-                    requested_scopes: grant.scopes.clone(),
-                    callback_state: None,
-                    callback_issuer: None,
+                    requested_scopes: credential.scopes.clone(),
                 }
             }),
         };
@@ -324,12 +324,12 @@ impl StoredTokenSource {
                 // The refresh token is dead; further attempts cannot succeed
                 // until the user reauthorizes.
                 let _ = self
-                    .grants
-                    .update_grant_status(&grant_id, CredentialGrantStatus::NeedsReauth, now_ms)
+                    .credentials
+                    .update_credential_status(&credential_id, CredentialStatus::NeedsReauth, now_ms)
                     .await;
-                return Err(CredentialBrokerError::GrantNotActive {
-                    grant_id: grant_id.clone(),
-                    status: CredentialGrantStatus::NeedsReauth,
+                return Err(CredentialBrokerError::CredentialNotActive {
+                    credential_id: credential_id.clone(),
+                    status: CredentialStatus::NeedsReauth,
                 });
             }
             Err(error) => return Err(refresh_error(error.to_string())),
@@ -342,7 +342,7 @@ impl StoredTokenSource {
         }
 
         // Persist the rotated refresh token first: once the AS rotated it,
-        // losing the new value strands the grant.
+        // losing the new value strands the credential.
         let new_refresh_secret_id = match &response.refresh_token {
             Some(refresh_token) => {
                 let secret_id = random_secret_id()?;
@@ -372,12 +372,12 @@ impl StoredTokenSource {
             .await
             .map_err(|error| store_error(format!("store refreshed access token: {error}")))?;
 
-        let old_access_secret = grant.access_token_secret.clone();
-        let old_refresh_secret = grant.refresh_token_secret.clone();
-        self.grants
-            .record_grant_refresh(
-                &grant_id,
-                CredentialGrantTokenRefresh {
+        let old_access_secret = credential.access_token_secret.clone();
+        let old_refresh_secret = credential.refresh_token_secret.clone();
+        self.credentials
+            .record_credential_refresh(
+                &credential_id,
+                CredentialTokenRefresh {
                     access_token_secret: new_access_secret_id,
                     refresh_token_secret: new_refresh_secret_id.clone(),
                     expires_at_ms: response
@@ -387,9 +387,9 @@ impl StoredTokenSource {
                 },
             )
             .await
-            .map_err(|error| store_error(format!("record grant refresh: {error}")))?;
+            .map_err(|error| store_error(format!("record credential refresh: {error}")))?;
 
-        // The grant row now points at the new secrets; the old ones are
+        // The credential row now points at the new secrets; the old ones are
         // unreachable and removed best-effort.
         if let Some(old_access_secret) = old_access_secret {
             let _ = self.secrets.delete_secret(&old_access_secret).await;
@@ -404,55 +404,55 @@ impl StoredTokenSource {
 }
 
 #[async_trait]
-impl GrantTokenSource for StoredTokenSource {
+impl CredentialTokenSource for StoredTokenSource {
     async fn current_token(
         &self,
-        grant: &CredentialGrantRecord,
+        credential: &CredentialRecord,
         now_ms: i64,
     ) -> Result<Option<SecretValue>, CredentialBrokerError> {
         let margin_ms = self
             .refresh
             .as_ref()
             .map_or(0, |refresh| refresh.expiry_margin_ms);
-        if Self::token_is_fresh(grant, now_ms, margin_ms) {
-            return self.read_access_token(grant).await.map(Some);
+        if Self::token_is_fresh(credential, now_ms, margin_ms) {
+            return self.read_access_token(credential).await.map(Some);
         }
-        if !self.refresh_available(grant) {
-            if grant
+        if !self.refresh_available(credential) {
+            if credential
                 .expires_at_ms
                 .is_some_and(|expires_at_ms| now_ms >= expires_at_ms)
             {
-                return Err(CredentialBrokerError::GrantExpired {
-                    grant_id: grant.grant_id.clone(),
+                return Err(CredentialBrokerError::CredentialExpired {
+                    credential_id: credential.credential_id.clone(),
                 });
             }
             // Inside the margin without a refresh path: still valid.
-            return self.read_access_token(grant).await.map(Some);
+            return self.read_access_token(credential).await.map(Some);
         }
         Ok(None)
     }
 
     async fn renew_token(
         &self,
-        grant: &CredentialGrantRecord,
+        credential: &CredentialRecord,
         now_ms: i64,
     ) -> Result<SecretValue, CredentialBrokerError> {
         let Some(oauth) = &self.refresh else {
             // current_token only defers to renewal when refresh is available.
             return Err(CredentialBrokerError::RefreshFailed {
-                grant_id: grant.grant_id.clone(),
+                credential_id: credential.credential_id.clone(),
                 message: "oauth refresh is not configured".to_owned(),
             });
         };
-        match self.refresh_grant(grant, oauth, now_ms).await {
+        match self.refresh_credential(credential, oauth, now_ms).await {
             Ok(token) => Ok(token),
-            Err(error @ CredentialBrokerError::GrantNotActive { .. }) => Err(error),
+            Err(error @ CredentialBrokerError::CredentialNotActive { .. }) => Err(error),
             Err(error) => {
                 // Inside the margin but not yet expired the stored token
                 // is still valid; serve it instead of failing the call on
                 // a transient refresh problem.
-                if Self::token_is_usable(grant, now_ms) {
-                    return self.read_access_token(grant).await;
+                if Self::token_is_usable(credential, now_ms) {
+                    return self.read_access_token(credential).await;
                 }
                 Err(error)
             }
@@ -460,29 +460,29 @@ impl GrantTokenSource for StoredTokenSource {
     }
 }
 
-/// Broker over the registry store traits. Loads grants, enforces status and
-/// audience, and serializes renewal single-flight per grant; how a token is
+/// Broker over the registry store traits. Loads credentials, enforces status and
+/// audience, and serializes renewal single-flight per credential; how a token is
 /// obtained for each provider kind is delegated to the registered
-/// [`GrantTokenSource`]s (stored/OAuth-refreshable tokens built in, on-demand
+/// [`CredentialTokenSource`]s (stored/OAuth-refreshable tokens built in, on-demand
 /// minters such as the GitHub App runtime registered via
 /// [`RegistryTokenBroker::with_token_source`]).
 #[derive(Clone)]
 pub struct RegistryTokenBroker {
-    grants: Arc<dyn CredentialGrantStore>,
+    credentials: Arc<dyn CredentialStore>,
     secrets: Arc<dyn SecretStore>,
-    locks: Arc<dyn GrantRefreshLock>,
-    sources: BTreeMap<CredentialProviderKind, Arc<dyn GrantTokenSource>>,
+    locks: Arc<dyn CredentialRefreshLock>,
+    sources: BTreeMap<CredentialProviderKind, Arc<dyn CredentialTokenSource>>,
     now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
 
 impl RegistryTokenBroker {
     pub fn new(
-        grants: Arc<dyn CredentialGrantStore>,
+        credentials: Arc<dyn CredentialStore>,
         secrets: Arc<dyn SecretStore>,
-        locks: Arc<dyn GrantRefreshLock>,
+        locks: Arc<dyn CredentialRefreshLock>,
     ) -> Self {
         let mut broker = Self {
-            grants,
+            credentials,
             secrets,
             locks,
             sources: BTreeMap::new(),
@@ -502,7 +502,7 @@ impl RegistryTokenBroker {
     pub fn with_token_source(
         mut self,
         provider_kind: CredentialProviderKind,
-        source: Arc<dyn GrantTokenSource>,
+        source: Arc<dyn CredentialTokenSource>,
     ) -> Self {
         self.sources.insert(provider_kind, source);
         self
@@ -514,8 +514,8 @@ impl RegistryTokenBroker {
     }
 
     fn register_stored_source(&mut self, refresh: Option<OAuthRefreshRuntime>) {
-        let source: Arc<dyn GrantTokenSource> = Arc::new(StoredTokenSource {
-            grants: self.grants.clone(),
+        let source: Arc<dyn CredentialTokenSource> = Arc::new(StoredTokenSource {
+            credentials: self.credentials.clone(),
             secrets: self.secrets.clone(),
             refresh,
         });
@@ -524,38 +524,38 @@ impl RegistryTokenBroker {
         }
     }
 
-    async fn read_checked_grant(
+    async fn read_checked_credential(
         &self,
-        grant_id: &CredentialGrantId,
+        credential_id: &CredentialId,
         audience: &TokenAudience,
-    ) -> Result<CredentialGrantRecord, CredentialBrokerError> {
-        let grant = self
-            .grants
-            .read_grant(grant_id)
+    ) -> Result<CredentialRecord, CredentialBrokerError> {
+        let credential = self
+            .credentials
+            .read_credential(credential_id)
             .await
             .map_err(|error| match error {
-                CredentialRegistryError::GrantNotFound { grant_id } => {
-                    CredentialBrokerError::GrantNotFound { grant_id }
+                CredentialRegistryError::CredentialNotFound { credential_id } => {
+                    CredentialBrokerError::CredentialNotFound { credential_id }
                 }
                 other => CredentialBrokerError::Store {
                     message: other.to_string(),
                 },
             })?;
-        if grant.status != CredentialGrantStatus::Active {
-            return Err(CredentialBrokerError::GrantNotActive {
-                grant_id: grant.grant_id,
-                status: grant.status,
+        if credential.status != CredentialStatus::Active {
+            return Err(CredentialBrokerError::CredentialNotActive {
+                credential_id: credential.credential_id,
+                status: credential.status,
             });
         }
-        if let Some(grant_audience) = &grant.audience
-            && !audience_covers(grant_audience, audience.resource())
+        if let Some(credential_audience) = &credential.audience
+            && !audience_covers(credential_audience, audience.resource())
         {
             return Err(CredentialBrokerError::AudienceMismatch {
-                grant_id: grant.grant_id,
+                credential_id: credential.credential_id,
                 requested: audience.resource().to_owned(),
             });
         }
-        Ok(grant)
+        Ok(credential)
     }
 }
 
@@ -578,33 +578,39 @@ pub(crate) fn system_now_ms() -> i64 {
 impl CredentialTokenBroker for RegistryTokenBroker {
     async fn bearer_token(
         &self,
-        grant_id: &CredentialGrantId,
+        credential_id: &CredentialId,
         audience: &TokenAudience,
     ) -> Result<SecretValue, CredentialBrokerError> {
-        let grant = self.read_checked_grant(grant_id, audience).await?;
-        let Some(source) = self.sources.get(&grant.provider_kind).cloned() else {
+        let credential = self
+            .read_checked_credential(credential_id, audience)
+            .await?;
+        let Some(source) = self.sources.get(&credential.provider_kind).cloned() else {
             return Err(CredentialBrokerError::SourceNotConfigured {
-                grant_id: grant.grant_id,
-                provider_kind: grant.provider_kind,
+                credential_id: credential.credential_id,
+                provider_kind: credential.provider_kind,
             });
         };
 
-        if let Some(token) = source.current_token(&grant, (self.now_ms)()).await? {
+        if let Some(token) = source.current_token(&credential, (self.now_ms)()).await? {
             return Ok(token);
         }
 
-        let _guard = self.locks.lock_grant(grant_id).await.map_err(|error| {
-            CredentialBrokerError::Store {
-                message: format!("acquire grant renewal lock: {error}"),
-            }
-        })?;
+        let _guard = self
+            .locks
+            .lock_credential(credential_id)
+            .await
+            .map_err(|error| CredentialBrokerError::Store {
+                message: format!("acquire credential renewal lock: {error}"),
+            })?;
         // Re-read and re-check under the lock: a concurrent resolver may
         // have renewed while this call waited.
-        let grant = self.read_checked_grant(grant_id, audience).await?;
-        if let Some(token) = source.current_token(&grant, (self.now_ms)()).await? {
+        let credential = self
+            .read_checked_credential(credential_id, audience)
+            .await?;
+        if let Some(token) = source.current_token(&credential, (self.now_ms)()).await? {
             return Ok(token);
         }
-        source.renew_token(&grant, (self.now_ms)()).await
+        source.renew_token(&credential, (self.now_ms)()).await
     }
 }
 
@@ -615,17 +621,17 @@ mod tests {
 
     use super::*;
     use crate::{
-        CreateCredentialGrantRecord, CreateOAuthClientRecord, InMemoryCredentialGrantStore,
-        InMemoryGrantLocks, InMemoryOAuthClientStore, InMemorySecretStore, OAuthClientId,
+        CreateCredentialRecord, CreateOAuthClientRecord, InMemoryCredentialLocks,
+        InMemoryCredentialStore, InMemoryOAuthClientStore, InMemorySecretStore, OAuthClientId,
         OAuthTokenResponse, SECRET_KIND_STATIC_TOKEN, TokenEndpointAuthMethod,
     };
 
-    fn grant_request(grant_id: &str, audience: Option<&str>) -> CreateCredentialGrantRecord {
-        CreateCredentialGrantRecord {
-            grant_id: CredentialGrantId::new(grant_id),
+    fn credential_request(credential_id: &str, audience: Option<&str>) -> CreateCredentialRecord {
+        CreateCredentialRecord {
+            credential_id: CredentialId::new(credential_id),
             provider_id: "static".to_owned(),
             provider_kind: CredentialProviderKind::StaticToken,
-            exposure: crate::CredentialGrantExposure::Brokered,
+            exposure: crate::CredentialExposure::Brokered,
             created_by: api::Attribution::Local,
             display_name: None,
             subject_hint: None,
@@ -635,19 +641,22 @@ mod tests {
             refresh_token_secret: None,
             oauth_client: None,
             expires_at_ms: None,
-            status: CredentialGrantStatus::Active,
+            status: CredentialStatus::Active,
             metadata: serde_json::Value::Object(Default::default()),
             created_at_ms: 10,
         }
     }
 
     async fn broker_with(
-        grant: CreateCredentialGrantRecord,
+        credential: CreateCredentialRecord,
         token: Option<&str>,
     ) -> RegistryTokenBroker {
-        let grants = Arc::new(InMemoryCredentialGrantStore::new());
+        let credentials = Arc::new(InMemoryCredentialStore::new());
         let secrets = Arc::new(InMemorySecretStore::new());
-        grants.create_grant(grant).await.expect("create grant");
+        credentials
+            .create_credential(credential)
+            .await
+            .expect("create credential");
         if let Some(token) = token {
             secrets
                 .put_secret(PutSecretRecord {
@@ -659,7 +668,11 @@ mod tests {
                 .await
                 .expect("put secret");
         }
-        RegistryTokenBroker::new(grants, secrets, Arc::new(InMemoryGrantLocks::new()))
+        RegistryTokenBroker::new(
+            credentials,
+            secrets,
+            Arc::new(InMemoryCredentialLocks::new()),
+        )
     }
 
     fn mcp_audience(resource: &str) -> TokenAudience {
@@ -691,16 +704,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn broker_resolves_active_static_token_grant() {
+    async fn broker_resolves_active_static_token_credential() {
         let broker = broker_with(
-            grant_request("authgrant_1", Some("https://crm.example.com")),
+            credential_request("cred_1", Some("https://crm.example.com")),
             Some("token-123"),
         )
         .await;
 
         let token = broker
             .bearer_token(
-                &CredentialGrantId::new("authgrant_1"),
+                &CredentialId::new("cred_1"),
                 &mcp_audience("https://crm.example.com/mcp"),
             )
             .await
@@ -710,45 +723,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn broker_rejects_unknown_grant() {
-        let broker = broker_with(grant_request("authgrant_1", None), Some("token-123")).await;
+    async fn broker_rejects_unknown_credential() {
+        let broker = broker_with(credential_request("cred_1", None), Some("token-123")).await;
 
         let error = broker
             .bearer_token(
-                &CredentialGrantId::new("authgrant_missing"),
+                &CredentialId::new("cred_missing"),
                 &mcp_audience("https://crm.example.com/mcp"),
             )
             .await
-            .expect_err("unknown grant must fail");
-
-        assert!(matches!(error, CredentialBrokerError::GrantNotFound { .. }));
-    }
-
-    #[tokio::test]
-    async fn broker_rejects_revoked_grant() {
-        let broker = broker_with(grant_request("authgrant_1", None), Some("token-123")).await;
-        broker
-            .grants
-            .update_grant_status(
-                &CredentialGrantId::new("authgrant_1"),
-                CredentialGrantStatus::Revoked,
-                20,
-            )
-            .await
-            .expect("revoke grant");
-
-        let error = broker
-            .bearer_token(
-                &CredentialGrantId::new("authgrant_1"),
-                &mcp_audience("https://crm.example.com/mcp"),
-            )
-            .await
-            .expect_err("revoked grant must fail");
+            .expect_err("unknown credential must fail");
 
         assert!(matches!(
             error,
-            CredentialBrokerError::GrantNotActive {
-                status: CredentialGrantStatus::Revoked,
+            CredentialBrokerError::CredentialNotFound { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn broker_rejects_revoked_credential() {
+        let broker = broker_with(credential_request("cred_1", None), Some("token-123")).await;
+        broker
+            .credentials
+            .update_credential_status(&CredentialId::new("cred_1"), CredentialStatus::Revoked, 20)
+            .await
+            .expect("revoke credential");
+
+        let error = broker
+            .bearer_token(
+                &CredentialId::new("cred_1"),
+                &mcp_audience("https://crm.example.com/mcp"),
+            )
+            .await
+            .expect_err("revoked credential must fail");
+
+        assert!(matches!(
+            error,
+            CredentialBrokerError::CredentialNotActive {
+                status: CredentialStatus::Revoked,
                 ..
             }
         ));
@@ -757,14 +769,14 @@ mod tests {
     #[tokio::test]
     async fn broker_rejects_audience_mismatch() {
         let broker = broker_with(
-            grant_request("authgrant_1", Some("https://crm.example.com/mcp")),
+            credential_request("cred_1", Some("https://crm.example.com/mcp")),
             Some("token-123"),
         )
         .await;
 
         let error = broker
             .bearer_token(
-                &CredentialGrantId::new("authgrant_1"),
+                &CredentialId::new("cred_1"),
                 &mcp_audience("https://other.example.com/mcp"),
             )
             .await
@@ -777,8 +789,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn broker_rejects_expired_grant_without_refresh_path() {
-        let mut request = grant_request("authgrant_1", None);
+    async fn broker_rejects_expired_credential_without_refresh_path() {
+        let mut request = credential_request("cred_1", None);
         request.expires_at_ms = Some(100);
         let broker = broker_with(request, Some("token-123"))
             .await
@@ -786,22 +798,25 @@ mod tests {
 
         let error = broker
             .bearer_token(
-                &CredentialGrantId::new("authgrant_1"),
+                &CredentialId::new("cred_1"),
                 &mcp_audience("https://crm.example.com/mcp"),
             )
             .await
-            .expect_err("expired grant must fail");
+            .expect_err("expired credential must fail");
 
-        assert!(matches!(error, CredentialBrokerError::GrantExpired { .. }));
+        assert!(matches!(
+            error,
+            CredentialBrokerError::CredentialExpired { .. }
+        ));
     }
 
     #[tokio::test]
     async fn broker_reports_missing_secret() {
-        let broker = broker_with(grant_request("authgrant_1", None), None).await;
+        let broker = broker_with(credential_request("cred_1", None), None).await;
 
         let error = broker
             .bearer_token(
-                &CredentialGrantId::new("authgrant_1"),
+                &CredentialId::new("cred_1"),
                 &mcp_audience("https://crm.example.com/mcp"),
             )
             .await
@@ -812,13 +827,13 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn broker_says_a_token_credential_has_no_value_yet() {
-        let mut request = grant_request("tracker-token", None);
+        let mut request = credential_request("tracker-token", None);
         request.access_token_secret = None;
         let broker = broker_with(request, None).await;
 
         let error = broker
             .bearer_token(
-                &CredentialGrantId::new("tracker-token"),
+                &CredentialId::new("tracker-token"),
                 &mcp_audience("https://crm.example.com/mcp"),
             )
             .await
@@ -827,7 +842,7 @@ mod tests {
         assert_eq!(
             error,
             CredentialBrokerError::ValueNotSet {
-                grant_id: CredentialGrantId::new("tracker-token"),
+                credential_id: CredentialId::new("tracker-token"),
             }
         );
         assert_eq!(
@@ -870,19 +885,19 @@ mod tests {
 
     struct OAuthHarness {
         broker: RegistryTokenBroker,
-        grants: Arc<InMemoryCredentialGrantStore>,
+        credentials: Arc<InMemoryCredentialStore>,
         secrets: Arc<InMemorySecretStore>,
         token_client: Arc<CountingTokenClient>,
         now: Arc<AtomicI64>,
     }
 
-    /// An OAuth grant whose access token expires at 1_000 with a stored
+    /// An OAuth credential whose access token expires at 1_000 with a stored
     /// refresh token, behind a broker whose clock starts at `now`.
     async fn oauth_harness(
         responses: Vec<Result<OAuthTokenResponse, OAuthTokenError>>,
         now: i64,
     ) -> OAuthHarness {
-        let grants = Arc::new(InMemoryCredentialGrantStore::new());
+        let credentials = Arc::new(InMemoryCredentialStore::new());
         let secrets = Arc::new(InMemorySecretStore::new());
         let clients = Arc::new(InMemoryOAuthClientStore::new());
         clients
@@ -905,12 +920,12 @@ mod tests {
             })
             .await
             .expect("create client");
-        grants
-            .create_grant(CreateCredentialGrantRecord {
-                grant_id: CredentialGrantId::new("authgrant_oauth"),
+        credentials
+            .create_credential(CreateCredentialRecord {
+                credential_id: CredentialId::new("cred_oauth"),
                 provider_id: "crm".to_owned(),
                 provider_kind: CredentialProviderKind::McpOAuth,
-                exposure: crate::CredentialGrantExposure::Brokered,
+                exposure: crate::CredentialExposure::Brokered,
                 created_by: api::Attribution::Local,
                 display_name: None,
                 subject_hint: None,
@@ -920,12 +935,12 @@ mod tests {
                 refresh_token_secret: Some(SecretId::new("authsec_refresh")),
                 oauth_client: Some(OAuthClientId::new("crm")),
                 expires_at_ms: Some(1_000),
-                status: CredentialGrantStatus::Active,
+                status: CredentialStatus::Active,
                 metadata: serde_json::Value::Object(Default::default()),
                 created_at_ms: 10,
             })
             .await
-            .expect("create grant");
+            .expect("create credential");
         for (id, kind, value) in [
             ("authsec_access", SECRET_KIND_OAUTH_ACCESS_TOKEN, "at-old"),
             ("authsec_refresh", SECRET_KIND_OAUTH_REFRESH_TOKEN, "rt-old"),
@@ -944,9 +959,9 @@ mod tests {
         let now = Arc::new(AtomicI64::new(now));
         let now_for_fn = now.clone();
         let broker = RegistryTokenBroker::new(
-            grants.clone(),
+            credentials.clone(),
             secrets.clone(),
-            Arc::new(InMemoryGrantLocks::new()),
+            Arc::new(InMemoryCredentialLocks::new()),
         )
         .with_oauth_refresh(
             OAuthRefreshRuntime::new(clients, token_client.clone()).with_expiry_margin_ms(100),
@@ -954,7 +969,7 @@ mod tests {
         .with_now_fn(Arc::new(move || now_for_fn.load(Ordering::SeqCst)));
         OAuthHarness {
             broker,
-            grants,
+            credentials,
             secrets,
             token_client,
             now,
@@ -971,8 +986,8 @@ mod tests {
         }
     }
 
-    fn oauth_grant_id() -> CredentialGrantId {
-        CredentialGrantId::new("authgrant_oauth")
+    fn oauth_credential_id() -> CredentialId {
+        CredentialId::new("cred_oauth")
     }
 
     #[tokio::test]
@@ -982,7 +997,7 @@ mod tests {
         let token = harness
             .broker
             .bearer_token(
-                &oauth_grant_id(),
+                &oauth_credential_id(),
                 &mcp_audience("https://crm.example.com/mcp"),
             )
             .await
@@ -1003,7 +1018,7 @@ mod tests {
         let token = harness
             .broker
             .bearer_token(
-                &oauth_grant_id(),
+                &oauth_credential_id(),
                 &mcp_audience("https://crm.example.com/mcp"),
             )
             .await
@@ -1012,14 +1027,14 @@ mod tests {
         assert_eq!(token.expose(), "at-new");
         assert_eq!(harness.token_client.calls.load(Ordering::SeqCst), 1);
 
-        let grant = harness
-            .grants
-            .read_grant(&oauth_grant_id())
+        let credential = harness
+            .credentials
+            .read_credential(&oauth_credential_id())
             .await
-            .expect("grant");
-        assert_eq!(grant.expires_at_ms, Some(2_000 + 3_600_000));
-        let access_secret = grant.access_token_secret.expect("access secret");
-        let refresh_secret = grant.refresh_token_secret.expect("refresh secret");
+            .expect("credential");
+        assert_eq!(credential.expires_at_ms, Some(2_000 + 3_600_000));
+        let access_secret = credential.access_token_secret.expect("access secret");
+        let refresh_secret = credential.refresh_token_secret.expect("refresh secret");
         assert_ne!(access_secret.as_str(), "authsec_access");
         assert_ne!(refresh_secret.as_str(), "authsec_refresh");
         let (_, access) = harness
@@ -1058,19 +1073,19 @@ mod tests {
         harness
             .broker
             .bearer_token(
-                &oauth_grant_id(),
+                &oauth_credential_id(),
                 &mcp_audience("https://crm.example.com/mcp"),
             )
             .await
             .expect("refresh and resolve");
 
-        let grant = harness
-            .grants
-            .read_grant(&oauth_grant_id())
+        let credential = harness
+            .credentials
+            .read_credential(&oauth_credential_id())
             .await
-            .expect("grant");
+            .expect("credential");
         assert_eq!(
-            grant.refresh_token_secret,
+            credential.refresh_token_secret,
             Some(SecretId::new("authsec_refresh"))
         );
         let (_, refresh) = harness
@@ -1089,7 +1104,7 @@ mod tests {
         let token = harness
             .broker
             .bearer_token(
-                &oauth_grant_id(),
+                &oauth_credential_id(),
                 &mcp_audience("https://crm.example.com/mcp"),
             )
             .await
@@ -1112,7 +1127,7 @@ mod tests {
         let error = harness
             .broker
             .bearer_token(
-                &oauth_grant_id(),
+                &oauth_credential_id(),
                 &mcp_audience("https://crm.example.com/mcp"),
             )
             .await
@@ -1120,17 +1135,17 @@ mod tests {
 
         assert!(matches!(
             error,
-            CredentialBrokerError::GrantNotActive {
-                status: CredentialGrantStatus::NeedsReauth,
+            CredentialBrokerError::CredentialNotActive {
+                status: CredentialStatus::NeedsReauth,
                 ..
             }
         ));
-        let grant = harness
-            .grants
-            .read_grant(&oauth_grant_id())
+        let credential = harness
+            .credentials
+            .read_credential(&oauth_credential_id())
             .await
-            .expect("grant");
-        assert_eq!(grant.status, CredentialGrantStatus::NeedsReauth);
+            .expect("credential");
+        assert_eq!(credential.status, CredentialStatus::NeedsReauth);
     }
 
     #[tokio::test]
@@ -1149,7 +1164,7 @@ mod tests {
         let token = harness
             .broker
             .bearer_token(
-                &oauth_grant_id(),
+                &oauth_credential_id(),
                 &mcp_audience("https://crm.example.com/mcp"),
             )
             .await
@@ -1172,7 +1187,7 @@ mod tests {
         let error = harness
             .broker
             .bearer_token(
-                &oauth_grant_id(),
+                &oauth_credential_id(),
                 &mcp_audience("https://crm.example.com/mcp"),
             )
             .await
@@ -1199,7 +1214,7 @@ mod tests {
         let first = tokio::spawn(async move {
             broker
                 .bearer_token(
-                    &oauth_grant_id(),
+                    &oauth_credential_id(),
                     &mcp_audience("https://crm.example.com/mcp"),
                 )
                 .await
@@ -1207,7 +1222,7 @@ mod tests {
         let second = harness
             .broker
             .bearer_token(
-                &oauth_grant_id(),
+                &oauth_credential_id(),
                 &mcp_audience("https://crm.example.com/mcp"),
             )
             .await
@@ -1220,19 +1235,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn grants_without_a_registered_source_fail_with_a_typed_error() {
-        let grants = Arc::new(InMemoryCredentialGrantStore::new());
+    async fn credentials_without_a_registered_source_fail_with_a_typed_error() {
+        let credentials = Arc::new(InMemoryCredentialStore::new());
         let secrets = Arc::new(InMemorySecretStore::new());
-        let mut request = grant_request("authgrant_1", None);
+        let mut request = credential_request("cred_1", None);
         request.provider_kind = CredentialProviderKind::GitHubApp;
         request.access_token_secret = None;
-        grants.create_grant(request).await.expect("create grant");
+        credentials
+            .create_credential(request)
+            .await
+            .expect("create credential");
         // No source is registered for GitHubApp on a bare broker.
-        let broker = RegistryTokenBroker::new(grants, secrets, Arc::new(InMemoryGrantLocks::new()));
+        let broker = RegistryTokenBroker::new(
+            credentials,
+            secrets,
+            Arc::new(InMemoryCredentialLocks::new()),
+        );
 
         let error = broker
             .bearer_token(
-                &CredentialGrantId::new("authgrant_1"),
+                &CredentialId::new("cred_1"),
                 &mcp_audience("https://crm.example.com/mcp"),
             )
             .await

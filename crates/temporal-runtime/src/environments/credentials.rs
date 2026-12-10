@@ -1,13 +1,14 @@
 use super::*;
-use crate::gateway::service::credentials_api::map_credential_error;
+use crate::credential_vaults::{CredentialReference, resolve_reference_vault};
+use crate::gateway::service::credentials_api::{map_credential_error, map_reference_vault_error};
 
 use ::credentials::{
-    CredentialGrantId, CredentialGrantStatus, CredentialProviderId, CredentialProviderStatus,
+    CredentialId, CredentialProviderId, CredentialProviderStatus, CredentialStatus,
 };
 use ::environments::{
     EnvironmentCredentialRecord, EnvironmentCredentialSource, EnvironmentCredentialSourceRefusal,
     EnvironmentCredentialStore, ListEnvironmentCredentials, PutEnvironmentCredential,
-    require_bindable_grant, require_bindable_provider,
+    require_bindable_credential, require_bindable_provider,
 };
 
 impl EnvironmentService {
@@ -71,62 +72,90 @@ impl EnvironmentService {
         })
     }
 
-    /// Checks a requested source against the stored grant or provider. The
-    /// credential resolver repeats the exposure and provider-kind rules each
-    /// time the binding is resolved, so a binding made before a rule existed
-    /// is refused there.
+    /// Checks a requested source against the stored credential or provider, in
+    /// the vault the binding names, or the first vault of the universe's
+    /// list that holds it when it names none. The credential resolver repeats
+    /// the exposure, provider-kind and bindable rules each time the binding
+    /// is resolved, so a binding made before a rule existed is refused there.
     pub(crate) async fn credential_source_from_api(
         &self,
         source: EnvironmentCredentialSourceView,
     ) -> Result<EnvironmentCredentialSource, AgentApiError> {
+        let universe_id = self.store.config().universe_id;
         match source {
-            EnvironmentCredentialSourceView::CredentialGrant { grant_id } => {
-                let grant_id = CredentialGrantId::try_new(grant_id).map_err(|error| {
-                    AgentApiError::invalid_request(format!("invalid grant_id: {error}"))
+            EnvironmentCredentialSourceView::Credential {
+                credential_id,
+                vault,
+            } => {
+                let credential_id = CredentialId::try_new(credential_id).map_err(|error| {
+                    AgentApiError::invalid_request(format!("invalid credential_id: {error}"))
                 })?;
-                let grant =
-                    ::credentials::CredentialGrantStore::read_grant(self.store.as_ref(), &grant_id)
-                        .await
-                        .map_err(map_credential_error)?;
-                grant_credential_source(&grant)
+                let vault_id = resolve_reference_vault(
+                    self.vaults.as_ref(),
+                    universe_id,
+                    vault.as_deref(),
+                    CredentialReference::Credential(&credential_id),
+                )
+                .await
+                .map_err(map_reference_vault_error)?;
+                let credential = self
+                    .vaults
+                    .vault(vault_id)
+                    .credentials()
+                    .read_credential(&credential_id)
+                    .await
+                    .map_err(map_credential_error)?;
+                credential_source(&credential, vault_id)
             }
-            EnvironmentCredentialSourceView::CredentialProviderCredential { provider_id } => {
+            EnvironmentCredentialSourceView::ProviderKey { provider_id, vault } => {
                 let provider_id = CredentialProviderId::try_new(provider_id).map_err(|error| {
                     AgentApiError::invalid_request(format!("invalid provider_id: {error}"))
                 })?;
-                let provider = ::credentials::CredentialProviderStore::read_credential_provider(
-                    self.store.as_ref(),
-                    &provider_id,
+                let vault_id = resolve_reference_vault(
+                    self.vaults.as_ref(),
+                    universe_id,
+                    vault.as_deref(),
+                    CredentialReference::Provider(&provider_id),
                 )
                 .await
-                .map_err(map_credential_error)?;
-                provider_credential_source(&provider)
+                .map_err(map_reference_vault_error)?;
+                let provider = self
+                    .vaults
+                    .vault(vault_id)
+                    .providers()
+                    .read_credential_provider(&provider_id)
+                    .await
+                    .map_err(map_credential_error)?;
+                provider_credential_source(&provider, vault_id)
             }
         }
     }
 }
 
-/// The binding source for a stored grant: it must be active and retrievable.
-fn grant_credential_source(
-    grant: &::credentials::CredentialGrantRecord,
+/// The binding source for a stored credential: it must be active and retrievable.
+fn credential_source(
+    credential: &::credentials::CredentialRecord,
+    vault_id: uuid::Uuid,
 ) -> Result<EnvironmentCredentialSource, AgentApiError> {
-    if grant.status != CredentialGrantStatus::Active {
+    if credential.status != CredentialStatus::Active {
         return Err(AgentApiError::rejected(format!(
-            "credential grant is not active: {}",
-            grant.grant_id
+            "credential is not active: {}",
+            credential.credential_id
         )));
     }
-    require_bindable_grant(&grant.grant_id, grant.exposure)
+    require_bindable_credential(&credential.credential_id, credential.exposure)
         .map_err(map_credential_source_refusal)?;
-    Ok(EnvironmentCredentialSource::CredentialGrant {
-        grant_id: grant.grant_id.clone(),
+    Ok(EnvironmentCredentialSource::Credential {
+        credential_id: credential.credential_id.clone(),
+        vault_id,
     })
 }
 
 /// The binding source for a stored provider: it must be an active model API
-/// key provider that holds a key.
+/// key provider that holds a key and lets it be bound.
 fn provider_credential_source(
     provider: &::credentials::CredentialProviderRecord,
+    vault_id: uuid::Uuid,
 ) -> Result<EnvironmentCredentialSource, AgentApiError> {
     if provider.status != CredentialProviderStatus::Active {
         return Err(AgentApiError::rejected(format!(
@@ -134,12 +163,17 @@ fn provider_credential_source(
             provider.provider_id
         )));
     }
-    require_bindable_provider(&provider.provider_id, provider.provider_kind)
-        .map_err(map_credential_source_refusal)?;
+    require_bindable_provider(
+        &provider.provider_id,
+        provider.provider_kind,
+        provider.bindable,
+    )
+    .map_err(map_credential_source_refusal)?;
     // A provider declared before its key is set binds like any other; a
     // command started while it has none fails and says where to set it.
-    Ok(EnvironmentCredentialSource::CredentialProviderCredential {
+    Ok(EnvironmentCredentialSource::ProviderKey {
         provider_id: provider.provider_id.clone(),
+        vault_id,
     })
 }
 
@@ -155,18 +189,23 @@ pub(crate) fn environment_credential_view(
     }
 }
 
+/// A binding's source as reads return it, naming the vault it points into.
 fn credential_source_view(source: EnvironmentCredentialSource) -> EnvironmentCredentialSourceView {
     match source {
-        EnvironmentCredentialSource::CredentialGrant { grant_id } => {
-            EnvironmentCredentialSourceView::CredentialGrant {
-                grant_id: grant_id.as_str().to_owned(),
-            }
-        }
-        EnvironmentCredentialSource::CredentialProviderCredential { provider_id } => {
-            EnvironmentCredentialSourceView::CredentialProviderCredential {
-                provider_id: provider_id.as_str().to_owned(),
-            }
-        }
+        EnvironmentCredentialSource::Credential {
+            credential_id,
+            vault_id,
+        } => EnvironmentCredentialSourceView::Credential {
+            credential_id: credential_id.as_str().to_owned(),
+            vault: Some(vault_id.to_string()),
+        },
+        EnvironmentCredentialSource::ProviderKey {
+            provider_id,
+            vault_id,
+        } => EnvironmentCredentialSourceView::ProviderKey {
+            provider_id: provider_id.as_str().to_owned(),
+            vault: Some(vault_id.to_string()),
+        },
     }
 }
 
@@ -211,20 +250,16 @@ pub(crate) fn validate_credential_env_name(value: &str) -> Result<(), AgentApiEr
 #[cfg(test)]
 mod tests {
     use ::credentials::{
-        CreateCredentialProviderRecord, CredentialGrantExposure, CredentialGrantRecord,
-        CredentialProviderConfig, CredentialProviderKind, GitHubAppConfig, ModelApiKeyConfig,
-        SecretId,
+        CreateCredentialProviderRecord, CredentialExposure, CredentialProviderConfig,
+        CredentialProviderKind, CredentialRecord, GitHubAppConfig, ModelApiKeyConfig, SecretId,
     };
     use api::AgentApiErrorKind;
 
     use super::*;
 
-    fn grant(
-        exposure: CredentialGrantExposure,
-        status: CredentialGrantStatus,
-    ) -> CredentialGrantRecord {
-        CredentialGrantRecord {
-            grant_id: CredentialGrantId::new("authgrant_repo"),
+    fn credential(exposure: CredentialExposure, status: CredentialStatus) -> CredentialRecord {
+        CredentialRecord {
+            credential_id: CredentialId::new("cred_repo"),
             provider_id: "static".to_owned(),
             provider_kind: CredentialProviderKind::StaticToken,
             exposure,
@@ -257,59 +292,60 @@ mod tests {
             config,
             credential_secret: credential_secret.map(SecretId::new),
             status: CredentialProviderStatus::Active,
+            bindable: None,
             created_at_ms: 1,
         }
         .into_record()
     }
 
+    const VAULT: uuid::Uuid = uuid::Uuid::from_u128(1);
+
     #[test]
-    fn a_retrievable_grant_can_be_bound() {
+    fn a_retrievable_credential_can_be_bound() {
         assert_eq!(
-            grant_credential_source(&grant(
-                CredentialGrantExposure::Retrievable,
-                CredentialGrantStatus::Active
-            ))
-            .expect("retrievable grant binds"),
-            EnvironmentCredentialSource::CredentialGrant {
-                grant_id: CredentialGrantId::new("authgrant_repo"),
+            credential_source(
+                &credential(CredentialExposure::Retrievable, CredentialStatus::Active),
+                VAULT
+            )
+            .expect("retrievable credential binds"),
+            EnvironmentCredentialSource::Credential {
+                credential_id: CredentialId::new("cred_repo"),
+                vault_id: VAULT,
             }
         );
     }
 
     #[test]
-    fn a_retrievable_grant_without_a_value_can_be_bound_before_it_gets_one() {
-        let mut unset = grant(
-            CredentialGrantExposure::Retrievable,
-            CredentialGrantStatus::Active,
-        );
+    fn a_retrievable_credential_without_a_value_can_be_bound_before_it_gets_one() {
+        let mut unset = credential(CredentialExposure::Retrievable, CredentialStatus::Active);
         unset.access_token_secret = None;
-        assert!(grant_credential_source(&unset).is_ok());
+        assert!(credential_source(&unset, VAULT).is_ok());
     }
 
     #[test]
-    fn a_brokered_grant_is_refused_at_bind_time() {
-        let error = grant_credential_source(&grant(
-            CredentialGrantExposure::Brokered,
-            CredentialGrantStatus::Active,
-        ))
-        .expect_err("brokered grant must not bind");
+    fn a_brokered_credential_is_refused_at_bind_time() {
+        let error = credential_source(
+            &credential(CredentialExposure::Brokered, CredentialStatus::Active),
+            VAULT,
+        )
+        .expect_err("brokered credential must not bind");
         assert_eq!(error.kind, AgentApiErrorKind::Rejected);
         assert_eq!(
             error.message,
-            EnvironmentCredentialSourceRefusal::BrokeredGrant {
-                grant_id: CredentialGrantId::new("authgrant_repo"),
+            EnvironmentCredentialSourceRefusal::BrokeredCredential {
+                credential_id: CredentialId::new("cred_repo"),
             }
             .to_string()
         );
     }
 
     #[test]
-    fn an_inactive_grant_is_refused_at_bind_time() {
-        let error = grant_credential_source(&grant(
-            CredentialGrantExposure::Retrievable,
-            CredentialGrantStatus::Revoked,
-        ))
-        .expect_err("revoked grant must not bind");
+    fn an_inactive_credential_is_refused_at_bind_time() {
+        let error = credential_source(
+            &credential(CredentialExposure::Retrievable, CredentialStatus::Revoked),
+            VAULT,
+        )
+        .expect_err("revoked credential must not bind");
         assert_eq!(error.kind, AgentApiErrorKind::Rejected);
     }
 
@@ -321,9 +357,10 @@ mod tests {
             Some("authsec_openai"),
         );
         assert_eq!(
-            provider_credential_source(&record).expect("model API key binds"),
-            EnvironmentCredentialSource::CredentialProviderCredential {
+            provider_credential_source(&record, VAULT).expect("model API key binds"),
+            EnvironmentCredentialSource::ProviderKey {
                 provider_id: CredentialProviderId::new("model:openai"),
+                vault_id: VAULT,
             }
         );
     }
@@ -338,8 +375,8 @@ mod tests {
             }),
             Some("authsec_github_key"),
         );
-        let error =
-            provider_credential_source(&record).expect_err("an App private key must not bind");
+        let error = provider_credential_source(&record, VAULT)
+            .expect_err("an App private key must not bind");
         assert_eq!(error.kind, AgentApiErrorKind::Rejected);
         assert_eq!(
             error.message,
@@ -358,9 +395,45 @@ mod tests {
             None,
         );
         assert_eq!(
-            provider_credential_source(&record).expect("binds before its key is set"),
-            EnvironmentCredentialSource::CredentialProviderCredential {
+            provider_credential_source(&record, VAULT).expect("binds before its key is set"),
+            EnvironmentCredentialSource::ProviderKey {
                 provider_id: CredentialProviderId::new("model:openai"),
+                vault_id: VAULT,
+            }
+        );
+    }
+
+    #[test]
+    fn a_provider_that_is_not_bindable_is_refused_at_bind_time() {
+        let mut record = provider(
+            "model:openai",
+            CredentialProviderConfig::ModelApiKey(ModelApiKeyConfig::default()),
+            Some("authsec_openai"),
+        );
+        record.bindable = false;
+        let error = provider_credential_source(&record, VAULT)
+            .expect_err("a provider kept from machines must not bind");
+        assert_eq!(error.kind, AgentApiErrorKind::Rejected);
+        assert_eq!(
+            error.message,
+            EnvironmentCredentialSourceRefusal::ProviderNotBindable {
+                provider_id: CredentialProviderId::new("model:openai"),
+            }
+            .to_string()
+        );
+    }
+
+    #[test]
+    fn a_binding_view_names_its_vault() {
+        let view = credential_source_view(EnvironmentCredentialSource::Credential {
+            credential_id: CredentialId::new("cred_repo"),
+            vault_id: VAULT,
+        });
+        assert_eq!(
+            view,
+            EnvironmentCredentialSourceView::Credential {
+                credential_id: "cred_repo".to_owned(),
+                vault: Some(VAULT.to_string()),
             }
         );
     }

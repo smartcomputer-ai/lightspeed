@@ -11,7 +11,7 @@ import { settleQueries } from "@/test/settle-queries";
 
 const mocks = vi.hoisted(() => ({ api: vi.fn(), role: "operator" }));
 vi.mock("@/api", async (original) => ({ ...await original<typeof import("@/api")>(), api: mocks.api }));
-vi.mock("@/lib/universes", () => ({ useActiveUniverse: () => ({ universe: { id: "universe", role: mocks.role, actions: [...universeActions([mocks.role as never])], handle: "test", name: "Test" }, handle: "test", isLoading: false }) }));
+vi.mock("@/lib/universes", () => ({ useActiveUniverse: () => ({ universe: { id: "universe", lightspeedUniverseId: "universe", role: mocks.role, actions: [...universeActions([mocks.role as never])], handle: "test", name: "Test" }, handle: "test", isLoading: false }) }));
 // Every select becomes a native control named by its trigger; jsdom cannot lay out the popup.
 vi.mock("@/components/ui/select", async () => {
   const React = await import("react");
@@ -56,7 +56,9 @@ beforeEach(() => {
   vi.stubGlobal("PointerEvent", MouseEvent);
   mocks.api.mockReset().mockImplementation(async (method: string, path: string, body?: Partial<typeof saved>) => {
     if (method === "GET" && path.endsWith("/mcp-servers")) return servers;
-    if (path.endsWith("/credential-grants")) return [];
+    if (path.endsWith("/credentials")) return [];
+    // The universe's own vault and one shared vault, named Team.
+    if (path.endsWith("/vaults")) return { vaults: [{ vaultId: "universe", own: true, position: 0, handle: null, displayName: null }, { vaultId: "team", own: false, position: 1, handle: "team", displayName: "Team" }] };
     if (path.endsWith("/discover-auth")) return { oauth: null };
     if (path.endsWith("/tools/discover")) return { status: "success", tools: [] };
     if (method === "POST" && path.endsWith("/mcp-servers")) return { ...saved, serverId: "github" };
@@ -66,8 +68,8 @@ beforeEach(() => {
       return next;
     }
     if (method === "DELETE") { servers = []; return saved; }
-    if (path.endsWith("/oauth/start")) return { flowId: "flow", serverRevision: 4, authorizeUrl: "https://example.test/authorize", expiresAtMs: Date.now() + 60_000 };
-    if (path.endsWith("/oauth/flows/flow")) return { flowId: "flow", status: "pending" };
+    if (path.endsWith("/oauth/start")) return { signInId: "flow", serverRevision: 4, authorizeUrl: "https://example.test/authorize", expiresAtMs: Date.now() + 60_000 };
+    if (path.endsWith("/oauth/sign-ins/flow")) return { signInId: "flow", status: "pending" };
     throw new Error(`Unexpected request: ${method} ${path}`);
   });
   client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
@@ -197,14 +199,36 @@ it("edits on one page with the status switch as the first row", async () => {
   expect(put).toMatchObject({ serverId: "tools", revision: 4, status: "active", exposure: "search" });
 });
 
+it("reads and writes OAuth policy settings under the runtime's wire names", async () => {
+  const authPolicy = {
+    type: "requiredOAuth",
+    resource: "https://example.test/mcp",
+    scopes_default: ["repo"],
+    protected_resource_metadata_url: "https://example.test/.well-known/oauth-protected-resource",
+    authorization_server: "https://auth.example.test",
+  };
+  servers = [{ ...saved, authPolicy, status: "needsAuthConfig" }];
+  await show();
+  await click(container.querySelector<HTMLButtonElement>('[aria-label="Details for Research tools"]'));
+  await click(button("Edit server"));
+  await click(field('[aria-label="Customize connection options"]') as HTMLButtonElement);
+  expect((field("#mcp-oauth-scopes") as HTMLInputElement | null)?.value).toBe("repo");
+  expect((field("#mcp-oauth-metadata") as HTMLInputElement | null)?.value).toBe(authPolicy.protected_resource_metadata_url);
+
+  await type("#mcp-oauth-scopes", "repo, read:org");
+  await click(button("Save and connect"));
+  const put = mocks.api.mock.calls.find(([method]) => method === "PUT")?.[2];
+  expect(put.authPolicy).toEqual({ ...authPolicy, scopes_default: ["repo", "read:org"] });
+});
+
 it("edits request headers as plain values and credentials and shows only credential names", async () => {
   servers = [{ ...saved, status: "active" }];
   const implementation = mocks.api.getMockImplementation()!;
   mocks.api.mockImplementation(async (method, path, body) => {
-    if (path.endsWith("/credential-grants")) {
+    if (path.endsWith("/credentials")) {
       return [
-        { grantId: "authgrant_upstream", providerId: "static", providerKind: "staticToken", displayName: "Tracker token", status: "active", exposure: "brokered" },
-        { grantId: "authgrant_oauth", providerId: "crm", providerKind: "mcpOAuth", displayName: "CRM sign-in", status: "active", exposure: "brokered" },
+        { credentialId: "cred_upstream", providerId: "static", providerKind: "staticToken", displayName: "Tracker token", status: "active", exposure: "brokered" },
+        { credentialId: "cred_oauth", providerId: "crm", providerKind: "mcpOAuth", displayName: "CRM sign-in", status: "active", exposure: "brokered" },
       ];
     }
     return implementation(method, path, body);
@@ -230,14 +254,14 @@ it("edits request headers as plain values and credentials and shows only credent
   expect(dialog().textContent).toContain("Choose a credential for the header X-Upstream-Token.");
   expect(mocks.api.mock.calls.some(([method]) => method === "PUT")).toBe(false);
 
-  await choose("Header 2 credential", "authgrant_upstream");
+  await choose("Header 2 credential", "cred_upstream");
   expect(summary()).toContain("2 request headers");
   await click(button("Save"));
   const put = mocks.api.mock.calls.find(([method]) => method === "PUT")?.[2];
   expect(put).toMatchObject({
     headers: {
       "X-Upstream-Url": { type: "literal", value: "https://tracker.example.com" },
-      "X-Upstream-Token": { type: "credential", grantId: "authgrant_upstream" },
+      "X-Upstream-Token": { type: "credential", credentialId: "cred_upstream" },
     },
   });
   // The saved server authenticates through its header, and the table says so.
@@ -358,6 +382,67 @@ it("connects OAuth from details and returns there after dismissing sign-in", asy
   expect(dialog().textContent).toContain("Edit server");
 });
 
+/// Answers sign-in status reads from `statuses` in turn, repeating the last.
+function signInAnswers(statuses: Record<string, unknown>[]) {
+  const implementation = mocks.api.getMockImplementation()!;
+  mocks.api.mockImplementation(async (method, path, body) => {
+    if (path.endsWith("/oauth/sign-ins/flow")) {
+      const next = statuses.length > 1 ? statuses.shift()! : statuses[0]!;
+      return { signInId: "flow", expiresAtMs: Date.now() + 60_000, createdAtMs: 1, updatedAtMs: 1, ...next };
+    }
+    return implementation(method, path, body);
+  });
+}
+
+it("finishes the OAuth dialog when polling sees the sign-in completed, without a completion call", async () => {
+  servers = [{ ...saved, authPolicy: { type: "requiredOAuth" }, status: "needsAuthConfig" }];
+  signInAnswers([{ status: "pending" }, { status: "completed", credentialId: "fresh" }]);
+  const open = vi.fn();
+  vi.stubGlobal("open", open);
+  await show();
+  await click(container.querySelector("tbody button"));
+  await click(button("Connect"));
+  await click(button("Open the sign-in"));
+  expect(open).toHaveBeenCalledWith("https://example.test/authorize", "_blank", "noopener,noreferrer");
+  expect(dialog().textContent).toContain("Waiting for you to approve access");
+  const serverReads = () => mocks.api.mock.calls.filter(([method, path]) => method === "GET" && path.endsWith("/mcp-servers")).length;
+  const credentialReads = () => mocks.api.mock.calls.filter(([, path]) => path.endsWith("/credentials")).length;
+  const before = { servers: serverReads(), credentials: credentialReads() };
+
+  await act(async () => { await vi.advanceTimersByTimeAsync(1_500); });
+  await settle();
+
+  expect(dialog().textContent).toContain("Connected");
+  expect(dialog().textContent).toContain("Research tools is signed in");
+  expect(button("Done")).toBeTruthy();
+  expect(serverReads()).toBeGreaterThan(before.servers);
+  expect(credentialReads()).toBeGreaterThan(before.credentials);
+  expect(mocks.api.mock.calls.filter(([method]) => method === "POST").map(([, path]) => path))
+    .toEqual(["/api/ui/universes/universe/mcp-servers/tools/oauth/start"]);
+});
+
+it("shows a failed OAuth sign-in and starts a new one on retry", async () => {
+  servers = [{ ...saved, authPolicy: { type: "requiredOAuth" }, status: "needsAuthConfig" }];
+  signInAnswers([{ status: "failed", error: "the server changed during sign-in; connect again" }]);
+  await show();
+  await click(container.querySelector("tbody button"));
+  await click(button("Connect"));
+  expect(dialog().textContent).toContain("the server changed during sign-in; connect again");
+  expect(dialog().textContent).not.toContain("Connected");
+  await click(button("Try again"));
+  expect(mocks.api.mock.calls.filter(([, path]) => path.endsWith("/oauth/start"))).toHaveLength(2);
+});
+
+it("tells the user an expired OAuth sign-in must start again", async () => {
+  servers = [{ ...saved, authPolicy: { type: "requiredOAuth" }, status: "needsAuthConfig" }];
+  signInAnswers([{ status: "expired" }]);
+  await show();
+  await click(container.querySelector("tbody button"));
+  await click(button("Connect"));
+  expect(dialog().textContent).toContain("This sign-in attempt expired");
+  expect(button("Try again")).toBeTruthy();
+});
+
 it("reflects refreshed server data and revokes management controls when permissions change", async () => {
   await show();
   await click(container.querySelector("tbody button"));
@@ -372,17 +457,17 @@ it("reflects refreshed server data and revokes management controls when permissi
   expect(button("Delete server")).toBeUndefined();
 });
 
-const valueless = { grantId: "tracker", providerId: "static", providerKind: "staticToken", displayName: "Tracker token", status: "active", exposure: "brokered", hasAccessToken: false };
-const withValue = { grantId: "crm", providerId: "static", providerKind: "staticToken", displayName: "CRM token", status: "active", exposure: "brokered", hasAccessToken: true };
-function grantsAnswer(grants: unknown[]) {
+const valueless = { credentialId: "tracker", providerId: "static", providerKind: "staticToken", displayName: "Tracker token", status: "active", exposure: "brokered", hasSecret: false };
+const withValue = { credentialId: "crm", providerId: "static", providerKind: "staticToken", displayName: "CRM token", status: "active", exposure: "brokered", hasSecret: true };
+function credentialsAnswer(credentials: unknown[]) {
   const implementation = mocks.api.getMockImplementation()!;
   mocks.api.mockImplementation(async (method, path, body) =>
-    path.endsWith("/credential-grants") ? grants : implementation(method, path, body));
+    path.endsWith("/credentials") ? credentials : implementation(method, path, body));
 }
 
 it("warns on details that a header credential has no value and links operators to Credentials", async () => {
-  servers = [{ ...saved, status: "active", headers: { "x-api-key": { type: "credential", grantId: "tracker" } } } as typeof saved];
-  grantsAnswer([valueless, withValue]);
+  servers = [{ ...saved, status: "active", headers: { "x-api-key": { type: "credential", credentialId: "tracker" } } } as typeof saved];
+  credentialsAnswer([valueless, withValue]);
   await show();
   await click(container.querySelector<HTMLButtonElement>('[aria-label="Details for Research tools"]'));
   const notes = [...dialog().querySelectorAll('[data-slot="info-box"]')];
@@ -392,8 +477,8 @@ it("warns on details that a header credential has no value and links operators t
 
 it("warns readers about a bearer credential without a value but offers them no link", async () => {
   mocks.role = "viewer";
-  servers = [{ ...saved, status: "active", authPolicy: { type: "requiredBearer" }, credential: { type: "authGrant", grantId: "tracker" } } as typeof saved];
-  grantsAnswer([valueless]);
+  servers = [{ ...saved, status: "active", authPolicy: { type: "requiredBearer" }, credential: { type: "credential", credentialId: "tracker" } } as typeof saved];
+  credentialsAnswer([valueless]);
   await show();
   await click(container.querySelector<HTMLButtonElement>('[aria-label="Details for Research tools"]'));
   const note = dialog().querySelector('[data-slot="info-box"]')!;
@@ -402,8 +487,8 @@ it("warns readers about a bearer credential without a value but offers them no l
 });
 
 it("shows no credential warning when every referenced credential has a value", async () => {
-  servers = [{ ...saved, status: "active", headers: { "x-api-key": { type: "credential", grantId: "crm" } } } as typeof saved];
-  grantsAnswer([valueless, withValue]);
+  servers = [{ ...saved, status: "active", headers: { "x-api-key": { type: "credential", credentialId: "crm" } } } as typeof saved];
+  credentialsAnswer([valueless, withValue]);
   await show();
   await click(container.querySelector<HTMLButtonElement>('[aria-label="Details for Research tools"]'));
   expect(dialog().querySelector('[data-slot="info-box"]')).toBeNull();
@@ -411,7 +496,7 @@ it("shows no credential warning when every referenced credential has a value", a
 
 it("marks credentials without a value in the credential and header pickers", async () => {
   servers = [{ ...saved, status: "active" }];
-  grantsAnswer([valueless, withValue]);
+  credentialsAnswer([valueless, withValue]);
   await show();
   await click(container.querySelector<HTMLButtonElement>('[aria-label="Details for Research tools"]'));
   await click(button("Edit server"));
@@ -426,4 +511,81 @@ it("marks credentials without a value in the credential and header pickers", asy
   await choose("Header 1 source", "credential");
   const header = [...dialog().querySelectorAll<HTMLOptionElement>('select[aria-label="Header 1 credential"] option')].map((option) => option.textContent);
   expect(header).toEqual(["Choose a credential", "CRM token (static)", "Tracker token (static) (no value yet)"]);
+});
+
+// The universe's own vault and an attached shared vault each hold a credential
+// `tracker`; the stored server names the shared one.
+const ownTracker = { ...withValue, credentialId: "tracker", displayName: "Own tracker token", vault: "universe" };
+const ownCrm = { ...withValue, vault: "universe" };
+const sharedServer = {
+  ...saved,
+  status: "active",
+  authPolicy: { type: "requiredBearer" },
+  credential: { type: "credential", credentialId: "tracker", vault: "team" },
+  headers: { "x-api-key": { type: "credential", credentialId: "tracker", vault: "team" } },
+} as typeof saved;
+
+it("keeps the vault of a stored credential and header when an edit leaves their credentials alone", async () => {
+  servers = [sharedServer];
+  credentialsAnswer([ownTracker, ownCrm]);
+  await show();
+  await click(container.querySelector<HTMLButtonElement>('[aria-label="Details for Research tools"]'));
+  await click(button("Edit server"));
+  // The stored credential is not the own vault's credential of the same id.
+  const credential = dialog().querySelector<HTMLSelectElement>('select[aria-label="Credential"]')!;
+  expect(credential.selectedOptions[0]!.textContent).toBe("tracker (in another vault)");
+  await type("#mcp-description", "Only the description changed");
+  await click(button("Save"));
+  const put = mocks.api.mock.calls.find(([method]) => method === "PUT")?.[2];
+  expect(put).toMatchObject({
+    description: "Only the description changed",
+    credential: { type: "credential", credentialId: "tracker", vault: "team" },
+    headers: { "x-api-key": { type: "credential", credentialId: "tracker", vault: "team" } },
+  });
+});
+
+it("sends the picked credential's vault when an edit changes the credential or a header's credential", async () => {
+  servers = [sharedServer];
+  credentialsAnswer([ownTracker, ownCrm]);
+  await show();
+  await click(container.querySelector<HTMLButtonElement>('[aria-label="Details for Research tools"]'));
+  await click(button("Edit server"));
+  // The same credential id from the own vault is a different credential.
+  await choose("Credential", "universe/tracker");
+  await click(field('[aria-label="Customize connection options"]') as HTMLButtonElement);
+  await choose("Header 1 credential", "universe/crm");
+  // A changed vault is a connection change: tools wait for the save.
+  expect(dialog().textContent).toContain("Save connection or credential changes before loading its tools.");
+  await click(button("Save"));
+  const put = mocks.api.mock.calls.find(([method]) => method === "PUT")?.[2];
+  expect(put).toMatchObject({
+    credential: { type: "credential", credentialId: "tracker", vault: "universe" },
+    headers: { "x-api-key": { type: "credential", credentialId: "crm", vault: "universe" } },
+  });
+});
+
+it("offers a shared vault's credentials, named by their vault, and sends the vault of the one picked", async () => {
+  servers = [{ ...saved, status: "active" }];
+  const sharedTracker = { ...withValue, credentialId: "tracker", displayName: "Shared tracker token", vault: "team" };
+  credentialsAnswer([ownCrm, sharedTracker]);
+  await show();
+  await click(container.querySelector<HTMLButtonElement>('[aria-label="Details for Research tools"]'));
+  await click(button("Edit server"));
+  await choose("Authentication", "bearer");
+  const options = [...dialog().querySelectorAll<HTMLOptionElement>('select[aria-label="Credential"] option')].map((option) => option.textContent);
+  expect(options).toEqual(["Choose a credential", "CRM token (static)", "Shared tracker token (static) · shared from Team"]);
+  await choose("Credential", "team/tracker");
+  await click(field('[aria-label="Customize connection options"]') as HTMLButtonElement);
+  await click(button("Add header"));
+  await type('[aria-label="Header 1 name"]', "X-Tracker");
+  await choose("Header 1 source", "credential");
+  const header = [...dialog().querySelectorAll<HTMLOptionElement>('select[aria-label="Header 1 credential"] option')].map((option) => option.textContent);
+  expect(header).toContain("Shared tracker token (static) · shared from Team");
+  await choose("Header 1 credential", "team/tracker");
+  await click(button("Save"));
+  const put = mocks.api.mock.calls.find(([method]) => method === "PUT")?.[2];
+  expect(put).toMatchObject({
+    credential: { type: "credential", credentialId: "tracker", vault: "team" },
+    headers: { "X-Tracker": { type: "credential", credentialId: "tracker", vault: "team" } },
+  });
 });

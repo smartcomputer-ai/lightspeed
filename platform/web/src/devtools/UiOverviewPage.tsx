@@ -1091,7 +1091,7 @@ function InputsSection() {
   );
 }
 
-const MODELS = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "gpt-5", "gemini-3-pro"];
+const MODELS = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "gpt-6.2-sol", "gemini-3-pro"];
 
 function SelectsSection() {
   const [model, setModel] = useState<string | null>(MODELS[0] ?? null);

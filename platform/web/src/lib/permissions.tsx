@@ -3,15 +3,16 @@ import type { ResourceAccessSummary } from "@lightspeed-ai/sdk";
 import {
   canChooseSessionModel,
   canCloseSession,
+  canRenameSession,
   canDeleteSession,
   deploymentActions,
   universeRoleSchema,
   type DeploymentAction,
   type OrganizationAction,
-  type PlatformOperationResult,
   type UniverseAction,
   type UniverseRole,
 } from "@lightspeed-ai/platform-shared";
+import type { OrganizationView } from "@/lib/platform-api";
 import { useActiveUniverse } from "@/lib/universes";
 
 /// Every hint here mirrors a decision the server makes again on each
@@ -46,7 +47,7 @@ export function isTeamOrOwnOrganization(organization: { personal: boolean; direc
 }
 
 /** Availability of New universe when launched outside an organization's admin page. */
-export function globalUniverseCreation(organizations: PlatformOperationResult<"platform/organizations/list">["organizations"] | undefined) {
+export function globalUniverseCreation(organizations: OrganizationView[] | undefined) {
   const destinations = organizations?.filter(isTeamOrOwnOrganization) ?? [];
   return {
     creates: destinations.some(organization => organizationAllows(organization, "createUniverse")),
@@ -80,6 +81,17 @@ export function useSessionClosePermission(universeId: string | undefined) {
   const { actions } = useUniverseAccess(universeId);
   const userId = usePermissionIdentity();
   return (access: ResourceAccessSummary | undefined) => !!access && canCloseSession(
+    actions, access.createdBy?.kind === "actor" && access.createdBy.id === userId,
+    access.visibility === "universe",
+  );
+}
+
+/** Whether the user may rename a session: their own or a shared one with
+ * controlSession, any with accessPrivateSessions (see canRenameSession). */
+export function useSessionRenamePermission(universeId: string | undefined) {
+  const { actions } = useUniverseAccess(universeId);
+  const userId = usePermissionIdentity();
+  return (access: ResourceAccessSummary | undefined) => !!access && canRenameSession(
     actions, access.createdBy?.kind === "actor" && access.createdBy.id === userId,
     access.visibility === "universe",
   );

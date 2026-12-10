@@ -2,7 +2,7 @@ import { Hono, type Handler } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { SESSION_OPERATIONS } from "@lightspeed-ai/platform-shared";
 import type { AppContext, ApiVariables } from "./context.js";
-import { getAuth } from "./auth-context.js";
+import { getAuth, principalIdentity } from "./auth-context.js";
 import { auditAsSubject } from "./identity-audit.js";
 
 export function sessionRoutes(ctx: AppContext) {
@@ -12,10 +12,8 @@ export function sessionRoutes(ctx: AppContext) {
     "platform/session/read": c => {
       // Reporting this credential's own identity never expands its resource
       // authority. It also works for keys without a human session.
-      const auth = getAuth(c); const principal = auth.principal;
-      return c.json({ principal: { kind: principal.kind, id: principal.id,
-        name: principal.kind === "user" ? principal.user.name : principal.serviceUser.name,
-        email: principal.kind === "user" ? principal.user.email : null },
+      const auth = getAuth(c);
+      return c.json({ principal: principalIdentity(auth.principal),
         credential: { kind: auth.credential.kind, id: auth.credential.id },
         session: auth.session ? { id: auth.session.id, createdAt: auth.session.createdAt.toISOString(), expiresAt: auth.session.expiresAt.toISOString() } : null });
     },

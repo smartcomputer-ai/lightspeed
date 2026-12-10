@@ -387,6 +387,33 @@ impl PgAccessStore {
         Ok(changed)
     }
 
+    /// Make a shared root session unshared again: visible to its creator and
+    /// to those who reach unshared work. Returns whether it changed; `false`
+    /// when it is not shared, a bot's session, or a delegated child.
+    pub async fn unshare_session(
+        &self,
+        universe: Uuid,
+        session: &str,
+    ) -> Result<bool, AccessStoreError> {
+        let rows = sqlx::query_as::<_, (String, i64)>(
+            "WITH changed AS (UPDATE sessions SET visibility = 'restricted', revision=revision+1
+             WHERE deleted_at_ms IS NULL AND universe_id = $1 AND session_id = $2 AND origin_root_session_id IS NULL
+               AND visibility = 'universe'
+               AND NOT EXISTS (SELECT 1 FROM bot_sessions b WHERE b.universe_id = $1 AND b.root_session_id = $2)
+             RETURNING session_id,revision),
+             children AS (UPDATE sessions SET revision=revision+1 WHERE universe_id=$1 AND origin_root_session_id IN (SELECT session_id FROM changed) AND deleted_at_ms IS NULL RETURNING session_id,revision)
+             SELECT * FROM changed UNION ALL SELECT * FROM children",
+        )
+        .bind(universe)
+        .bind(session)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(error)?;
+        let changed = !rows.is_empty();
+        self.publish_sessions(universe, rows);
+        Ok(changed)
+    }
+
     /// The retention tree determines cascade deletion targets. It is broader
     /// than controller lineage: a history fork is its own root.
     pub async fn session_deletion_targets(

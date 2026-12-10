@@ -85,6 +85,7 @@ npm run dev:demo --workspace @lightspeed-ai/platform-web -- --host 127.0.0.1
 | `environment-details.png` | Environments → CI runner → Details; capture the expanded machine card. |
 | `session-share.png` | Fix flaky scheduler test → Session actions → Share with universe…; capture the confirmation, then cancel. |
 | `model-providers.png` | Models → Add provider; capture the provider catalogue before selecting a connection. |
+| `universe-templates.png` | Settings → General; expand the Starter kit Report. Capture the Templates card. |
 
 The release-notes workspace is created through the demo UI for this capture;
 it is not a seeded fixture. Refreshing the demo discards that work. Other

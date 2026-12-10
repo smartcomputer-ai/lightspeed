@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "lightspeed-ai-sdk"
-version = "0.13.1"
+version = "0.14.0"
 description = "Async Python SDK for the Lightspeed HTTP API"
 readme = "README.md"
 requires-python = ">=3.12"

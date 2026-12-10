@@ -1,7 +1,16 @@
-import { useRef, type ReactNode, type RefObject } from "react";
+import { createContext, useContext, useRef, useState, type ReactNode, type RefObject } from "react";
+import { createPortal } from "react-dom";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
 
+/// Where a details dialog's actions go: its footer, once it is mounted
+/// (null before then). Undefined outside a details dialog.
+const FooterContext = createContext<HTMLElement | null | undefined>(undefined);
+
+/// A resource's details: a header, a body that scrolls, and a footer below
+/// it, across the dialog's full width, that holds its `ResourceActions`
+/// wherever in the body they are written. Without actions there is no
+/// footer.
 export function ResourceDetailsDialog({ open, onOpenChange, title, description, icon, finalFocus, children }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -12,6 +21,7 @@ export function ResourceDetailsDialog({ open, onOpenChange, title, description, 
   children: ReactNode;
 }) {
   const contentRef = useRef<HTMLDivElement | null>(null);
+  const [footer, setFooter] = useState<HTMLDivElement | null>(null);
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent ref={contentRef} initialFocus={contentRef}
@@ -23,7 +33,10 @@ export function ResourceDetailsDialog({ open, onOpenChange, title, description, 
           </DialogTitle>
           <DialogDescription>{description}</DialogDescription>
         </DialogHeader>
-        <div className="grid min-h-0 gap-6 overflow-y-auto p-6">{children}</div>
+        <FooterContext.Provider value={footer}>
+          <div className="grid min-h-0 gap-6 overflow-y-auto p-6">{children}</div>
+        </FooterContext.Provider>
+        <div ref={setFooter} data-slot="resource-details-footer" className="grid shrink-0 gap-2 border-t p-4 empty:hidden" />
       </DialogContent>
     </Dialog>
   );
@@ -42,6 +55,13 @@ export function ResourceDetail({ label, children, mono = false }: { label: strin
   );
 }
 
+/// A details dialog's actions, shown in its footer so they stay in reach
+/// however long the details are. An error for them can go first, with
+/// `basis-full`, to sit above the buttons. Outside a details dialog they
+/// close the content they follow, under a line.
 export function ResourceActions({ children }: { children: ReactNode }) {
-  return <div className="flex flex-wrap items-center gap-2 border-t pt-4">{children}</div>;
+  const footer = useContext(FooterContext);
+  if (footer === undefined) return <div className="flex flex-wrap items-center gap-2 border-t pt-4">{children}</div>;
+  if (footer === null) return null;
+  return createPortal(<div className="flex flex-wrap items-center gap-2">{children}</div>, footer);
 }

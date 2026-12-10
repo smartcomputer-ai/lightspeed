@@ -28,11 +28,11 @@ let root: Root;
 let container: HTMLDivElement;
 let client: QueryClient;
 let personalOrganization = false;
-let secretGrants: unknown[] = [];
+let secretCredentials: unknown[] = [];
 let secretProviders: unknown[] = [];
 beforeEach(() => {
   personalOrganization = false;
-  secretGrants = [];
+  secretCredentials = [];
   secretProviders = [];
   vi.useFakeTimers();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -60,7 +60,7 @@ async function sidebarFor(role: string, features = { bots: true }, platformAdmin
       return { organizations: [{ id: "team", name: "Team", personal: personalOrganization, role: organizationRole ?? "member", actions: [...organizationActions(roles)] }], canCreate: false };
     }
     if (path === "/api/ui/universes") return [{ id: "universe", organizationId: "team", handle: "test", name: "Test", status: "active", role: mocks.role, actions: [...universeActions([mocks.role as never])], features }];
-    if (path === "/api/ui/universes/universe/secrets") return { providers: secretProviders, grants: secretGrants };
+    if (path === "/api/ui/universes/universe/secrets") return { providers: secretProviders, credentials: secretCredentials };
     throw new Error(`Unexpected request: ${path}`);
   });
   await act(async () => root.render(
@@ -96,12 +96,12 @@ it("adds credentials for an Operator", async () => {
   });
 });
 
-function tokenGrant(grantId: string, hasAccessToken: boolean) {
-  return { grantId, providerId: "static", providerKind: "staticToken", status: "active", exposure: "brokered", hasAccessToken };
+function tokenCredential(credentialId: string, hasSecret: boolean) {
+  return { credentialId, providerId: "static", providerKind: "staticToken", status: "active", exposure: "brokered", hasSecret };
 }
 
 it("counts the credentials that need a value beside Credentials for an Operator", async () => {
-  secretGrants = [tokenGrant("tracker", false), tokenGrant("crm", false), tokenGrant("set", true)];
+  secretCredentials = [tokenCredential("tracker", false), tokenCredential("crm", false), tokenCredential("set", true)];
   await sidebarFor("operator");
   const badge = container.querySelector<HTMLElement>("[data-credentials-need-value]")!;
   expect(badge).not.toBeNull();
@@ -111,20 +111,20 @@ it("counts the credentials that need a value beside Credentials for an Operator"
 });
 
 it("shows no count when every credential has a value", async () => {
-  secretGrants = [tokenGrant("set", true)];
+  secretCredentials = [tokenCredential("set", true)];
   await sidebarFor("operator");
   expect(container.querySelector("[data-credentials-need-value]")).toBeNull();
 });
 
 it("never reads credentials for a caller who cannot set values", async () => {
-  secretGrants = [tokenGrant("tracker", false)];
+  secretCredentials = [tokenCredential("tracker", false)];
   await sidebarFor("contributor");
   expect(container.querySelector("[data-credentials-need-value]")).toBeNull();
   expect(mocks.api.mock.calls.some(([, path]) => String(path).endsWith("/secrets"))).toBe(false);
 });
 
-function apiKeyProvider(providerId: string, hasCredential: boolean) {
-  return { providerId, credentialId: `model:${providerId}`, usableForModels: true, providerKind: "modelApiKey", config: { type: "modelApiKey" }, hasCredential, status: "active", createdAtMs: 1, updatedAtMs: 1 };
+function apiKeyProvider(providerId: string, hasSecret: boolean) {
+  return { providerId, providerRowId: `model:${providerId}`, usableForModels: true, providerKind: "modelApiKey", config: { type: "modelApiKey" }, hasSecret, status: "active", createdAtMs: 1, updatedAtMs: 1 };
 }
 
 it("counts the model providers that need an API key beside Models for an Operator", async () => {
@@ -156,14 +156,14 @@ it("gives an Owner the universe's own settings and members in its menu", async (
   expect(await sidebarFor("owner")).toEqual({
     "": WORK,
     Setup: [...SETUP, "Credentials"],
-    Settings: ["General", "Members"],
+    Settings: ["General", "Templates", "Members"],
   });
 });
 
 it("leaves bots out of the menu", async () => {
   expect(await sidebarFor("owner", { bots: false })).toMatchObject({
     "": ["Sessions", "Workspaces"],
-    Settings: ["General", "Members"],
+    Settings: ["General", "Templates", "Members"],
   });
 });
 
@@ -180,6 +180,7 @@ it.each([
   ["/u/test/blobs/abc", ["Test"]],
   ["/admin/platform/audit", ["Audit log", "Platform administration"]],
   ["/admin/platform/environment-providers", ["Environment providers", "Platform administration"]],
+  ["/admin/platform/model-catalog", ["Model catalog", "Platform administration"]],
   ["/settings", ["Settings"]],
   ["/admin/organizations/team/settings", ["Settings", "Admin"]],
   ["/accounts-elsewhere", []],
@@ -198,7 +199,7 @@ it("links each page at its flat route", async () => {
     "/u/test/bots", "/u/test/sessions", "/u/test/workspaces",
     "/u/test/profiles", "/u/test/environments", "/u/test/mcp-servers", "/u/test/models",
     "/u/test/credentials",
-    "/u/test/settings/general", "/u/test/settings/members",
+    "/u/test/settings/general", "/u/test/settings/templates", "/u/test/settings/members",
   ]);
 });
 

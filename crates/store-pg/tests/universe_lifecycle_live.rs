@@ -63,7 +63,7 @@ async fn exercise(pool: &sqlx::PgPool) {
         ("team".into(), "runtime".into()),
     ]);
     assert!(
-        store_pg::create_universe_with_configuration(pool, id, None, &metadata, true, None)
+        store_pg::create_universe_with_configuration(pool, id, None, &metadata, true, None, &[])
             .await
             .unwrap()
     );
@@ -74,7 +74,8 @@ async fn exercise(pool: &sqlx::PgPool) {
             None,
             &BTreeMap::new(),
             false,
-            None
+            None,
+            &[]
         )
         .await
         .unwrap()
@@ -244,6 +245,7 @@ async fn exercise(pool: &sqlx::PgPool) {
         &BTreeMap::new(),
         false,
         Some(now + 120_000),
+        &[],
     )
     .await
     .unwrap();

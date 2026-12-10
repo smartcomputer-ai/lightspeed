@@ -15,6 +15,10 @@ use support::{
     required_first_env_or_dotenv_var,
 };
 
+/// OpenAI's Chat Completions API refuses function tools on GPT-6 models
+/// unless reasoning effort is `none` (and `gpt-6.2-sol` takes no `none`),
+/// and GPT-6 without reasoning misreads small test images. These suites send
+/// tools and images through that API, so they default to `gpt-5.5`.
 fn live_model() -> String {
     env_or_dotenv_var("OPENAI_COMPLETIONS_MODEL")
         .or_else(|_| env_or_dotenv_var("OPENAI_LIVE_MODEL"))
@@ -183,7 +187,7 @@ async fn openai_completions_live_create_text() {
 async fn openai_completions_live_fast_mode_reports_effective_service_tier() {
     let client = live_client();
     let model =
-        env_or_dotenv_var("OPENAI_FAST_MODE_MODEL").unwrap_or_else(|_| "gpt-5.6-sol".to_owned());
+        env_or_dotenv_var("OPENAI_FAST_MODE_MODEL").unwrap_or_else(|_| "gpt-6.1-terra".to_owned());
     let mut request = CreateCompletionRequest::user_text(model, "Reply with exactly: fast mode ok");
     request.max_completion_tokens = Some(64);
     request.reasoning_effort = Some("none".to_owned());

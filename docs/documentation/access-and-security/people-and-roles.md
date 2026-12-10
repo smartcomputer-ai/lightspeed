@@ -33,6 +33,14 @@ Contributor access in effect. Service users receive their organization role
 and individual universe access, independently of the organization's default
 universe access for people.
 
+A pipeline can also hold part of the deployment's administration without
+being a Platform Admin. A **deployment workload**, declared in the Platform's
+federation file, holds `manageVaults` for shared vaults, `manageTemplates`
+for universe templates, `managePersonalUniverses` to administer personal
+organizations, or a combination. It has no other organization or universe access.
+See [Manage shared vaults and templates from a
+pipeline](../deployment/configuration.md#manage-shared-vaults-and-templates-from-a-pipeline).
+
 ## Universe roles
 
 Each role includes the permissions of the roles above it in this table.

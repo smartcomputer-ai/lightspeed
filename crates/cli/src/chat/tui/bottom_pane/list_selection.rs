@@ -5,17 +5,12 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
 
-use crate::chat::protocol::{ChatSessionSummary, ReasoningEffort, reasoning_effort_label};
+use crate::chat::protocol::{ChatSessionSummary, reasoning_effort_label};
 use crate::chat::tui::slash::{SlashCommandKind, matching_slash_commands};
 
-const TOKEN_CHOICES: &[Option<u32>] = &[
-    None,
-    Some(1024),
-    Some(2048),
-    Some(4096),
-    Some(8192),
-    Some(16384),
-];
+/// Fixed output limits offered beside "default"; those above the model's
+/// output limit are dropped and the limit itself is added.
+const TOKEN_CHOICES: &[u32] = &[1024, 2048, 4096, 8192, 16384];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ListSelectionView {
@@ -48,7 +43,8 @@ pub(crate) enum PickerSelection {
     },
     /// A discovered provider; the model picker for it opens next.
     ProviderModels(String),
-    Effort(Option<ReasoningEffort>),
+    /// `None` returns to the session or model default.
+    Effort(Option<String>),
     MaxTokens(Option<u32>),
     SlashCommand(SlashCommandKind),
     Session(String),
@@ -345,57 +341,77 @@ impl ListSelectionView {
         Self::new("Select provider", rows)
     }
 
-    /// `supported` is the model's discovered effort list; `None` (unknown)
-    /// offers every choice. The current value always stays selectable.
+    /// Offers "default" (no effort sent: the session's or model's default
+    /// applies), then `supported`, the model's discovered efforts, or when
+    /// those are unknown, `vocabulary`, its API kind's efforts. The current
+    /// value always stays selectable.
     pub(crate) fn effort(
-        current: Option<ReasoningEffort>,
+        current: Option<&str>,
         editable: bool,
         supported: Option<&[String]>,
+        vocabulary: &[String],
+        model_default: Option<&str>,
     ) -> Self {
         let disabled_reason =
             (!editable).then(|| "wait for the current run before changing effort".to_string());
-        let choices = [
-            None,
-            Some(ReasoningEffort::Low),
-            Some(ReasoningEffort::Medium),
-            Some(ReasoningEffort::High),
-        ]
-        .into_iter()
-        .filter(|effort| {
-            *effort == current
-                || supported.is_none_or(|supported| {
-                    supported
-                        .iter()
-                        .any(|value| value == reasoning_effort_label(*effort))
-                })
-        })
-        .collect::<Vec<_>>();
+        let mut choices: Vec<Option<&str>> = vec![None];
+        for effort in supported.unwrap_or(vocabulary) {
+            if !choices.contains(&Some(effort.as_str())) {
+                choices.push(Some(effort));
+            }
+        }
+        if !choices.contains(&current) {
+            choices.push(current);
+        }
         Self::new(
             "Select thinking effort",
             choices
                 .into_iter()
                 .map(|effort| {
-                    let label = reasoning_effort_label(effort).to_string();
+                    let is_current = effort == current;
+                    let description = match (effort, model_default) {
+                        (None, Some(default)) => format!("model default: {default}"),
+                        (None, None) => "session or model default".to_string(),
+                        (Some(_), _) if is_current => "current effort".to_string(),
+                        (Some(_), _) => "use for future runs".to_string(),
+                    };
                     ListSelectionRow::new(
-                        label.clone(),
-                        if effort == current {
-                            "current effort"
-                        } else {
-                            "use for future runs"
-                        },
-                        PickerSelection::Effort(effort),
+                        reasoning_effort_label(effort),
+                        description,
+                        PickerSelection::Effort(effort.map(str::to_owned)),
                     )
-                    .with_current(effort == current)
+                    .with_current(is_current)
                     .with_disabled_reason(disabled_reason.clone())
                 })
                 .collect(),
         )
     }
 
-    pub(crate) fn max_tokens(current: Option<u32>, editable: bool) -> Self {
+    /// Offers "default" (no limit sent: the session's or model's default
+    /// applies), then fixed limits within `model`'s output limit and that
+    /// limit itself. The current value always stays selectable.
+    pub(crate) fn max_tokens(
+        current: Option<u32>,
+        editable: bool,
+        model: Option<&api::ModelView>,
+    ) -> Self {
         let disabled_reason =
             (!editable).then(|| "wait for the current run before changing max tokens".to_string());
-        let mut choices = TOKEN_CHOICES.to_vec();
+        let output_limit = model
+            .and_then(|model| model.capabilities.max_output_tokens)
+            .map(|limit| u32::try_from(limit).unwrap_or(u32::MAX));
+        let model_default = model.and_then(|model| model.defaults.max_output_tokens);
+        let mut choices = vec![None];
+        choices.extend(
+            TOKEN_CHOICES
+                .iter()
+                .copied()
+                .filter(|tokens| output_limit.is_none_or(|limit| *tokens < limit))
+                .map(Some),
+        );
+        if output_limit.is_some() {
+            choices.push(output_limit);
+        }
         if !choices.contains(&current) {
             choices.push(current);
         }
@@ -406,18 +422,17 @@ impl ListSelectionView {
                 .map(|tokens| {
                     let label = tokens
                         .map(|value| value.to_string())
-                        .unwrap_or_else(|| "none".into());
-                    ListSelectionRow::new(
-                        label.clone(),
-                        if tokens == current {
-                            "current limit"
-                        } else {
-                            "use for future runs"
-                        },
-                        PickerSelection::MaxTokens(tokens),
-                    )
-                    .with_current(tokens == current)
-                    .with_disabled_reason(disabled_reason.clone())
+                        .unwrap_or_else(|| "default".into());
+                    let description = match (tokens, model_default) {
+                        (None, Some(default)) => format!("model default: {default}"),
+                        (None, None) => "session or model default".to_string(),
+                        (Some(_), _) if tokens == current => "current limit".to_string(),
+                        (Some(_), _) if tokens == output_limit => "model output limit".to_string(),
+                        (Some(_), _) => "use for future runs".to_string(),
+                    };
+                    ListSelectionRow::new(label, description, PickerSelection::MaxTokens(tokens))
+                        .with_current(tokens == current)
+                        .with_disabled_reason(disabled_reason.clone())
                 })
                 .collect(),
         )
@@ -599,7 +614,44 @@ fn model_description(model: &api::ModelView, current: bool) -> String {
     {
         parts.push(format!("effort {}", efforts.join("/")));
     }
+    if let Some(tokens) = model.capabilities.max_input_tokens {
+        parts.push(format!("{} input", compact_tokens(tokens)));
+    }
+    if let Some(input) = input_types_note(model.input_types.as_deref()) {
+        parts.push(input.to_string());
+    }
+    if let Some(pricing) = model.pricing.as_ref()
+        && let (Some(input), Some(output)) = (pricing.input.as_ref(), pricing.output.as_ref())
+    {
+        parts.push(format!("${input}/${output}"));
+    }
     parts.join("  ")
+}
+
+/// Token counts as `922k` or `1.05M`, for picker rows.
+fn compact_tokens(tokens: u64) -> String {
+    if tokens >= 999_500 {
+        let millions = format!("{:.2}", tokens as f64 / 1_000_000.0);
+        format!("{}M", millions.trim_end_matches('0').trim_end_matches('.'))
+    } else if tokens >= 1_000 {
+        format!("{}k", (tokens + 500) / 1_000)
+    } else {
+        tokens.to_string()
+    }
+}
+
+/// Only what is missing, to keep rows short; `None` when every input type is
+/// accepted or the types are unknown.
+fn input_types_note(input_types: Option<&[api::ModelInputType]>) -> Option<&'static str> {
+    let input_types = input_types?;
+    let image = input_types.contains(&api::ModelInputType::Image);
+    let pdf = input_types.contains(&api::ModelInputType::Pdf);
+    match (image, pdf) {
+        (false, false) => Some("text only"),
+        (true, false) => Some("no PDF"),
+        (false, true) => Some("no images"),
+        (true, true) => None,
+    }
 }
 
 fn session_description(summary: &ChatSessionSummary, current: bool) -> String {
@@ -671,14 +723,15 @@ mod tests {
 
     #[test]
     fn picker_confirms_selected_value() {
-        let mut picker = ListSelectionView::effort(None, true, None);
+        let vocabulary = ["low".to_owned(), "high".to_owned()];
+        let mut picker = ListSelectionView::effort(None, true, None, &vocabulary, None);
         assert_eq!(
             picker.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
             ListSelectionAction::Changed
         );
         assert_eq!(
             picker.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
-            ListSelectionAction::Selected(PickerSelection::Effort(Some(ReasoningEffort::Low)))
+            ListSelectionAction::Selected(PickerSelection::Effort(Some("low".into())))
         );
     }
 
@@ -702,7 +755,7 @@ mod tests {
             "providerId": id,
             "apiKinds": ["openai:responses"],
             "credential": credential,
-            "credentialSource": "deployment",
+            "credentialSource": "universe",
         }))
         .expect("provider view")
     }
@@ -714,13 +767,18 @@ mod tests {
     #[test]
     fn discovered_model_picker_lists_provider_routes_and_marks_current() {
         let models = [
-            model("openai", "openai:responses", "gpt-5.5", &["low", "high"]),
+            model(
+                "openai",
+                "openai:responses",
+                "gpt-6.2-sol",
+                &["low", "high"],
+            ),
             model("anthropic", "anthropic:messages", "claude-opus-5-5", &[]),
-            model("openai", "openai:responses", "gpt-5.4", &[]),
+            model("openai", "openai:responses", "gpt-6.1-terra", &[]),
         ];
         let mut picker = ListSelectionView::discovered_models(
             "openai",
-            Some(("openai:responses", "gpt-5.4")),
+            Some(("openai:responses", "gpt-6.1-terra")),
             true,
             None,
             &models,
@@ -730,21 +788,21 @@ mod tests {
             .iter()
             .map(|row| row.label.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(labels, ["gpt-5.5", "gpt-5.4"]);
+        assert_eq!(labels, ["gpt-6.2-sol", "gpt-6.1-terra"]);
         assert!(picker.rows[0].description.contains("effort low/high"));
         assert_eq!(
             enter(&mut picker),
             ListSelectionAction::Selected(PickerSelection::Route {
                 provider: "openai".into(),
                 api_kind: "openai:responses".into(),
-                model: "gpt-5.4".into(),
+                model: "gpt-6.1-terra".into(),
             })
         );
     }
 
     #[test]
     fn discovered_model_picker_keeps_unlisted_current_and_has_no_fallback() {
-        let models = [model("openai", "openai:responses", "gpt-5.5", &[])];
+        let models = [model("openai", "openai:responses", "gpt-6.2-sol", &[])];
         let picker = ListSelectionView::discovered_models(
             "openai",
             Some(("openai:responses", "my-fine-tune")),
@@ -777,7 +835,7 @@ mod tests {
     #[test]
     fn discovered_provider_picker_opens_models_and_blocks_missing_credentials() {
         let models = [
-            model("openai", "openai:responses", "gpt-5.5", &[]),
+            model("openai", "openai:responses", "gpt-6.2-sol", &[]),
             model("anthropic", "anthropic:messages", "claude-opus-5-5", &[]),
         ];
         let providers = [
@@ -802,8 +860,8 @@ mod tests {
     fn pickers_disable_routes_of_another_api_kind() {
         let pinned = "incompatible API kind (session uses openai:completions)";
         let models = [
-            model("openai", "openai:responses", "gpt-5.5", &[]),
-            model("openai", "openai:completions", "gpt-4.1", &[]),
+            model("openai", "openai:responses", "gpt-6.2-sol", &[]),
+            model("openai", "openai:completions", "gpt-6.1-terra", &[]),
         ];
         let mut picker = ListSelectionView::discovered_models(
             "openai",
@@ -817,13 +875,13 @@ mod tests {
             .iter()
             .map(|row| row.label.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(labels, ["gpt-4.1", "gpt-5.5"]);
+        assert_eq!(labels, ["gpt-6.1-terra", "gpt-6.2-sol"]);
         assert_eq!(
             enter(&mut picker),
             ListSelectionAction::Selected(PickerSelection::Route {
                 provider: "openai".into(),
                 api_kind: "openai:completions".into(),
-                model: "gpt-4.1".into(),
+                model: "gpt-6.1-terra".into(),
             })
         );
         picker.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
@@ -838,13 +896,13 @@ mod tests {
                     "providerId": "anthropic",
                     "apiKinds": ["anthropic:messages"],
                     "credential": "configured",
-                    "credentialSource": "deployment",
+                    "credentialSource": "universe",
                 },
                 {
                     "providerId": "openai",
                     "apiKinds": ["openai:responses", "openai:completions"],
                     "credential": "configured",
-                    "credentialSource": "deployment",
+                    "credentialSource": "universe",
                 },
             ]))
             .expect("provider views");
@@ -867,17 +925,98 @@ mod tests {
         );
     }
 
+    fn labels(picker: &ListSelectionView) -> Vec<&str> {
+        picker.rows.iter().map(|row| row.label.as_str()).collect()
+    }
+
     #[test]
     fn effort_picker_narrows_to_supported_values_but_keeps_current() {
         let supported = ["low".to_owned(), "high".to_owned()];
+        let vocabulary = ["none".to_owned(), "xhigh".to_owned()];
         let picker =
-            ListSelectionView::effort(Some(ReasoningEffort::Medium), true, Some(&supported));
-        let labels = picker
-            .rows
-            .iter()
-            .map(|row| row.label.as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(labels, ["low", "medium", "high"]);
+            ListSelectionView::effort(Some("medium"), true, Some(&supported), &vocabulary, None);
+        assert_eq!(labels(&picker), ["default", "low", "high", "medium"]);
+        assert!(picker.rows[3].current);
+        assert_eq!(
+            picker.rows[3].value,
+            PickerSelection::Effort(Some("medium".into()))
+        );
+    }
+
+    #[test]
+    fn effort_picker_offers_the_api_kind_vocabulary_when_unknown() {
+        let vocabulary = ["none".to_owned(), "low".to_owned(), "max".to_owned()];
+        let mut picker = ListSelectionView::effort(None, true, None, &vocabulary, None);
+        assert_eq!(labels(&picker), ["default", "none", "low", "max"]);
+        assert!(picker.rows[0].current);
+        assert_eq!(picker.rows[0].description, "session or model default");
+        assert_eq!(
+            enter(&mut picker),
+            ListSelectionAction::Selected(PickerSelection::Effort(None))
+        );
+    }
+
+    #[test]
+    fn effort_picker_names_the_model_default() {
+        let supported = ["low".to_owned(), "medium".to_owned()];
+        let picker =
+            ListSelectionView::effort(Some("low"), true, Some(&supported), &[], Some("medium"));
+        assert_eq!(labels(&picker), ["default", "low", "medium"]);
+        assert_eq!(picker.rows[0].description, "model default: medium");
+        assert!(!picker.rows[0].current);
+        assert!(picker.rows[1].current);
+    }
+
+    #[test]
+    fn max_tokens_picker_stays_within_the_model_output_limit() {
+        let mut limited = model("openai", "openai:responses", "small", &[]);
+        limited.capabilities.max_output_tokens = Some(4096);
+        limited.defaults.max_output_tokens = Some(2048);
+        let picker = ListSelectionView::max_tokens(None, true, Some(&limited));
+        assert_eq!(labels(&picker), ["default", "1024", "2048", "4096"]);
+        assert_eq!(picker.rows[0].description, "model default: 2048");
+        assert_eq!(picker.rows[3].description, "model output limit");
+
+        let picker = ListSelectionView::max_tokens(Some(100_000), true, Some(&limited));
+        assert_eq!(
+            labels(&picker),
+            ["default", "1024", "2048", "4096", "100000"]
+        );
+        assert!(picker.rows[4].current);
+
+        let picker = ListSelectionView::max_tokens(None, true, None);
+        assert_eq!(
+            labels(&picker),
+            ["default", "1024", "2048", "4096", "8192", "16384"]
+        );
+        assert_eq!(picker.rows[0].description, "session or model default");
+    }
+
+    #[test]
+    fn model_rows_show_input_limit_input_types_and_price() {
+        let mut view = model("openai", "openai:responses", "gpt-6.2-sol", &[]);
+        view.capabilities.max_input_tokens = Some(922_000);
+        view.input_types = Some(vec![api::ModelInputType::Text, api::ModelInputType::Image]);
+        view.pricing = Some(api::ModelPricing {
+            input: Some("2".into()),
+            output: Some("10".into()),
+            cache_read: None,
+            cache_write: None,
+        });
+        let description = model_description(&view, false);
+        assert_eq!(description, "openai:responses  922k input  no PDF  $2/$10");
+
+        view.input_types = Some(vec![api::ModelInputType::Text]);
+        view.capabilities.max_input_tokens = Some(1_048_576);
+        view.pricing = None;
+        assert_eq!(
+            model_description(&view, false),
+            "openai:responses  1.05M input  text only"
+        );
+
+        view.input_types = None;
+        view.capabilities.max_input_tokens = None;
+        assert_eq!(model_description(&view, false), "openai:responses");
     }
 
     #[test]
@@ -908,7 +1047,7 @@ mod tests {
 
     #[test]
     fn disabled_picker_rows_do_not_confirm() {
-        let models = [model("openai", "openai:responses", "gpt-5.5", &[])];
+        let models = [model("openai", "openai:responses", "gpt-6.2-sol", &[])];
         let mut picker = ListSelectionView::discovered_models("openai", None, false, None, &models);
         assert_eq!(
             picker.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),

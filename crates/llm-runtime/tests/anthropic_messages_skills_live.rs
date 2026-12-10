@@ -286,7 +286,7 @@ async fn anthropic_messages_live_selects_and_reads_the_matching_skill() {
                     }],
                 },
                 run_config: run_config(),
-                input_limit_tokens: None,
+                model_facts: Default::default(),
             }),
             max_steps: Some(128),
         })

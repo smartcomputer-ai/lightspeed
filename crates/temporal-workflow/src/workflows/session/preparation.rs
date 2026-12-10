@@ -16,7 +16,7 @@ pub(super) enum SessionAdmission {
     Operation(SessionOperationRequest),
     PreparedRun {
         admission: Box<AgentAdmission>,
-        result: Result<SessionToolsetPreparation, AgentApiError>,
+        result: Result<Box<SessionToolsetPreparation>, AgentApiError>,
     },
 }
 
@@ -430,9 +430,11 @@ async fn prepare_operation(
 }
 
 /// Whether the candidate's admitted configuration differs from the live one.
-/// Admission materializes defaults (such as the compaction policy) into the
-/// requested document, so comparing the request itself would report a
-/// change for a replacement the harness admits as a no-op.
+/// Admission can keep what the session already holds where the requested
+/// document leaves it out (the standalone compaction policy written into
+/// sessions opened before an omitted policy stayed unset), so comparing the
+/// request itself would report a change for a replacement the harness admits
+/// as a no-op.
 fn config_changed(live: &CoreAgentDrive, candidate: &PreparationCandidate) -> bool {
     live.state().lifecycle.config != candidate.state().lifecycle.config
 }
@@ -455,7 +457,7 @@ async fn configure(
         crate::SessionToolsetRequest {
             source: source.clone(),
             validate_configuration: true,
-            input_capacity_model: None,
+            run_model: None,
         },
         activity_options(),
     );
@@ -653,31 +655,32 @@ pub(super) fn begin_run_preparation(
     });
 }
 
-/// The model whose reported capacity a run needs. A limit the document declares for
-/// its own model stands, so there is nothing to look up for it.
-fn input_capacity_model(
+/// The model a run generates with: its override, else the session's. Preparation
+/// resolves what is known about it, whether or not the session declares a limit.
+fn run_model(
     config: &harness::SessionConfig,
     command: &CoreAgentCommand,
 ) -> Option<harness::ModelSelection> {
     let CoreAgentCommand::RequestRun(request) = command else {
         return None;
     };
-    let model = request
-        .run_config
-        .model_override
-        .as_ref()
-        .unwrap_or(&config.model);
-    (model != &config.model || config.context.input_limit_tokens.is_none()).then(|| model.clone())
+    Some(
+        request
+            .run_config
+            .model_override
+            .clone()
+            .unwrap_or_else(|| config.model.clone()),
+    )
 }
 
 /// Every new run passes through preparation, whoever asked for it, so this is where
-/// each one picks up the capacity resolved for it.
-pub(super) fn take_input_capacity(
+/// each one picks up the facts resolved for its model.
+pub(super) fn take_model_facts(
     command: &mut CoreAgentCommand,
     prepared: &SessionToolsetPreparation,
 ) {
     if let CoreAgentCommand::RequestRun(request) = command {
-        request.input_limit_tokens = prepared.input_limit_tokens;
+        request.model_facts = prepared.model_facts.clone();
     }
 }
 
@@ -688,14 +691,13 @@ pub(super) async fn run_preparation_loop(ctx: WorkflowContext<AgentSessionWorkfl
         ctx.wait_for_state(|state| state.run_preparation.is_some())
             .await;
         let pending = ctx.state(|state| state.run_preparation.clone()).unwrap();
-        let input_capacity_model =
-            input_capacity_model(&pending.source.config, &pending.admission.command);
+        let run_model = run_model(&pending.source.config, &pending.admission.command);
         let activity = ctx.execute_activity(
             WorkflowActivities::prepare_session_toolset,
             crate::SessionToolsetRequest {
                 source: pending.source,
                 validate_configuration: false,
-                input_capacity_model,
+                run_model,
             },
             activity_options(),
         );
@@ -715,7 +717,7 @@ pub(super) async fn run_preparation_loop(ctx: WorkflowContext<AgentSessionWorkfl
                     0,
                     SessionAdmission::PreparedRun {
                         admission: Box::new(pending.admission),
-                        result,
+                        result: result.map(Box::new),
                     },
                 );
             }
@@ -763,62 +765,73 @@ mod tests {
         );
     }
 
-    /// A live session opened with the default configuration, whose admission
-    /// materialized the default compaction policy.
-    fn opened_live() -> CoreAgentDrive {
+    /// A live session opened with the default configuration, or with `compaction`
+    /// written in as sessions opened before an omitted policy stayed unset hold it.
+    fn opened_live(compaction: Option<harness::CompactionPolicy>) -> CoreAgentDrive {
         let empty =
             CoreAgentDrive::from_replayed(SessionId::new("config-changed"), CoreAgentState::new());
+        let mut config = crate::default_session_config(harness::ModelSelection {
+            api_kind: harness::ProviderApiKind::OpenAiResponses,
+            provider_id: "openai".into(),
+            model: "gpt-test".into(),
+        });
+        config.context.compaction = compaction;
         let mut opening = PreparationCandidate::new(&empty);
         opening
-            .push(
-                CoreAgentCommand::OpenSession {
-                    config: crate::default_session_config(harness::ModelSelection {
-                        api_kind: harness::ProviderApiKind::OpenAiResponses,
-                        provider_id: "openai".into(),
-                        model: "gpt-test".into(),
-                    }),
-                },
-                1,
-            )
+            .push(CoreAgentCommand::OpenSession { config }, 1)
             .unwrap();
         let state = opening.state().clone();
         CoreAgentDrive::from_replayed(empty.session_id().clone(), state)
     }
 
+    fn replaced(live: &CoreAgentDrive, config: harness::SessionConfig) -> PreparationCandidate {
+        let mut candidate = PreparationCandidate::new(live);
+        candidate
+            .push(
+                CoreAgentCommand::ReplaceSessionConfig {
+                    expected_revision: None,
+                    config,
+                },
+                2,
+            )
+            .unwrap();
+        candidate
+    }
+
     #[test]
     fn config_change_compares_the_admitted_configuration() {
-        let live = opened_live();
+        let live = opened_live(None);
         let current = live.state().lifecycle.config.clone().unwrap();
-        assert!(current.context.compaction.is_some());
-        // A profile document omits the defaults admission fills in: the same
-        // configuration is no change.
-        let mut same = current.clone();
-        same.context.compaction = None;
-        let mut candidate = PreparationCandidate::new(&live);
-        candidate
-            .push(
-                CoreAgentCommand::ReplaceSessionConfig {
-                    expected_revision: None,
-                    config: same,
-                },
-                2,
-            )
-            .unwrap();
-        assert!(!config_changed(&live, &candidate));
+        assert_eq!(
+            current.context.compaction, None,
+            "an omitted policy stays unset"
+        );
+        assert!(!config_changed(&live, &replaced(&live, current.clone())));
 
-        let mut other = current;
+        let mut other = current.clone();
         other.model.model = "gpt-other".into();
-        let mut candidate = PreparationCandidate::new(&live);
-        candidate
-            .push(
-                CoreAgentCommand::ReplaceSessionConfig {
-                    expected_revision: None,
-                    config: other,
-                },
-                2,
-            )
-            .unwrap();
-        assert!(config_changed(&live, &candidate));
+        assert!(config_changed(&live, &replaced(&live, other)));
+
+        // A session that holds the standalone policy written in for an omitted one
+        // keeps it when a profile document still omits it: no change.
+        let written = harness::CompactionPolicy::ProviderStandalone {
+            compact_threshold_tokens: None,
+            target_tokens: None,
+        };
+        let live = opened_live(Some(written.clone()));
+        let candidate = replaced(&live, current);
+        assert!(!config_changed(&live, &candidate));
+        assert_eq!(
+            candidate
+                .state()
+                .lifecycle
+                .config
+                .as_ref()
+                .unwrap()
+                .context
+                .compaction,
+            Some(written)
+        );
     }
 
     fn pending() -> PendingRunPreparation {
@@ -836,7 +849,7 @@ mod tests {
                     submission_id: Some(SubmissionId::new("prepared")),
                     source: harness::RunRequestSource::Input { input: Vec::new() },
                     run_config: crate::default_run_config(),
-                    input_limit_tokens: None,
+                    model_facts: Default::default(),
                     notify_on_terminal: Vec::new(),
                 }),
                 correlation_token: Some("receipt".into()),
@@ -846,7 +859,7 @@ mod tests {
     }
 
     #[test]
-    fn a_run_asks_for_the_capacity_of_its_own_model_unless_the_document_declares_one() {
+    fn run_model_is_always_the_runs_model() {
         let pending = pending();
         let session_model = pending.source.config.model.clone();
         let other = harness::ModelSelection {
@@ -855,45 +868,96 @@ mod tests {
         };
         let mut command = pending.admission.command.clone();
         let mut config = pending.source.config.clone();
-        assert_eq!(
-            input_capacity_model(&config, &command),
-            Some(session_model.clone())
-        );
+        assert_eq!(run_model(&config, &command), Some(session_model.clone()));
 
+        // A declared limit no longer hides the model: its other facts still apply.
         config.context.input_limit_tokens = Some(100_000);
-        assert_eq!(input_capacity_model(&config, &command), None);
+        assert_eq!(run_model(&config, &command), Some(session_model));
 
         let CoreAgentCommand::RequestRun(request) = &mut command else {
             unreachable!()
         };
         request.run_config.model_override = Some(other.clone());
-        assert_eq!(input_capacity_model(&config, &command), Some(other));
+        assert_eq!(run_model(&config, &command), Some(other));
 
-        assert_eq!(
-            input_capacity_model(&config, &CoreAgentCommand::CompactContext),
-            None
-        );
+        assert_eq!(run_model(&config, &CoreAgentCommand::CompactContext), None);
     }
 
     /// The same step serves every source of a run. A detached promise's follow-up is
-    /// built in the workflow and gets its capacity here, as a client's run does.
+    /// built in the workflow and gets its facts here, as a client's run does.
     #[test]
-    fn prepared_capacity_lands_on_the_run_it_was_resolved_for() {
+    fn take_model_facts_sets_every_fact() {
         let pending = pending();
+        let facts = harness::RunModelFacts {
+            input_limit_tokens: Some(200_000),
+            input_types: Some(
+                [
+                    harness::ModelInputType::Text,
+                    harness::ModelInputType::Image,
+                ]
+                .into_iter()
+                .collect(),
+            ),
+            model_defaults: harness::ModelSettingDefaults {
+                reasoning_effort: Some("low".into()),
+                max_output_tokens: Some(8_192),
+                compaction: Some(harness::CompactionPolicy::Disabled),
+            },
+        };
         let prepared = SessionToolsetPreparation {
             source: pending.source,
             declarations: Vec::new(),
             tools: Default::default(),
-            input_limit_tokens: Some(200_000),
+            model_facts: facts.clone(),
             mcp_catalog: None,
         };
         let mut command = pending.admission.command;
-        take_input_capacity(&mut command, &prepared);
+        take_model_facts(&mut command, &prepared);
         let CoreAgentCommand::RequestRun(request) = &command else {
             unreachable!()
         };
-        assert_eq!(request.input_limit_tokens, Some(200_000));
+        assert_eq!(request.model_facts, facts);
         assert_eq!(request.run_config, crate::default_run_config());
+    }
+
+    /// An activity an older workflow task scheduled names the model by its old field,
+    /// and a preparation held in workflow state carries only a limit.
+    #[test]
+    fn an_old_toolset_request_decodes_its_capacity_model() {
+        let pending = pending();
+        let model = pending.source.config.model.clone();
+        let mut request = serde_json::to_value(crate::SessionToolsetRequest {
+            source: pending.source.clone(),
+            validate_configuration: false,
+            run_model: Some(model.clone()),
+        })
+        .unwrap();
+        let object = request.as_object_mut().unwrap();
+        let value = object.remove("run_model").unwrap();
+        object.insert("input_capacity_model".into(), value);
+        let decoded: crate::SessionToolsetRequest = serde_json::from_value(request).unwrap();
+        assert_eq!(decoded.run_model, Some(model));
+
+        let mut prepared = serde_json::to_value(SessionToolsetPreparation {
+            source: pending.source,
+            declarations: Vec::new(),
+            tools: Default::default(),
+            model_facts: Default::default(),
+            mcp_catalog: None,
+        })
+        .unwrap();
+        prepared
+            .as_object_mut()
+            .unwrap()
+            .insert("input_limit_tokens".into(), 200_000.into());
+        let decoded: SessionToolsetPreparation = serde_json::from_value(prepared).unwrap();
+        assert_eq!(
+            decoded.model_facts,
+            harness::RunModelFacts {
+                input_limit_tokens: Some(200_000),
+                ..Default::default()
+            }
+        );
     }
 
     #[test]

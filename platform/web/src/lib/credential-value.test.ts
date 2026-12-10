@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { CredentialGrantOption, McpServer, SecretsInventory } from "@/api";
+import type { CredentialOption, McpServer, SecretsInventory } from "@/api";
 import {
   credentialNeedsValue,
   credentialUsers,
@@ -8,8 +8,8 @@ import {
   referencedCredentialsNeedingValue,
 } from "./credential-value";
 
-function grant(grantId: string, overrides: Partial<CredentialGrantOption> = {}): CredentialGrantOption {
-  return { grantId, providerId: "static", providerKind: "staticToken", status: "active", exposure: "brokered", hasAccessToken: false, ...overrides };
+function credential(credentialId: string, overrides: Partial<CredentialOption> = {}): CredentialOption {
+  return { credentialId, providerId: "static", providerKind: "staticToken", status: "active", exposure: "brokered", hasSecret: false, ...overrides };
 }
 
 function server(serverId: string, overrides: Partial<McpServer> = {}): McpServer {
@@ -22,43 +22,43 @@ function server(serverId: string, overrides: Partial<McpServer> = {}): McpServer
 
 describe("credentials without a value", () => {
   it("are active token credentials whose value is absent", () => {
-    expect(credentialNeedsValue(grant("tracker"))).toBe(true);
-    expect(credentialValueSuffix(grant("tracker"))).toBe(" (no value yet)");
-    expect(credentialNeedsValue(grant("set", { hasAccessToken: true }))).toBe(false);
+    expect(credentialNeedsValue(credential("tracker"))).toBe(true);
+    expect(credentialValueSuffix(credential("tracker"))).toBe(" (no value yet)");
+    expect(credentialNeedsValue(credential("set", { hasSecret: true }))).toBe(false);
     // A view that does not say is taken to have its value.
-    expect(credentialNeedsValue(grant("unknown", { hasAccessToken: undefined }))).toBe(false);
-    expect(credentialNeedsValue(grant("revoked", { status: "revoked" }))).toBe(false);
-    expect(credentialNeedsValue(grant("oauth", { providerKind: "mcpOAuth" }))).toBe(false);
-    expect(credentialValueSuffix(grant("set", { hasAccessToken: true }))).toBe("");
+    expect(credentialNeedsValue(credential("unknown", { hasSecret: undefined }))).toBe(false);
+    expect(credentialNeedsValue(credential("revoked", { status: "revoked" }))).toBe(false);
+    expect(credentialNeedsValue(credential("oauth", { providerKind: "mcpOAuth" }))).toBe(false);
+    expect(credentialValueSuffix(credential("set", { hasSecret: true }))).toBe("");
   });
 
   it("are picked out of what a resource references, once each", () => {
-    const grants = [grant("tracker"), grant("crm", { hasAccessToken: true })];
+    const credentials = [credential("tracker"), credential("crm", { hasSecret: true })];
     const ids = mcpServerCredentialIds(server("tracker", {
-      credential: { type: "authGrant", grantId: "tracker" },
+      credential: { type: "credential", credentialId: "tracker" },
       headers: {
-        "x-api-key": { type: "credential", grantId: "tracker" },
-        "x-crm": { type: "credential", grantId: "crm" },
+        "x-api-key": { type: "credential", credentialId: "tracker" },
+        "x-crm": { type: "credential", credentialId: "crm" },
         "x-tenant": { type: "literal", value: "acme" },
       },
     }));
     expect(ids).toEqual(["tracker", "tracker", "crm"]);
-    expect(referencedCredentialsNeedingValue([...ids, "missing", null], grants).map((candidate) => candidate.grantId)).toEqual(["tracker"]);
+    expect(referencedCredentialsNeedingValue([...ids, "missing", null], credentials).map((candidate) => candidate.credentialId)).toEqual(["tracker"]);
   });
 
   it("name the MCP servers and model providers that send them", () => {
     const secrets: SecretsInventory = {
-      grants: [],
+      credentials: [],
       providers: [{
-        providerId: "gateway", credentialId: "model:gateway", usableForModels: true, providerKind: "modelEndpoint", displayName: "Gateway",
-        config: { type: "modelEndpoint", endpoint: { baseUrl: "https://gateway.example/v1", apiKinds: ["openai:completions"], headers: { "x-key": { type: "credential", grantId: "tracker" } } } },
-        hasCredential: true, status: "active", createdAtMs: 1, updatedAtMs: 1,
+        providerId: "gateway", providerRowId: "model:gateway", usableForModels: true, providerKind: "modelEndpoint", displayName: "Gateway",
+        config: { type: "modelEndpoint", endpoint: { baseUrl: "https://gateway.example/v1", apiKinds: ["openai:completions"], headers: { "x-key": { type: "credential", credentialId: "tracker" } } } },
+        hasSecret: true, status: "active", createdAtMs: 1, updatedAtMs: 1,
       }],
     };
     const servers = [
-      server("crm", { displayName: "CRM", credential: { type: "authGrant", grantId: "tracker" } }),
-      server("issues", { headers: { "x-api-key": { type: "credential", grantId: "tracker" } } }),
-      server("other", { headers: { "x-api-key": { type: "credential", grantId: "other" } } }),
+      server("crm", { displayName: "CRM", credential: { type: "credential", credentialId: "tracker" } }),
+      server("issues", { headers: { "x-api-key": { type: "credential", credentialId: "tracker" } } }),
+      server("other", { headers: { "x-api-key": { type: "credential", credentialId: "other" } } }),
     ];
     expect(credentialUsers("tracker", servers, secrets)).toEqual(["MCP server CRM", "MCP server issues", "model provider Gateway"]);
     expect(credentialUsers("unused", servers, secrets)).toEqual([]);

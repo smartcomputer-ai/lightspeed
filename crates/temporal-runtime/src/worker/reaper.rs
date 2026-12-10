@@ -1634,7 +1634,7 @@ mod tests {
                     }],
                 },
                 run_config: default_run_config(),
-                input_limit_tokens: None,
+                model_facts: Default::default(),
             }),
         )
         .await;

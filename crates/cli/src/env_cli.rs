@@ -312,11 +312,17 @@ struct CredentialBindArgs {
     env_name: String,
     /// A credential created with retrievable exposure: commands on the
     /// machine receive its plain value.
-    #[arg(long = "grant", conflicts_with = "provider_id")]
-    grant_id: Option<String>,
+    #[arg(long = "credential", conflicts_with = "provider_id")]
+    credential_id: Option<String>,
     /// A model API key provider, whose stored key is supplied.
-    #[arg(long = "provider-id", conflicts_with = "grant_id")]
+    #[arg(long = "provider-id", conflicts_with = "credential_id")]
     provider_id: Option<String>,
+    /// The vault that holds the --credential or --provider-id source: a shared
+    /// vault of the universe, by handle or UUID, or the universe's UUID for
+    /// its own vault. Omitted, the source is looked up through the
+    /// universe's vaults.
+    #[arg(long, value_name = "VAULT")]
+    vault: Option<String>,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -618,16 +624,16 @@ async fn close(args: EnvironmentResourceArgs) -> Result<()> {
 async fn credentials(args: CredentialArgs) -> Result<()> {
     match args.command {
         CredentialCommand::Bind(args) => {
-            let source = match (args.grant_id, args.provider_id) {
-                (Some(grant_id), None) => {
-                    api::EnvironmentCredentialSourceView::CredentialGrant { grant_id }
-                }
+            let vault = args.vault;
+            let source = match (args.credential_id, args.provider_id) {
+                (Some(credential_id), None) => api::EnvironmentCredentialSourceView::Credential {
+                    credential_id,
+                    vault,
+                },
                 (None, Some(provider_id)) => {
-                    api::EnvironmentCredentialSourceView::CredentialProviderCredential {
-                        provider_id,
-                    }
+                    api::EnvironmentCredentialSourceView::ProviderKey { provider_id, vault }
                 }
-                _ => anyhow::bail!("specify exactly one of --grant and --provider-id"),
+                _ => anyhow::bail!("specify exactly one of --credential and --provider-id"),
             };
             let response = HttpAgentApi::from_active()
                 .bind_environment_credential(api::EnvironmentCredentialBindParams {

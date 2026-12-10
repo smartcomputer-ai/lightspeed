@@ -29,24 +29,6 @@ export const METHOD_ACTIONS: Readonly<Record<string, CoreUniverseAction>> = {
   "bots/triggers/put": "manageBot",
   "bots/triggers/read": "read",
   "bots/triggers/secrets/read": "manageBot",
-  "credentials/clients/create": "configureResource",
-  "credentials/clients/delete": "configureResource",
-  "credentials/clients/list": "read",
-  "credentials/clients/read": "read",
-  "credentials/flows/read": "configureResource",
-  "credentials/flows/start": "configureResource",
-  "credentials/github/installations/grant": "configureResource",
-  "credentials/github/installations/list": "configureResource",
-  "credentials/grants/import": "configureResource",
-  "credentials/grants/list": "read",
-  "credentials/grants/put": "configureResource",
-  "credentials/grants/read": "read",
-  "credentials/grants/revoke": "configureResource",
-  "credentials/providers/create": "configureResource",
-  "credentials/providers/delete": "configureResource",
-  "credentials/providers/list": "read",
-  "credentials/providers/put": "configureResource",
-  "credentials/providers/read": "read",
   "environments/agents/list": "useResource",
   "environments/close": "configureResource",
   "environments/create": "configureResource",
@@ -75,7 +57,6 @@ export const METHOD_ACTIONS: Readonly<Record<string, CoreUniverseAction>> = {
   "environments/templates/list": "read",
   "environments/templates/read": "read",
   "environments/update": "configureResource",
-  "mcp/servers/auth/discover": "configureResource",
   "mcp/servers/delete": "configureResource",
   "mcp/servers/list": "read",
   "mcp/servers/put": "configureResource",
@@ -117,10 +98,12 @@ export const METHOD_ACTIONS: Readonly<Record<string, CoreUniverseAction>> = {
   "session/share": "shareSession",
   "session/skills/list": "read",
   "session/start": "createSession",
+  "session/unshare": "shareSession",
   "transcriptions/cancel": "useResource",
   "transcriptions/read": "read",
   "transcriptions/start": "useResource",
   "universe/watch": "read",
+  "vaults/list": "read",
   "vfs/snapshots/commit": "useResource",
   "vfs/snapshots/read": "read",
   "vfs/workspaces/create": "createWorkspace",
@@ -129,6 +112,24 @@ export const METHOD_ACTIONS: Readonly<Record<string, CoreUniverseAction>> = {
   "vfs/workspaces/list": "read",
   "vfs/workspaces/read": "read",
   "vfs/workspaces/update": "useResource",
+};
+
+/** The vault action each vault method requires. The method addresses the
+ * vault named by `vault`: a universe's own vault (the universe's UUID) or a
+ * shared vault. */
+export const VAULT_METHOD_ACTIONS: Readonly<Record<string, "read" | "configure">> = {
+  "credentials/create": "configure",
+  "credentials/list": "read",
+  "credentials/put": "configure",
+  "credentials/read": "read",
+  "credentials/revoke": "configure",
+  "providers/create": "configure",
+  "providers/delete": "configure",
+  "providers/installations/connect": "configure",
+  "providers/installations/list": "configure",
+  "providers/list": "read",
+  "providers/put": "configure",
+  "providers/read": "read",
 };
 
 /** Methods that act on one session, named by `sessionId`. */
@@ -160,11 +161,12 @@ export const SESSION_TARGET_OPERATIONS: ReadonlySet<string> = new Set([
   "session/share",
   "session/skills/list",
   "session/start",
+  "session/unshare",
 ]);
 
 /** Deployment and service methods: never called on a member's behalf. */
 export const UNMEMBERED_OPERATIONS: ReadonlySet<string> = new Set([
-  "credentials/grants/lease",
+  "credentials/lease",
   "deployment/environment-provider-bindings/list",
   "deployment/environment-providers/bindings/delete",
   "deployment/environment-providers/bindings/put",
@@ -172,6 +174,7 @@ export const UNMEMBERED_OPERATIONS: ReadonlySet<string> = new Set([
   "deployment/environment-providers/list",
   "deployment/environment-providers/put",
   "deployment/environment-providers/read",
+  "deployment/model-catalog/read",
   "deployment/sessions/deleted/list",
   "deployment/sessions/purge",
   "deployment/universes/configuration/put",
@@ -182,5 +185,11 @@ export const UNMEMBERED_OPERATIONS: ReadonlySet<string> = new Set([
   "deployment/universes/handle/put",
   "deployment/universes/list",
   "deployment/universes/read",
+  "deployment/universes/vaults/put",
+  "deployment/vaults/create",
+  "deployment/vaults/delete",
+  "deployment/vaults/list",
+  "deployment/vaults/put",
+  "deployment/vaults/read",
   "initialize",
 ]);

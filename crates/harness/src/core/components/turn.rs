@@ -472,6 +472,8 @@ pub(crate) fn apply_event(state: &mut CoreAgentState, event: &Event) -> Result<(
                 state.context.last_generation = Some(crate::ContextGenerationMetadata {
                     model,
                     input_limit_tokens: crate::compaction_input_limit_tokens(state),
+                    input_types: run.model_facts.input_types.clone(),
+                    model_defaults: run.model_facts.model_defaults.clone(),
                 });
                 state.context.usage_observation =
                     facts.context_token_estimate.as_ref().map(|estimate| {

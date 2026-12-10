@@ -78,12 +78,14 @@ export function ResourceLinkRow({ name, to, children }: {
   );
 }
 
-export function ResourceIdentityCell({ name, subtitle, mono = false, icon, compactDescription }: {
+export function ResourceIdentityCell({ name, subtitle, mono = false, icon, compactDescription, badge }: {
   name: string;
   subtitle?: string;
   mono?: boolean;
   icon?: ReactNode;
   compactDescription?: string;
+  /// A marker under the name, such as the template that owns the resource.
+  badge?: ReactNode;
 }) {
   // A subtitle repeating the name is dropped, unless it is an identifier,
   // which is worth showing even when it matches the name.
@@ -96,6 +98,7 @@ export function ResourceIdentityCell({ name, subtitle, mono = false, icon, compa
           <span className="truncate font-medium" title={name}>{name}</span>
           {secondary && <span className={cn("truncate text-xs text-muted-foreground", mono && "font-mono", compactDescription && "hidden sm:block")} title={secondary}>{secondary}</span>}
           {compactDescription && <span className="truncate text-xs text-muted-foreground sm:hidden" title={compactDescription}>{compactDescription}</span>}
+          {badge}
         </div>
       </div>
     </TableCell>

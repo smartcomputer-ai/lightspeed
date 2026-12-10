@@ -256,6 +256,7 @@ mod tests {
             id: "person".into(),
             name: "Ada".into(),
             platform_admin: false,
+            deployment_actions: Some(Vec::new()),
         });
         let display = ConnectionDisplay::new(&connection, &universe());
         assert!(display.details.contains("Principal: Ada"));

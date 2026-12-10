@@ -23,15 +23,22 @@ describe("generated universe tools", () => {
       "environments/registered/release",
     ]);
     const expectedMethods = Object.entries(OPERATION_INFO)
-      .filter(([method, info]) => info.scope === "universe" && !excluded.has(method))
+      .filter(([method, info]) => (info.scope === "universe" || info.scope === "vault") && !excluded.has(method))
       .map(([method]) => method)
       .sort();
     expect(GENERATED_TOOLS.map((tool) => tool.method).sort()).toEqual(expectedMethods);
     expect(new Set(GENERATED_TOOLS.map((tool) => tool.name)).size).toBe(expectedMethods.length);
-    expect(GENERATED_TOOLS.find((tool) => tool.method === "credentials/github/installations/grant")?.name).toBe(
-      "lightspeed_credentials_github_installs_grant",
+    expect(GENERATED_TOOLS.find((tool) => tool.method === "providers/installations/connect")?.name).toBe(
+      "lightspeed_providers_installations_connect",
     );
     expect(GENERATED_TOOLS.some((tool) => tool.method.startsWith("deployment/"))).toBe(false);
+    expect(GENERATED_TOOLS.filter((tool) => tool.ownVault).map((tool) => tool.method).sort()).toEqual(
+      Object.entries(OPERATION_INFO).filter(([, info]) => info.scope === "vault").map(([method]) => method).sort(),
+    );
+    for (const tool of GENERATED_TOOLS.filter((candidate) => candidate.ownVault)) {
+      expect(Object.keys(tool.inputSchema.properties as object), tool.method).not.toContain("vault");
+      expect((tool.inputSchema.required as string[] | undefined) ?? [], tool.method).not.toContain("vault");
+    }
     expect(GENERATED_TOOLS.find((tool) => tool.method === "session/config/put")?.name).toBe(
       "lightspeed_session_config_put",
     );
@@ -88,9 +95,9 @@ describe("generated universe tools", () => {
   });
 
   it("carries operational method documentation into MCP descriptors", () => {
-    expect(GENERATED_TOOLS.find((tool) => tool.method === "credentials/grants/read")).toMatchObject({
-      summary: "Read credential grant metadata",
-      description: expect.stringContaining("token values are never returned"),
+    expect(GENERATED_TOOLS.find((tool) => tool.method === "credentials/read")).toMatchObject({
+      summary: "Read credential metadata",
+      description: expect.stringContaining("the secret and any refresh token are never returned"),
     });
   });
 

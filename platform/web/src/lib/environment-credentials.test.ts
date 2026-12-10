@@ -1,41 +1,43 @@
 import { describe, expect, it } from "vitest";
-import type { SecretGrant, SecretProvider, SecretsInventory } from "@/api";
+import type { SecretCredential, SecretProvider, SecretsInventory } from "@/api";
 import {
   brokeredCredentialNote,
   environmentCredentialAvailable,
   environmentCredentialNeedingValue,
   environmentCredentialOptions,
   environmentCredentialSourceFromValue,
+  environmentCredentialSourceLabel,
   environmentCredentialSourceValue,
+  environmentCredentialSourceVault,
 } from "./environment-credentials";
 
-function grant(
-  grantId: string,
-  overrides: Partial<Pick<SecretGrant, "exposure" | "status" | "providerId" | "hasAccessToken">> = {},
-): SecretGrant {
+function credential(
+  credentialId: string,
+  overrides: Partial<Pick<SecretCredential, "exposure" | "status" | "providerId" | "hasSecret">> = {},
+): SecretCredential {
   return {
-    grantId,
+    credentialId,
     providerId: "environment-secret",
     providerKind: "staticToken",
     status: "active",
     exposure: "retrievable",
-    hasAccessToken: true,
+    hasSecret: true,
     hasRefreshToken: false,
     leaseCount: 0,
     createdAtMs: 1,
     updatedAtMs: 1,
     ...overrides,
-  } as SecretGrant;
+  } as SecretCredential;
 }
 
-function provider(credentialId: string, config: SecretProvider["config"]): SecretProvider {
+function provider(providerRowId: string, config: SecretProvider["config"]): SecretProvider {
   return {
-    providerId: credentialId.replace(/^model:/, ""),
-    credentialId,
+    providerId: providerRowId.replace(/^model:/, ""),
+    providerRowId,
     usableForModels: true,
     providerKind: config.type === "githubApp" ? "gitHubApp" : config.type,
     config,
-    hasCredential: true,
+    hasSecret: true,
     status: "active",
     createdAtMs: 1,
     updatedAtMs: 1,
@@ -43,34 +45,34 @@ function provider(credentialId: string, config: SecretProvider["config"]): Secre
 }
 
 const inventory = (
-  grants: SecretGrant[],
+  credentials: SecretCredential[],
   providers: SecretProvider[] = [],
-): SecretsInventory => ({ grants, providers });
+): SecretsInventory => ({ credentials, providers });
 
 describe("environment credential sources", () => {
   it("marks a credential without a value in the picker and on an assignment", () => {
     const secrets = inventory([
-      grant("deploy-key", { providerId: "static", hasAccessToken: false }),
-      grant("release-token"),
+      credential("deploy-key", { providerId: "static", hasSecret: false }),
+      credential("release-token"),
     ]);
     expect(environmentCredentialOptions(secrets).map((option) => option.label)).toEqual([
       "deploy-key · Access credential (no value yet)",
       "release-token · Environment secret",
     ]);
-    expect(environmentCredentialNeedingValue({ type: "authGrant", grantId: "deploy-key" }, secrets)?.grantId).toBe("deploy-key");
-    expect(environmentCredentialNeedingValue({ type: "authGrant", grantId: "release-token" }, secrets)).toBeUndefined();
-    expect(environmentCredentialNeedingValue({ type: "authProviderCredential", providerId: "model:openai" }, secrets)).toBeUndefined();
+    expect(environmentCredentialNeedingValue({ type: "credential", credentialId: "deploy-key" }, secrets)?.credentialId).toBe("deploy-key");
+    expect(environmentCredentialNeedingValue({ type: "credential", credentialId: "release-token" }, secrets)).toBeUndefined();
+    expect(environmentCredentialNeedingValue({ type: "providerKey", providerId: "model:openai" }, secrets)).toBeUndefined();
   });
 
   it("offers only active retrievable credentials", () => {
     const options = environmentCredentialOptions(
       inventory([
-        grant("release-token"),
-        grant("tracker-token", { exposure: "brokered", providerId: "static" }),
-        grant("old-token", { status: "revoked" }),
+        credential("release-token"),
+        credential("tracker-token", { exposure: "brokered", providerId: "static" }),
+        credential("old-token", { status: "revoked" }),
       ]),
     );
-    expect(options.map((option) => option.value)).toEqual(["grant:release-token"]);
+    expect(options.map((option) => option.value)).toEqual(["credential:release-token"]);
   });
 
   it("offers a provider credential only for a model API key", () => {
@@ -80,7 +82,7 @@ describe("environment credential sources", () => {
         [
           provider("model:openai", { type: "modelApiKey" }),
           provider("github", { type: "githubApp", appId: "1", apiBaseUrl: "https://api.github.com" }),
-          provider("model:chatgpt", { type: "modelOAuth", grantId: "g" }),
+          provider("model:chatgpt", { type: "modelOAuth", credentialId: "g" }),
         ],
       ),
     );
@@ -88,20 +90,20 @@ describe("environment credential sources", () => {
   });
 
   it("says why brokered credentials are missing from the picker", () => {
-    expect(brokeredCredentialNote(inventory([grant("release-token")]))).toBeNull();
+    expect(brokeredCredentialNote(inventory([credential("release-token")]))).toBeNull();
     expect(brokeredCredentialNote(undefined)).toBeNull();
 
     const one = brokeredCredentialNote(
-      inventory([grant("release-token"), grant("tracker-token", { exposure: "brokered" })]),
+      inventory([credential("release-token"), credential("tracker-token", { exposure: "brokered" })]),
     );
     expect(one).toContain("1 credential is not listed");
     expect(one).toContain("retrievable");
 
     const two = brokeredCredentialNote(
       inventory([
-        grant("a", { exposure: "brokered" }),
-        grant("b", { exposure: "brokered" }),
-        grant("revoked", { exposure: "brokered", status: "revoked" }),
+        credential("a", { exposure: "brokered" }),
+        credential("b", { exposure: "brokered" }),
+        credential("revoked", { exposure: "brokered", status: "revoked" }),
       ]),
     );
     expect(two).toContain("2 credentials are not listed");
@@ -109,23 +111,72 @@ describe("environment credential sources", () => {
 
   it("marks a binding to a brokered credential as unavailable", () => {
     const secrets = inventory([
-      grant("release-token"),
-      grant("tracker-token", { exposure: "brokered" }),
+      credential("release-token"),
+      credential("tracker-token", { exposure: "brokered" }),
     ]);
     expect(
-      environmentCredentialAvailable({ type: "authGrant", grantId: "release-token" }, secrets),
+      environmentCredentialAvailable({ type: "credential", credentialId: "release-token" }, secrets),
     ).toBe(true);
     expect(
-      environmentCredentialAvailable({ type: "authGrant", grantId: "tracker-token" }, secrets),
+      environmentCredentialAvailable({ type: "credential", credentialId: "tracker-token" }, secrets),
     ).toBe(false);
   });
 
   it("round-trips the two sources and has no other", () => {
-    for (const value of ["grant:release-token", "provider:model:openai"]) {
+    for (const value of ["credential:release-token", "provider:model:openai"]) {
       expect(environmentCredentialSourceValue(environmentCredentialSourceFromValue(value))).toBe(
         value,
       );
     }
     expect(() => environmentCredentialSourceFromValue("secret:authsec_1")).toThrow();
+  });
+});
+
+describe("environment credential sources from a shared vault", () => {
+  const VAULT = "6c696768-7473-4065-8064-0000000000a1";
+  const vaults = [
+    { vaultId: "universe", own: true, position: 0, handle: null, displayName: null },
+    { vaultId: VAULT, own: false, position: 1, handle: "team", displayName: "Team" },
+  ];
+  const shared = (overrides: Partial<SecretProvider> = {}): SecretProvider => ({ ...provider("model:openai", { type: "modelApiKey" }), vault: VAULT, bindable: true, ...overrides });
+  const secrets: SecretsInventory = {
+    credentials: [credential("deploy-key")],
+    providers: [],
+    shared: {
+      credentials: [
+        { ...credential("tracker", { providerId: "static" }), displayName: "Tracker token", vault: VAULT },
+        { ...credential("brokered", { providerId: "static", exposure: "brokered" }), vault: VAULT },
+      ],
+      providers: [shared(), shared({ providerId: "anthropic", providerRowId: "model:anthropic", bindable: false })],
+    },
+  };
+
+  it("offers a shared vault's retrievable credentials and the provider keys it lets environments have", () => {
+    expect(environmentCredentialOptions(secrets, vaults)).toEqual([
+      { value: "credential:deploy-key", label: "deploy-key · Environment secret" },
+      { value: `shared-credential:${VAULT}:tracker`, label: "Tracker token · Access credential · shared from Team" },
+      { value: `shared-provider:${VAULT}:model:openai`, label: "openai · Model provider API key · shared from Team" },
+    ]);
+  });
+
+  it("sends the vault of a shared source and none for the universe's own", () => {
+    expect(environmentCredentialSourceFromValue(`shared-credential:${VAULT}:tracker`)).toEqual({ type: "credential", credentialId: "tracker", vault: VAULT });
+    expect(environmentCredentialSourceFromValue(`shared-provider:${VAULT}:model:openai`)).toEqual({ type: "providerKey", providerId: "model:openai", vault: VAULT });
+    expect(environmentCredentialSourceFromValue("credential:deploy-key")).toEqual({ type: "credential", credentialId: "deploy-key" });
+    expect(environmentCredentialSourceValue({ type: "credential", credentialId: "tracker", vault: VAULT }, secrets)).toBe(`shared-credential:${VAULT}:tracker`);
+    expect(environmentCredentialSourceValue({ type: "credential", credentialId: "deploy-key", vault: "universe" }, secrets)).toBe("credential:deploy-key");
+  });
+
+  it("names a stored binding into a shared vault by its vault instead of calling it unavailable", () => {
+    const source = { type: "credential", credentialId: "tracker", vault: VAULT } as const;
+    expect(environmentCredentialSourceLabel(source, secrets)).toBe("Tracker token");
+    expect(environmentCredentialSourceVault(source, secrets, vaults)).toBe("Team");
+    expect(environmentCredentialAvailable(source, secrets)).toBe(true);
+    expect(environmentCredentialAvailable({ type: "providerKey", providerId: "model:openai", vault: VAULT }, secrets)).toBe(true);
+    // What the vault does not let environments have stays unavailable.
+    expect(environmentCredentialAvailable({ type: "credential", credentialId: "brokered", vault: VAULT }, secrets)).toBe(false);
+    expect(environmentCredentialAvailable({ type: "providerKey", providerId: "model:anthropic", vault: VAULT }, secrets)).toBe(false);
+    // The universe's own vault is not a shared one.
+    expect(environmentCredentialSourceVault({ type: "credential", credentialId: "deploy-key", vault: "universe" }, secrets, vaults)).toBeNull();
   });
 });

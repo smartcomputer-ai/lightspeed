@@ -1,10 +1,5 @@
 use std::sync::Arc;
 
-use credentials::{
-    CredentialGrantStore, CredentialProviderKind, CredentialProviderStore, CredentialTokenBroker,
-    GitHubAppRuntime, GrantRefreshLock, HttpGitHubApiClient, HttpOAuthTokenClient,
-    OAuthClientStore, OAuthRefreshRuntime, RegistryTokenBroker, SecretStore,
-};
 use environments::EnvironmentStore;
 use harness::{
     CoreAgentLlm, CoreAgentTools, ProviderApiKind,
@@ -29,9 +24,10 @@ use crate::worker::mcp_environment::{EnvironmentMcp, GatewayDialer};
 use crate::{
     config::pg_store_from_env,
     credential_injection::EnvironmentCredentialResolver,
+    credential_vaults::{CredentialVaults, UniverseModelProviders},
     environments::gateway::EnvironmentGatewayClientConfig,
     subagents::{SubagentChildRuntime, SubagentService},
-    worker::{BrokerSecretResolver, SessionTools, StoredProviderKeyResolver},
+    worker::{BrokerSecretResolver, SessionTools},
 };
 
 use super::audio::{
@@ -254,10 +250,23 @@ impl ActivityState {
         self
     }
 
+    /// Activity state over a universe's store with the given LLM and tools.
+    /// Credential vaults are reached through HTTP clients of their own; see
+    /// [`Self::from_pg_store_with_vaults`] to share a deployment's.
     pub fn from_pg_store(
         store: Arc<PgStore>,
         llm: Arc<dyn CoreAgentLlm>,
         tools: Arc<dyn CoreAgentTools>,
+    ) -> Self {
+        let vaults = default_vaults(&store);
+        Self::from_pg_store_with_vaults(store, llm, tools, vaults)
+    }
+
+    pub fn from_pg_store_with_vaults(
+        store: Arc<PgStore>,
+        llm: Arc<dyn CoreAgentLlm>,
+        tools: Arc<dyn CoreAgentTools>,
+        vaults: Arc<CredentialVaults>,
     ) -> Self {
         let universe_id = store.config().universe_id;
         let sessions: Arc<dyn SessionStore> = store.clone();
@@ -266,7 +275,7 @@ impl ActivityState {
         let environment_job_blobs = blobs.clone();
         let environment_job_environments: Arc<dyn EnvironmentStore> = store.clone();
         let environment_job_credentials =
-            EnvironmentCredentialResolver::from_pg_store(store.clone());
+            EnvironmentCredentialResolver::from_pg_store(store.clone(), vaults);
         let workspace_store: Arc<dyn VfsWorkspaceStore> = store.clone();
         let profile_store: Arc<dyn ::profiles::ProfileStore> = store.clone();
         let mut state = Self::new(sessions, blobs, llm, tools);
@@ -323,10 +332,10 @@ impl ActivityState {
     /// supplied LLM/tool doubles. Used by end-to-end workflow tests and
     /// specialized deployments that wrap the standard runtime boundaries.
     pub fn with_runtime_mcp_from_pg_store(mut self, store: Arc<PgStore>) -> anyhow::Result<Self> {
-        let broker = registry_token_broker(store.clone())?;
+        let vaults = Arc::new(CredentialVaults::with_default_clients(&store)?);
         let mcp_servers: Arc<dyn mcp::McpRegistryStore> = store.clone();
         let secrets: Arc<dyn SecretResolver> =
-            Arc::new(BrokerSecretResolver::new(broker, mcp_servers.clone()));
+            Arc::new(BrokerSecretResolver::new(vaults, mcp_servers.clone()));
         let private_networks = McpPrivateNetworkPolicy::from_env().map_err(anyhow::Error::msg)?;
         let inventory = Arc::new(RuntimeMcpInventoryResolver::new(
             mcp_servers.clone(),
@@ -344,10 +353,10 @@ impl ActivityState {
 
     pub fn from_pg_store_with_default_runtime(store: Arc<PgStore>) -> anyhow::Result<Self> {
         let blobs: Arc<dyn BlobStore> = store.clone();
-        let broker = registry_token_broker(store.clone())?;
+        let vaults = Arc::new(CredentialVaults::with_default_clients(&store)?);
         let mcp_servers: Arc<dyn mcp::McpRegistryStore> = store.clone();
         let secrets: Arc<dyn SecretResolver> = Arc::new(BrokerSecretResolver::new(
-            broker.clone(),
+            vaults.clone(),
             mcp_servers.clone(),
         ));
         let private_networks = McpPrivateNetworkPolicy::from_env().map_err(anyhow::Error::msg)?;
@@ -363,19 +372,25 @@ impl ActivityState {
             runtime_inventory,
             private_networks,
         ));
-        let provider_keys = stored_provider_key_resolver(store.clone(), broker);
-        let transcriber = default_audio_transcriber(provider_keys.clone())?;
+        let provider_keys: Arc<dyn ModelProviderResolver> = Arc::new(UniverseModelProviders::new(
+            store.config().universe_id,
+            vaults.clone(),
+        ));
+        let transcriber = default_openai_audio_transcriber(provider_keys.clone())?;
         let transcoder = default_audio_transcoder_from_env()?;
         let llm = default_llm_runtime(
             store.clone(),
             blobs,
             Some(secrets),
-            Some(provider_keys),
+            provider_keys,
             Some(inventory),
         )?;
-        let hosted = Arc::new(SessionTools::from_pg_store(store.clone()));
+        let hosted = Arc::new(SessionTools::from_pg_store_with_vaults(
+            store.clone(),
+            vaults.clone(),
+        ));
         let tools: Arc<dyn CoreAgentTools> = hosted.clone();
-        let mut state = Self::from_pg_store(store, llm, tools)
+        let mut state = Self::from_pg_store_with_vaults(store, llm, tools, vaults)
             .with_hosted_tools(hosted)
             .with_runtime_mcp(runtime_mcp)
             .with_audio_transcriber(transcriber);
@@ -386,24 +401,21 @@ impl ActivityState {
     }
 
     /// Build a universe's activity state over the deployment's shared HTTP
-    /// clients. Marginal per-universe cost is the resolver layers and tool
-    /// registry only; every HTTP client is shared.
+    /// clients and credential vaults. Marginal per-universe cost is the
+    /// resolver layers and tool registry only; every HTTP client and vault
+    /// broker is shared.
     pub fn from_pg_store_with_shared_clients(
         store: Arc<PgStore>,
         subagent_runtime: Option<Arc<dyn SubagentChildRuntime>>,
         clients: &DeploymentClients,
+        vaults: Arc<CredentialVaults>,
         temporal_client: temporalio_client::Client,
         gateway: EnvironmentGatewayClientConfig,
     ) -> anyhow::Result<Self> {
         let blobs: Arc<dyn BlobStore> = store.clone();
-        let broker = registry_token_broker_with_clients(
-            store.clone(),
-            clients.oauth_token.clone(),
-            clients.github.clone(),
-        );
         let mcp_servers: Arc<dyn mcp::McpRegistryStore> = store.clone();
         let secrets: Arc<dyn SecretResolver> = Arc::new(BrokerSecretResolver::new(
-            broker.clone(),
+            vaults.clone(),
             mcp_servers.clone(),
         ));
         let private_networks = McpPrivateNetworkPolicy::from_env().map_err(anyhow::Error::msg)?;
@@ -434,7 +446,10 @@ impl ActivityState {
             )
             .with_environment_servers(environment_servers),
         );
-        let provider_keys = stored_provider_key_resolver(store.clone(), broker);
+        let provider_keys: Arc<dyn ModelProviderResolver> = Arc::new(UniverseModelProviders::new(
+            store.config().universe_id,
+            vaults.clone(),
+        ));
         let transcriber: Arc<dyn AudioTranscriber> = Arc::new(OpenAiAudioTranscriber::new(
             clients.openai_audio.clone(),
             provider_keys.clone(),
@@ -443,7 +458,7 @@ impl ActivityState {
             store.clone(),
             blobs,
             Some(secrets),
-            Some(provider_keys),
+            provider_keys,
             Some(inventory),
             clients.openai.clone(),
             clients.openai_completions.clone(),
@@ -453,10 +468,11 @@ impl ActivityState {
         );
         let temporal_client_for_workflow_tools = temporal_client.clone();
         let hosted = Arc::new(
-            SessionTools::from_pg_store(store.clone()).with_environment_gateway(gateway.clone()),
+            SessionTools::from_pg_store_with_vaults(store.clone(), vaults.clone())
+                .with_environment_gateway(gateway.clone()),
         );
         let tools: Arc<dyn CoreAgentTools> = hosted.clone();
-        let mut state = Self::from_pg_store(store, llm, tools)
+        let mut state = Self::from_pg_store_with_vaults(store, llm, tools, vaults)
             .with_hosted_tools(hosted)
             .with_runtime_mcp(runtime_mcp)
             .with_audio_transcriber(transcriber)
@@ -509,76 +525,32 @@ impl ActivityState {
     }
 }
 
-fn stored_provider_key_resolver(
-    store: Arc<PgStore>,
-    broker: Arc<dyn CredentialTokenBroker>,
-) -> Arc<dyn ModelProviderResolver> {
-    let providers: Arc<dyn CredentialProviderStore> = store.clone();
-    let secrets: Arc<dyn SecretStore> = store;
-    Arc::new(StoredProviderKeyResolver::new(providers, secrets, broker))
+/// The vaults of a process that serves a universe from a bare store, with
+/// HTTP clients of their own.
+pub(crate) fn default_vaults(store: &PgStore) -> Arc<CredentialVaults> {
+    Arc::new(
+        CredentialVaults::with_default_clients(store)
+            .expect("construct the credential vaults' HTTP clients"),
+    )
 }
 
-fn registry_token_broker(store: Arc<PgStore>) -> anyhow::Result<Arc<dyn CredentialTokenBroker>> {
-    // MCP OAuth refreshes reach exactly what MCP discovery and tool calls may
-    // reach: public HTTPS plus the deployment's listed private destinations.
-    let oauth_http: Arc<dyn credentials::OAuthMetadataClient> = Arc::new(
-        McpPrivateNetworkPolicy::from_env()
-            .map_err(anyhow::Error::msg)?
-            .oauth_http_client(),
-    );
-    let token_client: Arc<dyn credentials::OAuthTokenClient> = Arc::new(
-        HttpOAuthTokenClient::new_with_mcp_http(oauth_http)
-            .map_err(|error| anyhow::anyhow!("construct oauth token client: {error}"))?,
-    );
-    let github_api: Arc<dyn credentials::GitHubApiClient> = Arc::new(
-        HttpGitHubApiClient::new()
-            .map_err(|error| anyhow::anyhow!("construct github api client: {error}"))?,
-    );
-    Ok(registry_token_broker_with_clients(
-        store,
-        token_client,
-        github_api,
-    ))
-}
-
-fn registry_token_broker_with_clients(
-    store: Arc<PgStore>,
-    token_client: Arc<dyn credentials::OAuthTokenClient>,
-    github_api: Arc<dyn credentials::GitHubApiClient>,
-) -> Arc<dyn CredentialTokenBroker> {
-    let grants: Arc<dyn CredentialGrantStore> = store.clone();
-    let secrets: Arc<dyn SecretStore> = store.clone();
-    let clients: Arc<dyn OAuthClientStore> = store.clone();
-    let providers: Arc<dyn CredentialProviderStore> = store.clone();
-    let locks: Arc<dyn GrantRefreshLock> = store;
-    let broker = RegistryTokenBroker::new(grants.clone(), secrets.clone(), locks)
-        .with_oauth_refresh(OAuthRefreshRuntime::new(clients, token_client))
-        .with_token_source(
-            CredentialProviderKind::GitHubApp,
-            Arc::new(GitHubAppRuntime::new(
-                providers, github_api, grants, secrets,
-            )),
-        );
-    Arc::new(broker)
-}
-
-/// Builds the default LLM runtime. Adapters register unconditionally:
-/// requests resolve a stored `model:<provider_id>` key first and fall back to
-/// the env-configured client key, so a deployment can run on stored keys
-/// alone. When neither exists, requests fail with a typed error before
-/// provider I/O.
+/// Builds the default LLM runtime. Adapters register unconditionally; every
+/// request resolves its provider through the universe's vaults, and a
+/// provider found in none fails with a typed configuration error before
+/// provider I/O. The clients carry only transport settings from the
+/// environment (base URL, organization, project, API version), never a key.
 fn default_llm_runtime(
     drafts: Arc<dyn harness::storage::SessionDraftStore>,
     blobs: Arc<dyn BlobStore>,
     secrets: Option<Arc<dyn SecretResolver>>,
-    provider_keys: Option<Arc<dyn ModelProviderResolver>>,
+    provider_keys: Arc<dyn ModelProviderResolver>,
     inventory: Option<Arc<dyn McpInventoryResolver>>,
 ) -> anyhow::Result<Arc<dyn CoreAgentLlm>> {
-    let openai = Arc::new(oai::Client::new(oai::Config::from_env_allow_missing_key())?);
+    let openai = Arc::new(oai::Client::new(oai::Config::from_env_transport())?);
     let openai_completions = Arc::new(oai_completions::Client::new(
-        oai_completions::Config::from_env_allow_missing_key(),
+        oai_completions::Config::from_env_transport(),
     )?);
-    let anthropic = Arc::new(am::Client::new(am::Config::from_env_allow_missing_key())?);
+    let anthropic = Arc::new(am::Client::new(am::Config::from_env_transport())?);
     let debug_dumps = crate::config::llm_debug_dumps_from_env()?;
     Ok(llm_runtime_with_clients(
         drafts,
@@ -599,7 +571,7 @@ fn llm_runtime_with_clients(
     drafts: Arc<dyn harness::storage::SessionDraftStore>,
     blobs: Arc<dyn BlobStore>,
     secrets: Option<Arc<dyn SecretResolver>>,
-    provider_keys: Option<Arc<dyn ModelProviderResolver>>,
+    provider_keys: Arc<dyn ModelProviderResolver>,
     inventory: Option<Arc<dyn McpInventoryResolver>>,
     openai: Arc<oai::Client>,
     openai_completions: Arc<oai_completions::Client>,
@@ -614,9 +586,7 @@ fn llm_runtime_with_clients(
     if let Some(secrets) = &secrets {
         adapter = adapter.with_secret_resolver(secrets.clone());
     }
-    if let Some(provider_keys) = &provider_keys {
-        adapter = adapter.with_provider_key_resolver(provider_keys.clone());
-    }
+    adapter = adapter.with_provider_key_resolver(provider_keys.clone());
     if let Some(inventory) = &inventory {
         adapter = adapter.with_mcp_inventory_resolver(inventory.clone());
     }
@@ -626,9 +596,7 @@ fn llm_runtime_with_clients(
 
     let mut adapter = OpenAiCompletionsLlmAdapter::new(openai_completions, blobs.clone())
         .with_debug_dumps(debug_dumps);
-    if let Some(provider_keys) = &provider_keys {
-        adapter = adapter.with_provider_key_resolver(provider_keys.clone());
-    }
+    adapter = adapter.with_provider_key_resolver(provider_keys.clone());
     if let Some(inventory) = &inventory {
         adapter = adapter.with_mcp_inventory_resolver(inventory.clone());
     }
@@ -642,9 +610,7 @@ fn llm_runtime_with_clients(
     if let Some(secrets) = &secrets {
         adapter = adapter.with_secret_resolver(secrets.clone());
     }
-    if let Some(provider_keys) = &provider_keys {
-        adapter = adapter.with_provider_key_resolver(provider_keys.clone());
-    }
+    adapter = adapter.with_provider_key_resolver(provider_keys.clone());
     if let Some(inventory) = &inventory {
         adapter = adapter.with_mcp_inventory_resolver(inventory.clone());
     }
@@ -655,10 +621,4 @@ fn llm_runtime_with_clients(
     // Every adapter streams; the runtime previews each attempt to the
     // session's drafts while it does.
     Arc::new(LlmRuntime::new(registry).with_draft_store(drafts))
-}
-
-fn default_audio_transcriber(
-    provider_keys: Arc<dyn ModelProviderResolver>,
-) -> anyhow::Result<Arc<dyn AudioTranscriber>> {
-    default_openai_audio_transcriber(provider_keys)
 }

@@ -85,6 +85,8 @@ export async function putFederatedCredential(ctx: AppContext, auth: AuthContext,
     throw new GateRefusal(400, "Invalid workload subject");
   if (input.serviceAccountUid && /[\p{Cs}\u0000]/u.test(input.serviceAccountUid))
     throw new GateRefusal(400, "Invalid ServiceAccount UID");
+  if (ctx.env.federation?.declaredWorkload({ issuer, subject: input.subject }))
+    throw new GateRefusal(409, "This workload is declared as a deployment workload in the federation file; it cannot be bound to a service user");
   const restrictions = input.restrictions ?? {};
   const ceiling = auth.credential.restrictions;
   if (

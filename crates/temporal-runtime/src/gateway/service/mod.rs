@@ -29,6 +29,7 @@ mod profiles;
 mod pruned_runs;
 mod request_headers;
 mod transcriptions;
+mod vault_contents;
 pub(crate) use crate::environments::provider_controllers;
 mod run_events;
 mod session_jobs;
@@ -45,10 +46,10 @@ use blobs::{compose_blob, has_blobs, put_blobs};
 use catalogs::parse_client_context_key;
 use common::now_ms;
 use credentials_api::{
-    api_credential_provider_kind, credential_grant_import_draft, credential_grant_put_draft,
-    credential_grant_view, map_credential_broker_error, map_credential_error,
-    parse_credential_grant_id, registry_credential_grant_exposure,
-    registry_credential_grant_status_for_filter, require_retrievable_grant,
+    api_credential_provider_kind, credential_create_draft, credential_put_draft, credential_view,
+    map_credential_broker_error, map_credential_error, parse_credential_id,
+    registry_credential_exposure, registry_credential_status_for_filter,
+    require_retrievable_credential,
 };
 pub use environment_lifecycle::ReconcileFailureLog;
 use environment_lifecycle::parse_registry_environment_id;
@@ -57,26 +58,29 @@ use environments::{activate_environment_command, deactivate_environment_command}
 use errors::*;
 use github_api::{
     credential_provider_create_draft, credential_provider_put_draft, credential_provider_view,
-    declare_credential_provider, github_installation_grant_draft, github_installation_view,
-    map_github_app_error, parse_credential_provider_id,
+    declare_credential_provider, github_installation_credential_draft, github_installation_view,
+    map_github_app_error, parse_credential_provider_id, select_github_installation,
 };
 use input::{context_entry_input_from_api, refuse_oversized_text, run_input_from_api};
-use mcp_api::{map_mcp_error, mcp_server_view, parse_mcp_server_id, put_mcp_server_record};
-use mcp_discovery::{HttpMcpToolDiscoverer, McpDiscoveryGate, McpToolDiscoverer};
-pub(crate) use models_api::ModelDiscoveryService;
-use models_api::stored_provider_key_resolver;
-use oauth_api::{
-    cimd_config, credential_client_create_draft, credential_flow_view, map_mcp_oauth_error,
-    mcp_oauth_target_from_record, oauth_client_view, oauth_redirect_uri, parse_credential_flow_id,
-    parse_oauth_client_id,
+use mcp_api::{
+    map_mcp_error, mcp_server_view, own_vault_mcp_credential, parse_mcp_server_id,
+    put_mcp_server_record,
 };
+use mcp_discovery::{HttpMcpToolDiscoverer, McpDiscoveryGate, McpToolDiscoverer};
+pub(crate) use models_api::views::model_catalog_view;
+pub(crate) use models_api::{FactsLookup, ModelDiscoveryCache, ModelDiscoveryService};
+use oauth_api::{OAuthTokenSetDraft, default_oauth_provider_id, oauth_token_set_draft};
 use parse::*;
 use provider_controllers::{ProviderControllerConnector, WebSocketProviderControllerConnector};
-use request_headers::{request_headers_from_api, request_headers_view, validate_header_credential};
+use request_headers::{
+    request_header_vaults, request_headers_from_api, request_headers_view,
+    validate_header_credential,
+};
 #[cfg(test)]
 use skills::skill_list_response;
 #[cfg(test)]
 use tools::skills::SkillMetadata;
+pub(crate) use vault_contents::universe_vault_views;
 pub(super) use vfs_api::vfs_workspace_view;
 use vfs_api::{commit_vfs_snapshot, read_vfs_snapshot};
 pub(crate) use workflow::ExecutionLiveness;
@@ -97,10 +101,9 @@ use api_projection::{
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use credentials::{
-    CredentialFlowStore, CredentialGrantStore, CredentialProviderStore, CredentialTokenBroker,
-    GitHubApiClient, GitHubAppRuntime, GrantRefreshLock, HttpGitHubApiClient, HttpOAuthTokenClient,
-    McpOAuthDriver, OAuthClientStore, OAuthFlowService, OAuthMetadataClient, OAuthRefreshRuntime,
-    OAuthTokenClient, RegistryTokenBroker, SecretStore, StartCredentialFlow, TokenAudience,
+    CredentialProviderStore, CredentialStore, CredentialTokenBroker, GitHubApiClient,
+    HttpGitHubApiClient, HttpOAuthTokenClient, OAuthClientStore, OAuthTokenClient, SecretStore,
+    TokenAudience,
 };
 use harness::{
     BlobRef, BoundWorkflowToolDispatch, CompactionPolicy, ContextEntry, ContextEntryInput,
@@ -148,6 +151,9 @@ use super::{
     AgentSessionStatus, AgentSessionWorkflow, DEFAULT_TASK_QUEUE, TemporalConnectionConfig,
     connect_temporal, pg_store_from_env,
 };
+use crate::credential_vaults::{
+    CredentialReference, CredentialVaults, VaultDirectory, resolve_reference_vault,
+};
 
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const DEFAULT_OPERATION_TIMEOUT: Duration = Duration::from_secs(90);
@@ -167,8 +173,9 @@ const MAX_RUN_DETAIL_EVENTS: usize = 20_000;
 /// Resource bound for the opaque lifecycle-controller run terminal token.
 const MAX_RUN_TERMINAL_NOTIFICATION_TOKEN_BYTES: usize = 512;
 
-/// Default public base URL for the gateway-hosted OAuth callback; matches
-/// `DEFAULT_PUBLIC_BIND`. Hosted deployments must set the real public URL.
+/// Default public base URL for the gateway's public listener (bot webhooks);
+/// matches `DEFAULT_PUBLIC_BIND`. Hosted deployments must set the real public
+/// URL.
 pub const DEFAULT_PUBLIC_BASE_URL: &str = "http://127.0.0.1:18082";
 
 /// Caller-supplied metadata on sessions and environments shares one validator
@@ -537,10 +544,12 @@ pub struct GatewayAgentApiBuilder {
     events_wait_cap: Duration,
     public_base_url: String,
     oauth_token_client: Option<Arc<dyn OAuthTokenClient>>,
-    oauth_metadata_client: Option<Arc<dyn OAuthMetadataClient>>,
     github_api_client: Option<Arc<dyn GitHubApiClient>>,
     model_discovery_openai: Option<Arc<openai::Client>>,
     model_discovery_anthropic: Option<Arc<anthropic::Client>>,
+    model_discovery_cache: Option<Arc<ModelDiscoveryCache>>,
+    model_catalog: Option<Arc<llm_catalog::ModelCatalog>>,
+    credential_vaults: Option<Arc<CredentialVaults>>,
     provider_controller_connector: Arc<dyn ProviderControllerConnector>,
     environment_gateway: crate::environments::gateway::EnvironmentGatewayClientConfig,
     environment_signals: Arc<crate::environments::signals::EnvironmentSignals>,
@@ -564,25 +573,16 @@ impl GatewayAgentApiBuilder {
         self
     }
 
-    /// Externally reachable base URL of this gateway, used to build the OAuth
-    /// redirect URI (`{base}/ingress/credentials/callback`).
+    /// Externally reachable base URL of this gateway's public listener, used
+    /// to build bot webhook URLs and the origins registrations come from.
     pub fn with_public_base_url(mut self, public_base_url: impl Into<String>) -> Self {
         self.public_base_url = public_base_url.into();
         self
     }
 
-    /// Override the OAuth token-endpoint client (tests).
+    /// Override the OAuth token-endpoint client that refreshes credentials.
     pub fn with_oauth_token_client(mut self, token_client: Arc<dyn OAuthTokenClient>) -> Self {
         self.oauth_token_client = Some(token_client);
-        self
-    }
-
-    /// Override the OAuth discovery/registration metadata client (tests).
-    pub fn with_oauth_metadata_client(
-        mut self,
-        metadata_client: Arc<dyn OAuthMetadataClient>,
-    ) -> Self {
-        self.oauth_metadata_client = Some(metadata_client);
         self
     }
 
@@ -600,6 +600,27 @@ impl GatewayAgentApiBuilder {
     ) -> Self {
         self.model_discovery_openai = Some(openai);
         self.model_discovery_anthropic = Some(anthropic);
+        self
+    }
+
+    /// Use the deployment's credential vaults, so the gateway and the worker
+    /// of a process share one broker per vault. By default the API builds
+    /// its own over its store's pool and its OAuth and GitHub clients.
+    pub fn with_credential_vaults(mut self, vaults: Arc<CredentialVaults>) -> Self {
+        self.credential_vaults = Some(vaults);
+        self
+    }
+
+    /// Share model listings with every universe of the process.
+    pub(crate) fn with_model_discovery_cache(mut self, cache: Arc<ModelDiscoveryCache>) -> Self {
+        self.model_discovery_cache = Some(cache);
+        self
+    }
+
+    /// Use a model catalog with the deployment's files; the built-in data
+    /// alone by default.
+    pub fn with_model_catalog(mut self, catalog: Arc<llm_catalog::ModelCatalog>) -> Self {
+        self.model_catalog = Some(catalog);
         self
     }
 
@@ -643,77 +664,52 @@ impl GatewayAgentApiBuilder {
     pub fn build(self) -> GatewayAgentApi {
         let mcp_private_networks = crate::worker::mcp::McpPrivateNetworkPolicy::from_env()
             .expect("validate MCP environment configuration");
-        let metadata_client = self
-            .oauth_metadata_client
-            .unwrap_or_else(|| Arc::new(mcp_private_networks.oauth_http_client()));
         let token_client = self.oauth_token_client.unwrap_or_else(|| {
             Arc::new(
-                HttpOAuthTokenClient::new_with_mcp_http(metadata_client.clone())
-                    .expect("construct OAuth token endpoint HTTP client"),
+                HttpOAuthTokenClient::new_with_mcp_http(Arc::new(
+                    mcp_private_networks.oauth_http_client(),
+                ))
+                .expect("construct OAuth token endpoint HTTP client"),
             )
         });
-        let oauth_flows = OAuthFlowService::new(
-            self.store.clone() as Arc<dyn OAuthClientStore>,
-            self.store.clone() as Arc<dyn CredentialFlowStore>,
-            self.store.clone() as Arc<dyn CredentialGrantStore>,
-            self.store.clone() as Arc<dyn SecretStore>,
-            token_client.clone(),
-        );
-        let mcp_oauth = McpOAuthDriver::new(
-            self.store.clone() as Arc<dyn OAuthClientStore>,
-            self.store.clone() as Arc<dyn SecretStore>,
-            metadata_client,
-        );
         let mcp_tool_discoverer: Arc<dyn McpToolDiscoverer> =
             Arc::new(HttpMcpToolDiscoverer::new());
         let mcp_discovery_gate = Arc::new(McpDiscoveryGate::new(Duration::from_secs(2)));
         let github_api = self.github_api_client.unwrap_or_else(|| {
             Arc::new(HttpGitHubApiClient::new().expect("construct GitHub REST HTTP client"))
         });
-        let grants: Arc<dyn CredentialGrantStore> = self.store.clone();
-        let secrets: Arc<dyn SecretStore> = self.store.clone();
-        let providers: Arc<dyn CredentialProviderStore> = self.store.clone();
-        let auth_token_broker: Arc<dyn CredentialTokenBroker> = Arc::new(
-            RegistryTokenBroker::new(
-                grants.clone(),
-                secrets.clone(),
-                self.store.clone() as Arc<dyn GrantRefreshLock>,
-            )
-            .with_oauth_refresh(OAuthRefreshRuntime::new(
-                self.store.clone() as Arc<dyn OAuthClientStore>,
+        let vaults = self.credential_vaults.unwrap_or_else(|| {
+            Arc::new(CredentialVaults::new(
+                &self.store,
                 token_client.clone(),
+                github_api.clone(),
             ))
-            .with_token_source(
-                credentials::CredentialProviderKind::GitHubApp,
-                Arc::new(GitHubAppRuntime::new(
-                    providers,
-                    github_api.clone(),
-                    grants,
-                    secrets,
-                )),
-            ),
-        );
+        });
+        // The broker of the vault this API's credential methods address: the
+        // universe's own vault, or a shared one for the vault-addressed
+        // methods. Leases stay with it.
+        let auth_token_broker = vaults.vault(self.store.config().vault_id).broker().clone();
         let discovery_openai = self.model_discovery_openai.unwrap_or_else(|| {
             Arc::new(
-                openai::Client::new(openai::Config::from_env_allow_missing_key())
+                openai::Client::new(openai::Config::from_env_transport())
                     .expect("construct OpenAI model discovery client"),
             )
         });
         let discovery_anthropic = self.model_discovery_anthropic.unwrap_or_else(|| {
             Arc::new(
-                anthropic::Client::new(anthropic::Config::from_env_allow_missing_key())
+                anthropic::Client::new(anthropic::Config::from_env_transport())
                     .expect("construct Anthropic model discovery client"),
             )
         });
         let model_discovery = ModelDiscoveryService::new(
             discovery_openai,
             discovery_anthropic,
-            stored_provider_key_resolver(
-                self.store.clone(),
-                token_client.clone(),
-                github_api.clone(),
-            ),
-            self.store.clone() as Arc<dyn CredentialProviderStore>,
+            self.store.config().universe_id,
+            vaults.clone(),
+            self.model_discovery_cache
+                .unwrap_or_else(ModelDiscoveryCache::shared),
+            self.model_catalog
+                .unwrap_or_else(llm_catalog::ModelCatalog::builtin),
         );
         GatewayAgentApi {
             client: self.client,
@@ -726,13 +722,12 @@ impl GatewayAgentApiBuilder {
             operation_timeout: self.operation_timeout,
             events_wait_cap: self.events_wait_cap,
             public_base_url: self.public_base_url,
-            oauth_flows,
             auth_token_broker,
-            mcp_oauth,
             mcp_tool_discoverer,
             mcp_private_networks,
             mcp_discovery_gate,
             github_api,
+            vaults,
             model_discovery: Arc::new(model_discovery),
             provider_controller_connector: self.provider_controller_connector,
             environment_gateway: self.environment_gateway,
@@ -752,13 +747,12 @@ pub struct GatewayAgentApi {
     operation_timeout: Duration,
     events_wait_cap: Duration,
     public_base_url: String,
-    oauth_flows: OAuthFlowService,
     auth_token_broker: Arc<dyn CredentialTokenBroker>,
-    mcp_oauth: McpOAuthDriver,
     mcp_tool_discoverer: Arc<dyn McpToolDiscoverer>,
     mcp_private_networks: crate::worker::mcp::McpPrivateNetworkPolicy,
     mcp_discovery_gate: Arc<McpDiscoveryGate>,
     github_api: Arc<dyn GitHubApiClient>,
+    vaults: Arc<CredentialVaults>,
     model_discovery: Arc<ModelDiscoveryService>,
     provider_controller_connector: Arc<dyn ProviderControllerConnector>,
     pub(crate) environment_gateway: crate::environments::gateway::EnvironmentGatewayClientConfig,
@@ -794,10 +788,12 @@ impl GatewayAgentApi {
             events_wait_cap: DEFAULT_EVENTS_WAIT_CAP,
             public_base_url: DEFAULT_PUBLIC_BASE_URL.to_owned(),
             oauth_token_client: None,
-            oauth_metadata_client: None,
             github_api_client: None,
             model_discovery_openai: None,
             model_discovery_anthropic: None,
+            model_discovery_cache: None,
+            model_catalog: None,
+            credential_vaults: None,
             provider_controller_connector: Arc::new(WebSocketProviderControllerConnector),
             environment_gateway,
             environment_signals: Arc::default(),
@@ -806,6 +802,17 @@ impl GatewayAgentApi {
 
     pub(crate) fn store(&self) -> &Arc<PgStore> {
         &self.store
+    }
+
+    /// The vault the credential methods of this API address: the universe's
+    /// own vault, or the shared vault a vault-addressed API is bound to.
+    pub(crate) fn credential_vault_id(&self) -> uuid::Uuid {
+        self.store.config().vault_id
+    }
+
+    /// Whether this API's credential methods address a shared vault.
+    fn addresses_shared_vault(&self) -> bool {
+        self.store.config().vault_id != self.store.config().universe_id
     }
 
     pub(crate) fn temporal_client(&self) -> &Client {
@@ -951,6 +958,7 @@ impl GatewayAgentApi {
                 "session is not open: {session_id}"
             )));
         }
+        self.admit_run_model(session_config, &run_config).await?;
         let harness::RunRequestSource::Input { input } = &source;
         self.refuse_input_that_cannot_fit(session_config, &run_config, input)
             .await?;
@@ -963,7 +971,7 @@ impl GatewayAgentApi {
                     submission_id: Some(submission_id.clone()),
                     source,
                     run_config,
-                    input_limit_tokens: None,
+                    model_facts: Default::default(),
                 }),
             )
             .await?;
@@ -971,6 +979,29 @@ impl GatewayAgentApi {
             .wait_for_run_accepted(&session_id, &submission_id, &correlation_token)
             .await?;
         Ok(RunStartResponse { run })
+    }
+
+    /// The run's model and effort: a model the run names is admitted like a
+    /// session's, with the effort the run will use (its own, else the
+    /// session's); a run effort on the session's model must suit it.
+    async fn admit_run_model(
+        &self,
+        config: &harness::SessionConfig,
+        run_config: &harness::RunConfig,
+    ) -> Result<(), AgentApiError> {
+        match &run_config.model_override {
+            Some(model) => {
+                let effort = run_config
+                    .reasoning_effort
+                    .as_deref()
+                    .or(config.generation.reasoning_effort.as_deref());
+                self.admit_model(model, effort).await
+            }
+            None => {
+                self.validate_model_effort(&config.model, run_config.reasoning_effort.as_deref())
+                    .await
+            }
+        }
     }
 
     async fn refuse_input_that_cannot_fit(
@@ -1554,15 +1585,6 @@ fn job_environments(
         .collect())
 }
 
-/// The MCP server an `mcp:<server_id>` OAuth client logs in to. That client
-/// is part of the server's configuration: seen with the server, changed by
-/// whoever may configure it.
-fn mcp_client_server(client_id: &str) -> Option<ResourceRef> {
-    client_id
-        .strip_prefix("mcp:")
-        .map(|server_id| ResourceRef::McpServer(server_id.to_owned()))
-}
-
 impl GatewayAgentApi {
     /// Resolve and authorize a workspace file before either JSON or binary transfer.
     pub(crate) async fn workspace_file_blob_ref(
@@ -1912,6 +1934,10 @@ impl AgentApiService for GatewayAgentApi {
     ) -> Result<api::ModelDefaultsResponse, AgentApiError> {
         self.authorize_method(api::METHOD_MODELS_DEFAULTS_PUT, None)
             .await?;
+        if let Some(model) = &params.model {
+            params.slot.validate_model(model)?;
+            self.admit_model_config(model).await?;
+        }
         let defaults = self
             .store
             .put_model_defaults(params)
@@ -2113,13 +2139,17 @@ impl AgentApiService for GatewayAgentApi {
                 )));
             }
         }
-        let config = harness_session_config_from_api(
-            config,
-            model_defaults::current_session_model(&loaded.state)?,
-        )?;
+        let current_model = model_defaults::current_session_model(&loaded.state)?;
+        let config = harness_session_config_from_api(config, current_model.clone())?;
         config
             .validate()
             .map_err(|error| AgentApiError::invalid_request(error.message()))?;
+        let effort = config.generation.reasoning_effort.as_deref();
+        if config.model == current_model {
+            self.validate_model_effort(&config.model, effort).await?;
+        } else {
+            self.admit_model(&config.model, effort).await?;
+        }
         let named = api_config::NewlyNamed::in_document(
             &config.features,
             loaded
@@ -2503,6 +2533,42 @@ impl AgentApiService for GatewayAgentApi {
         })
     }
 
+    async fn unshare_session(
+        &self,
+        params: SessionUnshareParams,
+    ) -> Result<SessionUnshareResponse, AgentApiError> {
+        let resource = ResourceRef::Session(params.session_id);
+        self.authorize_method(METHOD_SESSION_UNSHARE, Some(resource.clone()))
+            .await?;
+        let store = self.access_store();
+        let internal =
+            |error: store_pg::AccessStoreError| AgentApiError::internal(error.to_string());
+        let access = store
+            .session_access(self.universe_id(), resource.id())
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| authorization::not_found(&resource))?;
+        if access.root != resource {
+            return Err(AgentApiError::rejected(if access.bot.is_some() {
+                "a bot's session follows its bot, which is shared with the universe"
+            } else {
+                "a delegated session follows its root session: unshare that one"
+            }));
+        }
+        if !store
+            .unshare_session(self.universe_id(), resource.id())
+            .await
+            .map_err(internal)?
+        {
+            return Err(AgentApiError::rejected(
+                "the session is not shared with the universe",
+            ));
+        }
+        Ok(SessionUnshareResponse {
+            access: self.access_summary(&resource).await?,
+        })
+    }
+
     async fn delete_session(
         &self,
         params: SessionDeleteParams,
@@ -2567,13 +2633,12 @@ impl AgentApiService for GatewayAgentApi {
                 "session is not open: {session_id}"
             )));
         }
-        let baseline_revision = loaded.state.context.revision;
         let correlation_token = self
             .submit_core_command(&session_id, CoreAgentCommand::CompactContext)
             .await?;
-        self.wait_for_context_compaction_complete(
+        self.wait_for_context_compaction_accepted(
             &session_id,
-            baseline_revision,
+            &loaded.state.context,
             &correlation_token,
         )
         .await?;
@@ -3754,22 +3819,50 @@ impl AgentApiService for GatewayAgentApi {
         &self,
         params: McpServerPutParams,
     ) -> Result<McpServerPutResponse, AgentApiError> {
-        let record = put_mcp_server_record(params.server, now_ms()?)?;
+        let (mut record, vaults) = put_mcp_server_record(params.server, now_ms()?)?;
         self.authorize_method(
             METHOD_MCP_SERVERS_PUT,
             Some(ResourceRef::McpServer(record.server_id.as_str().to_owned())),
         )
         .await?;
-        let grant = match record.auth_grant_id.as_ref() {
-            Some(grant_id) => Some(
-                self.store
-                    .read_grant(grant_id)
-                    .await
-                    .map_err(map_credential_error)?,
-            ),
+        // Every reference is stored with the vault it points into, found
+        // through the universe's list unless the writer named one.
+        let credential = match record.credential_id.clone() {
+            Some(credential_id) => {
+                let vault_id = self
+                    .reference_vault(
+                        vaults.credential.as_deref(),
+                        CredentialReference::Credential(&credential_id),
+                    )
+                    .await?;
+                record.credential_vault_id = Some(vault_id);
+                Some(
+                    self.vaults
+                        .vault(vault_id)
+                        .credentials()
+                        .read_credential(&credential_id)
+                        .await
+                        .map_err(map_credential_error)?,
+                )
+            }
             None => None,
         };
-        mcp_api::validate_mcp_server_credential(&record, grant.as_ref())?;
+        mcp_api::validate_mcp_server_credential(&record, credential.as_ref())?;
+        for (name, value) in record.headers.iter_mut() {
+            if let credentials::RequestHeaderValue::Credential {
+                credential_id,
+                vault_id,
+            } = value
+            {
+                *vault_id = Some(
+                    self.reference_vault(
+                        vaults.headers.get(name).map(String::as_str),
+                        CredentialReference::Credential(credential_id),
+                    )
+                    .await?,
+                );
+            }
+        }
         self.validate_header_credentials(
             &mcp::MCP_SERVER_HEADER_POLICY,
             &record.server_url,
@@ -3784,40 +3877,6 @@ impl AgentApiService for GatewayAgentApi {
         Ok(McpServerPutResponse {
             server: mcp_server_view(server),
         })
-    }
-
-    async fn discover_mcp_server_auth(
-        &self,
-        params: McpServerAuthDiscoverParams,
-    ) -> Result<McpServerAuthDiscoverResponse, AgentApiError> {
-        self.authorize_method(METHOD_MCP_SERVERS_AUTH_DISCOVER, None)
-            .await?;
-        mcp::validate_remote_mcp_server_url(&params.server_url).map_err(map_mcp_error)?;
-        let target = credentials::McpOAuthTarget {
-            server_id: "discovery".to_owned(),
-            server_url: params.server_url,
-            scopes_default: Vec::new(),
-            protected_resource_metadata_url: None,
-            authorization_server_hint: None,
-        };
-        let discovered = tokio::time::timeout(
-            Duration::from_secs(5),
-            self.mcp_oauth.discover_protected_resource(&target),
-        )
-        .await;
-        let oauth = match discovered {
-            Ok(Ok(metadata)) => Some(McpOAuthDiscoveryView {
-                resource: metadata.resource,
-                authorization_servers: metadata.authorization_servers,
-                scopes_supported: metadata.scopes_supported,
-            }),
-            Ok(Err(credentials::McpOAuthError::ProtectedResourceMetadataUnavailable {
-                ..
-            }))
-            | Err(_) => None,
-            Ok(Err(error)) => return Err(map_mcp_oauth_error(error)),
-        };
-        Ok(McpServerAuthDiscoverResponse { oauth })
     }
 
     async fn discover_mcp_server_tools(
@@ -3841,7 +3900,7 @@ impl AgentApiService for GatewayAgentApi {
             )));
         }
         if record.status == mcp::McpServerStatus::NeedsAuthConfig
-            || (record.auth_grant_id.is_none()
+            || (record.credential_id.is_none()
                 && matches!(
                     record.auth_policy,
                     mcp::McpServerAuthPolicy::RequiredBearer
@@ -3862,11 +3921,13 @@ impl AgentApiService for GatewayAgentApi {
             .map_err(AgentApiError::rejected)?;
         let discovery_started = Instant::now();
 
-        let bearer = match record.auth_grant_id.as_ref() {
-            Some(grant_id) => match self
-                .auth_token_broker
+        let bearer = match (&record.credential_id, record.credential_vault_id) {
+            (Some(credential_id), Some(vault_id)) => match self
+                .vaults
+                .vault(vault_id)
+                .broker()
                 .bearer_token(
-                    grant_id,
+                    credential_id,
                     &TokenAudience::McpResource(record.server_url.clone()),
                 )
                 .await
@@ -3875,7 +3936,7 @@ impl AgentApiService for GatewayAgentApi {
                 Err(credentials::CredentialBrokerError::AudienceMismatch { .. }) => {
                     return Ok(mcp_api::mcp_tool_discovery_failure(
                         mcp::McpToolDiscoveryFailure::new(
-                            mcp::McpToolDiscoveryFailureKind::GrantAudienceMismatch,
+                            mcp::McpToolDiscoveryFailureKind::CredentialAudienceMismatch,
                             "The configured credential does not cover this MCP server",
                         ),
                     ));
@@ -3894,18 +3955,21 @@ impl AgentApiService for GatewayAgentApi {
                 Err(_) => {
                     return Ok(mcp_api::mcp_tool_discovery_failure(
                         mcp::McpToolDiscoveryFailure::new(
-                            mcp::McpToolDiscoveryFailureKind::GrantNeedsReauth,
+                            mcp::McpToolDiscoveryFailureKind::CredentialNeedsReauth,
                             "The configured credential must be reconnected",
                         ),
                     ));
                 }
             },
-            None => None,
+            (Some(credential_id), None) => {
+                return Err(AgentApiError::internal(format!(
+                    "MCP server {server_id} names credential {credential_id} without its vault"
+                )));
+            }
+            (None, _) => None,
         };
-        let header_secrets = crate::worker::BrokerSecretResolver::new(
-            self.auth_token_broker.clone(),
-            self.store.clone(),
-        );
+        let header_secrets =
+            crate::worker::BrokerSecretResolver::new(self.vaults.clone(), self.store.clone());
         let headers =
             match mcp_discovery::resolve_mcp_request_headers(&header_secrets, &record).await {
                 Ok(headers) => headers,
@@ -3917,7 +3981,7 @@ impl AgentApiService for GatewayAgentApi {
                     );
                     return Ok(mcp_api::mcp_tool_discovery_failure(
                         mcp::McpToolDiscoveryFailure::new(
-                            mcp::McpToolDiscoveryFailureKind::GrantNeedsReauth,
+                            mcp::McpToolDiscoveryFailureKind::CredentialNeedsReauth,
                             format!("A custom header credential could not be resolved: {error}"),
                         ),
                     ));
@@ -4010,397 +4074,190 @@ impl AgentApiService for GatewayAgentApi {
             .delete_server(&server_id)
             .await
             .map_err(map_mcp_error)?;
-        // The server's OAuth client and the login made through it belong to
-        // the server: both would be unreachable for everyone once it is gone.
-        // A pasted token it used is shared by nature and stays.
-        if let Ok(client_id) = parse_oauth_client_id(format!("mcp:{}", server.server_id))
-            && let Ok(client) = self.store.delete_oauth_client(&client_id).await
-            && let Some(secret_id) = &client.client_secret
-        {
-            let _ = self.store.delete_secret(secret_id).await;
-        }
-        if let Some(grant_id) = &server.auth_grant_id
-            && let Ok(grant) = self.store.read_grant(grant_id).await
-            && grant.provider_kind == credentials::CredentialProviderKind::McpOAuth
+        // The sign-in made for the server belongs to the server: it would be
+        // unreachable for everyone once the server is gone, so it is revoked
+        // and its renewal settings go with it. A pasted token it used is
+        // shared by nature and stays. That sign-in lives in the universe's
+        // own vault; a credential the server took from a shared vault belongs
+        // to that vault and is never revoked here.
+        if let Some(credential_id) = own_vault_mcp_credential(&server, self.credential_vault_id())
+            && let Ok(credential) = self.store.read_credential(credential_id).await
+            && credential.provider_kind == credentials::CredentialProviderKind::McpOAuth
         {
             let _ = self
                 .store
-                .update_grant_status(
-                    grant_id,
-                    credentials::CredentialGrantStatus::Revoked,
+                .update_credential_status(
+                    credential_id,
+                    credentials::CredentialStatus::Revoked,
                     now_ms()?,
                 )
                 .await;
+            // Only renewal settings that belong to this credential (keyed by
+            // its id) or to this server alone (`mcp:<serverId>`) are removed;
+            // a row other credentials may share stays, or their refresh breaks.
+            if let Some(client_id) = &credential.oauth_client
+                && (client_id.as_str() == credential.credential_id.as_str()
+                    || client_id.as_str() == format!("mcp:{}", server.server_id))
+                && let Ok(client) = self.store.delete_oauth_client(client_id).await
+                && let Some(secret_id) = &client.client_secret
+            {
+                let _ = self.store.delete_secret(secret_id).await;
+            }
         }
         Ok(McpServerDeleteResponse {
             server: mcp_server_view(server),
         })
     }
 
-    async fn import_credential_grant(
+    async fn list_universe_vaults(
         &self,
-        params: CredentialGrantImportParams,
-    ) -> Result<CredentialGrantImportResponse, AgentApiError> {
-        self.authorize_method(METHOD_CREDENTIALS_GRANTS_IMPORT, None)
-            .await?;
-        let draft = credential_grant_import_draft(params, now_ms()?)?;
-        let record = credentials_api::create_token_credential(
-            self.store.as_ref(),
-            self.store.as_ref(),
-            draft,
-        )
-        .await?;
-        Ok(CredentialGrantImportResponse {
-            grant: credential_grant_view(record),
-        })
+        _params: api::UniverseVaultListParams,
+    ) -> Result<api::UniverseVaultListResponse, AgentApiError> {
+        self.authorize_method(api::METHOD_VAULTS_LIST, None).await?;
+        self.universe_vault_list().await
     }
 
-    async fn lease_credential_grant(
+    async fn lease_credential(
         &self,
-        params: CredentialGrantLeaseParams,
-    ) -> Result<CredentialGrantLeaseResponse, AgentApiError> {
-        self.authorize_method(METHOD_CREDENTIALS_GRANTS_LEASE, None)
+        params: CredentialLeaseParams,
+    ) -> Result<CredentialLeaseResponse, AgentApiError> {
+        self.authorize_method(METHOD_CREDENTIALS_LEASE, None)
             .await?;
-        self.lease_grant_token(params).await
+        self.lease_credential_token(params).await
     }
+}
 
-    async fn list_credential_grants(
+/// The bodies of the vault methods on the vault this API's store is bound
+/// to: a universe's own vault, or a shared vault. Callers authorize first;
+/// nothing here does.
+impl GatewayAgentApi {
+    /// The vault's credentials.
+    pub(crate) async fn list_credential_records(
         &self,
-        params: CredentialGrantListParams,
-    ) -> Result<CredentialGrantListResponse, AgentApiError> {
-        self.authorize_method(METHOD_CREDENTIALS_GRANTS_LIST, None)
-            .await?;
-        let grants = self
+        params: CredentialListParams,
+    ) -> Result<CredentialListResponse, AgentApiError> {
+        let filter = credentials::ListCredentials {
+            status: params.status.map(registry_credential_status_for_filter),
+        };
+        let credentials = self
             .store
-            .list_grants(credentials::ListCredentialGrants {
-                status: params
-                    .status
-                    .map(registry_credential_grant_status_for_filter),
-            })
+            .list_credentials(filter)
             .await
-            .map_err(map_credential_error)?;
-        Ok(CredentialGrantListResponse {
-            grants: grants.into_iter().map(credential_grant_view).collect(),
-        })
+            .map_err(map_credential_error)?
+            .into_iter()
+            .map(|record| credential_view(record, self.credential_vault_id()))
+            .collect();
+        Ok(CredentialListResponse { credentials })
     }
 
-    async fn read_credential_grant(
+    pub(crate) async fn read_credential_record(
         &self,
-        params: CredentialGrantReadParams,
-    ) -> Result<CredentialGrantReadResponse, AgentApiError> {
-        self.authorize_method(METHOD_CREDENTIALS_GRANTS_READ, None)
-            .await?;
-        let grant_id = parse_credential_grant_id(params.grant_id)?;
+        params: CredentialReadParams,
+    ) -> Result<CredentialReadResponse, AgentApiError> {
+        let credential_id = parse_credential_id(params.credential_id)?;
         let record = self
             .store
-            .read_grant(&grant_id)
+            .read_credential(&credential_id)
             .await
             .map_err(map_credential_error)?;
-        Ok(CredentialGrantReadResponse {
-            grant: credential_grant_view(record),
+        Ok(CredentialReadResponse {
+            credential: credential_view(record, self.credential_vault_id()),
         })
     }
 
-    async fn put_credential_grant(
+    pub(crate) async fn put_credential_record(
         &self,
-        params: CredentialGrantPutParams,
-    ) -> Result<CredentialGrantPutResponse, AgentApiError> {
-        self.authorize_method(METHOD_CREDENTIALS_GRANTS_PUT, None)
-            .await?;
+        params: CredentialPutParams,
+    ) -> Result<CredentialPutResponse, AgentApiError> {
         let dry_run = params.dry_run;
         let now = now_ms()?;
         // The declaration is validated exactly as an import is, so the rules
         // cannot drift; nothing is written until it is known to be valid.
-        let draft = credential_grant_put_draft(params, now)?;
+        let draft = credential_put_draft(params, now)?;
         credentials_api::declare_token_credential(
             self.store.as_ref(),
             self.store.as_ref(),
             draft,
             dry_run,
             now,
+            self.credential_vault_id(),
+            self.addresses_shared_vault(),
         )
         .await
     }
 
-    async fn revoke_credential_grant(
+    pub(crate) async fn revoke_credential_record(
         &self,
-        params: CredentialGrantRevokeParams,
-    ) -> Result<CredentialGrantRevokeResponse, AgentApiError> {
-        self.authorize_method(METHOD_CREDENTIALS_GRANTS_REVOKE, None)
-            .await?;
-        let grant_id = parse_credential_grant_id(params.grant_id)?;
+        params: CredentialRevokeParams,
+    ) -> Result<CredentialRevokeResponse, AgentApiError> {
+        let credential_id = parse_credential_id(params.credential_id)?;
         let record = self
             .store
-            .update_grant_status(
-                &grant_id,
-                credentials::CredentialGrantStatus::Revoked,
+            .update_credential_status(
+                &credential_id,
+                credentials::CredentialStatus::Revoked,
                 now_ms()?,
             )
             .await
             .map_err(map_credential_error)?;
-        Ok(CredentialGrantRevokeResponse {
-            grant: credential_grant_view(record),
+        Ok(CredentialRevokeResponse {
+            credential: credential_view(record, self.credential_vault_id()),
         })
     }
 
-    async fn create_credential_client(
-        &self,
-        params: CredentialClientCreateParams,
-    ) -> Result<CredentialClientCreateResponse, AgentApiError> {
-        self.authorize_method(
-            METHOD_CREDENTIALS_CLIENTS_CREATE,
-            params.client_id.as_deref().and_then(mcp_client_server),
-        )
-        .await?;
-        let draft = credential_client_create_draft(params, now_ms()?)?;
-        if let Some(secret) = &draft.secret {
-            self.store
-                .put_secret(secret.clone())
-                .await
-                .map_err(map_credential_error)?;
-        }
-        match self.store.create_oauth_client(draft.client).await {
-            Ok(record) => Ok(CredentialClientCreateResponse {
-                client: oauth_client_view(record),
-            }),
-            Err(error) => {
-                // The secret is orphaned without its client; clean up
-                // best-effort and surface the original failure.
-                if let Some(secret) = &draft.secret {
-                    let _ = self.store.delete_secret(&secret.secret_id).await;
-                }
-                Err(map_credential_error(error))
-            }
-        }
-    }
-
-    async fn list_credential_clients(
-        &self,
-        _params: CredentialClientListParams,
-    ) -> Result<CredentialClientListResponse, AgentApiError> {
-        self.authorize_method(METHOD_CREDENTIALS_CLIENTS_LIST, None)
-            .await?;
-        let clients = self
-            .store
-            .list_oauth_clients()
-            .await
-            .map_err(map_credential_error)?
-            .into_iter()
-            .map(oauth_client_view)
-            .collect();
-        Ok(CredentialClientListResponse { clients })
-    }
-
-    async fn read_credential_client(
-        &self,
-        params: CredentialClientReadParams,
-    ) -> Result<CredentialClientReadResponse, AgentApiError> {
-        self.authorize_method(
-            METHOD_CREDENTIALS_CLIENTS_READ,
-            mcp_client_server(&params.client_id),
-        )
-        .await?;
-        let client_id = parse_oauth_client_id(params.client_id)?;
-        let record = self
-            .store
-            .read_oauth_client(&client_id)
-            .await
-            .map_err(map_credential_error)?;
-        Ok(CredentialClientReadResponse {
-            client: oauth_client_view(record),
-        })
-    }
-
-    async fn delete_credential_client(
-        &self,
-        params: CredentialClientDeleteParams,
-    ) -> Result<CredentialClientDeleteResponse, AgentApiError> {
-        self.authorize_method(
-            METHOD_CREDENTIALS_CLIENTS_DELETE,
-            mcp_client_server(&params.client_id),
-        )
-        .await?;
-        let client_id = parse_oauth_client_id(params.client_id)?;
-        let record = self
-            .store
-            .delete_oauth_client(&client_id)
-            .await
-            .map_err(map_credential_error)?;
-        // The stored client secret is unreachable without its client.
-        if let Some(secret_id) = &record.client_secret {
-            let _ = self.store.delete_secret(secret_id).await;
-        }
-        Ok(CredentialClientDeleteResponse {
-            client: oauth_client_view(record),
-        })
-    }
-
-    async fn start_credential_flow(
-        &self,
-        params: CredentialFlowStartParams,
-    ) -> Result<CredentialFlowStartResponse, AgentApiError> {
-        // A flow for a catalogued MCP server configures that server.
-        self.authorize_method(
-            METHOD_CREDENTIALS_FLOWS_START,
-            mcp_client_server(&params.client_id),
-        )
-        .await?;
-        let created_by = crate::gateway::request_context::request_attribution()?;
-        // `mcp:<server_id>` lazily discovers and registers the OAuth client
-        // for a catalogued MCP server before starting the flow.
-        let client_id = match params.client_id.strip_prefix("mcp:") {
-            Some(server_id) => self.ensure_mcp_oauth_client(server_id).await?,
-            None => parse_oauth_client_id(params.client_id)?,
-        };
-        let started = self
-            .oauth_flows
-            .start_flow(StartCredentialFlow {
-                client_id,
-                redirect_uri: oauth_redirect_uri(&self.public_base_url),
-                scopes: params.scopes,
-                audience: params.audience,
-                grant_exposure: registry_credential_grant_exposure(params.exposure),
-                created_by,
-            })
-            .await
-            .map_err(map_credential_error)?;
-        Ok(CredentialFlowStartResponse {
-            flow_id: started.flow.flow_id.as_str().to_owned(),
-            authorize_url: started.authorize_url,
-            expires_at_ms: started.flow.expires_at_ms,
-        })
-    }
-
-    async fn read_credential_flow_status(
-        &self,
-        params: CredentialFlowStatusParams,
-    ) -> Result<CredentialFlowStatusResponse, AgentApiError> {
-        self.authorize_method(METHOD_CREDENTIALS_FLOWS_READ, None)
-            .await?;
-        let flow_id = parse_credential_flow_id(params.flow_id)?;
-        let record = self
-            .oauth_flows
-            .read_flow(&flow_id)
-            .await
-            .map_err(map_credential_error)?;
-        Ok(CredentialFlowStatusResponse {
-            flow: credential_flow_view(record, self.oauth_flows.now_ms()),
-        })
-    }
-
-    async fn create_credential_provider(
-        &self,
-        params: CredentialProviderCreateParams,
-    ) -> Result<CredentialProviderCreateResponse, AgentApiError> {
-        self.authorize_method(METHOD_CREDENTIALS_PROVIDERS_CREATE, None)
-            .await?;
-        let draft = credential_provider_create_draft(params, now_ms()?)?;
-        // A model_oauth binding must point at a real, active grant; validate
-        // before committing the provider row.
-        if let credentials::CredentialProviderConfig::ModelOAuth(config) = &draft.provider.config {
-            let grant = self
-                .store
-                .read_grant(&config.grant_id)
-                .await
-                .map_err(map_credential_error)?;
-            if grant.status != credentials::CredentialGrantStatus::Active {
-                return Err(AgentApiError::rejected(format!(
-                    "credential grant {} is not active: {:?}",
-                    grant.grant_id, grant.status
-                )));
-            }
-        }
-        self.validate_model_endpoint_header_credentials(&draft.provider.config)
-            .await?;
-        // The secret must exist before the provider row: credentials_providers
-        // carries a foreign key into credentials_secrets.
-        if let Some(secret) = &draft.secret {
-            self.store
-                .put_secret(secret.clone())
-                .await
-                .map_err(map_credential_error)?;
-        }
-        match self.store.create_credential_provider(draft.provider).await {
-            Ok(record) => {
-                self.model_discovery
-                    .invalidate_credential_provider(record.provider_id.as_str());
-                Ok(CredentialProviderCreateResponse {
-                    provider: credential_provider_view(record),
-                })
-            }
-            Err(error) => {
-                if let Some(secret) = &draft.secret {
-                    let _ = self.store.delete_secret(&secret.secret_id).await;
-                }
-                Err(map_credential_error(error))
-            }
-        }
-    }
-
-    async fn put_credential_provider(
+    pub(crate) async fn put_credential_provider_record(
         &self,
         params: CredentialProviderPutParams,
     ) -> Result<CredentialProviderPutResponse, AgentApiError> {
-        self.authorize_method(METHOD_CREDENTIALS_PROVIDERS_PUT, None)
-            .await?;
         let dry_run = params.dry_run;
-        let (draft, clear_credential) = credential_provider_put_draft(params, now_ms()?)?;
-        // A model_oauth binding must point at a real, active grant.
-        if let credentials::CredentialProviderConfig::ModelOAuth(config) = &draft.provider.config {
-            let grant = self
-                .store
-                .read_grant(&config.grant_id)
-                .await
-                .map_err(map_credential_error)?;
-            if grant.status != credentials::CredentialGrantStatus::Active {
-                return Err(AgentApiError::rejected(format!(
-                    "credential grant {} is not active: {:?}",
-                    grant.grant_id, grant.status
-                )));
-            }
-        }
+        let (draft, clear_secret) = credential_provider_put_draft(params, now_ms()?)?;
+        credentials_api::refuse_model_oauth_in_shared_vault(
+            self.addresses_shared_vault(),
+            &draft.provider.config,
+        )?;
+        // A model_oauth binding must point at a real, active credential.
+        self.validate_model_oauth_credential(&draft.provider.config)
+            .await?;
         self.validate_model_endpoint_header_credentials(&draft.provider.config)
             .await?;
         let response = declare_credential_provider(
             self.store.as_ref(),
             self.store.as_ref(),
             draft,
-            clear_credential,
+            clear_secret,
             dry_run,
+            self.provider_vault(),
         )
         .await?;
         if !dry_run {
-            self.model_discovery
-                .invalidate_credential_provider(&response.provider.provider_id);
+            self.model_discovery.invalidate_credential_provider(
+                self.credential_vault_id(),
+                &response.provider.provider_id,
+            );
         }
         Ok(response)
     }
 
-    async fn list_credential_providers(
+    /// The vault's providers.
+    pub(crate) async fn list_credential_provider_records(
         &self,
         _params: CredentialProviderListParams,
     ) -> Result<CredentialProviderListResponse, AgentApiError> {
-        self.authorize_method(METHOD_CREDENTIALS_PROVIDERS_LIST, None)
-            .await?;
         let providers = self
             .store
             .list_credential_providers()
             .await
-            .map_err(map_credential_error)?;
-        Ok(CredentialProviderListResponse {
-            providers: providers
-                .into_iter()
-                .map(credential_provider_view)
-                .collect(),
-        })
+            .map_err(map_credential_error)?
+            .into_iter()
+            .map(|record| credential_provider_view(record, self.credential_vault_id()))
+            .collect();
+        Ok(CredentialProviderListResponse { providers })
     }
 
-    async fn read_credential_provider(
+    pub(crate) async fn read_credential_provider_record(
         &self,
         params: CredentialProviderReadParams,
     ) -> Result<CredentialProviderReadResponse, AgentApiError> {
-        self.authorize_method(METHOD_CREDENTIALS_PROVIDERS_READ, None)
-            .await?;
         let provider_id = parse_credential_provider_id(params.provider_id)?;
         let record = self
             .store
@@ -4408,16 +4265,14 @@ impl AgentApiService for GatewayAgentApi {
             .await
             .map_err(map_credential_error)?;
         Ok(CredentialProviderReadResponse {
-            provider: credential_provider_view(record),
+            provider: credential_provider_view(record, self.credential_vault_id()),
         })
     }
 
-    async fn delete_credential_provider(
+    pub(crate) async fn delete_credential_provider_record(
         &self,
         params: CredentialProviderDeleteParams,
     ) -> Result<CredentialProviderDeleteResponse, AgentApiError> {
-        self.authorize_method(METHOD_CREDENTIALS_PROVIDERS_DELETE, None)
-            .await?;
         let provider_id = parse_credential_provider_id(params.provider_id)?;
         // The provider row must go first: its foreign key prevents deleting
         // the credential secret while the provider references it.
@@ -4426,22 +4281,22 @@ impl AgentApiService for GatewayAgentApi {
             .delete_credential_provider(&provider_id)
             .await
             .map_err(map_credential_error)?;
-        self.model_discovery
-            .invalidate_credential_provider(record.provider_id.as_str());
+        self.model_discovery.invalidate_credential_provider(
+            self.credential_vault_id(),
+            record.provider_id.as_str(),
+        );
         if let Some(secret_id) = &record.credential_secret {
             let _ = self.store.delete_secret(secret_id).await;
         }
         Ok(CredentialProviderDeleteResponse {
-            provider: credential_provider_view(record),
+            provider: credential_provider_view(record, self.credential_vault_id()),
         })
     }
 
-    async fn list_github_installations(
+    pub(crate) async fn list_github_installation_records(
         &self,
-        params: CredentialGitHubInstallationListParams,
-    ) -> Result<CredentialGitHubInstallationListResponse, AgentApiError> {
-        self.authorize_method(METHOD_CREDENTIALS_GITHUB_INSTALLATIONS_LIST, None)
-            .await?;
+        params: ProviderInstallationListParams,
+    ) -> Result<ProviderInstallationListResponse, AgentApiError> {
         let (provider, app_jwt) = self.github_provider_jwt(params.provider_id).await?;
         let credentials::CredentialProviderConfig::GitHubApp(config) = &provider.config else {
             return Err(AgentApiError::rejected(format!(
@@ -4454,17 +4309,15 @@ impl AgentApiService for GatewayAgentApi {
             .list_installations(&config.api_base_url, &app_jwt)
             .await
             .map_err(map_github_app_error)?;
-        Ok(CredentialGitHubInstallationListResponse {
+        Ok(ProviderInstallationListResponse {
             installations: installations.iter().map(github_installation_view).collect(),
         })
     }
 
-    async fn grant_github_installation(
+    pub(crate) async fn connect_provider_installation_record(
         &self,
-        params: CredentialGitHubInstallationGrantParams,
-    ) -> Result<CredentialGitHubInstallationGrantResponse, AgentApiError> {
-        self.authorize_method(METHOD_CREDENTIALS_GITHUB_INSTALLATIONS_GRANT, None)
-            .await?;
+        params: ProviderInstallationConnectParams,
+    ) -> Result<ProviderInstallationConnectResponse, AgentApiError> {
         let (provider, app_jwt) = self.github_provider_jwt(params.provider_id).await?;
         let credentials::CredentialProviderConfig::GitHubApp(config) = &provider.config else {
             return Err(AgentApiError::rejected(format!(
@@ -4472,104 +4325,95 @@ impl AgentApiService for GatewayAgentApi {
                 provider.provider_id
             )));
         };
-        // Verify the installation exists live before recording the grant;
+        // Verify the installation exists live before recording the credential;
         // this also captures its account/permission metadata.
         let installations = self
             .github_api
             .list_installations(&config.api_base_url, &app_jwt)
             .await
             .map_err(map_github_app_error)?;
-        let Some(installation) = installations
-            .iter()
-            .find(|installation| installation.installation_id == params.installation_id)
-        else {
-            return Err(AgentApiError::not_found(format!(
-                "github app installation {} not found for provider {}",
-                params.installation_id, provider.provider_id
-            )));
-        };
-        let draft = github_installation_grant_draft(
+        let installation = select_github_installation(
+            &installations,
+            provider.provider_id.as_str(),
+            params.installation_id,
+            params.account.as_deref(),
+        )?;
+        let draft = github_installation_credential_draft(
             &provider,
             installation,
-            params.grant_id,
+            params.credential_id,
             params.display_name,
-            registry_credential_grant_exposure(params.exposure),
+            registry_credential_exposure(params.exposure),
             now_ms()?,
         )?;
         let record = self
             .store
-            .create_grant(draft)
+            .create_credential(draft)
             .await
             .map_err(map_credential_error)?;
-        Ok(CredentialGitHubInstallationGrantResponse {
-            grant: credential_grant_view(record),
+        Ok(ProviderInstallationConnectResponse {
+            credential: credential_view(record, self.credential_vault_id()),
         })
     }
-}
 
-/// Result of an authorization callback, consumed by the HTTP handler to
-/// render a user-facing page. Never carries token material.
-#[derive(Debug)]
-pub enum OAuthCallbackOutcome {
-    /// The flow completed and minted a grant.
-    Completed { grant_id: String },
-    /// The flow terminated without a grant (denial or failed exchange).
-    Failed { message: String },
-    /// The callback could not be matched to a live flow (unknown state,
-    /// replay, or expiry).
-    Rejected { message: String },
+    /// How a provider created here without a `bindable` setting is stored:
+    /// bindable in a universe's own vault, not in a shared one.
+    fn provider_vault(&self) -> credentials_api::ProviderVault {
+        credentials_api::ProviderVault {
+            vault_id: self.credential_vault_id(),
+            bindable_default: if self.addresses_shared_vault() {
+                false
+            } else {
+                credentials::OWN_VAULT_PROVIDER_BINDABLE_DEFAULT
+            },
+        }
+    }
+
+    /// A model_oauth binding must name an active credential of the provider's
+    /// vault.
+    async fn validate_model_oauth_credential(
+        &self,
+        config: &credentials::CredentialProviderConfig,
+    ) -> Result<(), AgentApiError> {
+        let credentials::CredentialProviderConfig::ModelOAuth(config) = config else {
+            return Ok(());
+        };
+        let credential = self
+            .store
+            .read_credential(&config.credential_id)
+            .await
+            .map_err(map_credential_error)?;
+        if credential.status != credentials::CredentialStatus::Active {
+            return Err(AgentApiError::rejected(format!(
+                "credential {} is not active: {:?}",
+                credential.credential_id, credential.status
+            )));
+        }
+        Ok(())
+    }
+
+    /// The vault a reference written into this universe points into; see
+    /// [`resolve_reference_vault`].
+    pub(crate) async fn reference_vault(
+        &self,
+        vault: Option<&str>,
+        reference: CredentialReference<'_>,
+    ) -> Result<uuid::Uuid, AgentApiError> {
+        resolve_reference_vault(self.vaults.as_ref(), self.universe_id(), vault, reference)
+            .await
+            .map_err(credentials_api::map_reference_vault_error)
+    }
 }
 
 impl GatewayAgentApi {
-    /// Lazily discover and register the OAuth client for an OAuth-protected
-    /// MCP server: protected resource metadata, authorization
-    /// server metadata, then CIMD or dynamic client registration. Existing
-    /// `mcp:<server_id>` client records are reused without network traffic.
-    async fn ensure_mcp_oauth_client(
-        &self,
-        server_id: &str,
-    ) -> Result<credentials::OAuthClientId, AgentApiError> {
-        // A manually registered `mcp:<server_id>` client always wins: reuse
-        // it without touching the catalog or the network, so login works
-        // even when the catalog record is named differently or absent.
-        let client_id =
-            credentials::mcp_oauth_client_id(server_id).map_err(map_credential_error)?;
-        match self.store.read_oauth_client(&client_id).await {
-            Ok(existing) => return Ok(existing.client_id),
-            Err(credentials::CredentialRegistryError::ClientNotFound { .. }) => {}
-            Err(error) => return Err(map_credential_error(error)),
-        }
-
-        let server_id = parse_mcp_server_id(server_id.to_owned())?;
-        let record = self
-            .store
-            .read_server(&server_id)
-            .await
-            .map_err(map_mcp_error)?;
-        let target = mcp_oauth_target_from_record(&record)?;
-        let redirect_uri = oauth_redirect_uri(&self.public_base_url);
-        let cimd = cimd_config(&self.public_base_url);
-        let client = self
-            .mcp_oauth
-            .ensure_client(&target, &redirect_uri, cimd.as_ref())
-            .await
-            .map_err(map_mcp_oauth_error)?;
-        Ok(client.client_id)
-    }
-
-    /// The Client ID Metadata Document served at
-    /// `/ingress/credentials/client-metadata.json` for authorization servers that support
-    /// CIMD client ids.
-    pub fn cimd_document(&self) -> serde_json::Value {
-        oauth_api::cimd_document(&self.public_base_url)
-    }
-
     pub fn public_base_url(&self) -> &str {
         &self.public_base_url
     }
 
     /// Every credential a configured header names must be one a header may
-    /// carry to `target_url`; checked before the owner's row is written.
+    /// carry to `target_url`; checked before the owner's row is written. A
+    /// header that names no vault uses the vault of this API's credentials:
+    /// a model endpoint's header always does.
     async fn validate_header_credentials(
         &self,
         policy: &credentials::RequestHeaderPolicy,
@@ -4577,13 +4421,18 @@ impl GatewayAgentApi {
         headers: &credentials::RequestHeaders,
     ) -> Result<(), AgentApiError> {
         for (header, value) in headers {
-            if let Some(grant_id) = value.grant_id() {
-                let grant = self
-                    .store
-                    .read_grant(grant_id)
+            if let Some(credential_id) = value.credential_id() {
+                let vault_id = value
+                    .vault_id()
+                    .unwrap_or_else(|| self.credential_vault_id());
+                let credential = self
+                    .vaults
+                    .vault(vault_id)
+                    .credentials()
+                    .read_credential(credential_id)
                     .await
                     .map_err(map_credential_error)?;
-                validate_header_credential(policy, header, target_url, &grant)?;
+                validate_header_credential(policy, header, target_url, &credential)?;
             }
         }
         Ok(())
@@ -4642,32 +4491,8 @@ impl GatewayAgentApi {
             .map_err(map_github_app_error)?;
         Ok((provider, app_jwt))
     }
-
-    /// Handle the OAuth redirect: consume the flow, exchange the code, and
-    /// store the resulting grant. Called by the gateway's HTTP callback
-    /// route with its one-time callback state.
-    pub async fn complete_oauth_callback(
-        &self,
-        callback: credentials::CredentialCallback,
-    ) -> OAuthCallbackOutcome {
-        match self.oauth_flows.complete_callback(callback).await {
-            Ok(record) => match (&record.grant_id, &record.error) {
-                (Some(grant_id), _) => OAuthCallbackOutcome::Completed {
-                    grant_id: grant_id.as_str().to_owned(),
-                },
-                (None, Some(error)) => OAuthCallbackOutcome::Failed {
-                    message: error.clone(),
-                },
-                (None, None) => OAuthCallbackOutcome::Failed {
-                    message: "authorization flow ended without an outcome".to_owned(),
-                },
-            },
-            Err(error) => OAuthCallbackOutcome::Rejected {
-                message: map_credential_error(error).message,
-            },
-        }
-    }
 }
+
 /// Server-side id allocation for registered environments admitted on the
 /// gateway's connect route.
 pub(crate) fn allocate_environment_id_public() -> ::environments::EnvironmentId {
@@ -4677,16 +4502,11 @@ pub(crate) fn allocate_environment_id_public() -> ::environments::EnvironmentId 
 #[cfg(test)]
 mod tests;
 
-/// Deployment-scoped CIMD document: depends only on the public base URL, so
-/// the multi-universe HTTP edge serves it without resolving a universe.
-pub(crate) fn cimd_document_for(public_base_url: &str) -> serde_json::Value {
-    oauth_api::cimd_document(public_base_url)
-}
-
 impl GatewayAgentApi {
     pub(crate) fn environment_service(&self) -> crate::environments::EnvironmentService {
         crate::environments::EnvironmentService {
             store: self.store.clone(),
+            vaults: self.vaults.clone(),
             provider_controller_connector: self.provider_controller_connector.clone(),
             signals: self.environment_signals.clone(),
         }
@@ -4861,52 +4681,52 @@ impl GatewayAgentApi {
 
 impl GatewayAgentApi {
     /// Lease without caller authorization. Internal callers must take the
-    /// grant and audience from admitted configuration (a stored trigger),
+    /// credential and audience from admitted configuration (a stored trigger),
     /// never from request input.
-    pub(crate) async fn lease_grant_token(
+    pub(crate) async fn lease_credential_token(
         &self,
-        params: CredentialGrantLeaseParams,
-    ) -> Result<CredentialGrantLeaseResponse, AgentApiError> {
-        let grant_id = parse_credential_grant_id(params.grant_id)?;
-        let grant = self
+        params: CredentialLeaseParams,
+    ) -> Result<CredentialLeaseResponse, AgentApiError> {
+        let credential_id = parse_credential_id(params.credential_id)?;
+        let credential = self
             .store
-            .read_grant(&grant_id)
+            .read_credential(&credential_id)
             .await
             .map_err(map_credential_error)?;
-        require_retrievable_grant(&grant)?;
+        require_retrievable_credential(&credential)?;
 
-        let audience = match grant.provider_kind {
+        let audience = match credential.provider_kind {
             credentials::CredentialProviderKind::McpOAuth => {
                 TokenAudience::McpResource(params.audience.ok_or_else(|| {
-                    AgentApiError::rejected("mcp_ocredential grant leases require an audience")
+                    AgentApiError::rejected("mcp_oauth credential leases require an audience")
                 })?)
             }
             credentials::CredentialProviderKind::GitHubApp => {
                 TokenAudience::GitHubApi(params.audience.ok_or_else(|| {
-                    AgentApiError::rejected("github_app grant leases require an audience")
+                    AgentApiError::rejected("github_app credential leases require an audience")
                 })?)
             }
             _ => TokenAudience::ServiceLease(
                 params
                     .audience
-                    .or_else(|| grant.audience.clone())
+                    .or_else(|| credential.audience.clone())
                     .unwrap_or_else(|| "service:lease".to_owned()),
             ),
         };
         let token = self
             .auth_token_broker
-            .bearer_token(&grant_id, &audience)
+            .bearer_token(&credential_id, &audience)
             .await
             .map_err(map_credential_broker_error)?;
         let leased = self
             .store
-            .record_grant_lease(&grant_id, now_ms()?)
+            .record_credential_lease(&credential_id, now_ms()?)
             .await
             .map_err(map_credential_error)?;
-        Ok(CredentialGrantLeaseResponse {
+        Ok(CredentialLeaseResponse {
             token: token.expose().to_owned(),
             expires_at_ms: leased.expires_at_ms,
-            grant_id: grant_id.as_str().to_owned(),
+            credential_id: credential_id.as_str().to_owned(),
             provider_kind: api_credential_provider_kind(leased.provider_kind),
         })
     }

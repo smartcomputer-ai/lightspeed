@@ -40,19 +40,38 @@ From a fresh checkout, start the complete editable product with one command:
 The launcher checks Node, Cargo, Docker, and Docker Compose. For profiles that
 run TypeScript, it installs the root npm workspace when dependencies are
 missing or `package-lock.json` changed. A root `.env` is loaded automatically.
-The `full` and `runtime` profiles can start without `OPENAI_API_KEY` or
-`ANTHROPIC_API_KEY`. The launcher warns when neither deployment key is set;
-in the full product, add a universe-scoped key under **Models → Add provider**.
-Provider-backed runs still need a valid credential for the selected model.
+The `full` and `runtime` profiles store `OPENAI_API_KEY` and
+`ANTHROPIC_API_KEY` from `.env` in a shared vault `development` and attach it
+to the development universe. Both profiles can start without either key: the
+launcher warns, and in the full product you add a universe's own key under
+**Models → Add provider**. Provider-backed runs still need a valid credential
+for the selected model.
 
-To require a deployment key before startup, for example in CI:
+When the Platform development seed runs (`LIGHTSPEED_PLATFORM_DEV_SEED`, on by
+default for `full`), it makes the `development` vault required for every
+Platform universe whenever the vault holds a provider key and has no rule. To keep the vault out of
+Platform universes, give it a different rule rather than removing all of them.
+With the seed off, Platform universes use the vault only through a rule a
+Platform Admin sets.
+
+Default models follow the same keys, preferring OpenAI over Anthropic. With
+OpenAI they are `gpt-6.2-sol` for agent runs and `gpt-transcribe` for
+speech-to-text; with Anthropic, `claude-sonnet-5-5` for agent runs and no
+speech-to-text default. Once the runtime is ready, the `full` and `runtime`
+profiles set them as the development universe's defaults, but only while that
+universe's defaults are unset or still exactly what the launcher set before. A
+default someone chose or cleared stays. Platform universes get the same models
+from the `development-models` template, which the Platform development seed
+declares as required for every universe. The seed keeps the template in step
+with `.env` until someone else edits it. Without either key, choose defaults
+under **Models → Defaults** or with `lightspeed model defaults set`.
+
+To require one of these keys before startup, for example in CI:
 
 ```bash
 ./dev.sh --require-api-keys
 ./dev.sh runtime --require-api-keys
 ```
-
-Deployment-wide provider keys can be configured in the root `.env`.
 
 `npm run dev` delegates to the same root launcher, so these are equivalent:
 
@@ -122,11 +141,11 @@ supervisor logs this dependency wait and fails startup after 60 seconds if the
 runtime never becomes ready. `--plan` also shows startup dependencies.
 
 The runtime uses three separate listeners: private HTTP API at `127.0.0.1:18080`,
-public callbacks/webhooks at `127.0.0.1:18082`, and environment routes at
+public bot webhooks at `127.0.0.1:18082`, and environment routes at
 `127.0.0.1:18083`. Override them with `LIGHTSPEED_GATEWAY_BIND`,
 `LIGHTSPEED_PUBLIC_BIND`, and `LIGHTSPEED_ENVIRONMENT_GATEWAY_BIND`. The launcher
 preflights each port and waits for each listener's health endpoint.
-`LIGHTSPEED_PUBLIC_BASE_URL` sets callback/webhook URLs;
+`LIGHTSPEED_PUBLIC_BASE_URL` sets webhook URLs;
 `LIGHTSPEED_ENVIRONMENT_PUBLIC_BASE_URL` sets the environment origin. Each defaults
 from its own bind. Worker `LIGHTSPEED_ENVIRONMENT_GATEWAY_URL` points to the
 environment listener, not private HTTP API.
@@ -355,5 +374,7 @@ an actor. See the [terminal guide](../../docs/documentation/using-lightspeed/cli
 for token generation, replacement and local connection setup.
 
 Configurator starts with the full and platform profiles, targets the Platform
-`/api/v1` endpoint, and receives no runtime infrastructure credentials. Install
-its restricted service-user key from the universe template as an Organization Admin.
+`/api/v1` endpoint, and receives no runtime infrastructure credentials. An MCP
+client connects to it with a Platform API key restricted to the universe and
+operations it needs; see the
+[Configurator guide](../../docs/documentation/integrating-and-extending/configurator-mcp.md).

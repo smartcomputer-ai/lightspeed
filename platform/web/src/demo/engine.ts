@@ -349,6 +349,11 @@ export function newSession(
   };
   const record: SessionRecord = {
     view,
+    listedModel: () => {
+      const model = modelOf(view.config);
+      return model ? universe.models.models?.find((option) =>
+        option.providerId === model.providerId && option.apiKind === model.apiKind && option.model === model.model) : undefined;
+    },
     events: [],
     activeContext: { revision: 0, entries: [] },
     instructions: null,
@@ -516,22 +521,6 @@ export function startRun(
     }
     const entries = inputEntries(store, input.text, input.media ?? [], { type: "runInput", inputIndex: 0, runId: run.id }, input.origin);
     applyEntries(session, entries, joins);
-    const refusal = textOnlyRefusal(session, input.media ?? []);
-    if (refusal) {
-      // The request never leaves: the run fails a moment after it starts.
-      const turnId = `${run.id}-turn-1`;
-      schedule(session, run, [
-        { delayMs: 0, apply: (at) => requestGeneration(session, run, turnId, at) },
-        {
-          delayMs: 600,
-          apply: (at) => {
-            rejectInput(session, run, turnId, entries.map((entry) => entry.id), refusal, at);
-            input.onFinished?.(run);
-          },
-        },
-      ], () => undefined);
-      return;
-    }
     const respond = session.responder ?? universe.responder;
     const context = { store, universe, session, turn: session.turns };
     const turn =
@@ -548,17 +537,31 @@ export function startRun(
   return run;
 }
 
-/// Providers whose models the demo treats as text only.
-const TEXT_ONLY_PROVIDERS: ReadonlySet<string> = new Set(["deepseek"]);
-
-/// Why a text-only model's adapter refuses this input, in the runtime's
-/// words, or null when it can be sent. Text documents reach the model as
-/// text; images and PDFs cannot.
-function textOnlyRefusal(session: SessionRecord, media: readonly MessageAttachment[]): string | null {
-  const model = modelOf(session.view.config);
-  if (!model || !TEXT_ONLY_PROVIDERS.has(model.providerId)) return null;
-  const refused = media.find((attachment) => attachment.kind === "image" || attachment.mime === "application/pdf");
-  return refused ? `${model.model} accepts text only, so the attached ${refused.mime} was not sent` : null;
+/// Why the model a message runs with refuses its media, in the runtime's
+/// words, or null when it can be sent. Only a model whose input types the
+/// model list reports refuses anything: unknown means the provider decides.
+/// Text documents reach every model as text.
+export function unsupportedInputRefusal(
+  universe: UniverseState,
+  model: ModelConfig | null,
+  media: readonly MessageAttachment[],
+): string | null {
+  if (!model) return null;
+  const listed = universe.models.models?.find((option) =>
+    option.providerId === model.providerId && option.apiKind === model.apiKind && option.model === model.model);
+  const inputTypes = listed?.inputTypes;
+  if (!inputTypes) return null;
+  const images = inputTypes.includes("image");
+  const pdfs = inputTypes.includes("pdf");
+  if (images && pdfs) return null;
+  const refused = media.filter((attachment) =>
+    (attachment.kind === "image" && !images) || (attachment.mime === "application/pdf" && !pdfs));
+  if (!refused.length) return null;
+  const limitation = !images && !pdfs ? "accepts text only" : images ? "does not accept PDFs" : "does not accept images";
+  const mimes = [...new Set(refused.map((attachment) => attachment.mime))].join(", ");
+  return refused.length === 1
+    ? `${model.model} ${limitation}, so the attached ${mimes} cannot be sent`
+    : `${model.model} ${limitation}, so the ${refused.length} attachments (${mimes}) cannot be sent`;
 }
 
 function requestGeneration(session: SessionRecord, run: RunView, turnId: string, at: number): void {
@@ -1253,13 +1256,19 @@ export function refreshDemoCompactionView(session: SessionRecord, observedTokens
   } | undefined;
   if (!context && !session.view.activeContext?.compaction) return;
   const policy = context?.compaction;
-  const requestedMode = policy?.mode === "disabled" ? "disabled" : policy?.mode === "providerTriggered" ? "providerTriggered" : "providerStandalone";
-  const inputLimitTokens = context?.inputLimitTokens ?? null;
+  // The session's mode, else the model's catalog default, else standalone.
+  const listed = session.listedModel?.();
+  const modelMode = listed?.defaults?.compaction?.mode;
+  const modeSource = policy?.mode ? "session" : modelMode ? "model" : "engine";
+  const mode = policy?.mode ?? modelMode;
+  const requestedMode = mode === "disabled" ? "disabled" : mode === "providerTriggered" ? "providerTriggered" : "providerStandalone";
+  // Every run knows its model's input limit when the catalog does.
+  const inputLimitTokens = context?.inputLimitTokens ?? listed?.capabilities.maxInputTokens ?? null;
   const compactThresholdTokens = requestedMode === "disabled" ? null : policy?.compactThresholdTokens
     ?? (requestedMode === "providerStandalone" && inputLimitTokens ? Math.floor(inputLimitTokens * 0.8) : null);
   session.view.activeContext = {
     compaction: {
-      requestedMode, effectiveMode: requestedMode,
+      requestedMode, modeSource, effectiveMode: requestedMode,
       effectiveStrategy: requestedMode === "disabled" ? "disabled" : requestedMode === "providerTriggered" ? "providerTriggered"
         : modelOf(session.view.config)?.apiKind === "openai:completions" ? "modelSummary" : "nativePreferred",
       inputLimitTokens, compactThresholdTokens, observedTokens,

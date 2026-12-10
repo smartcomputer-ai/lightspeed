@@ -43,7 +43,7 @@ export const DAY_MS = 86_400_000;
 
 /// Configured request headers as the runtime stores them, for an MCP server
 /// and a model endpoint alike: lowercased names, one value per name, a plain
-/// value or a grant id, and a credential under every name that carries a
+/// value or a credential id, and a credential under every name that carries a
 /// secret. `owner` names the header's owner in a refusal.
 export function parseRequestHeaders(
   input: unknown,
@@ -65,8 +65,8 @@ export function parseRequestHeaders(
         };
       }
       headers[name] = { type: "literal", value: header.value };
-    } else if (header.type === "credential" && typeof header.grantId === "string") {
-      headers[name] = { type: "credential", grantId: header.grantId };
+    } else if (header.type === "credential" && typeof header.credentialId === "string") {
+      headers[name] = { type: "credential", credentialId: header.credentialId };
     } else {
       return { error: `${owner} header "${name}" needs a literal value or a credential` };
     }

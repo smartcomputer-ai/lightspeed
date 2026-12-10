@@ -1,22 +1,23 @@
 use api::{RunStatus, SessionActivity, SessionLifecycleStatus};
-use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
 pub(crate) const GATEWAY_WORLD_ID: &str = "gateway";
-pub(crate) const DEFAULT_CHAT_REASONING_EFFORT: ReasoningEffort = ReasoningEffort::High;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ChatDraftSettings {
     /// Model route: the requested one when `route_requested`, otherwise the
-    /// session's resolved deployment default (empty until a session is read).
+    /// session's resolved universe default (empty until a session is read).
     pub provider: String,
     pub api_kind: String,
     pub model: String,
     /// The route was chosen by a flag or picker and is sent with session
-    /// starts and runs; otherwise the server's deployment default applies.
+    /// starts and runs; otherwise the universe's default applies.
     #[serde(default)]
     pub route_requested: bool,
-    pub reasoning_effort: Option<ReasoningEffort>,
+    /// Effort sent with session starts and runs, in the model's vocabulary
+    /// (`"none"` is a value). `None` sends nothing, so the session's effort,
+    /// then the model's default, applies.
+    pub reasoning_effort: Option<String>,
     pub max_tokens: Option<u32>,
     pub web_search: Option<bool>,
     pub web_fetch: Option<bool>,
@@ -24,14 +25,6 @@ pub(crate) struct ChatDraftSettings {
     /// runs only) instead of the CLI's dev feature set.
     #[serde(default)]
     pub bare: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum ReasoningEffort {
-    Low,
-    Medium,
-    High,
 }
 
 impl Default for ChatDraftSettings {
@@ -52,11 +45,11 @@ impl Default for ChatDraftSettings {
     }
 }
 
-fn default_reasoning_effort_from_env() -> Option<ReasoningEffort> {
-    match std::env::var("LIGHTSPEED_CHAT_REASONING_EFFORT") {
-        Ok(value) => parse_reasoning_effort(&value).unwrap_or(Some(DEFAULT_CHAT_REASONING_EFFORT)),
-        Err(_) => Some(DEFAULT_CHAT_REASONING_EFFORT),
-    }
+/// An unparsable value is ignored, leaving the session or model default.
+fn default_reasoning_effort_from_env() -> Option<String> {
+    std::env::var("LIGHTSPEED_CHAT_REASONING_EFFORT")
+        .ok()
+        .and_then(|value| parse_reasoning_effort(&value).ok().flatten())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,8 +74,9 @@ pub(crate) enum ChatCommand {
     ListModels {
         purpose: ModelPickerPurpose,
     },
+    /// `None` returns to the session or model default.
     SetDraftReasoningEffort {
-        effort: Option<ReasoningEffort>,
+        effort: Option<String>,
     },
     SetDraftMaxTokens {
         max_tokens: Option<u32>,
@@ -134,6 +128,10 @@ pub(crate) enum ChatEvent {
         purpose: ModelPickerPurpose,
         models: Vec<api::ModelView>,
         providers: Vec<api::ModelProviderDiscoveryView>,
+        /// Effort vocabulary per agent API kind, offered for a model whose
+        /// own efforts are unknown.
+        #[serde(default)]
+        api_kinds: Vec<api::ModelApiKindView>,
     },
     SessionSelected(ChatSessionSummary),
     HistoryReset {
@@ -171,7 +169,8 @@ pub(crate) struct ChatConnectionInfo {
     pub world_id: String,
     pub session_id: String,
     pub journal_next_from: Option<u64>,
-    pub settings: ChatSettingsView,
+    /// Boxed to keep `ChatEvent` small.
+    pub settings: Box<ChatSettingsView>,
 }
 
 pub(crate) fn approval_subject_text(subject: &api::InteractionSubjectView) -> String {
@@ -233,6 +232,12 @@ pub(crate) fn interaction_prompt(interaction: &api::InteractionView) -> String {
 pub(crate) enum ModelPickerPurpose {
     Model,
     Provider,
+    /// Effort choices come from the current model's efforts, or its API
+    /// kind's vocabulary, and name the model's default.
+    Effort,
+    /// Token choices stay within the current model's output limit and name
+    /// the model's default.
+    MaxTokens,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -247,7 +252,8 @@ pub(crate) struct ChatSettingsView {
     /// Configured provider identity, fixed for the session lifetime.
     #[serde(default)]
     pub session_provider: Option<Box<str>>,
-    pub reasoning_effort: Option<ReasoningEffort>,
+    /// The draft's effort; `None` leaves the session or model default.
+    pub reasoning_effort: Option<String>,
     pub max_tokens: Option<u32>,
     pub provider_editable: bool,
     pub model_editable: bool,
@@ -280,7 +286,8 @@ pub(crate) struct ChatStatus {
     pub session_id: String,
     pub status: String,
     pub detail: Option<String>,
-    pub settings: ChatSettingsView,
+    /// Boxed to keep `ChatEvent` small.
+    pub settings: Box<ChatSettingsView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -351,7 +358,7 @@ pub(crate) struct ChatRunView {
     pub status: ChatProgressStatus,
     pub provider: String,
     pub model: String,
-    pub reasoning_effort: Option<ReasoningEffort>,
+    pub reasoning_effort: Option<String>,
     pub input_refs: Vec<String>,
     pub output_ref: Option<String>,
     pub started_at_ns: u64,
@@ -446,26 +453,30 @@ pub(crate) enum ChatProgressStatus {
     Unknown,
 }
 
-pub(crate) fn parse_reasoning_effort(value: &str) -> anyhow::Result<Option<ReasoningEffort>> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "" | "default" => Ok(Some(DEFAULT_CHAT_REASONING_EFFORT)),
-        "none" | "off" => Ok(None),
-        "low" => Ok(Some(ReasoningEffort::Low)),
-        "medium" | "med" => Ok(Some(ReasoningEffort::Medium)),
-        "high" => Ok(Some(ReasoningEffort::High)),
+/// Parses an effort token. `""` and `default` give `None` (the session or
+/// model default); `off` is `none` and `med` is `medium`. Any other token is
+/// kept as typed: the server checks it against the model's efforts.
+pub(crate) fn parse_reasoning_effort(value: &str) -> anyhow::Result<Option<String>> {
+    let value = value.trim().to_ascii_lowercase();
+    match value.as_str() {
+        "" | "default" => Ok(None),
+        "off" => Ok(Some("none".to_owned())),
+        "med" => Ok(Some("medium".to_owned())),
+        token
+            if token
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_') =>
+        {
+            Ok(Some(value))
+        }
         other => anyhow::bail!(
-            "invalid reasoning effort '{other}' (expected low, medium, high, or none)"
+            "invalid reasoning effort '{other}' (expected an effort such as low, medium, high or none, or default)"
         ),
     }
 }
 
-pub(crate) fn reasoning_effort_label(value: Option<ReasoningEffort>) -> &'static str {
-    match value {
-        Some(ReasoningEffort::Low) => "low",
-        Some(ReasoningEffort::Medium) => "medium",
-        Some(ReasoningEffort::High) => "high",
-        None => "none",
-    }
+pub(crate) fn reasoning_effort_label(value: Option<&str>) -> &str {
+    value.unwrap_or("default")
 }
 
 pub(crate) fn run_status(status: RunStatus) -> ChatProgressStatus {
@@ -612,12 +623,41 @@ mod tests {
     }
 
     #[test]
-    fn parse_reasoning_effort_maps_default_to_high_and_none_to_off() {
+    fn parse_reasoning_effort_leaves_default_to_the_model_and_keeps_none() {
+        assert_eq!(parse_reasoning_effort("default").expect("default"), None);
+        assert_eq!(parse_reasoning_effort("  ").expect("blank"), None);
         assert_eq!(
-            parse_reasoning_effort("default").expect("default effort"),
-            Some(ReasoningEffort::High)
+            parse_reasoning_effort("none").expect("none").as_deref(),
+            Some("none")
         );
-        assert_eq!(parse_reasoning_effort("none").expect("none effort"), None);
+        assert_eq!(
+            parse_reasoning_effort("off").expect("off").as_deref(),
+            Some("none")
+        );
+        assert_eq!(
+            parse_reasoning_effort(" MED ").expect("med").as_deref(),
+            Some("medium")
+        );
+        assert_eq!(
+            parse_reasoning_effort("xhigh").expect("xhigh").as_deref(),
+            Some("xhigh")
+        );
+        assert!(parse_reasoning_effort("very high").is_err());
+    }
+
+    #[test]
+    fn draft_settings_with_old_effort_values_still_decode() {
+        let settings: ChatDraftSettings = serde_json::from_value(serde_json::json!({
+            "provider": "openai",
+            "api_kind": "openai:responses",
+            "model": "gpt-6.2-sol",
+            "reasoning_effort": "high",
+            "max_tokens": null,
+            "web_search": null,
+            "web_fetch": null,
+        }))
+        .expect("settings");
+        assert_eq!(settings.reasoning_effort.as_deref(), Some("high"));
     }
 
     #[test]

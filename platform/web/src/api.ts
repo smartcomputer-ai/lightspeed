@@ -25,6 +25,7 @@ import type {
   SessionEventView,
   SessionEventsReadResponse,
   ToolCallDisplayView,
+  VaultView,
 } from "@lightspeed-ai/sdk";
 import type { RequestHeader } from "@/lib/request-headers";
 import { failureText, notJsonText, readResponseBody } from "@/lib/response-body";
@@ -105,6 +106,10 @@ export interface Universe {
   runtimeConfiguration?: Omit<import("@lightspeed-ai/sdk").DeploymentUniverseConfigurationPutParams, "universe">;
   icon?: UniverseIconName;
   iconColor?: UniverseIconColor;
+  /// The profile new sessions start from unless a member picks their own
+  /// (see lib/sessions/default-profile.ts). The UI ignores it once the
+  /// profile is deleted.
+  defaultProfileId?: string | null;
   id: string;
   lightspeedUniverseId: string;
   name: string;
@@ -199,63 +204,49 @@ export type ProfileSource =
   | { kind: "named"; profileId: string }
   | { kind: "inline"; profile: InlineProfile };
 
-/// Provider-discovered model route from `models/list`.
-export interface ModelOption {
-  providerId: string;
-  apiKind: string;
-  model: string;
-  displayName: string;
-  createdAtMs?: number | null;
-  capabilities: {
-    maxInputTokens?: number | null;
-    maxOutputTokens?: number | null;
-    parallelToolUse?: boolean | null;
-    reasoningEfforts?: string[] | null;
-  };
-  source: "provider";
-  fetchedAtMs: number;
-}
+/// Provider-discovered model routes from `models/list`, with the catalog's
+/// facts (input types, limits, prices, defaults) merged in by the runtime.
+export type {
+  ModelView as ModelOption,
+  ModelProviderDiscoveryView as ModelProviderDiscovery,
+  ModelListResponse,
+  ModelApiKindView,
+  ModelInputType,
+  ModelPricing,
+  ModelSettingDefaultsView,
+} from "@lightspeed-ai/sdk";
 
-export interface ModelProviderDiscovery {
-  providerId: string;
-  apiKinds: string[];
-  fetchedAtMs?: number | null;
-  error?: string | null;
-  /// Stable credential signal from the engine (no string matching on `error`).
-  credential: "configured" | "missing" | "invalid" | "notRequired";
-  credentialSource: "universe" | "deployment" | "none";
-}
-
-export interface ModelListResponse {
-  models?: ModelOption[];
-  providers?: ModelProviderDiscovery[];
-}
-
-export interface CredentialGrantOption {
-  grantId: string;
+export interface CredentialOption {
+  credentialId: string;
   providerId: string;
   providerKind: string;
   displayName?: string | null;
   subjectHint?: string | null;
   status: "active" | "needsReauth" | "revoked" | "failed";
   exposure: "brokered" | "retrievable";
-  /// False for a token credential declared without its value: it can be
-  /// referenced, but nothing can use it until a value is set. The runtime
+  /// False for a token credential declared without its secret: it can be
+  /// referenced, but nothing can use it until a secret is set. The runtime
   /// always sends it; it is optional here so a picker's fixtures may omit it.
-  hasAccessToken?: boolean;
+  hasSecret?: boolean;
+  /// Id of the vault holding the credential. The runtime always sends it; it is
+  /// optional here so a picker's fixtures may omit it.
+  vault?: string;
+  /// Name of the shared vault holding the credential, filled in by the web for
+  /// labels; absent for the universe's own credentials.
+  vaultName?: string;
 }
 
-export interface SecretGrant extends CredentialGrantOption {
-  /// Who created the grant; attribution only.
+export interface SecretCredential extends CredentialOption {
+  /// Who created the credential; attribution only.
   createdBy: Attribution;
   scopes?: string[];
   audience?: string | null;
-  hasAccessToken: boolean;
+  hasSecret: boolean;
   hasRefreshToken: boolean;
   expiresAtMs?: number | null;
   lastLeasedAtMs?: number | null;
   leaseCount: number;
-  /// Non-secret provider metadata (GitHub App grants: installation id,
+  /// Non-secret provider metadata (GitHub App credentials: installation id,
   /// account login, permissions, repository selection).
   metadata?: Record<string, unknown>;
   createdAtMs: number;
@@ -266,7 +257,7 @@ export interface SecretProvider {
   /// Friendly ModelSelection.providerId, such as `openai`.
   providerId: string;
   /// Namespaced credential-provider row id, such as `model:openai`.
-  credentialId: string;
+  providerRowId: string;
   /// False only for legacy/malformed rows that the model runtime will ignore.
   usableForModels: boolean;
   providerKind:
@@ -282,14 +273,19 @@ export interface SecretProvider {
     | { type: "modelApiKey"; endpoint?: ModelEndpointConfig | null }
     | {
         type: "modelOAuth";
-        grantId: string;
+        credentialId: string;
         audience?: string | null;
         endpoint?: ModelEndpointConfig | null;
       }
     | { type: "modelEndpoint"; endpoint: ModelEndpointConfig }
     | { type: "githubApp"; appId: string; apiBaseUrl: string };
-  hasCredential: boolean;
+  hasSecret: boolean;
   status: "active" | "needsConfiguration" | "disabled";
+  /// Id of the vault holding the provider. The runtime always sends it.
+  vault?: string;
+  /// Whether environment credential bindings may use this provider's
+  /// credential. The runtime always sends it.
+  bindable?: boolean;
   createdAtMs: number;
   updatedAtMs: number;
 }
@@ -297,46 +293,58 @@ export interface SecretProvider {
 export interface ModelEndpointConfig {
   baseUrl: string;
   /// Extra request headers keyed by lowercased name. A plain value is returned
-  /// to every reader; a credential header shows only its grant id.
+  /// to every reader; a credential header shows only its credential id.
   headers?: Record<string, RequestHeader>;
   apiKinds: Array<"openai:responses" | "openai:completions" | "openai:audio-transcriptions">;
 }
 
 export interface SecretsInventory {
   providers: SecretProvider[];
-  grants: SecretGrant[];
+  credentials: SecretCredential[];
+  /// What the shared vaults the universe uses hold, in lookup order, each
+  /// entry naming its vault. Read-only here: a Platform Admin manages them.
+  shared?: { providers: SecretProvider[]; credentials: SecretCredential[] };
 }
 
+/// One vault a universe uses: its own first, then shared vaults in lookup
+/// order.
+export interface UniverseVault {
+  vaultId: string;
+  own: boolean;
+  position: number;
+  /// A shared vault's handle; null for the universe's own vault.
+  handle: string | null;
+  displayName: string | null;
+}
+
+/// A shared vault, as Platform Admins manage it.
+export type Vault = VaultView;
+
 /// Universe-owned GitHub App (BYO provider). The private key is stored by the
-/// engine and never returned; `hasCredential` is the only trace of it.
+/// engine and never returned; `hasSecret` is the only trace of it.
 export interface GitHubApp {
   providerId: string;
   providerKind: SecretProvider["providerKind"];
   displayName?: string | null;
   config: { type: "githubApp"; appId: string; apiBaseUrl: string };
-  hasCredential: boolean;
+  hasSecret: boolean;
   status: "active" | "needsConfiguration" | "disabled";
+  /// Id of the vault holding the app. The runtime always sends it.
+  vault?: string;
+  bindable?: boolean;
   createdAtMs: number;
   updatedAtMs: number;
 }
 
-/// One installation of a GitHub App, live from GitHub.
-export interface GitHubInstallation {
-  installationId: number;
-  accountLogin?: string | null;
-  repositorySelection?: string | null;
-  permissions?: Record<string, unknown>;
-}
-
 export interface GitHubIntegration {
   apps: GitHubApp[];
-  /// Installation grants (`gitHubApp` kind); `metadata.installation_id` links
-  /// each grant to its installation.
-  grants: SecretGrant[];
+  /// Installation credentials (`gitHubApp` kind); `metadata.installation_id` links
+  /// each credential to its installation.
+  credentials: SecretCredential[];
 }
 
 /// Engine MCP server record (mcp/servers/list view). The optional credential
-/// is a non-secret universe-owned grant reference; token material is never returned.
+/// is a non-secret universe-owned credential reference; token material is never returned.
 export interface McpServer {
   serverId: string;
   displayName?: string | null;
@@ -350,9 +358,11 @@ export interface McpServer {
   deferLoading?: boolean | null;
   allowPrivateNetwork: boolean;
   authPolicy: { type: string } & Record<string, unknown>;
-  credential?: { type: "authGrant"; grantId: string } | null;
+  /// `vault` names the vault holding the credential; the runtime fills it on reads
+  /// and resolves it through the universe's vaults when a write omits it.
+  credential?: { type: "credential"; credentialId: string; vault?: string | null } | null;
   /// Extra request headers keyed by lowercased name. A credential header shows
-  /// only its grant id; the token is never returned.
+  /// only its credential id; the token is never returned.
   headers?: Record<string, RequestHeader> | null;
   status: "active" | "needsAuthConfig" | "unverified" | "disabled";
   revision: number;
@@ -378,8 +388,8 @@ export type McpToolDiscovery =
       status: "failure";
       code:
         | "credentialAbsent"
-        | "grantNeedsReauth"
-        | "grantAudienceMismatch"
+        | "credentialNeedsReauth"
+        | "credentialAudienceMismatch"
         | "unauthorized"
         | "forbidden"
         | "additionalConsentRequired"
@@ -395,18 +405,19 @@ export type McpToolDiscovery =
     };
 
 export interface McpOAuthFlowStart {
-  flowId: string;
+  signInId: string;
   authorizeUrl: string;
   expiresAtMs: number;
   serverRevision: number;
 }
 
+/// A Platform sign-in to an MCP server. The Platform's callback stores the
+/// credential and binds it to the server before the status turns `completed`;
+/// `expired` is a sign-in still pending past `expiresAtMs`.
 export interface McpOAuthFlow {
-  flowId: string;
-  clientId: string;
-  providerId: string;
+  signInId: string;
   status: "pending" | "completed" | "failed" | "expired";
-  grantId?: string | null;
+  credentialId?: string | null;
   error?: string | null;
   expiresAtMs: number;
   createdAtMs: number;

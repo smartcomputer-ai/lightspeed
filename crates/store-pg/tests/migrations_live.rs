@@ -142,40 +142,96 @@ async fn exercise_migrator(pool: &sqlx::PgPool) -> Result<(), String> {
          JOIN pg_class AS target ON target.oid = constraint_row.confrelid
          WHERE source.relnamespace = current_schema()::regnamespace
            AND constraint_row.conname IN (
-               'credentials_provider_headers_grant_fk',
+               'credentials_provider_headers_credential_fk',
+               'credentials_universe_vaults_vault_fk',
+               'environment_credentials_credential_fk',
+               'environment_credentials_provider_fk',
+               'environment_credentials_vault_fk',
                'environments_registration_key_fk',
-               'mcp_server_headers_grant_fk',
-               'mcp_servers_auth_grant_fk'
+               'mcp_server_headers_credential_fk',
+               'mcp_server_headers_credential_vault_fk',
+               'mcp_servers_credential_fk',
+               'mcp_servers_credential_vault_fk'
            )
          ORDER BY constraint_row.conname",
     )
     .fetch_all(pool)
     .await
     .map_err(|error| error.to_string())?;
-    if foreign_keys
-        != vec![
-            // Deferrable but checked immediately, so only a universe delete
-            // (which defers its constraints) can remove grants and headers,
-            // or keys and environments, in either cascade order.
-            (
-                "credentials_provider_headers_grant_fk".to_owned(),
-                true,
-                false,
-                true,
-            ),
-            (
-                "environments_registration_key_fk".to_owned(),
-                true,
-                false,
-                true,
-            ),
-            ("mcp_server_headers_grant_fk".to_owned(), true, false, true),
-            ("mcp_servers_auth_grant_fk".to_owned(), false, false, true),
-        ]
-    {
+    // Deferrable but checked immediately, so only a universe delete (which
+    // defers its constraints) can remove credentials, vault lists and the
+    // references to them, or keys and environments, in either cascade order.
+    let expected_foreign_keys: Vec<(String, bool, bool, bool)> = [
+        "credentials_provider_headers_credential_fk",
+        "credentials_universe_vaults_vault_fk",
+        "environment_credentials_credential_fk",
+        "environment_credentials_provider_fk",
+        "environment_credentials_vault_fk",
+        "environments_registration_key_fk",
+        "mcp_server_headers_credential_fk",
+        "mcp_server_headers_credential_vault_fk",
+        "mcp_servers_credential_fk",
+        "mcp_servers_credential_vault_fk",
+    ]
+    .into_iter()
+    .map(|name| (name.to_owned(), true, false, true))
+    .collect();
+    if foreign_keys != expected_foreign_keys {
         return Err(format!(
             "missing or incorrect local foreign keys: {foreign_keys:?}"
         ));
+    }
+
+    // The credential tables reference their vault, not a universe.
+    let owner_references: Vec<(String, String)> = sqlx::query_as(
+        "SELECT source.relname::text, target.relname::text
+         FROM pg_constraint AS constraint_row
+         JOIN pg_class AS source ON source.oid = constraint_row.conrelid
+         JOIN pg_class AS target ON target.oid = constraint_row.confrelid
+         WHERE source.relnamespace = current_schema()::regnamespace
+           AND source.relname IN (
+               'credentials_secrets', 'credentials', 'credentials_clients',
+               'credentials_providers'
+           )
+           AND target.relname IN ('universes', 'credentials_vaults')
+         ORDER BY source.relname",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|error| error.to_string())?;
+    if owner_references
+        != [
+            "credentials",
+            "credentials_clients",
+            "credentials_providers",
+            "credentials_secrets",
+        ]
+        .map(|table| (table.to_owned(), "credentials_vaults".to_owned()))
+    {
+        return Err(format!(
+            "credential tables must reference only their vault: {owner_references:?}"
+        ));
+    }
+
+    // Removing a universe removes its own vault and its vault list in one
+    // cascade, even with constraints checked immediately.
+    pool.execute(
+        "INSERT INTO universes (universe_id, handle)
+         VALUES ('00000000-0000-4000-8000-000000000002', 'vault-cascade');
+         INSERT INTO credentials_vaults (vault_id, universe_id, created_at_ms, updated_at_ms)
+         SELECT universe_id, universe_id, 1, 1 FROM universes WHERE handle = 'vault-cascade';
+         INSERT INTO credentials_universe_vaults (universe_id, vault_id, position)
+         SELECT universe_id, universe_id, 0 FROM universes WHERE handle = 'vault-cascade';
+         DELETE FROM universes WHERE handle = 'vault-cascade';",
+    )
+    .await
+    .map_err(|error| format!("delete universe with its own vault: {error}"))?;
+    let vaults_left: i64 = sqlx::query_scalar("SELECT count(*) FROM credentials_vaults")
+        .fetch_one(pool)
+        .await
+        .map_err(|error| error.to_string())?;
+    if vaults_left != 0 {
+        return Err(format!("{vaults_left} vaults outlived their universe"));
     }
 
     // The environment baseline's named constraints and indexes.
@@ -335,6 +391,745 @@ async fn exercise_migrator(pool: &sqlx::PgPool) -> Result<(), String> {
         PgStoreError::MigrationChecksumChanged { version: 1, .. }
     ) {
         return Err(format!("unexpected checksum error: {tampered}"));
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires ./dev.sh infra or compatible Postgres env"]
+async fn existing_credentials_move_into_their_universes_own_vaults() {
+    let database_url = std::env::var("LIGHTSPEED_TEST_POSTGRES_URL")
+        .expect("LIGHTSPEED_TEST_POSTGRES_URL must be set; run ./dev.sh infra and source scripts/dev/env.sh");
+    let admin = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&database_url)
+        .await
+        .expect("connect to live Postgres");
+    let schema = format!("lightspeed_vault_backfill_test_{}", Uuid::new_v4().simple());
+    admin
+        .execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            r#"CREATE SCHEMA "{schema}""#
+        ))))
+        .await
+        .expect("create isolated migration schema");
+    let options = PgConnectOptions::from_str(&database_url)
+        .expect("parse Postgres URL")
+        .options([("search_path", schema.as_str())]);
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(options)
+        .await
+        .expect("connect to isolated migration schema");
+
+    let result = exercise_vault_backfill(&pool).await;
+    pool.close().await;
+    admin
+        .execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            r#"DROP SCHEMA "{schema}" CASCADE"#
+        ))))
+        .await
+        .expect("drop isolated migration schema");
+    result.unwrap_or_else(|message| panic!("vault backfill failed: {message}"));
+}
+
+/// The last schema revision before credential vaults.
+const REVISION_BEFORE_VAULTS: i64 = 10;
+
+async fn exercise_vault_backfill(pool: &sqlx::PgPool) -> Result<(), String> {
+    use aes_gcm::aead::{Aead as _, KeyInit as _, Payload};
+    use credentials::{SecretId, SecretStore as _};
+    use environments::{EnvironmentCredentialStore as _, ListEnvironmentCredentials};
+    use mcp::{McpRegistryStore as _, McpServerId};
+    use sha2::Digest as _;
+
+    // A database at the revision before vaults, as the migrator left it.
+    pool.execute(
+        "CREATE TABLE schema_migrations (
+             version bigint PRIMARY KEY,
+             name text NOT NULL,
+             checksum text NOT NULL,
+             applied_at timestamptz NOT NULL DEFAULT now()
+         )",
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    for migration in store_pg::MIGRATIONS
+        .iter()
+        .filter(|migration| migration.version <= REVISION_BEFORE_VAULTS)
+    {
+        pool.execute(migration.sql)
+            .await
+            .map_err(|error| format!("apply migration {}: {error}", migration.version))?;
+        sqlx::query("INSERT INTO schema_migrations (version, name, checksum) VALUES ($1, $2, $3)")
+            .bind(migration.version)
+            .bind(migration.name)
+            .bind(hex::encode(sha2::Sha256::digest(migration.sql.as_bytes())))
+            .execute(pool)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+
+    let universe_id = Uuid::new_v4();
+    let deleting_id = Uuid::new_v4();
+    let key = [7u8; 32];
+    let nonce = [3u8; 12];
+    let aad = format!("{universe_id}/authsec_token/static_token");
+    let ciphertext = aes_gcm::Aes256Gcm::new_from_slice(&key)
+        .expect("32-byte key")
+        .encrypt(
+            &nonce.into(),
+            Payload {
+                msg: b"tracker-token",
+                aad: aad.as_bytes(),
+            },
+        )
+        .expect("seal secret");
+    let created_by = serde_json::to_value(api::Attribution::Local).expect("attribution");
+
+    sqlx::query(
+        "INSERT INTO universes (universe_id, handle, created_at_ms) VALUES ($1, 'backfill', 5)",
+    )
+    .bind(universe_id)
+    .execute(pool)
+    .await
+    .map_err(|error| format!("seed universe: {error}"))?;
+    // A universe being deleted still owns credentials until it is gone.
+    sqlx::query(
+        "INSERT INTO universes (universe_id, handle, deleting_at_ms, deletion_json) VALUES ($1, 'backfill-deleting', 9, '{}')",
+    )
+    .bind(deleting_id)
+    .execute(pool)
+    .await
+    .map_err(|error| format!("seed deleting universe: {error}"))?;
+    for owner in [universe_id, deleting_id] {
+        sqlx::query(
+            "INSERT INTO credentials_secrets (universe_id, secret_id, secret_kind, key_id, nonce, ciphertext, created_at_ms, updated_at_ms)
+             VALUES ($1, 'authsec_token', 'static_token', 'local-v1', $2, $3, 1, 1)",
+        )
+        .bind(owner)
+        .bind(nonce.as_slice())
+        .bind(&ciphertext)
+        .execute(pool)
+        .await
+        .map_err(|error| format!("seed secret: {error}"))?;
+    }
+    pool.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO credentials_grants (universe_id, grant_id, provider_id, provider_kind, created_by, audience, access_token_secret_id, exposure, created_at_ms, updated_at_ms)
+         VALUES ('{universe_id}', 'authgrant_token', 'static', 'static_token', '{created_by}', 'https://tracker.example.com', 'authsec_token', 'retrievable', 1, 1);
+         INSERT INTO credentials_providers (universe_id, provider_id, provider_kind, config_json, credential_secret_id, created_at_ms, updated_at_ms)
+         VALUES ('{universe_id}', 'model:openai', 'model_api_key', '{{\"type\":\"model_api_key\"}}', 'authsec_token', 1, 1);
+         INSERT INTO mcp_servers (universe_id, server_id, server_url, default_server_label, auth_policy, auth_grant_id, revision, created_at_ms, updated_at_ms)
+         VALUES ('{universe_id}', 'tracker', 'https://tracker.example.com/mcp', 'tracker', 'required_bearer', 'authgrant_token', 1, 1, 1);
+         INSERT INTO mcp_server_headers (universe_id, server_id, name, grant_id)
+         VALUES ('{universe_id}', 'tracker', 'x-api-key', 'authgrant_token');
+         INSERT INTO mcp_server_headers (universe_id, server_id, name, literal_value)
+         VALUES ('{universe_id}', 'tracker', 'x-title', 'Lightspeed');
+         INSERT INTO environments (universe_id, environment_id, source_kind, state, state_changed_at_ms, request_id, daemon_endpoint, created_at_ms, updated_at_ms)
+         VALUES ('{universe_id}', 'e1', 'external', 'open', 1, 'request-1', 'ws://127.0.0.1:1', 1, 1);
+         INSERT INTO environment_credentials (universe_id, environment_id, env_name, source_kind, grant_id, created_at_ms, updated_at_ms)
+         VALUES ('{universe_id}', 'e1', 'TOKEN', 'auth_grant', 'authgrant_token', 1, 1);
+         INSERT INTO environment_credentials (universe_id, environment_id, env_name, source_kind, auth_provider_id, created_at_ms, updated_at_ms)
+         VALUES ('{universe_id}', 'e1', 'OPENAI_API_KEY', 'auth_provider_credential', 'model:openai', 1, 1);"
+    ))))
+    .await
+    .map_err(|error| format!("seed credential references: {error}"))?;
+
+    PgStore::migrate(pool)
+        .await
+        .map_err(|error| format!("migrate to the vault revision: {error}"))?;
+    let status = store_pg::verify_schema(pool)
+        .await
+        .map_err(|error| error.to_string())?;
+    if status.current_revision != REQUIRED_SCHEMA_REVISION {
+        return Err(format!("unexpected migrated status: {status:?}"));
+    }
+
+    // Every universe, the deleting one included, owns a vault with its id,
+    // first in its list.
+    let vaults: Vec<(Uuid, Option<Uuid>, Option<String>, i64)> = sqlx::query_as(
+        "SELECT vault_id, universe_id, handle, created_at_ms FROM credentials_vaults ORDER BY created_at_ms",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|error| error.to_string())?;
+    let mut expected_vaults = vec![(universe_id, Some(universe_id), None, 5)];
+    let deleting_created: i64 =
+        sqlx::query_scalar("SELECT created_at_ms FROM universes WHERE universe_id = $1")
+            .bind(deleting_id)
+            .fetch_one(pool)
+            .await
+            .map_err(|error| error.to_string())?;
+    expected_vaults.push((deleting_id, Some(deleting_id), None, deleting_created));
+    expected_vaults.sort_by_key(|vault| vault.3);
+    if vaults != expected_vaults {
+        return Err(format!("unexpected own vaults: {vaults:?}"));
+    }
+    for owner in [universe_id, deleting_id] {
+        let list = store_pg::read_universe_vaults(pool, owner)
+            .await
+            .map_err(|error| error.to_string())?;
+        if list.len() != 1 || list[0].vault_id != owner || list[0].position != 0 || !list[0].own {
+            return Err(format!("unexpected vault list of {owner}: {list:?}"));
+        }
+    }
+
+    // The references name the universe's own vault.
+    let (server_vault, header_vaults, binding_vaults): (Option<Uuid>, Vec<Option<Uuid>>, Vec<Uuid>) = (
+        sqlx::query_scalar("SELECT credential_vault_id FROM mcp_servers WHERE universe_id = $1")
+            .bind(universe_id)
+            .fetch_one(pool)
+            .await
+            .map_err(|error| error.to_string())?,
+        sqlx::query_scalar(
+            "SELECT credential_vault_id FROM mcp_server_headers WHERE universe_id = $1 ORDER BY name",
+        )
+        .bind(universe_id)
+        .fetch_all(pool)
+        .await
+        .map_err(|error| error.to_string())?,
+        sqlx::query_scalar(
+            "SELECT source_vault_id FROM environment_credentials WHERE universe_id = $1 ORDER BY env_name",
+        )
+        .bind(universe_id)
+        .fetch_all(pool)
+        .await
+        .map_err(|error| error.to_string())?,
+    );
+    if server_vault != Some(universe_id)
+        || header_vaults != [Some(universe_id), None]
+        || binding_vaults != [universe_id, universe_id]
+    {
+        return Err(format!(
+            "unexpected reference vaults: {server_vault:?} {header_vaults:?} {binding_vaults:?}"
+        ));
+    }
+
+    // A value sealed before vaults existed still opens, and the stores read
+    // the references with their vault.
+    let store = PgStore::new(
+        pool.clone(),
+        store_pg::PgStoreConfig::new(universe_id)
+            .with_secrets_master_key(store_pg::SecretsMasterKey::from_bytes(key)),
+    );
+    let (_, value) = store
+        .read_secret(&SecretId::new("authsec_token"))
+        .await
+        .map_err(|error| format!("open a value sealed before vaults: {error}"))?;
+    if value.expose() != "tracker-token" {
+        return Err("the sealed value changed".to_owned());
+    }
+    let provider = credentials::CredentialProviderStore::read_credential_provider(
+        &store,
+        &credentials::CredentialProviderId::new("model:openai"),
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    if !provider.bindable {
+        return Err("an existing provider must stay bindable".to_owned());
+    }
+    let server = store
+        .read_server(&McpServerId::new("tracker"))
+        .await
+        .map_err(|error| error.to_string())?;
+    if server.credential_vault_id != Some(universe_id)
+        || server.headers["x-api-key"].vault_id() != Some(universe_id)
+    {
+        return Err(format!("unexpected MCP server vaults: {server:?}"));
+    }
+    let bindings = store
+        .list_credentials(ListEnvironmentCredentials {
+            environment_id: environments::EnvironmentId::new("e1"),
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    if bindings.len() != 2
+        || bindings
+            .iter()
+            .any(|binding| binding.source.vault_id() != universe_id)
+    {
+        return Err(format!("unexpected bindings: {bindings:?}"));
+    }
+    if store_pg::find_credential_vault(pool, universe_id, "authgrant_token")
+        .await
+        .map_err(|error| error.to_string())?
+        != Some(universe_id)
+    {
+        return Err("the credential must be found in the universe's own vault".to_owned());
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires ./dev.sh infra or compatible Postgres env"]
+async fn stored_credential_references_take_the_credential_names() {
+    let database_url = std::env::var("LIGHTSPEED_TEST_POSTGRES_URL")
+        .expect("LIGHTSPEED_TEST_POSTGRES_URL must be set; run ./dev.sh infra and source scripts/dev/env.sh");
+    let admin = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&database_url)
+        .await
+        .expect("connect to live Postgres");
+    let schema = format!(
+        "lightspeed_credential_names_test_{}",
+        Uuid::new_v4().simple()
+    );
+    admin
+        .execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            r#"CREATE SCHEMA "{schema}""#
+        ))))
+        .await
+        .expect("create isolated migration schema");
+    let options = PgConnectOptions::from_str(&database_url)
+        .expect("parse Postgres URL")
+        .options([("search_path", schema.as_str())]);
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(options)
+        .await
+        .expect("connect to isolated migration schema");
+
+    let result = exercise_credential_names(&pool).await;
+    pool.close().await;
+    admin
+        .execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            r#"DROP SCHEMA "{schema}" CASCADE"#
+        ))))
+        .await
+        .expect("drop isolated migration schema");
+    result.unwrap_or_else(|message| panic!("credential renaming failed: {message}"));
+}
+
+/// The last schema revision that called a stored credential a grant.
+const REVISION_BEFORE_CREDENTIAL_NAMES: i64 = 11;
+
+async fn exercise_credential_names(pool: &sqlx::PgPool) -> Result<(), String> {
+    use bots::BotTriggerStore as _;
+    use credentials::{
+        CredentialExposure, CredentialId, CredentialProviderConfig, CredentialProviderId,
+        CredentialProviderStore as _, CredentialStore as _, RequestHeaderValue,
+    };
+    use environments::{
+        EnvironmentCredentialSource, EnvironmentCredentialStore, ListEnvironmentCredentials,
+    };
+    use mcp::{McpRegistryStore as _, McpServerId};
+    use sha2::Digest as _;
+
+    // A database at the last revision before the rename, as the migrator
+    // left it.
+    pool.execute(
+        "CREATE TABLE schema_migrations (
+             version bigint PRIMARY KEY,
+             name text NOT NULL,
+             checksum text NOT NULL,
+             applied_at timestamptz NOT NULL DEFAULT now()
+         )",
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    for migration in store_pg::MIGRATIONS
+        .iter()
+        .filter(|migration| migration.version <= REVISION_BEFORE_CREDENTIAL_NAMES)
+    {
+        pool.execute(migration.sql)
+            .await
+            .map_err(|error| format!("apply migration {}: {error}", migration.version))?;
+        sqlx::query("INSERT INTO schema_migrations (version, name, checksum) VALUES ($1, $2, $3)")
+            .bind(migration.version)
+            .bind(migration.name)
+            .bind(hex::encode(sha2::Sha256::digest(migration.sql.as_bytes())))
+            .execute(pool)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+
+    // A credential, and every kind of record that names one, written with
+    // the names of that revision.
+    let universe_id = Uuid::new_v4();
+    let created_by = serde_json::to_value(api::Attribution::Local).expect("attribution");
+    pool.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        r#"INSERT INTO universes (universe_id, handle, created_at_ms) VALUES ('{universe_id}', 'renamed', 1);
+         INSERT INTO credentials_vaults (vault_id, universe_id, created_at_ms, updated_at_ms)
+         VALUES ('{universe_id}', '{universe_id}', 1, 1);
+         INSERT INTO credentials_universe_vaults (universe_id, vault_id, position)
+         VALUES ('{universe_id}', '{universe_id}', 0);
+         INSERT INTO credentials_grants (vault_id, grant_id, provider_id, provider_kind, created_by, audience, exposure, created_at_ms, updated_at_ms)
+         VALUES ('{universe_id}', 'authgrant_token', 'static', 'static_token', '{created_by}', 'https://tracker.example.com', 'retrievable', 1, 1),
+                ('{universe_id}', 'authgrant_oauth', 'model:example', 'model_oauth', '{created_by}', NULL, 'brokered', 1, 1);
+         INSERT INTO credentials_flows (vault_id, flow_id, client_id, provider_id, provider_kind, created_by, state_hash, pkce_verifier_secret_id, redirect_uri, grant_exposure, grant_id, expires_at_ms, completed_at_ms, created_at_ms, updated_at_ms)
+         VALUES ('{universe_id}', 'authflow_done', 'client', 'tracker', 'mcp_oauth', '{created_by}', 'state', 'authsec_verifier', 'https://app.example.com/callback', 'retrievable', 'authgrant_token', 9, 2, 1, 2);
+         INSERT INTO credentials_providers (vault_id, provider_id, provider_kind, config_json, created_at_ms, updated_at_ms)
+         VALUES ('{universe_id}', 'model:openai', 'model_api_key', '{{"type":"model_api_key"}}', 1, 1),
+                ('{universe_id}', 'model:example', 'model_oauth', '{{"type":"model_oauth","grant_id":"authgrant_oauth","audience":"https://api.example.com"}}', 1, 1);
+         INSERT INTO mcp_servers (universe_id, server_id, server_url, default_server_label, auth_policy, auth_grant_id, auth_grant_vault_id, revision, created_at_ms, updated_at_ms)
+         VALUES ('{universe_id}', 'tracker', 'https://tracker.example.com/mcp', 'tracker', 'required_bearer', 'authgrant_token', '{universe_id}', 1, 1, 1);
+         INSERT INTO mcp_server_headers (universe_id, server_id, name, grant_id, grant_vault_id)
+         VALUES ('{universe_id}', 'tracker', 'x-api-key', 'authgrant_token', '{universe_id}');
+         INSERT INTO mcp_server_headers (universe_id, server_id, name, literal_value)
+         VALUES ('{universe_id}', 'tracker', 'x-title', 'Lightspeed');
+         INSERT INTO environments (universe_id, environment_id, source_kind, state, state_changed_at_ms, request_id, daemon_endpoint, created_at_ms, updated_at_ms)
+         VALUES ('{universe_id}', 'e1', 'external', 'open', 1, 'request-1', 'ws://127.0.0.1:1', 1, 1);
+         INSERT INTO environment_credentials (universe_id, environment_id, env_name, source_kind, grant_id, source_vault_id, created_at_ms, updated_at_ms)
+         VALUES ('{universe_id}', 'e1', 'TOKEN', 'auth_grant', 'authgrant_token', '{universe_id}', 1, 1);
+         INSERT INTO environment_credentials (universe_id, environment_id, env_name, source_kind, auth_provider_id, source_vault_id, created_at_ms, updated_at_ms)
+         VALUES ('{universe_id}', 'e1', 'OPENAI_API_KEY', 'auth_provider_credential', 'model:openai', '{universe_id}', 1, 1);
+         INSERT INTO bots (universe_id, bot_id, revision, document_json, created_at_ms, updated_at_ms)
+         VALUES ('{universe_id}', 'triage', 1, '{{"profileId":"triage"}}', 1, 1);
+         INSERT INTO bot_triggers (universe_id, bot_id, trigger_id, kind, revision, document_json, created_at_ms, updated_at_ms)
+         VALUES ('{universe_id}', 'triage', 'hook', 'webhook', 1, '{{"kind":"webhook","enabled":true,"verification":{{"scheme":"hmac-sha256","header":"x-signature","prefix":"sha256=","grantId":"authgrant_token"}}}}', 1, 1),
+                ('{universe_id}', 'triage', 'feed', 'poll', 1, '{{"kind":"poll","enabled":true,"intervalMs":60000,"cursor":{{"kind":"idSet","id":"id"}},"source":{{"kind":"http","url":"https://feed.example.com/items","headers":{{"grantId":"a plain header"}},"auth":{{"grantId":"authgrant_token","header":"x-token"}}}}}}', 1, 1);"#
+    ))))
+    .await
+    .map_err(|error| format!("seed credential references: {error}"))?;
+
+    PgStore::migrate(pool)
+        .await
+        .map_err(|error| format!("migrate to the credential names: {error}"))?;
+    let status = store_pg::verify_schema(pool)
+        .await
+        .map_err(|error| error.to_string())?;
+    if status.current_revision != REQUIRED_SCHEMA_REVISION {
+        return Err(format!("unexpected migrated status: {status:?}"));
+    }
+
+    // No relation, column, constraint or index is named after a grant.
+    let leftovers: Vec<String> = sqlx::query_scalar(
+        "SELECT relname::text FROM pg_class
+         WHERE relnamespace = current_schema()::regnamespace AND relname LIKE '%grant%'
+         UNION ALL
+         SELECT table_name || '.' || column_name FROM information_schema.columns
+         WHERE table_schema = current_schema() AND column_name LIKE '%grant%'
+         UNION ALL
+         SELECT conname::text FROM pg_constraint
+         WHERE connamespace = current_schema()::regnamespace AND conname LIKE '%grant%'",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|error| error.to_string())?;
+    if !leftovers.is_empty() {
+        return Err(format!("names still mention a grant: {leftovers:?}"));
+    }
+
+    // The values moved with their columns.
+    let bindings: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT env_name, source_kind, credential_id, provider_id
+         FROM environment_credentials ORDER BY env_name",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|error| error.to_string())?;
+    let expected_bindings = vec![
+        (
+            "OPENAI_API_KEY".to_owned(),
+            "provider_key".to_owned(),
+            None,
+            Some("model:openai".to_owned()),
+        ),
+        (
+            "TOKEN".to_owned(),
+            "credential".to_owned(),
+            Some("authgrant_token".to_owned()),
+            None,
+        ),
+    ];
+    if bindings != expected_bindings {
+        return Err(format!("unexpected binding rows: {bindings:?}"));
+    }
+    let config: serde_json::Value = sqlx::query_scalar(
+        "SELECT config_json FROM credentials_providers WHERE provider_id = 'model:example'",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(|error| error.to_string())?;
+    if config
+        != serde_json::json!({
+            "type": "model_oauth",
+            "credential_id": "authgrant_oauth",
+            "audience": "https://api.example.com",
+        })
+    {
+        return Err(format!("unexpected model OAuth configuration: {config}"));
+    }
+    let triggers: Vec<serde_json::Value> =
+        sqlx::query_scalar("SELECT document_json FROM bot_triggers ORDER BY trigger_id")
+            .fetch_all(pool)
+            .await
+            .map_err(|error| error.to_string())?;
+    let (feed, hook) = (&triggers[0], &triggers[1]);
+    if feed["source"]["auth"]
+        != serde_json::json!({ "credentialId": "authgrant_token", "header": "x-token" })
+        || hook["verification"]
+            != serde_json::json!({
+                "scheme": "hmac-sha256",
+                "header": "x-signature",
+                "prefix": "sha256=",
+                "credentialId": "authgrant_token",
+            })
+    {
+        return Err(format!("unexpected trigger documents: {triggers:?}"));
+    }
+    // Only the credential reference is renamed: a header the operator named
+    // that way is configuration and stays.
+    if feed["source"]["headers"] != serde_json::json!({ "grantId": "a plain header" }) {
+        return Err(format!("a plain header changed: {feed}"));
+    }
+
+    // The old source kinds no longer pass the check.
+    let refused = pool
+        .execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO environment_credentials (universe_id, environment_id, env_name, source_kind, credential_id, source_vault_id, created_at_ms, updated_at_ms)
+             VALUES ('{universe_id}', 'e1', 'OLD', 'auth_grant', 'authgrant_token', '{universe_id}', 1, 1)"
+        ))))
+        .await
+        .expect_err("the old source kind must be refused");
+    if !matches!(
+        refused
+            .as_database_error()
+            .and_then(|error| error.constraint()),
+        Some(
+            "environment_credentials_source_kind_known"
+                | "environment_credentials_source_exactly_one"
+        )
+    ) {
+        return Err(format!("unexpected refusal of the old kind: {refused}"));
+    }
+
+    // The stores read every reference under its new name.
+    let store = PgStore::new(pool.clone(), store_pg::PgStoreConfig::new(universe_id));
+    let credential = store
+        .read_credential(&CredentialId::new("authgrant_token"))
+        .await
+        .map_err(|error| format!("read the credential: {error}"))?;
+    if credential.exposure != CredentialExposure::Retrievable
+        || credential.audience.as_deref() != Some("https://tracker.example.com")
+    {
+        return Err(format!("unexpected credential: {credential:?}"));
+    }
+    let provider = store
+        .read_credential_provider(&CredentialProviderId::new("model:example"))
+        .await
+        .map_err(|error| format!("read the model OAuth provider: {error}"))?;
+    if !matches!(
+        &provider.config,
+        CredentialProviderConfig::ModelOAuth(config)
+            if config.credential_id.as_str() == "authgrant_oauth"
+    ) {
+        return Err(format!("unexpected provider: {provider:?}"));
+    }
+    let server = store
+        .read_server(&McpServerId::new("tracker"))
+        .await
+        .map_err(|error| format!("read the MCP server: {error}"))?;
+    if server.credential_id.as_ref().map(CredentialId::as_str) != Some("authgrant_token")
+        || server.credential_vault_id != Some(universe_id)
+        || !matches!(
+            &server.headers["x-api-key"],
+            RequestHeaderValue::Credential { credential_id, vault_id: Some(vault) }
+                if credential_id.as_str() == "authgrant_token" && *vault == universe_id
+        )
+    {
+        return Err(format!("unexpected MCP server: {server:?}"));
+    }
+    let sources: Vec<EnvironmentCredentialSource> = EnvironmentCredentialStore::list_credentials(
+        &store,
+        ListEnvironmentCredentials {
+            environment_id: environments::EnvironmentId::new("e1"),
+        },
+    )
+    .await
+    .map_err(|error| format!("list the bindings: {error}"))?
+    .into_iter()
+    .map(|binding| binding.source)
+    .collect();
+    if sources
+        != [
+            EnvironmentCredentialSource::ProviderKey {
+                provider_id: CredentialProviderId::new("model:openai"),
+                vault_id: universe_id,
+            },
+            EnvironmentCredentialSource::Credential {
+                credential_id: CredentialId::new("authgrant_token"),
+                vault_id: universe_id,
+            },
+        ]
+    {
+        return Err(format!("unexpected binding sources: {sources:?}"));
+    }
+    let bot = bots::BotId::new("triage");
+    let hook = store
+        .read_bot_trigger(&bot, &bots::BotTriggerId::new("hook"))
+        .await
+        .map_err(|error| format!("read the webhook trigger: {error}"))?;
+    if !matches!(
+        &hook.document.spec,
+        api::BotTriggerSpec::Webhook {
+            verification: api::WebhookVerification::HmacSha256 { credential_id, .. },
+            ..
+        } if credential_id == "authgrant_token"
+    ) {
+        return Err(format!("unexpected webhook trigger: {hook:?}"));
+    }
+    let feed = store
+        .read_bot_trigger(&bot, &bots::BotTriggerId::new("feed"))
+        .await
+        .map_err(|error| format!("read the poll trigger: {error}"))?;
+    if !matches!(
+        &feed.document.spec,
+        api::BotTriggerSpec::Poll {
+            source: api::PollSource::Http { auth: Some(auth), .. },
+            ..
+        } if auth.credential_id == "authgrant_token"
+    ) {
+        return Err(format!("unexpected poll trigger: {feed:?}"));
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires ./dev.sh infra or compatible Postgres env"]
+async fn removing_sign_in_flows_keeps_oauth_credentials_refreshable() {
+    let database_url = std::env::var("LIGHTSPEED_TEST_POSTGRES_URL")
+        .expect("LIGHTSPEED_TEST_POSTGRES_URL must be set; run ./dev.sh infra and source scripts/dev/env.sh");
+    let admin = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&database_url)
+        .await
+        .expect("connect to live Postgres");
+    let schema = format!("lightspeed_flow_removal_test_{}", Uuid::new_v4().simple());
+    admin
+        .execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            r#"CREATE SCHEMA "{schema}""#
+        ))))
+        .await
+        .expect("create isolated migration schema");
+    let options = PgConnectOptions::from_str(&database_url)
+        .expect("parse Postgres URL")
+        .options([("search_path", schema.as_str())]);
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(options)
+        .await
+        .expect("connect to isolated migration schema");
+
+    let result = exercise_flow_removal(&pool).await;
+    pool.close().await;
+    admin
+        .execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            r#"DROP SCHEMA "{schema}" CASCADE"#
+        ))))
+        .await
+        .expect("drop isolated migration schema");
+    result.unwrap_or_else(|message| panic!("sign-in flow removal failed: {message}"));
+}
+
+/// The last schema revision with runtime-held sign-in flows.
+const REVISION_BEFORE_FLOW_REMOVAL: i64 = 12;
+
+async fn exercise_flow_removal(pool: &sqlx::PgPool) -> Result<(), String> {
+    use credentials::{
+        CredentialId, CredentialProviderKind, CredentialStore as _, OAuthClientId,
+        OAuthClientStore as _, SecretId,
+    };
+    use sha2::Digest as _;
+
+    pool.execute(
+        "CREATE TABLE schema_migrations (
+             version bigint PRIMARY KEY,
+             name text NOT NULL,
+             checksum text NOT NULL,
+             applied_at timestamptz NOT NULL DEFAULT now()
+         )",
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    for migration in store_pg::MIGRATIONS
+        .iter()
+        .filter(|migration| migration.version <= REVISION_BEFORE_FLOW_REMOVAL)
+    {
+        pool.execute(migration.sql)
+            .await
+            .map_err(|error| format!("apply migration {}: {error}", migration.version))?;
+        sqlx::query("INSERT INTO schema_migrations (version, name, checksum) VALUES ($1, $2, $3)")
+            .bind(migration.version)
+            .bind(migration.name)
+            .bind(hex::encode(sha2::Sha256::digest(migration.sql.as_bytes())))
+            .execute(pool)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+
+    // An OAuth credential with its renewal settings, and an unfinished
+    // sign-in whose verifier only the flow row refers to.
+    let universe_id = Uuid::new_v4();
+    let created_by = serde_json::to_value(api::Attribution::Local).expect("attribution");
+    pool.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        r#"INSERT INTO universes (universe_id, handle, created_at_ms) VALUES ('{universe_id}', 'flows', 1);
+         INSERT INTO credentials_vaults (vault_id, universe_id, created_at_ms, updated_at_ms)
+         VALUES ('{universe_id}', '{universe_id}', 1, 1);
+         INSERT INTO credentials_universe_vaults (universe_id, vault_id, position)
+         VALUES ('{universe_id}', '{universe_id}', 0);
+         INSERT INTO credentials_secrets (vault_id, secret_id, secret_kind, key_id, nonce, ciphertext, created_at_ms, updated_at_ms)
+         VALUES ('{universe_id}', 'authsec_verifier', 'auth.oauth.pkce_verifier', 'local-v1', '\x000000000000000000000000', '\x01', 1, 1),
+                ('{universe_id}', 'authsec_client', 'auth.oauth.client_secret', 'local-v1', '\x000000000000000000000000', '\x01', 1, 1),
+                ('{universe_id}', 'authsec_access', 'auth.oauth.access_token', 'local-v1', '\x000000000000000000000000', '\x01', 1, 1),
+                ('{universe_id}', 'authsec_refresh', 'auth.oauth.refresh_token', 'local-v1', '\x000000000000000000000000', '\x01', 1, 1);
+         INSERT INTO credentials_clients (vault_id, client_id, provider_id, provider_kind, authorization_endpoint, token_endpoint, remote_client_id, client_secret_secret_id, audience, created_at_ms, updated_at_ms)
+         VALUES ('{universe_id}', 'mcp:tracker', 'mcp:tracker', 'mcp_oauth', 'https://login.example.com/authorize', 'https://login.example.com/token', 'registered-client', 'authsec_client', 'https://tracker.example.com/mcp', 1, 1);
+         INSERT INTO credentials (vault_id, credential_id, provider_id, provider_kind, created_by, audience, access_token_secret_id, refresh_token_secret_id, oauth_client_id, expires_at_ms, exposure, created_at_ms, updated_at_ms)
+         VALUES ('{universe_id}', 'cred_tracker', 'mcp:tracker', 'mcp_oauth', '{created_by}', 'https://tracker.example.com/mcp', 'authsec_access', 'authsec_refresh', 'mcp:tracker', 100, 'brokered', 1, 1);
+         INSERT INTO credentials_flows (vault_id, flow_id, client_id, provider_id, provider_kind, created_by, state_hash, pkce_verifier_secret_id, redirect_uri, expires_at_ms, created_at_ms, updated_at_ms)
+         VALUES ('{universe_id}', 'authflow_pending', 'mcp:tracker', 'mcp:tracker', 'mcp_oauth', '{created_by}', 'state', 'authsec_verifier', 'https://app.example.com/callback', 9, 1, 1);"#
+    ))))
+    .await
+    .map_err(|error| format!("seed the sign-in state: {error}"))?;
+
+    PgStore::migrate(pool)
+        .await
+        .map_err(|error| format!("migrate past the flow table: {error}"))?;
+    let status = store_pg::verify_schema(pool)
+        .await
+        .map_err(|error| error.to_string())?;
+    if status.current_revision != REQUIRED_SCHEMA_REVISION {
+        return Err(format!("unexpected migrated status: {status:?}"));
+    }
+
+    let flows: Option<String> = sqlx::query_scalar("SELECT to_regclass('credentials_flows')::text")
+        .fetch_one(pool)
+        .await
+        .map_err(|error| error.to_string())?;
+    if flows.is_some() {
+        return Err("the flow table must be gone".to_owned());
+    }
+    let secrets: Vec<String> =
+        sqlx::query_scalar("SELECT secret_id FROM credentials_secrets ORDER BY secret_id")
+            .fetch_all(pool)
+            .await
+            .map_err(|error| error.to_string())?;
+    if secrets != ["authsec_access", "authsec_client", "authsec_refresh"] {
+        return Err(format!(
+            "only the verifier may leave with the flows: {secrets:?}"
+        ));
+    }
+
+    // The credential still reaches its renewal settings.
+    let store = PgStore::new(pool.clone(), store_pg::PgStoreConfig::new(universe_id));
+    let credential = store
+        .read_credential(&CredentialId::new("cred_tracker"))
+        .await
+        .map_err(|error| format!("read the credential: {error}"))?;
+    if credential.provider_kind != CredentialProviderKind::McpOAuth
+        || credential.oauth_client != Some(OAuthClientId::new("mcp:tracker"))
+        || credential.refresh_token_secret != Some(SecretId::new("authsec_refresh"))
+    {
+        return Err(format!("unexpected credential: {credential:?}"));
+    }
+    let client = store
+        .read_oauth_client(&OAuthClientId::new("mcp:tracker"))
+        .await
+        .map_err(|error| format!("read the renewal settings: {error}"))?;
+    if client.token_endpoint != "https://login.example.com/token"
+        || client.client_secret != Some(SecretId::new("authsec_client"))
+    {
+        return Err(format!("unexpected renewal settings: {client:?}"));
     }
     Ok(())
 }

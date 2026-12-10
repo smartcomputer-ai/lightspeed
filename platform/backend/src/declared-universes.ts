@@ -3,12 +3,14 @@ import { schema } from "@lightspeed-ai/platform-db";
 import { LightspeedApiError } from "@lightspeed-ai/sdk";
 import type { AppContext } from "./context.js";
 import { deploymentClient } from "./runtime-client.js";
+import { deleteTemplatesLeftByDeletedUniverses } from "./templates.js";
 
 /** Sync runtime metadata only for explicitly organization-linked resources. Runtime
  * documents cannot create Platform organizations, memberships or Owner grants. */
 export async function syncDeclaredUniverses(ctx: AppContext): Promise<{ adopted: number; updated: number }> {
   if (!ctx.env.lightspeedApiUrl || !ctx.env.lightspeedApiToken) return { adopted: 0, updated: 0 };
-  return ctx.db.transaction(async tx => {
+  let deleted = 0;
+  const synced = await ctx.db.transaction(async tx => {
     const locked = await tx.execute(sql`SELECT pg_try_advisory_xact_lock(731845920114) AS locked`);
     if (!locked.rows[0]?.locked) return { adopted: 0, updated: 0 };
     const client = deploymentClient(ctx.env);
@@ -23,7 +25,7 @@ export async function syncDeclaredUniverses(ctx: AppContext): Promise<{ adopted:
       try { await client.call("deployment/universes/read", { universe: row.lightspeedUniverseId }, { signal: AbortSignal.timeout(10000) }); }
       catch (error) {
         if (!(error instanceof LightspeedApiError)) throw error;
-        if (error.kind === "gone") await tx.delete(schema.universes).where(eq(schema.universes.id, row.id));
+        if (error.kind === "gone") { await tx.delete(schema.universes).where(eq(schema.universes.id, row.id)); deleted += 1; }
         else if (error.kind !== "notFound") throw error;
       }
     }
@@ -37,6 +39,9 @@ export async function syncDeclaredUniverses(ctx: AppContext): Promise<{ adopted:
     }
     return { adopted: 0, updated: updates.length };
   });
+  // A deleted row took its template links with it.
+  if (deleted) await deleteTemplatesLeftByDeletedUniverses(ctx);
+  return synced;
 }
 
 export function startDeclaredUniverseSync(ctx: AppContext): () => void {

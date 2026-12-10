@@ -2,10 +2,12 @@ FROM debian:12-slim@sha256:362e64223cc0da95422b3b13c045186fc0a81250e765d31c025fb
 
 ARG LIGHTSPEED_RELEASE_VERSION=0.0.0
 ARG LIGHTSPEED_GIT_SHA=unknown
+# The repository that built the image; release builds come from the public one.
+ARG LIGHTSPEED_SOURCE_URL=https://github.com/smartcomputer-ai/lightspeed
 LABEL org.opencontainers.image.title="Lightspeed runtime" \
       org.opencontainers.image.version=$LIGHTSPEED_RELEASE_VERSION \
       org.opencontainers.image.revision=$LIGHTSPEED_GIT_SHA \
-      org.opencontainers.image.source="https://github.com/smartcomputer-ai/lightspeed"
+      org.opencontainers.image.source=$LIGHTSPEED_SOURCE_URL
 
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends ca-certificates ffmpeg \

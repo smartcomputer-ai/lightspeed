@@ -112,3 +112,28 @@ function commandAlive(record) {
     return error.code !== "ESRCH";
   }
 }
+
+// A supervised process that exits once the stack is running is restarted
+// with growing delays, but only so often: a process that keeps exiting has a
+// real fault, and the stack stops with its output rather than looping.
+export const RESTART_POLICY = Object.freeze({
+  delaysMs: Object.freeze([1_000, 2_000, 5_000, 10_000, 30_000]),
+  windowMs: 10 * 60_000,
+});
+
+// `history` holds the times of earlier restarts and is pruned to the window.
+// Returns the delay before the next restart, or null to give up.
+export function nextRestart(history, now = Date.now(), policy = RESTART_POLICY) {
+  while (history.length && now - history[0] > policy.windowMs) history.shift();
+  if (history.length >= policy.delaysMs.length) return null;
+  const delayMs = policy.delaysMs[history.length];
+  history.push(now);
+  return delayMs;
+}
+
+export function exitDescription(record) {
+  const { exitCode, signalCode } = record.child;
+  if (signalCode) return `terminated by ${signalCode}`;
+  if (exitCode === null || exitCode === undefined) return "could not be launched";
+  return `exited with code ${exitCode}`;
+}

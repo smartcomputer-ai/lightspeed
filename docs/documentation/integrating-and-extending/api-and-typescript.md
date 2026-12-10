@@ -188,6 +188,19 @@ operation's declared encoding for any query filters or cursors. Successful
 JSON responses contain the declared record. API failures use an HTTP error
 status and a problem document with a stable `kind`.
 
+Credentials and model providers belong to a vault and use
+`/api/v1/vaults/{vault}/…`. A universe's own vault is named by the
+universe's UUID; a universe handle does not name a vault. Through Platform, a
+caller reaches only the own vault of a universe they belong to, with their
+role in it. `GET /api/v1/universes/{universe}/vaults` lists the vaults the
+universe uses, including any shared vaults attached to it.
+
+```bash
+curl --fail-with-body \
+  -H "Authorization: Bearer $LIGHTSPEED_API_TOKEN" \
+  "$LIGHTSPEED_API_URL/api/v1/vaults/$LIGHTSPEED_UNIVERSE_ID/credentials"
+```
+
 Consult the [API reference](../../../crates/api/contract/api-reference.md)
 for runtime routes, request fields, and results. The
 [OpenAPI document](../../../crates/api/contract/openapi.json) describes the

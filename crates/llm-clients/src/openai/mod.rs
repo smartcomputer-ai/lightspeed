@@ -3,6 +3,7 @@
 pub mod audio;
 pub mod completions;
 mod config;
+pub mod model_facts;
 pub mod responses;
 
 /// Whether an error code an OpenAI-compatible API reports after a response

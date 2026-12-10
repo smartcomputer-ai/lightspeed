@@ -257,7 +257,7 @@ fn request_run(index: u64) -> CoreAgentCommand {
             )],
         },
         run_config: RunConfig::default(),
-        input_limit_tokens: None,
+        model_facts: Default::default(),
     })
 }
 

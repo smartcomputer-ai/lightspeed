@@ -240,9 +240,25 @@ Permanently deletes a closed retention-tree leaf, or its closed delegated-child 
 
 **Share a session with the universe**
 
-Moves an unshared root session to universe visibility, one way; its delegated children follow it. Refused on a bot's session, a delegated child, and a session already shared. Core applies it for any caller of the method; who may share is the caller's gate's decision.
+Moves an unshared root session to universe visibility; its delegated children follow it. session/unshare moves it back. Refused on a bot's session, a delegated child, and a session already shared. Core applies it for any caller of the method; who may share is the caller's gate's decision.
 
 - HTTP: `POST /api/v1/universes/{universe}/sessions/{sessionId}/share`
+- Success: `200`
+- Transfer: `json`
+- Query: none
+- Path input fields: `sessionId` → `sessionId`
+- Request body: empty JSON object or no body
+- Access: `{"action":"shareSession","kind":"universe"}`
+- Group: `session`
+- Role: `contributor`
+
+### `session/unshare`
+
+**Make a shared session unshared**
+
+Moves a shared root session back to restricted visibility; its delegated children follow it. Open event streams are not cut off. Refused on a bot's session, a delegated child, and a session that is not shared. Core applies it for any caller of the method; who may unshare is the caller's gate's decision.
+
+- HTTP: `POST /api/v1/universes/{universe}/sessions/{sessionId}/unshare`
 - Success: `200`
 - Transfer: `json`
 - Query: none
@@ -337,7 +353,7 @@ Replaces active tool results and user messages in place by entry id, with per-en
 
 **Compact session context**
 
-Performs one standalone compaction in any automatic mode, including Disabled, and waits for its outcome. Active work queues it until a safe turn boundary. A failed compaction leaves the context unchanged and fails the call with its reason. A wait that runs out fails with operationPending while it can still complete; session events report the outcome.
+Requests one standalone compaction in any automatic mode, including Disabled. Returns once it is accepted, running or queued until a safe turn boundary, not when it finishes. A refusal, such as one already pending, fails the call. Session events report the outcome; a failed one leaves the context unchanged. A wait that runs out fails with operationPending.
 
 - HTTP: `POST /api/v1/universes/{universe}/sessions/{sessionId}/context/compact`
 - Success: `200`
@@ -513,7 +529,7 @@ Clears active environment selection without changing or closing the universe env
 
 **Bind a credential into an environment**
 
-Maps an environment variable name to a retrievable credential grant or to a model API key provider's stored key. Commands in the environment receive the plain value, so a brokered grant and any other provider credential are refused. Requires configuring resources in the universe. The response exposes only the source handle, never secret material.
+Maps an environment variable name to a retrievable credential or to a bindable model API key provider's stored key, from one of the universe's vaults. Commands in the environment receive the plain value, so a brokered credential and any other provider credential are refused. The response names the source and its vault, never secret material.
 
 - HTTP: `PUT /api/v1/universes/{universe}/environments/{environmentId}/credentials/{envName}`
 - Success: `200`
@@ -545,7 +561,7 @@ Returns variable names and credential source handles for a universe environment;
 
 **Unbind an environment credential**
 
-Removes one variable-to-credential mapping without deleting the underlying grant or provider credential.
+Removes one variable-to-credential mapping without deleting the credential or provider it names.
 
 - HTTP: `DELETE /api/v1/universes/{universe}/environments/{environmentId}/credentials/{envName}`
 - Success: `200`
@@ -1000,7 +1016,7 @@ Cancel unfinished transcription. Repeated cancellation is safe; completed result
 
 **Read universe model defaults**
 
-Returns the revision and independent agentRun and speechToText selections. Revision zero means no update has been made. Does not contact model providers.
+Returns the revision and the universe's agentRun and speechToText selections; an unset slot is null. Revision zero means no update has been made. Does not contact model providers.
 
 - HTTP: `GET /api/v1/universes/{universe}/model-defaults`
 - Success: `200`
@@ -1015,7 +1031,7 @@ Returns the revision and independent agentRun and speechToText selections. Revis
 
 **Set a universe model default**
 
-Sets or explicitly clears one purpose slot. With expectedRevision the write is refused if the defaults changed since. Existing sessions and admitted work keep their model. Validates the purpose and protocol without contacting provider discovery.
+Sets or explicitly clears one purpose slot; once cleared, a session naming no model is refused with modelDefaultUnset. With expectedRevision the write is refused if the defaults changed since. Existing sessions and admitted work keep their model. A model the deployment does not allow is refused with modelNotAllowed. Does not contact provider discovery.
 
 - HTTP: `PUT /api/v1/universes/{universe}/model-defaults/{slot}`
 - Success: `200`
@@ -1031,7 +1047,7 @@ Sets or explicitly clears one purpose slot. With expectedRevision the write is r
 
 **Discover available models**
 
-Queries supported providers directly, with a brief process-local burst cache, and returns best-effort selectable routes. One provider failure does not discard successful results from others.
+Queries each provider directly, with a brief process-local cache, and merges the model facts of built-in data, the provider and the deployment's catalog files. Denied and disallowed models, and on agent APIs models without tool support, are never listed. Each provider names the vault it resolved from; one provider failure does not discard the others.
 
 - HTTP: `GET /api/v1/universes/{universe}/models`
 - Success: `200`
@@ -1295,7 +1311,7 @@ Deletes the mutable workspace record; immutable snapshots and blobs remain conte
 
 **Create or replace an MCP server record**
 
-Stores the complete catalog document with its optional credential grant. A new server is attributed to the caller. Use expectedRevision when replacing; token material is never accepted or returned, but serverUrl is stored and shown as written, so keep secrets out of it.
+Stores the complete catalog document with its optional credential from one of the universe's vaults. A new server is attributed to the caller. Use expectedRevision when replacing; token material is never accepted or returned, but serverUrl is stored and shown as written, so keep secrets out of it.
 
 - HTTP: `PUT /api/v1/universes/{universe}/mcp/servers/{serverId}`
 - Success: `200`
@@ -1303,21 +1319,6 @@ Stores the complete catalog document with its optional credential grant. A new s
 - Query: none
 - Path input fields: `serverId` → `server.serverId`
 - Request body: JSON object: `expectedRevision`, `server`
-- Access: `{"action":"configureResource","kind":"universe"}`
-- Group: `mcp`
-- Role: `operator`
-
-### `mcp/servers/auth/discover`
-
-**Discover MCP server authentication**
-
-Looks for standards-based OAuth protected-resource metadata without creating a server, OAuth client, flow, or grant. An absent OAuth result is inconclusive and callers must allow manual auth selection.
-
-- HTTP: `POST /api/v1/universes/{universe}/mcp/auth/discover`
-- Success: `200`
-- Transfer: `json`
-- Query: none
-- Request body: JSON object: `serverUrl`
 - Access: `{"action":"configureResource","kind":"universe"}`
 - Group: `mcp`
 - Role: `operator`
@@ -1342,7 +1343,7 @@ Connects directly to the configured MCP server with its current universe credent
 
 **Read an MCP server record**
 
-Returns one catalog document with defaults, auth policy, non-secret grant binding, status, and revision; no credential value is exposed.
+Returns one catalog document with defaults, auth policy, non-secret credential binding, status, and revision; no credential value is exposed.
 
 - HTTP: `GET /api/v1/universes/{universe}/mcp/servers/{serverId}`
 - Success: `200`
@@ -1385,286 +1386,20 @@ Deletes the catalog document. Existing session configs that reference it are not
 - Group: `mcp`
 - Role: `operator`
 
-### `credentials/grants/import`
+### `vaults/list`
 
-**Import a token credential**
+**List the universe's vaults**
 
-Accepts a plaintext token, encrypts it immediately, and returns only grant metadata/token-presence flags. Brokered is the default; exposure is immutable, and only a retrievable credential can be leased to a service or bound into an environment.
+Returns the vaults the universe uses in lookup order, its own first and then its shared vaults, each with the non-secret metadata of its credentials and providers. A model provider is looked up in this order and the first record with its id is used whole. Values are never returned. Each vault's contents are managed through the vault methods.
 
-- HTTP: `POST /api/v1/universes/{universe}/credentials/grants/actions/import`
-- Success: `200`
-- Transfer: `json`
-- Query: none
-- Request body: JSON object: `audience`, `displayName`, `expiresAtMs`, `exposure`, `grantId`, `metadata`, `providerId`, `scopes`, `subjectHint`, `token`
-- Access: `{"action":"configureResource","kind":"universe"}`
-- Group: `credentials`
-- Role: `operator`
-
-### `credentials/grants/read`
-
-**Read credential grant metadata**
-
-Returns creator attribution, provider binding, scopes, audience, expiry, status, and token-presence flags; access and refresh token values are never returned.
-
-- HTTP: `GET /api/v1/universes/{universe}/credentials/grants/{grantId}`
-- Success: `200`
-- Transfer: `json`
-- Query: none
-- Path input fields: `grantId` → `grantId`
-- Request body: none
-- Access: `{"action":"read","kind":"universe"}`
-- Group: `credentials`
-- Role: `viewer`
-
-### `credentials/grants/list`
-
-**List credential grants**
-
-Lists non-secret grant metadata for the universe, optionally filtered by status.
-
-- HTTP: `GET /api/v1/universes/{universe}/credentials/grants`
-- Success: `200`
-- Transfer: `json`
-- Query: `status`
-- Request body: none
-- Access: `{"action":"read","kind":"universe"}`
-- Group: `credentials`
-- Role: `viewer`
-
-### `credentials/grants/put`
-
-**Declare a token credential**
-
-Makes the token credential of this id exist with these settings. A supplied token is encrypted and replaces a different stored one; without one the value is kept, or a missing credential is created without one and fails every use until it is set. Repeating it changes nothing. Conflict: another kind of grant, a revoked one, or changed exposure.
-
-- HTTP: `PUT /api/v1/universes/{universe}/credentials/grants/{grantId}`
-- Success: `200`
-- Transfer: `json`
-- Query: none
-- Path input fields: `grantId` → `grantId`
-- Request body: JSON object: `audience`, `displayName`, `dryRun`, `expiresAtMs`, `exposure`, `metadata`, `providerId`, `scopes`, `subjectHint`, `token`
-- Access: `{"action":"configureResource","kind":"universe"}`
-- Group: `credentials`
-- Role: `operator`
-
-### `credentials/grants/revoke`
-
-**Revoke a credential grant**
-
-Marks the grant unusable by token consumers while retaining non-secret audit metadata.
-
-- HTTP: `POST /api/v1/universes/{universe}/credentials/grants/{grantId}/revoke`
-- Success: `200`
-- Transfer: `json`
-- Query: none
-- Path input fields: `grantId` → `grantId`
-- Request body: empty JSON object or no body
-- Access: `{"action":"configureResource","kind":"universe"}`
-- Group: `credentials`
-- Role: `operator`
-
-### `credentials/clients/create`
-
-**Register an OAuth client**
-
-Stores provider endpoints and client identity; an optional plaintext client secret is encrypted and represented thereafter only by hasClientSecret.
-
-- HTTP: `POST /api/v1/universes/{universe}/credentials/clients`
-- Success: `200`
-- Transfer: `json`
-- Query: none
-- Request body: JSON object: `audience`, `authorizationEndpoint`, `authorizationResponseIssParameterSupported`, `authorizationServerIssuer`, `authorizationServerScopesSupported`, `clientId`, `clientSecret`, `displayName`, `providerId`, `providerKind`, `remoteClientId`, `scopesDefault`, `tokenEndpoint`, `tokenEndpointAuthMethod`
-- Access: `{"action":"configureResource","kind":"universe"}`
-- Group: `credentials`
-- Role: `operator`
-
-### `credentials/clients/read`
-
-**Read OAuth client metadata**
-
-Returns endpoints, public client identity, defaults, and secret-presence state; the client secret is never returned.
-
-- HTTP: `GET /api/v1/universes/{universe}/credentials/clients/{clientId}`
-- Success: `200`
-- Transfer: `json`
-- Query: none
-- Path input fields: `clientId` → `clientId`
-- Request body: none
-- Access: `{"action":"read","kind":"universe"}`
-- Group: `credentials`
-- Role: `viewer`
-
-### `credentials/clients/list`
-
-**List OAuth clients**
-
-Lists non-secret OAuth client registrations in the universe.
-
-- HTTP: `GET /api/v1/universes/{universe}/credentials/clients`
+- HTTP: `GET /api/v1/universes/{universe}/vaults`
 - Success: `200`
 - Transfer: `json`
 - Query: none
 - Request body: none
 - Access: `{"action":"read","kind":"universe"}`
-- Group: `credentials`
+- Group: `vaults`
 - Role: `viewer`
-
-### `credentials/clients/delete`
-
-**Delete an OAuth client**
-
-Deletes the client registration and its stored client secret; grants already created from it remain separate records.
-
-- HTTP: `DELETE /api/v1/universes/{universe}/credentials/clients/{clientId}`
-- Success: `200`
-- Transfer: `json`
-- Query: none
-- Path input fields: `clientId` → `clientId`
-- Request body: none
-- Access: `{"action":"configureResource","kind":"universe"}`
-- Group: `credentials`
-- Role: `operator`
-
-### `credentials/flows/start`
-
-**Start an OAuth authorization flow**
-
-Creates a short-lived PKCE flow carrying the immutable grant exposure choice and returns a browser authorization URL containing one-time state. Treat the URL as sensitive and poll credentials/flows/read for completion.
-
-- HTTP: `POST /api/v1/universes/{universe}/credentials/flows`
-- Success: `200`
-- Transfer: `json`
-- Query: none
-- Request body: JSON object: `audience`, `clientId`, `exposure`, `scopes`
-- Access: `{"action":"configureResource","kind":"universe"}`
-- Group: `credentials`
-- Role: `operator`
-
-### `credentials/flows/read`
-
-**Read OAuth flow status**
-
-Polls a flow's pending/completed/failed/expired state and returns the resulting grant id when authorization succeeds; no token value is exposed.
-
-- HTTP: `GET /api/v1/universes/{universe}/credentials/flows/{flowId}`
-- Success: `200`
-- Transfer: `json`
-- Query: none
-- Path input fields: `flowId` → `flowId`
-- Request body: none
-- Access: `{"action":"configureResource","kind":"universe"}`
-- Group: `credentials`
-- Role: `operator`
-
-### `credentials/providers/create`
-
-**Register a credential provider**
-
-Creates a model or GitHub credential source. Plaintext API keys/private keys are encrypted on receipt and later represented only by configuration plus hasCredential.
-
-- HTTP: `POST /api/v1/universes/{universe}/credentials/providers`
-- Success: `200`
-- Transfer: `json`
-- Query: none
-- Request body: JSON object: `config`, `credential`, `displayName`, `providerId`
-- Access: `{"action":"configureResource","kind":"universe"}`
-- Group: `credentials`
-- Role: `operator`
-
-### `credentials/providers/put`
-
-**Declare a credential provider**
-
-Makes the provider of this id exist with this configuration and, if given, this credential; one left out is kept, removed only by clearCredential. A missing provider is created, a model API key provider possibly without its key; one that differs is rewritten in place after the new settings validate, atomically. Repeating it changes nothing.
-
-- HTTP: `PUT /api/v1/universes/{universe}/credentials/providers/{providerId}`
-- Success: `200`
-- Transfer: `json`
-- Query: none
-- Path input fields: `providerId` → `providerId`
-- Request body: JSON object: `clearCredential`, `config`, `credential`, `displayName`, `dryRun`
-- Access: `{"action":"configureResource","kind":"universe"}`
-- Group: `credentials`
-- Role: `operator`
-
-### `credentials/providers/read`
-
-**Read credential provider metadata**
-
-Returns provider kind, non-secret configuration, credential-presence state, and status; stored credentials are never returned.
-
-- HTTP: `GET /api/v1/universes/{universe}/credentials/providers/{providerId}`
-- Success: `200`
-- Transfer: `json`
-- Query: none
-- Path input fields: `providerId` → `providerId`
-- Request body: none
-- Access: `{"action":"read","kind":"universe"}`
-- Group: `credentials`
-- Role: `viewer`
-
-### `credentials/providers/list`
-
-**List credential providers**
-
-Lists non-secret model/GitHub provider registrations for the universe.
-
-- HTTP: `GET /api/v1/universes/{universe}/credentials/providers`
-- Success: `200`
-- Transfer: `json`
-- Query: none
-- Request body: none
-- Access: `{"action":"read","kind":"universe"}`
-- Group: `credentials`
-- Role: `viewer`
-
-### `credentials/providers/delete`
-
-**Delete a credential provider**
-
-Deletes the provider registration and its directly stored credential; separately stored grants remain independent records.
-
-- HTTP: `DELETE /api/v1/universes/{universe}/credentials/providers/{providerId}`
-- Success: `200`
-- Transfer: `json`
-- Query: none
-- Path input fields: `providerId` → `providerId`
-- Request body: none
-- Access: `{"action":"configureResource","kind":"universe"}`
-- Group: `credentials`
-- Role: `operator`
-
-### `credentials/github/installations/list`
-
-**List GitHub App installations**
-
-Uses the registered GitHub App provider credential to query accessible installations and returns account/permission metadata without tokens.
-
-- HTTP: `GET /api/v1/universes/{universe}/credentials/providers/{providerId}/github/installations`
-- Success: `200`
-- Transfer: `json`
-- Query: none
-- Path input fields: `providerId` → `providerId`
-- Request body: none
-- Access: `{"action":"configureResource","kind":"universe"}`
-- Group: `credentials`
-- Role: `operator`
-
-### `credentials/github/installations/grant`
-
-**Grant access to a GitHub App installation**
-
-Creates or refreshes a universe credential grant for one accessible installation. This method never returns a token: the broker mints short-lived installation tokens when the grant is used. Brokered is the default; only a grant created retrievable can be bound into an environment or leased to a service.
-
-- HTTP: `POST /api/v1/universes/{universe}/credentials/providers/{providerId}/github/installations/{installationId}/grant`
-- Success: `200`
-- Transfer: `json`
-- Query: none
-- Path input fields: `providerId` → `providerId`, `installationId` → `installationId`
-- Request body: JSON object: `displayName`, `exposure`, `grantId`
-- Access: `{"action":"configureResource","kind":"universe"}`
-- Group: `credentials`
-- Role: `operator`
 
 ### `bots/create`
 
@@ -1796,7 +1531,7 @@ Asks the controller to close one of the bot's sessions at its next idle boundary
 
 **Create or replace a trigger**
 
-Validates the trigger document (CEL parses, grants exist, one inbox per bot), reconciles its Temporal Schedule, and stores it. A poll spec edit resets the cursor; a webhook keeps its URL token. Returns a webhook's ingest path beside the view.
+Validates the trigger document (CEL parses, credentials exist, one inbox per bot), reconciles its Temporal Schedule, and stores it. A poll spec edit resets the cursor; a webhook keeps its URL token. Returns a webhook's ingest path beside the view.
 
 - HTTP: `PUT /api/v1/universes/{universe}/bots/{botId}/triggers/{triggerId}`
 - Success: `200`
@@ -1971,18 +1706,17 @@ Streams bytes into immutable universe storage. The path is the expected content 
 
 ## Service operations
 
-### `credentials/grants/lease`
+### `credentials/lease`
 
-**Lease a retrievable credential grant**
+**Lease a retrievable credential**
 
-Service callers only. Resolves the current access token through the broker, records the lease, and returns it once. Cache only in memory until expiry minus margin (or at most five minutes without expiry), re-lease after target 401/403, and never persist or place the token in workflow payloads.
+Service callers only. Resolves the current access token of a credential in the universe's own vault through the broker, records the lease, and returns it once. Cache only in memory until expiry minus margin (or at most five minutes without expiry), re-lease after target 401/403, and never persist or place the token in workflow payloads.
 
-- HTTP: `POST /api/v1/universes/{universe}/credentials/grants/{grantId}/lease`
+- HTTP: `POST /api/v1/universes/{universe}/credential-leases`
 - Success: `200`
 - Transfer: `json`
 - Query: none
-- Path input fields: `grantId` → `grantId`
-- Request body: JSON object: `audience`
+- Request body: JSON object: `audience`, `credentialId`
 - Access: `{"kind":"service"}`
 - Group: `credentials/lease`
 - Role: `none`
@@ -2057,13 +1791,13 @@ Deployment configuration inventory of one universe's provider bindings.
 
 **Create a universe**
 
-Creates a universe for an explicit UUID with optional handle, metadata, protection and future expiry. Protection and expiry are mutually exclusive. Idempotent: existing universes retain all settings. A claimed handle or deleting/deleted UUID returns conflict.
+Creates a universe for an explicit UUID with optional handle, metadata, protection, future expiry and shared vaults. Protection and expiry are mutually exclusive. Idempotent: existing universes retain all settings. A claimed handle or deleting/deleted UUID returns conflict.
 
 - HTTP: `POST /api/v1/universes`
 - Success: `200`, `201` (`created: true` selects 201; false selects 200)
 - Transfer: `json`
 - Query: none
-- Request body: JSON object: `expiresAtMs`, `handle`, `metadata`, `protected`, `universeId`
+- Request body: JSON object: `expiresAtMs`, `handle`, `metadata`, `protected`, `universeId`, `vaults`
 - Access: `{"kind":"deployment"}`
 - Group: `deployment/universes`
 - Role: `none`
@@ -2256,5 +1990,309 @@ Stops a universe from using a provider that is not available to all universes. I
 - Request body: none
 - Access: `{"kind":"deployment"}`
 - Group: `deployment/environment-providers`
+- Role: `none`
+
+### `deployment/vaults/create`
+
+**Create a shared vault**
+
+Creates a vault of credentials and model providers that universes can be given, under a deployment-unique handle, with optional UUID, display name and metadata. Idempotent by handle: an existing vault with the handle is returned unchanged with created false. A UUID that belongs to a universe or another vault returns conflict.
+
+- HTTP: `POST /api/v1/vaults`
+- Success: `200`, `201` (`created: true` selects 201; false selects 200)
+- Transfer: `json`
+- Query: none
+- Request body: JSON object: `displayName`, `handle`, `metadata`, `vaultId`
+- Access: `{"kind":"deployment"}`
+- Group: `deployment/vaults`
+- Role: `none`
+
+### `deployment/vaults/list`
+
+**List shared vaults**
+
+Returns every shared vault ordered by handle, with how many universes have it. The metadata filter requires every supplied key/value pair. A universe's own vault is not listed.
+
+- HTTP: `GET /api/v1/vaults`
+- Success: `200`
+- Transfer: `json`
+- Query: `metadata`
+- Request body: none
+- Access: `{"kind":"deployment"}`
+- Group: `deployment/vaults`
+- Role: `none`
+
+### `deployment/vaults/read`
+
+**Read a shared vault**
+
+Returns one shared vault, addressed by UUID or handle, with how many universes have it. A universe's own vault is not addressed here; the vault methods reach it by the universe's id.
+
+- HTTP: `GET /api/v1/vaults/{vault}`
+- Success: `200`
+- Transfer: `json`
+- Query: none
+- Path input fields: `vault` → `vault`
+- Request body: none
+- Access: `{"kind":"deployment"}`
+- Group: `deployment/vaults`
+- Role: `none`
+
+### `deployment/vaults/put`
+
+**Update a shared vault**
+
+Updates the supplied handle, displayName and metadata. Omitted fields keep their values; metadata replaces the complete map. A new handle releases the previous one, so requests using it stop reaching the vault. Claiming another vault's handle returns conflict.
+
+- HTTP: `PUT /api/v1/vaults/{vault}`
+- Success: `200`
+- Transfer: `json`
+- Query: none
+- Path input fields: `vault` → `vault`
+- Request body: JSON object: `displayName`, `handle`, `metadata`
+- Access: `{"kind":"deployment"}`
+- Group: `deployment/vaults`
+- Role: `none`
+
+### `deployment/vaults/delete`
+
+**Delete a shared vault**
+
+Deletes a shared vault with every provider and credential it holds. Refused while any universe has the vault; remove it from their vault lists first.
+
+- HTTP: `DELETE /api/v1/vaults/{vault}`
+- Success: `200`
+- Transfer: `json`
+- Query: none
+- Path input fields: `vault` → `vault`
+- Request body: none
+- Access: `{"kind":"deployment"}`
+- Group: `deployment/vaults`
+- Role: `none`
+
+### `deployment/universes/vaults/put`
+
+**Set a universe's shared vaults**
+
+Replaces the shared vaults a universe uses, by UUID or handle, in lookup order after its own vault, which is never listed. At most seven. Refused when it would remove a vault that one of the universe's MCP servers or environment bindings still refers to; the error names them. Applies from the next request. Returns the universe's list as vaults/list does.
+
+- HTTP: `PUT /api/v1/universes/{universe}/vaults`
+- Success: `200`
+- Transfer: `json`
+- Query: none
+- Path input fields: `universe` → `universe`
+- Request body: JSON object: `vaults`
+- Access: `{"kind":"deployment"}`
+- Group: `deployment/vaults`
+- Role: `none`
+
+### `deployment/model-catalog/read`
+
+**Read the model catalog**
+
+Returns the built-in model catalog merged with the deployment's catalog files: the files in the order they apply, default models, provider allow and deny lists, and every entry with the file that set each field. Reads the files only and never contacts a provider, so it shows no listed models or reported facts.
+
+- HTTP: `GET /api/v1/model-catalog`
+- Success: `200`
+- Transfer: `json`
+- Query: none
+- Request body: none
+- Access: `{"kind":"deployment"}`
+- Group: `deployment/model-catalog`
+- Role: `none`
+
+
+## Vault operations
+
+### `credentials/create`
+
+**Create a credential**
+
+Encrypts the secret on receipt and returns only metadata; an id in use is a conflict. With oauth, the secret is an access token the runtime refreshes through the given token endpoint. Brokered is the default and exposure is immutable; only a retrievable credential can be leased or bound. In a shared vault a brokered credential needs an audience.
+
+- HTTP: `POST /api/v1/vaults/{vault}/credentials`
+- Success: `200`
+- Transfer: `json`
+- Query: none
+- Path input fields: `vault` → `vault`
+- Request body: JSON object: `audience`, `credentialId`, `displayName`, `expiresAtMs`, `exposure`, `metadata`, `oauth`, `providerId`, `scopes`, `secret`, `subjectHint`
+- Access: `{"action":"configure","kind":"vault"}`
+- Group: `credentials`
+- Role: `none`
+
+### `credentials/list`
+
+**List credentials**
+
+Lists non-secret metadata of the vault's credentials, optionally filtered by status.
+
+- HTTP: `GET /api/v1/vaults/{vault}/credentials`
+- Success: `200`
+- Transfer: `json`
+- Query: `status`
+- Path input fields: `vault` → `vault`
+- Request body: none
+- Access: `{"action":"read","kind":"vault"}`
+- Group: `credentials`
+- Role: `none`
+
+### `credentials/read`
+
+**Read credential metadata**
+
+Returns creator attribution, provider binding, scopes, audience, expiry, status, and secret-presence flags; the secret and any refresh token are never returned.
+
+- HTTP: `GET /api/v1/vaults/{vault}/credentials/{credentialId}`
+- Success: `200`
+- Transfer: `json`
+- Query: none
+- Path input fields: `vault` → `vault`, `credentialId` → `credentialId`
+- Request body: none
+- Access: `{"action":"read","kind":"vault"}`
+- Group: `credentials`
+- Role: `none`
+
+### `credentials/put`
+
+**Declare a token credential**
+
+Makes the token credential of this id exist with these settings. A supplied secret replaces a different stored one; without one the stored secret is kept, or a new credential has none and fails every use until set. In a shared vault a brokered credential needs an audience. Conflict: another kind of credential, a revoked one, or changed exposure.
+
+- HTTP: `PUT /api/v1/vaults/{vault}/credentials/{credentialId}`
+- Success: `200`
+- Transfer: `json`
+- Query: none
+- Path input fields: `vault` → `vault`, `credentialId` → `credentialId`
+- Request body: JSON object: `audience`, `displayName`, `dryRun`, `expiresAtMs`, `exposure`, `metadata`, `providerId`, `scopes`, `secret`, `subjectHint`
+- Access: `{"action":"configure","kind":"vault"}`
+- Group: `credentials`
+- Role: `none`
+
+### `credentials/revoke`
+
+**Revoke a credential**
+
+Marks the credential unusable by token consumers while retaining non-secret audit metadata. In a shared vault this applies to every universe that has the vault, from its next request.
+
+- HTTP: `POST /api/v1/vaults/{vault}/credentials/{credentialId}/revoke`
+- Success: `200`
+- Transfer: `json`
+- Query: none
+- Path input fields: `vault` → `vault`, `credentialId` → `credentialId`
+- Request body: empty JSON object or no body
+- Access: `{"action":"configure","kind":"vault"}`
+- Group: `credentials`
+- Role: `none`
+
+### `providers/create`
+
+**Register a credential provider**
+
+Creates a model provider or GitHub App under the given id or an allocated one; an id in use is a conflict. API keys and private keys are encrypted on receipt and later shown only as hasSecret. A shared vault refuses a model provider that authenticates with a sign-in credential, and a new provider there is not bindable unless set.
+
+- HTTP: `POST /api/v1/vaults/{vault}/providers`
+- Success: `200`
+- Transfer: `json`
+- Query: none
+- Path input fields: `vault` → `vault`
+- Request body: JSON object: `bindable`, `config`, `displayName`, `providerId`, `secret`
+- Access: `{"action":"configure","kind":"vault"}`
+- Group: `providers`
+- Role: `none`
+
+### `providers/list`
+
+**List credential providers**
+
+Lists non-secret model provider and GitHub App records of the vault.
+
+- HTTP: `GET /api/v1/vaults/{vault}/providers`
+- Success: `200`
+- Transfer: `json`
+- Query: none
+- Path input fields: `vault` → `vault`
+- Request body: none
+- Access: `{"action":"read","kind":"vault"}`
+- Group: `providers`
+- Role: `none`
+
+### `providers/read`
+
+**Read credential provider metadata**
+
+Returns provider kind, non-secret configuration, secret-presence state, bindable setting and status; stored secrets are never returned.
+
+- HTTP: `GET /api/v1/vaults/{vault}/providers/{providerId}`
+- Success: `200`
+- Transfer: `json`
+- Query: none
+- Path input fields: `vault` → `vault`, `providerId` → `providerId`
+- Request body: none
+- Access: `{"action":"read","kind":"vault"}`
+- Group: `providers`
+- Role: `none`
+
+### `providers/put`
+
+**Declare a credential provider**
+
+Makes the provider of this id exist with this configuration and, if given, this secret; one left out is kept, removed only by clearSecret. One that differs is rewritten in place after validation. Endpoint header credentials come from the same vault. A shared vault refuses a model provider that signs in, and a new provider there is not bindable unless set.
+
+- HTTP: `PUT /api/v1/vaults/{vault}/providers/{providerId}`
+- Success: `200`
+- Transfer: `json`
+- Query: none
+- Path input fields: `vault` → `vault`, `providerId` → `providerId`
+- Request body: JSON object: `bindable`, `clearSecret`, `config`, `displayName`, `dryRun`, `secret`
+- Access: `{"action":"configure","kind":"vault"}`
+- Group: `providers`
+- Role: `none`
+
+### `providers/delete`
+
+**Delete a credential provider**
+
+Deletes the provider record and its directly stored secret; separately stored credentials remain independent records. Universes that use the provider stop finding it from their next request.
+
+- HTTP: `DELETE /api/v1/vaults/{vault}/providers/{providerId}`
+- Success: `200`
+- Transfer: `json`
+- Query: none
+- Path input fields: `vault` → `vault`, `providerId` → `providerId`
+- Request body: none
+- Access: `{"action":"configure","kind":"vault"}`
+- Group: `providers`
+- Role: `none`
+
+### `providers/installations/list`
+
+**List GitHub App installations**
+
+Uses the private key of a GitHub App registered in the vault to query the installations it can reach and returns their account and permission metadata without tokens.
+
+- HTTP: `GET /api/v1/vaults/{vault}/providers/{providerId}/installations`
+- Success: `200`
+- Transfer: `json`
+- Query: none
+- Path input fields: `vault` → `vault`, `providerId` → `providerId`
+- Request body: none
+- Access: `{"action":"configure","kind":"vault"}`
+- Group: `providers`
+- Role: `none`
+
+### `providers/installations/connect`
+
+**Connect a GitHub App installation**
+
+Creates or refreshes a vault credential for one installation of a GitHub App in the vault: the one named by id or account, else its only one. No token is returned; the broker mints short-lived ones on use. Only a retrievable credential can be bound or leased. In a shared vault every universe that has the vault gets tokens with the installation's full reach.
+
+- HTTP: `POST /api/v1/vaults/{vault}/providers/{providerId}/installations/connect`
+- Success: `200`
+- Transfer: `json`
+- Query: none
+- Path input fields: `vault` → `vault`, `providerId` → `providerId`
+- Request body: JSON object: `account`, `credentialId`, `displayName`, `exposure`, `installationId`
+- Access: `{"action":"configure","kind":"vault"}`
+- Group: `providers`
 - Role: `none`
 

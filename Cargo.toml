@@ -7,6 +7,7 @@ members = [
     "crates/environment-provider-incus",
     "crates/environment-protocol",
     "crates/llm-clients",
+    "crates/llm-catalog",
     "crates/api",
     "crates/credentials",
     "crates/bots",
@@ -30,4 +31,4 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.13.1"
+version = "0.14.0"

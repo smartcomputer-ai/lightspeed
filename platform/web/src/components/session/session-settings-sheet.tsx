@@ -295,6 +295,7 @@ function LiveSessionSetup({
             {session?.activeContext?.compaction ? (
               <div className="rounded-lg border p-3 text-xs text-muted-foreground" aria-label="Compaction status">
                 <p>Compaction: {session.activeContext.compaction.effectiveMode === "disabled" ? "disabled" : session.activeContext.compaction.effectiveMode === "providerTriggered" ? "provider triggered" : "engine managed standalone"}
+                  {session.activeContext.compaction.modeSource === "model" ? " · model default" : session.activeContext.compaction.modeSource === "engine" ? " · engine default" : ""}
                   {session.activeContext.compaction.pending ? " · compacting" : session.activeContext.compaction.queued ? " · queued" : ""}</p>
                 <p>{session.activeContext.compaction.compactThresholdTokens != null
                   ? `Threshold: ${session.activeContext.compaction.compactThresholdTokens.toLocaleString()} tokens`
@@ -315,6 +316,7 @@ function LiveSessionSetup({
               workspaces={options.workspaces}
               workspacesLoading={options.workspacesLoading}
               models={options.models}
+              apiKinds={options.apiKinds}
               profiles={options.profiles}
               environments={options.environments}
               mcpToolDiscovery={options.mcpToolDiscovery}

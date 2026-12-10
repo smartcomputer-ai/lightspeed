@@ -32,7 +32,7 @@ describe("provider-triggered compaction", () => {
 
 describe("specific tool choice", () => {
   it.each([
-    { providerId: "openai", apiKind: "openai:responses", model: "gpt-5.5" },
+    { providerId: "openai", apiKind: "openai:responses", model: "gpt-6.2-sol" },
     { providerId: "anthropic", apiKind: "anthropic:messages", model: "claude-opus-5" },
     { providerId: "deepseek", apiKind: "openai:completions", model: "deepseek-v4-pro" },
   ])("preserves registry IDs when saving a $apiKind configuration", (model) => {
@@ -74,6 +74,20 @@ describe("model picker ordering", () => {
     ).toEqual(["newer", "older", "unknown"]);
   });
 
+  it("sorts by release date before the provider's creation time", () => {
+    const released = (model: string, releasedAt: string, createdAtMs?: number): ModelOption => ({ ...option(model, createdAtMs), releasedAt });
+    expect(
+      [
+        option("created-late", Date.UTC(2026, 0, 1)),
+        released("released-mid", "2025-06-01", Date.UTC(2027, 0, 1)),
+        released("released-late", "2026-06-01"),
+        option("unknown"),
+      ]
+        .sort(compareModelOptions)
+        .map((model) => model.model),
+    ).toEqual(["released-late", "created-late", "released-mid", "unknown"]);
+  });
+
   it("rejects manual route changes in an existing session", () => {
     const model = { providerId: "deepseek", apiKind: "openai:completions", model: "model-b" };
     expect(configError({ model }, "openai:completions", false, "deepseek")).toBeNull();
@@ -98,9 +112,9 @@ describe("model picker ordering", () => {
   });
 
   it("collapses API-kind variants while preserving an existing or pinned route", () => {
-    const responses = option("gpt-5.5", 1_800_000_000_000);
+    const responses = option("gpt-6.2-sol", 1_800_000_000_000);
     const completions = option(
-      "gpt-5.5",
+      "gpt-6.2-sol",
       1_800_000_000_000,
       "openai:completions",
     );
@@ -126,14 +140,14 @@ describe("OpenAI processing tier config", () => {
       model: {
         providerId: "openai",
         apiKind: "openai:responses",
-        model: "gpt-5.6-sol",
+        model: "gpt-6.2-sol",
       },
       generation: { processingTier: "fast" },
     })).toEqual({
       model: {
         providerId: "openai",
         apiKind: "openai:responses",
-        model: "gpt-5.6-sol",
+        model: "gpt-6.2-sol",
       },
       generation: { processingTier: "fast" },
     });
@@ -265,6 +279,54 @@ describe("environment feature config", () => {
     expect(html).toContain("Tool ID");
   });
 
+});
+
+describe("model defaults", () => {
+  const route = { providerId: "openai", apiKind: "openai:responses", model: "gpt-6-sol" };
+  const models: ModelOption[] = [{
+    ...route, displayName: "GPT-6 Sol",
+    capabilities: { maxInputTokens: 922_000, maxOutputTokens: 128_000 },
+    inputTypes: ["text", "image", "pdf"], pricing: { input: "2", output: "10" }, releasedAt: "2026-06-01",
+    defaults: { reasoningEffort: "medium", maxOutputTokens: 32_000, compaction: { mode: "providerTriggered" } },
+  }];
+  const apiKinds = [{ apiKind: "openai:responses", reasoningEfforts: ["none", "low", "medium", "high"] }];
+  // A specific tool choice without its id opens the run controls.
+  const open = { generation: { toolChoice: { type: "specific", toolId: "" } } };
+
+  it("shows the model's defaults as placeholders without writing them into the config", () => {
+    const changes: unknown[] = [];
+    const html = renderToString(createElement(SessionConfigEditor, {
+      value: { model: route, ...open }, models, apiKinds, onChange: (config) => changes.push(config),
+    }));
+    expect(html).toContain('placeholder="Model default: medium"');
+    expect(html).toContain('placeholder="Model default: 32,000"');
+    expect(html).toContain('placeholder="Model limit: 922,000"');
+    expect(html).toContain('max="128000"');
+    expect(html).toContain("released Jun 2026");
+    expect(html).toContain("images and PDFs");
+    expect(html).toContain("$2/$10 per 1M tokens");
+    expect(changes).toEqual([]);
+    expect(normalizeSessionConfig({ model: route })).toEqual({ model: route });
+  });
+
+  it("uses the default model's defaults when the config leaves the model unset", () => {
+    const html = renderToString(createElement(SessionConfigEditor, {
+      value: open, models, apiKinds, defaultModel: route, defaultModelLabel: "Universe default · OpenAI · gpt-6-sol", onChange: () => {},
+    }));
+    expect(html).toContain("Universe default · OpenAI · gpt-6-sol");
+    expect(html).toContain('placeholder="Model default: medium"');
+    expect(html).toContain('placeholder="Model default: 32,000"');
+    expect(html).toContain('placeholder="Model limit: 922,000"');
+  });
+
+  it("offers the API kind's efforts when the model's own are unknown", () => {
+    const html = renderToString(createElement(SessionConfigEditor, {
+      value: { model: route }, models: [{ ...models[0]!, defaults: {} }], apiKinds, onChange: () => {},
+    }));
+    expect(html).toContain('placeholder="Provider default"');
+    for (const effort of ["none", "low", "medium", "high"]) expect(html).toContain(`<option value="${effort}">`);
+    expect(html).toContain("these are what its API accepts");
+  });
 });
 
 describe("sub-agent feature config", () => {

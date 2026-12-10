@@ -127,14 +127,19 @@ impl Runtime {
                         }
                         json!({"universe": universe})
                     }
-                    "credentials/grants/list" => json!({"grants":[]}),
-                    "credentials/providers/list" => json!({"providers":[]}),
+                    // Every universe has its own vault and no shared ones.
+                    "vaults/list" => {
+                        json!({"vaults":[{"vaultId":body["universe"],"position":0,"own":true}]})
+                    }
+                    "credentials/list" => json!({"credentials":[]}),
+                    "providers/list" => json!({"providers":[]}),
                     "models/defaults/read" => json!({"defaults":{}}),
                     "mcp/servers/list" => json!({"servers":[]}),
                     "environments/providers/list" => json!({"providers":[]}),
                     "environments/registration-keys/list" => json!({"registrationKeys":[]}),
                     "environments/list" => json!({"environments":[]}),
                     "profiles/list" => json!({"profiles":[]}),
+                    "vfs/workspaces/list" => json!({"workspaces":[]}),
                     "models/list" => json!({"models":[],"providers":[]}),
                     _ => panic!("unexpected method {method}"),
                 };

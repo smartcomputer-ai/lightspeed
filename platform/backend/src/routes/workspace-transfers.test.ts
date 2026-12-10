@@ -1,6 +1,7 @@
 import { decodeHttpRequest, problemResponse } from "../../../test/http-fixture.js";
 import { universeActions, type UniverseRole } from "@lightspeed-ai/platform-shared";
 import { Hono } from "hono";
+import { unmanagedDb } from "../../test/unmanaged-db.js";
 import { unzipSync } from "fflate";
 import {
   type WorkspaceUploadLimits,
@@ -264,6 +265,7 @@ function app(workspaceUploadLimits?: WorkspaceUploadLimits) {
   app.route(
     "/",
     gatewayRoutes({
+      db: unmanagedDb,
       env: {
         lightspeedApiUrl: "https://engine.example/api/v1",
         lightspeedApiToken: "lsr_fixture",

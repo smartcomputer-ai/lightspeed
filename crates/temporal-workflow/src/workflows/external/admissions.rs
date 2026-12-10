@@ -449,7 +449,7 @@ async fn respond_detached(
                         input: delivery.input,
                     },
                     run_config: delivery.run_config,
-                    input_limit_tokens: None,
+                    model_facts: Default::default(),
                     notify_on_terminal: Vec::new(),
                     requested_by,
                 },

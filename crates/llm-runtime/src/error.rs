@@ -76,23 +76,36 @@ pub enum LlmAdapterError {
     #[error("failed to resolve provider API key: {message}")]
     ProviderKeyResolution { message: String, transient: bool },
 
-    /// The model provider is declared without its API key. The message names
-    /// the provider and where to set the key; a run fails with it unchanged.
+    /// The model provider cannot be used as configured: the universe does
+    /// not declare it, or declares it without its API key. The message names
+    /// the provider and where to fix it; a run fails with it unchanged and is
+    /// never retried.
     #[error("{message}")]
-    ProviderKeyNotSet { message: String },
+    ProviderNotConfigured { message: String },
 
     /// A provider client call failed. The typed client error is retained so
     /// the runtime can preserve its retry disposition instead of flattening
     /// classification into a string. When the provider rejected the request
     /// and its message cites a request position, `rejected_entry_ids` are the
     /// context entries the adapter lowered at that position; empty for every
-    /// other failure and for a rejection that cites none.
+    /// other failure and for a rejection that cites none. `sent_history_media`
+    /// says the request carried media its run did not bring, which sending it
+    /// again with [`crate::media::HistoryMedia::Withheld`] would leave out.
     #[error("provider call failed: {source}")]
     Provider {
         #[source]
         source: Box<llm_clients::LlmApiError>,
         rejected_entry_ids: Vec<ContextEntryId>,
+        sent_history_media: bool,
     },
+}
+
+impl LlmAdapterError {
+    /// Whether the provider refused the request itself, as invalid or larger
+    /// than the model accepts, rather than failing to serve it.
+    pub fn is_request_rejection(&self) -> bool {
+        matches!(self, Self::Provider { source, .. } if source.request_rejection().is_some())
+    }
 }
 
 impl From<harness::storage::BlobStoreError> for LlmAdapterError {
@@ -109,6 +122,7 @@ impl From<llm_clients::LlmApiError> for LlmAdapterError {
         Self::Provider {
             source: Box::new(error),
             rejected_entry_ids: Vec::new(),
+            sent_history_media: false,
         }
     }
 }

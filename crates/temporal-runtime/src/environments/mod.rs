@@ -27,6 +27,8 @@ pub(crate) const ACP_DRIVER: &str = "acp";
 #[derive(Clone)]
 pub(crate) struct EnvironmentService {
     pub(crate) store: Arc<PgStore>,
+    /// The vaults credential bindings point into.
+    pub(crate) vaults: Arc<dyn crate::credential_vaults::VaultDirectory>,
     pub(crate) provider_controller_connector: Arc<dyn ProviderControllerConnector>,
     pub(crate) signals: Arc<EnvironmentSignals>,
 }

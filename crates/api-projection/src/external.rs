@@ -805,6 +805,7 @@ impl ExternalRun {
             pending_interactions: self.pending_interactions().collect(),
             failure: self.failure.clone(),
             earlier_events_omitted,
+            model_facts: None,
         })
     }
 

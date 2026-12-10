@@ -23,7 +23,7 @@ describe.each(OWNERS)("request headers of %s", (_label, owner) => {
   it("round-trips headers through editable rows", () => {
     const headers = {
       "x-tenant": { type: "literal" as const, value: "acme" },
-      "x-api-key": { type: "credential" as const, grantId: "authgrant_upstream" },
+      "x-api-key": { type: "credential" as const, credentialId: "cred_upstream" },
     };
     expect(requestHeadersInput(owner, requestHeaderRows(headers))).toEqual({ headers });
     expect(requestHeaderRows(undefined)).toEqual([]);
@@ -60,8 +60,8 @@ describe.each(OWNERS)("request headers of %s", (_label, owner) => {
       const plain = requestHeadersInput(owner, [row(1, name, "literal", "sk-plain")]);
       expect(plain.error).toContain("carries a secret");
       expect(plain.error).not.toContain("sk-plain");
-      expect(requestHeadersInput(owner, [row(1, name, "credential", "authgrant_upstream")])).toEqual({
-        headers: { [name]: { type: "credential", grantId: "authgrant_upstream" } },
+      expect(requestHeadersInput(owner, [row(1, name, "credential", "cred_upstream")])).toEqual({
+        headers: { [name]: { type: "credential", credentialId: "cred_upstream" } },
       });
     }
     expect(requestHeaderNeedsCredential(owner, "x-tenant")).toBe(false);
@@ -75,12 +75,30 @@ describe.each(OWNERS)("request headers of %s", (_label, owner) => {
   });
 });
 
+describe("the vault of a credential header", () => {
+  const headers = {
+    "x-api-key": { type: "credential" as const, credentialId: "tracker", vault: "team" },
+  };
+
+  it("survives an MCP server's round trip through editable rows", () => {
+    const rows = requestHeaderRows(headers);
+    expect(rows[0]).toMatchObject({ value: "tracker", vault: "team" });
+    expect(requestHeadersInput(MCP_SERVER_HEADER_OWNER, rows)).toEqual({ headers });
+  });
+
+  it("is never sent for a model endpoint, whose headers must not name one", () => {
+    expect(requestHeadersInput(MODEL_ENDPOINT_HEADER_OWNER, requestHeaderRows(headers))).toEqual({
+      headers: { "x-api-key": { type: "credential", credentialId: "tracker" } },
+    });
+  });
+});
+
 describe("what each owner reserves", () => {
   it("sends an MCP server's Authorization through its authentication setting", () => {
     expect(requestHeadersInput(MCP_SERVER_HEADER_OWNER, [row(1, "Authorization", "literal", "Token x")]).error)
       .toContain("Authentication setting");
     for (const name of ["X-Lightspeed-Universe", "Mcp-Session-Id", "Proxy-Authorization"]) {
-      expect(requestHeadersInput(MCP_SERVER_HEADER_OWNER, [row(1, name, "credential", "authgrant_1")]).error)
+      expect(requestHeadersInput(MCP_SERVER_HEADER_OWNER, [row(1, name, "credential", "cred_1")]).error)
         .toContain("set by Lightspeed");
     }
     // Reserved outright, so the editor does not steer it to a credential.
@@ -91,7 +109,7 @@ describe("what each owner reserves", () => {
 
   it("sends a model endpoint's Authorization as the provider's API key", () => {
     expect(
-      requestHeadersInput(MODEL_ENDPOINT_HEADER_OWNER, [row(1, "Authorization", "credential", "authgrant_1")]).error,
+      requestHeadersInput(MODEL_ENDPOINT_HEADER_OWNER, [row(1, "Authorization", "credential", "cred_1")]).error,
     ).toContain("API key");
     expect(requestHeadersInput(MODEL_ENDPOINT_HEADER_OWNER, [row(1, "Cookie", "literal", "a=b")]).error)
       .toContain("set by Lightspeed");
@@ -115,9 +133,9 @@ describe("shared header rules", () => {
     expect(isCredentialOnlyHeader("x-title")).toBe(false);
   });
 
-  it("summarises a credential header by its grant, never a value", () => {
+  it("summarises a credential header by its credential, never a value", () => {
     expect(requestHeaderSummary({ type: "literal", value: "Lightspeed" })).toBe("Lightspeed");
-    expect(requestHeaderSummary({ type: "credential", grantId: "authgrant_router" }))
-      .toBe("credential authgrant_router");
+    expect(requestHeaderSummary({ type: "credential", credentialId: "cred_router" }))
+      .toBe("credential cred_router");
   });
 });

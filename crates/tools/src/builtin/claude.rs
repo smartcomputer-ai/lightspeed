@@ -25,7 +25,8 @@ use crate::{
 };
 
 use super::{
-    BuiltinTool, BuiltinToolContext, BuiltinToolOperation, BuiltinToolVariant, canonical,
+    BuiltinTool, BuiltinToolContext, BuiltinToolOperation, BuiltinToolVariant,
+    READ_FILE_MEDIA_SENTENCE, canonical,
     process_output::encode_process_output,
     shared::{
         ProcessPresentation, invalid_request, nullable_integer, nullable_string, object,
@@ -53,7 +54,9 @@ pub(super) fn description(tool: BuiltinTool, scoped_paths: bool) -> ToolResult<S
     };
     let text = match (tool.operation(), tool.variant()) {
         (BuiltinToolOperation::ReadFile, _) => {
-            "Reads a file from the filesystem. Images (PNG, JPEG, GIF, WebP) and PDFs are shown to you as media and named by a media: handle. Use [label](media:handle) to link them or ![description](media:handle) to display an image inline."
+            return Ok(format!(
+                "Reads a file from the filesystem. {READ_FILE_MEDIA_SENTENCE}{path_guidance}"
+            ));
         }
         (BuiltinToolOperation::WriteFile, _) => {
             "Writes a complete file using exactly one of content (UTF-8 text) or content_ref (a full blob reference, recorded handle, or descriptor). Reference writes preserve exact binary bytes."

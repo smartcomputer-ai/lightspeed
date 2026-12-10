@@ -8,6 +8,7 @@ import { z } from "zod";
 import type { EngineUniverse, Universe } from "@/api";
 import { type DemoStore, type UniverseState } from "../store";
 import { conflict, badRequest, notFound, nowIso, readBody, universeFor } from "./common";
+import { syncLinks } from "../templates";
 
 export function platformRoutes(store: DemoStore): Hono {
   const app = new Hono();
@@ -28,6 +29,8 @@ export function platformRoutes(store: DemoStore): Hono {
     if (!universeHandleSchema.safeParse(handle).success) return badRequest(c, "invalid universe handle");
     if (store.universeByHandle(handle) || store.orphanEngineUniverses.some(o => o.handle === handle)) return conflict(c, "universe handle is already in use");
     const state = store.addUniverse({ handle, name, role: "owner" });
+    // Required templates arrive with the universe.
+    syncLinks(store, state);
     return c.json(demoUniverseView(store, state), 201);
   });
 
@@ -81,6 +84,7 @@ export function platformRoutes(store: DemoStore): Hono {
     const grant = { id: store.nextId("grant"), universeId: state.universe.id, principal: initialOwner, name: initialOwner.kind === "user" ? ownerUser!.name : ownerServiceUser!.name, role: "owner" as const, active: true, createdAt: nowIso() };
     state.members = initialOwner.kind === "user" ? [{ id: grant.id, userId: initialOwner.id, name: grant.name, role: grant.role, createdAt: grant.createdAt }] : [];
     if (initialOwner.kind === "serviceUser") store.serviceUserGrants.set(state.universe.id, [grant]);
+    syncLinks(store, state);
     store.auditEvents.push({ id: crypto.randomUUID(), createdAt: nowIso(), actorId: store.currentUser.id, targetId: engineId, universeId: state.universe.id, action: "universe.adopt", outcome: "success", details: { organizationId } });
     return c.json(demoUniverseView(store, state), 201);
   });
@@ -150,6 +154,7 @@ export function platformRoutes(store: DemoStore): Hono {
     if (!parsed.success) return badRequest(c, "invalid universe settings");
     if (parsed.data.icon !== undefined) state.universe.icon = parsed.data.icon;
     if (parsed.data.iconColor !== undefined) state.universe.iconColor = parsed.data.iconColor;
+    if (parsed.data.defaultProfileId !== undefined) state.universe.defaultProfileId = parsed.data.defaultProfileId;
     if (body.features !== undefined) {
       const features = featureOverridesSchema.safeParse(body.features);
       if (!features.success) return c.json({ error: "unknown feature" }, 400);

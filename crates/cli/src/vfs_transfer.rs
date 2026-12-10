@@ -141,7 +141,6 @@ pub(crate) struct SnapshotUploadEntry {
 #[derive(Clone, Debug)]
 pub(crate) enum SnapshotEntrySource {
     HostPath(PathBuf),
-    #[allow(dead_code)]
     Bytes(Vec<u8>),
 }
 
@@ -323,7 +322,7 @@ fn file_chunks(
 }
 
 /// SHA-256 ref and length of a file, read in bounded chunks.
-fn hash_file(path: &Path) -> Result<(BlobRef, u64)> {
+pub(crate) fn hash_file(path: &Path) -> Result<(BlobRef, u64)> {
     let mut file =
         fs::File::open(path).with_context(|| format!("failed to read {}", path.display()))?;
     let mut hasher = Sha256::new();
@@ -448,8 +447,49 @@ pub(crate) fn scan_snapshot_directory(
         },
         file_count: 0,
         total_bytes: 0,
+        links: None,
     };
     scanner.scan_dir(&root, Vec::new())?;
+    Ok(scanner.plan)
+}
+
+/// Scan a directory whose symbolic links are part of its content, as what a
+/// configuration document's `from` names is. The root may itself be a link.
+/// A link inside it is read as what it points to, where that stays inside
+/// the root, and refused otherwise; anything that is neither a file nor a
+/// folder is refused too, so nothing is left out unnoticed. A mounted
+/// Kubernetes ConfigMap or Secret keeps its files in hidden `..` folders
+/// behind a `..data` link and links its visible names to them: in a folder
+/// that holds `..data`, only the visible names are read.
+pub(crate) fn scan_linked_directory(
+    root: impl AsRef<Path>,
+    limits: VfsSnapshotLimits,
+) -> Result<SnapshotUploadPlan> {
+    let root = root.as_ref();
+    let resolved =
+        fs::canonicalize(root).with_context(|| format!("failed to resolve {}", root.display()))?;
+    if !fs::metadata(&resolved)
+        .with_context(|| format!("failed to inspect {}", root.display()))?
+        .is_dir()
+    {
+        bail!("{} is not a directory", root.display());
+    }
+    let mut scanner = DirectoryScanner {
+        limits,
+        plan: SnapshotUploadPlan {
+            root: resolved.display().to_string(),
+            directories: Vec::new(),
+            files: Vec::new(),
+            warnings: Vec::new(),
+        },
+        file_count: 0,
+        total_bytes: 0,
+        links: Some(FollowedLinks {
+            root: resolved.clone(),
+            open: vec![resolved.clone()],
+        }),
+    };
+    scanner.scan_dir(&resolved, Vec::new())?;
     Ok(scanner.plan)
 }
 
@@ -512,6 +552,28 @@ pub(crate) async fn upload_snapshot_plan(
         skipped_paths: plan.warnings.len() as u64,
         warnings: plan.warnings,
     })
+}
+
+/// Upload the blobs of these files that the store does not hold yet, each
+/// once, without committing anything.
+pub(crate) async fn upload_file_blobs(
+    api: &(impl CasVfsApi + Sync),
+    files: &[SnapshotUploadEntry],
+    options: &SnapshotUploadOptions,
+) -> Result<()> {
+    let unique_sizes = unique_blob_sizes(files);
+    let existing_refs = existing_blob_refs(api, unique_sizes.keys().cloned().collect(), options)
+        .await
+        .context("failed to check existing CAS blobs")?;
+    let missing_refs = unique_sizes
+        .keys()
+        .filter(|blob_ref| !existing_refs.contains(*blob_ref))
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    upload_missing_blobs(api, files, &missing_refs, options)
+        .await
+        .context("failed to upload missing CAS blobs")?;
+    Ok(())
 }
 
 pub(crate) async fn upload_snapshot_directory(
@@ -1268,6 +1330,35 @@ struct DirectoryScanner {
     plan: SnapshotUploadPlan,
     file_count: u64,
     total_bytes: u64,
+    /// Set where links are followed (see [`scan_linked_directory`]); without
+    /// it a link is skipped with a warning.
+    links: Option<FollowedLinks>,
+}
+
+/// What a scan that follows links needs to keep them contained.
+struct FollowedLinks {
+    /// The scanned directory, resolved.
+    root: PathBuf,
+    /// The resolved folders being scanned, outermost first, so that a link
+    /// back to one of them is caught instead of read forever.
+    open: Vec<PathBuf>,
+}
+
+impl FollowedLinks {
+    /// What a link resolves to, where that lies inside the root.
+    fn resolve(&self, link: &Path) -> Result<PathBuf> {
+        let target = fs::canonicalize(link)
+            .with_context(|| format!("{} is a link to nothing that exists", link.display()))?;
+        if !target.starts_with(&self.root) {
+            bail!(
+                "{} links to {}, outside {}; only a link that stays inside the folder is followed",
+                link.display(),
+                target.display(),
+                self.root.display()
+            );
+        }
+        Ok(target)
+    }
 }
 
 impl DirectoryScanner {
@@ -1277,18 +1368,34 @@ impl DirectoryScanner {
             .collect::<std::result::Result<Vec<_>, _>>()
             .with_context(|| format!("failed to read entries from {}", host_dir.display()))?;
         entries.sort_by_key(|entry| entry.file_name());
+        // A mounted ConfigMap or Secret: its `..` folders are the mount's
+        // own, and its visible names link into them.
+        let mounted = self.links.is_some()
+            && entries.iter().any(|entry| {
+                entry.file_name() == "..data"
+                    && entry.file_type().is_ok_and(|kind| kind.is_symlink())
+            });
 
         for entry in entries {
-            let host_path = entry.path();
+            let mut host_path = entry.path();
+            let shown = entry.path();
             let file_name = path_component_to_string(entry.file_name(), &host_path)?;
+            if mounted && file_name.starts_with("..") {
+                continue;
+            }
             let mut child_components = relative_components.clone();
             child_components.push(file_name);
 
-            let metadata = fs::symlink_metadata(&host_path)
+            let mut metadata = fs::symlink_metadata(&host_path)
                 .with_context(|| format!("failed to inspect {}", host_path.display()))?;
             if metadata.file_type().is_symlink() {
-                self.warn_skip(&host_path, "skipping symlink");
-                continue;
+                let Some(links) = &self.links else {
+                    self.warn_skip(&host_path, "skipping symlink");
+                    continue;
+                };
+                host_path = links.resolve(&shown)?;
+                metadata = fs::metadata(&host_path)
+                    .with_context(|| format!("failed to inspect {}", host_path.display()))?;
             }
 
             let vfs_path = vfs_path_from_components(&child_components)?;
@@ -1302,10 +1409,21 @@ impl DirectoryScanner {
             }
 
             if metadata.is_dir() {
+                if let Some(links) = &mut self.links {
+                    if links.open.contains(&host_path) {
+                        bail!("{} links to a folder that contains it", shown.display());
+                    }
+                    links.open.push(host_path.clone());
+                }
                 self.plan.directories.push(vfs_path);
                 self.scan_dir(&host_path, child_components)?;
+                if let Some(links) = &mut self.links {
+                    links.open.pop();
+                }
             } else if metadata.is_file() {
                 self.add_file(host_path, vfs_path, &metadata)?;
+            } else if self.links.is_some() {
+                bail!("{} is neither a file nor a folder", shown.display());
             } else {
                 self.warn_skip(&host_path, "skipping non-file filesystem entry");
             }
@@ -1387,20 +1505,21 @@ fn path_component_to_string(component: std::ffi::OsString, path: &Path) -> Resul
         .map_err(|_| anyhow::anyhow!("path is not valid UTF-8: {}", path.display()))
 }
 
+/// Whether a file's mode lets anyone execute it.
 #[cfg(unix)]
-fn executable(metadata: &fs::Metadata) -> bool {
+pub(crate) fn executable(metadata: &fs::Metadata) -> bool {
     use std::os::unix::fs::PermissionsExt;
 
     metadata.permissions().mode() & 0o111 != 0
 }
 
 #[cfg(not(unix))]
-fn executable(_metadata: &fs::Metadata) -> bool {
+pub(crate) fn executable(_metadata: &fs::Metadata) -> bool {
     false
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
     use std::sync::Mutex;
 
@@ -1860,21 +1979,23 @@ mod tests {
         assert_eq!(api.opened.lock().unwrap().len(), 1);
     }
 
-    struct FakeCasVfsApi {
-        existing: Mutex<BTreeSet<String>>,
-        blobs: Mutex<BTreeMap<String, Vec<u8>>>,
-        snapshots: Mutex<BTreeMap<String, VfsSnapshotManifest>>,
-        put_batches: Mutex<Vec<Vec<Vec<u8>>>>,
-        streamed: Mutex<Vec<String>>,
-        composed: Mutex<Vec<Vec<String>>>,
-        opened: Mutex<Vec<(String, u64)>>,
-        fail_after_chunks: Mutex<Option<usize>>,
-        ranges: bool,
-        commits: Mutex<Vec<VfsSnapshotManifest>>,
+    /// A universe's blob store and snapshots in memory, which commits a
+    /// manifest under the reference the runtime gives it.
+    pub(crate) struct FakeCasVfsApi {
+        pub(crate) existing: Mutex<BTreeSet<String>>,
+        pub(crate) blobs: Mutex<BTreeMap<String, Vec<u8>>>,
+        pub(crate) snapshots: Mutex<BTreeMap<String, VfsSnapshotManifest>>,
+        pub(crate) put_batches: Mutex<Vec<Vec<Vec<u8>>>>,
+        pub(crate) streamed: Mutex<Vec<String>>,
+        pub(crate) composed: Mutex<Vec<Vec<String>>>,
+        pub(crate) opened: Mutex<Vec<(String, u64)>>,
+        pub(crate) fail_after_chunks: Mutex<Option<usize>>,
+        pub(crate) ranges: bool,
+        pub(crate) commits: Mutex<Vec<VfsSnapshotManifest>>,
     }
 
     impl FakeCasVfsApi {
-        fn new(existing: impl IntoIterator<Item = String>) -> Self {
+        pub(crate) fn new(existing: impl IntoIterator<Item = String>) -> Self {
             Self {
                 existing: Mutex::new(existing.into_iter().collect()),
                 blobs: Mutex::new(BTreeMap::new()),

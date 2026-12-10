@@ -15,8 +15,8 @@ vi.mock("@/api", async (original) => ({ ...await original<typeof import("@/api")
 vi.mock("@/lib/universes", () => ({ useActiveUniverse: () => ({ universe: { id: "universe", role: mocks.role, actions: [...universeActions([mocks.role as never])], handle: "test", name: "Test" }, handle: "test", isLoading: false }) }));
 
 const legacy = {
-  providerId: "anthropic", credentialId: "anthropic", usableForModels: false, providerKind: "modelApiKey",
-  config: { type: "modelApiKey" }, hasCredential: true, status: "active", createdAtMs: 1, updatedAtMs: 1,
+  providerId: "anthropic", providerRowId: "anthropic", usableForModels: false, providerKind: "modelApiKey",
+  config: { type: "modelApiKey" }, hasSecret: true, status: "active", createdAtMs: 1, updatedAtMs: 1,
 };
 let root: Root;
 let container: HTMLDivElement;
@@ -41,13 +41,13 @@ beforeEach(() => {
       }
       return defaults;
     }
-    if (path.endsWith("/secrets")) return { providers: [legacy], grants: [] };
+    if (path.endsWith("/secrets")) return { providers: [legacy], credentials: [] };
     // The endpoint header editor offers the universe's token credentials.
-    if (path.endsWith("/credential-grants")) return [];
-    if (path.endsWith("/integrations/model-keys")) return { ...legacy, providerId: "openai", credentialId: "model:openai", usableForModels: true };
+    if (path.endsWith("/credentials?scope=own")) return [];
+    if (path.endsWith("/integrations/model-keys")) return { ...legacy, providerId: "openai", providerRowId: "model:openai", usableForModels: true };
     if (path.endsWith("/models")) {
       if (discoveryFails) throw new Error("discovery unavailable");
-      return { models: [{ providerId: "openai", apiKind: "openai:audio-transcriptions", model: "speech-model", capabilities: {} }, { providerId: "openai", apiKind: "openai:responses", model: "agent-model", capabilities: {} }], providers: [{ providerId: "openai", apiKinds: ["openai:responses", "openai:audio-transcriptions"], credential: "configured", credentialSource: "deployment" }] };
+      return { models: [{ providerId: "openai", apiKind: "openai:audio-transcriptions", model: "speech-model", capabilities: {} }, { providerId: "openai", apiKind: "openai:responses", model: "agent-model", capabilities: {} }], providers: [{ providerId: "openai", apiKinds: ["openai:responses", "openai:audio-transcriptions"], credential: "configured", credentialSource: "vault", vault: "6c696768-7473-4065-8064-0000000000a1" }] };
     }
     throw new Error(`Unexpected request: ${path}`);
   });
@@ -106,7 +106,8 @@ it("lets readers inspect model connection details and restores focus on dismissa
   await act(async () => trigger.click());
   await settleQueries(client);
   const dialog = document.body.querySelector('[role="dialog"]')!;
-  expect(dialog.textContent).toContain("Credential ID");
+  expect(dialog.textContent).toContain("Provider ID");
+  expect(dialog.textContent).not.toContain("Credential ID");
   expect(dialog.textContent).toContain("Updated");
   expect(dialog.textContent).toContain("Needs attention");
   expect(button("Replace key")).toBeUndefined();
@@ -227,16 +228,29 @@ it("configures speech separately from the agent default and clears only speech",
   expect(mocks.api.mock.calls.filter(([method]) => method === "PUT").map(([, , body]) => body.slot)).toEqual(["speechToText", "speechToText"]);
 });
 
+it("shows a slot the universe leaves unset, and one it clears, as unset", async () => {
+  await show();
+  const speech = container.querySelector('tr[aria-label="Speech-to-text"]')!;
+  expect(speech.textContent).toContain("No default selected");
+  expect([...speech.querySelectorAll("button")].map((node) => node.textContent)).toEqual(["Choose model"]);
+  const row = () => container.querySelector('tr[aria-label="Agent runs"]')!;
+  expect(row().textContent).toContain("OpenAI · gpt-6-sol");
+  await act(async () => [...row().querySelectorAll("button")].find((button) => button.textContent === "Clear")!.click());
+  await settleQueries(client);
+  expect(row().textContent).toContain("No default selected");
+  expect(row().textContent).not.toContain("gpt-6-sol");
+});
+
 it("warns on a provider's details that a header credential has no value", async () => {
   const gateway = {
-    providerId: "gateway", credentialId: "model:gateway", usableForModels: true, providerKind: "modelEndpoint", displayName: "Gateway",
-    config: { type: "modelEndpoint", endpoint: { baseUrl: "https://gateway.example/v1", apiKinds: ["openai:completions"], headers: { "x-tenant-key": { type: "credential", grantId: "tracker" } } } },
-    hasCredential: true, status: "active", createdAtMs: 1, updatedAtMs: 1,
+    providerId: "gateway", providerRowId: "model:gateway", usableForModels: true, providerKind: "modelEndpoint", displayName: "Gateway",
+    config: { type: "modelEndpoint", endpoint: { baseUrl: "https://gateway.example/v1", apiKinds: ["openai:completions"], headers: { "x-tenant-key": { type: "credential", credentialId: "tracker" } } } },
+    hasSecret: true, status: "active", createdAtMs: 1, updatedAtMs: 1,
   };
-  const tracker = { grantId: "tracker", providerId: "static", providerKind: "staticToken", displayName: "Gateway tenant key", status: "active", exposure: "brokered", hasAccessToken: false };
+  const tracker = { credentialId: "tracker", providerId: "static", providerKind: "staticToken", displayName: "Gateway tenant key", status: "active", exposure: "brokered", hasSecret: false };
   const implementation = mocks.api.getMockImplementation()!;
   mocks.api.mockImplementation(async (method, path, body) => {
-    if (path.endsWith("/secrets")) return { providers: [gateway], grants: [tracker] };
+    if (path.endsWith("/secrets")) return { providers: [gateway], credentials: [tracker] };
     return implementation(method, path, body);
   });
   await show();
@@ -248,13 +262,13 @@ it("warns on a provider's details that a header credential has no value", async 
 });
 
 const keylessGateway = {
-  providerId: "gateway", credentialId: "model:gateway", usableForModels: true, providerKind: "modelApiKey", displayName: "Gateway",
+  providerId: "gateway", providerRowId: "model:gateway", usableForModels: true, providerKind: "modelApiKey", displayName: "Gateway",
   config: { type: "modelApiKey", endpoint: { baseUrl: "https://gateway.example/v1", apiKinds: ["openai:completions"] } },
-  hasCredential: false, status: "active", createdAtMs: 1, updatedAtMs: 1,
+  hasSecret: false, status: "active", createdAtMs: 1, updatedAtMs: 1,
 };
 const keylessOpenAi = {
-  providerId: "openai", credentialId: "model:openai", usableForModels: true, providerKind: "modelApiKey", displayName: "OpenAI production",
-  config: { type: "modelApiKey", endpoint: null }, hasCredential: false, status: "active", createdAtMs: 1, updatedAtMs: 1,
+  providerId: "openai", providerRowId: "model:openai", usableForModels: true, providerKind: "modelApiKey", displayName: "OpenAI production",
+  config: { type: "modelApiKey", endpoint: null }, hasSecret: false, status: "active", createdAtMs: 1, updatedAtMs: 1,
 };
 
 /// The two API-key providers above, declared without their keys; discovery
@@ -263,16 +277,16 @@ function withKeylessProviders() {
   const providers: Record<string, unknown>[] = [keylessGateway, keylessOpenAi];
   const implementation = mocks.api.getMockImplementation()!;
   mocks.api.mockImplementation(async (method, path, body) => {
-    if (path.endsWith("/secrets")) return { providers: [...providers], grants: [] };
+    if (path.endsWith("/secrets")) return { providers: [...providers], credentials: [] };
     if (path.endsWith("/models")) {
       return { models: [], providers: providers.map((provider) => ({
         providerId: provider.providerId, apiKinds: ["openai:completions"], error: null,
-        credential: provider.hasCredential ? "configured" : "missing", credentialSource: "universe",
+        credential: provider.hasSecret ? "configured" : "missing", credentialSource: "universe",
       })) };
     }
     if (path.endsWith("/integrations/model-keys")) {
       const index = providers.findIndex((provider) => provider.providerId === body.provider);
-      providers[index] = { ...providers[index], hasCredential: true };
+      providers[index] = { ...providers[index], hasSecret: true };
       return providers[index];
     }
     return implementation(method, path, body);
@@ -323,7 +337,7 @@ it("sets the first key of a built-in provider from the callout and keeps its set
   await typePassword("sk-first");
   await submitDialog("Set key");
   const put = mocks.api.mock.calls.find(([, path]) => String(path).endsWith("/integrations/model-keys"))!;
-  expect(put[2]).toEqual({ provider: "openai", credential: "sk-first", replace: true, displayName: "OpenAI production" });
+  expect(put[2]).toEqual({ provider: "openai", secret: "sk-first", replace: true, displayName: "OpenAI production" });
   expect(callout()?.textContent).toContain("1 model provider needs an API key");
   expect(rowOf("OpenAI production").textContent).not.toContain("No API key yet");
 });
@@ -342,7 +356,7 @@ it("sets the key of a compatible provider from the callout and requires one", as
   await typePassword("gateway-key");
   await submitDialog("Set key");
   const put = mocks.api.mock.calls.find(([, path]) => String(path).endsWith("/integrations/model-keys"))!;
-  expect(put[2]).toMatchObject({ provider: "gateway", credential: "gateway-key", replace: true, endpoint: { baseUrl: "https://gateway.example/v1", apiKinds: ["openai:completions"] } });
+  expect(put[2]).toMatchObject({ provider: "gateway", secret: "gateway-key", replace: true, endpoint: { baseUrl: "https://gateway.example/v1", apiKinds: ["openai:completions"] } });
 });
 
 it("says a provider without a key has no models yet instead of a discovery failure", async () => {
@@ -384,5 +398,55 @@ it("saves a keyed compatible provider's settings without asking for its key agai
   await submitDialog("Save provider");
   const put = mocks.api.mock.calls.find(([, path]) => String(path).endsWith("/integrations/model-keys"))!;
   expect(put[2]).toMatchObject({ provider: "gateway", replace: true });
-  expect(put[2]).not.toHaveProperty("credential");
+  expect(put[2]).not.toHaveProperty("secret");
+});
+
+const TEAM = "6c696768-7473-4065-8064-0000000000a1";
+const sharedOpenAi = {
+  providerId: "openai", providerRowId: "model:openai", usableForModels: true, providerKind: "modelApiKey", displayName: "Team OpenAI",
+  config: { type: "modelApiKey", endpoint: null }, hasSecret: true, status: "active", vault: TEAM, bindable: false, createdAtMs: 1, updatedAtMs: 1,
+};
+/// A universe with a shared vault, Team, whose OpenAI provider it uses, and
+/// optionally a provider of its own.
+function withSharedVault(own: Record<string, unknown>[] = []) {
+  const implementation = mocks.api.getMockImplementation()!;
+  mocks.api.mockImplementation(async (method, path, body) => {
+    if (path.endsWith("/secrets")) return { providers: own, credentials: [], shared: { providers: [sharedOpenAi], credentials: [] } };
+    if (path.endsWith("/vaults")) return { vaults: [{ vaultId: "universe", own: true, position: 0, handle: null, displayName: null }, { vaultId: TEAM, own: false, position: 1, handle: "team", displayName: "Team" }] };
+    return implementation(method, path, body);
+  });
+}
+
+it("shows a provider from a shared vault with its vault and nothing to change it with", async () => {
+  withSharedVault();
+  await show();
+  expect(rowOf("Team OpenAI").textContent).toContain("Shared from vault Team");
+  expect(container.textContent).toContain("Adding your own provider with the same ID replaces the shared one in this universe.");
+  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Details for Team OpenAI"]')!.click());
+  await settleQueries(client);
+  const dialog = document.body.querySelector('[role="dialog"]')!;
+  expect(dialog.querySelector('[data-slot="info-box"]')?.textContent).toContain("Shared from vault TeamA Platform Admin manages it; it cannot be changed here.");
+  expect(dialog.textContent).toContain("Available models");
+  expect(button("Replace key")).toBeUndefined();
+  expect(button("Set key")).toBeUndefined();
+  expect(button("Edit provider")).toBeUndefined();
+  expect(button("Remove key")).toBeUndefined();
+  expect(button("Remove provider")).toBeUndefined();
+  expect(mocks.api.mock.calls.filter(([method]) => method !== "GET")).toEqual([]);
+});
+
+it("lists the universe's own provider instead of a shared one with the same ID, and still lets one be added", async () => {
+  withSharedVault([{ ...sharedOpenAi, displayName: "Our OpenAI", vault: "universe" }]);
+  await show();
+  const rows = [...container.querySelectorAll("table:has(thead) tbody tr")].map((row) => row.textContent ?? "");
+  expect(rows).toHaveLength(1);
+  expect(rows[0]).toContain("Our OpenAI");
+  expect(rows[0]).not.toContain("Shared from");
+  expect(button("Add provider")).toBeDefined();
+});
+
+it("offers a model endpoint's headers only the universe's own credentials", async () => {
+  await show("/?add=openAiCompatible");
+  expect(mocks.api.mock.calls.some(([, path]) => path === "/api/ui/universes/universe/credentials?scope=own")).toBe(true);
+  expect(mocks.api.mock.calls.some(([, path]) => String(path).endsWith("/credentials"))).toBe(false);
 });

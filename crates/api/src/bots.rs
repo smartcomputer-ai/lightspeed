@@ -287,7 +287,7 @@ impl fmt::Display for BotTriggerKind {
 
 /// How an inbound webhook proves it comes from the sender: possession of
 /// the URL token, or additionally an HMAC-SHA256 over the raw body with a
-/// secret leased from a retrievable grant.
+/// secret leased from a retrievable credential.
 #[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(
     tag = "scheme",
@@ -298,7 +298,7 @@ pub enum WebhookVerification {
     #[default]
     Token,
     HmacSha256 {
-        grant_id: String,
+        credential_id: String,
         header: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prefix: Option<String>,
@@ -326,7 +326,7 @@ pub enum PollHttpMethod {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PollHttpAuth {
-    pub grant_id: String,
+    pub credential_id: String,
     /// Header carrying the credential; default `authorization`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header: Option<String>,

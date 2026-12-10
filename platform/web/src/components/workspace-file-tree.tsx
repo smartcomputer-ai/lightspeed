@@ -438,7 +438,7 @@ function EntryRow({
         "data-workspace-drop-target": dropTarget || undefined,
         "aria-expanded": undefined,
         tabIndex: -1,
-        draggable: drag.draggable,
+        draggable: drag.draggable(path),
         onDragStart: (event) => drag.onDragStart(event, path),
         onClick: () => onFocusPath(path),
         "data-menu-open": menuOpen || undefined,

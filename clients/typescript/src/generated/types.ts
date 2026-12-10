@@ -4,8 +4,9 @@
  */
 
 /**
- * Who sees a root's tree. Sessions start unshared (`restricted`) and are
- * shared with the universe once, one way; everything else is shared.
+ * Who sees a root's tree. Sessions start unshared (`restricted`), may be
+ * shared with the universe, and may be made unshared again; everything
+ * else is shared.
  */
 export type Visibility = "universe" | "restricted";
 export type ToolKindView =
@@ -46,6 +47,8 @@ export type AgentApiErrorKind =
   | "unauthenticated"
   | "forbidden"
   | "modelDefaultUnset"
+  | "modelNotAllowed"
+  | "inputTypeUnsupported"
   | "sessionCapabilityUnavailable"
   | "sessionBootstrapFailed"
   | "sessionExecutionStopped"
@@ -435,7 +438,7 @@ export type WebhookPreset = "github";
 /**
  * How an inbound webhook proves it comes from the sender: possession of
  * the URL token, or additionally an HMAC-SHA256 over the raw body with a
- * secret leased from a retrievable grant.
+ * secret leased from a retrievable credential.
  */
 export type WebhookVerification =
   | {
@@ -443,7 +446,7 @@ export type WebhookVerification =
     }
   | {
       audience?: string | null;
-      grantId: string;
+      credentialId: string;
       header: string;
       prefix?: string | null;
       scheme: "hmac-sha256";
@@ -684,6 +687,10 @@ export type TokenEstimateQualityView = "exact" | "providerCounted" | "estimated"
 export type InputAdmissionFailureKind = "unsupportedMedia" | "blobMissing" | "admissionRejected";
 export type ContextAppendStatus = "applied" | "unchanged" | "failed";
 export type ContextCompactionMode = "disabled" | "providerTriggered" | "providerStandalone";
+/**
+ * Where the compaction mode that applies came from.
+ */
+export type ContextCompactionModeSource = "session" | "model" | "engine";
 export type ContextCompactionStatus = "succeeded" | "failed";
 export type ContextCompactionStrategy =
   "disabled" | "providerTriggered" | "modelSummary" | "nativePreferred";
@@ -756,12 +763,22 @@ export type ContextRemovalReason = "providerCompacted" | "inputRejected";
 export type ContextRemoveStatus = "removed" | "absent" | "failed";
 export type ContextReplaceStatus = ("replaced" | "failed") | "unchanged" | "absent";
 /**
- * On a grant, how its token is obtained; on a provider, what it configures.
+ * Where a credential's plain value may go, fixed when it is created.
+ */
+export type CredentialExposure = "brokered" | "retrievable";
+/**
+ * How the runtime refreshes the token set of an OAuth credential.
+ */
+export type CredentialOAuthKind = "mcp" | "custom";
+export type TokenEndpointAuthMethod = "clientSecretBasic" | "clientSecretPost" | "none";
+/**
+ * On a credential, how its token is obtained; on a provider, what it
+ * configures.
  * `staticToken` is a pasted secret, sent under whatever header its consumer
  * uses. `mcpOAuth` and `customOAuth` are OAuth with discovered or configured
  * endpoints. `gitHubApp` is a GitHub App, whose installation tokens are minted
  * on demand. The `model*` kinds configure model providers; `modelEndpoint`
- * is a provider without a credential and never appears on a grant.
+ * is a provider without a credential and never appears on a credential.
  */
 export type CredentialProviderKind =
   | "staticToken"
@@ -771,13 +788,7 @@ export type CredentialProviderKind =
   | "modelApiKey"
   | "modelOAuth"
   | "modelEndpoint";
-export type TokenEndpointAuthMethod = "clientSecretBasic" | "clientSecretPost" | "none";
-/**
- * Where a credential's plain value may go, fixed when it is created.
- */
-export type CredentialGrantExposure = "brokered" | "retrievable";
-export type CredentialFlowStatus = "pending" | "completed" | "failed" | "expired";
-export type CredentialGrantStatus = "active" | "needsReauth" | "revoked" | "failed";
+export type CredentialStatus = "active" | "needsReauth" | "revoked" | "failed";
 export type CredentialProviderConfigInput =
   | {
       apiBaseUrl?: string | null;
@@ -790,8 +801,8 @@ export type CredentialProviderConfigInput =
     }
   | {
       audience?: string | null;
+      credentialId: string;
       endpoint?: ModelEndpointConfig | null;
-      grantId: string;
       type: "modelOAuth";
     }
   | {
@@ -809,8 +820,17 @@ export type RequestHeader =
       value: string;
     }
   | {
-      grantId: string;
+      credentialId: string;
       type: "credential";
+      /**
+       * The vault that holds the credential. On an MCP server header:
+       * a shared vault's id or handle, or the universe's id for its own
+       * vault; omit it to have the credential looked up through the
+       * universe's vaults when the server is written. Reads return the
+       * vault id. Not accepted on a model provider's endpoint header,
+       * whose credential is always in the provider's own vault.
+       */
+      vault?: string | null;
     };
 /**
  * Non-secret, provider-specific configuration. New providers add a
@@ -828,8 +848,8 @@ export type CredentialProviderConfigView =
     }
   | {
       audience?: string | null;
+      credentialId: string;
       endpoint?: ModelEndpointConfig | null;
-      grantId: string;
       type: "modelOAuth";
     }
   | {
@@ -837,6 +857,15 @@ export type CredentialProviderConfigView =
       type: "modelEndpoint";
     };
 export type CredentialProviderStatus = "active" | "needsConfiguration" | "disabled";
+/**
+ * An input type a model accepts.
+ */
+export type ModelInputType = "text" | "image" | "pdf";
+/**
+ * Whether pickers offer a model. `denied` also refuses it.
+ */
+export type ModelCatalogVisibility = "shown" | "hidden" | "denied";
+export type ModelCatalogSourceKind = "builtIn" | "deployment";
 export type UniverseDeletionStep = "intake" | "workflows" | "environments" | "storage";
 /**
  * Current state after the immediate deletion fence has been applied.
@@ -844,12 +873,26 @@ export type UniverseDeletionStep = "intake" | "workflows" | "environments" | "st
 export type UniverseDeletionState = "deleting" | "deleted";
 export type EnvironmentCredentialSourceView =
   | {
-      grantId: string;
-      type: "authGrant";
+      credentialId: string;
+      type: "credential";
+      /**
+       * The vault that holds the credential: a shared vault's id or
+       * handle, or the universe's id for its own vault. Omit it to have
+       * the credential looked up through the universe's vaults when it is
+       * bound. Reads return the vault id.
+       */
+      vault?: string | null;
     }
   | {
       providerId: string;
-      type: "authProviderCredential";
+      type: "providerKey";
+      /**
+       * The vault that holds the provider: a shared vault's id or
+       * handle, or the universe's id for its own vault. Omit it to have
+       * the provider looked up through the universe's vaults when it is
+       * bound. Reads return the vault id.
+       */
+      vault?: string | null;
     };
 export type SessionJobCancelScopeView = "job" | "dependents";
 /**
@@ -935,6 +978,10 @@ export type ExternalSessionConfigKind = "external";
  * are separate: several purposes may use the same provider API.
  */
 export type ModelDefaultSlot = "agentRun" | "speechToText";
+/**
+ * Why the deployment refuses a model, in the order checked.
+ */
+export type ModelRefusalCause = "denied" | "inDenyList" | "notInAllowList" | "noToolSupport";
 export type InteractionAction = "accept" | "decline";
 /**
  * The value a field takes: text is a string, a number a JSON number, a
@@ -1020,12 +1067,19 @@ export type McpServerAuthPolicy =
       type: "requiredOAuth";
     };
 /**
- * Non-secret universe credential selected by this configured MCP server.
- * Token material remains in the credentials subsystem and is never returned.
+ * Non-secret credential selected by this configured MCP server. Token
+ * material remains in the credentials subsystem and is never returned.
  */
 export type McpServerCredential = {
-  grantId: string;
-  type: "authGrant";
+  credentialId: string;
+  type: "credential";
+  /**
+   * The vault that holds the credential: a shared vault's id or
+   * handle, or the universe's id for its own vault. Omit it to have
+   * the credential looked up through the universe's vaults when the
+   * server is written. Reads return the vault id.
+   */
+  vault?: string | null;
 };
 /**
  * Who connects to the server and runs its tools. `runtime`, the default, means
@@ -1054,8 +1108,8 @@ export type McpServerToolsDiscoverResponse =
     };
 export type McpToolDiscoveryFailureCode =
   | "credentialAbsent"
-  | "grantNeedsReauth"
-  | "grantAudienceMismatch"
+  | "credentialNeedsReauth"
+  | "credentialAudienceMismatch"
   | "unauthorized"
   | "forbidden"
   | "additionalConsentRequired"
@@ -1079,6 +1133,10 @@ export type MethodAccess =
     }
   | {
       kind: "deployment";
+    }
+  | {
+      action: VaultAction;
+      kind: "vault";
     };
 /**
  * What a public method does, independent of its operation ID. This classifies
@@ -1105,6 +1163,11 @@ export type UniverseAction =
   | "useResource"
   | "configureResource";
 /**
+ * What a vault method does to the vault it addresses, for gates built on
+ * this contract.
+ */
+export type VaultAction = "read" | "configure";
+/**
  * The API family of a method, published for external authorization gates.
  * `initialize` and `universe/watch` have no single family.
  */
@@ -1125,16 +1188,30 @@ export type MethodGroup =
   | "environments"
   | "credentials"
   | "credentials/lease"
-  | "deployment/environment-providers";
+  | "providers"
+  | "deployment/environment-providers"
+  | "deployment/vaults"
+  | "deployment/model-catalog"
+  | "vaults";
 /**
  * Where a method names the session it acts on, so a gate can decide per
  * session without a hand-written table. A creation method may name one that
  * does not exist yet.
  */
 export type MethodTarget = "sessionId";
+/**
+ * A layer of model facts: data built into Lightspeed, what the provider's
+ * model list reports, and the deployment's catalog files.
+ */
+export type ModelFactSource = "builtIn" | "provider" | "deployment";
 export type ModelSource = "provider";
+/**
+ * Whether pickers offer a model. Denied models are never listed, so they
+ * have no visibility on the wire.
+ */
+export type ModelVisibility = "shown" | "hidden";
 export type ModelProviderCredentialStatus = "configured" | "missing" | "invalid" | "notRequired";
-export type ModelProviderCredentialSource = "none" | "universe" | "deployment";
+export type ModelProviderCredentialSource = "universe" | "vault" | "none";
 export type ProfileSource =
   | {
       kind: "named";
@@ -2214,11 +2291,11 @@ export interface SessionConfig {
 }
 export interface ContextConfig {
   /**
-   * Omitted policies resolve to harness-managed standalone compaction. Disabled permits explicit API compaction but never automatic compaction or context-limit recovery.
+   * Omitted, the run's model default applies, else harness-managed standalone compaction, resolved for each run. Disabled permits explicit API compaction but never automatic compaction or context-limit recovery.
    */
   compaction?: CompactionPolicy | null;
   /**
-   * Optional input capacity override for this model route. Omission uses reported capacity where available; unknown limits recover from context-length errors. Where a limit is known, a run start or steering holding one text entry over it is refused with `invalidRequest`.
+   * Optional input capacity override for this model route. Omission uses the limit known for the run's model (built-in data, the provider, or the deployment); unknown limits recover from context-length errors. Where a limit is known, a run start or steering holding one text entry over it is refused with `invalidRequest`.
    */
   inputLimitTokens?: number | null;
 }
@@ -2555,6 +2632,9 @@ export interface WebSearchFeature {
  * ride `session/runs/start`.
  */
 export interface GenerationConfig {
+  /**
+   * Omitted, the model's default applies, else the adapter's.
+   */
   maxOutputTokens?: number | null;
   /**
    * Whether the model may call several tools in one turn; absent leaves
@@ -2569,7 +2649,9 @@ export interface GenerationConfig {
   processingTier?: ModelProcessingTier | null;
   /**
    * Reasoning effort tier as a provider-native string (e.g. "none",
-   * "high", "xhigh", "max"); validated against the session's provider.
+   * "high", "xhigh", "max"); validated against the model's
+   * `reasoningEfforts` when known, else the API kind's vocabulary. Omitted,
+   * the model's default applies, else the provider's.
    */
   reasoningEffort?: string | null;
   toolChoice?: ToolChoice | null;
@@ -2937,7 +3019,7 @@ export interface BotDeliverPolicy {
  */
 export interface PollHttpAuth {
   audience?: string | null;
-  grantId: string;
+  credentialId: string;
   /**
    * Header carrying the credential; default `authorization`.
    */
@@ -3403,10 +3485,19 @@ export interface ContextCompactionView {
    * shows no reported capacity: that is resolved for each run as it is prepared.
    */
   inputLimitTokens?: number | null;
+  /**
+   * Where `requestedMode` came from.
+   */
+  modeSource: ContextCompactionModeSource;
   observedTokens?: number | null;
   pending: boolean;
   queued: boolean;
   recoveryAttempts: number;
+  /**
+   * The mode that applies: the session's, else the default recorded for the
+   * run's model, else standalone. Sessions opened before model defaults keep
+   * the standalone policy written into their settings.
+   */
   requestedMode: ContextCompactionMode;
   thresholdSource: ContextCompactionThresholdSource;
 }
@@ -3558,288 +3649,151 @@ export interface ContextView {
   revision: number;
 }
 /**
- * Register an OAuth client configuration. `client_secret` is the second
- * deliberate inbound-plaintext path after `credentials/grants/import`: it is
- * encrypted on receipt and never returned by any method. `Debug` output
- * redacts it; request logging must never echo these params.
+ * Create a new credential, under the given id or an allocated one; an id
+ * already in use is a conflict. Without `oauth` it is a token credential;
+ * with it, an OAuth token set the runtime keeps refreshing. Together with
+ * [`CredentialPutParams`] this is the deliberate inbound-plaintext path:
+ * `secret` and the secrets in `oauth` are encrypted on receipt and never
+ * returned by any method. `Debug` output redacts them; request logging must
+ * never echo these params.
  */
-export interface CredentialClientCreateParams {
+export interface CredentialCreateParams {
   audience?: string | null;
-  authorizationEndpoint: string;
-  authorizationResponseIssParameterSupported?: boolean;
-  authorizationServerIssuer?: string | null;
-  authorizationServerScopesSupported?: string[];
-  clientId?: string | null;
-  clientSecret?: string | null;
-  displayName?: string | null;
-  providerId?: string | null;
-  providerKind: CredentialProviderKind;
-  remoteClientId: string;
-  scopesDefault?: string[];
-  tokenEndpoint: string;
-  tokenEndpointAuthMethod?: TokenEndpointAuthMethod | null;
-}
-export interface CredentialClientCreateResponse {
-  client: OAuthClientView;
-}
-export interface OAuthClientView {
-  audience?: string | null;
-  authorizationEndpoint: string;
-  authorizationResponseIssParameterSupported?: boolean;
-  authorizationServerIssuer?: string | null;
-  authorizationServerScopesSupported?: string[];
-  clientId: string;
-  createdAtMs: number;
-  displayName?: string | null;
-  hasClientSecret: boolean;
-  providerId: string;
-  providerKind: CredentialProviderKind;
-  remoteClientId: string;
-  scopesDefault?: string[];
-  tokenEndpoint: string;
-  tokenEndpointAuthMethod: TokenEndpointAuthMethod;
-  updatedAtMs: number;
-}
-export interface CredentialClientDeleteParams {
-  clientId: string;
-}
-export interface CredentialClientDeleteResponse {
-  client: OAuthClientView;
-}
-export interface CredentialClientListParams {}
-export interface CredentialClientListResponse {
-  clients?: OAuthClientView[];
-}
-export interface CredentialClientReadParams {
-  clientId: string;
-}
-export interface CredentialClientReadResponse {
-  client: OAuthClientView;
-}
-export interface CredentialFlowStartParams {
-  audience?: string | null;
-  clientId: string;
-  exposure?: CredentialGrantExposure & string;
-  scopes?: string[] | null;
-}
-export interface CredentialFlowStartResponse {
-  /**
-   * Authorization URL the user must open. It embeds the one-time `state`;
-   * treat it as sensitive and do not log it server-side.
-   */
-  authorizeUrl: string;
-  expiresAtMs: number;
-  flowId: string;
-}
-export interface CredentialFlowStatusParams {
-  flowId: string;
-}
-export interface CredentialFlowStatusResponse {
-  flow: CredentialFlowView;
-}
-export interface CredentialFlowView {
-  clientId: string;
-  createdAtMs: number;
-  error?: string | null;
-  expiresAtMs: number;
-  flowId: string;
-  grantId?: string | null;
-  providerId: string;
-  status: CredentialFlowStatus;
-  updatedAtMs: number;
-}
-export interface CredentialGitHubInstallationGrantParams {
-  displayName?: string | null;
-  exposure?: CredentialGrantExposure & string;
-  grantId?: string | null;
-  installationId: number;
-  providerId: string;
-}
-export interface CredentialGitHubInstallationGrantResponse {
-  grant: CredentialGrantView;
-}
-export interface CredentialGrantView {
-  audience?: string | null;
-  createdAtMs: number;
-  /**
-   * Who created the grant. Attribution only; it confers no access.
-   */
-  createdBy: Attribution;
+  credentialId?: string | null;
   displayName?: string | null;
   expiresAtMs?: number | null;
-  exposure: CredentialGrantExposure;
-  grantId: string;
+  exposure?: CredentialExposure & string;
   /**
-   * Whether the credential holds a value. False for a token credential
-   * declared without one: every use of it fails until a value is set.
-   */
-  hasAccessToken: boolean;
-  hasRefreshToken: boolean;
-  lastLeasedAtMs?: number | null;
-  leaseCount: number;
-  /**
-   * Non-secret provider-specific metadata (for GitHub App installation
-   * grants: installation id, account, permissions, repository selection).
-   */
-  metadata?: {
-    [k: string]: unknown;
-  };
-  providerId: string;
-  providerKind: CredentialProviderKind;
-  scopes?: string[];
-  status: CredentialGrantStatus;
-  subjectHint?: string | null;
-  updatedAtMs: number;
-}
-export interface CredentialGitHubInstallationListParams {
-  providerId: string;
-}
-export interface CredentialGitHubInstallationListResponse {
-  installations?: GitHubInstallationView[];
-}
-export interface GitHubInstallationView {
-  accountLogin?: string | null;
-  installationId: number;
-  /**
-   * Fine-grained permission map as GitHub reports it.
-   */
-  permissions?: {
-    [k: string]: unknown;
-  };
-  repositorySelection?: string | null;
-}
-/**
- * Import a new token credential as a credential grant, under the given id or an
- * allocated one; an id already in use is a conflict. Together with
- * [`CredentialGrantPutParams`] this is the deliberate inbound-plaintext path:
- * `token` is encrypted on receipt and is never returned by any method. `Debug` output redacts the token; request
- * logging must never echo these params.
- */
-export interface CredentialGrantImportParams {
-  audience?: string | null;
-  displayName?: string | null;
-  expiresAtMs?: number | null;
-  exposure?: CredentialGrantExposure & string;
-  grantId?: string | null;
-  /**
-   * Non-secret, caller-defined metadata stored on the grant and returned
+   * Non-secret, caller-defined metadata stored on the credential and returned
    * by reads (for example which system a pasted token belongs to). Must
    * be a JSON object; never put secret material here.
    */
   metadata?: {
     [k: string]: unknown;
   };
+  /**
+   * Present when the credential is an OAuth token set the caller obtained
+   * (for example the Platform after a sign-in). `secret` is then the access
+   * token; the runtime refreshes it with these settings.
+   */
+  oauth?: CredentialOAuthSettings | null;
   providerId?: string | null;
   scopes?: string[];
+  /**
+   * The credential's secret.
+   */
+  secret: string;
   subjectHint?: string | null;
-  token: string;
-}
-export interface CredentialGrantImportResponse {
-  grant: CredentialGrantView;
-}
-/**
- * Request a current access-token lease for a retrievable grant. Callers must
- * cache only in memory until shortly before `expiresAtMs` (or for at most
- * five minutes when it is absent), re-lease after target 401/403 responses,
- * and never persist the token or place it in a workflow payload.
- */
-export interface CredentialGrantLeaseParams {
-  audience?: string | null;
-  grantId: string;
-}
-export interface CredentialGrantLeaseResponse {
-  expiresAtMs?: number | null;
-  grantId: string;
-  providerKind: CredentialProviderKind;
-  token: string;
-}
-export interface CredentialGrantListParams {
-  status?: CredentialGrantStatus | null;
-}
-export interface CredentialGrantListResponse {
-  grants?: CredentialGrantView[];
+  /**
+   * The vault: a universe's id for the universe's own vault, or a shared
+   * vault's UUID or handle.
+   */
+  vault: string;
 }
 /**
- * Declare a token credential (`staticToken`): its id, its settings and,
- * optionally, the token it holds. A credential that is missing is created.
- * One that exists has its settings replaced by these (an absent field is
- * unset). Declaring it again changes nothing.
- *
- * With `token`, the credential's value is set, or replaced when it holds a
- * different one, so MCP servers, headers, bot polls and environment
- * variables referencing the id use the new value from their next request or
- * process. Without `token`, a missing credential is created without a value
- * (`hasAccessToken: false`), and an existing one keeps the value it holds.
- * A credential without a value can be referenced like any other, but every
- * use of it fails until a value is set by declaring it again with `token`.
- *
- * `token` is encrypted on receipt and never returned; `Debug` output redacts
- * it and request logging must never echo these params.
+ * The renewal settings of an OAuth token set created through
+ * `credentials/create`. `refreshToken` and `clientSecret` are encrypted on
+ * receipt and never returned; `Debug` output redacts them.
  */
-export interface CredentialGrantPutParams {
+export interface CredentialOAuthSettings {
+  authorizationEndpoint: string;
+  /**
+   * Client id the authorization server issued (or the client-id metadata
+   * document URL).
+   */
+  clientId: string;
+  clientSecret?: string | null;
+  /**
+   * The authorization server's issuer identifier.
+   */
+  issuer?: string | null;
+  /**
+   * `mcp` refreshes by the MCP authorization profile (resource-bound);
+   * `custom` by a plain refresh-token grant.
+   */
+  kind: CredentialOAuthKind;
+  /**
+   * Without it the credential cannot be refreshed and needs a new sign-in
+   * once the access token expires.
+   */
+  refreshToken?: string | null;
+  /**
+   * Scopes the authorization server advertises.
+   */
+  scopesSupported?: string[];
+  tokenEndpoint: string;
+  /**
+   * Defaults to `clientSecretBasic` with a secret, `none` without.
+   */
+  tokenEndpointAuthMethod?: TokenEndpointAuthMethod | null;
+}
+export interface CredentialCreateResponse {
+  credential: CredentialView;
+}
+export interface CredentialView {
   audience?: string | null;
+  createdAtMs: number;
+  /**
+   * Who created the credential. Attribution only; it confers no access.
+   */
+  createdBy: Attribution;
+  credentialId: string;
   displayName?: string | null;
-  /**
-   * Report what the declaration would do without doing it.
-   */
-  dryRun?: boolean;
-  /**
-   * When the token expires. Absent means it does not expire.
-   */
   expiresAtMs?: number | null;
+  exposure: CredentialExposure;
+  hasRefreshToken: boolean;
   /**
-   * Whether the plain token may be leased to a service or bound into an
-   * environment. It cannot be changed afterwards.
+   * Whether the credential holds a secret. False for a token credential
+   * declared without one: every use of it fails until a secret is set.
    */
-  exposure?: CredentialGrantExposure & string;
-  grantId: string;
+  hasSecret: boolean;
+  lastLeasedAtMs?: number | null;
+  leaseCount: number;
   /**
-   * Non-secret, caller-defined metadata. Must be a JSON object; never put
-   * secret material here.
+   * Non-secret provider-specific metadata (for GitHub App installation
+   * credentials: installation id, account, permissions, repository selection).
    */
   metadata?: {
     [k: string]: unknown;
   };
-  /**
-   * Label recorded on the credential; `static` when absent. It cannot be
-   * changed afterwards.
-   */
-  providerId?: string | null;
+  providerId: string;
+  providerKind: CredentialProviderKind;
   scopes?: string[];
+  status: CredentialStatus;
   subjectHint?: string | null;
+  updatedAtMs: number;
   /**
-   * The credential's value. Absent creates a missing credential without
-   * a value and keeps the value of one that exists.
+   * Id of the vault that holds the credential. A universe's own vault has
+   * the universe's id.
    */
-  token?: string | null;
+  vault: string;
 }
-export interface CredentialGrantPutResponse {
+/**
+ * Request a current access-token lease for a retrievable credential. Callers must
+ * cache only in memory until shortly before `expiresAtMs` (or for at most
+ * five minutes when it is absent), re-lease after target 401/403 responses,
+ * and never persist the token or place it in a workflow payload.
+ */
+export interface CredentialLeaseParams {
+  audience?: string | null;
+  credentialId: string;
+}
+export interface CredentialLeaseResponse {
+  credentialId: string;
+  expiresAtMs?: number | null;
+  providerKind: CredentialProviderKind;
+  token: string;
+}
+export interface CredentialListParams {
+  status?: CredentialStatus | null;
   /**
-   * False when the credential already existed.
+   * The vault: a universe's id for the universe's own vault, or a shared
+   * vault's UUID or handle.
    */
-  created: boolean;
-  /**
-   * The credential as declared: as it is now, or as it would be for a
-   * dry run.
-   */
-  grant: CredentialGrantView;
-  /**
-   * True when the value of a credential that already existed changed:
-   * it held a different token, or it had none and `token` set its first.
-   */
-  tokenReplaced: boolean;
+  vault: string;
 }
-export interface CredentialGrantReadParams {
-  grantId: string;
-}
-export interface CredentialGrantReadResponse {
-  grant: CredentialGrantView;
-}
-export interface CredentialGrantRevokeParams {
-  grantId: string;
-}
-export interface CredentialGrantRevokeResponse {
-  grant: CredentialGrantView;
+export interface CredentialListResponse {
+  credentials?: CredentialView[];
 }
 export interface ModelEndpointConfig {
   apiKinds: string[];
@@ -3856,33 +3810,50 @@ export interface ModelEndpointConfig {
   };
 }
 /**
- * Register a credential provider. `credential` (for GitHub Apps: the private
- * key PEM) is the third deliberate inbound-plaintext path: it is encrypted
+ * Register a credential provider. `secret` (a model API key, or for GitHub
+ * Apps the private key PEM) is the third deliberate inbound-plaintext path: it is encrypted
  * on receipt and never returned by any method. `Debug` output redacts it;
  * request logging must never echo these params.
  */
 export interface CredentialProviderCreateParams {
+  /**
+   * Whether a model API key provider's stored key may be bound into an
+   * environment. Omit it to allow it: a provider is created only in a
+   * universe's own vault, where that is the default.
+   */
+  bindable?: boolean | null;
   config: CredentialProviderConfigInput;
-  credential?: string | null;
   displayName?: string | null;
   /**
    * For a model provider, `openai` and `model:openai` register the same
    * credential registry ID, `model:openai`. GitHub App IDs are used as supplied.
    */
   providerId?: string | null;
+  secret?: string | null;
+  /**
+   * The vault: a universe's id for the universe's own vault, or a shared
+   * vault's UUID or handle.
+   */
+  vault: string;
 }
 export interface CredentialProviderCreateResponse {
   provider: CredentialProviderView;
 }
 export interface CredentialProviderView {
+  /**
+   * Whether a model API key provider's stored key may be bound into an
+   * environment of a universe that can use the provider.
+   */
+  bindable: boolean;
   config: CredentialProviderConfigView;
   createdAtMs: number;
   displayName?: string | null;
   /**
-   * Whether a credential is stored. False for a `modelApiKey` provider
-   * declared without its API key: every use of it fails until one is set.
+   * Whether a secret (an API key or a GitHub App's private key) is stored.
+   * False for a `modelApiKey` provider declared without its API key: every
+   * use of it fails until one is set.
    */
-  hasCredential: boolean;
+  hasSecret: boolean;
   /**
    * Credential registry ID. Use this exact value for generic provider reads,
    * deletes, and credential references. Model providers return `model:<id>`.
@@ -3891,56 +3862,71 @@ export interface CredentialProviderView {
   providerKind: CredentialProviderKind;
   status: CredentialProviderStatus;
   updatedAtMs: number;
+  /**
+   * Id of the vault that holds the provider. A universe's own vault has
+   * the universe's id.
+   */
+  vault: string;
 }
 export interface CredentialProviderDeleteParams {
   providerId: string;
+  /**
+   * The vault: a universe's id for the universe's own vault, or a shared
+   * vault's UUID or handle.
+   */
+  vault: string;
 }
 export interface CredentialProviderDeleteResponse {
   provider: CredentialProviderView;
 }
-export interface CredentialProviderListParams {}
+export interface CredentialProviderListParams {
+  /**
+   * The vault: a universe's id for the universe's own vault, or a shared
+   * vault's UUID or handle.
+   */
+  vault: string;
+}
 export interface CredentialProviderListResponse {
   providers?: CredentialProviderView[];
 }
 /**
  * Declare a provider: its id, its configuration and, optionally, its
- * credential. A provider that is missing is created. One that exists is
+ * secret. A provider that is missing is created. One that exists is
  * rewritten in place as if it were created again under the same id, where
  * it differs: the new settings are validated before anything changes, so a
  * rejected declaration leaves the provider as it was, and sessions and
  * environment variables referencing the id keep working throughout.
  * Declaring it again changes nothing.
  *
- * The credential is managed apart from the settings: a declaration without
- * `credential` keeps the stored one, so a provider whose key was set in the
+ * The secret is managed apart from the settings: a declaration without
+ * `secret` keeps the stored one, so a provider whose key was set in the
  * UI keeps it however often its settings are declared. A `modelApiKey`
- * provider may be created without its API key (`hasCredential: false`): it
+ * provider may be created without its API key (`hasSecret: false`): it
  * can be referenced like any other, but every use of it fails until a key is
- * set by declaring it again with `credential`. A GitHub App cannot be
+ * set by declaring it again with `secret`. A GitHub App cannot be
  * created without its private key. A provider that needs no key is a
  * `modelEndpoint`; changing an existing provider to a kind that takes no
- * credential removes the one it held.
+ * secret removes the one it held.
  *
- * `credential` is encrypted on receipt and never returned; `Debug` output
+ * `secret` is encrypted on receipt and never returned; `Debug` output
  * redacts it.
  */
 export interface CredentialProviderPutParams {
   /**
-   * Remove the stored credential, leaving a `modelApiKey` provider without
-   * its API key until one is set again. Only for the kinds that take a
-   * credential, and refused for a GitHub App, which needs its private key.
-   * Excludes `credential`.
+   * Whether a model API key provider's stored key may be bound into an
+   * environment. Omit it to keep the current setting; a new provider
+   * then takes the vault's default: allowed in a universe's own vault,
+   * refused in a shared vault.
    */
-  clearCredential?: boolean;
-  config: CredentialProviderConfigInput;
+  bindable?: boolean | null;
   /**
-   * The provider's credential (a model API key, or a GitHub App's private
-   * key PEM): set, or replaced when the stored one differs. Omit to keep
-   * the stored credential; a missing `modelApiKey` provider is then
-   * created without its API key. Only the kinds that take a credential
-   * accept one. Excludes `clearCredential`.
+   * Remove the stored secret, leaving a `modelApiKey` provider without
+   * its API key until one is set again. Only for the kinds that take a
+   * secret, and refused for a GitHub App, which needs its private key.
+   * Excludes `secret`.
    */
-  credential?: string | null;
+  clearSecret?: boolean;
+  config: CredentialProviderConfigInput;
   displayName?: string | null;
   /**
    * Report what the declaration would do without doing it.
@@ -3951,6 +3937,19 @@ export interface CredentialProviderPutParams {
    * credential registry ID, `model:openai`. GitHub App IDs are used as supplied.
    */
   providerId: string;
+  /**
+   * The provider's secret (a model API key, or a GitHub App's private
+   * key PEM): set, or replaced when the stored one differs. Omit to keep
+   * the stored secret; a missing `modelApiKey` provider is then
+   * created without its API key. Only the kinds that take a secret
+   * accept one. Excludes `clearSecret`.
+   */
+  secret?: string | null;
+  /**
+   * The vault: a universe's id for the universe's own vault, or a shared
+   * vault's UUID or handle.
+   */
+  vault: string;
 }
 export interface CredentialProviderPutResponse {
   /**
@@ -3958,24 +3957,126 @@ export interface CredentialProviderPutResponse {
    */
   created: boolean;
   /**
-   * True when the credential of a provider that already existed changed:
-   * it held a different one, it had none and `credential` set its first,
-   * or it lost the one it held (`clearCredential`, or a change to a kind
-   * that takes none). False when `credential` was left out and the stored
-   * one kept.
-   */
-  credentialReplaced: boolean;
-  /**
    * The provider as declared: as it is now, or as it would be for a dry
    * run.
    */
   provider: CredentialProviderView;
+  /**
+   * True when the secret of a provider that already existed changed:
+   * it held a different one, it had none and `secret` set its first,
+   * or it lost the one it held (`clearSecret`, or a change to a kind
+   * that takes none). False when `secret` was left out and the stored
+   * one kept.
+   */
+  secretReplaced: boolean;
 }
 export interface CredentialProviderReadParams {
   providerId: string;
+  /**
+   * The vault: a universe's id for the universe's own vault, or a shared
+   * vault's UUID or handle.
+   */
+  vault: string;
 }
 export interface CredentialProviderReadResponse {
   provider: CredentialProviderView;
+}
+/**
+ * Declare a token credential (`staticToken`): its id, its settings and,
+ * optionally, the secret it holds. A credential that is missing is created.
+ * One that exists has its settings replaced by these (an absent field is
+ * unset). Declaring it again changes nothing.
+ *
+ * With `secret`, the credential's secret is set, or replaced when it holds a
+ * different one, so MCP servers, headers, bot polls and environment
+ * variables referencing the id use the new secret from their next request or
+ * process. Without `secret`, a missing credential is created without one
+ * (`hasSecret: false`), and an existing one keeps the secret it holds.
+ * A credential without a secret can be referenced like any other, but every
+ * use of it fails until a secret is set by declaring it again with `secret`.
+ *
+ * `secret` is encrypted on receipt and never returned; `Debug` output redacts
+ * it and request logging must never echo these params.
+ */
+export interface CredentialPutParams {
+  audience?: string | null;
+  credentialId: string;
+  displayName?: string | null;
+  /**
+   * Report what the declaration would do without doing it.
+   */
+  dryRun?: boolean;
+  /**
+   * When the secret expires. Absent means it does not expire.
+   */
+  expiresAtMs?: number | null;
+  /**
+   * Whether the plain secret may be leased to a service or bound into an
+   * environment. It cannot be changed afterwards.
+   */
+  exposure?: CredentialExposure & string;
+  /**
+   * Non-secret, caller-defined metadata. Must be a JSON object; never put
+   * secret material here.
+   */
+  metadata?: {
+    [k: string]: unknown;
+  };
+  /**
+   * Label recorded on the credential; `static` when absent. It cannot be
+   * changed afterwards.
+   */
+  providerId?: string | null;
+  scopes?: string[];
+  /**
+   * The credential's secret. Absent creates a missing credential without
+   * one and keeps the secret of one that exists.
+   */
+  secret?: string | null;
+  subjectHint?: string | null;
+  /**
+   * The vault: a universe's id for the universe's own vault, or a shared
+   * vault's UUID or handle.
+   */
+  vault: string;
+}
+export interface CredentialPutResponse {
+  /**
+   * False when the credential already existed.
+   */
+  created: boolean;
+  /**
+   * The credential as declared: as it is now, or as it would be for a
+   * dry run.
+   */
+  credential: CredentialView;
+  /**
+   * True when the secret of a credential that already existed changed:
+   * it held a different one, or it had none and `secret` set its first.
+   */
+  secretReplaced: boolean;
+}
+export interface CredentialReadParams {
+  credentialId: string;
+  /**
+   * The vault: a universe's id for the universe's own vault, or a shared
+   * vault's UUID or handle.
+   */
+  vault: string;
+}
+export interface CredentialReadResponse {
+  credential: CredentialView;
+}
+export interface CredentialRevokeParams {
+  credentialId: string;
+  /**
+   * The vault: a universe's id for the universe's own vault, or a shared
+   * vault's UUID or handle.
+   */
+  vault: string;
+}
+export interface CredentialRevokeResponse {
+  credential: CredentialView;
 }
 export interface DeletedSessionView {
   deletedAtMs: number;
@@ -4106,6 +4207,159 @@ export interface DeploymentEnvironmentProviderReadParams {
 export interface DeploymentEnvironmentProviderReadResponse {
   provider: DeploymentEnvironmentProviderView;
 }
+export interface DeploymentModelCatalogReadParams {}
+/**
+ * The model catalog files merged. It is read from the files alone: which
+ * models a provider lists, and the facts it reports for them, are not in it.
+ */
+export interface DeploymentModelCatalogReadResponse {
+  /**
+   * Every `models` entry, merged by key (ignoring ASCII case) across the
+   * files: the general entries first, then each provider's entries by
+   * provider id; each group by key.
+   */
+  models: ModelCatalogEntryView[];
+  /**
+   * Providers with an allow or deny list, by lowercase provider id.
+   */
+  providers: ModelCatalogProviderView[];
+  /**
+   * The files in the order they apply: the built-in files, then the
+   * deployment's files (`LIGHTSPEED_MODEL_CATALOG_FILES`) in the order
+   * given. A later file overrides only the fields it sets.
+   */
+  sources: ModelCatalogSourceView[];
+}
+/**
+ * One key of a catalog `models` mapping after every file is applied.
+ * Fields are the catalog file's; an absent field is unknown.
+ */
+export interface ModelCatalogEntryView {
+  /**
+   * Absent means every API kind of the provider.
+   */
+  apiKinds?: string[] | null;
+  defaults?: ModelSettingDefaultsView;
+  /**
+   * The file that set each known field, by catalog file key path such as
+   * `limits.output`, `pricing.cacheRead` or `defaults.reasoningEffort`.
+   */
+  fieldSources: {
+    [k: string]: string;
+  };
+  input?: ModelInputType[] | null;
+  /**
+   * The model id or glob, as the last file that wrote it spells it.
+   */
+  key: string;
+  limits?: ModelCatalogLimitsView | null;
+  /**
+   * Further ids or globs the entry matches, each with the first file that
+   * listed it. A file's fields apply to the key and the patterns that
+   * file lists.
+   */
+  match?: ModelCatalogPatternView[];
+  name?: string | null;
+  parallelToolCalls?: boolean | null;
+  pricing?: ModelPricing | null;
+  /**
+   * The provider section the entry is in; absent for a general entry,
+   * which applies whichever provider serves the model.
+   */
+  providerId?: string | null;
+  /**
+   * Why the model is hidden or denied.
+   */
+  reason?: string | null;
+  /**
+   * Effort values in the provider's vocabulary; empty means no reasoning
+   * control.
+   */
+  reasoningEfforts?: string[] | null;
+  /**
+   * Release date, `YYYY-MM-DD`.
+   */
+  released?: string | null;
+  tools?: boolean | null;
+  visibility?: ModelCatalogVisibility | null;
+}
+/**
+ * Defaults the model's catalog entry gives for settings a session and run
+ * leave unset. Each is omitted when the catalog gives none.
+ */
+export interface ModelSettingDefaultsView {
+  compaction?: CompactionPolicy | null;
+  maxOutputTokens?: number | null;
+  reasoningEffort?: string | null;
+}
+/**
+ * Token limits. `input` is the input limit; `context` is a window shared by
+ * input and output.
+ */
+export interface ModelCatalogLimitsView {
+  context?: number | null;
+  input?: number | null;
+  output?: number | null;
+}
+export interface ModelCatalogPatternView {
+  pattern: string;
+  source: string;
+}
+/**
+ * Prices in USD per million tokens, each a non-negative decimal string such
+ * as `"2"` or `"0.044"`, with no exponent. Each is omitted when unknown.
+ */
+export interface ModelPricing {
+  /**
+   * Price of input tokens read from the provider's prompt cache.
+   */
+  cacheRead?: string | null;
+  /**
+   * Price of input tokens written to the provider's prompt cache.
+   */
+  cacheWrite?: string | null;
+  input?: string | null;
+  output?: string | null;
+}
+/**
+ * A provider's model policy. A later file replaces a list whole.
+ */
+export interface ModelCatalogProviderView {
+  /**
+   * When present, only matching models are listed and usable.
+   */
+  allow?: ModelCatalogPatternListView | null;
+  /**
+   * Matching models are never listed and are refused.
+   */
+  deny?: ModelCatalogPatternListView | null;
+  providerId: string;
+}
+export interface ModelCatalogPatternListView {
+  /**
+   * Model ids or globs, as written.
+   */
+  patterns: string[];
+  /**
+   * The file that set the list.
+   */
+  source: string;
+}
+/**
+ * One catalog file.
+ */
+export interface ModelCatalogSourceView {
+  kind: ModelCatalogSourceKind;
+  /**
+   * The built-in file's name, or the path of a deployment file. Field
+   * sources name files by it.
+   */
+  name: string;
+  /**
+   * The models.dev revision the generated built-in file was made from.
+   */
+  revision?: string | null;
+}
 export interface DeploymentProviderBindingDeleteParams {
   providerId: string;
   /**
@@ -4192,6 +4446,13 @@ export interface DeploymentUniverseCreateParams {
   };
   protected?: boolean;
   universeId: string;
+  /**
+   * Shared vaults the new universe uses, by UUID or handle, in lookup
+   * order after its own vault. At most seven, each once. Ignored when the
+   * universe already exists; change them with
+   * `deployment/universes/vaults/put`.
+   */
+  vaults?: string[];
 }
 export interface DeploymentUniverseCreateResponse {
   /**
@@ -4293,6 +4554,124 @@ export interface DeploymentUniverseReadParams {
 }
 export interface DeploymentUniverseReadResponse {
   universe: DeploymentUniverseView;
+}
+export interface DeploymentUniverseVaultsPutParams {
+  /**
+   * The universe's UUID or handle.
+   */
+  universe: string;
+  /**
+   * The shared vaults the universe uses, by UUID or handle, in lookup
+   * order after its own vault, which is never listed. At most seven,
+   * each once. An empty list detaches every shared vault.
+   */
+  vaults?: string[];
+}
+export interface DeploymentVaultCreateParams {
+  displayName?: string | null;
+  /**
+   * The vault's handle: 1-63 lowercase letters, digits and hyphens,
+   * starting and ending with a letter or digit, and not in the form of a
+   * UUID. Unique among vaults.
+   */
+  handle: string;
+  /**
+   * At most 32 string entries; keys up to 64 bytes, values up to 256 bytes.
+   * Caller keys cannot start with lightspeed. Nothing in the runtime acts
+   * on them.
+   */
+  metadata?: {
+    [k: string]: string;
+  };
+  /**
+   * UUID for the new vault; omit it to have one allocated. It must not
+   * be a universe's id.
+   */
+  vaultId?: string | null;
+}
+export interface DeploymentVaultCreateResponse {
+  /**
+   * False when a vault with the handle already existed (create is
+   * idempotent by handle).
+   */
+  created: boolean;
+  vault: VaultView;
+}
+/**
+ * A shared vault. Values are never part of a view.
+ */
+export interface VaultView {
+  createdAtMs: number;
+  displayName?: string | null;
+  /**
+   * The vault's deployment-unique name. Requests may address the vault
+   * by it wherever they may by UUID.
+   */
+  handle: string;
+  metadata?: {
+    [k: string]: string;
+  };
+  /**
+   * How many universes have the vault in their list.
+   */
+  universes: number;
+  updatedAtMs: number;
+  vaultId: string;
+}
+export interface DeploymentVaultDeleteParams {
+  /**
+   * The shared vault's UUID or handle.
+   */
+  vault: string;
+}
+export interface DeploymentVaultDeleteResponse {
+  /**
+   * Whether this request deleted the vault. False when it was already
+   * gone.
+   */
+  deleted: boolean;
+  vaultId: string;
+}
+export interface DeploymentVaultListParams {
+  /**
+   * Return vaults containing every supplied key/value pair.
+   */
+  metadata?: {
+    [k: string]: string;
+  };
+}
+export interface DeploymentVaultListResponse {
+  vaults?: VaultView[];
+}
+/**
+ * Change a shared vault's settings. Absent fields keep their values.
+ */
+export interface DeploymentVaultPutParams {
+  displayName?: string | null;
+  /**
+   * A new handle, in the same format as at creation. The previous one is
+   * released.
+   */
+  handle?: string | null;
+  /**
+   * Replaces the complete map; bounded as at creation.
+   */
+  metadata?: {
+    [k: string]: string;
+  } | null;
+  /**
+   * The shared vault's UUID or current handle.
+   */
+  vault: string;
+}
+export interface DeploymentVaultReadParams {
+  /**
+   * The shared vault's UUID or handle.
+   */
+  vault: string;
+}
+export interface DeploymentVaultReadResponse {
+  vault: VaultView;
 }
 export interface EnvironmentAgentListParams {
   environmentId: string;
@@ -5009,6 +5388,17 @@ export interface ExternalSessionConfig {
   };
   type: ExternalSessionConfigKind;
 }
+export interface GitHubInstallationView {
+  accountLogin?: string | null;
+  installationId: number;
+  /**
+   * Fine-grained permission map as GitHub reports it.
+   */
+  permissions?: {
+    [k: string]: unknown;
+  };
+  repositorySelection?: string | null;
+}
 /**
  * Stable public HTTP error body. Service error details are retained as typed
  * extensions; the runtime redacts internal failures before constructing it.
@@ -5018,10 +5408,28 @@ export interface HttpProblem {
   detail: string;
   kind: AgentApiErrorKind;
   modelDefaultSlot?: ModelDefaultSlot | null;
+  /**
+   * Present for modelNotAllowed: which model was refused, and why.
+   */
+  modelRefusal?: ModelRefusalView | null;
   status: number;
   submissionId?: string | null;
   title: string;
   type: string;
+}
+/**
+ * A model the deployment's catalog does not allow for the requested use.
+ */
+export interface ModelRefusalView {
+  apiKind: string;
+  cause: ModelRefusalCause;
+  model: string;
+  providerId: string;
+  /**
+   * For `denied`, the operator's reason from the catalog, when given; for
+   * `inDenyList`, the deny pattern the model matched.
+   */
+  reason?: string | null;
 }
 export interface InlineAgentProfile {
   config?: SessionConfig | null;
@@ -5130,27 +5538,6 @@ export interface McpToolAnnotationsView {
   openWorldHint?: boolean | null;
   readOnlyHint?: boolean | null;
 }
-export interface McpOAuthDiscoveryView {
-  authorizationServers?: string[];
-  resource: string;
-  /**
-   * Scopes advertised by current protected-resource/authorization-server
-   * metadata. Advisory only; clients must not silently expand consent.
-   */
-  scopesSupported?: string[];
-}
-/**
- * Read-only authentication discovery for a prospective MCP endpoint. A
- * missing OAuth result is deliberately inconclusive: the server may be
- * public, use bearer auth, or expose OAuth metadata only through an explicit
- * URL. No catalog or auth records are created by this probe.
- */
-export interface McpServerAuthDiscoverParams {
-  serverUrl: string;
-}
-export interface McpServerAuthDiscoverResponse {
-  oauth?: McpOAuthDiscoveryView | null;
-}
 export interface McpServerDeleteParams {
   serverId: string;
 }
@@ -5172,7 +5559,7 @@ export interface McpServerView {
   exposure: RemoteMcpExposure;
   /**
    * Extra request headers, keyed by lowercased name. Credential headers
-   * show only the credential id; the token is never returned.
+   * show only the credential id; the secret is never returned.
    */
   headers?: {
     [k: string]: RequestHeader;
@@ -5248,23 +5635,44 @@ export interface McpServerReadResponse {
 export interface McpServerToolsDiscoverParams {
   serverId: string;
 }
+/**
+ * One agent API kind and the reasoning effort values its adapter can send.
+ * The union over its models, not a claim about any one model.
+ */
+export interface ModelApiKindView {
+  apiKind: string;
+  reasoningEfforts?: string[];
+}
 export interface ModelCapabilitiesView {
+  /**
+   * The merged input limit. Where only a shared context window is known,
+   * the window less the output limit, which counts for at most a quarter of
+   * the window; the whole window when the output limit is unknown. Omitted
+   * when unknown.
+   */
   maxInputTokens?: number | null;
+  /**
+   * The merged output limit. Omitted when unknown.
+   */
   maxOutputTokens?: number | null;
   /**
-   * Omitted when the provider model-list API does not report this fact.
+   * Whether the model can call several tools in one turn. Omitted when
+   * unknown.
    */
   parallelToolUse?: boolean | null;
   /**
-   * Known provider effort values. Prefer provider-reported capabilities;
-   * Lightspeed may enrich important built-in model families when the
-   * provider's model-list API omits this metadata.
+   * Effort values this model accepts, in the provider's vocabulary, merged
+   * from built-in data, the provider and the deployment. Omitted when
+   * unknown; admission then checks the API kind's vocabulary
+   * (`ModelListResponse.apiKinds`).
    */
   reasoningEfforts?: string[] | null;
 }
 /**
  * Persisted universe defaults. Revision zero means no update has been made.
  * Clearing a slot still advances the revision, so setup cannot undo a clear.
+ * An unset slot has no fallback: a session that names no model, directly or
+ * through its profile, is refused with `modelDefaultUnset`.
  */
 export interface ModelDefaults {
   agentRun?: ModelConfig | null;
@@ -5294,16 +5702,20 @@ export interface ModelDefaultsResponse {
  */
 export interface ModelListParams {
   /**
-   * Apply Lightspeed's small, conservative selectable-model policy. It
-   * keeps supported file-transcription routes and filters clearly unrelated
-   * OpenAI families from agent suggestions (embeddings, moderation, image/video,
-   * speech synthesis, and realtime). Agent suggestions also have an age limit.
-   * Clients select routes by API kind for their intended use. This is an ID
-   * policy, not a provider capability claim.
+   * Omit models the catalog marks hidden. Models that cannot be used
+   * (denied, outside their provider's allow list or inside its deny list,
+   * and on agent API kinds those without tool support) are omitted from
+   * every listing.
    */
   selectableOnly?: boolean;
 }
 export interface ModelListResponse {
+  /**
+   * The reasoning effort vocabulary of each agent API kind: what its
+   * adapter can send. Clients offer it for a model whose
+   * `reasoningEfforts` is unknown.
+   */
+  apiKinds?: ModelApiKindView[];
   models?: ModelView[];
   providers?: ModelProviderDiscoveryView[];
 }
@@ -5321,14 +5733,55 @@ export interface ModelView {
    * not expose one; this is distinct from the discovery fetch time.
    */
   createdAtMs?: number | null;
+  /**
+   * Values a run uses for settings its session and run leave unset.
+   */
+  defaults?: ModelSettingDefaultsView;
   displayName: string;
+  /**
+   * Which layers supplied facts about this model, in the order applied.
+   * For debugging a wrong value.
+   */
+  factSources?: ModelFactSource[];
   fetchedAtMs: number;
+  /**
+   * Input types the model accepts, in the order text, image, pdf. Omitted
+   * when unknown, which is not the same as text only: media for such a
+   * model is sent as its API kind's defaults allow.
+   */
+  inputTypes?: ModelInputType[] | null;
   model: string;
+  /**
+   * Prices this provider charges for the model. Shown only; never totaled
+   * or charged.
+   */
+  pricing?: ModelPricing | null;
   providerId: string;
   /**
-   * Always `provider`; there is no maintained model catalog.
+   * Release date (`YYYY-MM-DD`), for sorting and display, from the
+   * provider or the catalog. Distinct from `createdAtMs`.
+   */
+  releasedAt?: string | null;
+  /**
+   * Where the listing came from. Always `provider`: the catalog describes
+   * listed models and never adds one.
    */
   source: ModelSource;
+  /**
+   * Whether the model supports tool calling. Omitted when unknown, which
+   * counts as supported. Never false on an agent API kind: such models are
+   * not listed there.
+   */
+  tools?: boolean | null;
+  /**
+   * `hidden` models appear only in listings without `selectableOnly`; a
+   * hidden model can still be named.
+   */
+  visibility?: ModelVisibility;
+  /**
+   * The operator's reason for the visibility, when given.
+   */
+  visibilityReason?: string | null;
 }
 /**
  * Best-effort status for one provider. A provider failure does not discard
@@ -5342,7 +5795,8 @@ export interface ModelProviderDiscoveryView {
    */
   credential: ModelProviderCredentialStatus;
   /**
-   * Where the credential used for this universe comes from.
+   * Which kind of vault the provider record used for this universe
+   * comes from.
    */
   credentialSource: ModelProviderCredentialSource;
   /**
@@ -5352,6 +5806,11 @@ export interface ModelProviderDiscoveryView {
   error?: string | null;
   fetchedAtMs?: number | null;
   providerId: string;
+  /**
+   * Id of the vault the provider record was found in, the first of the
+   * universe's vaults that has one. Absent when none has.
+   */
+  vault?: string | null;
 }
 export interface ProfileApplyParams {
   expectedConfigRevision?: number | null;
@@ -5580,6 +6039,42 @@ export interface ProfileReadParams {
 export interface ProfileReadResponse {
   profile: AgentProfile;
 }
+export interface ProviderInstallationConnectParams {
+  /**
+   * The installation to connect, by the login of the GitHub user or
+   * organization the App is installed on (case-insensitive).
+   */
+  account?: string | null;
+  credentialId?: string | null;
+  displayName?: string | null;
+  exposure?: CredentialExposure & string;
+  /**
+   * The installation to connect, by GitHub's installation id. With
+   * neither this nor `account`, the App's only installation is connected,
+   * and an App installed on several accounts is refused, naming them.
+   */
+  installationId?: number | null;
+  providerId: string;
+  /**
+   * The vault: a universe's id for the universe's own vault, or a shared
+   * vault's UUID or handle.
+   */
+  vault: string;
+}
+export interface ProviderInstallationConnectResponse {
+  credential: CredentialView;
+}
+export interface ProviderInstallationListParams {
+  providerId: string;
+  /**
+   * The vault: a universe's id for the universe's own vault, or a shared
+   * vault's UUID or handle.
+   */
+  vault: string;
+}
+export interface ProviderInstallationListResponse {
+  installations?: GitHubInstallationView[];
+}
 export interface RunCancelParams {
   runId: string;
   sessionId: string;
@@ -5605,6 +6100,27 @@ export interface RunListResponse {
   hasOlderRuns: boolean;
   nextCursor?: string | null;
   runs?: RunSummaryView[];
+}
+/**
+ * Model facts a run recorded when it was accepted. Later catalog changes
+ * apply from the next run on.
+ */
+export interface RunModelFactsView {
+  /**
+   * The model's defaults for settings the session and run left unset.
+   */
+  defaults?: ModelSettingDefaultsView;
+  /**
+   * The input limit known for the run's model. Omitted when unknown, and
+   * when the session declares its own limit for that model, which then
+   * applies.
+   */
+  inputLimitTokens?: number | null;
+  /**
+   * Input types the model accepts, in the order text, image, pdf. Omitted
+   * when unknown.
+   */
+  inputTypes?: ModelInputType[] | null;
 }
 export interface RunReadParams {
   runId: string;
@@ -5638,6 +6154,14 @@ export interface RunView {
    */
   finishedAtMs?: number | null;
   id: string;
+  /**
+   * What was known about the run's model when the run was prepared, and the
+   * defaults it ran with where its session and run left a setting unset.
+   * Omitted when the run recorded none, as for external engines; runs
+   * recorded before the other facts were kept show at most their input
+   * limit.
+   */
+  modelFacts?: RunModelFactsView | null;
   /**
    * Authoritative terminal output, retained independently of active context.
    */
@@ -5777,7 +6301,9 @@ export interface RunStartConfig {
   /**
    * Optional model override within the session's provider identity and API
    * kind. Changing either requires a new session, even before the first run.
-   * Any model on that route is allowed, whatever context the session retains.
+   * Any model on that route may be named, whatever context the session
+   * retains; one the deployment does not allow is refused with
+   * `modelNotAllowed`.
    */
   model?: ModelConfig | null;
 }
@@ -6227,6 +6753,12 @@ export interface SessionStartParams {
 export interface SessionStartResponse {
   session: SessionMutationView;
 }
+export interface SessionUnshareParams {
+  sessionId: string;
+}
+export interface SessionUnshareResponse {
+  access: ResourceAccessSummary;
+}
 /**
  * An independent catalog instance; sources are never merged or used as fallbacks.
  */
@@ -6308,6 +6840,42 @@ export interface TranscriptionStartParams {
   language?: string | null;
   model?: ModelConfig | null;
   prompt?: string | null;
+}
+export interface UniverseVaultListParams {}
+/**
+ * A universe's vaults in lookup order, its own first.
+ */
+export interface UniverseVaultListResponse {
+  vaults?: UniverseVaultView[];
+}
+/**
+ * One entry of a universe's vault list, with the non-secret metadata of
+ * what the vault holds. Values are never part of a view.
+ */
+export interface UniverseVaultView {
+  /**
+   * The vault's credentials.
+   */
+  credentials?: CredentialView[];
+  displayName?: string | null;
+  /**
+   * A shared vault's handle; absent for the universe's own vault.
+   */
+  handle?: string | null;
+  /**
+   * The universe's own vault, whose id is the universe's.
+   */
+  own: boolean;
+  /**
+   * Lookup order: the universe's own vault is 0, its shared vaults
+   * follow from 1.
+   */
+  position: number;
+  /**
+   * The vault's model providers and GitHub Apps.
+   */
+  providers?: CredentialProviderView[];
+  vaultId: string;
 }
 export interface UniverseWatchParams {
   /**

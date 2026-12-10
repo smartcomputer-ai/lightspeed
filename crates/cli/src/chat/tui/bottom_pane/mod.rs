@@ -33,6 +33,8 @@ pub(crate) struct BottomPaneState {
     /// Last `models/list` result; empty until discovered or when it failed.
     models: Vec<api::ModelView>,
     model_providers: Vec<api::ModelProviderDiscoveryView>,
+    /// Effort vocabulary per API kind from the same `models/list` result.
+    model_api_kinds: Vec<api::ModelApiKindView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +67,7 @@ impl Default for BottomPaneState {
             slash_popup: None,
             models: Vec::new(),
             model_providers: Vec::new(),
+            model_api_kinds: Vec::new(),
         }
     }
 }
@@ -123,9 +126,21 @@ impl BottomPaneState {
         &mut self,
         models: Vec<api::ModelView>,
         providers: Vec<api::ModelProviderDiscoveryView>,
+        api_kinds: Vec<api::ModelApiKindView>,
     ) {
         self.models = models;
         self.model_providers = providers;
+        self.model_api_kinds = api_kinds;
+    }
+
+    /// The draft's model in the last `models/list` result, if listed.
+    fn current_model(&self) -> Option<&api::ModelView> {
+        let settings = self.settings.as_ref()?;
+        self.models.iter().find(|model| {
+            model.provider_id == settings.provider
+                && model.api_kind == settings.api_kind
+                && model.model == settings.model
+        })
     }
 
     fn session_api_kind(&self) -> Option<&str> {
@@ -188,39 +203,50 @@ impl BottomPaneState {
         self.slash_popup = None;
     }
 
-    /// Effort choices narrow to the current model's discovered efforts when
-    /// a `models/list` result is cached; otherwise every choice is offered.
+    /// Effort choices from the last `models/list` result: the current
+    /// model's efforts, else its API kind's vocabulary, with the model's
+    /// default named on the "default" row.
     pub(crate) fn open_effort_picker(&mut self) {
         let (current, editable) = self
             .settings
             .as_ref()
-            .map(|settings| (settings.reasoning_effort, settings.effort_editable))
+            .map(|settings| {
+                (
+                    settings.reasoning_effort.as_deref(),
+                    settings.effort_editable,
+                )
+            })
             .unwrap_or((None, true));
-        let supported = self.settings.as_ref().and_then(|settings| {
-            self.models
-                .iter()
-                .find(|model| {
-                    model.provider_id == settings.provider
-                        && model.api_kind == settings.api_kind
-                        && model.model == settings.model
-                })
-                .and_then(|model| model.capabilities.reasoning_efforts.as_deref())
-        });
-        self.active_view = Some(BottomPaneView::Picker(ListSelectionView::effort(
-            current, editable, supported,
-        )));
+        let model = self.current_model();
+        let supported = model.and_then(|model| model.capabilities.reasoning_efforts.as_deref());
+        let model_default = model.and_then(|model| model.defaults.reasoning_effort.as_deref());
+        let api_kind = self
+            .settings
+            .as_ref()
+            .map(|settings| settings.api_kind.as_str())
+            .unwrap_or_default();
+        let vocabulary = self
+            .model_api_kinds
+            .iter()
+            .find(|kind| kind.api_kind == api_kind)
+            .map(|kind| kind.reasoning_efforts.as_slice())
+            .unwrap_or_default();
+        let picker =
+            ListSelectionView::effort(current, editable, supported, vocabulary, model_default);
+        self.active_view = Some(BottomPaneView::Picker(picker));
         self.slash_popup = None;
     }
 
+    /// Token choices within the current model's output limit, from the last
+    /// `models/list` result.
     pub(crate) fn open_max_tokens_picker(&mut self) {
         let (current, editable) = self
             .settings
             .as_ref()
             .map(|settings| (settings.max_tokens, settings.max_tokens_editable))
             .unwrap_or((None, true));
-        self.active_view = Some(BottomPaneView::Picker(ListSelectionView::max_tokens(
-            current, editable,
-        )));
+        let picker = ListSelectionView::max_tokens(current, editable, self.current_model());
+        self.active_view = Some(BottomPaneView::Picker(picker));
         self.slash_popup = None;
     }
 
@@ -250,7 +276,7 @@ impl BottomPaneState {
                 self.status = "connected".into();
                 self.sticky_error = None;
                 self.current_session_id = Some(info.session_id.clone());
-                self.settings = Some(info.settings.clone());
+                self.settings = Some((*info.settings).clone());
             }
             ChatEvent::SessionSelected(summary) => {
                 self.current_session_id = Some(summary.session_id.clone());
@@ -292,7 +318,7 @@ impl BottomPaneState {
                     .unwrap_or_else(|| status.clone());
                 self.run_control_active = status_allows_run_control(status);
                 self.current_session_id = Some(session_id.clone());
-                self.settings = Some(settings.clone());
+                self.settings = Some((**settings).clone());
             }
             ChatEvent::Reconnecting { from, .. } => {
                 self.status = format!("reconnecting journal #{from}");
@@ -452,7 +478,9 @@ impl BottomPaneState {
             spans.push(Span::raw(" · "));
             spans.push(Span::raw(settings.model.clone()));
             spans.push(Span::raw(" · effort "));
-            spans.push(Span::raw(reasoning_effort_label(settings.reasoning_effort)));
+            spans.push(Span::raw(
+                reasoning_effort_label(settings.reasoning_effort.as_deref()).to_owned(),
+            ));
         }
         if self.run_control_active {
             spans.push(Span::raw(" · "));
@@ -673,7 +701,7 @@ mod tests {
             lifecycle: RunStatus::Running,
             status: run_status(RunStatus::Running),
             provider: "openai-responses".into(),
-            model: "gpt-5.5".into(),
+            model: "gpt-6.2-sol".into(),
             reasoning_effort: None,
             input_refs: Vec::new(),
             output_ref: None,
@@ -699,7 +727,7 @@ mod tests {
             session_id: "session-1".into(),
             status: "idle".into(),
             detail: None,
-            settings: test_settings(),
+            settings: Box::new(test_settings()),
         }));
 
         let rendered = pane.status_line().to_string();
@@ -719,7 +747,7 @@ mod tests {
             session_id: "session-1".into(),
             status: "working".into(),
             detail: None,
-            settings: test_settings(),
+            settings: Box::new(test_settings()),
         }));
 
         let rendered = pane.status_line().to_string();
@@ -731,7 +759,7 @@ mod tests {
         ChatSettingsView {
             provider: "openai".into(),
             api_kind: "openai:responses".into(),
-            model: "gpt-5.5".into(),
+            model: "gpt-6.2-sol".into(),
             session_api_kind: None,
             session_provider: None,
             reasoning_effort: None,

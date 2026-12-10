@@ -146,6 +146,7 @@ fn intent_request(
         processing_tier: None,
         compaction: None,
         params: params.as_ref().map(anthropic_params),
+        input_types: None,
     }
 }
 

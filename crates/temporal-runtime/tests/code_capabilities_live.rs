@@ -285,6 +285,7 @@ where
         support::live::local_request_context_for(api::AccessScope::Deployment).await?,
         GatewayDeploymentApi::new(runtime.clone()).create_universe(
             api::DeploymentUniverseCreateParams {
+                vaults: Vec::new(),
                 handle: None,
                 universe_id: universe.to_string(),
                 metadata: Default::default(),

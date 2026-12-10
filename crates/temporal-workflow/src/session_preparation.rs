@@ -65,10 +65,12 @@ pub struct SessionToolsetPreparation {
     pub source: SessionToolsetSource,
     pub declarations: Vec<WorkflowToolDeclaration>,
     pub tools: BTreeMap<ToolId, ToolSpec>,
-    /// What the provider reports for `SessionToolsetRequest::input_capacity_model`.
-    /// Absent when the request named none, or when discovery failed or has no figure.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input_limit_tokens: Option<u32>,
+    /// What is known about `SessionToolsetRequest::run_model`, recorded on the run.
+    /// Empty when the request named no model or nothing describes it. Flattened, so
+    /// a preparation held in workflow state from when the input limit was the only
+    /// fact decodes with just that.
+    #[serde(flatten)]
+    pub model_facts: harness::RunModelFacts,
     /// What the model is told about attached MCP servers left out of `tools`.
     /// Absent when every attachment resolved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -251,9 +253,15 @@ pub struct SessionProfilePreparation {
 pub struct SessionToolsetRequest {
     pub source: SessionToolsetSource,
     pub validate_configuration: bool,
-    /// The model whose reported input capacity a run needs. Only run preparation asks.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input_capacity_model: Option<harness::ModelSelection>,
+    /// The model of the run being prepared, whose facts the preparation resolves.
+    /// Only run preparation names one. Reads the field's earlier name, so an activity
+    /// an older workflow task scheduled still decodes.
+    #[serde(
+        default,
+        alias = "input_capacity_model",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub run_model: Option<harness::ModelSelection>,
 }
 
 /// The context key of the notice naming attached MCP servers that are unavailable.
@@ -360,7 +368,7 @@ mod tests {
                 submission_id: Some(harness::SubmissionId::new(digest.clone())),
                 source: harness::RunRequestSource::Input { input: Vec::new() },
                 run_config: Default::default(),
-                input_limit_tokens: None,
+                model_facts: Default::default(),
             }),
             correlation_token: Some(digest),
         };

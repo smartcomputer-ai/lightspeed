@@ -6,7 +6,7 @@
 /// bot it pages keep the helpdesk briefed during incidents — bot federation
 /// end to end, plus the profiles, KB, environment, and integrations behind it.
 import type { ModelConfig } from "@lightspeed-ai/sdk";
-import type { GitHubApp, SecretGrant } from "@/api";
+import type { GitHubApp, SecretCredential } from "@/api";
 import { appendRejectedRun, appendScriptedRun, newSession } from "../engine";
 import { type DemoResponder, type DemoStore, type DemoToolCall, type DemoTurn, type UniverseState } from "../store";
 import {
@@ -75,13 +75,13 @@ const PROFILE = {
 const WORKSPACE = { kb: "developer-kb", postmortems: "postmortems" } as const;
 const ENV_SUPPORT_TOOLS = "env-support-tools";
 const MCP = { zendesk: "zendesk", statuspage: "statuspage", github: "github", pagerduty: "pagerduty", issueTracker: "issue-tracker" } as const;
-const GRANT = {
-  zendesk: "grant-zendesk-oauth",
-  statuspage: "grant-statuspage-token",
-  anthropic: "grant-anthropic-key",
-  github: "grant-github-app",
-  pagerdutySigning: "grant-pagerduty-signing",
-  pagerdutyApi: "grant-pagerduty-api",
+const CREDENTIAL = {
+  zendesk: "credential-zendesk-oauth",
+  statuspage: "credential-statuspage-token",
+  anthropic: "credential-anthropic-key",
+  github: "credential-github-app",
+  pagerdutySigning: "credential-pagerduty-signing",
+  pagerdutyApi: "credential-pagerduty-api",
   issueTracker: "issue-tracker-token",
 } as const;
 const BOT = { helpdesk: "helpdesk", escalations: "escalations", statusWatch: "status-watch", oncall: "oncall" } as const;
@@ -562,9 +562,13 @@ const DIGEST_PROFILE: ProfileInit = {
 
 /// The support profile with the KB link writable, for a session that
 /// drafts an article in place.
-/// A text-only model, for the session that shows what happens when a
-/// message carries an image it cannot take.
+/// DeepSeek's models: flash reads images, pro reads text only (the catalog
+/// says so, and the composer and runtime refuse what they cannot read).
 const DEEPSEEK_FLASH: ModelConfig = { providerId: "deepseek", apiKind: "openai:completions", model: "deepseek-v4-flash" };
+const DEEPSEEK_PRO: ModelConfig = { providerId: "deepseek", apiKind: "openai:completions", model: "deepseek-v4-pro" };
+/// A model behind the team's LiteLLM proxy that no catalog describes: what
+/// it reads is unknown, so media goes out and the provider may refuse it.
+const GATEWAY_CHAT: ModelConfig = { providerId: "litellm", apiKind: "openai:completions", model: "support-chat" };
 /// Served by a provider declared without its API key: discovery leaves it out
 /// until someone sets the key on Models.
 const REGIONAL_CHAT: ModelConfig = { providerId: "regional-gateway", apiKind: "openai:completions", model: "regional-chat-1" };
@@ -704,7 +708,7 @@ function seedEnvironments(universe: UniverseState): void {
   universe.environmentCredentials.push({
     environmentId: ENV_SUPPORT_TOOLS,
     envName: "STATUSPAGE_TOKEN",
-    source: { type: "authGrant", grantId: GRANT.statuspage },
+    source: { type: "credential", credentialId: CREDENTIAL.statuspage },
     createdAtMs: ago(28 * DAY_MS),
     updatedAtMs: ago(28 * DAY_MS),
   });
@@ -721,7 +725,7 @@ function seedIntegrations(universe: UniverseState): void {
       approval: "never",
       deferLoading: false,
       authPolicy: { type: "requiredOAuth", resource: "https://northwind-dev.zendesk.com/mcp" },
-      credential: { type: "authGrant", grantId: GRANT.zendesk },
+      credential: { type: "credential", credentialId: CREDENTIAL.zendesk },
       status: "active",
       revision: 5,
       createdAtMs: ago(40 * DAY_MS),
@@ -734,7 +738,7 @@ function seedIntegrations(universe: UniverseState): void {
       description: "Incident and component state from the public status page.",
       deferLoading: true,
       authPolicy: { type: "requiredBearer" },
-      credential: { type: "authGrant", grantId: GRANT.statuspage },
+      credential: { type: "credential", credentialId: CREDENTIAL.statuspage },
       status: "unverified",
       createdAtMs: ago(2 * DAY_MS),
       updatedAtMs: ago(2 * DAY_MS),
@@ -747,7 +751,7 @@ function seedIntegrations(universe: UniverseState): void {
       allowedTools: ["search_issues", "get_issue", "create_issue", "add_issue_comment", "list_issues"],
       approval: "never",
       authPolicy: { type: "gitHubApp", providerId: "github" },
-      credential: { type: "authGrant", grantId: GRANT.github },
+      credential: { type: "credential", credentialId: CREDENTIAL.github },
       status: "active",
       revision: 3,
       createdAtMs: ago(21 * DAY_MS),
@@ -761,7 +765,7 @@ function seedIntegrations(universe: UniverseState): void {
       allowedTools: ["list_incidents", "get_incident", "acknowledge", "trigger"],
       approval: "never",
       authPolicy: { type: "requiredBearer" },
-      credential: { type: "authGrant", grantId: GRANT.pagerdutyApi },
+      credential: { type: "credential", credentialId: CREDENTIAL.pagerdutyApi },
       status: "active",
       revision: 2,
       createdAtMs: ago(29 * DAY_MS),
@@ -776,7 +780,7 @@ function seedIntegrations(universe: UniverseState): void {
       description: "Bugs and feature requests filed against the Northwind API.",
       execution: "runtime",
       authPolicy: { type: "none" },
-      headers: { "x-api-key": { type: "credential", grantId: GRANT.issueTracker } },
+      headers: { "x-api-key": { type: "credential", credentialId: CREDENTIAL.issueTracker } },
       status: "active",
       createdAtMs: ago(1 * DAY_MS),
       updatedAtMs: ago(1 * DAY_MS),
@@ -790,16 +794,16 @@ function seedIntegrations(universe: UniverseState): void {
     providerKind: "gitHubApp",
     displayName: "northwind-platform",
     config: { type: "githubApp", appId: "1204577", apiBaseUrl: "https://api.github.com" },
-    hasCredential: true,
+    hasSecret: true,
     status: "active",
     createdAtMs: ago(21 * DAY_MS),
     updatedAtMs: ago(21 * DAY_MS),
   };
   universe.githubApps.push(githubApp);
 
-  const grants: SecretGrant[] = [
+  const credentials: SecretCredential[] = [
     {
-      grantId: GRANT.zendesk,
+      credentialId: CREDENTIAL.zendesk,
       providerId: MCP.zendesk,
       providerKind: "mcpOAuth",
       displayName: "Zendesk (devsupport@northwind.dev)",
@@ -809,7 +813,7 @@ function seedIntegrations(universe: UniverseState): void {
       createdBy: { kind: "actor", id: "user-ada" },
       scopes: ["tickets:read", "tickets:write", "users:read"],
       audience: null,
-      hasAccessToken: true,
+      hasSecret: true,
       hasRefreshToken: true,
       expiresAtMs: NOW + 23 * MINUTE_MS,
       lastLeasedAtMs: ago(2 * HOUR_MS + 41 * MINUTE_MS),
@@ -818,7 +822,7 @@ function seedIntegrations(universe: UniverseState): void {
       updatedAtMs: ago(37 * MINUTE_MS),
     },
     {
-      grantId: GRANT.statuspage,
+      credentialId: CREDENTIAL.statuspage,
       providerId: MCP.statuspage,
       providerKind: "staticToken",
       displayName: "Statuspage API token",
@@ -828,7 +832,7 @@ function seedIntegrations(universe: UniverseState): void {
       createdBy: { kind: "actor", id: "user-ada" },
       scopes: ["incidents:read"],
       audience: STATUS_PAGE_URL,
-      hasAccessToken: true,
+      hasSecret: true,
       hasRefreshToken: false,
       expiresAtMs: null,
       lastLeasedAtMs: ago(80_000),
@@ -837,7 +841,7 @@ function seedIntegrations(universe: UniverseState): void {
       updatedAtMs: ago(30 * DAY_MS),
     },
     {
-      grantId: GRANT.anthropic,
+      credentialId: CREDENTIAL.anthropic,
       providerId: "anthropic",
       providerKind: "modelApiKey",
       displayName: "Anthropic API key",
@@ -845,7 +849,7 @@ function seedIntegrations(universe: UniverseState): void {
       status: "active",
       exposure: "brokered",
       createdBy: { kind: "actor", id: "user-ada" },
-      hasAccessToken: true,
+      hasSecret: true,
       hasRefreshToken: false,
       expiresAtMs: null,
       lastLeasedAtMs: ago(3 * MINUTE_MS),
@@ -854,7 +858,7 @@ function seedIntegrations(universe: UniverseState): void {
       updatedAtMs: ago(47 * DAY_MS),
     },
     {
-      grantId: GRANT.github,
+      credentialId: CREDENTIAL.github,
       providerId: "github",
       providerKind: "gitHubApp",
       displayName: "northwind-platform · northwind",
@@ -863,7 +867,7 @@ function seedIntegrations(universe: UniverseState): void {
       exposure: "brokered",
       createdBy: { kind: "actor", id: "user-ada" },
       scopes: [],
-      hasAccessToken: true,
+      hasSecret: true,
       hasRefreshToken: false,
       expiresAtMs: NOW + 41 * MINUTE_MS,
       lastLeasedAtMs: ago(2 * HOUR_MS + 40 * MINUTE_MS),
@@ -878,7 +882,7 @@ function seedIntegrations(universe: UniverseState): void {
       updatedAtMs: ago(2 * HOUR_MS + 40 * MINUTE_MS),
     },
     {
-      grantId: GRANT.pagerdutySigning,
+      credentialId: CREDENTIAL.pagerdutySigning,
       providerId: "pagerduty",
       providerKind: "staticToken",
       displayName: "PagerDuty webhook signing secret",
@@ -886,7 +890,7 @@ function seedIntegrations(universe: UniverseState): void {
       status: "active",
       exposure: "brokered",
       createdBy: { kind: "actor", id: "user-ada" },
-      hasAccessToken: true,
+      hasSecret: true,
       hasRefreshToken: false,
       expiresAtMs: null,
       lastLeasedAtMs: ago(2 * HOUR_MS + 50 * MINUTE_MS),
@@ -895,7 +899,7 @@ function seedIntegrations(universe: UniverseState): void {
       updatedAtMs: ago(29 * DAY_MS),
     },
     {
-      grantId: GRANT.pagerdutyApi,
+      credentialId: CREDENTIAL.pagerdutyApi,
       providerId: "pagerduty",
       providerKind: "staticToken",
       displayName: "PagerDuty API token",
@@ -904,7 +908,7 @@ function seedIntegrations(universe: UniverseState): void {
       exposure: "brokered",
       createdBy: { kind: "actor", id: "user-ada" },
       audience: "https://api.pagerduty.com",
-      hasAccessToken: true,
+      hasSecret: true,
       hasRefreshToken: false,
       expiresAtMs: null,
       lastLeasedAtMs: ago(4 * DAY_MS),
@@ -916,7 +920,7 @@ function seedIntegrations(universe: UniverseState): void {
     {
       // Declared without its value: referenced by the issue tracker's
       // request header, unusable until someone sets the token.
-      grantId: GRANT.issueTracker,
+      credentialId: CREDENTIAL.issueTracker,
       providerId: "static",
       providerKind: "staticToken",
       displayName: "Issue tracker token",
@@ -925,7 +929,7 @@ function seedIntegrations(universe: UniverseState): void {
       exposure: "brokered",
       createdBy: { kind: "actor", id: "user-ada" },
       scopes: [],
-      hasAccessToken: false,
+      hasSecret: false,
       hasRefreshToken: false,
       expiresAtMs: null,
       lastLeasedAtMs: null,
@@ -942,9 +946,10 @@ function seedIntegrations(universe: UniverseState): void {
       modelProvider("deepseek", "DeepSeek", { type: "modelApiKey", endpoint: { baseUrl: "https://api.deepseek.com", apiKinds: ["openai:completions"] } }, true, ago(9 * DAY_MS), ago(9 * DAY_MS)),
       // Declared by configuration as code without its key, which the team
       // enters on Models.
+      modelProvider("litellm", "LiteLLM proxy", { type: "modelEndpoint", endpoint: { baseUrl: "http://litellm.support.internal:4000/v1", apiKinds: ["openai:completions"] } }, false, ago(5 * DAY_MS), ago(5 * DAY_MS)),
       modelProvider("regional-gateway", "Regional model gateway", { type: "modelApiKey", endpoint: { baseUrl: "https://models.regional-gateway.example/v1", apiKinds: ["openai:completions"] } }, false, ago(1 * DAY_MS), ago(1 * DAY_MS)),
     ],
-    grants,
+    credentials,
   };
 
   const fetchedAtMs = ago(6 * MINUTE_MS);
@@ -953,15 +958,18 @@ function seedIntegrations(universe: UniverseState): void {
     models: [
       modelOption(SONNET, "Claude Sonnet 5", { maxInputTokens: 200_000, maxOutputTokens: 64_000, parallelToolUse: true, reasoningEfforts: ["none", "low", "medium", "high"] }, fetchedAtMs),
       modelOption(OPUS, "Claude Opus 5", { maxInputTokens: 200_000, maxOutputTokens: 128_000, parallelToolUse: true, reasoningEfforts: ["none", "low", "medium", "high", "xhigh"] }, fetchedAtMs),
-      modelOption(GPT, "GPT-5.4", { maxInputTokens: 272_000, maxOutputTokens: 128_000, parallelToolUse: true, reasoningEfforts: ["none", "low", "medium", "high", "xhigh"] }, fetchedAtMs),
-      modelOption({ ...GPT, model: "gpt-5.4-mini" }, "GPT-5.4 mini", { maxInputTokens: 272_000, maxOutputTokens: 128_000, parallelToolUse: true, reasoningEfforts: ["none", "low", "medium", "high"] }, fetchedAtMs),
-      modelOption(DEEPSEEK_FLASH, "DeepSeek V4 Flash", { maxInputTokens: 128_000, maxOutputTokens: 8_000, parallelToolUse: true, reasoningEfforts: [] }, fetchedAtMs),
+      modelOption(GPT, "GPT-6.2 Sol", { maxInputTokens: 922_000, maxOutputTokens: 128_000, parallelToolUse: true, reasoningEfforts: ["low", "medium", "high", "xhigh", "max"] }, fetchedAtMs),
+      modelOption({ ...GPT, model: "gpt-6.1-terra" }, "GPT-6.1 Terra", { maxInputTokens: 922_000, maxOutputTokens: 128_000, parallelToolUse: true, reasoningEfforts: ["none", "low", "medium", "high", "xhigh", "max"] }, fetchedAtMs),
+      modelOption(DEEPSEEK_FLASH, "DeepSeek V4 Flash", { maxInputTokens: 128_000, maxOutputTokens: 8_000, parallelToolUse: true, reasoningEfforts: ["none", "low", "high", "max"] }, fetchedAtMs),
+      modelOption(DEEPSEEK_PRO, "DeepSeek V4 Pro", { maxInputTokens: 786_432, maxOutputTokens: 393_216, parallelToolUse: true, reasoningEfforts: ["none", "low", "high", "max"] }, fetchedAtMs),
+      modelOption(GATEWAY_CHAT, "support-chat", { maxInputTokens: 128_000 }, fetchedAtMs),
       modelOption(REGIONAL_CHAT, "Regional Chat 1", { maxInputTokens: 128_000, maxOutputTokens: 16_000, parallelToolUse: true, reasoningEfforts: [] }, fetchedAtMs),
     ],
     providers: [
       modelDiscovery("anthropic", ["anthropic:messages"], "configured", "universe", fetchedAtMs),
       modelDiscovery("openai", ["openai:responses", "openai:completions"], "configured", "universe", fetchedAtMs),
       modelDiscovery("deepseek", ["openai:completions"], "configured", "universe", fetchedAtMs),
+      modelDiscovery("litellm", ["openai:completions"], "notRequired", "universe", fetchedAtMs),
       modelDiscovery("regional-gateway", ["openai:completions"], "missing", "universe", fetchedAtMs),
     ],
   };
@@ -1594,7 +1602,7 @@ function seedStatusWatch(store: DemoStore, universe: UniverseState): void {
             url: STATUS_FEED_URL,
             method: "GET",
             headers: { accept: "application/json" },
-            auth: { grantId: GRANT.statuspage, header: "authorization", scheme: "Bearer" },
+            auth: { credentialId: CREDENTIAL.statuspage, header: "authorization", scheme: "Bearer" },
           },
           intervalMs: 2 * MINUTE_MS,
           items: "$.incidents[*]",
@@ -1792,7 +1800,7 @@ function seedOncall(store: DemoStore, universe: UniverseState): void {
         "pagerduty",
         {
           token: "whk_9f3c2a71d0e84b5f",
-          verification: { scheme: "hmac-sha256", grantId: GRANT.pagerdutySigning, header: "x-pagerduty-signature", prefix: "v1=" },
+          verification: { scheme: "hmac-sha256", credentialId: CREDENTIAL.pagerdutySigning, header: "x-pagerduty-signature", prefix: "v1=" },
           preset: null,
         },
         {
@@ -1939,7 +1947,7 @@ function seedOncall(store: DemoStore, universe: UniverseState): void {
     steps: [
       {
         thinking: "5xx above 1% on the production API is severity 2 by the brief. Acknowledge first, then the status page.",
-        tools: [pagerdutyFailure("acknowledge", { incidentId: "PD-4497" }, "401 Unauthorized: the API token was rejected by PagerDuty (token rotated 2026-08-24). Re-enter the token for grant grant-pagerduty-api.")],
+        tools: [pagerdutyFailure("acknowledge", { incidentId: "PD-4497" }, "401 Unauthorized: the API token was rejected by PagerDuty (token rotated 2026-08-24). Re-enter the token for credential-pagerduty-api.")],
       },
     ],
     failure: "tool pagerduty.acknowledge returned 401 Unauthorized — the PagerDuty API token was rejected (rotated 2026-08-24)",
@@ -2115,13 +2123,14 @@ function seedInteractiveSessions(store: DemoStore, universe: UniverseState): voi
     steps: [{ text: WEEK34_FOLLOW_UP }],
   });
 
-  // The latest message carried a screenshot to a text-only model: the
-  // request was rejected, so the message was withdrawn as not delivered and
-  // the session carries on from the first exchange.
+  // The latest message carried a screenshot to a proxy model no catalog
+  // describes, so it went out and the provider rejected the request: the
+  // message was withdrawn as not delivered and the session carries on from
+  // the first exchange.
   const latency = newSession(store, universe, {
     id: "session-ts-latency-alert",
     displayName: "Delivery latency alert",
-    config: { model: { ...DEEPSEEK_FLASH } },
+    config: { model: { ...GATEWAY_CHAT } },
     createdAtMs: ago(4 * HOUR_MS),
   });
   appendScriptedRun(store, latency, {
@@ -2138,7 +2147,7 @@ function seedInteractiveSessions(store: DemoStore, universe: UniverseState): voi
       kind: "image",
       name: "delivery-latency-p95.png",
     }],
-    message: "deepseek-v4-flash accepts text only, so the attached image/png was not sent",
+    message: "Invalid content type: image_url is not supported by this deployment",
   });
 
   // A tool result the provider refuses: the run read a customer's delivery

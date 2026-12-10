@@ -1092,6 +1092,8 @@ fn is_caller_error(error: &AgentApiError) -> bool {
             | api::AgentApiErrorKind::Forbidden
             | api::AgentApiErrorKind::SessionCapabilityUnavailable
             | api::AgentApiErrorKind::ModelDefaultUnset
+            | api::AgentApiErrorKind::ModelNotAllowed
+            | api::AgentApiErrorKind::InputTypeUnsupported
             | api::AgentApiErrorKind::SessionExecutionStopped
     )
 }

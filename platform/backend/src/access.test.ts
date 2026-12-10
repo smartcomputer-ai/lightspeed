@@ -9,6 +9,7 @@ import {
   UNIVERSE_ROLE_ACTIONS,
   canChooseSessionModel,
   canCloseSession,
+  canRenameSession,
   canDeleteSession,
   deploymentActions,
   highestRole,
@@ -69,6 +70,16 @@ describe("session lifecycle rules", () => {
     expect(close("operator", false, true)).toBe(true);
     expect(close("operator", false, false)).toBe(false);
     expect(close("owner", false, false)).toBe(true);
+  });
+
+  it("let a Contributor or Operator rename their own and shared sessions, and an Owner any", () => {
+    const rename = (role: (typeof UNIVERSE_ROLES)[number], creator: boolean, shared: boolean) => canRenameSession(universeActions([role]), creator, shared);
+    for (const creator of [true, false]) for (const shared of [true, false]) {
+      expect(rename("viewer", creator, shared)).toBe(false);
+      expect(rename("contributor", creator, shared)).toBe(creator || shared);
+      expect(rename("operator", creator, shared)).toBe(creator || shared);
+      expect(rename("owner", creator, shared)).toBe(true);
+    }
   });
 
   it("require access to private work to delete an unshared session", () => {

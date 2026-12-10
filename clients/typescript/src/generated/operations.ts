@@ -20,6 +20,7 @@ export const OPERATIONS = [
   "session/close",
   "session/delete",
   "session/share",
+  "session/unshare",
   "session/events/follow",
   "session/events/read",
   "session/context/append",
@@ -87,30 +88,12 @@ export const OPERATIONS = [
   "vfs/workspaces/update",
   "vfs/workspaces/delete",
   "mcp/servers/put",
-  "mcp/servers/auth/discover",
   "mcp/servers/tools/discover",
   "mcp/servers/read",
   "mcp/servers/list",
   "mcp/servers/delete",
-  "credentials/grants/import",
-  "credentials/grants/lease",
-  "credentials/grants/read",
-  "credentials/grants/list",
-  "credentials/grants/put",
-  "credentials/grants/revoke",
-  "credentials/clients/create",
-  "credentials/clients/read",
-  "credentials/clients/list",
-  "credentials/clients/delete",
-  "credentials/flows/start",
-  "credentials/flows/read",
-  "credentials/providers/create",
-  "credentials/providers/put",
-  "credentials/providers/read",
-  "credentials/providers/list",
-  "credentials/providers/delete",
-  "credentials/github/installations/list",
-  "credentials/github/installations/grant",
+  "vaults/list",
+  "credentials/lease",
   "bots/create",
   "bots/put",
   "bots/read",
@@ -146,6 +129,25 @@ export const OPERATIONS = [
   "deployment/environment-providers/delete",
   "deployment/environment-providers/bindings/put",
   "deployment/environment-providers/bindings/delete",
+  "deployment/vaults/create",
+  "deployment/vaults/list",
+  "deployment/vaults/read",
+  "deployment/vaults/put",
+  "deployment/vaults/delete",
+  "deployment/universes/vaults/put",
+  "deployment/model-catalog/read",
+  "credentials/create",
+  "credentials/list",
+  "credentials/read",
+  "credentials/put",
+  "credentials/revoke",
+  "providers/create",
+  "providers/list",
+  "providers/read",
+  "providers/put",
+  "providers/delete",
+  "providers/installations/list",
+  "providers/installations/connect",
   "blobs/upload",
 ] as const;
 
@@ -268,7 +270,15 @@ export const OPERATION_INFO = {
     notifications: [],
     access: {"action":"shareSession","kind":"universe"},
     summary: "Share a session with the universe",
-    description: "Moves an unshared root session to universe visibility, one way; its delegated children follow it. Refused on a bot's session, a delegated child, and a session already shared. Core applies it for any caller of the method; who may share is the caller's gate's decision.",
+    description: "Moves an unshared root session to universe visibility; its delegated children follow it. session/unshare moves it back. Refused on a bot's session, a delegated child, and a session already shared. Core applies it for any caller of the method; who may share is the caller's gate's decision.",
+  },
+  "session/unshare": {
+    scope: "universe",
+    streaming: false,
+    notifications: [],
+    access: {"action":"shareSession","kind":"universe"},
+    summary: "Make a shared session unshared",
+    description: "Moves a shared root session back to restricted visibility; its delegated children follow it. Open event streams are not cut off. Refused on a bot's session, a delegated child, and a session that is not shared. Core applies it for any caller of the method; who may unshare is the caller's gate's decision.",
   },
   "session/events/follow": {
     scope: "universe",
@@ -316,7 +326,7 @@ export const OPERATION_INFO = {
     notifications: [],
     access: {"action":"controlSession","kind":"universe"},
     summary: "Compact session context",
-    description: "Performs one standalone compaction in any automatic mode, including Disabled, and waits for its outcome. Active work queues it until a safe turn boundary. A failed compaction leaves the context unchanged and fails the call with its reason. A wait that runs out fails with operationPending while it can still complete; session events report the outcome.",
+    description: "Requests one standalone compaction in any automatic mode, including Disabled. Returns once it is accepted, running or queued until a safe turn boundary, not when it finishes. A refusal, such as one already pending, fails the call. Session events report the outcome; a failed one leaves the context unchanged. A wait that runs out fails with operationPending.",
   },
   "session/runs/start": {
     scope: "universe",
@@ -404,7 +414,7 @@ export const OPERATION_INFO = {
     notifications: [],
     access: {"action":"configureResource","kind":"universe"},
     summary: "Bind a credential into an environment",
-    description: "Maps an environment variable name to a retrievable credential grant or to a model API key provider's stored key. Commands in the environment receive the plain value, so a brokered grant and any other provider credential are refused. Requires configuring resources in the universe. The response exposes only the source handle, never secret material.",
+    description: "Maps an environment variable name to a retrievable credential or to a bindable model API key provider's stored key, from one of the universe's vaults. Commands in the environment receive the plain value, so a brokered credential and any other provider credential are refused. The response names the source and its vault, never secret material.",
   },
   "environments/credentials/list": {
     scope: "universe",
@@ -420,7 +430,7 @@ export const OPERATION_INFO = {
     notifications: [],
     access: {"action":"configureResource","kind":"universe"},
     summary: "Unbind an environment credential",
-    description: "Removes one variable-to-credential mapping without deleting the underlying grant or provider credential.",
+    description: "Removes one variable-to-credential mapping without deleting the credential or provider it names.",
   },
   "environments/create": {
     scope: "universe",
@@ -652,7 +662,7 @@ export const OPERATION_INFO = {
     notifications: [],
     access: {"action":"read","kind":"universe"},
     summary: "Read universe model defaults",
-    description: "Returns the revision and independent agentRun and speechToText selections. Revision zero means no update has been made. Does not contact model providers.",
+    description: "Returns the revision and the universe's agentRun and speechToText selections; an unset slot is null. Revision zero means no update has been made. Does not contact model providers.",
   },
   "models/defaults/put": {
     scope: "universe",
@@ -660,7 +670,7 @@ export const OPERATION_INFO = {
     notifications: [],
     access: {"action":"configureResource","kind":"universe"},
     summary: "Set a universe model default",
-    description: "Sets or explicitly clears one purpose slot. With expectedRevision the write is refused if the defaults changed since. Existing sessions and admitted work keep their model. Validates the purpose and protocol without contacting provider discovery.",
+    description: "Sets or explicitly clears one purpose slot; once cleared, a session naming no model is refused with modelDefaultUnset. With expectedRevision the write is refused if the defaults changed since. Existing sessions and admitted work keep their model. A model the deployment does not allow is refused with modelNotAllowed. Does not contact provider discovery.",
   },
   "models/list": {
     scope: "universe",
@@ -668,7 +678,7 @@ export const OPERATION_INFO = {
     notifications: [],
     access: {"action":"read","kind":"universe"},
     summary: "Discover available models",
-    description: "Queries supported providers directly, with a brief process-local burst cache, and returns best-effort selectable routes. One provider failure does not discard successful results from others.",
+    description: "Queries each provider directly, with a brief process-local cache, and merges the model facts of built-in data, the provider and the deployment's catalog files. Denied and disallowed models, and on agent APIs models without tool support, are never listed. Each provider names the vault it resolved from; one provider failure does not discard the others.",
   },
   "profiles/create": {
     scope: "universe",
@@ -804,15 +814,7 @@ export const OPERATION_INFO = {
     notifications: [],
     access: {"action":"configureResource","kind":"universe"},
     summary: "Create or replace an MCP server record",
-    description: "Stores the complete catalog document with its optional credential grant. A new server is attributed to the caller. Use expectedRevision when replacing; token material is never accepted or returned, but serverUrl is stored and shown as written, so keep secrets out of it.",
-  },
-  "mcp/servers/auth/discover": {
-    scope: "universe",
-    streaming: false,
-    notifications: [],
-    access: {"action":"configureResource","kind":"universe"},
-    summary: "Discover MCP server authentication",
-    description: "Looks for standards-based OAuth protected-resource metadata without creating a server, OAuth client, flow, or grant. An absent OAuth result is inconclusive and callers must allow manual auth selection.",
+    description: "Stores the complete catalog document with its optional credential from one of the universe's vaults. A new server is attributed to the caller. Use expectedRevision when replacing; token material is never accepted or returned, but serverUrl is stored and shown as written, so keep secrets out of it.",
   },
   "mcp/servers/tools/discover": {
     scope: "universe",
@@ -828,7 +830,7 @@ export const OPERATION_INFO = {
     notifications: [],
     access: {"action":"read","kind":"universe"},
     summary: "Read an MCP server record",
-    description: "Returns one catalog document with defaults, auth policy, non-secret grant binding, status, and revision; no credential value is exposed.",
+    description: "Returns one catalog document with defaults, auth policy, non-secret credential binding, status, and revision; no credential value is exposed.",
   },
   "mcp/servers/list": {
     scope: "universe",
@@ -846,157 +848,21 @@ export const OPERATION_INFO = {
     summary: "Delete an MCP server record",
     description: "Deletes the catalog document. Existing session configs that reference it are not silently rewritten and may need explicit reconfiguration.",
   },
-  "credentials/grants/import": {
+  "vaults/list": {
     scope: "universe",
     streaming: false,
     notifications: [],
-    access: {"action":"configureResource","kind":"universe"},
-    summary: "Import a token credential",
-    description: "Accepts a plaintext token, encrypts it immediately, and returns only grant metadata/token-presence flags. Brokered is the default; exposure is immutable, and only a retrievable credential can be leased to a service or bound into an environment.",
+    access: {"action":"read","kind":"universe"},
+    summary: "List the universe's vaults",
+    description: "Returns the vaults the universe uses in lookup order, its own first and then its shared vaults, each with the non-secret metadata of its credentials and providers. A model provider is looked up in this order and the first record with its id is used whole. Values are never returned. Each vault's contents are managed through the vault methods.",
   },
-  "credentials/grants/lease": {
+  "credentials/lease": {
     scope: "service",
     streaming: false,
     notifications: [],
     access: {"kind":"service"},
-    summary: "Lease a retrievable credential grant",
-    description: "Service callers only. Resolves the current access token through the broker, records the lease, and returns it once. Cache only in memory until expiry minus margin (or at most five minutes without expiry), re-lease after target 401/403, and never persist or place the token in workflow payloads.",
-  },
-  "credentials/grants/read": {
-    scope: "universe",
-    streaming: false,
-    notifications: [],
-    access: {"action":"read","kind":"universe"},
-    summary: "Read credential grant metadata",
-    description: "Returns creator attribution, provider binding, scopes, audience, expiry, status, and token-presence flags; access and refresh token values are never returned.",
-  },
-  "credentials/grants/list": {
-    scope: "universe",
-    streaming: false,
-    notifications: [],
-    access: {"action":"read","kind":"universe"},
-    summary: "List credential grants",
-    description: "Lists non-secret grant metadata for the universe, optionally filtered by status.",
-  },
-  "credentials/grants/put": {
-    scope: "universe",
-    streaming: false,
-    notifications: [],
-    access: {"action":"configureResource","kind":"universe"},
-    summary: "Declare a token credential",
-    description: "Makes the token credential of this id exist with these settings. A supplied token is encrypted and replaces a different stored one; without one the value is kept, or a missing credential is created without one and fails every use until it is set. Repeating it changes nothing. Conflict: another kind of grant, a revoked one, or changed exposure.",
-  },
-  "credentials/grants/revoke": {
-    scope: "universe",
-    streaming: false,
-    notifications: [],
-    access: {"action":"configureResource","kind":"universe"},
-    summary: "Revoke a credential grant",
-    description: "Marks the grant unusable by token consumers while retaining non-secret audit metadata.",
-  },
-  "credentials/clients/create": {
-    scope: "universe",
-    streaming: false,
-    notifications: [],
-    access: {"action":"configureResource","kind":"universe"},
-    summary: "Register an OAuth client",
-    description: "Stores provider endpoints and client identity; an optional plaintext client secret is encrypted and represented thereafter only by hasClientSecret.",
-  },
-  "credentials/clients/read": {
-    scope: "universe",
-    streaming: false,
-    notifications: [],
-    access: {"action":"read","kind":"universe"},
-    summary: "Read OAuth client metadata",
-    description: "Returns endpoints, public client identity, defaults, and secret-presence state; the client secret is never returned.",
-  },
-  "credentials/clients/list": {
-    scope: "universe",
-    streaming: false,
-    notifications: [],
-    access: {"action":"read","kind":"universe"},
-    summary: "List OAuth clients",
-    description: "Lists non-secret OAuth client registrations in the universe.",
-  },
-  "credentials/clients/delete": {
-    scope: "universe",
-    streaming: false,
-    notifications: [],
-    access: {"action":"configureResource","kind":"universe"},
-    summary: "Delete an OAuth client",
-    description: "Deletes the client registration and its stored client secret; grants already created from it remain separate records.",
-  },
-  "credentials/flows/start": {
-    scope: "universe",
-    streaming: false,
-    notifications: [],
-    access: {"action":"configureResource","kind":"universe"},
-    summary: "Start an OAuth authorization flow",
-    description: "Creates a short-lived PKCE flow carrying the immutable grant exposure choice and returns a browser authorization URL containing one-time state. Treat the URL as sensitive and poll credentials/flows/read for completion.",
-  },
-  "credentials/flows/read": {
-    scope: "universe",
-    streaming: false,
-    notifications: [],
-    access: {"action":"configureResource","kind":"universe"},
-    summary: "Read OAuth flow status",
-    description: "Polls a flow's pending/completed/failed/expired state and returns the resulting grant id when authorization succeeds; no token value is exposed.",
-  },
-  "credentials/providers/create": {
-    scope: "universe",
-    streaming: false,
-    notifications: [],
-    access: {"action":"configureResource","kind":"universe"},
-    summary: "Register a credential provider",
-    description: "Creates a model or GitHub credential source. Plaintext API keys/private keys are encrypted on receipt and later represented only by configuration plus hasCredential.",
-  },
-  "credentials/providers/put": {
-    scope: "universe",
-    streaming: false,
-    notifications: [],
-    access: {"action":"configureResource","kind":"universe"},
-    summary: "Declare a credential provider",
-    description: "Makes the provider of this id exist with this configuration and, if given, this credential; one left out is kept, removed only by clearCredential. A missing provider is created, a model API key provider possibly without its key; one that differs is rewritten in place after the new settings validate, atomically. Repeating it changes nothing.",
-  },
-  "credentials/providers/read": {
-    scope: "universe",
-    streaming: false,
-    notifications: [],
-    access: {"action":"read","kind":"universe"},
-    summary: "Read credential provider metadata",
-    description: "Returns provider kind, non-secret configuration, credential-presence state, and status; stored credentials are never returned.",
-  },
-  "credentials/providers/list": {
-    scope: "universe",
-    streaming: false,
-    notifications: [],
-    access: {"action":"read","kind":"universe"},
-    summary: "List credential providers",
-    description: "Lists non-secret model/GitHub provider registrations for the universe.",
-  },
-  "credentials/providers/delete": {
-    scope: "universe",
-    streaming: false,
-    notifications: [],
-    access: {"action":"configureResource","kind":"universe"},
-    summary: "Delete a credential provider",
-    description: "Deletes the provider registration and its directly stored credential; separately stored grants remain independent records.",
-  },
-  "credentials/github/installations/list": {
-    scope: "universe",
-    streaming: false,
-    notifications: [],
-    access: {"action":"configureResource","kind":"universe"},
-    summary: "List GitHub App installations",
-    description: "Uses the registered GitHub App provider credential to query accessible installations and returns account/permission metadata without tokens.",
-  },
-  "credentials/github/installations/grant": {
-    scope: "universe",
-    streaming: false,
-    notifications: [],
-    access: {"action":"configureResource","kind":"universe"},
-    summary: "Grant access to a GitHub App installation",
-    description: "Creates or refreshes a universe credential grant for one accessible installation. This method never returns a token: the broker mints short-lived installation tokens when the grant is used. Brokered is the default; only a grant created retrievable can be bound into an environment or leased to a service.",
+    summary: "Lease a retrievable credential",
+    description: "Service callers only. Resolves the current access token of a credential in the universe's own vault through the broker, records the lease, and returns it once. Cache only in memory until expiry minus margin (or at most five minutes without expiry), re-lease after target 401/403, and never persist or place the token in workflow payloads.",
   },
   "bots/create": {
     scope: "universe",
@@ -1068,7 +934,7 @@ export const OPERATION_INFO = {
     notifications: [],
     access: {"action":"manageBot","kind":"universe"},
     summary: "Create or replace a trigger",
-    description: "Validates the trigger document (CEL parses, grants exist, one inbox per bot), reconciles its Temporal Schedule, and stores it. A poll spec edit resets the cursor; a webhook keeps its URL token. Returns a webhook's ingest path beside the view.",
+    description: "Validates the trigger document (CEL parses, credentials exist, one inbox per bot), reconciles its Temporal Schedule, and stores it. A poll spec edit resets the cursor; a webhook keeps its URL token. Returns a webhook's ingest path beside the view.",
   },
   "bots/triggers/read": {
     scope: "universe",
@@ -1180,7 +1046,7 @@ export const OPERATION_INFO = {
     notifications: [],
     access: {"kind":"deployment"},
     summary: "Create a universe",
-    description: "Creates a universe for an explicit UUID with optional handle, metadata, protection and future expiry. Protection and expiry are mutually exclusive. Idempotent: existing universes retain all settings. A claimed handle or deleting/deleted UUID returns conflict.",
+    description: "Creates a universe for an explicit UUID with optional handle, metadata, protection, future expiry and shared vaults. Protection and expiry are mutually exclusive. Idempotent: existing universes retain all settings. A claimed handle or deleting/deleted UUID returns conflict.",
   },
   "deployment/universes/list": {
     scope: "deployment",
@@ -1277,6 +1143,158 @@ export const OPERATION_INFO = {
     access: {"kind":"deployment"},
     summary: "Delete an environment provider binding",
     description: "Stops a universe from using a provider that is not available to all universes. Its open environments on the provider lose access until it is bound again.",
+  },
+  "deployment/vaults/create": {
+    scope: "deployment",
+    streaming: false,
+    notifications: [],
+    access: {"kind":"deployment"},
+    summary: "Create a shared vault",
+    description: "Creates a vault of credentials and model providers that universes can be given, under a deployment-unique handle, with optional UUID, display name and metadata. Idempotent by handle: an existing vault with the handle is returned unchanged with created false. A UUID that belongs to a universe or another vault returns conflict.",
+  },
+  "deployment/vaults/list": {
+    scope: "deployment",
+    streaming: false,
+    notifications: [],
+    access: {"kind":"deployment"},
+    summary: "List shared vaults",
+    description: "Returns every shared vault ordered by handle, with how many universes have it. The metadata filter requires every supplied key/value pair. A universe's own vault is not listed.",
+  },
+  "deployment/vaults/read": {
+    scope: "deployment",
+    streaming: false,
+    notifications: [],
+    access: {"kind":"deployment"},
+    summary: "Read a shared vault",
+    description: "Returns one shared vault, addressed by UUID or handle, with how many universes have it. A universe's own vault is not addressed here; the vault methods reach it by the universe's id.",
+  },
+  "deployment/vaults/put": {
+    scope: "deployment",
+    streaming: false,
+    notifications: [],
+    access: {"kind":"deployment"},
+    summary: "Update a shared vault",
+    description: "Updates the supplied handle, displayName and metadata. Omitted fields keep their values; metadata replaces the complete map. A new handle releases the previous one, so requests using it stop reaching the vault. Claiming another vault's handle returns conflict.",
+  },
+  "deployment/vaults/delete": {
+    scope: "deployment",
+    streaming: false,
+    notifications: [],
+    access: {"kind":"deployment"},
+    summary: "Delete a shared vault",
+    description: "Deletes a shared vault with every provider and credential it holds. Refused while any universe has the vault; remove it from their vault lists first.",
+  },
+  "deployment/universes/vaults/put": {
+    scope: "deployment",
+    streaming: false,
+    notifications: [],
+    access: {"kind":"deployment"},
+    summary: "Set a universe's shared vaults",
+    description: "Replaces the shared vaults a universe uses, by UUID or handle, in lookup order after its own vault, which is never listed. At most seven. Refused when it would remove a vault that one of the universe's MCP servers or environment bindings still refers to; the error names them. Applies from the next request. Returns the universe's list as vaults/list does.",
+  },
+  "deployment/model-catalog/read": {
+    scope: "deployment",
+    streaming: false,
+    notifications: [],
+    access: {"kind":"deployment"},
+    summary: "Read the model catalog",
+    description: "Returns the built-in model catalog merged with the deployment's catalog files: the files in the order they apply, default models, provider allow and deny lists, and every entry with the file that set each field. Reads the files only and never contacts a provider, so it shows no listed models or reported facts.",
+  },
+  "credentials/create": {
+    scope: "vault",
+    streaming: false,
+    notifications: [],
+    access: {"action":"configure","kind":"vault"},
+    summary: "Create a credential",
+    description: "Encrypts the secret on receipt and returns only metadata; an id in use is a conflict. With oauth, the secret is an access token the runtime refreshes through the given token endpoint. Brokered is the default and exposure is immutable; only a retrievable credential can be leased or bound. In a shared vault a brokered credential needs an audience.",
+  },
+  "credentials/list": {
+    scope: "vault",
+    streaming: false,
+    notifications: [],
+    access: {"action":"read","kind":"vault"},
+    summary: "List credentials",
+    description: "Lists non-secret metadata of the vault's credentials, optionally filtered by status.",
+  },
+  "credentials/read": {
+    scope: "vault",
+    streaming: false,
+    notifications: [],
+    access: {"action":"read","kind":"vault"},
+    summary: "Read credential metadata",
+    description: "Returns creator attribution, provider binding, scopes, audience, expiry, status, and secret-presence flags; the secret and any refresh token are never returned.",
+  },
+  "credentials/put": {
+    scope: "vault",
+    streaming: false,
+    notifications: [],
+    access: {"action":"configure","kind":"vault"},
+    summary: "Declare a token credential",
+    description: "Makes the token credential of this id exist with these settings. A supplied secret replaces a different stored one; without one the stored secret is kept, or a new credential has none and fails every use until set. In a shared vault a brokered credential needs an audience. Conflict: another kind of credential, a revoked one, or changed exposure.",
+  },
+  "credentials/revoke": {
+    scope: "vault",
+    streaming: false,
+    notifications: [],
+    access: {"action":"configure","kind":"vault"},
+    summary: "Revoke a credential",
+    description: "Marks the credential unusable by token consumers while retaining non-secret audit metadata. In a shared vault this applies to every universe that has the vault, from its next request.",
+  },
+  "providers/create": {
+    scope: "vault",
+    streaming: false,
+    notifications: [],
+    access: {"action":"configure","kind":"vault"},
+    summary: "Register a credential provider",
+    description: "Creates a model provider or GitHub App under the given id or an allocated one; an id in use is a conflict. API keys and private keys are encrypted on receipt and later shown only as hasSecret. A shared vault refuses a model provider that authenticates with a sign-in credential, and a new provider there is not bindable unless set.",
+  },
+  "providers/list": {
+    scope: "vault",
+    streaming: false,
+    notifications: [],
+    access: {"action":"read","kind":"vault"},
+    summary: "List credential providers",
+    description: "Lists non-secret model provider and GitHub App records of the vault.",
+  },
+  "providers/read": {
+    scope: "vault",
+    streaming: false,
+    notifications: [],
+    access: {"action":"read","kind":"vault"},
+    summary: "Read credential provider metadata",
+    description: "Returns provider kind, non-secret configuration, secret-presence state, bindable setting and status; stored secrets are never returned.",
+  },
+  "providers/put": {
+    scope: "vault",
+    streaming: false,
+    notifications: [],
+    access: {"action":"configure","kind":"vault"},
+    summary: "Declare a credential provider",
+    description: "Makes the provider of this id exist with this configuration and, if given, this secret; one left out is kept, removed only by clearSecret. One that differs is rewritten in place after validation. Endpoint header credentials come from the same vault. A shared vault refuses a model provider that signs in, and a new provider there is not bindable unless set.",
+  },
+  "providers/delete": {
+    scope: "vault",
+    streaming: false,
+    notifications: [],
+    access: {"action":"configure","kind":"vault"},
+    summary: "Delete a credential provider",
+    description: "Deletes the provider record and its directly stored secret; separately stored credentials remain independent records. Universes that use the provider stop finding it from their next request.",
+  },
+  "providers/installations/list": {
+    scope: "vault",
+    streaming: false,
+    notifications: [],
+    access: {"action":"configure","kind":"vault"},
+    summary: "List GitHub App installations",
+    description: "Uses the private key of a GitHub App registered in the vault to query the installations it can reach and returns their account and permission metadata without tokens.",
+  },
+  "providers/installations/connect": {
+    scope: "vault",
+    streaming: false,
+    notifications: [],
+    access: {"action":"configure","kind":"vault"},
+    summary: "Connect a GitHub App installation",
+    description: "Creates or refreshes a vault credential for one installation of a GitHub App in the vault: the one named by id or account, else its only one. No token is returned; the broker mints short-lived ones on use. Only a retrievable credential can be bound or leased. In a shared vault every universe that has the vault gets tokens with the installation's full reach.",
   },
   "blobs/upload": {
     scope: "universe",
@@ -1435,11 +1453,20 @@ export interface OperationMap {
   /**
    * Share a session with the universe
    *
-   * Moves an unshared root session to universe visibility, one way; its delegated children follow it. Refused on a bot's session, a delegated child, and a session already shared. Core applies it for any caller of the method; who may share is the caller's gate's decision.
+   * Moves an unshared root session to universe visibility; its delegated children follow it. session/unshare moves it back. Refused on a bot's session, a delegated child, and a session already shared. Core applies it for any caller of the method; who may share is the caller's gate's decision.
    */
   "session/share": {
     params: Api.SessionShareParams;
     result: Api.SessionShareResponse;
+  };
+  /**
+   * Make a shared session unshared
+   *
+   * Moves a shared root session back to restricted visibility; its delegated children follow it. Open event streams are not cut off. Refused on a bot's session, a delegated child, and a session that is not shared. Core applies it for any caller of the method; who may unshare is the caller's gate's decision.
+   */
+  "session/unshare": {
+    params: Api.SessionUnshareParams;
+    result: Api.SessionUnshareResponse;
   };
   /**
    * Follow one session transcript
@@ -1489,7 +1516,7 @@ export interface OperationMap {
   /**
    * Compact session context
    *
-   * Performs one standalone compaction in any automatic mode, including Disabled, and waits for its outcome. Active work queues it until a safe turn boundary. A failed compaction leaves the context unchanged and fails the call with its reason. A wait that runs out fails with operationPending while it can still complete; session events report the outcome.
+   * Requests one standalone compaction in any automatic mode, including Disabled. Returns once it is accepted, running or queued until a safe turn boundary, not when it finishes. A refusal, such as one already pending, fails the call. Session events report the outcome; a failed one leaves the context unchanged. A wait that runs out fails with operationPending.
    */
   "session/context/compact": {
     params: Api.ContextCompactParams;
@@ -1588,7 +1615,7 @@ export interface OperationMap {
   /**
    * Bind a credential into an environment
    *
-   * Maps an environment variable name to a retrievable credential grant or to a model API key provider's stored key. Commands in the environment receive the plain value, so a brokered grant and any other provider credential are refused. Requires configuring resources in the universe. The response exposes only the source handle, never secret material.
+   * Maps an environment variable name to a retrievable credential or to a bindable model API key provider's stored key, from one of the universe's vaults. Commands in the environment receive the plain value, so a brokered credential and any other provider credential are refused. The response names the source and its vault, never secret material.
    */
   "environments/credentials/bind": {
     params: Api.EnvironmentCredentialBindParams;
@@ -1606,7 +1633,7 @@ export interface OperationMap {
   /**
    * Unbind an environment credential
    *
-   * Removes one variable-to-credential mapping without deleting the underlying grant or provider credential.
+   * Removes one variable-to-credential mapping without deleting the credential or provider it names.
    */
   "environments/credentials/unbind": {
     params: Api.EnvironmentCredentialUnbindParams;
@@ -1867,7 +1894,7 @@ export interface OperationMap {
   /**
    * Read universe model defaults
    *
-   * Returns the revision and independent agentRun and speechToText selections. Revision zero means no update has been made. Does not contact model providers.
+   * Returns the revision and the universe's agentRun and speechToText selections; an unset slot is null. Revision zero means no update has been made. Does not contact model providers.
    */
   "models/defaults/read": {
     params: Api.ModelDefaultsReadParams;
@@ -1876,7 +1903,7 @@ export interface OperationMap {
   /**
    * Set a universe model default
    *
-   * Sets or explicitly clears one purpose slot. With expectedRevision the write is refused if the defaults changed since. Existing sessions and admitted work keep their model. Validates the purpose and protocol without contacting provider discovery.
+   * Sets or explicitly clears one purpose slot; once cleared, a session naming no model is refused with modelDefaultUnset. With expectedRevision the write is refused if the defaults changed since. Existing sessions and admitted work keep their model. A model the deployment does not allow is refused with modelNotAllowed. Does not contact provider discovery.
    */
   "models/defaults/put": {
     params: Api.ModelDefaultsPutParams;
@@ -1885,7 +1912,7 @@ export interface OperationMap {
   /**
    * Discover available models
    *
-   * Queries supported providers directly, with a brief process-local burst cache, and returns best-effort selectable routes. One provider failure does not discard successful results from others.
+   * Queries each provider directly, with a brief process-local cache, and merges the model facts of built-in data, the provider and the deployment's catalog files. Denied and disallowed models, and on agent APIs models without tool support, are never listed. Each provider names the vault it resolved from; one provider failure does not discard the others.
    */
   "models/list": {
     params: Api.ModelListParams;
@@ -2038,20 +2065,11 @@ export interface OperationMap {
   /**
    * Create or replace an MCP server record
    *
-   * Stores the complete catalog document with its optional credential grant. A new server is attributed to the caller. Use expectedRevision when replacing; token material is never accepted or returned, but serverUrl is stored and shown as written, so keep secrets out of it.
+   * Stores the complete catalog document with its optional credential from one of the universe's vaults. A new server is attributed to the caller. Use expectedRevision when replacing; token material is never accepted or returned, but serverUrl is stored and shown as written, so keep secrets out of it.
    */
   "mcp/servers/put": {
     params: Api.McpServerPutParams;
     result: Api.McpServerPutResponse;
-  };
-  /**
-   * Discover MCP server authentication
-   *
-   * Looks for standards-based OAuth protected-resource metadata without creating a server, OAuth client, flow, or grant. An absent OAuth result is inconclusive and callers must allow manual auth selection.
-   */
-  "mcp/servers/auth/discover": {
-    params: Api.McpServerAuthDiscoverParams;
-    result: Api.McpServerAuthDiscoverResponse;
   };
   /**
    * Discover MCP server tools
@@ -2065,7 +2083,7 @@ export interface OperationMap {
   /**
    * Read an MCP server record
    *
-   * Returns one catalog document with defaults, auth policy, non-secret grant binding, status, and revision; no credential value is exposed.
+   * Returns one catalog document with defaults, auth policy, non-secret credential binding, status, and revision; no credential value is exposed.
    */
   "mcp/servers/read": {
     params: Api.McpServerReadParams;
@@ -2090,175 +2108,22 @@ export interface OperationMap {
     result: Api.McpServerDeleteResponse;
   };
   /**
-   * Import a token credential
+   * List the universe's vaults
    *
-   * Accepts a plaintext token, encrypts it immediately, and returns only grant metadata/token-presence flags. Brokered is the default; exposure is immutable, and only a retrievable credential can be leased to a service or bound into an environment.
+   * Returns the vaults the universe uses in lookup order, its own first and then its shared vaults, each with the non-secret metadata of its credentials and providers. A model provider is looked up in this order and the first record with its id is used whole. Values are never returned. Each vault's contents are managed through the vault methods.
    */
-  "credentials/grants/import": {
-    params: Api.CredentialGrantImportParams;
-    result: Api.CredentialGrantImportResponse;
+  "vaults/list": {
+    params: Api.UniverseVaultListParams;
+    result: Api.UniverseVaultListResponse;
   };
   /**
-   * Lease a retrievable credential grant
+   * Lease a retrievable credential
    *
-   * Service callers only. Resolves the current access token through the broker, records the lease, and returns it once. Cache only in memory until expiry minus margin (or at most five minutes without expiry), re-lease after target 401/403, and never persist or place the token in workflow payloads.
+   * Service callers only. Resolves the current access token of a credential in the universe's own vault through the broker, records the lease, and returns it once. Cache only in memory until expiry minus margin (or at most five minutes without expiry), re-lease after target 401/403, and never persist or place the token in workflow payloads.
    */
-  "credentials/grants/lease": {
-    params: Api.CredentialGrantLeaseParams;
-    result: Api.CredentialGrantLeaseResponse;
-  };
-  /**
-   * Read credential grant metadata
-   *
-   * Returns creator attribution, provider binding, scopes, audience, expiry, status, and token-presence flags; access and refresh token values are never returned.
-   */
-  "credentials/grants/read": {
-    params: Api.CredentialGrantReadParams;
-    result: Api.CredentialGrantReadResponse;
-  };
-  /**
-   * List credential grants
-   *
-   * Lists non-secret grant metadata for the universe, optionally filtered by status.
-   */
-  "credentials/grants/list": {
-    params: Api.CredentialGrantListParams;
-    result: Api.CredentialGrantListResponse;
-  };
-  /**
-   * Declare a token credential
-   *
-   * Makes the token credential of this id exist with these settings. A supplied token is encrypted and replaces a different stored one; without one the value is kept, or a missing credential is created without one and fails every use until it is set. Repeating it changes nothing. Conflict: another kind of grant, a revoked one, or changed exposure.
-   */
-  "credentials/grants/put": {
-    params: Api.CredentialGrantPutParams;
-    result: Api.CredentialGrantPutResponse;
-  };
-  /**
-   * Revoke a credential grant
-   *
-   * Marks the grant unusable by token consumers while retaining non-secret audit metadata.
-   */
-  "credentials/grants/revoke": {
-    params: Api.CredentialGrantRevokeParams;
-    result: Api.CredentialGrantRevokeResponse;
-  };
-  /**
-   * Register an OAuth client
-   *
-   * Stores provider endpoints and client identity; an optional plaintext client secret is encrypted and represented thereafter only by hasClientSecret.
-   */
-  "credentials/clients/create": {
-    params: Api.CredentialClientCreateParams;
-    result: Api.CredentialClientCreateResponse;
-  };
-  /**
-   * Read OAuth client metadata
-   *
-   * Returns endpoints, public client identity, defaults, and secret-presence state; the client secret is never returned.
-   */
-  "credentials/clients/read": {
-    params: Api.CredentialClientReadParams;
-    result: Api.CredentialClientReadResponse;
-  };
-  /**
-   * List OAuth clients
-   *
-   * Lists non-secret OAuth client registrations in the universe.
-   */
-  "credentials/clients/list": {
-    params: Api.CredentialClientListParams;
-    result: Api.CredentialClientListResponse;
-  };
-  /**
-   * Delete an OAuth client
-   *
-   * Deletes the client registration and its stored client secret; grants already created from it remain separate records.
-   */
-  "credentials/clients/delete": {
-    params: Api.CredentialClientDeleteParams;
-    result: Api.CredentialClientDeleteResponse;
-  };
-  /**
-   * Start an OAuth authorization flow
-   *
-   * Creates a short-lived PKCE flow carrying the immutable grant exposure choice and returns a browser authorization URL containing one-time state. Treat the URL as sensitive and poll credentials/flows/read for completion.
-   */
-  "credentials/flows/start": {
-    params: Api.CredentialFlowStartParams;
-    result: Api.CredentialFlowStartResponse;
-  };
-  /**
-   * Read OAuth flow status
-   *
-   * Polls a flow's pending/completed/failed/expired state and returns the resulting grant id when authorization succeeds; no token value is exposed.
-   */
-  "credentials/flows/read": {
-    params: Api.CredentialFlowStatusParams;
-    result: Api.CredentialFlowStatusResponse;
-  };
-  /**
-   * Register a credential provider
-   *
-   * Creates a model or GitHub credential source. Plaintext API keys/private keys are encrypted on receipt and later represented only by configuration plus hasCredential.
-   */
-  "credentials/providers/create": {
-    params: Api.CredentialProviderCreateParams;
-    result: Api.CredentialProviderCreateResponse;
-  };
-  /**
-   * Declare a credential provider
-   *
-   * Makes the provider of this id exist with this configuration and, if given, this credential; one left out is kept, removed only by clearCredential. A missing provider is created, a model API key provider possibly without its key; one that differs is rewritten in place after the new settings validate, atomically. Repeating it changes nothing.
-   */
-  "credentials/providers/put": {
-    params: Api.CredentialProviderPutParams;
-    result: Api.CredentialProviderPutResponse;
-  };
-  /**
-   * Read credential provider metadata
-   *
-   * Returns provider kind, non-secret configuration, credential-presence state, and status; stored credentials are never returned.
-   */
-  "credentials/providers/read": {
-    params: Api.CredentialProviderReadParams;
-    result: Api.CredentialProviderReadResponse;
-  };
-  /**
-   * List credential providers
-   *
-   * Lists non-secret model/GitHub provider registrations for the universe.
-   */
-  "credentials/providers/list": {
-    params: Api.CredentialProviderListParams;
-    result: Api.CredentialProviderListResponse;
-  };
-  /**
-   * Delete a credential provider
-   *
-   * Deletes the provider registration and its directly stored credential; separately stored grants remain independent records.
-   */
-  "credentials/providers/delete": {
-    params: Api.CredentialProviderDeleteParams;
-    result: Api.CredentialProviderDeleteResponse;
-  };
-  /**
-   * List GitHub App installations
-   *
-   * Uses the registered GitHub App provider credential to query accessible installations and returns account/permission metadata without tokens.
-   */
-  "credentials/github/installations/list": {
-    params: Api.CredentialGitHubInstallationListParams;
-    result: Api.CredentialGitHubInstallationListResponse;
-  };
-  /**
-   * Grant access to a GitHub App installation
-   *
-   * Creates or refreshes a universe credential grant for one accessible installation. This method never returns a token: the broker mints short-lived installation tokens when the grant is used. Brokered is the default; only a grant created retrievable can be bound into an environment or leased to a service.
-   */
-  "credentials/github/installations/grant": {
-    params: Api.CredentialGitHubInstallationGrantParams;
-    result: Api.CredentialGitHubInstallationGrantResponse;
+  "credentials/lease": {
+    params: Api.CredentialLeaseParams;
+    result: Api.CredentialLeaseResponse;
   };
   /**
    * Create a bot
@@ -2335,7 +2200,7 @@ export interface OperationMap {
   /**
    * Create or replace a trigger
    *
-   * Validates the trigger document (CEL parses, grants exist, one inbox per bot), reconciles its Temporal Schedule, and stores it. A poll spec edit resets the cursor; a webhook keeps its URL token. Returns a webhook's ingest path beside the view.
+   * Validates the trigger document (CEL parses, credentials exist, one inbox per bot), reconciles its Temporal Schedule, and stores it. A poll spec edit resets the cursor; a webhook keeps its URL token. Returns a webhook's ingest path beside the view.
    */
   "bots/triggers/put": {
     params: Api.BotTriggerPutParams;
@@ -2461,7 +2326,7 @@ export interface OperationMap {
   /**
    * Create a universe
    *
-   * Creates a universe for an explicit UUID with optional handle, metadata, protection and future expiry. Protection and expiry are mutually exclusive. Idempotent: existing universes retain all settings. A claimed handle or deleting/deleted UUID returns conflict.
+   * Creates a universe for an explicit UUID with optional handle, metadata, protection, future expiry and shared vaults. Protection and expiry are mutually exclusive. Idempotent: existing universes retain all settings. A claimed handle or deleting/deleted UUID returns conflict.
    */
   "deployment/universes/create": {
     params: Api.DeploymentUniverseCreateParams;
@@ -2574,6 +2439,177 @@ export interface OperationMap {
   "deployment/environment-providers/bindings/delete": {
     params: Api.DeploymentProviderBindingDeleteParams;
     result: Api.DeploymentProviderBindingDeleteResponse;
+  };
+  /**
+   * Create a shared vault
+   *
+   * Creates a vault of credentials and model providers that universes can be given, under a deployment-unique handle, with optional UUID, display name and metadata. Idempotent by handle: an existing vault with the handle is returned unchanged with created false. A UUID that belongs to a universe or another vault returns conflict.
+   */
+  "deployment/vaults/create": {
+    params: Api.DeploymentVaultCreateParams;
+    result: Api.DeploymentVaultCreateResponse;
+  };
+  /**
+   * List shared vaults
+   *
+   * Returns every shared vault ordered by handle, with how many universes have it. The metadata filter requires every supplied key/value pair. A universe's own vault is not listed.
+   */
+  "deployment/vaults/list": {
+    params: Api.DeploymentVaultListParams;
+    result: Api.DeploymentVaultListResponse;
+  };
+  /**
+   * Read a shared vault
+   *
+   * Returns one shared vault, addressed by UUID or handle, with how many universes have it. A universe's own vault is not addressed here; the vault methods reach it by the universe's id.
+   */
+  "deployment/vaults/read": {
+    params: Api.DeploymentVaultReadParams;
+    result: Api.DeploymentVaultReadResponse;
+  };
+  /**
+   * Update a shared vault
+   *
+   * Updates the supplied handle, displayName and metadata. Omitted fields keep their values; metadata replaces the complete map. A new handle releases the previous one, so requests using it stop reaching the vault. Claiming another vault's handle returns conflict.
+   */
+  "deployment/vaults/put": {
+    params: Api.DeploymentVaultPutParams;
+    result: Api.DeploymentVaultReadResponse;
+  };
+  /**
+   * Delete a shared vault
+   *
+   * Deletes a shared vault with every provider and credential it holds. Refused while any universe has the vault; remove it from their vault lists first.
+   */
+  "deployment/vaults/delete": {
+    params: Api.DeploymentVaultDeleteParams;
+    result: Api.DeploymentVaultDeleteResponse;
+  };
+  /**
+   * Set a universe's shared vaults
+   *
+   * Replaces the shared vaults a universe uses, by UUID or handle, in lookup order after its own vault, which is never listed. At most seven. Refused when it would remove a vault that one of the universe's MCP servers or environment bindings still refers to; the error names them. Applies from the next request. Returns the universe's list as vaults/list does.
+   */
+  "deployment/universes/vaults/put": {
+    params: Api.DeploymentUniverseVaultsPutParams;
+    result: Api.UniverseVaultListResponse;
+  };
+  /**
+   * Read the model catalog
+   *
+   * Returns the built-in model catalog merged with the deployment's catalog files: the files in the order they apply, default models, provider allow and deny lists, and every entry with the file that set each field. Reads the files only and never contacts a provider, so it shows no listed models or reported facts.
+   */
+  "deployment/model-catalog/read": {
+    params: Api.DeploymentModelCatalogReadParams;
+    result: Api.DeploymentModelCatalogReadResponse;
+  };
+  /**
+   * Create a credential
+   *
+   * Encrypts the secret on receipt and returns only metadata; an id in use is a conflict. With oauth, the secret is an access token the runtime refreshes through the given token endpoint. Brokered is the default and exposure is immutable; only a retrievable credential can be leased or bound. In a shared vault a brokered credential needs an audience.
+   */
+  "credentials/create": {
+    params: Api.CredentialCreateParams;
+    result: Api.CredentialCreateResponse;
+  };
+  /**
+   * List credentials
+   *
+   * Lists non-secret metadata of the vault's credentials, optionally filtered by status.
+   */
+  "credentials/list": {
+    params: Api.CredentialListParams;
+    result: Api.CredentialListResponse;
+  };
+  /**
+   * Read credential metadata
+   *
+   * Returns creator attribution, provider binding, scopes, audience, expiry, status, and secret-presence flags; the secret and any refresh token are never returned.
+   */
+  "credentials/read": {
+    params: Api.CredentialReadParams;
+    result: Api.CredentialReadResponse;
+  };
+  /**
+   * Declare a token credential
+   *
+   * Makes the token credential of this id exist with these settings. A supplied secret replaces a different stored one; without one the stored secret is kept, or a new credential has none and fails every use until set. In a shared vault a brokered credential needs an audience. Conflict: another kind of credential, a revoked one, or changed exposure.
+   */
+  "credentials/put": {
+    params: Api.CredentialPutParams;
+    result: Api.CredentialPutResponse;
+  };
+  /**
+   * Revoke a credential
+   *
+   * Marks the credential unusable by token consumers while retaining non-secret audit metadata. In a shared vault this applies to every universe that has the vault, from its next request.
+   */
+  "credentials/revoke": {
+    params: Api.CredentialRevokeParams;
+    result: Api.CredentialRevokeResponse;
+  };
+  /**
+   * Register a credential provider
+   *
+   * Creates a model provider or GitHub App under the given id or an allocated one; an id in use is a conflict. API keys and private keys are encrypted on receipt and later shown only as hasSecret. A shared vault refuses a model provider that authenticates with a sign-in credential, and a new provider there is not bindable unless set.
+   */
+  "providers/create": {
+    params: Api.CredentialProviderCreateParams;
+    result: Api.CredentialProviderCreateResponse;
+  };
+  /**
+   * List credential providers
+   *
+   * Lists non-secret model provider and GitHub App records of the vault.
+   */
+  "providers/list": {
+    params: Api.CredentialProviderListParams;
+    result: Api.CredentialProviderListResponse;
+  };
+  /**
+   * Read credential provider metadata
+   *
+   * Returns provider kind, non-secret configuration, secret-presence state, bindable setting and status; stored secrets are never returned.
+   */
+  "providers/read": {
+    params: Api.CredentialProviderReadParams;
+    result: Api.CredentialProviderReadResponse;
+  };
+  /**
+   * Declare a credential provider
+   *
+   * Makes the provider of this id exist with this configuration and, if given, this secret; one left out is kept, removed only by clearSecret. One that differs is rewritten in place after validation. Endpoint header credentials come from the same vault. A shared vault refuses a model provider that signs in, and a new provider there is not bindable unless set.
+   */
+  "providers/put": {
+    params: Api.CredentialProviderPutParams;
+    result: Api.CredentialProviderPutResponse;
+  };
+  /**
+   * Delete a credential provider
+   *
+   * Deletes the provider record and its directly stored secret; separately stored credentials remain independent records. Universes that use the provider stop finding it from their next request.
+   */
+  "providers/delete": {
+    params: Api.CredentialProviderDeleteParams;
+    result: Api.CredentialProviderDeleteResponse;
+  };
+  /**
+   * List GitHub App installations
+   *
+   * Uses the private key of a GitHub App registered in the vault to query the installations it can reach and returns their account and permission metadata without tokens.
+   */
+  "providers/installations/list": {
+    params: Api.ProviderInstallationListParams;
+    result: Api.ProviderInstallationListResponse;
+  };
+  /**
+   * Connect a GitHub App installation
+   *
+   * Creates or refreshes a vault credential for one installation of a GitHub App in the vault: the one named by id or account, else its only one. No token is returned; the broker mints short-lived ones on use. Only a retrievable credential can be bound or leased. In a shared vault every universe that has the vault gets tokens with the installation's full reach.
+   */
+  "providers/installations/connect": {
+    params: Api.ProviderInstallationConnectParams;
+    result: Api.ProviderInstallationConnectResponse;
   };
   /**
    * Upload a content-addressed blob

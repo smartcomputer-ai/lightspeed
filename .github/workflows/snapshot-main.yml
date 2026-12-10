@@ -1,59 +1,156 @@
 name: snapshot main
 
+# An internal release: builds one commit of this private development repository
+# into a snapshot and deploys it to production. It runs only by hand, so main can
+# gather work that is not ready to ship:
+#
+#   gh workflow run snapshot-main.yml --repo smartcomputer-ai/lightspeed-internal
+#
+# releases the tip of main. `-f commit=<sha>` releases an earlier commit of main,
+# for example to roll back. `-f commit=<sha> -f hotfix=true` releases a commit
+# that is not on main but builds on the last release, for a fix that cannot wait
+# for main. The release first runs CI for everything that changed since the last
+# release, then builds, deploys, and moves the `released` branch to the commit.
+# A commit that already has a snapshot is deployed again without a rebuild. The
+# public repository carries the same file but publishes only versioned releases.
 on:
-  workflow_run:
-    workflows: [ci]
-    types: [completed]
-    branches: [main]
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Commit to release; empty for the tip of main.
+        required: false
+        default: ""
+        type: string
+      hotfix:
+        description: Allow a commit that is not on main but builds on the last release.
+        required: false
+        default: false
+        type: boolean
 
+# Releases queue rather than cancel each other: each one deploys.
 concurrency:
   group: snapshot-main
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
   identity:
-    if: >-
-      github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.event == 'push' &&
-      github.event.workflow_run.head_repository.full_name == github.repository
+    if: github.event.repository.private
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
     outputs:
       sha: ${{ steps.identity.outputs.sha }}
+      base: ${{ steps.identity.outputs.base }}
       version: ${{ steps.identity.outputs.version }}
       rust_version: ${{ steps.identity.outputs.rust_version }}
       staging_tag: ${{ steps.identity.outputs.staging_tag }}
+      existing_bundle: ${{ steps.existing.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          ref: ${{ github.event.workflow_run.head_sha }}
-      - name: Validate the main commit
+          persist-credentials: false
+      - name: Choose the commit to release
         id: identity
         env:
-          EXPECTED_SHA: ${{ github.event.workflow_run.head_sha }}
+          REQUESTED: ${{ inputs.commit }}
+          HOTFIX: ${{ inputs.hotfix }}
         run: |
           set -euo pipefail
-          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
-          test "$(git rev-parse HEAD^{commit})" = "$EXPECTED_SHA"
-          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
-          test "$(git rev-parse origin/main^{commit})" = "$EXPECTED_SHA"
+          # The full checkout above fetched every branch.
+          if [[ -z "$REQUESTED" ]]; then
+            sha="$(git rev-parse --verify origin/main^{commit})"
+          else
+            [[ "$REQUESTED" =~ ^[0-9a-f]{7,40}$ ]] || {
+              echo "::error::commit must be a commit SHA, got '$REQUESTED'"
+              exit 1
+            }
+            sha="$(git rev-parse --verify --end-of-options "$REQUESTED^{commit}")"
+          fi
+          base=""
+          if git rev-parse --verify --quiet origin/released^{commit} >/dev/null; then
+            base="$(git rev-parse origin/released^{commit})"
+          fi
+
+          if git merge-base --is-ancestor "$sha" origin/main; then
+            :
+          elif [[ "$HOTFIX" == true && -n "$base" ]] && git merge-base --is-ancestor "$base" "$sha"; then
+            echo "::notice::Releasing hot fix $sha, which is not on main. Merge it to main."
+          else
+            echo "::error::$sha is not on main. A hot fix must build on the last release ($base) and set hotfix=true."
+            exit 1
+          fi
+
+          git checkout --quiet --detach "$sha"
           source release/metadata.env
-          echo "sha=$EXPECTED_SHA" >> "$GITHUB_OUTPUT"
-          echo "version=$LIGHTSPEED_PRODUCT_VERSION" >> "$GITHUB_OUTPUT"
-          echo "rust_version=$LIGHTSPEED_RELEASE_RUST_VERSION" >> "$GITHUB_OUTPUT"
-          echo "staging_tag=staging-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+          {
+            echo "sha=$sha"
+            # Without a previous release, everything is checked.
+            echo "base=${base:-0000000000000000000000000000000000000000}"
+            echo "version=$LIGHTSPEED_PRODUCT_VERSION"
+            echo "rust_version=$LIGHTSPEED_RELEASE_RUST_VERSION"
+            echo "staging_tag=staging-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "Releasing \`$sha\` (version $LIGHTSPEED_PRODUCT_VERSION)."
+            if [[ -n "$base" ]]; then
+              echo
+              echo "Changes since the last release (\`$base\`):"
+              echo
+              echo '```'
+              git log --oneline --no-decorate "$base..$sha" | head -100
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: oras-project/setup-oras@1d808f7d7f6995cc68b7bf507bfe5c5446e1dc9d # v2.0.1
+      - name: Look for an existing snapshot of this commit
+        id: existing
+        env:
+          BUNDLE_REF: ghcr.io/${{ github.repository }}/release-bundle:sha-${{ steps.identity.outputs.sha }}
+        run: |
+          set -euo pipefail
+          # Snapshots never move once published and rebuilds are not
+          # byte-identical, so a commit that has one is deployed as it is.
+          if digest="$(oras resolve "$BUNDLE_REF" 2>"$RUNNER_TEMP/resolve.err")"; then
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            echo "digest=$digest" >> "$GITHUB_OUTPUT"
+            echo "::notice::$BUNDLE_REF exists ($digest); deploying it without a rebuild."
+          elif grep -qiE 'not ?found' "$RUNNER_TEMP/resolve.err"; then
+            echo "No snapshot of this commit yet; building one."
+          else
+            cat "$RUNNER_TEMP/resolve.err" >&2
+            exit 1
+          fi
+
+  checks:
+    needs: identity
+    if: needs.identity.outputs.existing_bundle == ''
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      base: ${{ needs.identity.outputs.base }}
+      head: ${{ needs.identity.outputs.sha }}
 
   linux:
-    needs: identity
+    # Checks run first: with one Linux runner, a failing release should not
+    # build before it fails.
+    needs: [identity, checks]
+    if: needs.identity.outputs.existing_bundle == ''
     runs-on: [self-hosted, linux, x64, hz01, protected]
     permissions:
       contents: read
       packages: write
-      id-token: write
-      attestations: write
     outputs:
       build_environment: ${{ steps.build_environment.outputs.digest }}
       runtime: ${{ steps.runtime.outputs.digest }}
@@ -122,6 +219,7 @@ jobs:
           build-args: |
             LIGHTSPEED_RELEASE_VERSION=${{ needs.identity.outputs.version }}
             LIGHTSPEED_GIT_SHA=${{ needs.identity.outputs.sha }}
+            LIGHTSPEED_SOURCE_URL=${{ github.server_url }}/${{ github.repository }}
           tags: ghcr.io/${{ github.repository }}/runtime:${{ needs.identity.outputs.staging_tag }}
           provenance: mode=max
           sbom: true
@@ -136,6 +234,7 @@ jobs:
           build-args: |
             LIGHTSPEED_RELEASE_VERSION=${{ needs.identity.outputs.version }}
             LIGHTSPEED_GIT_SHA=${{ needs.identity.outputs.sha }}
+            LIGHTSPEED_SOURCE_URL=${{ github.server_url }}/${{ github.repository }}
           tags: ghcr.io/${{ github.repository }}/configurator-mcp:${{ needs.identity.outputs.staging_tag }}
           provenance: mode=max
           sbom: true
@@ -150,6 +249,7 @@ jobs:
           build-args: |
             LIGHTSPEED_RELEASE_VERSION=${{ needs.identity.outputs.version }}
             LIGHTSPEED_GIT_SHA=${{ needs.identity.outputs.sha }}
+            LIGHTSPEED_SOURCE_URL=${{ github.server_url }}/${{ github.repository }}
           tags: ghcr.io/${{ github.repository }}/platform:${{ needs.identity.outputs.staging_tag }}
           provenance: mode=max
           sbom: true
@@ -190,6 +290,7 @@ jobs:
 
   windows:
     needs: identity
+    if: needs.identity.outputs.existing_bundle == ''
     uses: ./.github/workflows/build-windows-envd.yml
     permissions:
       contents: read
@@ -199,17 +300,13 @@ jobs:
       sha: ${{ needs.identity.outputs.sha }}
 
   build:
-    needs: [identity, linux, windows]
+    needs: [identity, checks, linux, windows]
     runs-on: [self-hosted, linux, x64, hz01, protected]
     permissions:
       contents: read
       packages: write
-      id-token: write
-      attestations: write
     outputs:
       bundle_digest: ${{ steps.release_bundle.outputs.digest }}
-      git_sha: ${{ needs.identity.outputs.sha }}
-      version: ${{ needs.identity.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -267,21 +364,7 @@ jobs:
           bundle_digest="$(oras resolve "$bundle_ref")"
           [[ "$bundle_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           echo "digest=$bundle_digest" >> "$GITHUB_OUTPUT"
-      - name: Confirm this is still the current main commit
-        id: current
-        env:
-          EXPECTED_SHA: ${{ needs.identity.outputs.sha }}
-        run: |
-          set -euo pipefail
-          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
-          if test "$(git rev-parse origin/main^{commit})" = "$EXPECTED_SHA"; then
-            echo "publish=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "publish=false" >> "$GITHUB_OUTPUT"
-            echo "main advanced while this snapshot was building; leaving only staged objects"
-          fi
       - name: Publish the immutable SHA snapshot
-        if: steps.current.outputs.publish == 'true'
         env:
           GHCR_ROOT: ghcr.io/${{ github.repository }}
           BUNDLE_DIGEST: ${{ steps.release_bundle.outputs.digest }}
@@ -291,19 +374,10 @@ jobs:
           scripts/release/publish-aliases.sh "sha-$SHA" "$BUNDLE_DIGEST"
           printf 'Snapshot bundle: `%s`\n' \
             "oci://$GHCR_ROOT/release-bundle@$BUNDLE_DIGEST" >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        if: steps.current.outputs.publish == 'true'
-        with:
-          subject-path: |
-            dist/archives/*.tar.gz
-            dist/npm/*.tgz
-            dist/checksums.txt
-            dist/release-manifest.json
-            dist/envd.json
-            dist/sbom.spdx.json
-            release-bundle.tar.gz
+      # GitHub artifact attestations need GitHub Enterprise Cloud in a private
+      # repository. Snapshots rely on the digest-pinned bundle and the images'
+      # own SBOM and provenance; versioned releases are attested in public.
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: steps.current.outputs.publish == 'true'
         with:
           name: lightspeed-snapshot-${{ needs.identity.outputs.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
@@ -311,22 +385,38 @@ jobs:
             release-bundle.tar.gz
           if-no-files-found: error
           retention-days: 14
+
+  release:
+    # Runs after a fresh build, or straight after identity for a commit that
+    # already has a snapshot.
+    needs: [identity, build]
+    if: >-
+      always() && needs.identity.result == 'success'
+      && (needs.identity.outputs.existing_bundle != '' || needs.build.result == 'success')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
       - name: Notify the private deployment repository
-        if: steps.current.outputs.publish == 'true'
+        id: notify
         env:
           DEPLOYMENT_DISPATCH_TOKEN: ${{ secrets.LIGHTSPEED_DEPLOYMENT_DISPATCH_TOKEN }}
           DEPLOYMENT_REPOSITORY: ${{ vars.LIGHTSPEED_DEPLOYMENT_REPOSITORY }}
-          BUNDLE_DIGEST: ${{ steps.release_bundle.outputs.digest }}
+          BUNDLE_DIGEST: ${{ needs.identity.outputs.existing_bundle || needs.build.outputs.bundle_digest }}
           LIGHTSPEED_SHA: ${{ needs.identity.outputs.sha }}
         run: |
           set -euo pipefail
+          [[ "$BUNDLE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          bundle="ghcr.io/${GITHUB_REPOSITORY}/release-bundle@${BUNDLE_DIGEST}"
+          printf 'Release bundle: `%s`\n' "$bundle" >> "$GITHUB_STEP_SUMMARY"
           if [[ -z "$DEPLOYMENT_DISPATCH_TOKEN" || -z "$DEPLOYMENT_REPOSITORY" ]]; then
-            echo '::warning::LIGHTSPEED_DEPLOYMENT_DISPATCH_TOKEN or LIGHTSPEED_DEPLOYMENT_REPOSITORY is not configured; the immutable snapshot was published but the deployment repository was not notified.'
+            echo '::warning::LIGHTSPEED_DEPLOYMENT_DISPATCH_TOKEN or LIGHTSPEED_DEPLOYMENT_REPOSITORY is not configured; the snapshot exists but was not deployed, and released was not moved.'
+            echo "deployed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           payload="$(jq -cn \
             --arg sha "$LIGHTSPEED_SHA" \
-            --arg bundle "ghcr.io/${GITHUB_REPOSITORY}/release-bundle@${BUNDLE_DIGEST}" \
+            --arg bundle "$bundle" \
             '{event_type:"lightspeed-main",client_payload:{gitSha:$sha,releaseBundle:$bundle}}')"
           curl --fail-with-body --silent --show-error --retry 3 \
             -X POST \
@@ -335,3 +425,30 @@ jobs:
             -H 'X-GitHub-Api-Version: 2022-11-28' \
             "https://api.github.com/repos/${DEPLOYMENT_REPOSITORY}/dispatches" \
             --data "$payload"
+          echo "deployed=true" >> "$GITHUB_OUTPUT"
+      - name: Record the release
+        if: steps.notify.outputs.deployed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.identity.outputs.sha }}
+          BASE: ${{ needs.identity.outputs.base }}
+        run: |
+          set -euo pipefail
+          # released marks what was last handed to production; only this workflow
+          # writes it. The dated tag keeps the history of releases.
+          if [[ "$BASE" =~ ^0{40}$ ]]; then
+            gh api "repos/${GITHUB_REPOSITORY}/git/refs" \
+              -f ref=refs/heads/released -f sha="$SHA" >/dev/null
+          else
+            current="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/released" --jq .object.sha)"
+            test "$current" = "$BASE" || {
+              echo "::error::released moved to $current during this release; it was not updated."
+              exit 1
+            }
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/heads/released" \
+              -f sha="$SHA" -F force=true >/dev/null
+          fi
+          tag="internal/$(date -u +%Y-%m-%dT%H%M%SZ)"
+          gh api "repos/${GITHUB_REPOSITORY}/git/refs" \
+            -f ref="refs/tags/$tag" -f sha="$SHA" >/dev/null
+          printf 'Moved `released` to `%s` and tagged it `%s`.\n' "$SHA" "$tag" >> "$GITHUB_STEP_SUMMARY"

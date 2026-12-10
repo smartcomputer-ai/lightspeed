@@ -235,6 +235,7 @@ async fn freeform_patches_normalize_for_execution_and_replay_original_call_types
         covered_entry_ids: Vec::new(),
         tools: Vec::new(),
         input_limit_tokens: None,
+        input_types: None,
     };
     let compact = serde_json::to_value(
         materialize_compact_request(blobs.as_ref(), &task)
@@ -338,8 +339,12 @@ async fn reused_call_ids_do_not_carry_freeform_output_types_into_later_turns() {
         };
         entries.push(retained_context_entry(entries.len(), &result));
     }
-    let input =
-        serde_json::to_value(materialize_input_items(&blobs, &entries).await.unwrap()).unwrap();
+    let input = serde_json::to_value(
+        materialize_input_items(&blobs, &entries, MediaRoute::Native)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(input[1]["type"], "custom_tool_call_output");
     assert_eq!(input[3]["type"], "function_call_output");
 }

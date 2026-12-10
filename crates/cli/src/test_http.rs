@@ -28,6 +28,7 @@ pub fn decode(headers: &str, body: &[u8]) -> Value {
             serde_json::from_slice(body).unwrap()
         };
         let mut universe = Value::Null;
+        let mut vault = Value::Null;
         for (a, b) in template.iter().zip(&segments) {
             if !a.starts_with('{') {
                 continue;
@@ -36,6 +37,9 @@ pub fn decode(headers: &str, body: &[u8]) -> Value {
             let value = percent_decode(b);
             if name == "universe" {
                 universe = json!(value);
+            }
+            if name == "vault" {
+                vault = json!(value);
             }
             for field in operation["pathFields"].as_array().unwrap() {
                 if field["parameter"] == name {
@@ -63,7 +67,7 @@ pub fn decode(headers: &str, body: &[u8]) -> Value {
             };
             params[name.as_ref()] = value;
         }
-        return json!({"method":operation["operationId"], "params":params, "universe":universe});
+        return json!({"method":operation["operationId"], "params":params, "universe":universe, "vault":vault});
     }
     panic!("unknown HTTP route: {verb} {target}");
 }

@@ -275,7 +275,7 @@ and access requirements, see the [HTTP API reference](https://ls.bot/docs/refere
 | Area | Runtime helpers |
 | --- | --- |
 | initialize | `initialize` |
-| Sessions | `startSession`, `readSession`, `listSessions`, `renameSession`, `shareSession`, `restartSession`, `closeSession`, `deleteSession` |
+| Sessions | `startSession`, `readSession`, `listSessions`, `renameSession`, `shareSession`, `unshareSession`, `restartSession`, `closeSession`, `deleteSession` |
 | session/metadata | `putSessionMetadata` |
 | session/config | `getSessionConfigOptions`, `putSessionConfig` |
 | session/interactions | `respondInteractions` |
@@ -290,7 +290,7 @@ and access requirements, see the [HTTP API reference](https://ls.bot/docs/refere
 | environments/templates | `listEnvironmentTemplates`, `readEnvironmentTemplate` |
 | environments/agents | `listEnvironmentAgents` |
 | vfs | `createWorkspace`, `readWorkspace`, `listWorkspaces`, `deleteWorkspace`, `readWorkspaceFile`, `commitSnapshot`, `readSnapshot`, `updateWorkspace` |
-| mcp | `readMcpServer`, `listMcpServers`, `putMcpServer`, `discoverMcpServerAuth`, `discoverMcpServerTools`, `deleteMcpServer` |
+| mcp | `readMcpServer`, `listMcpServers`, `putMcpServer`, `discoverMcpServerTools`, `deleteMcpServer` |
 | Bots | `readBot`, `listBots`, `createBot`, `putBot`, `closeBot`, `deleteBot` |
 | bots/events | `listBotEvents`, `admitBotEvent`, `replayBotEvent`, `readBotEvent` |
 | session/retention | `putSessionRetention` |
@@ -304,18 +304,19 @@ and access requirements, see the [HTTP API reference](https://ls.bot/docs/refere
 | environments/registration-keys | `createEnvironmentRegistrationKey`, `putEnvironmentRegistrationKey`, `readEnvironmentRegistrationKey`, `listEnvironmentRegistrationKeys`, `updateEnvironmentRegistrationKey`, `rotateEnvironmentRegistrationKey`, `revokeEnvironmentRegistrationKey` |
 | transcriptions | `startTranscription`, `readTranscription`, `cancelTranscription` |
 | blobs | `putBlobs`, `hasBlobs`, `composeBlob`, `readBlobBytes`, `uploadBlob` |
-| credentials/grants | `importCredentialGrant`, `leaseCredentialGrant`, `readCredentialGrant`, `listCredentialGrants`, `putCredentialGrant`, `revokeCredentialGrant` |
-| credentials/clients | `createCredentialClient`, `readCredentialClient`, `listCredentialClients`, `deleteCredentialClient` |
-| credentials/flows | `startCredentialFlow`, `readCredentialFlow` |
-| credentials/providers | `createCredentialProvider`, `putCredentialProvider`, `readCredentialProvider`, `listCredentialProviders`, `deleteCredentialProvider` |
-| credentials/github | `listGithubInstallations`, `grantGithubInstallation` |
+| vaults | `listUniverseVaults` |
+| credentials | `leaseCredential`, `createCredential`, `listCredentials`, `readCredential`, `putCredential`, `revokeCredential` |
+| providers | `createProvider`, `listProviders`, `readProvider`, `putProvider`, `deleteProvider` |
+| providers/installations | `listProviderInstallations`, `connectProviderInstallation` |
 | bots/state | `readBotState` |
 | bots/sessions | `rotateBotSession` |
 | bots/triggers | `putBotTrigger`, `readBotTrigger`, `listBotTriggers`, `readBotTriggerSecrets`, `deleteBotTrigger` |
 | bots/filters | `testBotFilter` |
-| deployment/universes | `listDeletedUniverses`, `createUniverse`, `listUniverses`, `readUniverse`, `putUniverseConfiguration`, `putUniverseExpiry`, `putUniverseHandle`, `deleteUniverse` |
+| deployment/universes | `listDeletedUniverses`, `createUniverse`, `listUniverses`, `readUniverse`, `putUniverseConfiguration`, `putUniverseExpiry`, `putUniverseHandle`, `deleteUniverse`, `putUniverseVaults` |
+| deployment/vaults | `createVault`, `listVaults`, `readVault`, `putVault`, `deleteVault` |
 | deployment/sessions | `listDeletedSessions`, `purgeSession` |
 | deployment/environment-provider-bindings | `listDeploymentEnvironmentProviderBindings` |
+| deployment/model-catalog | `readModelCatalog` |
 | deployment/environment-providers | `putEnvironmentProvider`, `listEnvironmentProviders`, `readEnvironmentProvider`, `deleteEnvironmentProvider`, `putUniverseEnvironmentProviderBinding`, `deleteUniverseEnvironmentProviderBinding` |
 | universe | `watch` |
 | session/events | `readEvents`, `followSession` |
@@ -329,7 +330,9 @@ Use `client.platform` for the following helpers.
 | credentials | `listPersonalApiKeys`, `createPersonalApiKey`, `replacePersonalApiKey`, `revokePersonalApiKey` |
 | service-users | `listServiceUserApiKeys`, `createServiceUserApiKey`, `putServiceUserApiKey`, `replaceServiceUserApiKey`, `revokeServiceUserApiKey`, `listFederatedCredentials`, `putFederatedCredential`, `deleteFederatedCredential` |
 | organizations | `listOrganizations`, `enrollOrganization`, `createOrganization`, `readOrganization`, `updateOrganization`, `listOrganizationMembers`, `putOrganizationMember`, `removeOrganizationMember`, `listOrganizationApiKeys`, `listServiceUsers`, `createServiceUser`, `updateServiceUser` |
-| universes | `adoptUniverse`, `createUniverse`, `readPlatformUniverse`, `updateUniverse`, `listUniverseGrants`, `putUniverseGrant`, `removeUniverseGrant`, `readUniverseAccessPolicy`, `putUniverseAccessPolicy` |
+| universes | `adoptUniverse`, `createUniverse`, `readPlatformUniverse`, `updateUniverse`, `listUniverseGrants`, `putUniverseGrant`, `removeUniverseGrant`, `readUniverseAccessPolicy`, `putUniverseAccessPolicy`, `readUniverseVaultChoices`, `putUniverseVaultChoices`, `readUniverseTemplates`, `putUniverseTemplates`, `applyUniverseTemplates`, `readUniverseDocument`, `putUniverseDocument`, `deleteUniverseDocument` |
+| vaults | `listVaultRules`, `readVaultRules`, `putVaultRules` |
+| templates | `listTemplates`, `readTemplate`, `putTemplate`, `deleteTemplate`, `applyTemplate` |
 
 </details>
 

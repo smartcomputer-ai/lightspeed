@@ -3,6 +3,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { AGENT_MODEL_API_KINDS, modelDefaultsPutSchema } from "@lightspeed-ai/platform-shared";
 import { api, ApiError, type ModelConfig, type ModelDefaults, type ModelDefaultsPutParams } from "@/api";
 import { modelDefaultsKey, modelLabel, useModelDefaults, useModelDiscovery } from "@/lib/model-defaults";
+import { modelSummary } from "@/lib/model-summary";
 import { summarizeProviderReadiness } from "@/lib/provider-readiness";
 import { Button } from "@/components/ui/button";
 import { Table, TableActionsCell, TableBody, TableCard, TableCell, TableRow } from "@/components/ui/table";
@@ -11,6 +12,8 @@ import { Field, FieldLabel, FieldDescription } from "@/components/ui/field";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Combobox, ComboboxContent, ComboboxEmpty, ComboboxInput, ComboboxItem, ComboboxList } from "@/components/ui/combobox";
+import { TemplateOwnedNote, TemplateOwnerBadge } from "@/components/templates/template-owner";
+import { templateLockRefusal, useTemplateOwnership } from "@/lib/templates";
 
 const apiLabels: Record<string, string> = {
   "openai:responses": "OpenAI Responses",
@@ -28,6 +31,7 @@ const slots = [
 export function ModelDefaultsSection({ universeId, writable, onEdit }: { universeId: string; writable: boolean; onEdit: (defaults: ModelDefaults, slot: DefaultSlot) => void }) {
   const defaults = useModelDefaults(universeId);
   const discovery = useModelDiscovery(universeId);
+  const ownership = useTemplateOwnership(universeId);
   const queryClient = useQueryClient();
   const clear = useMutation({
     mutationFn: ({ revision, slot }: { revision: number; slot: DefaultSlot }) => api<ModelDefaults>("PUT", `/api/ui/universes/${universeId}/models/defaults`, {
@@ -50,11 +54,14 @@ export function ModelDefaultsSection({ universeId, writable, onEdit }: { univers
             {slots.map(({ slot, label, description }) => {
               const model = defaults.data?.[slot];
               const readiness = summarizeProviderReadiness(model, discovery.error ? undefined : discovery.data?.providers, slot);
+              // A slot a template manages is changed in the template.
+              const owner = ownership.owner("modelDefault", slot);
               return (
                 <TableRow key={slot} aria-label={label} className="hover:bg-transparent">
                   <TableCell className="whitespace-normal">
                     <div className="min-w-0 space-y-1">
                       <h3 className="text-sm font-medium">{label}</h3>
+                      <TemplateOwnerBadge owner={owner} />
                       <p className="text-xs text-muted-foreground">{description}</p>
                       <p className="break-words text-sm">{defaults.isLoading ? "Loading…" : defaults.error ? "Default unavailable" : model ? modelLabel(model) : "No default selected"}</p>
                       {model && <p className="text-xs text-muted-foreground">{apiLabels[model.apiKind] ?? model.apiKind}</p>}
@@ -64,7 +71,7 @@ export function ModelDefaultsSection({ universeId, writable, onEdit }: { univers
                     </div>
                   </TableCell>
                   <TableActionsCell>
-                    {writable && defaults.data && !defaults.error && <div className="flex justify-end gap-2">
+                    {writable && !owner && defaults.data && !defaults.error && <div className="flex justify-end gap-2">
                       <Button variant="outline" size="sm" disabled={clear.isPending} onClick={() => { clear.reset(); onEdit(defaults.data!, slot); }}>{model ? "Change" : "Choose model"}</Button>
                       {model && <Button variant="ghost" size="sm" disabled={clear.isPending} onClick={() => clear.mutate({ revision: defaults.data!.revision, slot })}>{clear.isPending ? "Clearing…" : "Clear"}</Button>}
                     </div>}
@@ -79,9 +86,16 @@ export function ModelDefaultsSection({ universeId, writable, onEdit }: { univers
         <span>Could not load defaults: {defaults.error.message}</span>
         <Button variant="outline" size="sm" onClick={() => void defaults.refetch()}>Retry</Button>
       </div>}
-      {clear.error && <p role="alert" className="mt-3 text-sm text-destructive">{clear.error instanceof ApiError && clear.error.status === 409 ? "Defaults changed elsewhere. Review the current selection before clearing it." : clear.error.message}</p>}
+      {clear.error && <p role="alert" className="mt-3 text-sm text-destructive">{revisionConflict(clear.error) ? "Defaults changed elsewhere. Review the current selection before clearing it." : clear.error.message}</p>}
     </section>
   );
+}
+
+/// A save refused because the defaults changed since they were read. A
+/// refusal because a template manages the slot is also a 409, but reloading
+/// does not help; its own message names the template.
+function revisionConflict(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 409 && !templateLockRefusal(error);
 }
 
 export function DefaultModelDialog({ universeId, initial, slot, onClose }: { universeId: string; initial: ModelDefaults; slot: DefaultSlot; onClose: () => void }) {
@@ -92,6 +106,7 @@ export function DefaultModelDialog({ universeId, initial, slot, onClose }: { uni
   const [reloadError, setReloadError] = useState<string | null>(null);
   const [reloading, setReloading] = useState(false);
   const discovery = useModelDiscovery(universeId);
+  const owner = useTemplateOwnership(universeId).owner("modelDefault", slot);
   const queryClient = useQueryClient();
   const id = useId();
   const [search, setSearch] = useState("");
@@ -105,7 +120,7 @@ export function DefaultModelDialog({ universeId, initial, slot, onClose }: { uni
     mutationFn: () => api<ModelDefaults>("PUT", `/api/ui/universes/${universeId}/models/defaults`, params),
     onSuccess: (value) => { queryClient.setQueryData(modelDefaultsKey(universeId), value); onClose(); },
   });
-  const conflict = save.error instanceof ApiError && save.error.status === 409;
+  const conflict = revisionConflict(save.error);
   const reload = async () => {
     setReloading(true);
     setReloadError(null);
@@ -123,6 +138,7 @@ export function DefaultModelDialog({ universeId, initial, slot, onClose }: { uni
       <DialogHeader>
         <DialogTitle>Default model for {slot === "agentRun" ? "agent runs" : "speech-to-text"}</DialogTitle>
         <DialogDescription>Choose a discovered model or enter your provider and model below.</DialogDescription>
+        <TemplateOwnedNote owner={owner} className="mt-2" />
       </DialogHeader>
       <form className="grid gap-4" onSubmit={(event) => { event.preventDefault(); if (valid && !conflict && !save.isPending) save.mutate(); }}>
         <fieldset className="grid gap-4" disabled={save.isPending || reloading}>
@@ -135,7 +151,10 @@ export function DefaultModelDialog({ universeId, initial, slot, onClose }: { uni
             <ComboboxInput id={`${id}-search`} placeholder="Search discovered models…" />
             <ComboboxContent><ComboboxEmpty>No matching models. Enter a model below.</ComboboxEmpty><ComboboxList>{(key: string) => {
               const route = routeFor(key);
-              return <ComboboxItem key={key} value={key}><span>{route ? modelLabel(route) : key}<span className="block text-xs text-muted-foreground">{route && apiLabels[route.apiKind]}</span></span></ComboboxItem>;
+              // A transcription model's input types describe text prompts,
+              // not the audio it transcribes, so they are left out.
+              const summary = route ? modelSummary(slot === "agentRun" ? route : { ...route, inputTypes: undefined }) : "";
+              return <ComboboxItem key={key} value={key}><span>{route ? modelLabel(route) : key}<span className="block text-xs text-muted-foreground">{route && apiLabels[route.apiKind]}{summary ? ` · ${summary}` : ""}</span></span></ComboboxItem>;
             }}</ComboboxList></ComboboxContent>
           </Combobox>
           <FieldDescription>{discovery.isLoading ? "Loading suggestions…" : discovery.error ? "Suggestions are unavailable. You can still enter and save a model." : "Manual models do not need to appear in discovery."}</FieldDescription>

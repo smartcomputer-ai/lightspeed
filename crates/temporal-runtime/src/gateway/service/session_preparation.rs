@@ -434,7 +434,7 @@ impl SessionPreparationService {
             source,
             declarations,
             tools,
-            input_limit_tokens: None,
+            model_facts: Default::default(),
             mcp_catalog,
         })
     }

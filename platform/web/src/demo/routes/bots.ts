@@ -871,7 +871,7 @@ function normalizeTrigger(
       const verification = asRecord(body.verification);
       const hmac =
         verification?.scheme === "hmac-sha256" &&
-        typeof verification.grantId === "string" &&
+        typeof verification.credentialId === "string" &&
         typeof verification.header === "string";
       // The URL token survives spec edits; rotation means a new trigger.
       const token = webhookTokenOf(existing) ?? randomHex(24);

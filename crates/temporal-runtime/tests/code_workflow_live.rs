@@ -888,7 +888,7 @@ async fn verify_selected_provider_input(
                 model: if api_kind == ProviderApiKind::AnthropicMessages {
                     "claude-opus-4-8"
                 } else {
-                    "gpt-5.1"
+                    "gpt-6.1-terra"
                 }
                 .into(),
                 api_kind: api_kind.clone(),
@@ -909,6 +909,7 @@ async fn verify_selected_provider_input(
             processing_tier: None,
             compaction: None,
             params: None,
+            input_types: None,
         };
         let wire = match api_kind {
             ProviderApiKind::OpenAiResponses => serde_json::to_value(

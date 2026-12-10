@@ -1,17 +1,34 @@
 use super::*;
 
+/// The vaults an MCP server's credential references name, as the writer
+/// wrote them. Resolved against the universe's vault list before the record
+/// is stored; a reference without one is looked up through the list.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct McpServerVaultReferences {
+    pub(super) credential: Option<String>,
+    /// By normalized header name.
+    pub(super) headers: BTreeMap<String, String>,
+}
+
+/// The record as the writer described it, with every credential reference
+/// still without its vault, and the vaults the writer named.
 pub(super) fn put_mcp_server_record(
     server: McpServerInput,
     now_ms: i64,
-) -> Result<mcp::PutMcpServerRecord, AgentApiError> {
-    let auth_grant_id = match server.credential {
-        Some(api::McpServerCredential::CredentialGrant { grant_id }) => {
-            Some(parse_credential_grant_id(grant_id)?)
-        }
-        None => None,
+) -> Result<(mcp::PutMcpServerRecord, McpServerVaultReferences), AgentApiError> {
+    let (credential_id, credential_vault) = match server.credential {
+        Some(api::McpServerCredential::Credential {
+            credential_id,
+            vault,
+        }) => (Some(parse_credential_id(credential_id)?), vault),
+        None => (None, None),
+    };
+    let vaults = McpServerVaultReferences {
+        credential: credential_vault,
+        headers: request_header_vaults(&server.headers),
     };
     let headers = request_headers_from_api(&mcp::MCP_SERVER_HEADER_POLICY, server.headers)?;
-    Ok(mcp::PutMcpServerRecord {
+    let record = mcp::PutMcpServerRecord {
         server_id: parse_mcp_server_id(server.server_id)?,
         display_name: server.display_name,
         server_url: server.server_url,
@@ -25,11 +42,26 @@ pub(super) fn put_mcp_server_record(
         defer_loading: server.defer_loading,
         allow_private_network: server.allow_private_network,
         auth_policy: registry_auth_policy(server.auth_policy),
-        auth_grant_id,
+        credential_id,
+        credential_vault_id: None,
         headers,
         status: registry_status(server.status),
         now_ms,
-    })
+    };
+    Ok((record, vaults))
+}
+
+/// The credential a deleted server may take its login with: only one in the
+/// universe's own vault. Credential ids are unique per vault, so a credential the
+/// server took from a shared vault must never be looked up by id here.
+pub(super) fn own_vault_mcp_credential(
+    server: &mcp::McpServerRecord,
+    own_vault_id: uuid::Uuid,
+) -> Option<&credentials::CredentialId> {
+    server
+        .credential_id
+        .as_ref()
+        .filter(|_| server.credential_vault_id == Some(own_vault_id))
 }
 
 pub(super) fn mcp_server_view(record: mcp::McpServerRecord) -> api::McpServerView {
@@ -46,9 +78,12 @@ pub(super) fn mcp_server_view(record: mcp::McpServerRecord) -> api::McpServerVie
         defer_loading: record.defer_loading,
         allow_private_network: record.allow_private_network,
         auth_policy: api_auth_policy(record.auth_policy),
-        credential: record.auth_grant_id.map(|grant_id| {
-            api::McpServerCredential::CredentialGrant {
-                grant_id: grant_id.as_str().to_owned(),
+        credential: record.credential_id.map(|credential_id| {
+            api::McpServerCredential::Credential {
+                credential_id: credential_id.as_str().to_owned(),
+                vault: record
+                    .credential_vault_id
+                    .map(|vault_id| vault_id.to_string()),
             }
         }),
         headers: request_headers_view(record.headers),
@@ -88,8 +123,10 @@ pub(super) fn mcp_tool_discovery_failure(
     use mcp::McpToolDiscoveryFailureKind as Source;
     let code = match failure.kind {
         Source::CredentialAbsent => api::McpToolDiscoveryFailureCode::CredentialAbsent,
-        Source::GrantNeedsReauth => api::McpToolDiscoveryFailureCode::GrantNeedsReauth,
-        Source::GrantAudienceMismatch => api::McpToolDiscoveryFailureCode::GrantAudienceMismatch,
+        Source::CredentialNeedsReauth => api::McpToolDiscoveryFailureCode::CredentialNeedsReauth,
+        Source::CredentialAudienceMismatch => {
+            api::McpToolDiscoveryFailureCode::CredentialAudienceMismatch
+        }
         Source::Unauthorized => api::McpToolDiscoveryFailureCode::Unauthorized,
         Source::Forbidden => api::McpToolDiscoveryFailureCode::Forbidden,
         Source::AdditionalConsentRequired => {
@@ -112,9 +149,9 @@ pub(super) fn mcp_tool_discovery_failure(
 
 pub(super) fn validate_mcp_server_credential(
     record: &mcp::PutMcpServerRecord,
-    grant: Option<&credentials::CredentialGrantRecord>,
+    credential: Option<&credentials::CredentialRecord>,
 ) -> Result<(), AgentApiError> {
-    match (&record.auth_policy, grant) {
+    match (&record.auth_policy, credential) {
         (mcp::McpServerAuthPolicy::None, Some(_)) => Err(AgentApiError::invalid_request(
             "MCP servers with auth policy none cannot bind a credential",
         )),
@@ -123,26 +160,26 @@ pub(super) fn validate_mcp_server_credential(
             if record.status != mcp::McpServerStatus::NeedsAuthConfig =>
         {
             Err(AgentApiError::rejected(format!(
-                "active MCP server requires a credential grant: {}",
+                "active MCP server requires a credential: {}",
                 record.server_id
             )))
         }
-        (_, Some(grant)) => {
+        (_, Some(credential)) => {
             let preview = record.clone().into_record();
-            credentials_api::validate_mcp_grant_for_server(&preview, grant)
+            credentials_api::validate_mcp_credential_for_server(&preview, credential)
         }
         _ => Ok(()),
     }
 }
 
-/// Resolve one declared config attachment against its catalog record and grant
+/// Resolve one declared config attachment against its catalog record and credential
 /// into the remote MCP tool spec. Shared by put-time validation and toolset
 /// reconciliation, so what refuses a newly named attachment is what leaves an
 /// already attached one out of a later run.
 pub(super) fn mcp_tool_from_config_attachment(
     attachment: &harness::McpServerAttachment,
     record: &mcp::McpServerRecord,
-    grant: Option<&credentials::CredentialGrantRecord>,
+    credential: Option<&credentials::CredentialRecord>,
 ) -> Result<harness::ToolSpec, AgentApiError> {
     match record.status {
         mcp::McpServerStatus::Disabled => {
@@ -175,7 +212,7 @@ pub(super) fn mcp_tool_from_config_attachment(
         None => record.allowed_tools.clone(),
     };
     let tool_id = default_mcp_tool_id(&record.default_server_label)?;
-    validate_server_auth(record, grant)?;
+    validate_server_auth(record, credential)?;
     Ok(harness::ToolSpec {
         id: tool_id,
         execution: harness::ToolExecutionSpec::new(
@@ -244,7 +281,7 @@ pub(crate) struct UnavailableMcpServer {
 }
 
 /// Whether a refused resolution describes the attachment itself: a server that is
-/// disabled, deleted or awaiting auth, a grant no longer usable, a narrowed
+/// disabled, deleted or awaiting auth, a credential no longer usable, a narrowed
 /// allowlist. An outage says nothing about the server and fails the caller instead,
 /// so it can retry rather than lose the tool.
 pub(super) fn mcp_attachment_is_unavailable(error: &AgentApiError) -> bool {
@@ -314,16 +351,25 @@ impl super::session_preparation::SessionPreparationService {
             .read_server(&server_id)
             .await
             .map_err(map_mcp_error)?;
-        let grant = match record.auth_grant_id.as_ref() {
-            Some(grant_id) => Some(
+        // The credential is read from the vault the server names, which may be
+        // one of the universe's shared vaults.
+        let credential = match (&record.credential_id, record.credential_vault_id) {
+            (Some(credential_id), Some(vault_id)) => Some(
                 self.store
-                    .read_grant(grant_id)
+                    .for_vault(vault_id)
+                    .read_credential(credential_id)
                     .await
                     .map_err(map_credential_error)?,
             ),
-            None => None,
+            (Some(credential_id), None) => {
+                return Err(AgentApiError::internal(format!(
+                    "MCP server {} names credential {credential_id} without its vault",
+                    record.server_id
+                )));
+            }
+            (None, _) => None,
         };
-        let tool = mcp_tool_from_config_attachment(attachment, &record, grant.as_ref())?;
+        let tool = mcp_tool_from_config_attachment(attachment, &record, credential.as_ref())?;
         Ok((tool, record))
     }
 
@@ -608,20 +654,19 @@ fn parse_mcp_tool_id(tool_id: String) -> Result<ToolId, AgentApiError> {
 
 fn validate_server_auth(
     record: &mcp::McpServerRecord,
-    grant: Option<&credentials::CredentialGrantRecord>,
+    credential: Option<&credentials::CredentialRecord>,
 ) -> Result<(), AgentApiError> {
-    match (&record.auth_policy, grant) {
+    match (&record.auth_policy, credential) {
         (mcp::McpServerAuthPolicy::None, Some(_)) => Err(AgentApiError::invalid_request(
             "an MCP server credential is only valid with an auth policy",
         )),
         (mcp::McpServerAuthPolicy::RequiredBearer, None)
-        | (mcp::McpServerAuthPolicy::RequiredOAuth { .. }, None) => {
-            Err(AgentApiError::rejected(format!(
-                "MCP server requires a credential grant: {}",
-                record.server_id
-            )))
+        | (mcp::McpServerAuthPolicy::RequiredOAuth { .. }, None) => Err(AgentApiError::rejected(
+            format!("MCP server requires a credential: {}", record.server_id),
+        )),
+        (_, Some(credential)) => {
+            credentials_api::validate_mcp_credential_for_server(record, credential)
         }
-        (_, Some(grant)) => credentials_api::validate_mcp_grant_for_server(record, grant),
         (_, None) => Ok(()),
     }
 }
@@ -677,7 +722,7 @@ mod tests {
 
     /// The refusal becomes the notice in session context, so the URL must stay out.
     #[test]
-    fn the_notice_on_a_server_its_grant_stopped_covering_holds_no_url() {
+    fn the_notice_on_a_server_its_credential_stopped_covering_holds_no_url() {
         let attachment = harness::McpServerAttachment {
             server_id: "crm".to_owned(),
             tools: None,
@@ -702,18 +747,19 @@ mod tests {
                     protected_resource_metadata_url: None,
                     authorization_server: None,
                 },
-                auth_grant_id: Some(credentials::CredentialGrantId::new("authgrant_1")),
+                credential_id: Some(credentials::CredentialId::new("cred_1")),
+                credential_vault_id: Some(uuid::Uuid::from_u128(1)),
                 headers: Default::default(),
                 status: mcp::McpServerStatus::Active,
                 now_ms: 1,
             }
             .into_record()
         };
-        let grant = credentials::CreateCredentialGrantRecord {
-            grant_id: credentials::CredentialGrantId::new("authgrant_1"),
+        let credential = credentials::CreateCredentialRecord {
+            credential_id: credentials::CredentialId::new("cred_1"),
             provider_id: "oauth".to_owned(),
             provider_kind: credentials::CredentialProviderKind::McpOAuth,
-            exposure: credentials::CredentialGrantExposure::Brokered,
+            exposure: credentials::CredentialExposure::Brokered,
             created_by: Attribution::Local,
             display_name: None,
             subject_hint: None,
@@ -723,27 +769,30 @@ mod tests {
             refresh_token_secret: None,
             oauth_client: None,
             expires_at_ms: None,
-            status: credentials::CredentialGrantStatus::Active,
+            status: credentials::CredentialStatus::Active,
             metadata: serde_json::Value::Object(Default::default()),
             created_at_ms: 1,
         }
         .into_record();
 
         for server_url in [
-            // The admin moved the server, so the grant no longer covers its URL.
+            // The admin moved the server, so the credential no longer covers its URL.
             "https://moved.example.com/s/SECRET/mcp?key=SECRET",
             // The URL is covered and the OAuth resource is not.
             "https://crm.example.com/s/SECRET/mcp",
         ] {
-            let error =
-                mcp_tool_from_config_attachment(&attachment, &record(server_url), Some(&grant))
-                    .expect_err("the grant does not cover the server");
+            let error = mcp_tool_from_config_attachment(
+                &attachment,
+                &record(server_url),
+                Some(&credential),
+            )
+            .expect_err("the credential does not cover the server");
             assert!(mcp_attachment_is_unavailable(&error));
             let notice = mcp_catalog_text(&[UnavailableMcpServer {
                 attachment: attachment.clone(),
                 error,
             }]);
-            assert!(notice.contains("authgrant_1"), "{notice}");
+            assert!(notice.contains("cred_1"), "{notice}");
             assert!(!notice.contains("SECRET"), "{notice}");
         }
     }

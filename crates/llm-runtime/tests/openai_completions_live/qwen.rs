@@ -491,6 +491,7 @@ async fn compact_conversation_ending_in_user_input() {
                 covered_entry_ids,
                 tools: vec![],
                 input_limit_tokens: None,
+                input_types: None,
             },
         })
         .await

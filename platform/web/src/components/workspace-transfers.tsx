@@ -25,6 +25,7 @@ import {
 } from "@lightspeed-ai/platform-shared";
 import { api, ApiError, type VfsDirEntry, type VfsTreeEntry, type WorkspaceTree, type WorkspaceRow } from "@/api";
 import { useActionPermissions } from "@/lib/permissions";
+import { templateLockRefusal, useTemplateOwnership, workspaceOwnerLabel, type WorkspaceOwner } from "@/lib/templates";
 import {
   directoryEntries,
   droppedEntries,
@@ -112,6 +113,10 @@ export interface WorkspaceSelection {
 
 const Transfers = createContext<{
   canDrag: boolean;
+  /** The template or universe document that owns the workspace. A managed
+   * workspace is read-only throughout; an owned workspace, managed or open,
+   * is not renamed or deleted. */
+  owner: WorkspaceOwner | undefined;
   startDrag: (event: DragEvent, path: string) => void;
   choose: (folder: boolean, target: string, replacement?: boolean) => void;
   download: (path: string, directory: boolean) => void;
@@ -156,8 +161,13 @@ export function WorkspaceTransfers({
     queryFn: () => api<WorkspaceTree>("GET", `${baseUrl}/tree`),
     enabled: !!workspaceId,
   });
+  // A workspace a template or the universe document owns: a managed one is
+  // read-only, so nothing that writes is offered, and no owned one is
+  // renamed or deleted. The Platform refuses those writes regardless.
+  const ownership = useTemplateOwnership(universeId);
+  const owner = workspaceId ? ownership.workspaceOwner(workspaceId) : undefined;
   const canUpload =
-    !!workspaceId && !!tree.data && permissions.can("useResource");
+    !!workspaceId && !!tree.data && permissions.can("useResource") && owner?.contents !== "managed";
   const uploadLimits = tree.data?.uploadLimits ?? DEFAULT_WORKSPACE_UPLOAD_LIMITS;
   const canConfigureWorkspace =
     !!workspaceId && !!tree.data && permissions.can("configureResource");
@@ -319,7 +329,7 @@ export function WorkspaceTransfers({
           entries,
           conflicts: [],
           error:
-            error instanceof ApiError && error.status === 409
+            error instanceof ApiError && error.status === 409 && !templateLockRefusal(error)
               ? `${error.message} Retry to check the latest files before continuing.`
               : (error as Error).message,
         });
@@ -415,11 +425,11 @@ export function WorkspaceTransfers({
       event.preventDefault();
       return;
     }
+    // A selected row takes the whole selection with it.
+    const batch = selecting && ticked.has(path) && targets.length > 0;
     event.stopPropagation();
     event.dataTransfer.setData(workspaceEntryDragType, path);
     event.dataTransfer.effectAllowed = "move";
-    // A selected row takes the whole selection with it.
-    const batch = selecting && ticked.has(path) && targets.length > 0;
     draggedEntry.current = { paths: batch ? targets : [path], batch, snapshot: tree.data };
     setMovingEntry(true);
   };
@@ -824,6 +834,7 @@ export function WorkspaceTransfers({
     <Transfers.Provider
       value={{
         canDrag,
+        owner,
         startDrag,
         choose,
         download,
@@ -848,7 +859,7 @@ export function WorkspaceTransfers({
         canUpload,
         canConfigureWorkspace,
         renameWorkspace: () => {
-          if (canConfigureWorkspace && !busy && tree.data) {
+          if (canConfigureWorkspace && !busy && !owner && tree.data) {
             const name = tree.data.workspace.displayName || workspaceId!;
             setWorkspaceRenaming({
               name,
@@ -858,7 +869,7 @@ export function WorkspaceTransfers({
           }
         },
         removeWorkspace: () => {
-          if (canConfigureWorkspace && !busy)
+          if (canConfigureWorkspace && !busy && !owner)
             setWorkspaceDeletion({
               name: tree.data!.workspace.displayName || workspaceId!,
             });
@@ -1459,6 +1470,9 @@ export function WorkspaceTransfers({
 
 const itemCount = (count: number) => `${count} ${count === 1 ? "item" : "items"}`;
 
+/// Why nothing is written at a path a template, or the universe document,
+/// manages.
+
 /// The entry at a path of a tree, if there is one.
 function entryAt(entries: Record<string, VfsTreeEntry>, path: string): VfsTreeEntry | undefined {
   let holder: Record<string, VfsTreeEntry> | undefined = entries;
@@ -1489,7 +1503,7 @@ function workspaceFolders(
 }
 
 /// Picks the folder a move goes to: the workspace's folders as an indented
-/// list of choices. A moving folder, and every folder inside one, cannot be
+/// list of choices. A moving folder and every folder inside one cannot be
 /// picked.
 function FolderPicker({
   entries,
@@ -1588,13 +1602,23 @@ export function WorkspaceSelectionBar() {
   );
 }
 
+/// Whether an entry can be dragged now, and its drag start. Nothing in a
+/// managed workspace is dragged.
 export function useWorkspaceEntryDrag() {
   const transfers = useContext(Transfers);
   return {
-    draggable: transfers?.canDrag ?? false,
+    draggable: (_path: string) => transfers?.canDrag ?? false,
     onDragStart: (event: DragEvent, path: string) =>
       transfers?.startDrag(event, path),
   };
+}
+
+/// The template or universe document that owns the open workspace, with
+/// its contents: nothing is written in a managed workspace. Nothing is owned
+/// outside a workspace.
+export function useWorkspaceLock(): { owner: WorkspaceOwner | undefined; readOnly: boolean } {
+  const owner = useContext(Transfers)?.owner;
+  return { owner, readOnly: owner?.contents === "managed" };
 }
 
 /// Downloads an entry of the open workspace (a folder as a ZIP); null
@@ -1709,6 +1733,9 @@ function WorkspaceActionsItems({
   const transfers = useContext(Transfers);
   if (!transfers) return null;
   const directory = kind !== "file";
+  // An owned workspace is not renamed or deleted; a managed one offers no
+  // writes at all, as `canUpload` is off.
+  const owner = transfers.owner;
   return (
     <>
     {transfers.canUpload && (
@@ -1789,7 +1816,7 @@ function WorkspaceActionsItems({
       <>
         <DropdownMenuSeparator />
         <DropdownMenuItem
-          disabled={transfers.busy || disabled}
+          disabled={transfers.busy || disabled || owner !== undefined}
           onClick={transfers.renameWorkspace}
         >
           <EditIcon />
@@ -1797,13 +1824,18 @@ function WorkspaceActionsItems({
         </DropdownMenuItem>
         <DropdownMenuItem
           variant="destructive"
-          disabled={transfers.busy || disabled}
+          disabled={transfers.busy || disabled || owner !== undefined}
           onClick={transfers.removeWorkspace}
         >
           <DeleteIcon />
           Delete workspace…
         </DropdownMenuItem>
       </>
+    )}
+    {owner && (
+      <p className="px-2 py-1.5 text-xs text-muted-foreground">
+        {workspaceOwnerLabel(owner)}
+      </p>
     )}
     {kind === "workspace" && fileCount !== undefined && (
       <>

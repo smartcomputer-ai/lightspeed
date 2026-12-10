@@ -144,6 +144,7 @@ async fn standalone_compaction_preserves_facts(
         request_fingerprint: "openai-completions-live-compact".to_owned(),
         context: conversation(&blobs).await,
         target_tokens: Some(256),
+        input_types: None,
     };
 
     let result = adapter
@@ -205,6 +206,7 @@ async fn compacted_summary_continues_conversation(
         request_fingerprint: "openai-completions-live-compact-continue".to_owned(),
         context: conversation(&blobs).await,
         target_tokens: Some(192),
+        input_types: None,
     };
     let compacted = adapter
         .compact_context(ContextCompactionRequest {
@@ -258,6 +260,7 @@ async fn compacted_summary_continues_conversation(
             processing_tier: None,
             compaction: None,
             params: None,
+            input_types: None,
         },
     };
 

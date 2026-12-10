@@ -100,21 +100,23 @@
       }
     },
     {
-      "method": "credentials/github/installations/grant",
+      "method": "providers/installations/connect",
       "verb": "POST",
-      "path": "/api/v1/universes/fixture-universe/credentials/providers/github/github/installations/42/grant",
+      "path": "/api/v1/vaults/fixture-vault/providers/github/installations/connect",
       "params": {
+        "vault": "fixture-vault",
         "providerId": "github",
         "installationId": 42,
         "exposure": "retrievable"
       },
       "body": {
+        "installationId": 42,
         "exposure": "retrievable"
       },
       "status": 200,
       "response": {
-        "grant": {
-          "grantId": "g"
+        "credential": {
+          "credentialId": "c"
         }
       },
       "expectHeaders": {

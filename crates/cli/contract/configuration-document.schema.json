@@ -174,10 +174,10 @@
               "type": "null"
             }
           ],
-          "description": "Omitted policies resolve to harness-managed standalone compaction. Disabled permits explicit API compaction but never automatic compaction or context-limit recovery."
+          "description": "Omitted, the run's model default applies, else harness-managed standalone compaction, resolved for each run. Disabled permits explicit API compaction but never automatic compaction or context-limit recovery."
         },
         "inputLimitTokens": {
-          "description": "Optional input capacity override for this model route. Omission uses reported capacity where available; unknown limits recover from context-length errors. Where a limit is known, a run start or steering holding one text entry over it is refused with `invalidRequest`.",
+          "description": "Optional input capacity override for this model route. Omission uses the limit known for the run's model (built-in data, the provider, or the deployment); unknown limits recover from context-length errors. Where a limit is known, a run start or steering holding one text entry over it is refused with `invalidRequest`.",
           "format": "uint32",
           "minimum": 0,
           "type": [
@@ -188,7 +188,7 @@
       },
       "type": "object"
     },
-    "CredentialGrantExposure": {
+    "CredentialExposure": {
       "description": "Where a credential's plain value may go, fixed when it is created.",
       "oneOf": [
         {
@@ -230,7 +230,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "Stored model provider API key; the key arrives via `credential` and is\nencrypted on receipt. Declared without it (`credentials/providers/put`),\nthe provider waits for its key and every use of it fails until one is\nset.",
+          "description": "Stored model provider API key; the key arrives via `secret` and is\nencrypted on receipt. Declared without it (`providers/put`),\nthe provider waits for its key and every use of it fails until one is\nset.",
           "properties": {
             "endpoint": {
               "anyOf": [
@@ -254,13 +254,16 @@
         },
         {
           "additionalProperties": false,
-          "description": "Bind an existing credential grant as a model provider credential. No\n`credential` is accepted; the grant's tokens stay in the grant store.",
+          "description": "Bind an existing credential as a model provider credential. No\n`secret` is accepted; the credential's tokens stay in the\ncredential store.",
           "properties": {
             "audience": {
               "type": [
                 "string",
                 "null"
               ]
+            },
+            "credentialId": {
+              "type": "string"
             },
             "endpoint": {
               "anyOf": [
@@ -272,9 +275,6 @@
                 }
               ]
             },
-            "grantId": {
-              "type": "string"
-            },
             "type": {
               "const": "modelOAuth",
               "type": "string"
@@ -282,7 +282,7 @@
           },
           "required": [
             "type",
-            "grantId"
+            "credentialId"
           ],
           "type": "object"
         },
@@ -308,13 +308,16 @@
     },
     "CredentialsEntry": {
       "additionalProperties": false,
-      "description": "Declare a token credential (`staticToken`): its id, its settings and,\noptionally, the token it holds. A credential that is missing is created.\nOne that exists has its settings replaced by these (an absent field is\nunset). Declaring it again changes nothing.\n\nWith `token`, the credential's value is set, or replaced when it holds a\ndifferent one, so MCP servers, headers, bot polls and environment\nvariables referencing the id use the new value from their next request or\nprocess. Without `token`, a missing credential is created without a value\n(`hasAccessToken: false`), and an existing one keeps the value it holds.\nA credential without a value can be referenced like any other, but every\nuse of it fails until a value is set by declaring it again with `token`.\n\n`token` is encrypted on receipt and never returned; `Debug` output redacts\nit and request logging must never echo these params.",
+      "description": "Declare a token credential (`staticToken`): its id, its settings and,\noptionally, the secret it holds. A credential that is missing is created.\nOne that exists has its settings replaced by these (an absent field is\nunset). Declaring it again changes nothing.\n\nWith `secret`, the credential's secret is set, or replaced when it holds a\ndifferent one, so MCP servers, headers, bot polls and environment\nvariables referencing the id use the new secret from their next request or\nprocess. Without `secret`, a missing credential is created without one\n(`hasSecret: false`), and an existing one keeps the secret it holds.\nA credential without a secret can be referenced like any other, but every\nuse of it fails until a secret is set by declaring it again with `secret`.\n\n`secret` is encrypted on receipt and never returned; `Debug` output redacts\nit and request logging must never echo these params.",
       "properties": {
         "audience": {
           "type": [
             "string",
             "null"
           ]
+        },
+        "credentialId": {
+          "type": "string"
         },
         "displayName": {
           "type": [
@@ -323,7 +326,7 @@
           ]
         },
         "expiresAtMs": {
-          "description": "When the token expires. Absent means it does not expire.",
+          "description": "When the secret expires. Absent means it does not expire.",
           "format": "int64",
           "type": [
             "integer",
@@ -331,12 +334,9 @@
           ]
         },
         "exposure": {
-          "$ref": "#/definitions/CredentialGrantExposure",
+          "$ref": "#/definitions/CredentialExposure",
           "default": "brokered",
-          "description": "Whether the plain token may be leased to a service or bound into an\nenvironment. It cannot be changed afterwards."
-        },
-        "grantId": {
-          "type": "string"
+          "description": "Whether the plain secret may be leased to a service or bound into an\nenvironment. It cannot be changed afterwards."
         },
         "metadata": {
           "description": "Non-secret, caller-defined metadata. Must be a JSON object; never put\nsecret material here."
@@ -354,19 +354,19 @@
           },
           "type": "array"
         },
+        "secretFrom": {
+          "$ref": "#/definitions/SecretSource",
+          "description": "Where `secret` comes from. The value itself is never written in a document."
+        },
         "subjectHint": {
           "type": [
             "string",
             "null"
           ]
-        },
-        "tokenFrom": {
-          "$ref": "#/definitions/SecretSource",
-          "description": "Where `token` comes from. The value itself is never written in a document."
         }
       },
       "required": [
-        "grantId"
+        "credentialId"
       ],
       "type": "object"
     },
@@ -417,32 +417,46 @@
       "oneOf": [
         {
           "additionalProperties": false,
-          "description": "A credential grant. It must be retrievable: a bound value is handed\nto the commands of the machine in plain form, which is exactly what\na brokered grant promises never to do.",
+          "description": "A credential. It must be retrievable: a bound value is handed to\nthe commands of the machine in plain form, which is exactly what a\nbrokered credential promises never to do.",
           "properties": {
-            "grantId": {
+            "credentialId": {
               "type": "string"
             },
             "type": {
-              "const": "authGrant",
+              "const": "credential",
               "type": "string"
+            },
+            "vault": {
+              "description": "The vault that holds the credential: a shared vault's id or\nhandle, or the universe's id for its own vault. Omit it to have\nthe credential looked up through the universe's vaults when it is\nbound. Reads return the vault id.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
             "type",
-            "grantId"
+            "credentialId"
           ],
           "type": "object"
         },
         {
           "additionalProperties": false,
-          "description": "The stored API key of a model API key provider. No other provider\nkind can be bound; this is the one source whose plain value reaches\na machine without a retrievable grant.",
+          "description": "The stored API key of a model API key provider. No other provider\nkind can be bound; this is the one source whose plain value reaches\na machine without a retrievable credential. The provider must allow\nit (`bindable`).",
           "properties": {
             "providerId": {
               "type": "string"
             },
             "type": {
-              "const": "authProviderCredential",
+              "const": "providerKey",
               "type": "string"
+            },
+            "vault": {
+              "description": "The vault that holds the provider: a shared vault's id or\nhandle, or the universe's id for its own vault. Omit it to have\nthe provider looked up through the universe's vaults when it is\nbound. Reads return the vault id.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -848,6 +862,7 @@
       "description": "Turn-shaping defaults applied to every LLM generation. Per-run overrides\nride `session/runs/start`.",
       "properties": {
         "maxOutputTokens": {
+          "description": "Omitted, the model's default applies, else the adapter's.",
           "format": "uint32",
           "minimum": 0,
           "type": [
@@ -874,7 +889,7 @@
           "description": "Provider processing class. In session/profile config this becomes the\ndefault for every run; in run config it overrides that run. Currently\nsupported only by the built-in OpenAI provider."
         },
         "reasoningEffort": {
-          "description": "Reasoning effort tier as a provider-native string (e.g. \"none\",\n\"high\", \"xhigh\", \"max\"); validated against the session's provider.",
+          "description": "Reasoning effort tier as a provider-native string (e.g. \"none\",\n\"high\", \"xhigh\", \"max\"); validated against the model's\n`reasoningEfforts` when known, else the API kind's vocabulary. Omitted,\nthe model's default applies, else the provider's.",
           "type": [
             "string",
             "null"
@@ -1093,22 +1108,29 @@
       ]
     },
     "McpServerCredential": {
-      "description": "Non-secret universe credential selected by this configured MCP server.\nToken material remains in the credentials subsystem and is never returned.",
+      "description": "Non-secret credential selected by this configured MCP server. Token\nmaterial remains in the credentials subsystem and is never returned.",
       "oneOf": [
         {
           "additionalProperties": false,
           "properties": {
-            "grantId": {
+            "credentialId": {
               "type": "string"
             },
             "type": {
-              "const": "authGrant",
+              "const": "credential",
               "type": "string"
+            },
+            "vault": {
+              "description": "The vault that holds the credential: a shared vault's id or\nhandle, or the universe's id for its own vault. Omit it to have\nthe credential looked up through the universe's vaults when the\nserver is written. Reads return the vault id.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
             "type",
-            "grantId"
+            "credentialId"
           ],
           "type": "object"
         }
@@ -1316,6 +1338,12 @@
           "description": "New universes start with deletion protection.",
           "type": "boolean"
         },
+        "displayName": {
+          "description": "The name people see. Required to create the organization.",
+          "maxLength": 120,
+          "minLength": 1,
+          "type": "string"
+        },
         "handle": {
           "description": "The organization's deployment-unique handle. apply finds the organization by it and creates it when none has it.",
           "minLength": 1,
@@ -1420,7 +1448,7 @@
           "type": "object"
         },
         "name": {
-          "description": "Required to create the organization.",
+          "description": "The earlier spelling of displayName, still read. A document gives one of the two.",
           "maxLength": 120,
           "minLength": 1,
           "type": "string"
@@ -1750,14 +1778,17 @@
     },
     "ProvidersEntry": {
       "additionalProperties": false,
-      "description": "Declare a provider: its id, its configuration and, optionally, its\ncredential. A provider that is missing is created. One that exists is\nrewritten in place as if it were created again under the same id, where\nit differs: the new settings are validated before anything changes, so a\nrejected declaration leaves the provider as it was, and sessions and\nenvironment variables referencing the id keep working throughout.\nDeclaring it again changes nothing.\n\nThe credential is managed apart from the settings: a declaration without\n`credential` keeps the stored one, so a provider whose key was set in the\nUI keeps it however often its settings are declared. A `modelApiKey`\nprovider may be created without its API key (`hasCredential: false`): it\ncan be referenced like any other, but every use of it fails until a key is\nset by declaring it again with `credential`. A GitHub App cannot be\ncreated without its private key. A provider that needs no key is a\n`modelEndpoint`; changing an existing provider to a kind that takes no\ncredential removes the one it held.\n\n`credential` is encrypted on receipt and never returned; `Debug` output\nredacts it.",
+      "description": "Declare a provider: its id, its configuration and, optionally, its\nsecret. A provider that is missing is created. One that exists is\nrewritten in place as if it were created again under the same id, where\nit differs: the new settings are validated before anything changes, so a\nrejected declaration leaves the provider as it was, and sessions and\nenvironment variables referencing the id keep working throughout.\nDeclaring it again changes nothing.\n\nThe secret is managed apart from the settings: a declaration without\n`secret` keeps the stored one, so a provider whose key was set in the\nUI keeps it however often its settings are declared. A `modelApiKey`\nprovider may be created without its API key (`hasSecret: false`): it\ncan be referenced like any other, but every use of it fails until a key is\nset by declaring it again with `secret`. A GitHub App cannot be\ncreated without its private key. A provider that needs no key is a\n`modelEndpoint`; changing an existing provider to a kind that takes no\nsecret removes the one it held.\n\n`secret` is encrypted on receipt and never returned; `Debug` output\nredacts it.",
       "properties": {
+        "bindable": {
+          "description": "Whether a model API key provider's stored key may be bound into an\nenvironment. Omit it to keep the current setting; a new provider\nthen takes the vault's default: allowed in a universe's own vault,\nrefused in a shared vault.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "config": {
           "$ref": "#/definitions/CredentialProviderConfigInput"
-        },
-        "credentialFrom": {
-          "$ref": "#/definitions/SecretSource",
-          "description": "Where `credential` comes from. The value itself is never written in a document."
         },
         "displayName": {
           "type": [
@@ -1768,6 +1799,10 @@
         "providerId": {
           "description": "For a model provider, `openai` and `model:openai` declare the same\ncredential registry ID, `model:openai`. GitHub App IDs are used as supplied.",
           "type": "string"
+        },
+        "secretFrom": {
+          "$ref": "#/definitions/SecretSource",
+          "description": "Where `secret` comes from. The value itself is never written in a document."
         }
       },
       "required": [
@@ -1887,19 +1922,26 @@
         },
         {
           "additionalProperties": false,
-          "description": "The token of a static-token credential in this universe, resolved at\neach request and sent raw, without a scheme prefix.",
+          "description": "The secret of a static-token credential, resolved at each request and\nsent raw, without a scheme prefix.",
           "properties": {
-            "grantId": {
+            "credentialId": {
               "type": "string"
             },
             "type": {
               "const": "credential",
               "type": "string"
+            },
+            "vault": {
+              "description": "The vault that holds the credential. On an MCP server header:\na shared vault's id or handle, or the universe's id for its own\nvault; omit it to have the credential looked up through the\nuniverse's vaults when the server is written. Reads return the\nvault id. Not accepted on a model provider's endpoint header,\nwhose credential is always in the provider's own vault.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
             "type",
-            "grantId"
+            "credentialId"
           ],
           "type": "object"
         }
@@ -2052,6 +2094,484 @@
           "type": "integer"
         }
       },
+      "type": "object"
+    },
+    "TemplateCredentialsEntry": {
+      "additionalProperties": false,
+      "description": "Declare a token credential (`staticToken`): its id, its settings and,\noptionally, the secret it holds. A credential that is missing is created.\nOne that exists has its settings replaced by these (an absent field is\nunset). Declaring it again changes nothing.\n\nWith `secret`, the credential's secret is set, or replaced when it holds a\ndifferent one, so MCP servers, headers, bot polls and environment\nvariables referencing the id use the new secret from their next request or\nprocess. Without `secret`, a missing credential is created without one\n(`hasSecret: false`), and an existing one keeps the secret it holds.\nA credential without a secret can be referenced like any other, but every\nuse of it fails until a secret is set by declaring it again with `secret`.\n\n`secret` is encrypted on receipt and never returned; `Debug` output redacts\nit and request logging must never echo these params.",
+      "properties": {
+        "audience": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "credentialId": {
+          "type": "string"
+        },
+        "displayName": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expiresAtMs": {
+          "description": "When the secret expires. Absent means it does not expire.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "exposure": {
+          "$ref": "#/definitions/CredentialExposure",
+          "default": "brokered",
+          "description": "Whether the plain secret may be leased to a service or bound into an\nenvironment. It cannot be changed afterwards."
+        },
+        "metadata": {
+          "description": "Non-secret, caller-defined metadata. Must be a JSON object; never put\nsecret material here."
+        },
+        "providerId": {
+          "description": "Label recorded on the credential; `static` when absent. It cannot be\nchanged afterwards.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scopes": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "subjectHint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "credentialId"
+      ],
+      "type": "object"
+    },
+    "TemplateDocument": {
+      "additionalProperties": false,
+      "description": "Platform only. A template: universe resources that the Platform installs in every universe the template applies to and keeps equal to the template, or copies once where a rule hands it out as a starter. Its sections are a universe document's, and it never holds a secret; its files are stored inline. Through Platform it needs a Platform Admin.",
+      "properties": {
+        "appliesTo": {
+          "description": "Where the template applies: every rule it has. A rule reaches every Platform universe (`deployment`), the universes of one organization (`organization`, by handle or id), or those of every personal organization (`personalOrganizations`). A required template is installed in the universes a rule reaches; an offered one where a universe lists it under `templates`. An installed template manages what it writes: it is locked in the universe, follows the template, and is removed when the template goes. `starter` hands the template out as a copy instead: the ids that are free are created once and are the universe's own from then on. `takeOver`, only on a required rule and never with `starter`, lets the template replace a resource that already holds one of its ids and that no template owns. Left out, the template's rules are kept; an empty list removes them all. Each scope and organization is listed once.",
+          "items": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "mode": {
+                    "const": "required"
+                  },
+                  "organization": {
+                    "description": "Organization id or handle; required for, and only for, the organization scope.",
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "scope": {
+                    "const": "organization"
+                  },
+                  "starter": {
+                    "const": false,
+                    "description": "Hand the template out as a copy instead of installing it: the ids that are free are created once, nothing is managed afterwards, and later template changes do not arrive. A required rule copies once per universe; an offered one when the Owner adds it. Default false.",
+                    "type": "boolean"
+                  },
+                  "takeOver": {
+                    "description": "Replace a resource that already holds one of the template's ids and that no template owns. Only with mode required, and never with starter. Default false.",
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "scope",
+                  "mode",
+                  "organization"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "mode": {
+                    "const": "required"
+                  },
+                  "organization": {
+                    "description": "Organization id or handle; required for, and only for, the organization scope.",
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "scope": {
+                    "const": "organization"
+                  },
+                  "starter": {
+                    "const": true,
+                    "description": "Hand the template out as a copy instead of installing it: the ids that are free are created once, nothing is managed afterwards, and later template changes do not arrive. A required rule copies once per universe; an offered one when the Owner adds it. Default false.",
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "scope",
+                  "mode",
+                  "starter",
+                  "organization"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "mode": {
+                    "const": "offered"
+                  },
+                  "organization": {
+                    "description": "Organization id or handle; required for, and only for, the organization scope.",
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "scope": {
+                    "const": "organization"
+                  },
+                  "starter": {
+                    "description": "Hand the template out as a copy instead of installing it: the ids that are free are created once, nothing is managed afterwards, and later template changes do not arrive. A required rule copies once per universe; an offered one when the Owner adds it. Default false.",
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "scope",
+                  "mode",
+                  "organization"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "mode": {
+                    "const": "required"
+                  },
+                  "scope": {
+                    "enum": [
+                      "deployment",
+                      "personalOrganizations"
+                    ]
+                  },
+                  "starter": {
+                    "const": false,
+                    "description": "Hand the template out as a copy instead of installing it: the ids that are free are created once, nothing is managed afterwards, and later template changes do not arrive. A required rule copies once per universe; an offered one when the Owner adds it. Default false.",
+                    "type": "boolean"
+                  },
+                  "takeOver": {
+                    "description": "Replace a resource that already holds one of the template's ids and that no template owns. Only with mode required, and never with starter. Default false.",
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "scope",
+                  "mode"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "mode": {
+                    "const": "required"
+                  },
+                  "scope": {
+                    "enum": [
+                      "deployment",
+                      "personalOrganizations"
+                    ]
+                  },
+                  "starter": {
+                    "const": true,
+                    "description": "Hand the template out as a copy instead of installing it: the ids that are free are created once, nothing is managed afterwards, and later template changes do not arrive. A required rule copies once per universe; an offered one when the Owner adds it. Default false.",
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "scope",
+                  "mode",
+                  "starter"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "mode": {
+                    "const": "offered"
+                  },
+                  "scope": {
+                    "enum": [
+                      "deployment",
+                      "personalOrganizations"
+                    ]
+                  },
+                  "starter": {
+                    "description": "Hand the template out as a copy instead of installing it: the ids that are free are created once, nothing is managed afterwards, and later template changes do not arrive. A required rule copies once per universe; an offered one when the Owner adds it. Default false.",
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "scope",
+                  "mode"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "maxItems": 50,
+          "type": "array"
+        },
+        "credentials": {
+          "description": "Token credentials without a value: an Operator sets each universe's value.",
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/TemplateCredentialsEntry"
+              },
+              {
+                "$ref": "#/definitions/Include"
+              }
+            ]
+          },
+          "type": "array"
+        },
+        "description": {
+          "maxLength": 2000,
+          "minLength": 1,
+          "type": "string"
+        },
+        "displayName": {
+          "maxLength": 120,
+          "minLength": 1,
+          "type": "string"
+        },
+        "handle": {
+          "description": "The template's deployment-unique handle. apply finds the template by it and creates the template when none has it.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "kind": {
+          "const": "template"
+        },
+        "mcpServers": {
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/McpServersEntry"
+              },
+              {
+                "$ref": "#/definitions/Include"
+              }
+            ]
+          },
+          "type": "array"
+        },
+        "metadata": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Facts about the template that something displays or reads, with the limits of a universe's metadata.",
+          "maxProperties": 32,
+          "type": "object"
+        },
+        "modelDefaults": {
+          "additionalProperties": false,
+          "description": "The model of each slot.",
+          "properties": {
+            "agentRun": {
+              "$ref": "#/definitions/ModelDefault"
+            },
+            "speechToText": {
+              "$ref": "#/definitions/ModelDefault"
+            }
+          },
+          "type": "object"
+        },
+        "profiles": {
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/ProfilesEntry"
+              },
+              {
+                "$ref": "#/definitions/Include"
+              }
+            ]
+          },
+          "type": "array"
+        },
+        "schemaVersion": {
+          "const": 1,
+          "description": "The layout of this file. It is not a revision of the configuration."
+        },
+        "tags": {
+          "description": "Free labels for grouping and filtering, each listed once.",
+          "items": {
+            "maxLength": 32,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 16,
+          "type": "array",
+          "uniqueItems": true
+        },
+        "vaults": {
+          "description": "Shared vaults, by handle or UUID, that the template attaches to a universe while it is installed there, after the universe's own choices and before its required vaults, where a rule of the vault offers or requires it for the universe. A starter copy makes them the universe's own choices.",
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 7,
+          "type": "array",
+          "uniqueItems": true
+        },
+        "workspaces": {
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/WorkspacesEntry"
+              },
+              {
+                "$ref": "#/definitions/Include"
+              }
+            ]
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "kind",
+        "handle"
+      ],
+      "type": "object"
+    },
+    "TemplateWorkspaceFile": {
+      "description": "A file or directory of a workspace, as the Platform stores it: a file, or a directory with every file in it.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "content": {
+              "description": "The file's content, as UTF-8 text.",
+              "type": "string"
+            },
+            "executable": {
+              "description": "Whether the file is executable. Default false.",
+              "type": "boolean"
+            },
+            "path": {
+              "description": "The path of the file or directory in the workspace. a path is relative to the workspace root, without a leading or trailing `/`, an empty segment, `.` or `..`, a backslash or a control character, and at most 4096 characters.",
+              "maxLength": 4096,
+              "minLength": 1,
+              "pattern": "^(?:[^./\\\\\\x00-\\x1f\\x7f]|\\.[^./\\\\\\x00-\\x1f\\x7f]|\\.\\.[^/\\\\\\x00-\\x1f\\x7f])[^/\\\\\\x00-\\x1f\\x7f]*(?:/(?:[^./\\\\\\x00-\\x1f\\x7f]|\\.[^./\\\\\\x00-\\x1f\\x7f]|\\.\\.[^/\\\\\\x00-\\x1f\\x7f])[^/\\\\\\x00-\\x1f\\x7f]*)*$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "content"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "contentBase64": {
+              "description": "The file's content, base64 encoded with padding.",
+              "pattern": "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$",
+              "type": "string"
+            },
+            "executable": {
+              "description": "Whether the file is executable. Default false.",
+              "type": "boolean"
+            },
+            "path": {
+              "description": "The path of the file or directory in the workspace. a path is relative to the workspace root, without a leading or trailing `/`, an empty segment, `.` or `..`, a backslash or a control character, and at most 4096 characters.",
+              "maxLength": 4096,
+              "minLength": 1,
+              "pattern": "^(?:[^./\\\\\\x00-\\x1f\\x7f]|\\.[^./\\\\\\x00-\\x1f\\x7f]|\\.\\.[^/\\\\\\x00-\\x1f\\x7f])[^/\\\\\\x00-\\x1f\\x7f]*(?:/(?:[^./\\\\\\x00-\\x1f\\x7f]|\\.[^./\\\\\\x00-\\x1f\\x7f]|\\.\\.[^/\\\\\\x00-\\x1f\\x7f])[^/\\\\\\x00-\\x1f\\x7f]*)*$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "contentBase64"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "directory": {
+              "description": "Every file in the directory, with paths relative to it. The folders their paths imply are created.",
+              "items": {
+                "$ref": "#/definitions/WorkspaceDirectoryFile"
+              },
+              "maxItems": 1000,
+              "type": "array"
+            },
+            "path": {
+              "description": "The path of the file or directory in the workspace. a path is relative to the workspace root, without a leading or trailing `/`, an empty segment, `.` or `..`, a backslash or a control character, and at most 4096 characters.",
+              "maxLength": 4096,
+              "minLength": 1,
+              "pattern": "^(?:[^./\\\\\\x00-\\x1f\\x7f]|\\.[^./\\\\\\x00-\\x1f\\x7f]|\\.\\.[^/\\\\\\x00-\\x1f\\x7f])[^/\\\\\\x00-\\x1f\\x7f]*(?:/(?:[^./\\\\\\x00-\\x1f\\x7f]|\\.[^./\\\\\\x00-\\x1f\\x7f]|\\.\\.[^/\\\\\\x00-\\x1f\\x7f])[^/\\\\\\x00-\\x1f\\x7f]*)*$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "directory"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "TemplateWorkspacesEntry": {
+      "additionalProperties": false,
+      "description": "A workspace the document owns whole while it declares it: created when missing, with `displayName` and `files`. Nobody else deletes or renames it. `contents` says what `files` are. No two of its files overlap.",
+      "properties": {
+        "contents": {
+          "default": "open",
+          "description": "`managed`: `files` are the whole workspace. It is replaced by every apply when it differs and attached with `read` only; through Platform it is read-only and deleted when the document or template drops it. `open`: `files` seed the workspace when it is created; what is written into it later belongs to the universe and no apply touches it; through Platform a dropped entry releases it as an ordinary workspace. Default open.",
+          "enum": [
+            "managed",
+            "open"
+          ],
+          "type": "string"
+        },
+        "displayName": {
+          "description": "The name a missing workspace is created with.",
+          "maxLength": 100,
+          "minLength": 1,
+          "type": "string"
+        },
+        "files": {
+          "items": {
+            "$ref": "#/definitions/TemplateWorkspaceFile"
+          },
+          "maxItems": 1000,
+          "type": "array"
+        },
+        "workspaceId": {
+          "maxLength": 80,
+          "minLength": 1,
+          "pattern": "^[a-z0-9][a-z0-9._-]*$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "workspaceId"
+      ],
       "type": "object"
     },
     "TimersFeature": {
@@ -2415,6 +2935,175 @@
         "schemaVersion": {
           "const": 1,
           "description": "The layout of this file. It is not a revision of the configuration."
+        },
+        "starter": {
+          "description": "Platform only. Through Platform the document's credentials (without their secrets), model defaults, MCP servers, workspaces and profiles are applied by the Platform as the universe's own install: what they declare is locked in the universe, follows the document, and is removed when the document drops it; a section left out is not managed. `true` makes the document a starter instead: what is missing is created, and nothing is managed afterwards. Default false.",
+          "type": "boolean"
+        },
+        "templates": {
+          "description": "Platform only. The offered templates the universe installs, or adds as a copy where they are starters, by handle or id. Its required templates are linked anyway, and a template that is required or not offered is left out with a warning. An offered template no longer listed is uninstalled: what it manages is removed. Left out, the universe's links are not managed by the document. An entry of this document whose id a template manages in the universe is a conflict.",
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 16,
+          "type": "array",
+          "uniqueItems": true
+        },
+        "vaults": {
+          "description": "The shared vaults the universe uses, by handle or UUID, in lookup order after its own vault. Credentials and model providers the universe does not have itself are looked up in them. Over a direct runtime connection this is the universe's whole list. Through Platform it is the offered vaults the universe chooses: its required vaults are attached anyway, and a vault that is required or not offered is left out with a warning. Left out, the universe's vaults are not managed by the document.",
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 7,
+          "type": "array",
+          "uniqueItems": true
+        },
+        "workspaces": {
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/WorkspacesEntry"
+              },
+              {
+                "$ref": "#/definitions/Include"
+              }
+            ]
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "kind",
+        "handle"
+      ],
+      "type": "object"
+    },
+    "VaultDocument": {
+      "additionalProperties": false,
+      "description": "The credentials and model providers of one shared vault, which universes use through their `vaults`, and through Platform where the vault applies. A brokered credential needs an `audience`. A section left out is not managed by the document. Through Platform it needs a Platform Admin.",
+      "properties": {
+        "appliesTo": {
+          "description": "Platform only. Where the vault applies: every rule it has. A rule reaches every Platform universe (`deployment`), the universes of one organization (`organization`, by handle or id), or those of every personal organization (`personalOrganizations`). A required vault is attached to the universes a rule reaches; an offered one is attached where a universe chooses it under `vaults`. Left out, the vault's rules are kept; an empty list removes them all. Each scope and organization is listed once.",
+          "items": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "mode": {
+                    "enum": [
+                      "required",
+                      "offered"
+                    ],
+                    "type": "string"
+                  },
+                  "organization": {
+                    "description": "Organization id or handle; required for, and only for, the organization scope.",
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "position": {
+                    "description": "Orders required vaults within one scope; lower first. Default 0.",
+                    "maximum": 1000,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "scope": {
+                    "const": "organization"
+                  }
+                },
+                "required": [
+                  "scope",
+                  "mode",
+                  "organization"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "mode": {
+                    "enum": [
+                      "required",
+                      "offered"
+                    ],
+                    "type": "string"
+                  },
+                  "position": {
+                    "description": "Orders required vaults within one scope; lower first. Default 0.",
+                    "maximum": 1000,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "scope": {
+                    "enum": [
+                      "deployment",
+                      "personalOrganizations"
+                    ]
+                  }
+                },
+                "required": [
+                  "scope",
+                  "mode"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "maxItems": 50,
+          "type": "array"
+        },
+        "credentials": {
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/CredentialsEntry"
+              },
+              {
+                "$ref": "#/definitions/Include"
+              }
+            ]
+          },
+          "type": "array"
+        },
+        "displayName": {
+          "maxLength": 120,
+          "minLength": 1,
+          "type": "string"
+        },
+        "handle": {
+          "description": "The shared vault's deployment-unique handle. apply finds the vault by it and creates the vault when no vault has it.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "kind": {
+          "const": "vault"
+        },
+        "metadata": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Replaces the vault's complete metadata map; left out, the metadata is not managed by the document.",
+          "type": "object"
+        },
+        "providers": {
+          "items": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/ProvidersEntry"
+              },
+              {
+                "$ref": "#/definitions/Include"
+              }
+            ]
+          },
+          "type": "array"
+        },
+        "schemaVersion": {
+          "const": 1,
+          "description": "The layout of this file. It is not a revision of the configuration."
         }
       },
       "required": [
@@ -2601,15 +3290,216 @@
         "access"
       ],
       "type": "object"
+    },
+    "WorkspaceDirectoryFile": {
+      "description": "One file of a directory listed inline.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "content": {
+              "description": "The file's content, as UTF-8 text.",
+              "type": "string"
+            },
+            "executable": {
+              "description": "Whether the file is executable. Default false.",
+              "type": "boolean"
+            },
+            "path": {
+              "description": "The file's path inside the directory. a path is relative to the workspace root, without a leading or trailing `/`, an empty segment, `.` or `..`, a backslash or a control character, and at most 4096 characters.",
+              "maxLength": 4096,
+              "minLength": 1,
+              "pattern": "^(?:[^./\\\\\\x00-\\x1f\\x7f]|\\.[^./\\\\\\x00-\\x1f\\x7f]|\\.\\.[^/\\\\\\x00-\\x1f\\x7f])[^/\\\\\\x00-\\x1f\\x7f]*(?:/(?:[^./\\\\\\x00-\\x1f\\x7f]|\\.[^./\\\\\\x00-\\x1f\\x7f]|\\.\\.[^/\\\\\\x00-\\x1f\\x7f])[^/\\\\\\x00-\\x1f\\x7f]*)*$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "content"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "contentBase64": {
+              "description": "The file's content, base64 encoded with padding.",
+              "pattern": "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$",
+              "type": "string"
+            },
+            "executable": {
+              "description": "Whether the file is executable. Default false.",
+              "type": "boolean"
+            },
+            "path": {
+              "description": "The file's path inside the directory. a path is relative to the workspace root, without a leading or trailing `/`, an empty segment, `.` or `..`, a backslash or a control character, and at most 4096 characters.",
+              "maxLength": 4096,
+              "minLength": 1,
+              "pattern": "^(?:[^./\\\\\\x00-\\x1f\\x7f]|\\.[^./\\\\\\x00-\\x1f\\x7f]|\\.\\.[^/\\\\\\x00-\\x1f\\x7f])[^/\\\\\\x00-\\x1f\\x7f]*(?:/(?:[^./\\\\\\x00-\\x1f\\x7f]|\\.[^./\\\\\\x00-\\x1f\\x7f]|\\.\\.[^/\\\\\\x00-\\x1f\\x7f])[^/\\\\\\x00-\\x1f\\x7f]*)*$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "contentBase64"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "WorkspaceFile": {
+      "description": "A file or directory of a workspace: a file written inline, a directory listed inline, or a file or directory read `from` disk.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "content": {
+              "description": "The file's content, as UTF-8 text.",
+              "type": "string"
+            },
+            "executable": {
+              "description": "Whether the file is executable. Default false.",
+              "type": "boolean"
+            },
+            "path": {
+              "description": "The path of the file or directory in the workspace. a path is relative to the workspace root, without a leading or trailing `/`, an empty segment, `.` or `..`, a backslash or a control character, and at most 4096 characters.",
+              "maxLength": 4096,
+              "minLength": 1,
+              "pattern": "^(?:[^./\\\\\\x00-\\x1f\\x7f]|\\.[^./\\\\\\x00-\\x1f\\x7f]|\\.\\.[^/\\\\\\x00-\\x1f\\x7f])[^/\\\\\\x00-\\x1f\\x7f]*(?:/(?:[^./\\\\\\x00-\\x1f\\x7f]|\\.[^./\\\\\\x00-\\x1f\\x7f]|\\.\\.[^/\\\\\\x00-\\x1f\\x7f])[^/\\\\\\x00-\\x1f\\x7f]*)*$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "content"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "contentBase64": {
+              "description": "The file's content, base64 encoded with padding.",
+              "pattern": "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$",
+              "type": "string"
+            },
+            "executable": {
+              "description": "Whether the file is executable. Default false.",
+              "type": "boolean"
+            },
+            "path": {
+              "description": "The path of the file or directory in the workspace. a path is relative to the workspace root, without a leading or trailing `/`, an empty segment, `.` or `..`, a backslash or a control character, and at most 4096 characters.",
+              "maxLength": 4096,
+              "minLength": 1,
+              "pattern": "^(?:[^./\\\\\\x00-\\x1f\\x7f]|\\.[^./\\\\\\x00-\\x1f\\x7f]|\\.\\.[^/\\\\\\x00-\\x1f\\x7f])[^/\\\\\\x00-\\x1f\\x7f]*(?:/(?:[^./\\\\\\x00-\\x1f\\x7f]|\\.[^./\\\\\\x00-\\x1f\\x7f]|\\.\\.[^/\\\\\\x00-\\x1f\\x7f])[^/\\\\\\x00-\\x1f\\x7f]*)*$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "contentBase64"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "directory": {
+              "description": "Every file in the directory, with paths relative to it. The folders their paths imply are created.",
+              "items": {
+                "$ref": "#/definitions/WorkspaceDirectoryFile"
+              },
+              "type": "array"
+            },
+            "path": {
+              "description": "The path of the file or directory in the workspace. a path is relative to the workspace root, without a leading or trailing `/`, an empty segment, `.` or `..`, a backslash or a control character, and at most 4096 characters.",
+              "maxLength": 4096,
+              "minLength": 1,
+              "pattern": "^(?:[^./\\\\\\x00-\\x1f\\x7f]|\\.[^./\\\\\\x00-\\x1f\\x7f]|\\.\\.[^/\\\\\\x00-\\x1f\\x7f])[^/\\\\\\x00-\\x1f\\x7f]*(?:/(?:[^./\\\\\\x00-\\x1f\\x7f]|\\.[^./\\\\\\x00-\\x1f\\x7f]|\\.\\.[^/\\\\\\x00-\\x1f\\x7f])[^/\\\\\\x00-\\x1f\\x7f]*)*$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "directory"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "from": {
+              "description": "A file or directory read from disk, relative to the file that holds this entry; a directory brings every file in it. Through Platform and in a template the CLI stores what it reads inline, text as it is and other bytes as base64; the executable bit comes from the file's mode.",
+              "minLength": 1,
+              "type": "string"
+            },
+            "path": {
+              "description": "The path of the file or directory in the workspace. a path is relative to the workspace root, without a leading or trailing `/`, an empty segment, `.` or `..`, a backslash or a control character, and at most 4096 characters.",
+              "maxLength": 4096,
+              "minLength": 1,
+              "pattern": "^(?:[^./\\\\\\x00-\\x1f\\x7f]|\\.[^./\\\\\\x00-\\x1f\\x7f]|\\.\\.[^/\\\\\\x00-\\x1f\\x7f])[^/\\\\\\x00-\\x1f\\x7f]*(?:/(?:[^./\\\\\\x00-\\x1f\\x7f]|\\.[^./\\\\\\x00-\\x1f\\x7f]|\\.\\.[^/\\\\\\x00-\\x1f\\x7f])[^/\\\\\\x00-\\x1f\\x7f]*)*$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "from"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "WorkspacesEntry": {
+      "additionalProperties": false,
+      "description": "A workspace the document owns whole while it declares it: created when missing, with `displayName` and `files`. Nobody else deletes or renames it. `contents` says what `files` are. No two of its files overlap.",
+      "properties": {
+        "contents": {
+          "default": "open",
+          "description": "`managed`: `files` are the whole workspace. It is replaced by every apply when it differs and attached with `read` only; through Platform it is read-only and deleted when the document or template drops it. `open`: `files` seed the workspace when it is created; what is written into it later belongs to the universe and no apply touches it; through Platform a dropped entry releases it as an ordinary workspace. Default open.",
+          "enum": [
+            "managed",
+            "open"
+          ],
+          "type": "string"
+        },
+        "displayName": {
+          "description": "The name a missing workspace is created with.",
+          "maxLength": 100,
+          "minLength": 1,
+          "type": "string"
+        },
+        "files": {
+          "items": {
+            "$ref": "#/definitions/WorkspaceFile"
+          },
+          "type": "array"
+        },
+        "workspaceId": {
+          "maxLength": 80,
+          "minLength": 1,
+          "pattern": "^[a-z0-9][a-z0-9._-]*$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "workspaceId"
+      ],
+      "type": "object"
     }
   },
-  "description": "A document that `lightspeed config apply` makes a universe or a Platform organization match. Generated from the API's input types; do not edit.",
+  "description": "A document that `lightspeed config apply` makes a universe, a shared vault, a Platform organization or a Platform template match. Generated from the API's input types; do not edit.",
   "oneOf": [
     {
       "$ref": "#/definitions/UniverseDocument"
     },
     {
+      "$ref": "#/definitions/VaultDocument"
+    },
+    {
       "$ref": "#/definitions/OrganizationDocument"
+    },
+    {
+      "$ref": "#/definitions/TemplateDocument"
     }
   ],
   "title": "Lightspeed configuration document"

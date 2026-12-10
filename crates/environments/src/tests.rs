@@ -2614,15 +2614,15 @@ fn states_and_close_reasons_round_trip_their_stored_names() {
 }
 
 #[test]
-fn only_retrievable_grants_may_be_bound_into_an_environment() {
-    let grant_id = CredentialGrantId::new("authgrant_repo");
+fn only_retrievable_credentials_may_be_bound_into_an_environment() {
+    let credential_id = CredentialId::new("cred_repo");
     assert_eq!(
-        require_bindable_grant(&grant_id, CredentialGrantExposure::Retrievable),
+        require_bindable_credential(&credential_id, CredentialExposure::Retrievable),
         Ok(())
     );
     assert_eq!(
-        require_bindable_grant(&grant_id, CredentialGrantExposure::Brokered),
-        Err(EnvironmentCredentialSourceRefusal::BrokeredGrant { grant_id })
+        require_bindable_credential(&credential_id, CredentialExposure::Brokered),
+        Err(EnvironmentCredentialSourceRefusal::BrokeredCredential { credential_id })
     );
 }
 
@@ -2630,15 +2630,22 @@ fn only_retrievable_grants_may_be_bound_into_an_environment() {
 fn only_a_model_api_key_provider_credential_may_be_bound_into_an_environment() {
     let provider_id = CredentialProviderId::new("model:openai");
     assert_eq!(
-        require_bindable_provider(&provider_id, CredentialProviderKind::ModelApiKey),
+        require_bindable_provider(&provider_id, CredentialProviderKind::ModelApiKey, true),
         Ok(())
+    );
+    // A provider whose vault keeps its key from machines is refused.
+    assert_eq!(
+        require_bindable_provider(&provider_id, CredentialProviderKind::ModelApiKey, false),
+        Err(EnvironmentCredentialSourceRefusal::ProviderNotBindable {
+            provider_id: provider_id.clone(),
+        })
     );
 
     // A GitHub App's credential is its private key; the refusal names the
-    // grant to bind in its place.
+    // credential to bind in its place.
     let github = CredentialProviderId::new("github");
     assert_eq!(
-        require_bindable_provider(&github, CredentialProviderKind::GitHubApp),
+        require_bindable_provider(&github, CredentialProviderKind::GitHubApp, true),
         Err(EnvironmentCredentialSourceRefusal::GitHubAppProvider {
             provider_id: github,
         })
@@ -2652,7 +2659,7 @@ fn only_a_model_api_key_provider_credential_may_be_bound_into_an_environment() {
         CredentialProviderKind::ModelEndpoint,
     ] {
         assert_eq!(
-            require_bindable_provider(&provider_id, kind),
+            require_bindable_provider(&provider_id, kind, true),
             Err(EnvironmentCredentialSourceRefusal::NotModelApiKeyProvider {
                 provider_id: provider_id.clone(),
             }),
@@ -2662,8 +2669,36 @@ fn only_a_model_api_key_provider_credential_may_be_bound_into_an_environment() {
 }
 
 #[test]
+fn a_credential_source_names_its_vault() {
+    let vault_id = Uuid::from_u128(9);
+    let source = EnvironmentCredentialSource::Credential {
+        credential_id: CredentialId::new("cred_repo"),
+        vault_id,
+    };
+    assert_eq!(source.vault_id(), vault_id);
+    let json = serde_json::to_value(&source).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "type": "credential",
+            "credential_id": "cred_repo",
+            "vault_id": vault_id.to_string(),
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<EnvironmentCredentialSource>(json).unwrap(),
+        source
+    );
+    let provider = EnvironmentCredentialSource::ProviderKey {
+        provider_id: CredentialProviderId::new("model:openai"),
+        vault_id,
+    };
+    assert_eq!(provider.vault_id(), vault_id);
+}
+
+#[test]
 fn a_stored_secret_is_not_a_credential_source() {
-    // Only grants and model provider keys can be bound; a bare secret id
+    // Only credentials and model provider keys can be bound; a bare secret id
     // has no exposure rule to check and is not a source.
     let error = serde_json::from_value::<EnvironmentCredentialSource>(serde_json::json!({
         "type": "direct_secret",

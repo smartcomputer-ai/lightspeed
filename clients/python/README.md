@@ -322,17 +322,19 @@ For routes, request fields, and access requirements, see the
 | Runtime area | Named helpers |
 | --- | --- |
 | Connection | `initialize` |
-| Session | `start_session`, `read_session`, `list_sessions`, `rename_session`, `put_session_metadata`, `get_session_config_options`, `put_session_config`, `share_session`, `restart_session`, `close_session`, `delete_session`, `list_runs`, `read_run`, `cancel_run`, `respond_interactions`, `append_context`, `compact_context`, `apply_profile`, `list_session_skills`, `activate_environment`, `deactivate_environment`, `put_session_retention`, `remove_context`, `replace_context`, `follow_session`, `start_run`, `steer_run`, `read_events` |
+| Session | `start_session`, `read_session`, `list_sessions`, `rename_session`, `put_session_metadata`, `get_session_config_options`, `put_session_config`, `share_session`, `unshare_session`, `restart_session`, `close_session`, `delete_session`, `list_runs`, `read_run`, `cancel_run`, `respond_interactions`, `append_context`, `compact_context`, `apply_profile`, `list_session_skills`, `activate_environment`, `deactivate_environment`, `put_session_retention`, `remove_context`, `replace_context`, `follow_session`, `start_run`, `steer_run`, `read_events` |
 | Profiles | `create_profile`, `read_profile`, `list_profiles`, `put_profile`, `delete_profile` |
 | Models | `list_models`, `read_model_defaults`, `put_model_defaults` |
 | Environments | `create_environment`, `read_environment`, `list_environment_agents`, `list_environments`, `close_environment`, `list_environment_templates`, `bind_environment_credential`, `list_environment_credentials`, `unbind_environment_credential`, `update_environment`, `create_external_environment`, `put_registered_environment`, `release_registered_environment`, `put_environment_ingress`, `put_environment_power`, `list_available_environment_providers`, `read_available_environment_provider`, `read_environment_template`, `create_environment_jobs`, `read_environment_jobs`, `cancel_environment_jobs`, `create_environment_registration_key`, `put_environment_registration_key`, `read_environment_registration_key`, `list_environment_registration_keys`, `update_environment_registration_key`, `rotate_environment_registration_key`, `revoke_environment_registration_key` |
 | Vfs | `create_workspace`, `read_workspace`, `list_workspaces`, `delete_workspace`, `read_workspace_file`, `commit_snapshot`, `read_snapshot`, `update_workspace` |
-| Mcp | `read_mcp_server`, `list_mcp_servers`, `put_mcp_server`, `discover_mcp_server_auth`, `discover_mcp_server_tools`, `delete_mcp_server` |
+| Mcp | `read_mcp_server`, `list_mcp_servers`, `put_mcp_server`, `discover_mcp_server_tools`, `delete_mcp_server` |
 | Bots | `read_bot`, `list_bots`, `list_bot_events`, `admit_bot_event`, `create_bot`, `put_bot`, `close_bot`, `delete_bot`, `read_bot_state`, `rotate_bot_session`, `put_bot_trigger`, `read_bot_trigger`, `list_bot_triggers`, `read_bot_trigger_secrets`, `delete_bot_trigger`, `replay_bot_event`, `read_bot_event`, `test_bot_filter` |
 | Transcriptions | `start_transcription`, `read_transcription`, `cancel_transcription` |
 | Blobs | `put_blobs`, `has_blobs`, `compose_blob`, `read_blob_bytes`, `upload_blob` |
-| Credentials | `import_credential_grant`, `lease_credential_grant`, `read_credential_grant`, `list_credential_grants`, `put_credential_grant`, `revoke_credential_grant`, `create_credential_client`, `read_credential_client`, `list_credential_clients`, `delete_credential_client`, `start_credential_flow`, `read_credential_flow`, `create_credential_provider`, `put_credential_provider`, `read_credential_provider`, `list_credential_providers`, `delete_credential_provider`, `list_github_installations`, `grant_github_installation` |
-| Deployment | `list_deleted_universes`, `list_deleted_sessions`, `purge_session`, `list_deployment_environment_provider_bindings`, `create_universe`, `list_universes`, `read_universe`, `put_universe_configuration`, `put_universe_expiry`, `put_universe_handle`, `delete_universe`, `put_environment_provider`, `list_environment_providers`, `read_environment_provider`, `delete_environment_provider`, `put_universe_environment_provider_binding`, `delete_universe_environment_provider_binding` |
+| Vaults | `list_universe_vaults` |
+| Credentials | `lease_credential`, `create_credential`, `list_credentials`, `read_credential`, `put_credential`, `revoke_credential` |
+| Providers | `create_provider`, `list_providers`, `read_provider`, `put_provider`, `delete_provider`, `list_provider_installations`, `connect_provider_installation` |
+| Deployment | `list_deleted_universes`, `list_deleted_sessions`, `purge_session`, `list_deployment_environment_provider_bindings`, `create_universe`, `list_universes`, `read_universe`, `put_universe_configuration`, `put_universe_expiry`, `put_universe_handle`, `delete_universe`, `put_universe_vaults`, `create_vault`, `list_vaults`, `read_vault`, `put_vault`, `delete_vault`, `put_environment_provider`, `list_environment_providers`, `read_environment_provider`, `delete_environment_provider`, `put_universe_environment_provider_binding`, `delete_universe_environment_provider_binding`, `read_model_catalog` |
 | Universe | `watch` |
 
 | Native Platform area | `client.platform` helpers |
@@ -342,7 +344,9 @@ For routes, request fields, and access requirements, see the
 | Organizations | `list_organization_api_keys`, `list_organizations`, `enroll_organization`, `create_organization`, `read_organization`, `update_organization`, `list_organization_members`, `put_organization_member`, `remove_organization_member`, `list_service_users`, `create_service_user`, `update_service_user` |
 | Service-Users | `list_service_user_api_keys`, `create_service_user_api_key`, `replace_service_user_api_key`, `put_service_user_api_key`, `revoke_service_user_api_key`, `list_federated_credentials`, `put_federated_credential`, `delete_federated_credential` |
 | Settings | `list_platform_settings`, `put_platform_setting` |
-| Universes | `adopt_universe`, `create_universe`, `update_universe`, `list_universe_grants`, `put_universe_grant`, `remove_universe_grant`, `read_platform_universe`, `read_universe_access_policy`, `put_universe_access_policy` |
+| Universes | `adopt_universe`, `create_universe`, `update_universe`, `list_universe_grants`, `put_universe_grant`, `remove_universe_grant`, `read_platform_universe`, `read_universe_access_policy`, `put_universe_access_policy`, `read_universe_vault_choices`, `put_universe_vault_choices`, `read_universe_templates`, `put_universe_templates`, `apply_universe_templates`, `read_universe_document`, `put_universe_document`, `delete_universe_document` |
+| Vaults | `list_vault_rules`, `read_vault_rules`, `put_vault_rules` |
+| Templates | `list_templates`, `read_template`, `put_template`, `delete_template`, `apply_template` |
 <!-- END GENERATED HELPERS -->
 
 </details>

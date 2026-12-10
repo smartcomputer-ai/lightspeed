@@ -115,7 +115,55 @@ PLATFORM_OPERATIONS: dict[str, Any] = {'platform/session/read': {'method': 'GET'
                                            'helper': {'name': 'readUniverseAccessPolicy'}},
  'platform/universes/access-policy/put': {'method': 'PUT',
                                           'path': '/api/v1/platform/universes/{universe}/access-policy',
-                                          'helper': {'name': 'putUniverseAccessPolicy'}}}
+                                          'helper': {'name': 'putUniverseAccessPolicy'}},
+ 'platform/vaults/rules/list': {'method': 'GET',
+                                'path': '/api/v1/platform/vault-rules',
+                                'helper': {'name': 'listVaultRules'}},
+ 'platform/vaults/rules/read': {'method': 'GET',
+                                'path': '/api/v1/platform/vaults/{vault}/rules',
+                                'helper': {'name': 'readVaultRules'}},
+ 'platform/vaults/rules/put': {'method': 'PUT',
+                               'path': '/api/v1/platform/vaults/{vault}/rules',
+                               'helper': {'name': 'putVaultRules'}},
+ 'platform/universes/vaults/read': {'method': 'GET',
+                                    'path': '/api/v1/platform/universes/{universe}/vaults',
+                                    'helper': {'name': 'readUniverseVaultChoices'}},
+ 'platform/universes/vaults/put': {'method': 'PUT',
+                                   'path': '/api/v1/platform/universes/{universe}/vaults',
+                                   'helper': {'name': 'putUniverseVaultChoices'}},
+ 'platform/templates/list': {'method': 'GET',
+                             'path': '/api/v1/platform/templates',
+                             'helper': {'name': 'listTemplates'}},
+ 'platform/templates/read': {'method': 'GET',
+                             'path': '/api/v1/platform/templates/{template}',
+                             'helper': {'name': 'readTemplate'}},
+ 'platform/templates/put': {'method': 'PUT',
+                            'path': '/api/v1/platform/templates/{template}',
+                            'helper': {'name': 'putTemplate'}},
+ 'platform/templates/delete': {'method': 'DELETE',
+                               'path': '/api/v1/platform/templates/{template}',
+                               'helper': {'name': 'deleteTemplate'}},
+ 'platform/templates/apply': {'method': 'POST',
+                              'path': '/api/v1/platform/templates/{template}/apply',
+                              'helper': {'name': 'applyTemplate'}},
+ 'platform/universes/templates/read': {'method': 'GET',
+                                       'path': '/api/v1/platform/universes/{universe}/templates',
+                                       'helper': {'name': 'readUniverseTemplates'}},
+ 'platform/universes/templates/put': {'method': 'PUT',
+                                      'path': '/api/v1/platform/universes/{universe}/templates',
+                                      'helper': {'name': 'putUniverseTemplates'}},
+ 'platform/universes/templates/apply': {'method': 'POST',
+                                        'path': '/api/v1/platform/universes/{universe}/templates/apply',
+                                        'helper': {'name': 'applyUniverseTemplates'}},
+ 'platform/universes/document/read': {'method': 'GET',
+                                      'path': '/api/v1/platform/universes/{universe}/document',
+                                      'helper': {'name': 'readUniverseDocument'}},
+ 'platform/universes/document/put': {'method': 'PUT',
+                                     'path': '/api/v1/platform/universes/{universe}/document',
+                                     'helper': {'name': 'putUniverseDocument'}},
+ 'platform/universes/document/delete': {'method': 'DELETE',
+                                        'path': '/api/v1/platform/universes/{universe}/document',
+                                        'helper': {'name': 'deleteUniverseDocument'}}}
 
 class NativeInvoker(Protocol):
     def __call__(self, operation: str, params: dict[str, Any], headers: HeadersInput | None = None) -> Awaitable[Any]: ...
@@ -235,3 +283,51 @@ class PlatformApi:
 
     async def put_universe_access_policy(self, params: Api.PlatformUniversesAccessPolicyPutParams, *, headers: HeadersInput | None = None) -> Api.PlatformUniversesAccessPolicyPutResult:
         return cast(Api.PlatformUniversesAccessPolicyPutResult, await self._invoke('platform/universes/access-policy/put', dict(params or {}), headers))
+
+    async def list_vault_rules(self, params: Api.PlatformVaultsRulesListParams | None = None, *, headers: HeadersInput | None = None) -> Api.PlatformVaultsRulesListResult:
+        return cast(Api.PlatformVaultsRulesListResult, await self._invoke('platform/vaults/rules/list', dict(params or {}), headers))
+
+    async def read_vault_rules(self, params: Api.PlatformVaultsRulesReadParams, *, headers: HeadersInput | None = None) -> Api.PlatformVaultsRulesReadResult:
+        return cast(Api.PlatformVaultsRulesReadResult, await self._invoke('platform/vaults/rules/read', dict(params or {}), headers))
+
+    async def put_vault_rules(self, params: Api.PlatformVaultsRulesPutParams, *, headers: HeadersInput | None = None) -> Api.PlatformVaultsRulesPutResult:
+        return cast(Api.PlatformVaultsRulesPutResult, await self._invoke('platform/vaults/rules/put', dict(params or {}), headers))
+
+    async def read_universe_vault_choices(self, params: Api.PlatformUniversesVaultsReadParams, *, headers: HeadersInput | None = None) -> Api.PlatformUniversesVaultsReadResult:
+        return cast(Api.PlatformUniversesVaultsReadResult, await self._invoke('platform/universes/vaults/read', dict(params or {}), headers))
+
+    async def put_universe_vault_choices(self, params: Api.PlatformUniversesVaultsPutParams, *, headers: HeadersInput | None = None) -> Api.PlatformUniversesVaultsPutResult:
+        return cast(Api.PlatformUniversesVaultsPutResult, await self._invoke('platform/universes/vaults/put', dict(params or {}), headers))
+
+    async def list_templates(self, params: Api.PlatformTemplatesListParams | None = None, *, headers: HeadersInput | None = None) -> Api.PlatformTemplatesListResult:
+        return cast(Api.PlatformTemplatesListResult, await self._invoke('platform/templates/list', dict(params or {}), headers))
+
+    async def read_template(self, params: Api.PlatformTemplatesReadParams, *, headers: HeadersInput | None = None) -> Api.PlatformTemplatesReadResult:
+        return cast(Api.PlatformTemplatesReadResult, await self._invoke('platform/templates/read', dict(params or {}), headers))
+
+    async def put_template(self, params: Api.PlatformTemplatesPutParams, *, headers: HeadersInput | None = None) -> Api.PlatformTemplatesPutResult:
+        return cast(Api.PlatformTemplatesPutResult, await self._invoke('platform/templates/put', dict(params or {}), headers))
+
+    async def delete_template(self, params: Api.PlatformTemplatesDeleteParams, *, headers: HeadersInput | None = None) -> Api.PlatformTemplatesDeleteResult:
+        return cast(Api.PlatformTemplatesDeleteResult, await self._invoke('platform/templates/delete', dict(params or {}), headers))
+
+    async def apply_template(self, params: Api.PlatformTemplatesApplyParams, *, headers: HeadersInput | None = None) -> Api.PlatformTemplatesApplyResult:
+        return cast(Api.PlatformTemplatesApplyResult, await self._invoke('platform/templates/apply', dict(params or {}), headers))
+
+    async def read_universe_templates(self, params: Api.PlatformUniversesTemplatesReadParams, *, headers: HeadersInput | None = None) -> Api.PlatformUniversesTemplatesReadResult:
+        return cast(Api.PlatformUniversesTemplatesReadResult, await self._invoke('platform/universes/templates/read', dict(params or {}), headers))
+
+    async def put_universe_templates(self, params: Api.PlatformUniversesTemplatesPutParams, *, headers: HeadersInput | None = None) -> Api.PlatformUniversesTemplatesPutResult:
+        return cast(Api.PlatformUniversesTemplatesPutResult, await self._invoke('platform/universes/templates/put', dict(params or {}), headers))
+
+    async def apply_universe_templates(self, params: Api.PlatformUniversesTemplatesApplyParams, *, headers: HeadersInput | None = None) -> Api.PlatformUniversesTemplatesApplyResult:
+        return cast(Api.PlatformUniversesTemplatesApplyResult, await self._invoke('platform/universes/templates/apply', dict(params or {}), headers))
+
+    async def read_universe_document(self, params: Api.PlatformUniversesDocumentReadParams, *, headers: HeadersInput | None = None) -> Api.PlatformUniversesDocumentReadResult:
+        return cast(Api.PlatformUniversesDocumentReadResult, await self._invoke('platform/universes/document/read', dict(params or {}), headers))
+
+    async def put_universe_document(self, params: Api.PlatformUniversesDocumentPutParams, *, headers: HeadersInput | None = None) -> Api.PlatformUniversesDocumentPutResult:
+        return cast(Api.PlatformUniversesDocumentPutResult, await self._invoke('platform/universes/document/put', dict(params or {}), headers))
+
+    async def delete_universe_document(self, params: Api.PlatformUniversesDocumentDeleteParams, *, headers: HeadersInput | None = None) -> Api.PlatformUniversesDocumentDeleteResult:
+        return cast(Api.PlatformUniversesDocumentDeleteResult, await self._invoke('platform/universes/document/delete', dict(params or {}), headers))

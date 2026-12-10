@@ -76,3 +76,26 @@ fn non_loopback_environment_listener_requires_its_own_origin() {
         "LIGHTSPEED_ENVIRONMENT_PUBLIC_BASE_URL or LIGHTSPEED_ENVIRONMENT_REGISTRATION_URLS is required",
     );
 }
+
+#[test]
+fn invalid_model_catalog_file_refuses_startup() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("site.yaml");
+    std::fs::write(
+        &path,
+        "version: 1\nmodels:\n  acme:\n    contextWindow: 1000\n",
+    )
+    .unwrap();
+    let path = path.to_str().unwrap();
+    refuses(
+        &[
+            ("LIGHTSPEED_AUTH_MODE", "authenticated"),
+            (
+                "LIGHTSPEED_API_TOKEN",
+                "test-token-with-at-least-32-characters",
+            ),
+            ("LIGHTSPEED_MODEL_CATALOG_FILES", path),
+        ],
+        &format!("{path}:4:"),
+    );
+}

@@ -370,10 +370,21 @@
       ],
       "last_generation": {
         "input_limit_tokens": 200000,
+        "input_types": [
+          "text",
+          "image"
+        ],
         "model": {
           "api_kind": "open_ai_responses",
           "model": "gpt-test",
           "provider_id": "openai"
+        },
+        "model_defaults": {
+          "compaction": {
+            "compact_threshold_tokens": 150000,
+            "mode": "provider_standalone"
+          },
+          "reasoning_effort": "medium"
         }
       },
       "revision": 12,
@@ -743,6 +754,11 @@
           1
         ],
         "input_limit_tokens": 200000,
+        "input_types": [
+          "text",
+          "image",
+          "pdf"
+        ],
         "interactions": {
           "interaction_1": {
             "note": "looks fine",
@@ -845,6 +861,14 @@
             },
             "status": "accepted"
           }
+        },
+        "model_defaults": {
+          "compaction": {
+            "compact_threshold_tokens": 150000,
+            "mode": "provider_triggered"
+          },
+          "max_output_tokens": 8192,
+          "reasoning_effort": "medium"
         },
         "notify_on_terminal": [
           {
@@ -1574,6 +1598,9 @@
           "config_revision": 3,
           "first_seq": 80,
           "input_limit_tokens": 200000,
+          "input_types": [
+            "text"
+          ],
           "notify_on_terminal": [
             {
               "holder_workflow_id": "holder",

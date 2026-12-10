@@ -12,10 +12,13 @@ use std::str::FromStr;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use credentials::{CredentialGrantId, RequestHeaderError, RequestHeaderPolicy, RequestHeaders};
+use credentials::{
+    CredentialId, RequestHeaderError, RequestHeaderPolicy, RequestHeaderValue, RequestHeaders,
+};
 use harness::{StringIdError, validate_general_string_id};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use thiserror::Error;
+use uuid::Uuid;
 
 macro_rules! mcp_string_id {
     ($name:ident) => {
@@ -148,8 +151,8 @@ pub struct McpToolAnnotations {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum McpToolDiscoveryFailureKind {
     CredentialAbsent,
-    GrantNeedsReauth,
-    GrantAudienceMismatch,
+    CredentialNeedsReauth,
+    CredentialAudienceMismatch,
     Unauthorized,
     Forbidden,
     AdditionalConsentRequired,
@@ -258,12 +261,15 @@ pub struct McpServerRecord {
     pub defer_loading: Option<bool>,
     pub allow_private_network: bool,
     pub auth_policy: McpServerAuthPolicy,
-    /// Universe-owned grant used to authenticate this configured server.
-    /// Sessions select only `server_id` and never override this binding.
-    pub auth_grant_id: Option<CredentialGrantId>,
+    /// Credential used to authenticate this configured server. Sessions select
+    /// only `server_id` and never override this binding.
+    pub credential_id: Option<CredentialId>,
+    /// The vault holding `credential_id`, one of the universe's vaults. Set
+    /// exactly when `credential_id` is.
+    pub credential_vault_id: Option<Uuid>,
     /// Extra request headers sent on every request to the server, keyed by
     /// lowercased name. Independent of `auth_policy`, which governs only
-    /// `Authorization`.
+    /// `Authorization`. A credential header names its vault.
     pub headers: RequestHeaders,
     pub status: McpServerStatus,
     pub revision: u64,
@@ -285,13 +291,42 @@ impl McpServerRecord {
         validate_allowed_tools(self.allowed_tools.as_deref())?;
         validate_execution_policy(self.execution, self.exposure, self.allowed_tools.as_deref())?;
         self.auth_policy.validate()?;
-        if matches!(self.auth_policy, McpServerAuthPolicy::None) && self.auth_grant_id.is_some() {
+        if matches!(self.auth_policy, McpServerAuthPolicy::None) && self.credential_id.is_some() {
             return Err(McpRegistryError::InvalidInput {
-                message: "MCP servers with auth policy none cannot bind a credential grant"
-                    .to_owned(),
+                message: "MCP servers with auth policy none cannot bind a credential".to_owned(),
             });
         }
+        match (&self.credential_id, self.credential_vault_id) {
+            (Some(credential_id), None) => {
+                return Err(McpRegistryError::InvalidInput {
+                    message: format!(
+                        "the MCP server's credential {credential_id} must name the vault that holds it"
+                    ),
+                });
+            }
+            (None, Some(_)) => {
+                return Err(McpRegistryError::InvalidInput {
+                    message: "an MCP server names a credential vault without a credential"
+                        .to_owned(),
+                });
+            }
+            _ => {}
+        }
         MCP_SERVER_HEADER_POLICY.validate(&self.headers)?;
+        for (name, value) in &self.headers {
+            if let RequestHeaderValue::Credential {
+                credential_id,
+                vault_id: None,
+            } = value
+            {
+                return Err(McpRegistryError::InvalidInput {
+                    message: format!(
+                        "MCP server header {name} must name the vault that holds credential \
+                         {credential_id}"
+                    ),
+                });
+            }
+        }
         if self.execution == McpExecution::Provider && !self.headers.is_empty() {
             return Err(McpRegistryError::InvalidInput {
                 message: "custom headers require runtime MCP execution; provider connectors \
@@ -331,7 +366,9 @@ pub struct PutMcpServerRecord {
     pub defer_loading: Option<bool>,
     pub allow_private_network: bool,
     pub auth_policy: McpServerAuthPolicy,
-    pub auth_grant_id: Option<CredentialGrantId>,
+    pub credential_id: Option<CredentialId>,
+    /// The vault holding `credential_id`; set exactly when it is.
+    pub credential_vault_id: Option<Uuid>,
     pub headers: RequestHeaders,
     pub status: McpServerStatus,
     pub now_ms: i64,
@@ -354,7 +391,8 @@ impl PutMcpServerRecord {
             defer_loading: self.defer_loading,
             allow_private_network: self.allow_private_network,
             auth_policy: self.auth_policy,
-            auth_grant_id: self.auth_grant_id,
+            credential_id: self.credential_id,
+            credential_vault_id: self.credential_vault_id,
             headers: self.headers,
             status: self.status,
             revision: 1,
@@ -399,7 +437,8 @@ impl PutMcpServerRecord {
             defer_loading: self.defer_loading,
             allow_private_network: self.allow_private_network,
             auth_policy: self.auth_policy,
-            auth_grant_id: self.auth_grant_id,
+            credential_id: self.credential_id,
+            credential_vault_id: self.credential_vault_id,
             headers: self.headers,
             status: self.status,
             revision,
@@ -879,7 +918,6 @@ fn validate_mcp_component(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use credentials::RequestHeaderValue;
 
     fn put_request(server_id: &str, status: McpServerStatus) -> PutMcpServerRecord {
         PutMcpServerRecord {
@@ -896,7 +934,8 @@ mod tests {
             defer_loading: Some(true),
             allow_private_network: false,
             auth_policy: McpServerAuthPolicy::None,
-            auth_grant_id: None,
+            credential_id: None,
+            credential_vault_id: None,
             headers: RequestHeaders::new(),
             status,
             now_ms: 10,
@@ -964,15 +1003,55 @@ mod tests {
     }
 
     #[test]
-    fn no_auth_servers_reject_grant_bindings() {
+    fn no_auth_servers_reject_credential_bindings() {
         let mut record = put_request("echo", McpServerStatus::Active).into_record();
-        record.auth_grant_id = Some(credentials::CredentialGrantId::new("authgrant_1"));
+        record.credential_id = Some(credentials::CredentialId::new("cred_1"));
 
         let error = record
             .validate()
-            .expect_err("no-auth server must reject a grant binding");
+            .expect_err("no-auth server must reject a credential binding");
 
         assert!(matches!(error, McpRegistryError::InvalidInput { .. }));
+    }
+
+    #[test]
+    fn a_bound_credential_names_its_vault() {
+        let mut record = put_request("echo", McpServerStatus::Active).into_record();
+        record.auth_policy = McpServerAuthPolicy::RequiredBearer;
+        record.credential_id = Some(credentials::CredentialId::new("cred_1"));
+        assert!(matches!(
+            record.validate(),
+            Err(McpRegistryError::InvalidInput { .. })
+        ));
+
+        record.credential_vault_id = Some(VAULT);
+        record.validate().expect("credential and vault together");
+
+        record.credential_id = None;
+        assert!(matches!(
+            record.validate(),
+            Err(McpRegistryError::InvalidInput { .. })
+        ));
+    }
+
+    #[test]
+    fn a_credential_header_names_its_vault() {
+        let mut record = runtime_record();
+        record.headers.insert(
+            "x-api-key".to_owned(),
+            RequestHeaderValue::Credential {
+                credential_id: credentials::CredentialId::new("cred_1"),
+                vault_id: None,
+            },
+        );
+        assert!(matches!(
+            record.validate(),
+            Err(McpRegistryError::InvalidInput { .. })
+        ));
+        record
+            .headers
+            .insert("x-api-key".to_owned(), credential("cred_1"));
+        record.validate().expect("a header credential in a vault");
     }
 
     fn runtime_record() -> McpServerRecord {
@@ -987,9 +1066,12 @@ mod tests {
         }
     }
 
-    fn credential(grant_id: &str) -> RequestHeaderValue {
+    const VAULT: Uuid = Uuid::from_u128(1);
+
+    fn credential(credential_id: &str) -> RequestHeaderValue {
         RequestHeaderValue::Credential {
-            grant_id: credentials::CredentialGrantId::new(grant_id),
+            credential_id: credentials::CredentialId::new(credential_id),
+            vault_id: Some(VAULT),
         }
     }
 
@@ -1002,7 +1084,7 @@ mod tests {
         );
         record
             .headers
-            .insert("x-upstream-token".to_owned(), credential("authgrant_1"));
+            .insert("x-upstream-token".to_owned(), credential("cred_1"));
         record.validate().expect("valid custom headers");
     }
 
@@ -1027,7 +1109,7 @@ mod tests {
             let mut referenced = runtime_record();
             referenced
                 .headers
-                .insert(name.to_owned(), credential("authgrant_1"));
+                .insert(name.to_owned(), credential("cred_1"));
             referenced
                 .validate()
                 .unwrap_or_else(|error| panic!("{name} accepts a credential: {error}"));
@@ -1035,7 +1117,7 @@ mod tests {
 
         // `proxy-authorization` belongs to the transport and takes no value
         // of either source.
-        for value in [literal("basic abc"), credential("authgrant_1")] {
+        for value in [literal("basic abc"), credential("cred_1")] {
             let mut proxy = runtime_record();
             proxy
                 .headers

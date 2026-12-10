@@ -25,19 +25,19 @@ beforeEach(() => {
   vi.stubGlobal("fetch", vi.fn(async (url: unknown, init: RequestInit) => {
     const request = decodeHttpRequest(url as string | Request | URL, init);
     requests.push({ method: request.method, params: request.params });
-    if (request.method === "credentials/providers/read") {
+    if (request.method === "providers/read") {
       return stored
         ? Response.json({ provider: provider(stored.config.type) })
         : problemResponse({ type: "about:blank", title: "not found", detail: "not found", status: 404, kind: "notFound" });
     }
-    return Response.json({ provider: provider(String((request.params.config as { type: string }).type)), created: false, credentialReplaced: false });
+    return Response.json({ provider: provider(String((request.params.config as { type: string }).type)), created: false, secretReplaced: false });
   }));
 });
 afterEach(() => vi.unstubAllGlobals());
 
 function provider(type: string) {
   return {
-    providerId: "model:gateway", providerKind: "modelApiKey", config: { type, endpoint }, hasCredential: type === "modelApiKey",
+    providerId: "model:gateway", providerKind: "modelApiKey", config: { type, endpoint }, hasSecret: type === "modelApiKey",
     status: "active", createdAtMs: 1, updatedAtMs: 1,
   };
 }
@@ -56,13 +56,13 @@ async function save(body: Record<string, unknown>) {
     body: JSON.stringify({ provider: "gateway", endpoint, replace: true, ...body }),
   });
 }
-const put = () => requests.find((request) => request.method === "credentials/providers/put")?.params;
+const put = () => requests.find((request) => request.method === "providers/put")?.params;
 
 it("keeps a keyed provider's key when its settings are saved without one", async () => {
   stored = { config: { type: "modelApiKey" } };
   expect((await save({ displayName: "Gateway" })).status).toBe(200);
   expect(put()).toMatchObject({ providerId: "model:gateway", config: { type: "modelApiKey", endpoint } });
-  expect(put()).not.toHaveProperty("credential");
+  expect(put()).not.toHaveProperty("secret");
 });
 
 it("declares an endpoint that needs no key when nothing authenticates with one", async () => {
@@ -75,7 +75,7 @@ it("declares an endpoint that needs no key when nothing authenticates with one",
 });
 
 it("sends a key that is given, without reading the provider first", async () => {
-  await save({ credential: "sk-new" });
-  expect(put()).toMatchObject({ config: { type: "modelApiKey" }, credential: "sk-new" });
-  expect(requests.map((request) => request.method)).toEqual(["credentials/providers/put"]);
+  await save({ secret: "sk-new" });
+  expect(put()).toMatchObject({ config: { type: "modelApiKey" }, secret: "sk-new" });
+  expect(requests.map((request) => request.method)).toEqual(["providers/put"]);
 });

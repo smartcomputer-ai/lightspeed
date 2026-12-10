@@ -37,6 +37,13 @@ A provider-backed run still needs a valid credential for its
 selected model. The [quickstart](../getting-started/quickstart.md#configure-a-model)
 covers that first connection and the development account.
 
+With an `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` in `.env`, the launcher also
+chooses default models for that provider, preferring OpenAI. It sets them on
+the runtime's development universe while nobody has chosen others there.
+Platform universes get them from the `development-models` template, which the
+Platform's development seed requires for every universe. The
+[launcher guide](../../../scripts/dev/README.md#unified-supervisor) names the models.
+
 Plain `./dev.sh` also starts `lightspeed-envd` on the host. It runs commands as
 your OS user, with a working directory under `.lightspeed-dev/envd/workspace`;
 that directory is not a sandbox. Sessions must still have an environment
@@ -169,16 +176,17 @@ variants, to supply them. Migrations and universe setup still run. Explicit
 `LIGHTSPEED_AUTH_MODE=single ./dev.sh runtime` remains available for private local
 access. See [Use Lightspeed from the terminal](../using-lightspeed/cli.md).
 
-The full and platform profiles start Configurator against Platform. An
-Organization Admin can install it from a universe template, which gives it a
-restricted service-user credential.
+The full and platform profiles start Configurator against Platform at
+`http://127.0.0.1:18081/mcp`. An MCP client connects to it with a Platform API
+key restricted to the universe and operations it needs. See
+[Configurator MCP](../integrating-and-extending/configurator-mcp.md).
 
 The runtime starts three HTTP listeners in the full and runtime profiles:
 
 | Listener | Default address | Routes |
 | --- | --- | --- |
 | Private application API | `127.0.0.1:18080` | `/api/v1/...` |
-| Public ingress | `127.0.0.1:18082` | `/ingress/credentials/callback`, `/ingress/credentials/client-metadata.json`, `/ingress/webhooks/bots/…` |
+| Public ingress | `127.0.0.1:18082` | `/ingress/webhooks/bots/…` |
 | Environment gateway | `127.0.0.1:18083` | Machine registration, control, and worker environment routes |
 
 Set `LIGHTSPEED_GATEWAY_BIND`, `LIGHTSPEED_PUBLIC_BIND`, and
@@ -187,8 +195,11 @@ all three ports before starting infrastructure and waits for all three health
 endpoints. Worker `LIGHTSPEED_ENVIRONMENT_GATEWAY_URL` uses the environment
 listener. Keep the application API reachable only by Platform and trusted operator clients.
 
-`LIGHTSPEED_PUBLIC_BASE_URL` advertises the public callback and webhook origin;
-it defaults from the public bind. Daemon origin validation uses the separate
+`LIGHTSPEED_PUBLIC_BASE_URL` advertises the public webhook origin; it defaults
+from the public bind. MCP sign-in returns to the Platform instead, at
+`/api/oauth/callback` on `LIGHTSPEED_PLATFORM_BASE_URL`; the full
+profile sets `LIGHTSPEED_PLATFORM_OAUTH_PRIVATE_NETWORKS=localhost,127.0.0.1,::1`
+so local MCP servers and authorization servers can be signed in to. Daemon origin validation uses the separate
 `LIGHTSPEED_ENVIRONMENT_PUBLIC_BASE_URL`, defaulting from the environment bind.
 When putting a reverse proxy in front, configure the advertised origins for their
 respective listeners. Public ingress serves no application API routes.

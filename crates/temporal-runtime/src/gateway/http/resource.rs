@@ -6,7 +6,7 @@ use std::{
 
 use api::{
     AgentApiError, AgentApiErrorKind, AgentApiService as _, DeploymentApiService as _, HttpBinding,
-    HttpSuccess, HttpTransfer, HttpVerb,
+    HttpSuccess, HttpTransfer, HttpVerb, VaultApiService as _,
 };
 use axum::{
     Json, Router,
@@ -137,6 +137,33 @@ pub(super) fn router(max_body: usize, max_blob_upload: usize) -> Router<Arc<Gate
         };
     }
     api::for_each_deployment_operation!(deployment_routes);
+    macro_rules! vault_routes {
+        ($($id:path => $service:ident($params:ty) -> $result:ty => [$summary:expr, $description:expr], access: $access:expr,
+          http: ($verb:ident, $path:literal, [$(($parameter:literal, $field:literal)),*], [$($query:literal),*], $transfer:ident, $success:ident)),+ $(,)?) => {
+            $({
+                const BINDING: HttpBinding = HttpBinding {
+                    verb: HttpVerb::$verb, path: $path,
+                    path_fields: &[$(api::HttpPathField {parameter: $parameter, field: $field}),*],
+                    query_fields: &[$($query),*], transfer: HttpTransfer::$transfer, success: HttpSuccess::$success,
+                };
+                static SCHEMA: OnceLock<Value> = OnceLock::new();
+                let route = on(method_filter(BINDING.verb), move |State(state): State<Arc<GatewayState>>, request: Request| async move {
+                    let result: Result<Response, Failure> = async {
+                        let schema = SCHEMA.get_or_init(api::http_input_schema::<$params>);
+                        let received = receive(&state, $id, BINDING, schema, request, max_body).await?;
+                        let params: $params = serde_json::from_value(received.params).map_err(invalid_json)?;
+                        let service = vault_api(&state, &received.context, received.vault).await?;
+                        request_context::with_request_context(received.context, async {
+                            success(service.$service(params).await?, BINDING.success, $id)
+                        }).await
+                    }.await;
+                    result.unwrap_or_else(IntoResponse::into_response)
+                });
+                router = router.route(BINDING.path, if BINDING.verb == HttpVerb::GET { route.on(MethodFilter::HEAD, head_unavailable) } else { route });
+            })+
+        };
+    }
+    api::for_each_vault_operation!(vault_routes);
     router
         .route(
             api::blob_upload_binding().path,
@@ -240,9 +267,10 @@ impl From<AgentApiError> for Failure {
             | AgentApiErrorKind::SessionBootstrapFailed
             | AgentApiErrorKind::SessionExecutionStopped
             | AgentApiErrorKind::ConversationLost => StatusCode::CONFLICT,
-            AgentApiErrorKind::Rejected | AgentApiErrorKind::SessionCapabilityUnavailable => {
-                StatusCode::UNPROCESSABLE_ENTITY
-            }
+            AgentApiErrorKind::Rejected
+            | AgentApiErrorKind::SessionCapabilityUnavailable
+            | AgentApiErrorKind::ModelNotAllowed
+            | AgentApiErrorKind::InputTypeUnsupported => StatusCode::UNPROCESSABLE_ENTITY,
             AgentApiErrorKind::Unauthenticated => StatusCode::UNAUTHORIZED,
             AgentApiErrorKind::Forbidden => StatusCode::FORBIDDEN,
             AgentApiErrorKind::AudioBlobTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
@@ -330,6 +358,64 @@ struct Received {
     context: RequestContext,
     params: Value,
     headers: HeaderMap,
+    /// The vault a vault method addresses.
+    vault: Option<VaultTarget>,
+}
+
+/// The vault a vault method's `{vault}` path parameter names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VaultTarget {
+    /// A universe's own vault, named by the universe's id. The request is a
+    /// request to that universe.
+    Own(Uuid),
+    /// A shared vault, named by UUID or handle. The request addresses the
+    /// deployment.
+    Shared(Uuid),
+}
+
+/// Resolve a vault reference: a universe's id names its own vault, and any
+/// other reference must name a shared vault. Universe handles name no vault.
+/// A local caller is bound to one universe, whose vault needs no lookup.
+async fn resolve_vault(
+    pool: &sqlx::PgPool,
+    reference: &str,
+    local_universe: Option<Uuid>,
+) -> Result<VaultTarget, Failure> {
+    let reference = reference.trim();
+    if let Ok(universe_id) = Uuid::parse_str(reference)
+        && (local_universe == Some(universe_id)
+            || store_pg::universe_exists(pool, universe_id)
+                .await
+                .map_err(|error| AgentApiError::internal(error.to_string()))?)
+    {
+        return Ok(VaultTarget::Own(universe_id));
+    }
+    match store_pg::resolve_shared_vault(pool, reference).await {
+        Ok(vault_id) => Ok(VaultTarget::Shared(vault_id)),
+        Err(store_pg::PgStoreError::VaultNotFound { .. }) => {
+            Err(AgentApiError::not_found(format!("unknown vault: {reference}")).into())
+        }
+        Err(error) => Err(AgentApiError::internal(error.to_string()).into()),
+    }
+}
+
+/// The gateway API bound to the vault a request addresses.
+async fn vault_api(
+    state: &GatewayState,
+    context: &RequestContext,
+    vault: Option<VaultTarget>,
+) -> Result<Arc<crate::gateway::GatewayAgentApi>, Failure> {
+    match vault {
+        Some(VaultTarget::Own(_)) => Ok(state.api_for_request(context).await?),
+        Some(VaultTarget::Shared(vault_id)) => match &state.resolution {
+            UniverseResolution::Multi { runtime, .. } => Ok(runtime.vault_api(vault_id)),
+            UniverseResolution::FixedApi { .. } => Err(AgentApiError::not_found(
+                "shared vaults are unavailable on this gateway",
+            )
+            .into()),
+        },
+        None => Err(AgentApiError::internal("vault route without a vault").into()),
+    }
 }
 
 async fn context_for_path(
@@ -365,10 +451,14 @@ async fn context_for_path(
             let scope = api::method_access(operation)
                 .ok_or_else(authentication::unknown_method)?
                 .scope();
-            if matches!(
-                scope,
-                api::MethodScope::Universe | api::MethodScope::Service
-            ) {
+            let universe_scoped = match scope {
+                api::MethodScope::Universe | api::MethodScope::Service => true,
+                // A universe's own vault is reached as that universe; a
+                // shared vault belongs to the deployment.
+                api::MethodScope::Vault => universe.is_some(),
+                api::MethodScope::Connection | api::MethodScope::Deployment => false,
+            };
+            if universe_scoped {
                 let reference = universe
                     .ok_or_else(|| AgentApiError::invalid_request("universe path is required"))?;
                 let target = match Uuid::parse_str(reference) {
@@ -432,13 +522,31 @@ async fn receive_with(
     let scope = api::method_access(operation)
         .ok_or_else(authentication::unknown_method)?
         .scope();
-    let universe = if matches!(
-        scope,
-        api::MethodScope::Universe | api::MethodScope::Service
-    ) {
-        path.get("universe").map(String::as_str)
-    } else {
-        None
+    let vault = match scope {
+        api::MethodScope::Vault => {
+            let reference = path
+                .get("vault")
+                .ok_or_else(|| AgentApiError::invalid_request("missing path parameter"))?;
+            let local_universe = match &admitted {
+                Admitted::Local { universe_id } => Some(*universe_id),
+                Admitted::Caller(_) => None,
+            };
+            Some(resolve_vault(pool, reference, local_universe).await?)
+        }
+        _ => None,
+    };
+    let own_vault = match vault {
+        Some(VaultTarget::Own(universe_id)) => Some(universe_id.to_string()),
+        _ => None,
+    };
+    let universe = match scope {
+        api::MethodScope::Universe | api::MethodScope::Service => {
+            path.get("universe").map(String::as_str)
+        }
+        // A universe's own vault is reached as that universe.
+        api::MethodScope::Vault => own_vault.as_deref(),
+        // Deployment methods that address a universe bind it as a field.
+        api::MethodScope::Connection | api::MethodScope::Deployment => None,
     };
     let context = context_for_path(admitted, pool, &parts.headers, operation, universe).await?;
     let query = decode_query(binding, schema, parts.uri.query().unwrap_or(""))?;
@@ -517,6 +625,7 @@ async fn receive_with(
         context,
         params: Value::Object(params),
         headers,
+        vault,
     })
 }
 
@@ -908,6 +1017,7 @@ mod tests {
         api::method_manifest()
             .into_iter()
             .chain(api::deployment_method_manifest())
+            .chain(api::vault_method_manifest())
             .find(|method| method.method == operation)
             .unwrap()
             .http
@@ -1151,6 +1261,43 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn a_vault_method_on_a_universes_own_vault_is_a_request_to_that_universe() {
+        let server = serve(
+            api::METHOD_PROVIDERS_PUT,
+            api::http_input_schema::<api::CredentialProviderPutParams>(),
+            false,
+        )
+        .await;
+        let client = reqwest::Client::new();
+        let url = format!(
+            "{}/api/v1/vaults/{UNIVERSE}/providers/model:openai",
+            server.origin
+        );
+        let response = client
+            .put(&url)
+            .json(&serde_json::json!({"config": {"type": "modelApiKey"}, "bindable": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let params: Value = response.json().await.unwrap();
+        assert_eq!(params["vault"], UNIVERSE.to_string());
+        assert_eq!(params["providerId"], "model:openai");
+        let typed: api::CredentialProviderPutParams =
+            serde_json::from_value(params).expect("vault method params");
+        assert_eq!(typed.bindable, Some(true));
+
+        // The vault is a path field and cannot be given in the body.
+        let response = client
+            .put(&url)
+            .json(&serde_json::json!({"config": {"type": "modelApiKey"}, "vault": "other"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn optional_command_body_may_be_omitted_without_content_type() {
         let server = serve(
             api::METHOD_SESSION_RESTART,
@@ -1276,6 +1423,32 @@ mod tests {
         assert_eq!(
             Failure::from(AgentApiError::response_too_large("reduce limit")).status,
             StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn model_refusals_are_unprocessable_and_keep_their_refusal() {
+        let refusal = api::ModelRefusalView {
+            provider_id: "litellm".into(),
+            api_kind: "openai:completions".into(),
+            model: "acme-x".into(),
+            cause: api::ModelRefusalCause::Denied,
+            reason: Some("Superseded".into()),
+        };
+        let response =
+            Failure::from(AgentApiError::model_not_allowed(refusal.clone())).into_response();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let problem: api::HttpProblem = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(problem.kind, AgentApiErrorKind::ModelNotAllowed);
+        assert_eq!(problem.model_refusal.as_deref(), Some(&refusal));
+        assert_eq!(
+            Failure::from(AgentApiError::input_type_unsupported("no PDFs")).status,
+            StatusCode::UNPROCESSABLE_ENTITY
         );
     }
 

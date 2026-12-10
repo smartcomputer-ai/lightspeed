@@ -12,6 +12,7 @@
 
 mod support;
 
+use api::VaultApiService as _;
 use std::{
     future::Future,
     sync::Arc,
@@ -106,9 +107,24 @@ where
             .map_err(anyhow::Error::from)
     };
     tokio::pin!(workers);
+    let real_model = matches!(llm, Llm::Real);
+    let body_api = api.clone();
+    let body_client = client.clone();
     let body = temporal_runtime::gateway::request_context::with_request_context(
         support::live::local_request_context().await?,
-        body(api.clone(), client.clone()),
+        async move {
+            // The real model's provider and key come from a vault attached to
+            // the universe, never from the runtime's environment.
+            if real_model {
+                support::live::provide_model_through_live_tests_vault(
+                    &body_client,
+                    universe,
+                    "openai",
+                )
+                .await?;
+            }
+            body(body_api, body_client).await
+        },
     );
     tokio::pin!(body);
     let result = tokio::select! {
@@ -446,22 +462,24 @@ async fn bots_live_hmac_webhook_verifies_without_a_caller() -> anyhow::Result<()
     run_bots_live(Llm::Fake, |api, _client| async move {
         let profile_id = create_profile(&api, "You are a live-test bot.").await?;
         let secret = format!("signing-{}", uuid::Uuid::new_v4().simple());
-        let grant_id = api
-            .import_credential_grant(api::CredentialGrantImportParams {
-                grant_id: None,
+        let credential_id = api
+            .create_credential(api::CredentialCreateParams {
+                vault: api.universe_id().to_string(),
+                credential_id: None,
                 provider_id: None,
-                exposure: api::CredentialGrantExposure::Retrievable,
-                token: secret.clone(),
+                exposure: api::CredentialExposure::Retrievable,
+                secret: secret.clone(),
                 display_name: Some("Webhook signing secret".to_owned()),
                 subject_hint: None,
                 scopes: Vec::new(),
                 audience: None,
                 expires_at_ms: None,
                 metadata: None,
+                oauth: None,
             })
             .await?
-            .grant
-            .grant_id;
+            .credential
+            .credential_id;
         let trigger_id = BotTriggerId::new("signed");
         let bot_id = create_bot(
             &api,
@@ -472,7 +490,7 @@ async fn bots_live_hmac_webhook_verifies_without_a_caller() -> anyhow::Result<()
                 document: BotTriggerDocument {
                     spec: BotTriggerSpec::Webhook {
                         verification: WebhookVerification::HmacSha256 {
-                            grant_id,
+                            credential_id,
                             header: "x-signature".to_owned(),
                             prefix: Some("sha256=".to_owned()),
                             audience: None,

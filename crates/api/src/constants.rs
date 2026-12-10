@@ -23,6 +23,7 @@ pub const METHOD_SESSION_RESTART: &str = "session/restart";
 pub const METHOD_SESSION_CLOSE: &str = "session/close";
 pub const METHOD_SESSION_DELETE: &str = "session/delete";
 pub const METHOD_SESSION_SHARE: &str = "session/share";
+pub const METHOD_SESSION_UNSHARE: &str = "session/unshare";
 
 // ── Sessions: facets (event log, tools, context, runs) ─────────────────────
 
@@ -88,7 +89,6 @@ pub const METHOD_VFS_WORKSPACES_DELETE: &str = "vfs/workspaces/delete";
 // ── Universe: MCP server catalog ────────────────────────────────────────────
 
 pub const METHOD_MCP_SERVERS_PUT: &str = "mcp/servers/put";
-pub const METHOD_MCP_SERVERS_AUTH_DISCOVER: &str = "mcp/servers/auth/discover";
 pub const METHOD_MCP_SERVERS_TOOLS_DISCOVER: &str = "mcp/servers/tools/discover";
 pub const METHOD_MCP_SERVERS_READ: &str = "mcp/servers/read";
 pub const METHOD_MCP_SERVERS_LIST: &str = "mcp/servers/list";
@@ -126,29 +126,10 @@ pub const METHOD_ENVIRONMENTS_REGISTRATION_KEYS_ROTATE: &str =
 pub const METHOD_ENVIRONMENTS_REGISTRATION_KEYS_REVOKE: &str =
     "environments/registration-keys/revoke";
 
-// ── Universe: auth ──────────────────────────────────────────────────────────
+// ── Universe: vaults and leases ─────────────────────────────────────────────
 
-pub const METHOD_CREDENTIALS_GRANTS_IMPORT: &str = "credentials/grants/import";
-pub const METHOD_CREDENTIALS_GRANTS_LEASE: &str = "credentials/grants/lease";
-pub const METHOD_CREDENTIALS_GRANTS_READ: &str = "credentials/grants/read";
-pub const METHOD_CREDENTIALS_GRANTS_LIST: &str = "credentials/grants/list";
-pub const METHOD_CREDENTIALS_GRANTS_PUT: &str = "credentials/grants/put";
-pub const METHOD_CREDENTIALS_GRANTS_REVOKE: &str = "credentials/grants/revoke";
-pub const METHOD_CREDENTIALS_CLIENTS_CREATE: &str = "credentials/clients/create";
-pub const METHOD_CREDENTIALS_CLIENTS_READ: &str = "credentials/clients/read";
-pub const METHOD_CREDENTIALS_CLIENTS_LIST: &str = "credentials/clients/list";
-pub const METHOD_CREDENTIALS_CLIENTS_DELETE: &str = "credentials/clients/delete";
-pub const METHOD_CREDENTIALS_FLOWS_START: &str = "credentials/flows/start";
-pub const METHOD_CREDENTIALS_FLOWS_READ: &str = "credentials/flows/read";
-pub const METHOD_CREDENTIALS_PROVIDERS_CREATE: &str = "credentials/providers/create";
-pub const METHOD_CREDENTIALS_PROVIDERS_PUT: &str = "credentials/providers/put";
-pub const METHOD_CREDENTIALS_PROVIDERS_READ: &str = "credentials/providers/read";
-pub const METHOD_CREDENTIALS_PROVIDERS_LIST: &str = "credentials/providers/list";
-pub const METHOD_CREDENTIALS_PROVIDERS_DELETE: &str = "credentials/providers/delete";
-pub const METHOD_CREDENTIALS_GITHUB_INSTALLATIONS_LIST: &str =
-    "credentials/github/installations/list";
-pub const METHOD_CREDENTIALS_GITHUB_INSTALLATIONS_GRANT: &str =
-    "credentials/github/installations/grant";
+pub const METHOD_VAULTS_LIST: &str = "vaults/list";
+pub const METHOD_CREDENTIALS_LEASE: &str = "credentials/lease";
 
 // ── Universe: bots ──────────────────────────────────────────────────────────
 

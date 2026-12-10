@@ -87,6 +87,7 @@ fn generation_request(entries: Vec<ContextEntry>) -> LlmGenerationRequest {
                 stream: Some(false),
                 ..Default::default()
             })),
+            input_types: None,
         },
     }
 }
@@ -205,7 +206,7 @@ async fn openai_completions_runtime_live_fast_mode_reports_effective_service_tie
         input_ref,
     )]);
     request.request.model.model =
-        env_or_dotenv_var("OPENAI_FAST_MODE_MODEL").unwrap_or_else(|_| "gpt-5.6-sol".to_owned());
+        env_or_dotenv_var("OPENAI_FAST_MODE_MODEL").unwrap_or_else(|_| "gpt-6.1-terra".to_owned());
     request.request.reasoning_effort = Some("none".to_owned());
     request.request.output_limit = Some(64);
     request.request.processing_tier = Some(harness::ModelProcessingTier::Fast);

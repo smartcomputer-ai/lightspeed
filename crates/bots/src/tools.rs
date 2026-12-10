@@ -231,9 +231,9 @@ fn trigger_put_input_schema() -> Value {
                 "description": "Schedule kind: what the fired event asks the session to do"
             },
             "verification": { "type": ["string", "null"], "enum": ["token", "hmac-sha256", "github", null] },
-            "grantId": {
+            "credentialId": {
                 "type": ["string", "null"],
-                "description": "Retrievable core credential grant for webhook HMAC or HTTP poll authentication"
+                "description": "Retrievable core credential for webhook HMAC or HTTP poll authentication"
             }
         }),
         json!({
@@ -272,7 +272,7 @@ fn trigger_put_input_schema() -> Value {
             },
             "authAudience": {
                 "type": ["string", "null"],
-                "description": "Optional audience passed to the core grant broker"
+                "description": "Optional audience passed to the core credential broker"
             },
             "environmentId": {
                 "type": ["string", "null"],
@@ -712,13 +712,14 @@ fn parse_schedule_spec(args: &serde_json::Map<String, Value>) -> Result<BotTrigg
 }
 
 fn parse_webhook_spec(args: &serde_json::Map<String, Value>) -> Result<BotTriggerSpec, String> {
-    let grant_id = nullable_string(args, "grantId");
+    let credential_id = nullable_string(args, "credentialId");
     let (verification, preset) = match nullable_string(args, "verification") {
         Some("github") => {
-            let grant_id = grant_id.ok_or("github verification needs a retrievable grantId")?;
+            let credential_id =
+                credential_id.ok_or("github verification needs a retrievable credentialId")?;
             (
                 WebhookVerification::HmacSha256 {
-                    grant_id: grant_id.to_owned(),
+                    credential_id: credential_id.to_owned(),
                     header: "x-hub-signature-256".to_owned(),
                     prefix: Some("sha256=".to_owned()),
                     audience: None,
@@ -727,11 +728,11 @@ fn parse_webhook_spec(args: &serde_json::Map<String, Value>) -> Result<BotTrigge
             )
         }
         Some("hmac-sha256") => {
-            let grant_id =
-                grant_id.ok_or("hmac-sha256 verification needs a retrievable grantId")?;
+            let credential_id =
+                credential_id.ok_or("hmac-sha256 verification needs a retrievable credentialId")?;
             (
                 WebhookVerification::HmacSha256 {
-                    grant_id: grant_id.to_owned(),
+                    credential_id: credential_id.to_owned(),
                     header: "x-signature-256".to_owned(),
                     prefix: None,
                     audience: None,
@@ -772,8 +773,8 @@ fn parse_poll_spec(args: &serde_json::Map<String, Value>) -> Result<BotTriggerSp
             if environment_id.is_some() || argv.is_some() {
                 return Err("set url (http) or environmentId+argv (exec), not both".to_owned());
             }
-            let auth = nullable_string(args, "grantId").map(|grant_id| PollHttpAuth {
-                grant_id: grant_id.to_owned(),
+            let auth = nullable_string(args, "credentialId").map(|credential_id| PollHttpAuth {
+                credential_id: credential_id.to_owned(),
                 header: nullable_string(args, "authHeader").map(str::to_owned),
                 // An empty scheme is meaningful: it sends the token raw.
                 scheme: args
@@ -1309,7 +1310,7 @@ mod tests {
             "name": "prs",
             "kind": "webhook",
             "verification": "github",
-            "grantId": "github-webhook-secret",
+            "credentialId": "github-webhook-secret",
             "routePolicy": "perKey",
             "routeKey": null,
             "filter": "event.kind == \"pull_request.opened\"",
@@ -1326,7 +1327,7 @@ mod tests {
             request.spec,
             BotTriggerSpec::Webhook {
                 verification: WebhookVerification::HmacSha256 {
-                    grant_id: "github-webhook-secret".to_owned(),
+                    credential_id: "github-webhook-secret".to_owned(),
                     header: "x-hub-signature-256".to_owned(),
                     prefix: Some("sha256=".to_owned()),
                     audience: None,
@@ -1368,7 +1369,7 @@ mod tests {
     }
 
     #[test]
-    fn maps_schedules_and_requires_grants_for_signed_schemes() {
+    fn maps_schedules_and_requires_credentials_for_signed_schemes() {
         let request = parse_trigger_put_args(&json!({
             "name": "nightly",
             "kind": "schedule",
@@ -1419,14 +1420,14 @@ mod tests {
             .contains("ISO-8601")
         );
 
-        let error = parse_trigger_put_args(&json!({ "name": "x", "kind": "webhook", "verification": "hmac-sha256", "grantId": null }))
+        let error = parse_trigger_put_args(&json!({ "name": "x", "kind": "webhook", "verification": "hmac-sha256", "credentialId": null }))
             .unwrap_err();
-        assert!(error.contains("grantId"), "{error}");
+        assert!(error.contains("credentialId"), "{error}");
         let error = parse_trigger_put_args(
             &json!({ "name": "x", "kind": "webhook", "verification": "github" }),
         )
         .unwrap_err();
-        assert!(error.contains("grantId"), "{error}");
+        assert!(error.contains("credentialId"), "{error}");
         assert!(parse_trigger_put_args(&json!({ "name": "x", "kind": "poll" })).is_err());
         assert!(parse_trigger_put_args(&json!({ "name": "x", "kind": "cron" })).is_err());
         assert!(parse_trigger_put_args(&json!({ "name": "Bad_Name", "kind": "webhook" })).is_err());
@@ -1439,13 +1440,13 @@ mod tests {
                 preset: None,
             }
         );
-        let hmac = parse_trigger_put_args(&json!({ "name": "hook", "kind": "webhook", "verification": "hmac-sha256", "grantId": "g" }))
+        let hmac = parse_trigger_put_args(&json!({ "name": "hook", "kind": "webhook", "verification": "hmac-sha256", "credentialId": "g" }))
             .unwrap();
         assert_eq!(
             hmac.spec,
             BotTriggerSpec::Webhook {
                 verification: WebhookVerification::HmacSha256 {
-                    grant_id: "g".to_owned(),
+                    credential_id: "g".to_owned(),
                     header: "x-signature-256".to_owned(),
                     prefix: None,
                     audience: None,
@@ -1461,7 +1462,7 @@ mod tests {
             "name": "issues",
             "kind": "poll",
             "url": "https://api.example.com/issues",
-            "grantId": "issues-api-key",
+            "credentialId": "issues-api-key",
             "authHeader": "x-api-key",
             "authScheme": "",
             "intervalMs": 300_000,
@@ -1479,7 +1480,7 @@ mod tests {
                     method: PollHttpMethod::Get,
                     headers: BTreeMap::new(),
                     auth: Some(PollHttpAuth {
-                        grant_id: "issues-api-key".to_owned(),
+                        credential_id: "issues-api-key".to_owned(),
                         header: Some("x-api-key".to_owned()),
                         scheme: Some(String::new()),
                         audience: None,

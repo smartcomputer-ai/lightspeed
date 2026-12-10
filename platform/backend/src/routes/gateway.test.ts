@@ -2,44 +2,41 @@ import { describe, expect, it } from "vitest";
 import {
   credentialIdConflictMessage,
   credentialReplaceParams,
-  environmentSecretGrantParams,
-  gitHubAppProviderId,
-  mcpOAuthFlowCompletionError,
-  mcpServerInputWithOAuthGrant,
+  environmentSecretCredentialParams,
   modelEndpointSchema,
-  modelProviderCredentialId,
-  modelProviderCredentialView,
+  modelProviderRowId,
+  modelProviderView,
   sessionCreateSchema,
 } from "./gateway.js";
 
-describe("model provider credential ids", () => {
+describe("model provider row ids", () => {
   it("namespaces friendly model provider ids exactly once", () => {
-    expect(modelProviderCredentialId("openai")).toBe("model:openai");
-    expect(modelProviderCredentialId("model:anthropic")).toBe("model:anthropic");
+    expect(modelProviderRowId("openai")).toBe("model:openai");
+    expect(modelProviderRowId("model:anthropic")).toBe("model:anthropic");
   });
 
   it("presents namespaced rows as friendly provider ids", () => {
     expect(
-      modelProviderCredentialView({
+      modelProviderView({
         providerId: "model:openai",
         config: { type: "modelApiKey" },
       }),
     ).toMatchObject({
       providerId: "openai",
-      credentialId: "model:openai",
+      providerRowId: "model:openai",
       usableForModels: true,
     });
   });
 
   it("marks legacy unnamespaced rows as unusable", () => {
     expect(
-      modelProviderCredentialView({
+      modelProviderView({
         providerId: "openai",
         config: { type: "modelApiKey" },
       }),
     ).toMatchObject({
       providerId: "openai",
-      credentialId: "openai",
+      providerRowId: "openai",
       usableForModels: false,
     });
   });
@@ -55,7 +52,7 @@ describe("model endpoint headers", () => {
   it("accepts a plain value or a credential reference per header", () => {
     const headers = {
       "x-title": { type: "literal", value: "Lightspeed" },
-      "x-api-key": { type: "credential", grantId: "authgrant_router" },
+      "x-api-key": { type: "credential", credentialId: "cred_router" },
     };
     expect(modelEndpointSchema.parse(endpoint(headers)).headers).toEqual(headers);
     expect(modelEndpointSchema.parse(endpoint(undefined)).headers).toBeUndefined();
@@ -66,7 +63,7 @@ describe("model endpoint headers", () => {
       "Lightspeed",
       { value: "Lightspeed" },
       { type: "credential" },
-      { type: "credential", grantId: " " },
+      { type: "credential", credentialId: " " },
       { type: "secret", value: "sk-plain" },
     ]) {
       expect(modelEndpointSchema.safeParse(endpoint({ "x-title": header })).success).toBe(false);
@@ -94,120 +91,58 @@ describe("environment secrets", () => {
     const privateKey = "-----BEGIN OPENSSH PRIVATE KEY-----\nline-1\nline-2\n-----END OPENSSH PRIVATE KEY-----\n";
 
     expect(
-      environmentSecretGrantParams({
-        grantId: "px-dev-ssh-key",
+      environmentSecretCredentialParams({
+        credentialId: "px-dev-ssh-key",
         displayName: "px-dev SSH key",
-        value: privateKey,
+        secret: privateKey,
       }),
     ).toEqual({
-      grantId: "px-dev-ssh-key",
+      credentialId: "px-dev-ssh-key",
       providerId: "environment-secret",
       exposure: "retrievable",
       displayName: "px-dev SSH key",
-      token: privateKey,
+      secret: privateKey,
     });
   });
 
 });
 
 describe("credential replacement", () => {
-  const grant = (overrides: Record<string, unknown>) => ({
-    grantId: "px-dev-ssh-key", providerId: "static", providerKind: "staticToken", exposure: "brokered",
-    createdBy: { kind: "local" }, hasAccessToken: true, hasRefreshToken: false, status: "active",
+  const credential = (overrides: Record<string, unknown>) => ({
+    credentialId: "px-dev-ssh-key", providerId: "static", providerKind: "staticToken", exposure: "brokered",
+    createdBy: { kind: "local" }, hasSecret: true, hasRefreshToken: false, status: "active",
     leaseCount: 0, createdAtMs: 1, updatedAtMs: 1, ...overrides,
   }) as Parameters<typeof credentialReplaceParams>[0];
 
-  it("forwards the new value exactly and only a given expiry", () => {
-    expect(credentialReplaceParams(grant({}), {
-      value: "-----BEGIN KEY-----\nline\n-----END KEY-----\n",
+  it("forwards the new secret exactly and only a given expiry", () => {
+    expect(credentialReplaceParams(credential({}), {
+      secret: "-----BEGIN KEY-----\nline\n-----END KEY-----\n",
     })).toEqual({
-      grantId: "px-dev-ssh-key",
+      credentialId: "px-dev-ssh-key",
       providerId: "static",
       exposure: "brokered",
-      token: "-----BEGIN KEY-----\nline\n-----END KEY-----\n",
+      secret: "-----BEGIN KEY-----\nline\n-----END KEY-----\n",
     });
-    expect(credentialReplaceParams(grant({ grantId: "authgrant_1", expiresAtMs: 1 }), { value: "t", expiresAtMs: 5 }))
-      .toMatchObject({ grantId: "authgrant_1", token: "t", expiresAtMs: 5 });
+    expect(credentialReplaceParams(credential({ credentialId: "cred_1", expiresAtMs: 1 }), { secret: "t", expiresAtMs: 5 }))
+      .toMatchObject({ credentialId: "cred_1", secret: "t", expiresAtMs: 5 });
   });
 
   it("declares the credential again with the settings it has, dropping the old expiry", () => {
-    const current = grant({
+    const current = credential({
       exposure: "retrievable", displayName: "Deploy key", subjectHint: "ci", scopes: ["repo"],
       audience: "https://git.example.com", metadata: { product: "ssh" }, expiresAtMs: 99,
     });
-    expect(credentialReplaceParams(current, { value: "new" })).toEqual({
-      grantId: "px-dev-ssh-key",
+    expect(credentialReplaceParams(current, { secret: "new" })).toEqual({
+      credentialId: "px-dev-ssh-key",
       providerId: "static",
       exposure: "retrievable",
-      token: "new",
+      secret: "new",
       displayName: "Deploy key",
       subjectHint: "ci",
       scopes: ["repo"],
       audience: "https://git.example.com",
       metadata: { product: "ssh" },
     });
-  });
-});
-
-describe("github app provider ids", () => {
-  it("derives a stable provider id from the numeric App ID", () => {
-    expect(gitHubAppProviderId("123456")).toBe("github-app:123456");
-    expect(gitHubAppProviderId(" 123456 ")).toBe("github-app:123456");
-  });
-});
-
-describe("MCP OAuth completion", () => {
-  const flow = {
-    flowId: "authflow_1",
-    clientId: "mcp:github",
-    providerId: "github",
-    status: "pending" as const,
-    expiresAtMs: 2_000,
-    createdAtMs: 1_000,
-    updatedAtMs: 1_000,
-  };
-
-  it("requires a completed flow with a minted grant", () => {
-    expect(mcpOAuthFlowCompletionError({ flow })).toContain("still pending");
-    expect(mcpOAuthFlowCompletionError({
-      flow: { ...flow, status: "failed", error: "access denied" },
-    })).toContain("access denied");
-    expect(mcpOAuthFlowCompletionError({
-      flow: { ...flow, status: "completed", grantId: "authgrant_1" },
-    })).toBeNull();
-  });
-
-  it("binds the grant without losing the latest server document", () => {
-    const input = mcpServerInputWithOAuthGrant({
-      serverId: "github",
-      displayName: "GitHub",
-      serverUrl: "https://api.githubcopilot.com/mcp",
-      defaultServerLabel: "github",
-      description: "Current description",
-      allowedTools: ["search"],
-      execution: "provider",
-      exposure: "inject",
-      approval: "never",
-      deferLoading: true,
-      allowPrivateNetwork: false,
-      authPolicy: {
-        type: "requiredOAuth",
-        resource: "https://api.githubcopilot.com/mcp",
-        scopes_default: ["repo"],
-      },
-      status: "needsAuthConfig",
-      revision: 3,
-      createdAtMs: 1_000,
-      updatedAtMs: 2_000,
-    }, "authgrant_1");
-
-    expect(input).toMatchObject({
-      description: "Current description",
-      allowedTools: ["search"],
-      credential: { type: "authGrant", grantId: "authgrant_1" },
-      status: "active",
-    });
-    expect(input).not.toHaveProperty("revision");
   });
 });
 

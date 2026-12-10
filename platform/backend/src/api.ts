@@ -15,11 +15,14 @@ import { schema } from "@lightspeed-ai/platform-db";
 import type { AppContext, ApiVariables } from "./context.js";
 import { botRoutes } from "./routes/bots.js";
 import { environmentDeploymentRoutes } from "./routes/environment-deployment.js";
+import { modelCatalogAdminRoutes } from "./routes/model-catalog.js";
+import { universeVaultRoutes, vaultAdminRoutes } from "./routes/vaults.js";
 import { gatewayRoutes } from "./routes/gateway.js";
 import { universeRoutes } from "./routes/universes.js";
 import { registerWebApp } from "./static.js";
 import { sessionAllows } from "./context.js";
 import { publicAuthConfig } from "./auth.js";
+import { MCP_OAUTH_CLIENT_METADATA_PATH, mcpOAuthCallbackRoutes, mcpOAuthClientMetadata, mcpOAuthRoutes } from "./mcp-oauth.js";
 
 
 export function buildApp(ctx: AppContext) {
@@ -33,6 +36,8 @@ export function buildApp(ctx: AppContext) {
   app.get("/health", (c) => c.json({ ok: true }));
   app.get("/device", c => c.redirect(`/app/device${new URL(c.req.url).search}`));
   app.get("/api/login-config", (c) => c.json(publicAuthConfig(ctx.env)));
+  // Authorization servers fetch the Platform's OAuth client metadata themselves.
+  app.get(MCP_OAUTH_CLIENT_METADATA_PATH, (c) => c.json(mcpOAuthClientMetadata(ctx.env)));
 
   // Organization membership, service users and credential association go through
   // reviewed Platform services; raw plugin management endpoints are not served.
@@ -46,7 +51,9 @@ export function buildApp(ctx: AppContext) {
 
   const authenticated: MiddlewareHandler<{ Variables: ApiVariables }> = async (c, next) => {
     const admission = await authenticateRequest(ctx, c.req.raw);
-    const browserOnly = c.req.path.startsWith("/api/ui/");
+    // The OAuth callback is a browser navigation too: it needs the session of
+    // the user who started the sign-in.
+    const browserOnly = c.req.path.startsWith("/api/ui/") || c.req.path.startsWith("/api/oauth/");
     if (!admission || (browserOnly && (!admission.session || admission.auth.credential.kind !== "session"))) {
       return c.req.path.startsWith("/api/v1/") ? problem(c, 401, "unauthenticated", "authentication required") : c.json({ error: "unauthorized" }, 401);
     }
@@ -67,6 +74,11 @@ export function buildApp(ctx: AppContext) {
   shared.route("/platform", platformRoutes(ctx));
   shared.route("/", runtimeHttpRoutes(ctx));
   app.route("/api/v1", shared);
+
+  const oauth = new Hono<{ Variables: ApiVariables }>();
+  oauth.use("*", authenticated);
+  oauth.route("/", mcpOAuthCallbackRoutes(ctx));
+  app.route("/api/oauth", oauth);
 
   const api = new Hono<{ Variables: ApiVariables }>();
   api.use("*", authenticated);
@@ -99,9 +111,13 @@ export function buildApp(ctx: AppContext) {
   api.route("/", organizationUiRoutes(ctx));
   api.route("/universes", universeRoutes(ctx));
   api.route("/universes", gatewayRoutes(ctx));
+  api.route("/", mcpOAuthRoutes(ctx));
   api.route("/universes", botRoutes(ctx));
+  api.route("/universes", universeVaultRoutes(ctx));
   api.route("/admin", sessionAdminRoutes(ctx));
   api.route("/admin", environmentDeploymentRoutes(ctx));
+  api.route("/admin", vaultAdminRoutes(ctx));
+  api.route("/admin", modelCatalogAdminRoutes(ctx));
 
   app.route("/api/ui", api);
 

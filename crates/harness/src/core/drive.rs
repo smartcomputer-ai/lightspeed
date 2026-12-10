@@ -2686,7 +2686,7 @@ mod tests {
             submission_id,
             source: RunRequestSource::Input { input },
             run_config,
-            input_limit_tokens: None,
+            model_facts: Default::default(),
         })
     }
 
@@ -5278,35 +5278,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn omitted_compaction_defaults_to_standalone_for_every_chat_api() {
-        for api_kind in [
-            ProviderApiKind::OpenAiResponses,
-            ProviderApiKind::AnthropicMessages,
-            ProviderApiKind::OpenAiCompletions,
-        ] {
-            let mut drive =
-                CoreAgentDrive::from_replayed(SessionId::new("defaults"), CoreAgentState::new());
-            let mut config = config();
-            config.model.api_kind = api_kind;
-            open_session_with_config(&mut drive, config);
-            assert!(matches!(
-                drive
-                    .state()
-                    .lifecycle
-                    .config
-                    .as_ref()
-                    .unwrap()
-                    .context
-                    .compaction,
-                Some(CompactionPolicy::ProviderStandalone {
-                    compact_threshold_tokens: None,
-                    ..
-                })
-            ));
-        }
-    }
-
     fn overflow_result(request: &LlmGenerationRequest) -> LlmGenerationResult {
         LlmGenerationResult {
             run_id: request.run_id,
@@ -5378,7 +5349,10 @@ mod tests {
                 input: user_input(BlobRef::from_bytes(b"input")),
             },
             run_config: run_config(),
-            input_limit_tokens,
+            model_facts: crate::RunModelFacts {
+                input_limit_tokens,
+                ..Default::default()
+            },
         })
     }
 
@@ -5403,7 +5377,7 @@ mod tests {
         let accepted = logged.admit(run_with_capacity(None, Some(1_000)));
         assert!(matches!(
             &accepted[0].event,
-            CoreAgentEvent::Run(RunEvent::Accepted(run)) if run.input_limit_tokens == Some(1_000)
+            CoreAgentEvent::Run(RunEvent::Accepted(run)) if run.model_facts.input_limit_tokens == Some(1_000)
         ));
         logged.until_generate();
         assert_eq!(
@@ -5425,6 +5399,482 @@ mod tests {
             "what idle manual compaction reads afterwards"
         );
         logged.assert_replays(|_| {});
+    }
+
+    fn run_with_facts(
+        input: Vec<ContextEntryInput>,
+        model_facts: crate::RunModelFacts,
+    ) -> CoreAgentCommand {
+        CoreAgentCommand::RequestRun(RunRequestCommand {
+            requested_by: None,
+            notify_on_terminal: Vec::new(),
+            submission_id: None,
+            source: RunRequestSource::Input { input },
+            run_config: run_config(),
+            model_facts,
+        })
+    }
+
+    fn input_types(types: &[crate::ModelInputType]) -> Option<BTreeSet<crate::ModelInputType>> {
+        Some(types.iter().copied().collect())
+    }
+
+    fn media_input(media_type: &str) -> ContextEntryInput {
+        ContextEntryInput {
+            content: crate::ContentRef {
+                content_ref: BlobRef::from_bytes(media_type.as_bytes()),
+                media_type: Some(media_type.to_owned()),
+                provider_kind: None,
+            },
+            ..message_input(ContextMessageRole::User, BlobRef::from_bytes(b"media"))
+        }
+    }
+
+    fn standalone(
+        compact_threshold_tokens: Option<u32>,
+        target_tokens: Option<u32>,
+    ) -> CompactionPolicy {
+        CompactionPolicy::ProviderStandalone {
+            compact_threshold_tokens,
+            target_tokens,
+        }
+    }
+
+    fn compaction_source(drive: &CoreAgentDrive) -> crate::CompactionModeSource {
+        crate::effective_compaction_policy(drive.state())
+            .expect("an open session has a policy")
+            .source
+    }
+
+    /// An omitted policy is not written into the session: what applies is resolved for
+    /// each run, and with nothing else it is standalone compaction.
+    #[test]
+    fn omitted_compaction_stays_unset_and_applies_standalone() {
+        for api_kind in [
+            ProviderApiKind::OpenAiResponses,
+            ProviderApiKind::AnthropicMessages,
+            ProviderApiKind::OpenAiCompletions,
+        ] {
+            let mut config = config();
+            config.model.api_kind = api_kind;
+            let mut logged = LoggedDrive::open(config, &["search"]);
+            let state = logged.drive.state();
+            assert_eq!(
+                state.lifecycle.config.as_ref().unwrap().context.compaction,
+                None
+            );
+            assert_eq!(
+                crate::effective_compaction_policy(state),
+                Some(crate::EffectiveCompaction {
+                    policy: standalone(None, None),
+                    source: crate::CompactionModeSource::Engine,
+                })
+            );
+            logged.admit(run_with_capacity(None, Some(1_000)));
+            let request = logged.until_generate();
+            assert_eq!(request.request.compaction, Some(standalone(None, None)));
+            logged.resume(tool_call_turn(
+                &request,
+                LlmFinish::ToolCalls,
+                vec![observed_call("call-1", "search")],
+            ));
+            let batch = logged.until_tools();
+            let action = logged
+                .drive
+                .resume_tool_batch(completed_tool_result(&batch), 80)
+                .expect("batch");
+            logged.commit(action);
+            counted_tool_turn(&mut logged, 900);
+            until_compaction(&mut logged);
+            logged.assert_replays(|_| {});
+        }
+    }
+
+    /// A session opened when an omitted policy was written in as standalone keeps it:
+    /// a document that still omits it changes nothing, so replaying that replacement
+    /// stays a no-op.
+    #[test]
+    fn a_session_with_written_standalone_compaction_keeps_it_when_a_document_omits_it() {
+        let mut logged = LoggedDrive::open(standalone_compaction_config(None, None), &[]);
+        let revision = logged.drive.state().lifecycle.config_revision;
+        let unchanged = logged
+            .drive
+            .admit_command(
+                CoreAgentCommand::ReplaceSessionConfig {
+                    expected_revision: None,
+                    config: config(),
+                },
+                50,
+            )
+            .expect("admit");
+        assert!(
+            !matches!(unchanged, CoreAgentAction::AppendEvents { .. }),
+            "the same document as written"
+        );
+        assert_eq!(logged.drive.state().lifecycle.config_revision, revision);
+
+        let mut changed = config();
+        changed.limits.max_turns = Some(5);
+        logged.admit(CoreAgentCommand::ReplaceSessionConfig {
+            expected_revision: None,
+            config: changed,
+        });
+        let state = logged.drive.state();
+        assert_eq!(state.lifecycle.config_revision, revision + 1);
+        assert_eq!(
+            state.lifecycle.config.as_ref().unwrap().context.compaction,
+            Some(standalone(None, None))
+        );
+        assert_eq!(
+            compaction_source(&logged.drive),
+            crate::CompactionModeSource::Session
+        );
+        logged.assert_replays(|_| {});
+    }
+
+    #[test]
+    fn a_model_default_compaction_applies_when_the_session_sets_none() {
+        let mut logged = LoggedDrive::open(config(), &["search"]);
+        let policy = standalone(Some(500), Some(200));
+        logged.admit(run_with_facts(
+            user_input(BlobRef::from_bytes(b"input")),
+            crate::RunModelFacts {
+                model_defaults: crate::ModelSettingDefaults {
+                    compaction: Some(policy.clone()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ));
+        let request = logged.until_generate();
+        assert_eq!(request.request.compaction, Some(policy.clone()));
+        assert_eq!(
+            compaction_source(&logged.drive),
+            crate::CompactionModeSource::Model
+        );
+        logged.resume(tool_call_turn(
+            &request,
+            LlmFinish::ToolCalls,
+            vec![observed_call("call-1", "search")],
+        ));
+        let batch = logged.until_tools();
+        let action = logged
+            .drive
+            .resume_tool_batch(completed_tool_result(&batch), 80)
+            .expect("batch");
+        logged.commit(action);
+        counted_tool_turn(&mut logged, 600);
+        let compaction = until_compaction(&mut logged);
+        assert_eq!(compaction.request.target_tokens, Some(200));
+        logged.assert_replays(|_| {});
+    }
+
+    #[test]
+    fn a_session_compaction_wins_over_the_model_default() {
+        let mut config = config();
+        config.context.compaction = Some(CompactionPolicy::Disabled);
+        let mut logged = LoggedDrive::open(config, &["search"]);
+        logged.admit(run_with_facts(
+            user_input(BlobRef::from_bytes(b"input")),
+            crate::RunModelFacts {
+                model_defaults: crate::ModelSettingDefaults {
+                    compaction: Some(standalone(Some(500), None)),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ));
+        let request = logged.until_generate();
+        assert_eq!(request.request.compaction, Some(CompactionPolicy::Disabled));
+        assert_eq!(
+            compaction_source(&logged.drive),
+            crate::CompactionModeSource::Session
+        );
+        counted_tool_turn_from(&mut logged, request, 600);
+        let next = logged.until_generate();
+        assert_eq!(next.request.compaction, Some(CompactionPolicy::Disabled));
+        logged.assert_replays(|_| {});
+    }
+
+    /// `counted_tool_turn` for a generation already planned.
+    fn counted_tool_turn_from(
+        logged: &mut LoggedDrive,
+        request: LlmGenerationRequest,
+        tokens: u32,
+    ) {
+        let call = observed_call(&format!("call-{}", request.turn_id), "search");
+        let mut result = tool_call_turn(&request, LlmFinish::ToolCalls, vec![call]);
+        result.facts.context_token_estimate = Some(TokenEstimate {
+            tokens,
+            quality: crate::TokenEstimateQuality::ProviderCounted,
+        });
+        logged.resume(result);
+        let batch = logged.until_tools();
+        let action = logged
+            .drive
+            .resume_tool_batch(completed_tool_result(&batch), 80)
+            .expect("batch");
+        logged.commit(action);
+    }
+
+    #[test]
+    fn idle_manual_compaction_uses_the_last_generations_facts() {
+        let mut logged = LoggedDrive::open(config(), &[]);
+        let facts = crate::RunModelFacts {
+            input_limit_tokens: None,
+            input_types: input_types(&[crate::ModelInputType::Text]),
+            model_defaults: crate::ModelSettingDefaults {
+                compaction: Some(standalone(None, Some(250))),
+                ..Default::default()
+            },
+        };
+        for text in [&b"first"[..], b"second"] {
+            logged.admit(run_with_facts(
+                user_input(BlobRef::from_bytes(text)),
+                facts.clone(),
+            ));
+            let request = logged.until_generate();
+            logged.resume(final_turn(&request));
+            assert!(matches!(logged.pump(), CoreAgentAction::Idle));
+        }
+        let generation = logged
+            .drive
+            .state()
+            .context
+            .last_generation
+            .clone()
+            .expect("a generation ran");
+        assert_eq!(generation.input_types, facts.input_types);
+        assert_eq!(generation.model_defaults, facts.model_defaults);
+        assert_eq!(
+            compaction_source(&logged.drive),
+            crate::CompactionModeSource::Model
+        );
+
+        logged.admit(CoreAgentCommand::CompactContext);
+        let compaction = until_compaction(&mut logged);
+        assert_eq!(compaction.request.target_tokens, Some(250));
+        assert_eq!(compaction.request.input_types, facts.input_types);
+        logged.assert_replays(|_| {});
+    }
+
+    #[test]
+    fn a_request_carries_the_runs_input_types_and_model_defaults() {
+        let mut logged = LoggedDrive::open(config(), &[]);
+        logged.admit(run_with_facts(
+            user_input(BlobRef::from_bytes(b"input")),
+            crate::RunModelFacts {
+                input_limit_tokens: Some(64_000),
+                input_types: input_types(&[
+                    crate::ModelInputType::Text,
+                    crate::ModelInputType::Image,
+                ]),
+                model_defaults: crate::ModelSettingDefaults {
+                    reasoning_effort: Some("low".to_owned()),
+                    max_output_tokens: Some(4_096),
+                    compaction: None,
+                },
+            },
+        ));
+        let request = logged.until_generate();
+        assert_eq!(
+            request.request.input_types,
+            input_types(&[crate::ModelInputType::Text, crate::ModelInputType::Image])
+        );
+        assert_eq!(request.request.reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(request.request.output_limit, Some(4_096));
+
+        // A reduction of the log plans the same request: the facts come from the log.
+        let mut replayed =
+            CoreAgentDrive::from_replayed(logged.drive.session_id().clone(), CoreAgentState::new());
+        replayed
+            .resume_appended(
+                logged
+                    .log
+                    .iter()
+                    .map(|entry| CoreAgentCodec.encode_entry(entry).unwrap())
+                    .collect(),
+            )
+            .expect("the log replays");
+        let CoreAgentAction::GenerateLlm { request: again } =
+            replayed.next_action_unbounded(60).expect("next action")
+        else {
+            panic!("expected the planned generation again");
+        };
+        assert_eq!(
+            again.request.request_fingerprint,
+            request.request.request_fingerprint
+        );
+        assert_eq!(again.request, request.request);
+    }
+
+    #[test]
+    fn a_run_refuses_attachments_its_model_cannot_read() {
+        let mut logged = LoggedDrive::open(completions_config(), &[]);
+        let images_only = crate::RunModelFacts {
+            input_types: input_types(&[crate::ModelInputType::Text, crate::ModelInputType::Image]),
+            ..Default::default()
+        };
+        let mut input = user_input(BlobRef::from_bytes(b"read this"));
+        input.push(media_input("application/pdf"));
+        let rejection = rejection_of(
+            logged
+                .drive
+                .admit_command(run_with_facts(input, images_only.clone()), 20)
+                .expect_err("the model reads no PDFs"),
+        );
+        assert_eq!(rejection.kind, CommandRejectionKind::InputTypeUnsupported);
+        assert_eq!(
+            rejection.message,
+            "gpt-test does not accept PDFs, so the attached application/pdf cannot be sent"
+        );
+        assert!(logged.drive.state().runs.queued.is_empty());
+
+        let mut input = user_input(BlobRef::from_bytes(b"look"));
+        input.push(media_input("image/png"));
+        logged.admit(run_with_facts(input, images_only));
+        assert_eq!(logged.drive.state().runs.queued.len(), 1);
+        logged.assert_replays(|_| {});
+    }
+
+    #[test]
+    fn steering_refuses_attachments_the_runs_model_cannot_read() {
+        let mut logged = LoggedDrive::open(completions_config(), &[]);
+        logged.admit(run_with_facts(
+            user_input(BlobRef::from_bytes(b"input")),
+            crate::RunModelFacts {
+                input_types: input_types(&[crate::ModelInputType::Text]),
+                ..Default::default()
+            },
+        ));
+        let request = logged.until_generate();
+        let rejection = rejection_of(
+            logged
+                .drive
+                .admit_command(
+                    CoreAgentCommand::RequestRunSteering {
+                        run_id: request.run_id,
+                        submission_id: crate::SubmissionId::new("steer-image"),
+                        input: vec![media_input("image/png")],
+                        requested_by: None,
+                    },
+                    20,
+                )
+                .expect_err("the model reads text only"),
+        );
+        assert_eq!(rejection.kind, CommandRejectionKind::InputTypeUnsupported);
+        assert_eq!(
+            rejection.message,
+            "gpt-test accepts text only, so the attached image/png cannot be sent"
+        );
+        logged.steer(request.run_id, b"plain text");
+        logged.assert_replays(|_| {});
+    }
+
+    #[test]
+    fn unknown_input_types_refuse_no_attachment() {
+        let mut logged = LoggedDrive::open(completions_config(), &[]);
+        let mut input = user_input(BlobRef::from_bytes(b"read this"));
+        input.push(media_input("application/pdf"));
+        input.push(media_input("image/png"));
+        logged.admit(run_with_facts(input, crate::RunModelFacts::default()));
+        assert_eq!(logged.drive.state().runs.queued.len(), 1);
+    }
+
+    #[test]
+    fn invalid_model_facts_refuse_the_run() {
+        let mut logged = LoggedDrive::open(completions_config(), &[]);
+        for facts in [
+            crate::RunModelFacts {
+                input_limit_tokens: Some(0),
+                ..Default::default()
+            },
+            crate::RunModelFacts {
+                input_types: input_types(&[]),
+                ..Default::default()
+            },
+            crate::RunModelFacts {
+                model_defaults: crate::ModelSettingDefaults {
+                    compaction: Some(CompactionPolicy::ProviderTriggered {
+                        compact_threshold_tokens: None,
+                    }),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ] {
+            let rejection = rejection_of(
+                logged
+                    .drive
+                    .admit_command(
+                        run_with_facts(user_input(BlobRef::from_bytes(b"input")), facts),
+                        20,
+                    )
+                    .expect_err("facts planning cannot use"),
+            );
+            assert_eq!(rejection.kind, CommandRejectionKind::Invalid);
+        }
+    }
+
+    /// A run an answer starts is admitted in the harness, without run preparation. It
+    /// takes the facts the last generation recorded for the same model, and its limit
+    /// only when the session declares none.
+    #[test]
+    fn an_interaction_started_run_takes_the_last_generations_facts() {
+        let facts = crate::RunModelFacts {
+            input_limit_tokens: Some(90_000),
+            input_types: input_types(&[crate::ModelInputType::Text, crate::ModelInputType::Image]),
+            model_defaults: crate::ModelSettingDefaults {
+                reasoning_effort: Some("low".to_owned()),
+                ..Default::default()
+            },
+        };
+        let mut declared = config();
+        declared.context.input_limit_tokens = Some(50_000);
+        let without_limit = crate::RunModelFacts {
+            input_limit_tokens: None,
+            ..facts.clone()
+        };
+        for (config, recorded, inherited) in [
+            (config(), facts.clone(), facts.clone()),
+            (declared, without_limit.clone(), without_limit),
+        ] {
+            let mut logged = LoggedDrive::open(config, &["fn_a"]);
+            logged.admit(run_with_facts(
+                user_input(BlobRef::from_bytes(b"input")),
+                recorded,
+            ));
+            let request = logged.until_generate();
+            logged.resume(tool_call_turn(
+                &request,
+                LlmFinish::ToolCalls,
+                vec![observed_call("call_q", "fn_a")],
+            ));
+            let batch = logged.until_tools();
+            logged_call_result(
+                &mut logged,
+                batch.batch_id,
+                per_call_result(
+                    &batch.calls[0].call_id,
+                    ToolCallStatus::Succeeded,
+                    vec![question_effect()],
+                ),
+            );
+            let request = logged.until_generate();
+            logged.resume(final_turn(&request));
+            assert!(matches!(logged.pump(), CoreAgentAction::Idle));
+
+            let entries = logged.admit(answer(crate::InteractionAction::Accept, "answer-1"));
+            let accepted = entries
+                .iter()
+                .find_map(|entry| match &entry.event {
+                    CoreAgentEvent::Run(RunEvent::Accepted(run)) => Some(run),
+                    _ => None,
+                })
+                .expect("the answer starts a run");
+            assert_eq!(accepted.model_facts, inherited);
+            logged.assert_replays(|_| {});
+        }
     }
 
     /// Discovery failed: the run has no limit, and the provider's overflow does the work.
@@ -5501,6 +5951,7 @@ mod tests {
                     .active
                     .as_ref()
                     .unwrap()
+                    .model_facts
                     .input_limit_tokens,
                 first
             );
@@ -5543,7 +5994,10 @@ mod tests {
                         input: user_input(BlobRef::from_bytes(b"input")),
                     },
                     run_config: overrides,
-                    input_limit_tokens: Some(64_000),
+                    model_facts: crate::RunModelFacts {
+                        input_limit_tokens: Some(64_000),
+                        ..Default::default()
+                    },
                 }),
                 20,
             )
@@ -11009,7 +11463,10 @@ mod tests {
                     input: user_input(BlobRef::from_bytes(b"input")),
                 },
                 run_config,
-                input_limit_tokens: Some(0),
+                model_facts: crate::RunModelFacts {
+                    input_limit_tokens: Some(0),
+                    ..Default::default()
+                },
                 config_revision: 0,
                 notify_on_terminal: Vec::new(),
                 requested_by: None,
@@ -15613,7 +16070,7 @@ mod tests {
                 input: vec![image, text],
             },
             run_config: RunConfig::default(),
-            input_limit_tokens: None,
+            model_facts: Default::default(),
         }));
         let request = logged.until_generate();
         logged.resume(final_turn(&request));

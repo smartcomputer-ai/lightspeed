@@ -5,6 +5,7 @@ import { Hono } from "hono";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { ApiVariables, AppContext } from "../context.js";
 import { environmentDeploymentRoutes } from "./environment-deployment.js";
+import { modelCatalogAdminRoutes } from "./model-catalog.js";
 import { gatewayRoutes } from "./gateway.js";
 import { universeForRequest } from "./universes.js";
 
@@ -99,6 +100,7 @@ function app(platformRole?: string) {
   });
   app.route("/universes", gatewayRoutes(ctx));
   app.route("/admin", environmentDeploymentRoutes(ctx));
+  app.route("/admin", modelCatalogAdminRoutes(ctx));
   return app;
 }
 
@@ -364,5 +366,6 @@ it("rejects a provider put with both a credential and clearCredential", async ()
 it("keeps the deployment routes for platform admins", async () => {
   const response = await request("PUT", "/admin/universes/u1/environment-provider-bindings/alpha", {});
   expect(response.status).toBe(403);
+  expect((await request("GET", "/admin/model-catalog")).status).toBe(403);
   expect(calls).toEqual([]);
 });

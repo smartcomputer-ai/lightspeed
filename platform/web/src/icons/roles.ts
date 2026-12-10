@@ -21,6 +21,10 @@ export interface IconSet {
   McpServerIcon: IconComponent;
   ProfileIcon: IconComponent;
   CredentialIcon: IconComponent;
+  /** A shared credential vault. */
+  VaultIcon: IconComponent;
+  /** A universe template: resources declared once and applied to many universes. */
+  TemplateIcon: IconComponent;
   ApiKeyIcon: IconComponent;
   MemberIcon: IconComponent;
   UserAdminIcon: IconComponent;
@@ -100,6 +104,9 @@ export interface IconSet {
   /** Save changes (the save button). */
   SaveIcon: IconComponent;
   DeleteIcon: IconComponent;
+  /** Move an entry of an ordered list one place up or down. */
+  MoveUpIcon: IconComponent;
+  MoveDownIcon: IconComponent;
   ArchiveIcon: IconComponent;
   /** Closing a session, and the mark of a closed one. */
   SessionCloseIcon: IconComponent;
@@ -165,6 +172,8 @@ export interface IconSet {
   // States and feedback.
   LoadingIcon: IconComponent;
   SelectedIcon: IconComponent;
+  /** What new items start from unless chosen otherwise, such as a default profile. */
+  DefaultIcon: IconComponent;
   CopiedIcon: IconComponent;
   StepDoneIcon: IconComponent;
   SuccessIcon: IconComponent;

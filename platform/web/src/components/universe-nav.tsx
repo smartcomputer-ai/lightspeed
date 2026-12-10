@@ -1,5 +1,5 @@
 import type { ComponentType } from "react";
-import { BotIcon, CredentialIcon, EnvironmentIcon, McpServerIcon, MemberIcon, ModelIcon, ProfileIcon, SessionIcon, SettingsIcon, WorkspaceIcon } from "@/icons";
+import { BotIcon, CredentialIcon, EnvironmentIcon, McpServerIcon, MemberIcon, ModelIcon, ProfileIcon, SessionIcon, SettingsIcon, TemplateIcon, WorkspaceIcon } from "@/icons";
 import { Navigate } from "react-router-dom";
 import type { FeatureKey, FeatureStates } from "@lightspeed-ai/platform-shared";
 import type { UniverseAction } from "@lightspeed-ai/platform-shared";
@@ -39,6 +39,7 @@ export interface UniverseNavGroup {
 /// The universe's own configuration, in the order `/settings` resolves.
 const SETTINGS_NAV: UniverseNavItem[] = [
   { path: "settings/general", label: "General", icon: SettingsIcon, action: "administer" },
+  { path: "settings/templates", label: "Templates", icon: TemplateIcon, action: "administer" },
   { path: "settings/members", label: "Members", icon: MemberIcon, action: "administer" },
 ];
 

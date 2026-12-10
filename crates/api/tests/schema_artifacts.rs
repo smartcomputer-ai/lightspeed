@@ -129,6 +129,7 @@ fn serialized_fixtures_validate_against_exported_schemas() {
         pending_interactions: Vec::new(),
         failure: None,
         earlier_events_omitted: false,
+        model_facts: None,
     };
     let summary = RunSummaryView {
         id: "run_1".to_owned(),

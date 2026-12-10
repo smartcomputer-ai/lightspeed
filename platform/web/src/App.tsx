@@ -20,10 +20,16 @@ import { UnclaimedUniversesPage } from "@/pages/UnclaimedUniversesPage";
 import { AdminAuditPage } from "@/pages/AdminAuditPage";
 import { AdminUsersPage } from "@/pages/AdminUsersPage";
 import { AdminEnvironmentProvidersPage } from "@/pages/AdminEnvironmentProvidersPage";
+import { AdminModelCatalogPage } from "@/pages/AdminModelCatalogPage";
+import { AdminVaultsPage } from "@/pages/AdminVaultsPage";
+import { AdminVaultPage } from "@/pages/AdminVaultPage";
+import { AdminTemplatesPage } from "@/pages/AdminTemplatesPage";
+import { AdminTemplatePage } from "@/pages/AdminTemplatePage";
 import { BotsPage } from "@/pages/BotsPage";
 import { CredentialsPage } from "@/pages/CredentialsPage";
 import { EnvironmentsPage } from "@/pages/EnvironmentsPage";
 import { UniverseGeneralSettingsPage } from "@/pages/UniverseGeneralSettingsPage";
+import { UniverseTemplatesPage } from "@/pages/UniverseTemplatesPage";
 import { HomeRedirect } from "@/pages/HomeRedirect";
 import { LoginPage } from "@/pages/LoginPage";
 import { DevicePage } from "@/pages/DevicePage";
@@ -160,6 +166,7 @@ export function App() {
         <Route path="u/:handle/settings" element={<SettingsIndexRedirect />} />
         <Route path="u/:handle/settings/general" element={<UniverseGeneralSettingsPage />} />
         <Route path="u/:handle/settings/members" element={<UniverseMembersPage />} />
+        <Route path="u/:handle/settings/templates" element={<UniverseTemplatesPage />} />
         <Route element={<AdminGate />}>
           <Route path="admin" element={<AdminIndexRedirect />} />
           <Route element={<AdminGate universes />}>
@@ -193,7 +200,16 @@ export function App() {
           </Route>
           <Route element={<AdminGate deploymentAction="configureDeployment" />}>
             <Route path="admin/platform/environment-providers" element={<AdminEnvironmentProvidersPage />} />
+            <Route path="admin/platform/model-catalog" element={<AdminModelCatalogPage />} />
             <Route path="admin/platform/settings" element={<PlatformSettingsPage />} />
+          </Route>
+          <Route element={<AdminGate deploymentAction="manageVaults" />}>
+            <Route path="admin/platform/vaults" element={<AdminVaultsPage />} />
+            <Route path="admin/platform/vaults/:vault" element={<AdminVaultPage />} />
+          </Route>
+          <Route element={<AdminGate deploymentAction="manageTemplates" />}>
+            <Route path="admin/platform/templates" element={<AdminTemplatesPage />} />
+            <Route path="admin/platform/templates/:template" element={<AdminTemplatePage />} />
           </Route>
         </Route>
         <Route path="settings" element={<SettingsPage user={user} />} />

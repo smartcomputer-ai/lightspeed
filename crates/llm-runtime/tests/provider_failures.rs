@@ -118,6 +118,7 @@ fn generation_request(
             processing_tier: None,
             compaction: None,
             params: None,
+            input_types: None,
         },
     }
 }
@@ -214,6 +215,7 @@ async fn anthropic_overflow_rejection_makes_rolling_compaction_split_its_chunk()
                 tools: Vec::new(),
                 input_limit_tokens: None,
                 covered_entry_ids: (1..=2).map(ContextEntryId::new).collect(),
+                input_types: None,
             },
         })
         .await

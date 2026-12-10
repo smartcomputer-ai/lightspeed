@@ -19,9 +19,12 @@ pub(super) fn request_headers_from_api(
             api::RequestHeader::Literal { value } => {
                 credentials::RequestHeaderValue::Literal { value }
             }
-            api::RequestHeader::Credential { grant_id } => {
+            // The vault is resolved by the owner before the row is written;
+            // see [`request_header_vaults`].
+            api::RequestHeader::Credential { credential_id, .. } => {
                 credentials::RequestHeaderValue::Credential {
-                    grant_id: parse_credential_grant_id(grant_id)?,
+                    credential_id: parse_credential_id(credential_id)?,
+                    vault_id: None,
                 }
             }
         };
@@ -34,8 +37,24 @@ pub(super) fn request_headers_from_api(
     Ok(headers)
 }
 
-/// Reads return header names, written values and credential ids, never a
-/// token.
+/// The vault each credential header names, as the writer wrote it (shared
+/// vault id or handle, or the universe's id), by normalized header name.
+pub(super) fn request_header_vaults(
+    headers: &BTreeMap<String, api::RequestHeader>,
+) -> BTreeMap<String, String> {
+    headers
+        .iter()
+        .filter_map(|(name, value)| match value {
+            api::RequestHeader::Credential {
+                vault: Some(vault), ..
+            } => Some((name.to_ascii_lowercase(), vault.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Reads return header names, written values, credential ids and the vaults
+/// they are stored in, never a token.
 pub(super) fn request_headers_view(
     headers: credentials::RequestHeaders,
 ) -> BTreeMap<String, api::RequestHeader> {
@@ -46,27 +65,29 @@ pub(super) fn request_headers_view(
                 credentials::RequestHeaderValue::Literal { value } => {
                     api::RequestHeader::Literal { value }
                 }
-                credentials::RequestHeaderValue::Credential { grant_id } => {
-                    api::RequestHeader::Credential {
-                        grant_id: grant_id.as_str().to_owned(),
-                    }
-                }
+                credentials::RequestHeaderValue::Credential {
+                    credential_id,
+                    vault_id,
+                } => api::RequestHeader::Credential {
+                    credential_id: credential_id.as_str().to_owned(),
+                    vault: vault_id.map(|vault_id| vault_id.to_string()),
+                },
             };
             (name, value)
         })
         .collect()
 }
 
-/// Whether `grant` may be named by `header`, whose owner sends it to
+/// Whether `credential` may be named by `header`, whose owner sends it to
 /// `target_url`.
 pub(super) fn validate_header_credential(
     policy: &credentials::RequestHeaderPolicy,
     header: &str,
     target_url: &str,
-    grant: &credentials::CredentialGrantRecord,
+    credential: &credentials::CredentialRecord,
 ) -> Result<(), AgentApiError> {
     policy
-        .check_credential(header, target_url, grant)
+        .check_credential(header, target_url, credential)
         .map_err(|error| AgentApiError::rejected(error.to_string()))
 }
 

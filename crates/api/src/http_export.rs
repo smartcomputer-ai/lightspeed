@@ -536,10 +536,13 @@ mod tests {
             "/environments/external",
             "/environments/{environmentId}"
         ));
-        assert!(paths_overlap("/grants/import", "/grants/{grantId}"));
+        assert!(paths_overlap(
+            "/credentials/import",
+            "/credentials/{credentialId}"
+        ));
         assert!(!paths_overlap(
-            "/grants/actions/import",
-            "/grants/{grantId}"
+            "/credentials/actions/import",
+            "/credentials/{credentialId}"
         ));
         assert!(!paths_overlap(
             "/external-environments",

@@ -22,8 +22,8 @@ pub(super) async fn admit_admissions(
                 let mut admission = *admission;
                 match result {
                     Ok(prepared) => {
-                        preparation::take_input_capacity(&mut admission.command, &prepared);
-                        observed_tools = Some(prepared);
+                        preparation::take_model_facts(&mut admission.command, &prepared);
+                        observed_tools = Some(*prepared);
                     }
                     Err(error) => {
                         record_admission_failure(

@@ -116,10 +116,10 @@ fn document(handle: &str) -> String {
 kind: universe
 handle: {handle}
 credentials:
-  - grantId: tracker-token
+  - credentialId: tracker-token
     displayName: Issue tracker
     exposure: retrievable
-    tokenFrom: {{ env: LIVE_TRACKER_TOKEN }}
+    secretFrom: {{ env: LIVE_TRACKER_TOKEN }}
 providers:
   - providerId: model:primary
     displayName: Primary models
@@ -128,7 +128,7 @@ providers:
       endpoint:
         baseUrl: http://127.0.0.1:11434/v1
         apiKinds: ["openai:completions"]
-    credentialFrom: {{ file: model-key }}
+    secretFrom: {{ file: model-key }}
 modelDefaults:
   agentRun: {{ providerId: primary, apiKind: "openai:completions", model: large-1 }}
 mcpServers:
@@ -137,7 +137,7 @@ mcpServers:
     serverUrl: https://tracker.example.com/mcp
     defaultServerLabel: tracker
     headers:
-      x-upstream-token: {{ type: credential, grantId: tracker-token }}
+      x-upstream-token: {{ type: credential, credentialId: tracker-token }}
 registrationKeys:
   - registrationKeyId: runners
     displayName: Runners
@@ -152,7 +152,7 @@ environments:
     source: {{ type: registered, registrationKeyId: runners, name: lightspeed-runner-0 }}
     credentials:
       - envName: TRACKER_TOKEN
-        source: {{ type: authGrant, grantId: tracker-token }}
+        source: {{ type: credential, credentialId: tracker-token }}
   - environmentId: lab
     source: {{ type: external, endpoint: "wss://lab.example.com/envd" }}
 profiles:
@@ -315,7 +315,7 @@ async fn a_universe_is_declared_converged_and_promoted_to_another_universe() {
     let exported = live.export(&source);
     assert_eq!(exported["handle"], source.as_str());
     assert_eq!(
-        exported["credentials"][0]["tokenFrom"],
+        exported["credentials"][0]["secretFrom"],
         json!({ "env": "TRACKER_TOKEN" })
     );
     assert!(
@@ -445,8 +445,8 @@ async fn a_provider_header_names_a_credential_the_same_document_adds() {
     std::fs::write(
         &file,
         document(
-            "credentials:\n  - grantId: gateway-key\n    tokenFrom: { env: LIVE_GATEWAY_KEY }\n",
-            "          Api-Key: { type: credential, grantId: gateway-key }\n",
+            "credentials:\n  - credentialId: gateway-key\n    secretFrom: { env: LIVE_GATEWAY_KEY }\n",
+            "          Api-Key: { type: credential, credentialId: gateway-key }\n",
         ),
     )
     .unwrap();
@@ -467,20 +467,26 @@ async fn a_provider_header_names_a_credential_the_same_document_adds() {
 
     // What is stored names the credential under the lowercased header and
     // holds no token, in a read and in an export.
-    let providers = live
-        .call_as(&handle, "credentials/providers/list", json!({}))
+    // A vault is named by id: the universe's own vault has the universe's.
+    let universe = live
+        .call(
+            "deployment/universes/read",
+            json!({ "universe": handle.as_str() }),
+        )
         .await;
+    let vault = universe["universe"]["universeId"].as_str().unwrap();
+    let providers = live.call("providers/list", json!({ "vault": vault })).await;
     assert_eq!(
         providers["providers"][0]["config"]["endpoint"]["headers"],
         json!({
-            "api-key": { "type": "credential", "grantId": "gateway-key" },
+            "api-key": { "type": "credential", "credentialId": "gateway-key" },
             "x-title": { "type": "literal", "value": "Lightspeed" },
         })
     );
     let exported = live.export(&handle);
     assert_eq!(
         exported["providers"][0]["config"]["endpoint"]["headers"]["api-key"],
-        json!({ "type": "credential", "grantId": "gateway-key" })
+        json!({ "type": "credential", "credentialId": "gateway-key" })
     );
     assert!(
         !exported.to_string().contains("gateway-secret-1"),
@@ -492,7 +498,7 @@ async fn a_provider_header_names_a_credential_the_same_document_adds() {
         &file,
         document(
             "",
-            "          Api-Key: { type: credential, grantId: no-such-key }\n",
+            "          Api-Key: { type: credential, credentialId: no-such-key }\n",
         ),
     )
     .unwrap();

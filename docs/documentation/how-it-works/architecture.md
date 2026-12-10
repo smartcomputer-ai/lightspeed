@@ -158,6 +158,13 @@ That token gives Platform the same authority as any trusted runtime client.
 Once work is admitted, the runtime carries it out for the universe, so it can
 continue after the requester leaves. See [How access works](../access-and-security/overview.md).
 
+Interactive OAuth sign-in to an MCP server also runs in Platform, because it
+needs a browser and the signed-in person. Platform discovers the authorization
+server, obtains the tokens, and stores them in the universe's own vault as a
+credential that carries its refresh settings. The runtime keeps that
+credential, refreshes it before it expires, and attaches it to MCP requests;
+it never takes part in the browser redirect.
+
 ## Attach compute when the task needs it
 
 The release editor can read and write VFS files without an execution
@@ -194,7 +201,7 @@ separating them lets the deployment give different work different capacity.
 
 | Role | Responsibility |
 | --- | --- |
-| `gateway` | Public API admission and reads, OAuth callbacks, and bot webhooks. |
+| `gateway` | Public API admission and reads, and bot webhooks. |
 | `sessions` | Session, sub-agent, and environment-job workflows and their activities, plus session and blob maintenance. |
 | `bots` | Bot controllers, trigger workflows, and related activities. |
 | `code` | Code Mode workflows and JavaScript execution activities. |
@@ -214,8 +221,7 @@ Background environment loops each have one PostgreSQL advisory-lock leader.
 See [Operations](../deployment/operations.md) for scaling and shutdown behavior.
 
 Runtime traffic uses three listeners. The `gateway` role serves the private
-HTTP API on one listener and credential callbacks and bot webhooks on
-another. The `environment-gateway` role serves machine traffic on a third.
+HTTP API on one listener and bot webhooks on another. The `environment-gateway` role serves machine traffic on a third.
 The listeners stay separate when all roles run in one process. See
 [Configure the public edge](../deployment/self-hosting.md#configure-the-public-edge).
 

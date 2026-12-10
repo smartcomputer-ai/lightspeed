@@ -122,3 +122,25 @@ it("explains why manual compaction is unavailable without a connected engine", a
   expect(response.status).toBe(501);
   expect(await response.json()).toMatchObject({ error: expect.stringContaining("unavailable in the demo") });
 });
+
+describe("demo compaction view", () => {
+  it("names where the compaction mode came from and falls back to the model's limit", async () => {
+    const { newSession, refreshDemoCompactionView } = await import("./engine");
+    const store = createDemoStore();
+    const universe = store.universe(SOFTWARE_FACTORY_UNIVERSE_ID)!;
+    const listed = universe.models.models!.find((option) => option.model === "claude-sonnet-5")!;
+    const model = { providerId: listed.providerId, apiKind: listed.apiKind, model: listed.model };
+    const session = newSession(store, universe, { config: { model, context: { compaction: {} } } });
+    refreshDemoCompactionView(session);
+    expect(session.view.activeContext?.compaction).toMatchObject({
+      modeSource: "engine", requestedMode: "providerStandalone",
+      inputLimitTokens: listed.capabilities.maxInputTokens, thresholdSource: "inputCapacity",
+    });
+    listed.defaults = { compaction: { mode: "providerTriggered" } };
+    refreshDemoCompactionView(session);
+    expect(session.view.activeContext?.compaction).toMatchObject({ modeSource: "model", requestedMode: "providerTriggered" });
+    session.view.config = { model, context: { compaction: { mode: "disabled" } } };
+    refreshDemoCompactionView(session);
+    expect(session.view.activeContext?.compaction).toMatchObject({ modeSource: "session", requestedMode: "disabled" });
+  });
+});

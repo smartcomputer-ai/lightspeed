@@ -33,8 +33,8 @@ Before switching clients to a deployment with the new baseline:
 1. Give the runtime and Platform a matching private runtime token, for example
    `LIGHTSPEED_API_TOKEN_PLATFORM` on the runtime and
    `LIGHTSPEED_PLATFORM_API_TOKEN` on Platform. Both support a `_FILE` form.
-   Update [the public edge](self-hosting.md#configure-the-public-edge),
-   callback URLs, and webhook routes together.
+   Update [the public edge](self-hosting.md#configure-the-public-edge)
+   and webhook routes together.
 2. Use matching CLI and SDK versions for the resource HTTP API. Replace
    former runtime caller keys with a Platform API key or CLI browser
    sign-in for scoped access. Update integrations to use `organizationId`
@@ -54,7 +54,7 @@ Viewer, and an organization can choose another role or grant-only access.
 | --- | --- |
 | Model endpoint and MCP headers | Use tagged `literal` or `credential` values. Put secrets in credentials. See [custom request headers](../using-lightspeed/tools-and-mcp.md#authenticate-with-custom-request-headers). |
 | Credentials bound into machines | Use a retrievable credential or a model API key provider. See [Environment credentials](../environments/credentials.md#choose-a-credential-source). |
-| Private MCP OAuth | List the MCP server and any separate OAuth host in `LIGHTSPEED_MCP_PRIVATE_NETWORKS`. |
+| Private MCP OAuth | List the MCP server and any separate OAuth host in `LIGHTSPEED_MCP_PRIVATE_NETWORKS` for calls and token refresh, and in `LIGHTSPEED_PLATFORM_OAUTH_PRIVATE_NETWORKS` for sign-in. |
 | Daemon settings | Pass settings in the process environment or service manager. |
 | Temporal address | Use a host and port in `TEMPORAL_ADDRESS`. Configure TLS and credentials separately. See [Temporal configuration](configuration.md#secure-the-temporal-connection). |
 
@@ -139,8 +139,15 @@ cause startup to fail. After the runtime is available, save the intended
 provider/API/model route in each universe's **Agent runs** default using
 **Models → Defaults** or `lightspeed model defaults set agent-run`. Configure
 **Speech-to-text** separately for dictation.
-Deployment provider credentials remain supported, but do not choose a model.
+The runtime no longer reads `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`; store
+those keys in each universe or in a shared vault attached to it.
 See [Configure universe model defaults](../using-lightspeed/cli.md#configure-universe-model-defaults).
+
+Model catalog files no longer set default models. Remove any `defaultModels`
+section from the files in `LIGHTSPEED_MODEL_CATALOG_FILES` before starting
+current workers; a file that still has one stops startup. Universes that relied
+on those defaults need their own, set directly or through a
+[template](universe-templates.md). See [Describe models](configuration.md#describe-models).
 
 Existing sessions retain their stored model. New sessions and configuration
 replacements resolve an omitted compaction policy to automatic standalone
@@ -176,10 +183,10 @@ record how their recovery points fit together.
 | Material | Why recovery needs it |
 | --- | --- |
 | Runtime PostgreSQL database and migration ledger | Universe records, sessions/events, checkpoints, profiles, workspace references, blob catalog and inline content, credentials, environment registration keys, bots, and environment state. |
-| Platform PostgreSQL database and migration ledger | Login accounts and sessions, organizations, memberships and universe grants, Platform API keys, settings, and access history. |
+| Platform PostgreSQL database and migration ledger | Login accounts and sessions, organizations, memberships and universe grants, Platform API keys, settings, universe templates (their rules, where each is installed, and which resources each owns), and access history. |
 | Temporal persistence and namespace configuration | Workflow histories, timers, schedules, and in-flight orchestration. Without it, open sessions can [restart from the runtime database](#restart-a-stopped-session), with [these losses](#move-a-breaking-release-to-a-new-namespace). Nothing rebuilds the rest. |
 | Configured object-store content | The bytes referenced by object-backed blobs. Restoring their database catalog does not reconstruct missing objects. |
-| Runtime master key | Existing encrypted secret values and grant tokens need the same `LIGHTSPEED_SECRETS_MASTER_KEY`. |
+| Runtime master key | Existing encrypted secret values and credentials need the same `LIGHTSPEED_SECRETS_MASTER_KEY`. |
 | Deployment configuration and other stable secrets | Runtime API tokens, Platform authentication secret, environment routing token, service addresses, task queues, provider configuration, and credentials. |
 | Machine/VM storage and daemon state | Real environment files, daemon identity, and persisted job records/output live outside the VFS and application databases. |
 | Release artifacts | The exact compatible images, executables, and manifests needed to run the restored state. |

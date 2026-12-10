@@ -1,5 +1,5 @@
 import { compactJws, MAX_WORKLOAD_TOKEN_LENGTH } from "./federation.js";
-import { resolveFederatedBinding } from "./federated-binding.js";
+import { resolveDeploymentWorkload, resolveFederatedBinding } from "./federated-binding.js";
 import { eq } from "drizzle-orm";
 import { schema } from "@lightspeed-ai/platform-db";
 import { credentialRestrictionsSchema } from "@lightspeed-ai/platform-shared";
@@ -31,6 +31,12 @@ export async function authenticateRequest(ctx: AppContext, request: Request): Pr
     if (ctx.env.federation && secret.length <= MAX_WORKLOAD_TOKEN_LENGTH && compactJws.test(secret)) {
       const identity = await ctx.env.federation.verify(secret);
       if (!identity) return null;
+      // A declared deployment workload wins over any binding stored for its subject.
+      const declared = ctx.env.federation.declaredWorkload(identity);
+      if (declared) {
+        const auth = await resolveDeploymentWorkload(ctx.db, declared, identity);
+        return auth ? { auth } : null;
+      }
       const binding = await ctx.db.transaction(tx => resolveFederatedBinding(tx, identity));
       return binding?.auth ? { auth: binding.auth } : null;
     }

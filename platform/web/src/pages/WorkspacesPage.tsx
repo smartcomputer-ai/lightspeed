@@ -53,7 +53,8 @@ import { mediaTypeFor } from "@/components/file-providers/media-types";
 import { textProvider } from "@/components/file-providers/providers/text";
 import { SETTINGS, settings, useSetting } from "@/lib/settings";
 import { forgetWorkspaceFile, lastWorkspaceFile, rememberOpened, rememberWorkspaceFile, reopensLastOpened } from "@/lib/last-opened";
-import { WorkspaceTransfers, WorkspaceActionsMenu, WorkspaceDropArea, WorkspaceSelectionBar, useWorkspaceDownload } from "@/components/workspace-transfers";
+import { WorkspaceTransfers, WorkspaceActionsMenu, WorkspaceDropArea, WorkspaceSelectionBar, useWorkspaceDownload, useWorkspaceLock } from "@/components/workspace-transfers";
+import { TemplateOwnerBadge } from "@/components/templates/template-owner";
 
 /// U4b: workspace explorer + functional editor. Pane = workspace picker +
 /// file tree of the head snapshot; detail = the open file, shown by its
@@ -204,6 +205,7 @@ function WorkspacePane({
   // The open file's path, deepest folder first, then its workspace.
   useDocumentTitle([...(filePath?.split("/").reverse() ?? []), workspaceName]);
   const [createOpen, setCreateOpen] = useCreateParam("workspace");
+  const owner = useWorkspaceLock().owner;
 
   useEffect(() => {
     if (workspaceId) rememberOpened(SETTINGS.lastWorkspace(universeId), workspaceId);
@@ -277,6 +279,13 @@ function WorkspacePane({
         </div>
         {tree.data && <WorkspaceActionsMenu kind="workspace" fileCount={tree.data.workspace.files} />}
       </ListPaneToolbar>
+      {owner && (
+        <div className="flex min-w-0 border-b px-3 py-2">
+          {/* The one sign that the workspace is managed: its files show no
+              note of their own, and their editing tools are gone. */}
+          <TemplateOwnerBadge owner={owner} />
+        </div>
+      )}
       <WorkspaceSelectionBar />
       {/* The scrolling body is the drop target, so a drop anywhere below the
           tree lands in the workspace root. */}
@@ -354,7 +363,10 @@ function FileDetail({
 }) {
   const watchConnected = useWatchConnected(universeId);
   const permissions = useActionPermissions(universeId);
-  const canEditFiles = permissions.can("useResource");
+  // A file of a managed workspace is read-only: it is changed in the
+  // template or the universe document that manages the workspace.
+  const lock = useWorkspaceLock();
+  const canEditFiles = permissions.can("useResource") && !lock.readOnly;
   const downloads = useWorkspaceDownload();
   const [mode, setMode] = useSetting(SETTINGS.workspaceFileMode(universeId, workspaceId, filePath));
   const tree = useQuery({
@@ -488,7 +500,9 @@ function FileDetail({
       bytes={bytes}
       loading={blob.isLoading}
       loadError={blob.error}
-      notice={tree.error && !editing.dirty && <p className="p-4 text-sm text-destructive">{tree.error.message}</p>}
+      notice={tree.error && !editing.dirty
+        ? <p className="p-4 text-sm text-destructive">{tree.error.message}</p>
+        : undefined}
       unavailable={!file || tree.error !== null}
       editing={editing}
       writable={canEditFiles}
@@ -689,7 +703,8 @@ function NewFileDialog({
       setError("Enter a valid relative file path.");
       return;
     }
-    create.mutate(parent ? `${parent}/${trimmed}` : trimmed);
+    const target = parent ? `${parent}/${trimmed}` : trimmed;
+    create.mutate(target);
   };
 
   return (

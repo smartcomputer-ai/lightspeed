@@ -28,6 +28,11 @@ For repeatable provisioning, use a [universe document](configuration-as-code.md)
 The public Platform API also supports naming an initial Owner when creating a
 universe for someone else.
 
+Templates required for the new universe arrive with it: Platform applies
+them while creating it and finishes anything left in the background. An
+Owner installs offered templates under **Settings → General → Templates**. See
+[Universe templates](universe-templates.md).
+
 ## Keep Platform and runtime records aligned
 
 A universe created directly on the runtime has no Platform organization. A

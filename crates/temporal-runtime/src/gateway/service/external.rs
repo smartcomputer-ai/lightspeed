@@ -679,7 +679,7 @@ impl GatewayAgentApi {
             submission_id: Some(submission.clone()),
             source,
             run_config: RunConfig::default(),
-            input_limit_tokens: None,
+            model_facts: Default::default(),
             notify_on_terminal: notify,
             requested_by: self.requested_by()?,
         });

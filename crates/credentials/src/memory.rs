@@ -4,21 +4,20 @@ use std::sync::{Arc, RwLock};
 use async_trait::async_trait;
 
 use crate::{
-    CreateCredentialFlowRecord, CreateCredentialGrantRecord, CreateCredentialProviderRecord,
-    CreateOAuthClientRecord, CredentialFlowId, CredentialFlowRecord, CredentialFlowStore,
-    CredentialGrantId, CredentialGrantRecord, CredentialGrantStatus, CredentialGrantStore,
-    CredentialGrantTokenRefresh, CredentialProviderId, CredentialProviderRecord,
-    CredentialProviderStore, CredentialRegistryError, FinishCredentialFlow, ListCredentialGrants,
-    OAuthClientId, OAuthClientRecord, OAuthClientStore, PutSecretRecord, SecretId,
-    SecretRecordMeta, SecretStore, SecretValue, TokenCredentialUpdate,
+    CreateCredentialProviderRecord, CreateCredentialRecord, CreateOAuthClientRecord, CredentialId,
+    CredentialProviderId, CredentialProviderRecord, CredentialProviderStore, CredentialRecord,
+    CredentialRegistryError, CredentialStatus, CredentialStore, CredentialTokenRefresh,
+    ListCredentials, OAuthClientId, OAuthClientRecord, OAuthClientStore, PutSecretRecord,
+    ReplaceCredentialProviderRecord, SecretId, SecretRecordMeta, SecretStore, SecretValue,
+    TokenCredentialUpdate,
 };
 
 #[derive(Clone, Default)]
-pub struct InMemoryCredentialGrantStore {
-    inner: Arc<RwLock<BTreeMap<CredentialGrantId, CredentialGrantRecord>>>,
+pub struct InMemoryCredentialStore {
+    inner: Arc<RwLock<BTreeMap<CredentialId, CredentialRecord>>>,
 }
 
-impl InMemoryCredentialGrantStore {
+impl InMemoryCredentialStore {
     pub fn new() -> Self {
         Self::default()
     }
@@ -31,40 +30,39 @@ fn lock_poisoned() -> CredentialRegistryError {
 }
 
 #[async_trait]
-impl CredentialGrantStore for InMemoryCredentialGrantStore {
-    async fn create_grant(
+impl CredentialStore for InMemoryCredentialStore {
+    async fn create_credential(
         &self,
-        record: CreateCredentialGrantRecord,
-    ) -> Result<CredentialGrantRecord, CredentialRegistryError> {
+        record: CreateCredentialRecord,
+    ) -> Result<CredentialRecord, CredentialRegistryError> {
         let record = record.into_record();
         record.validate()?;
         let mut inner = self.inner.write().map_err(|_| lock_poisoned())?;
-        if inner.contains_key(&record.grant_id) {
-            return Err(CredentialRegistryError::GrantAlreadyExists {
-                grant_id: record.grant_id,
+        if inner.contains_key(&record.credential_id) {
+            return Err(CredentialRegistryError::CredentialAlreadyExists {
+                credential_id: record.credential_id,
             });
         }
-        inner.insert(record.grant_id.clone(), record.clone());
+        inner.insert(record.credential_id.clone(), record.clone());
         Ok(record)
     }
 
-    async fn read_grant(
+    async fn read_credential(
         &self,
-        grant_id: &CredentialGrantId,
-    ) -> Result<CredentialGrantRecord, CredentialRegistryError> {
+        credential_id: &CredentialId,
+    ) -> Result<CredentialRecord, CredentialRegistryError> {
         let inner = self.inner.read().map_err(|_| lock_poisoned())?;
-        inner
-            .get(grant_id)
-            .cloned()
-            .ok_or_else(|| CredentialRegistryError::GrantNotFound {
-                grant_id: grant_id.clone(),
-            })
+        inner.get(credential_id).cloned().ok_or_else(|| {
+            CredentialRegistryError::CredentialNotFound {
+                credential_id: credential_id.clone(),
+            }
+        })
     }
 
-    async fn list_grants(
+    async fn list_credentials(
         &self,
-        request: ListCredentialGrants,
-    ) -> Result<Vec<CredentialGrantRecord>, CredentialRegistryError> {
+        request: ListCredentials,
+    ) -> Result<Vec<CredentialRecord>, CredentialRegistryError> {
         let inner = self.inner.read().map_err(|_| lock_poisoned())?;
         Ok(inner
             .values()
@@ -73,37 +71,35 @@ impl CredentialGrantStore for InMemoryCredentialGrantStore {
             .collect())
     }
 
-    async fn update_grant_status(
+    async fn update_credential_status(
         &self,
-        grant_id: &CredentialGrantId,
-        status: CredentialGrantStatus,
+        credential_id: &CredentialId,
+        status: CredentialStatus,
         updated_at_ms: i64,
-    ) -> Result<CredentialGrantRecord, CredentialRegistryError> {
+    ) -> Result<CredentialRecord, CredentialRegistryError> {
         let mut inner = self.inner.write().map_err(|_| lock_poisoned())?;
-        let record =
-            inner
-                .get_mut(grant_id)
-                .ok_or_else(|| CredentialRegistryError::GrantNotFound {
-                    grant_id: grant_id.clone(),
-                })?;
+        let record = inner.get_mut(credential_id).ok_or_else(|| {
+            CredentialRegistryError::CredentialNotFound {
+                credential_id: credential_id.clone(),
+            }
+        })?;
         record.status = status;
         record.updated_at_ms = updated_at_ms;
         record.validate()?;
         Ok(record.clone())
     }
 
-    async fn record_grant_refresh(
+    async fn record_credential_refresh(
         &self,
-        grant_id: &CredentialGrantId,
-        refresh: CredentialGrantTokenRefresh,
-    ) -> Result<CredentialGrantRecord, CredentialRegistryError> {
+        credential_id: &CredentialId,
+        refresh: CredentialTokenRefresh,
+    ) -> Result<CredentialRecord, CredentialRegistryError> {
         let mut inner = self.inner.write().map_err(|_| lock_poisoned())?;
-        let record =
-            inner
-                .get_mut(grant_id)
-                .ok_or_else(|| CredentialRegistryError::GrantNotFound {
-                    grant_id: grant_id.clone(),
-                })?;
+        let record = inner.get_mut(credential_id).ok_or_else(|| {
+            CredentialRegistryError::CredentialNotFound {
+                credential_id: credential_id.clone(),
+            }
+        })?;
         record.access_token_secret = Some(refresh.access_token_secret);
         if let Some(refresh_token_secret) = refresh.refresh_token_secret {
             record.refresh_token_secret = Some(refresh_token_secret);
@@ -116,17 +112,16 @@ impl CredentialGrantStore for InMemoryCredentialGrantStore {
 
     async fn update_token_credential(
         &self,
-        grant_id: &CredentialGrantId,
+        credential_id: &CredentialId,
         expected: Option<&SecretId>,
         update: TokenCredentialUpdate,
-    ) -> Result<Option<CredentialGrantRecord>, CredentialRegistryError> {
+    ) -> Result<Option<CredentialRecord>, CredentialRegistryError> {
         let mut inner = self.inner.write().map_err(|_| lock_poisoned())?;
-        let record =
-            inner
-                .get_mut(grant_id)
-                .ok_or_else(|| CredentialRegistryError::GrantNotFound {
-                    grant_id: grant_id.clone(),
-                })?;
+        let record = inner.get_mut(credential_id).ok_or_else(|| {
+            CredentialRegistryError::CredentialNotFound {
+                credential_id: credential_id.clone(),
+            }
+        })?;
         if record.access_token_secret.as_ref() != expected {
             return Ok(None);
         }
@@ -136,52 +131,50 @@ impl CredentialGrantStore for InMemoryCredentialGrantStore {
         Ok(Some(next))
     }
 
-    async fn record_grant_lease(
+    async fn record_credential_lease(
         &self,
-        grant_id: &CredentialGrantId,
+        credential_id: &CredentialId,
         leased_at_ms: i64,
-    ) -> Result<CredentialGrantRecord, CredentialRegistryError> {
+    ) -> Result<CredentialRecord, CredentialRegistryError> {
         let mut inner = self.inner.write().map_err(|_| lock_poisoned())?;
-        let record =
-            inner
-                .get_mut(grant_id)
-                .ok_or_else(|| CredentialRegistryError::GrantNotFound {
-                    grant_id: grant_id.clone(),
-                })?;
+        let record = inner.get_mut(credential_id).ok_or_else(|| {
+            CredentialRegistryError::CredentialNotFound {
+                credential_id: credential_id.clone(),
+            }
+        })?;
         record.last_leased_at_ms = Some(leased_at_ms);
         record.lease_count = record.lease_count.saturating_add(1);
         record.validate()?;
         Ok(record.clone())
     }
 
-    async fn record_grant_mint_expiry(
+    async fn record_credential_mint_expiry(
         &self,
-        grant_id: &CredentialGrantId,
+        credential_id: &CredentialId,
         expires_at_ms: i64,
         updated_at_ms: i64,
-    ) -> Result<CredentialGrantRecord, CredentialRegistryError> {
+    ) -> Result<CredentialRecord, CredentialRegistryError> {
         let mut inner = self.inner.write().map_err(|_| lock_poisoned())?;
-        let record =
-            inner
-                .get_mut(grant_id)
-                .ok_or_else(|| CredentialRegistryError::GrantNotFound {
-                    grant_id: grant_id.clone(),
-                })?;
+        let record = inner.get_mut(credential_id).ok_or_else(|| {
+            CredentialRegistryError::CredentialNotFound {
+                credential_id: credential_id.clone(),
+            }
+        })?;
         record.expires_at_ms = Some(expires_at_ms);
         record.updated_at_ms = updated_at_ms;
         record.validate()?;
         Ok(record.clone())
     }
 
-    async fn delete_grant(
+    async fn delete_credential(
         &self,
-        grant_id: &CredentialGrantId,
-    ) -> Result<CredentialGrantRecord, CredentialRegistryError> {
+        credential_id: &CredentialId,
+    ) -> Result<CredentialRecord, CredentialRegistryError> {
         let mut inner = self.inner.write().map_err(|_| lock_poisoned())?;
         inner
-            .remove(grant_id)
-            .ok_or_else(|| CredentialRegistryError::GrantNotFound {
-                grant_id: grant_id.clone(),
+            .remove(credential_id)
+            .ok_or_else(|| CredentialRegistryError::CredentialNotFound {
+                credential_id: credential_id.clone(),
             })
     }
 }
@@ -309,7 +302,7 @@ impl CredentialProviderStore for InMemoryCredentialProviderStore {
 
     async fn replace_credential_provider(
         &self,
-        record: CredentialProviderRecord,
+        record: ReplaceCredentialProviderRecord,
         expected_credential: Option<&SecretId>,
     ) -> Result<Option<CredentialProviderRecord>, CredentialRegistryError> {
         let mut inner = self.inner.write().map_err(|_| lock_poisoned())?;
@@ -321,128 +314,10 @@ impl CredentialProviderStore for InMemoryCredentialProviderStore {
         if current.credential_secret.as_ref() != expected_credential {
             return Ok(None);
         }
-        let next = CredentialProviderRecord {
-            created_at_ms: current.created_at_ms,
-            ..record
-        };
+        let next = record.into_record(current);
         next.validate()?;
         *current = next.clone();
         Ok(Some(next))
-    }
-}
-
-#[derive(Clone, Default)]
-pub struct InMemoryCredentialFlowStore {
-    inner: Arc<RwLock<BTreeMap<CredentialFlowId, CredentialFlowRecord>>>,
-}
-
-impl InMemoryCredentialFlowStore {
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
-#[async_trait]
-impl CredentialFlowStore for InMemoryCredentialFlowStore {
-    async fn create_flow(
-        &self,
-        record: CreateCredentialFlowRecord,
-    ) -> Result<CredentialFlowRecord, CredentialRegistryError> {
-        let record = record.into_record();
-        record.validate()?;
-        let mut inner = self.inner.write().map_err(|_| lock_poisoned())?;
-        if inner.contains_key(&record.flow_id) {
-            return Err(CredentialRegistryError::FlowAlreadyExists {
-                flow_id: record.flow_id,
-            });
-        }
-        if inner
-            .values()
-            .any(|existing| existing.state_hash == record.state_hash)
-        {
-            return Err(CredentialRegistryError::Store {
-                message: "credential flow state hash collision".to_owned(),
-            });
-        }
-        inner.insert(record.flow_id.clone(), record.clone());
-        Ok(record)
-    }
-
-    async fn read_flow(
-        &self,
-        flow_id: &CredentialFlowId,
-    ) -> Result<CredentialFlowRecord, CredentialRegistryError> {
-        let inner = self.inner.read().map_err(|_| lock_poisoned())?;
-        inner
-            .get(flow_id)
-            .cloned()
-            .ok_or_else(|| CredentialRegistryError::FlowNotFound {
-                flow_id: flow_id.clone(),
-            })
-    }
-
-    async fn read_flow_by_state_hash(
-        &self,
-        state_hash: &str,
-    ) -> Result<Option<CredentialFlowRecord>, CredentialRegistryError> {
-        let inner = self.inner.read().map_err(|_| lock_poisoned())?;
-        Ok(inner
-            .values()
-            .find(|record| record.state_hash == state_hash)
-            .cloned())
-    }
-
-    async fn consume_flow(
-        &self,
-        flow_id: &CredentialFlowId,
-        now_ms: i64,
-    ) -> Result<CredentialFlowRecord, CredentialRegistryError> {
-        let mut inner = self.inner.write().map_err(|_| lock_poisoned())?;
-        let record =
-            inner
-                .get_mut(flow_id)
-                .ok_or_else(|| CredentialRegistryError::FlowNotFound {
-                    flow_id: flow_id.clone(),
-                })?;
-        if record.consumed_at_ms.is_some() {
-            return Err(CredentialRegistryError::FlowAlreadyConsumed {
-                flow_id: flow_id.clone(),
-            });
-        }
-        if now_ms >= record.expires_at_ms {
-            return Err(CredentialRegistryError::FlowExpired {
-                flow_id: flow_id.clone(),
-            });
-        }
-        record.consumed_at_ms = Some(now_ms);
-        record.updated_at_ms = now_ms;
-        Ok(record.clone())
-    }
-
-    async fn finish_flow(
-        &self,
-        flow_id: &CredentialFlowId,
-        outcome: FinishCredentialFlow,
-    ) -> Result<CredentialFlowRecord, CredentialRegistryError> {
-        outcome.validate()?;
-        let mut inner = self.inner.write().map_err(|_| lock_poisoned())?;
-        let record =
-            inner
-                .get_mut(flow_id)
-                .ok_or_else(|| CredentialRegistryError::FlowNotFound {
-                    flow_id: flow_id.clone(),
-                })?;
-        if record.completed_at_ms.is_some() {
-            return Err(CredentialRegistryError::FlowAlreadyCompleted {
-                flow_id: flow_id.clone(),
-            });
-        }
-        record.grant_id = outcome.grant_id;
-        record.error = outcome.error;
-        record.completed_at_ms = Some(outcome.completed_at_ms);
-        record.updated_at_ms = outcome.completed_at_ms;
-        record.validate()?;
-        Ok(record.clone())
     }
 }
 
@@ -511,12 +386,12 @@ mod tests {
     use super::*;
     use crate::{CredentialProviderKind, SECRET_KIND_STATIC_TOKEN};
 
-    fn grant_request(grant_id: &str) -> CreateCredentialGrantRecord {
-        CreateCredentialGrantRecord {
-            grant_id: CredentialGrantId::new(grant_id),
+    fn credential_request(credential_id: &str) -> CreateCredentialRecord {
+        CreateCredentialRecord {
+            credential_id: CredentialId::new(credential_id),
             provider_id: "static".to_owned(),
             provider_kind: CredentialProviderKind::StaticToken,
-            exposure: crate::CredentialGrantExposure::Brokered,
+            exposure: crate::CredentialExposure::Brokered,
             created_by: api::Attribution::Local,
             display_name: None,
             subject_hint: None,
@@ -526,79 +401,79 @@ mod tests {
             refresh_token_secret: None,
             oauth_client: None,
             expires_at_ms: None,
-            status: CredentialGrantStatus::Active,
+            status: CredentialStatus::Active,
             metadata: serde_json::Value::Object(Default::default()),
             created_at_ms: 10,
         }
     }
 
     #[tokio::test]
-    async fn in_memory_grant_store_supports_crud_and_status_updates() {
-        let store = InMemoryCredentialGrantStore::new();
+    async fn in_memory_credential_store_supports_crud_and_status_updates() {
+        let store = InMemoryCredentialStore::new();
 
         let created = store
-            .create_grant(grant_request("authgrant_1"))
+            .create_credential(credential_request("cred_1"))
             .await
-            .expect("create grant");
+            .expect("create credential");
         assert_eq!(created.updated_at_ms, created.created_at_ms);
 
         assert!(matches!(
-            store.create_grant(grant_request("authgrant_1")).await,
-            Err(CredentialRegistryError::GrantAlreadyExists { .. })
+            store.create_credential(credential_request("cred_1")).await,
+            Err(CredentialRegistryError::CredentialAlreadyExists { .. })
         ));
 
         let listed = store
-            .list_grants(ListCredentialGrants::default())
+            .list_credentials(ListCredentials::default())
             .await
-            .expect("list grants");
+            .expect("list credentials");
         assert_eq!(listed, vec![created.clone()]);
 
         let first_lease = store
-            .record_grant_lease(&created.grant_id, 15)
+            .record_credential_lease(&created.credential_id, 15)
             .await
             .expect("record first lease");
         assert_eq!(first_lease.last_leased_at_ms, Some(15));
         assert_eq!(first_lease.lease_count, 1);
         let second_lease = store
-            .record_grant_lease(&created.grant_id, 16)
+            .record_credential_lease(&created.credential_id, 16)
             .await
             .expect("record second lease");
         assert_eq!(second_lease.last_leased_at_ms, Some(16));
         assert_eq!(second_lease.lease_count, 2);
 
         let revoked = store
-            .update_grant_status(&created.grant_id, CredentialGrantStatus::Revoked, 20)
+            .update_credential_status(&created.credential_id, CredentialStatus::Revoked, 20)
             .await
-            .expect("revoke grant");
-        assert_eq!(revoked.status, CredentialGrantStatus::Revoked);
+            .expect("revoke credential");
+        assert_eq!(revoked.status, CredentialStatus::Revoked);
         assert_eq!(revoked.updated_at_ms, 20);
 
         let active = store
-            .list_grants(ListCredentialGrants {
-                status: Some(CredentialGrantStatus::Active),
+            .list_credentials(ListCredentials {
+                status: Some(CredentialStatus::Active),
             })
             .await
-            .expect("list active grants");
+            .expect("list active credentials");
         assert!(active.is_empty());
 
         store
-            .delete_grant(&created.grant_id)
+            .delete_credential(&created.credential_id)
             .await
-            .expect("delete grant");
+            .expect("delete credential");
         assert!(matches!(
-            store.read_grant(&created.grant_id).await,
-            Err(CredentialRegistryError::GrantNotFound { .. })
+            store.read_credential(&created.credential_id).await,
+            Err(CredentialRegistryError::CredentialNotFound { .. })
         ));
     }
 
     #[tokio::test]
     async fn in_memory_token_credential_update_writes_only_over_the_expected_value() {
-        let store = InMemoryCredentialGrantStore::new();
-        let grant_id = CredentialGrantId::new("authgrant_1");
+        let store = InMemoryCredentialStore::new();
+        let credential_id = CredentialId::new("cred_1");
         store
-            .create_grant(grant_request("authgrant_1"))
+            .create_credential(credential_request("cred_1"))
             .await
-            .expect("create grant");
+            .expect("create credential");
         let replacement = |secret: &str| TokenCredentialUpdate {
             access_token_secret: Some(SecretId::new(secret)),
             display_name: Some("Renamed".into()),
@@ -612,7 +487,7 @@ mod tests {
 
         let swapped = store
             .update_token_credential(
-                &grant_id,
+                &credential_id,
                 Some(&SecretId::new("authsec_1")),
                 replacement("authsec_2"),
             )
@@ -632,7 +507,11 @@ mod tests {
         let mut settings_only = replacement("authsec_2");
         settings_only.display_name = None;
         let kept = store
-            .update_token_credential(&grant_id, Some(&SecretId::new("authsec_2")), settings_only)
+            .update_token_credential(
+                &credential_id,
+                Some(&SecretId::new("authsec_2")),
+                settings_only,
+            )
             .await
             .expect("update")
             .expect("expected value matched");
@@ -644,7 +523,7 @@ mod tests {
         for stale_expected in [Some(SecretId::new("authsec_1")), None] {
             let stale = store
                 .update_token_credential(
-                    &grant_id,
+                    &credential_id,
                     stale_expected.as_ref(),
                     replacement("authsec_3"),
                 )
@@ -654,7 +533,7 @@ mod tests {
         }
         assert_eq!(
             store
-                .read_grant(&grant_id)
+                .read_credential(&credential_id)
                 .await
                 .expect("read")
                 .access_token_secret,
@@ -664,22 +543,25 @@ mod tests {
         assert!(matches!(
             store
                 .update_token_credential(
-                    &CredentialGrantId::new("authgrant_missing"),
+                    &CredentialId::new("cred_missing"),
                     Some(&SecretId::new("authsec_1")),
                     replacement("authsec_4"),
                 )
                 .await,
-            Err(CredentialRegistryError::GrantNotFound { .. })
+            Err(CredentialRegistryError::CredentialNotFound { .. })
         ));
     }
 
     #[tokio::test]
     async fn in_memory_token_credential_without_a_value_updates_only_while_it_has_none() {
-        let store = InMemoryCredentialGrantStore::new();
-        let grant_id = CredentialGrantId::new("authgrant_unset");
-        let mut request = grant_request("authgrant_unset");
+        let store = InMemoryCredentialStore::new();
+        let credential_id = CredentialId::new("cred_unset");
+        let mut request = credential_request("cred_unset");
         request.access_token_secret = None;
-        store.create_grant(request).await.expect("create grant");
+        store
+            .create_credential(request)
+            .await
+            .expect("create credential");
         let update = |secret: Option<&str>| TokenCredentialUpdate {
             access_token_secret: secret.map(SecretId::new),
             display_name: Some("Tracker".into()),
@@ -693,7 +575,7 @@ mod tests {
 
         // Settings change while it still has no value, and it keeps none.
         let renamed = store
-            .update_token_credential(&grant_id, None, update(None))
+            .update_token_credential(&credential_id, None, update(None))
             .await
             .expect("update")
             .expect("still without a value");
@@ -704,7 +586,7 @@ mod tests {
         assert!(
             store
                 .update_token_credential(
-                    &grant_id,
+                    &credential_id,
                     Some(&SecretId::new("authsec_1")),
                     update(Some("authsec_2")),
                 )
@@ -716,14 +598,14 @@ mod tests {
         // The first value is set over none; a second writer that also saw
         // none then loses.
         let set = store
-            .update_token_credential(&grant_id, None, update(Some("authsec_2")))
+            .update_token_credential(&credential_id, None, update(Some("authsec_2")))
             .await
             .expect("update")
             .expect("still without a value");
         assert_eq!(set.access_token_secret, Some(SecretId::new("authsec_2")));
         assert!(
             store
-                .update_token_credential(&grant_id, None, update(Some("authsec_3")))
+                .update_token_credential(&credential_id, None, update(Some("authsec_3")))
                 .await
                 .expect("update")
                 .is_none()
@@ -744,6 +626,7 @@ mod tests {
             config: CredentialProviderConfig::ModelApiKey(ModelApiKeyConfig::default()),
             credential_secret: Some(SecretId::new(secret)),
             status: CredentialProviderStatus::Active,
+            bindable: None,
             created_at_ms: at,
         };
         store
@@ -753,7 +636,7 @@ mod tests {
 
         let replaced = store
             .replace_credential_provider(
-                provider("authsec_2", 20).into_record(),
+                provider("authsec_2", 20).into_replacement(),
                 Some(&SecretId::new("authsec_1")),
             )
             .await
@@ -766,7 +649,7 @@ mod tests {
         assert!(
             store
                 .replace_credential_provider(
-                    provider("authsec_3", 30).into_record(),
+                    provider("authsec_3", 30).into_replacement(),
                     Some(&SecretId::new("authsec_1")),
                 )
                 .await

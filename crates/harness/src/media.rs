@@ -113,6 +113,28 @@ pub fn media_kind(media_type: &str) -> Option<MediaKind> {
     }
 }
 
+/// What an entry of this kind and content lowers as at the providers: an image on
+/// any message, a PDF only on a user message that carries no provider-native
+/// content. Every other entry, binary or not, lowers as text or not at all.
+pub fn entry_media_kind(kind: &ContextEntryKind, content: &ContentRef) -> Option<MediaKind> {
+    let ContextEntryKind::Message { role } = kind else {
+        return None;
+    };
+    let media_type = content.media_type.as_deref()?;
+    if IMAGE_MEDIA_TYPES.contains(&media_type) {
+        return Some(MediaKind::Image);
+    }
+    (media_type == PDF_MEDIA_TYPE
+        && *role == ContextMessageRole::User
+        && content.provider_kind.is_none())
+    .then_some(MediaKind::Document)
+}
+
+/// [`entry_media_kind`] of an input entry, before the session records it.
+pub fn input_media_kind(entry: &ContextEntryInput) -> Option<MediaKind> {
+    entry_media_kind(&entry.kind, &entry.content)
+}
+
 /// Lowercased media type without parameters (`image/PNG; q=1` → `image/png`).
 pub fn normalized_media_type(media_type: &str) -> String {
     media_type
@@ -313,6 +335,46 @@ pub fn is_media_content(content: &ContentRef) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_media_kind_follows_how_entries_lower() {
+        let content = |media_type: &str, provider_kind: Option<&str>| ContentRef {
+            content_ref: BlobRef::from_bytes(media_type.as_bytes()),
+            media_type: Some(media_type.to_owned()),
+            provider_kind: provider_kind.map(str::to_owned),
+        };
+        let message = |role| ContextEntryKind::Message { role };
+        let user = message(ContextMessageRole::User);
+        let assistant = message(ContextMessageRole::Assistant);
+        assert_eq!(
+            entry_media_kind(&user, &content("image/png", None)),
+            Some(MediaKind::Image)
+        );
+        assert_eq!(
+            entry_media_kind(&assistant, &content("image/webp", None)),
+            Some(MediaKind::Image)
+        );
+        assert_eq!(
+            entry_media_kind(&user, &content("application/pdf", None)),
+            Some(MediaKind::Document)
+        );
+        assert_eq!(
+            entry_media_kind(&assistant, &content("application/pdf", None)),
+            None
+        );
+        assert_eq!(
+            entry_media_kind(&user, &content("application/pdf", Some("native"))),
+            None
+        );
+        assert_eq!(entry_media_kind(&user, &content("text/plain", None)), None);
+        assert_eq!(
+            entry_media_kind(
+                &ContextEntryKind::ProviderOpaque,
+                &content("image/png", None)
+            ),
+            None
+        );
+    }
 
     /// True when `handle` names `blob_ref`, with or without its `media:` prefix.
     fn blob_ref_matches_handle(blob_ref: &BlobRef, handle: &str) -> bool {

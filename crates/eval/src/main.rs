@@ -44,7 +44,7 @@ use tools::{
 };
 
 const CASES_ROOT: &str = "crates/eval/cases";
-const DEFAULT_OPENAI_MODEL: &str = "gpt-5.5";
+const DEFAULT_OPENAI_MODEL: &str = "gpt-6.2-sol";
 const DEFAULT_ANTHROPIC_MODEL: &str = "claude-opus-5";
 const DEFAULT_PROVIDER_ID: &str = "openai";
 const EVAL_INSTRUCTIONS: &str = "\
@@ -647,7 +647,7 @@ impl EvalRuntime {
                         input: user_input(input_ref),
                     },
                     run_config: RunConfig::default(),
-                    input_limit_tokens: None,
+                    model_facts: Default::default(),
                 }),
                 20,
             )
