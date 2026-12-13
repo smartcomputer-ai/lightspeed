@@ -7,38 +7,46 @@ import { organizationAllows } from "@/lib/permissions";
 import { organizationAdminPath } from "@/lib/admin-access";
 import { ApiKeyIcon } from "@/icons";
 import { TableCell } from "@/components/ui/table";
-import { EmptyState, LoadingNote, PageHeader } from "@/components/page";
+import { EmptyState, LoadingNote, PageHeader, SectionHeader } from "@/components/page";
 import { ReadError } from "@/components/read-error";
 import { ResourceIdentityCell, ResourceRow, ResourceStatusBadge, ResourceTable, ResourceValue } from "@/components/resource-table";
 import { ApiKeyDetailsDialog } from "@/components/api-keys/api-key-details-dialog";
 import { apiKeyExpiry, apiKeyStatus, type ApiKeyOwner } from "@/components/api-keys/api-keys";
+import { OrganizationAppsSection } from "@/components/admin/organization-apps-section";
 
 type OrganizationKey = PlatformOperationResult<"platform/organizations/credentials/list">["credentials"][number];
 
-/// Every key that can sign in to this organization, and whose it is. Keys
-/// are made by their owners, so this page lists and explains them only.
 export function OrganizationApiKeysPage() {
   const organizations = useOrganizations();
   const { organizationId = "" } = useParams();
-  const organization = organizations.data?.organizations.find((candidate) => candidate.id === organizationId && organizationAllows(candidate, "manageMembers"));
+  const organization = organizations.data?.organizations.find(candidate => candidate.id === organizationId);
+  const showKeys = organizationAllows(organization, "manageMembers");
+  const showApps = organizationAllows(organization, "manageServiceUsers");
+  if (organizations.isLoading) return <LoadingNote />;
+  if (organizations.error) return <ReadError error={organizations.error} loading={false} prefix="Organizations unavailable" />;
+  return (
+    <>
+      <PageHeader title="API keys & apps" description={organization?.name} />
+      {!showKeys && !showApps && <p role="alert">This organization is unavailable or you do not have permission to administer it.</p>}
+      <div key={organizationId} className="grid gap-10">
+        {showKeys && <section><OrganizationKeysSection organizationId={organizationId} /></section>}
+        {showApps && <section><OrganizationAppsSection organizationId={organizationId} /></section>}
+      </div>
+    </>
+  );
+}
+
+function OrganizationKeysSection({ organizationId }: { organizationId: string }) {
   const keys = useQuery({
     queryKey: ["organization-api-keys", organizationId],
-    enabled: !!organization,
     queryFn: () => platformApi("platform/organizations/credentials/list", { organizationId }),
   });
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const triggerRef = useRef<HTMLElement | null>(null);
-  if (organizations.isLoading) return <LoadingNote />;
-  if (!organization) return (
-    <>
-      <PageHeader title="API keys" />
-      <p role="alert">This organization is unavailable or you do not have permission to administer it.</p>
-    </>
-  );
   const selected = keys.data?.credentials.find((key) => key.id === selectedId) ?? null;
   return (
     <>
-      <PageHeader title="API keys" description={`${organization.name} · Every key that can sign in to this organization, and whose it is.`} />
+      <SectionHeader title="API keys" />
       <p className="mb-6 max-w-3xl text-sm text-muted-foreground">
         Keys are created by their owners. People create keys that act as themselves under{" "}
         <Link className="underline" to="/settings#api-keys">Settings → API keys</Link>. Service-user keys are created from

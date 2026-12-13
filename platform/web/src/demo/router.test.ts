@@ -1125,6 +1125,16 @@ it("supports service user lifecycle and grants in the organization demo", async 
   expect((await call("POST", `${path}/${serviceUser.id}/credentials`, { name: "automation" })).status).toBe(400);
 });
 
+it("lists no apps and refuses to issue app secrets in the demo", async () => {
+  const { call } = await boot();
+  const path = "/api/v1/platform/organizations/demo-organization/apps";
+  expect((await call("GET", path)).json).toEqual({ apps: [] });
+  const created = await call("POST", path, { name: "Dashboard", redirectUris: ["https://app.example.test/callback"], universes: { kind: "organization" } });
+  expect(created.status).toBe(400);
+  expect((created.json as { error: string }).error).toMatch(/cannot issue client secrets/);
+  expect((await call("PATCH", `${path}/client`, { enabled: false })).status).toBe(404);
+});
+
 it("clears expiry explicitly before enabling protection in the demo", async () => {
   const { store, call } = await boot();
   const universe = store.universe(SOFTWARE_FACTORY_UNIVERSE_ID)!.universe;

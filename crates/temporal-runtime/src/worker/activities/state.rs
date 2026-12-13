@@ -421,13 +421,19 @@ impl ActivityState {
         let private_networks = McpPrivateNetworkPolicy::from_env().map_err(anyhow::Error::msg)?;
         // The MCP servers installed on environments are reached over the same
         // worker route as every other environment activity.
-        let environment_servers = Arc::new(EnvironmentMcp::new(Arc::new(GatewayDialer {
-            resolver: crate::environments::resolver::EnvironmentResolver::from_pg_store(
+        let environment_servers = Arc::new(
+            EnvironmentMcp::new(Arc::new(GatewayDialer {
+                resolver: crate::environments::resolver::EnvironmentResolver::from_pg_store(
+                    store.clone(),
+                ),
+                gateway: gateway.clone(),
+                universe_id: store.config().universe_id,
+            }))
+            .with_credentials(EnvironmentCredentialResolver::from_pg_store(
                 store.clone(),
-            ),
-            gateway: gateway.clone(),
-            universe_id: store.config().universe_id,
-        })));
+                vaults.clone(),
+            )),
+        );
         let runtime_inventory = Arc::new(
             RuntimeMcpInventoryResolver::new(
                 mcp_servers.clone(),

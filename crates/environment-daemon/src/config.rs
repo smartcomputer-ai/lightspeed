@@ -412,7 +412,7 @@ pub fn scrubbed_env_names() -> Vec<String> {
     names
 }
 
-fn is_scrubbed_env_name(name: &str) -> bool {
+pub(crate) fn is_scrubbed_env_name(name: &str) -> bool {
     // Windows environment names are case-insensitive. Match only the token
     // variables themselves and their named/file forms, not similar names.
     #[cfg(windows)]

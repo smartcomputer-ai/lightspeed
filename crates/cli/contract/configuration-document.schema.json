@@ -1317,6 +1317,100 @@
       "additionalProperties": false,
       "description": "Platform only. The configuration of one organization. A field left out is not managed by the document.",
       "properties": {
+        "apps": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "handle": {
+                "maxLength": 63,
+                "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+                "type": "string"
+              },
+              "name": {
+                "maxLength": 120,
+                "minLength": 1,
+                "type": "string"
+              },
+              "redirectUris": {
+                "description": "Where the Platform may send authorization codes, compared exactly. https, or http on localhost for development.",
+                "items": {
+                  "format": "uri",
+                  "maxLength": 2000,
+                  "type": "string"
+                },
+                "maxItems": 20,
+                "minItems": 1,
+                "type": "array"
+              },
+              "secretFrom": {
+                "$ref": "#/definitions/SecretSource"
+              },
+              "tokenEndpointAuthMethod": {
+                "description": "How the app presents its secret at the token endpoint. Default client_secret_basic.",
+                "enum": [
+                  "client_secret_basic",
+                  "client_secret_post"
+                ],
+                "type": "string"
+              },
+              "universes": {
+                "description": "The universes the app's tokens can reach. Inside them, the signed-in person's own current access applies.",
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "kind": {
+                        "const": "selected",
+                        "type": "string"
+                      },
+                      "universeIds": {
+                        "description": "Runtime universe ids in the organization.",
+                        "items": {
+                          "format": "uuid",
+                          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                          "type": "string"
+                        },
+                        "maxItems": 1000,
+                        "type": "array"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "universeIds"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "kind": {
+                        "const": "organization",
+                        "description": "Every universe in the organization, including ones created later.",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "redirectUris",
+              "universes",
+              "handle",
+              "secretFrom"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
         "baseUniverseRole": {
           "anyOf": [
             {

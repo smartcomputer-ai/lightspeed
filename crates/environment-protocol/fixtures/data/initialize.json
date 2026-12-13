@@ -1,13 +1,13 @@
 {
   "params": {
-    "protocolVersion": 6,
+    "protocolVersion": 7,
     "clientInfo": {
       "name": "lightspeed-runtime",
       "version": "0.5.0"
     }
   },
   "response": {
-    "protocolVersion": 6,
+    "protocolVersion": 7,
     "plane": "data",
     "daemonInstanceId": "envd_01jb8x7k2m",
     "serverInfo": {
@@ -123,11 +123,11 @@
   },
   "error": {
     "code": -32005,
-    "message": "protocol version 5 is not supported; this peer speaks 6",
+    "message": "protocol version 6 is not supported; this peer speaks 7",
     "data": {
       "kind": "versionMismatch",
-      "expected": 6,
-      "received": 5
+      "expected": 7,
+      "received": 6
     }
   }
 }

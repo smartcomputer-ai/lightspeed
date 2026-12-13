@@ -41,6 +41,27 @@ PLATFORM_OPERATIONS: dict[str, Any] = {'platform/session/read': {'method': 'GET'
  'platform/service-users/credentials/revoke': {'method': 'DELETE',
                                                'path': '/api/v1/platform/organizations/{organizationId}/service-users/{serviceUserId}/credentials/{keyId}',
                                                'helper': {'name': 'revokeServiceUserApiKey'}},
+ 'platform/organizations/apps/put': {'method': 'PUT',
+                                     'path': '/api/v1/platform/organizations/{organizationId}/apps/by-handle/{handle}',
+                                     'helper': {'name': 'putOrganizationApp'}},
+ 'platform/organizations/apps/list': {'method': 'GET',
+                                      'path': '/api/v1/platform/organizations/{organizationId}/apps',
+                                      'helper': {'name': 'listOrganizationApps'}},
+ 'platform/organizations/apps/create': {'method': 'POST',
+                                        'path': '/api/v1/platform/organizations/{organizationId}/apps',
+                                        'helper': {'name': 'createOrganizationApp'}},
+ 'platform/organizations/apps/read': {'method': 'GET',
+                                      'path': '/api/v1/platform/organizations/{organizationId}/apps/{clientId}',
+                                      'helper': {'name': 'readOrganizationApp'}},
+ 'platform/organizations/apps/update': {'method': 'PATCH',
+                                        'path': '/api/v1/platform/organizations/{organizationId}/apps/{clientId}',
+                                        'helper': {'name': 'updateOrganizationApp'}},
+ 'platform/organizations/apps/rotate-secret': {'method': 'POST',
+                                               'path': '/api/v1/platform/organizations/{organizationId}/apps/{clientId}/rotate-secret',
+                                               'helper': {'name': 'rotateOrganizationAppSecret'}},
+ 'platform/organizations/apps/delete': {'method': 'DELETE',
+                                        'path': '/api/v1/platform/organizations/{organizationId}/apps/{clientId}',
+                                        'helper': {'name': 'deleteOrganizationApp'}},
  'platform/settings/list': {'method': 'GET',
                             'path': '/api/v1/platform/settings',
                             'helper': {'name': 'listPlatformSettings'}},
@@ -208,6 +229,27 @@ class PlatformApi:
 
     async def revoke_service_user_api_key(self, params: Api.PlatformServiceUsersCredentialsRevokeParams, *, headers: HeadersInput | None = None) -> Api.PlatformServiceUsersCredentialsRevokeResult:
         return cast(Api.PlatformServiceUsersCredentialsRevokeResult, await self._invoke('platform/service-users/credentials/revoke', dict(params or {}), headers))
+
+    async def put_organization_app(self, params: Api.PlatformOrganizationsAppsPutParams, *, headers: HeadersInput | None = None) -> Api.PlatformOrganizationsAppsPutResult:
+        return cast(Api.PlatformOrganizationsAppsPutResult, await self._invoke('platform/organizations/apps/put', dict(params or {}), headers))
+
+    async def list_organization_apps(self, params: Api.PlatformOrganizationsAppsListParams, *, headers: HeadersInput | None = None) -> Api.PlatformOrganizationsAppsListResult:
+        return cast(Api.PlatformOrganizationsAppsListResult, await self._invoke('platform/organizations/apps/list', dict(params or {}), headers))
+
+    async def create_organization_app(self, params: Api.PlatformOrganizationsAppsCreateParams, *, headers: HeadersInput | None = None) -> Api.PlatformOrganizationsAppsCreateResult:
+        return cast(Api.PlatformOrganizationsAppsCreateResult, await self._invoke('platform/organizations/apps/create', dict(params or {}), headers))
+
+    async def read_organization_app(self, params: Api.PlatformOrganizationsAppsReadParams, *, headers: HeadersInput | None = None) -> Api.PlatformOrganizationsAppsReadResult:
+        return cast(Api.PlatformOrganizationsAppsReadResult, await self._invoke('platform/organizations/apps/read', dict(params or {}), headers))
+
+    async def update_organization_app(self, params: Api.PlatformOrganizationsAppsUpdateParams, *, headers: HeadersInput | None = None) -> Api.PlatformOrganizationsAppsUpdateResult:
+        return cast(Api.PlatformOrganizationsAppsUpdateResult, await self._invoke('platform/organizations/apps/update', dict(params or {}), headers))
+
+    async def rotate_organization_app_secret(self, params: Api.PlatformOrganizationsAppsRotateSecretParams, *, headers: HeadersInput | None = None) -> Api.PlatformOrganizationsAppsRotateSecretResult:
+        return cast(Api.PlatformOrganizationsAppsRotateSecretResult, await self._invoke('platform/organizations/apps/rotate-secret', dict(params or {}), headers))
+
+    async def delete_organization_app(self, params: Api.PlatformOrganizationsAppsDeleteParams, *, headers: HeadersInput | None = None) -> Api.PlatformOrganizationsAppsDeleteResult:
+        return cast(Api.PlatformOrganizationsAppsDeleteResult, await self._invoke('platform/organizations/apps/delete', dict(params or {}), headers))
 
     async def list_platform_settings(self, params: Api.PlatformSettingsListParams | None = None, *, headers: HeadersInput | None = None) -> Api.PlatformSettingsListResult:
         return cast(Api.PlatformSettingsListResult, await self._invoke('platform/settings/list', dict(params or {}), headers))

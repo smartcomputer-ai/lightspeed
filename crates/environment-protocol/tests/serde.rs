@@ -36,7 +36,7 @@ fn decode<T: DeserializeOwned>(value: &Value) -> T {
 
 #[test]
 fn data_and_controller_versions_are_independent() {
-    assert_eq!(ENVD_PROTOCOL_VERSION, 6);
+    assert_eq!(ENVD_PROTOCOL_VERSION, 7);
     assert_eq!(CONTROLLER_PROTOCOL_VERSION, 4);
 }
 
@@ -347,7 +347,6 @@ fn server_start_only_selects_an_environment_defined_command() {
         ("command", json!({"argv": ["other-server"]})),
         ("argv", json!(["other-server"])),
         ("env", json!({"SERVER_HOME": "/other"})),
-        ("secretEnv", json!({"TOKEN": "placeholder"})),
     ] {
         let mut override_start = start.clone();
         override_start[field] = value;
@@ -356,6 +355,15 @@ fn server_start_only_selects_an_environment_defined_command() {
             "server/start accepted a launch definition override through {field}"
         );
     }
+}
+
+#[test]
+fn server_start_serializes_secret_env_without_exposing_values_in_debug() {
+    let mut params = fixture("data/server.start.json")["params"].clone();
+    params["secretEnv"] = json!({"TOKEN": "placeholder"});
+    let start: StartServerParams = decode(&params);
+    assert_eq!(serde_json::to_value(&start).unwrap(), params);
+    assert!(!format!("{start:?}").contains("placeholder"));
 }
 
 #[test]

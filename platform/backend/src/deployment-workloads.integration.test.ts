@@ -166,7 +166,7 @@ it("lists every shared organization's id, handle and name only to a deployment w
 function operationRequests() {
   const values: Record<string, string> = {
     organizationId: "organization-a", universe: "work", vault: "team", template: "starter", key: "sharedUniverseQuota",
-    userId: "nobody", serviceUserId, grantId: crypto.randomUUID(), credentialId: crypto.randomUUID(), keyId: "key",
+    userId: "nobody", serviceUserId, grantId: crypto.randomUUID(), credentialId: crypto.randomUUID(), keyId: "key", clientId: "lsapp_absent", handle: "guide",
   };
   const bodies: Partial<Record<PlatformOperationId, Record<string, unknown>>> = {
     "platform/credentials/create": { name: "pipeline" },
@@ -179,6 +179,9 @@ function operationRequests() {
     "platform/organizations/members/put": { role: "member" },
     "platform/organizations/service-users/create": { name: "robot" },
     "platform/organizations/service-users/update": { enabled: false },
+    "platform/organizations/apps/create": { name: "App", redirectUris: ["https://app.example/callback"], universes: { kind: "organization" } },
+    "platform/organizations/apps/put": { name: "App", redirectUris: ["https://app.example/callback"], universes: { kind: "organization" }, clientSecret: "lsc_" + "x".repeat(48) },
+    "platform/organizations/apps/update": { enabled: false },
     "platform/service-users/federated-credentials/put": { issuer: "cluster", subject: "system:serviceaccount:elsewhere:x" },
     "platform/universes/adopt": { lightspeedUniverseId: crypto.randomUUID(), name: "Adopted", initialOwner: { kind: "user", id: "nobody" } },
     "platform/universes/create": { name: "New universe" },

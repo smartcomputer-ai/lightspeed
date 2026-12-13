@@ -26,6 +26,8 @@ pub(super) fn catalog() -> Value {
                 $start.CreateNoWindow = $true
                 $child = [Diagnostics.Process]::Start($start)
                 [Console]::WriteLine($child.Id)
+            } elseif ($line -eq 'check-secret') {
+                [Console]::WriteLine(($env:LS_TEST_TOKEN -ceq 'fixture-token'))
             } else {
                 [Console]::WriteLine(($env:LIGHTSPEED_SERVER_KEY + '|' + $line))
             }
@@ -52,22 +54,27 @@ pub(super) async fn round_trip(daemon: &mut Daemon) {
     assert_eq!(mcp.driver.as_str(), "mcp");
 
     let agent_id = ServerInstanceId::new("windows-agent-smoke").unwrap();
-    let agent_start = StartServerParams::named(
+    let mut agent_start = StartServerParams::named(
         agent.driver.clone(),
         agent.name.clone(),
         agent_id.clone(),
         Some(daemon.path("")),
     );
+    agent_start
+        .secret_env
+        .insert("LS_TEST_TOKEN".into(), "fixture-token".into());
     let mcp_start = StartServerParams {
         driver: mcp.driver.clone(),
         name: mcp.name.clone(),
         instance: ServerInstanceSelection::Key {
+            reuse_only: false,
             key: ServerKey::new("windows-mcp-smoke").unwrap(),
             start_id: ServerOperationId::new("start").unwrap(),
             idle_stop_ms: 60_000,
         },
         release: JournalRelease::Timed,
         cwd: None,
+        secret_env: Default::default(),
     };
     let started = daemon.client.start_server(&agent_start).await.unwrap();
     assert_eq!(started.state, ServerInstanceState::Running {});
@@ -76,6 +83,9 @@ pub(super) async fn round_trip(daemon: &mut Daemon) {
     assert!(send(daemon, &agent_id, "echo", b"hello").await.replayed);
     let page = read(daemon, &agent_id, echo.written_after).await;
     assert_eq!(message(&page), b"|hello\r");
+    let probe = send(daemon, &agent_id, "check", b"check-secret").await;
+    let page = read(daemon, &agent_id, probe.written_after).await;
+    assert_eq!(message(&page), b"True\r");
     daemon
         .client
         .stop_server(&StopServerParams {

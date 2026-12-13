@@ -128,3 +128,46 @@ it("preserves the device code through company success and error callbacks", asyn
   expect(new URL(request.callbackURL).searchParams.get("user_code")).toBe("ABCD-EFGH");
   expect(new URL(request.errorCallbackURL).searchParams.get("returnTo")).toBe(returnTo);
 });
+
+const appQuery = "client_id=app&exp=1&ba_param=ba_param&ba_param=client_id&ba_param=exp&sig=abc";
+it("resumes an app's authorization through company sign-in", async () => {
+  mocks.config.data.autoSignIn = false;
+  window.history.replaceState({}, "", `/app/login?${appQuery}`);
+  await render();
+  expect(container.textContent).toContain("Sign in to continue to an app");
+  await act(async () => button("Sign in with your company account").click());
+  const request = mocks.social.mock.calls[0]![0] as { errorCallbackURL: string; fetchOptions: { body: { oauth_query: string } } };
+  expect(request.fetchOptions.body.oauth_query).toBe(appQuery);
+  expect(new URL(request.errorCallbackURL).search).toBe(`?${appQuery}`);
+});
+it("starts automatic company sign-in for an app's authorization", async () => {
+  window.history.replaceState({}, "", `/app/login?${appQuery}`);
+  await render();
+  expect(mocks.social).toHaveBeenCalledTimes(1);
+  expect(mocks.social).toHaveBeenCalledWith(expect.objectContaining({ fetchOptions: { body: { oauth_query: appQuery } } }));
+});
+it("continues to the app after a password sign-in that resumed its authorization", async () => {
+  mocks.config.data.sso = false;
+  mocks.config.data.password = "local";
+  window.history.replaceState({}, "", `/app/login?${appQuery}`);
+  const assign = vi.fn();
+  vi.stubGlobal("location", { ...window.location, search: `?${appQuery}`, origin: window.location.origin, assign });
+  mocks.email.mockResolvedValue({ data: { redirect: true, url: "https://app.example.test/callback?code=xyz" } });
+  await render();
+  const [email, password] = [...container.querySelectorAll("input")];
+  await act(async () => {
+    for (const [input, value] of [[email!, "admin@example.test"], [password!, "secret"]] as const) {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+  });
+  await act(async () => container.querySelector("form")!.requestSubmit());
+  expect(mocks.email).toHaveBeenCalledWith({ email: "admin@example.test", password: "secret", fetchOptions: { body: { oauth_query: appQuery } } });
+  expect(assign).toHaveBeenCalledWith("https://app.example.test/callback?code=xyz");
+});
+it("sends no app request on an ordinary sign-in", async () => {
+  await render();
+  expect(container.textContent).not.toContain("continue to an app");
+  await act(async () => button("Sign in with your company account").click());
+  expect(mocks.social).toHaveBeenCalledWith(expect.objectContaining({ fetchOptions: undefined }));
+});

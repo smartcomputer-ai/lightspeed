@@ -118,3 +118,17 @@ it("manages bindings within an organization and includes the non-secret declarat
     "federatedCredential.put",
   ]);
 });
+
+it("provisions an organization app with a federated service user subject to its operation restrictions", async () => {
+  const id = crypto.randomUUID();
+  await fixture.db.insert(schema.organization).values({ id, slug: id, name: "Guides", createdAt: new Date() });
+  const [installer] = await fixture.db.insert(schema.serviceUsers).values({ organizationId: id, name: "GitOps", role: "admin" }).returning();
+  await fixture.db.insert(schema.federatedCredentials).values({ serviceUserId: installer!.id, issuer: issuer.issuer,
+    subject: "guide-installer", restrictions: { operations: ["platform/organizations/apps/put"] } });
+  const headers = { authorization: `Bearer ${await issuer.mint({ sub: "guide-installer" })}`, "content-type": "application/json" };
+  const path = `/api/v1/platform/organizations/${id}/apps`;
+  const body = { name: "Guide", clientSecret: "lsc_" + "a".repeat(48), redirectUris: ["https://guide.example/callback"], universes: { kind: "organization" } };
+  const response = await fixture.app.request(path + "/by-handle/guide", { method: "PUT", headers, body: JSON.stringify(body) });
+  expect(response.status, await response.clone().text()).toBe(200);
+  expect((await fixture.app.request(path, { headers })).status).toBe(403);
+});

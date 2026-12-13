@@ -299,7 +299,7 @@ fn token_audience_for_credential(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use async_trait::async_trait;
     use credentials::{
         CreateCredentialProviderRecord, CreateCredentialRecord, CredentialExposure, CredentialId,
@@ -499,13 +499,27 @@ mod tests {
         }
     }
 
+    pub(crate) async fn model_api_key_resolver(
+        environment_id: &EnvironmentId,
+    ) -> EnvironmentCredentialResolver {
+        resolver(
+            model_api_key_vaults().await,
+            vec![model_api_key_binding(environment_id)],
+        )
+    }
+
+    pub(crate) async fn missing_model_api_key_resolver(
+        environment_id: &EnvironmentId,
+    ) -> EnvironmentCredentialResolver {
+        let vaults = Arc::new(MemoryVaults::new());
+        declare_model_api_key(&vaults.memory(UNIVERSE), None, None).await;
+        resolver(vaults, vec![model_api_key_binding(environment_id)])
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn resolves_credentials_from_environment_without_session_scope() {
         let environment_id = EnvironmentId::new("environment_1");
-        let resolver = resolver(
-            model_api_key_vaults().await,
-            vec![model_api_key_binding(&environment_id)],
-        );
+        let resolver = model_api_key_resolver(&environment_id).await;
 
         let resolved = resolver
             .resolve_secret_env(&environment_id, &BTreeMap::new())
@@ -637,9 +651,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_bound_model_provider_without_its_key_says_so_when_a_command_runs() {
         let environment_id = EnvironmentId::new("environment_1");
-        let vaults = Arc::new(MemoryVaults::new());
-        declare_model_api_key(&vaults.memory(UNIVERSE), None, None).await;
-        let resolver = resolver(vaults, vec![model_api_key_binding(&environment_id)]);
+        let resolver = missing_model_api_key_resolver(&environment_id).await;
 
         let error = resolver
             .resolve_secret_env(&environment_id, &BTreeMap::new())

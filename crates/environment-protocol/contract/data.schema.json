@@ -3916,6 +3916,10 @@
             "key": {
               "$ref": "#/definitions/ServerKey"
             },
+            "reuseOnly": {
+              "description": "Return the live instance without starting a new generation. A\nconfigured server with no live instance returns `notFound` without\na reason, distinct from an unconfigured server (`unknownServer`).",
+              "type": "boolean"
+            },
             "startId": {
               "allOf": [
                 {
@@ -4434,6 +4438,13 @@
             }
           ],
           "description": "How the instance's journal is released. A keyed start that finds a\nlive instance must name that instance's mode."
+        },
+        "secretEnv": {
+          "additionalProperties": {
+            "$ref": "#/definitions/SecretString"
+          },
+          "description": "Credentials supplied only to a newly launched process. Existing\ninstances keep their environment. Values are omitted from start receipts.\nLiteral nonempty values are masked in stderr. A stdout frame containing\none fails the instance before journaling rather than rewriting the frame.",
+          "type": "object"
         }
       },
       "required": [
@@ -5231,6 +5242,6 @@
       "type": "object"
     }
   },
-  "description": "Every wire type of the data plane, protocol version 6.",
+  "description": "Every wire type of the data plane, protocol version 7.",
   "title": "Lightspeed environment data plane"
 }

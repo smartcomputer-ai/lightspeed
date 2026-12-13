@@ -13,6 +13,13 @@ export interface PlatformOperationMap {
   "platform/service-users/credentials/replace": { params: T.PlatformServiceUsersCredentialsReplaceParams; result: T.PlatformServiceUsersCredentialsReplaceResult };
   "platform/service-users/credentials/put": { params: T.PlatformServiceUsersCredentialsPutParams; result: T.PlatformServiceUsersCredentialsPutResult };
   "platform/service-users/credentials/revoke": { params: T.PlatformServiceUsersCredentialsRevokeParams; result: T.PlatformServiceUsersCredentialsRevokeResult };
+  "platform/organizations/apps/put": { params: T.PlatformOrganizationsAppsPutParams; result: T.PlatformOrganizationsAppsPutResult };
+  "platform/organizations/apps/list": { params: T.PlatformOrganizationsAppsListParams; result: T.PlatformOrganizationsAppsListResult };
+  "platform/organizations/apps/create": { params: T.PlatformOrganizationsAppsCreateParams; result: T.PlatformOrganizationsAppsCreateResult };
+  "platform/organizations/apps/read": { params: T.PlatformOrganizationsAppsReadParams; result: T.PlatformOrganizationsAppsReadResult };
+  "platform/organizations/apps/update": { params: T.PlatformOrganizationsAppsUpdateParams; result: T.PlatformOrganizationsAppsUpdateResult };
+  "platform/organizations/apps/rotate-secret": { params: T.PlatformOrganizationsAppsRotateSecretParams; result: T.PlatformOrganizationsAppsRotateSecretResult };
+  "platform/organizations/apps/delete": { params: T.PlatformOrganizationsAppsDeleteParams; result: T.PlatformOrganizationsAppsDeleteResult };
   "platform/settings/list": { params: T.PlatformSettingsListParams; result: T.PlatformSettingsListResult };
   "platform/settings/put": { params: T.PlatformSettingsPutParams; result: T.PlatformSettingsPutResult };
   "platform/organizations/list": { params: T.PlatformOrganizationsListParams; result: T.PlatformOrganizationsListResult };
@@ -106,6 +113,34 @@ export const PLATFORM_OPERATIONS = {
   "platform/service-users/credentials/revoke": {
     "method": "DELETE",
     "path": "/api/v1/platform/organizations/{organizationId}/service-users/{serviceUserId}/credentials/{keyId}"
+  },
+  "platform/organizations/apps/put": {
+    "method": "PUT",
+    "path": "/api/v1/platform/organizations/{organizationId}/apps/by-handle/{handle}"
+  },
+  "platform/organizations/apps/list": {
+    "method": "GET",
+    "path": "/api/v1/platform/organizations/{organizationId}/apps"
+  },
+  "platform/organizations/apps/create": {
+    "method": "POST",
+    "path": "/api/v1/platform/organizations/{organizationId}/apps"
+  },
+  "platform/organizations/apps/read": {
+    "method": "GET",
+    "path": "/api/v1/platform/organizations/{organizationId}/apps/{clientId}"
+  },
+  "platform/organizations/apps/update": {
+    "method": "PATCH",
+    "path": "/api/v1/platform/organizations/{organizationId}/apps/{clientId}"
+  },
+  "platform/organizations/apps/rotate-secret": {
+    "method": "POST",
+    "path": "/api/v1/platform/organizations/{organizationId}/apps/{clientId}/rotate-secret"
+  },
+  "platform/organizations/apps/delete": {
+    "method": "DELETE",
+    "path": "/api/v1/platform/organizations/{organizationId}/apps/{clientId}"
   },
   "platform/settings/list": {
     "method": "GET",

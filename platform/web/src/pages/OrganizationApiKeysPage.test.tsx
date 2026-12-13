@@ -6,12 +6,13 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 const { organizationActions } = await vi.hoisted(() => import("@lightspeed-ai/platform-shared"));
 import { OrganizationApiKeysPage } from "./OrganizationApiKeysPage";
+import type { OrganizationAction } from "@lightspeed-ai/platform-shared";
 import { waitForUi } from "@/test/wait-for-ui";
 
-const mocks = vi.hoisted(() => ({ api: vi.fn(), role: "admin" }));
+const mocks = vi.hoisted(() => ({ api: vi.fn(), role: "admin", actions: undefined as OrganizationAction[] | undefined }));
 vi.mock("@/lib/platform-api", () => ({
   platformApi: mocks.api,
-  useOrganizations: () => ({ data: { organizations: [{ id: "team", name: "Team", role: mocks.role, actions: [...organizationActions([mocks.role as never])] }] } }),
+  useOrganizations: () => ({ data: { organizations: [{ id: "team", name: "Team", role: mocks.role, actions: mocks.actions ?? [...organizationActions([mocks.role as never])] }] } }),
 }));
 vi.mock("@/lib/universes", () => ({ useUniverses: () => ({ data: [] }) }));
 const key = (id: string, owner: unknown) => ({
@@ -26,7 +27,8 @@ beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }));
   mocks.role = "admin";
-  mocks.api.mockReset().mockResolvedValue({ credentials: [
+  mocks.actions = undefined;
+  mocks.api.mockReset().mockImplementation(async operation => operation.endsWith("apps/list") ? { apps: [] } : { credentials: [
     key("person", { kind: "user", id: "ada", name: "Ada", email: "ada@example.test" }),
     key("robot", { kind: "serviceUser", id: "robot", name: "Deployer", enabled: true }),
   ] });
@@ -59,6 +61,7 @@ it("lists every key that reaches the organization with its owner, and explains w
   await show();
   await waitForUi(() => expect(rows()).toHaveLength(2));
   expect(mocks.api).toHaveBeenCalledWith("platform/organizations/credentials/list", { organizationId: "team" });
+  expect([...container.querySelectorAll("h2")].map(title => title.textContent)).toEqual(["API keys", "Apps"]);
   expect(rows()[0]!.textContent).toContain("ada@example.test");
   expect(rows()[1]!.textContent).toContain("Service user");
   expect(container.textContent).toContain("Keys are created by their owners");
@@ -83,4 +86,15 @@ it("refuses an organization the caller does not administer without fetching keys
   await show();
   expect(container.querySelector('[role="alert"]')?.textContent).toContain("unavailable");
   expect(mocks.api).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["manageMembers", "API keys", "platform/organizations/credentials/list"],
+  ["manageServiceUsers", "Apps", "platform/organizations/apps/list"],
+] as const)("only loads the section available through %s", async (action, title, operation) => {
+  mocks.actions = [action];
+  await show();
+  await waitForUi(() => expect(mocks.api).toHaveBeenCalledWith(operation, { organizationId: "team" }));
+  expect([...container.querySelectorAll("h2")].map(heading => heading.textContent)).toEqual([title]);
+  expect(mocks.api).toHaveBeenCalledTimes(1);
 });

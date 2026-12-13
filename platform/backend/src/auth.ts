@@ -7,6 +7,8 @@ import { betterAuth, type BetterAuthOptions } from "better-auth";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { admin } from "better-auth/plugins/admin";
 import { bearer } from "better-auth/plugins/bearer";
+import { jwt } from "better-auth/plugins/jwt";
+import { oauthProvider } from "@better-auth/oauth-provider";
 import { genericOAuth } from "better-auth/plugins/generic-oauth";
 import { organization } from "better-auth/plugins/organization";
 import { and, eq, sql } from "drizzle-orm";
@@ -18,6 +20,8 @@ import { auditIdentity } from "./identity-audit.js";
 import { hasPlatformAdminRole } from "./context.js";
 import { deploymentActions } from "@lightspeed-ai/platform-shared";
 import { CLI_CLIENT_ID, DEVICE_AUTH_PATHS, deviceAuthorizationPlugin, deviceProtocolError, readDeviceBody } from "./device-authorization.js";
+import { OAUTH_PROVIDER_PATHS, handleOAuthProviderRequest } from "./oauth-provider-gate.js";
+import { issuer, oauthProviderOptions } from "./oauth-apps.js";
 
 interface AuthRequest {
   identity?: LoginIdentity;
@@ -111,6 +115,11 @@ export function createAuth(db: Db, env: ServerEnv) {
     plugins: [
       organization({ allowUserToCreateOrganization: false, creatorRole: "admin", schema: { organization: { additionalFields: organizationFields } } }), admin(), bearer(),
       apiKey(apiKeyConfigurations(env)),
+      // Signs OpenID Connect ID tokens for apps (RS256, widely supported).
+      // Access tokens stay opaque: the wrapper refuses the `resource`
+      // parameter that would make the provider issue JWT access tokens.
+      jwt({ jwks: { keyPairConfig: { alg: "RS256", modulusLength: 2048 } }, jwt: { issuer: issuer(env) }, disableSettingJwtHeader: true }),
+      oauthProvider(oauthProviderOptions(db, env)),
       deviceAuthorizationPlugin(db, env, identity => {
         const state = requests.getStore();
         if (!state) throw new Error("Device session redemption requires the vetted HTTP entry point");
@@ -181,6 +190,13 @@ export function createAuth(db: Db, env: ServerEnv) {
       headers.set("cache-control", "no-store"); headers.set("pragma", "no-cache");
       return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
     }
+    if (OAUTH_PROVIDER_PATHS.has(path)) {
+      return handleOAuthProviderRequest(request, path, { db, env, handler: auth.handler,
+        browserSession: async (headers) => {
+          const current = await auth.api.getSession({ headers });
+          return !!current && current.session.sessionKind === "browser" && sessionAllowed(current, env) && principalAllowed(current.user, env);
+        } });
+    }
     const callback = path === `/callback/${providerId}` || (!oidc && env.github && path === "/callback/github");
     if (!servedPaths.has(path) && !callback) return errorResponse("not found", 404);
     // Browser auth endpoints never accept bearer sessions. CLI sessions enter
@@ -195,6 +211,8 @@ export function createAuth(db: Db, env: ServerEnv) {
     if (request.method === "POST" && !callback) {
       try { body = await request.clone().json() as Record<string, any>; } catch { return errorResponse("Invalid request", 400); }
       if (!body || typeof body !== "object" || Array.isArray(body)) return errorResponse("Invalid request", 400);
+      // A signed app authorization request resumes only through sign-in.
+      if ("oauth_query" in body && (typeof body.oauth_query !== "string" || (path !== "/sign-in/email" && path !== "/sign-in/social"))) return errorResponse("Invalid request", 400);
     }
     const publicPath = path === "/sign-in/email" || path === "/sign-in/social" || callback;
     const current = publicPath ? null : await auth.api.getSession({ headers: request.headers });
@@ -215,7 +233,8 @@ export function createAuth(db: Db, env: ServerEnv) {
     if (path === "/sign-in/social") {
       if (body.idToken || body.provider !== (oidc ? providerId : "github") || (!oidc && !env.github)) return errorResponse("Unsupported sign-in");
       // Resource, scopes and protocol parameters belong to deployment config.
-      body = { provider: body.provider, callbackURL: body.callbackURL, errorCallbackURL: body.errorCallbackURL };
+      body = { provider: body.provider, callbackURL: body.callbackURL, errorCallbackURL: body.errorCallbackURL,
+        ...(typeof body.oauth_query === "string" ? { oauth_query: body.oauth_query } : {}) };
       request = new Request(request.url, { method: "POST", headers: request.headers, body: JSON.stringify(body) });
     }
     if (path === "/admin/create-user") {
@@ -261,7 +280,9 @@ export function createAuth(db: Db, env: ServerEnv) {
       const location = response.headers.get("location");
       if (location) {
         const redirect = new URL(location, env.baseUrl);
-        if (redirect.searchParams.has("error")) {
+        // A sign-in that resumed an app authorization redirects to the app;
+        // the app's own error parameters are the provider's to report.
+        if ([env.baseUrl, ...env.trustedOrigins].some(origin => new URL(origin).origin === redirect.origin) && redirect.searchParams.has("error")) {
           redirect.searchParams.delete("error_description");
           redirect.searchParams.set("error", "company_sign_in_failed");
           response.headers.set("location", redirect.href);

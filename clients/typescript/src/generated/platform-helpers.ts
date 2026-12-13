@@ -15,6 +15,13 @@ export const PLATFORM_CLIENT_HELPERS = {
   "replaceServiceUserApiKey": "platform/service-users/credentials/replace",
   "putServiceUserApiKey": "platform/service-users/credentials/put",
   "revokeServiceUserApiKey": "platform/service-users/credentials/revoke",
+  "putOrganizationApp": "platform/organizations/apps/put",
+  "listOrganizationApps": "platform/organizations/apps/list",
+  "createOrganizationApp": "platform/organizations/apps/create",
+  "readOrganizationApp": "platform/organizations/apps/read",
+  "updateOrganizationApp": "platform/organizations/apps/update",
+  "rotateOrganizationAppSecret": "platform/organizations/apps/rotate-secret",
+  "deleteOrganizationApp": "platform/organizations/apps/delete",
   "listPlatformSettings": "platform/settings/list",
   "putPlatformSetting": "platform/settings/put",
   "listOrganizations": "platform/organizations/list",
@@ -94,6 +101,27 @@ export class PlatformHelpers {
   }
   revokeServiceUserApiKey(params: PlatformOperationParams<"platform/service-users/credentials/revoke">, options: CallOptions = {}): Promise<PlatformOperationResult<"platform/service-users/credentials/revoke">> {
     return this.client.call("platform/service-users/credentials/revoke", params, options);
+  }
+  putOrganizationApp(params: PlatformOperationParams<"platform/organizations/apps/put">, options: CallOptions = {}): Promise<PlatformOperationResult<"platform/organizations/apps/put">> {
+    return this.client.call("platform/organizations/apps/put", params, options);
+  }
+  listOrganizationApps(params: PlatformOperationParams<"platform/organizations/apps/list">, options: CallOptions = {}): Promise<PlatformOperationResult<"platform/organizations/apps/list">> {
+    return this.client.call("platform/organizations/apps/list", params, options);
+  }
+  createOrganizationApp(params: PlatformOperationParams<"platform/organizations/apps/create">, options: CallOptions = {}): Promise<PlatformOperationResult<"platform/organizations/apps/create">> {
+    return this.client.call("platform/organizations/apps/create", params, options);
+  }
+  readOrganizationApp(params: PlatformOperationParams<"platform/organizations/apps/read">, options: CallOptions = {}): Promise<PlatformOperationResult<"platform/organizations/apps/read">> {
+    return this.client.call("platform/organizations/apps/read", params, options);
+  }
+  updateOrganizationApp(params: PlatformOperationParams<"platform/organizations/apps/update">, options: CallOptions = {}): Promise<PlatformOperationResult<"platform/organizations/apps/update">> {
+    return this.client.call("platform/organizations/apps/update", params, options);
+  }
+  rotateOrganizationAppSecret(params: PlatformOperationParams<"platform/organizations/apps/rotate-secret">, options: CallOptions = {}): Promise<PlatformOperationResult<"platform/organizations/apps/rotate-secret">> {
+    return this.client.call("platform/organizations/apps/rotate-secret", params, options);
+  }
+  deleteOrganizationApp(params: PlatformOperationParams<"platform/organizations/apps/delete">, options: CallOptions = {}): Promise<PlatformOperationResult<"platform/organizations/apps/delete">> {
+    return this.client.call("platform/organizations/apps/delete", params, options);
   }
   listPlatformSettings(params: PlatformOperationParams<"platform/settings/list"> = {}, options: CallOptions = {}): Promise<PlatformOperationResult<"platform/settings/list">> {
     return this.client.call("platform/settings/list", params, options);

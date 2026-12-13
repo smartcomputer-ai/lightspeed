@@ -215,7 +215,7 @@ function SwitchRow({ id, label, description, checked, disabled, onChange }: {
   );
 }
 
-function Checklist({ label, choices, selected, onChange, empty }: {
+export function Checklist({ label, choices, selected, onChange, empty }: {
   label: string; choices: Choice[]; selected: string[]; onChange: (value: string[]) => void; empty: string;
 }) {
   const [search, setSearch] = useState("");

@@ -22,6 +22,7 @@ import { universeRoutes } from "./routes/universes.js";
 import { registerWebApp } from "./static.js";
 import { sessionAllows } from "./context.js";
 import { publicAuthConfig } from "./auth.js";
+import { OAUTH_AUTHORIZATION_SERVER_METADATA_PATH } from "./oauth-provider-gate.js";
 import { MCP_OAUTH_CLIENT_METADATA_PATH, mcpOAuthCallbackRoutes, mcpOAuthClientMetadata, mcpOAuthRoutes } from "./mcp-oauth.js";
 
 
@@ -46,6 +47,9 @@ export function buildApp(ctx: AppContext) {
   // better-auth owns the rest of /api/auth (sign-in, admin user management,
   // bearer tokens).
   app.on(["GET", "POST"], "/api/auth/*", (c) => ctx.auth.handler(c.req.raw));
+  // "Sign in with Lightspeed" metadata for OAuth clients that use RFC 8414
+  // discovery; OpenID Connect discovery is under /api/auth.
+  app.get(OAUTH_AUTHORIZATION_SERVER_METADATA_PATH, (c) => ctx.auth.handler(c.req.raw));
 
   if (ctx.env.federation) app.route("/", enrollmentRoutes(ctx.db, ctx.env.federation));
 

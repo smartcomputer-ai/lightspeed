@@ -138,5 +138,10 @@ export function organizationRoutes(store: DemoStore) {
     app.get(path, c => c.json({ credentials: [] }));
     app.post(path, c => c.json({ error: "API keys require a deployed Platform. The demo cannot issue credentials." }, 400));
   }
+  // Apps sign people in through a deployed Platform, so the demo has none to list or edit.
+  app.get("/organizations/:organizationId/apps", c => c.json({ apps: [] }));
+  app.post("/organizations/:organizationId/apps", c => c.json({ error: "Apps require a deployed Platform. The demo cannot issue client secrets." }, 400));
+  app.on(["GET", "PATCH", "DELETE"], "/organizations/:organizationId/apps/:clientId", c => c.json({ error: "App not found" }, 404));
+  app.post("/organizations/:organizationId/apps/:clientId/rotate-secret", c => c.json({ error: "App not found" }, 404));
   return app;
 }

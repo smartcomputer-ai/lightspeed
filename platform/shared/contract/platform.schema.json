@@ -68,12 +68,14 @@
                 "cliSession",
                 "personalKey",
                 "serviceUserKey",
-                "federated"
-              ]
+                "federated",
+                "oauthApp"
+              ],
+              "description": "`oauthApp` is a token an organization app obtained when the person signed in to it."
             },
             "id": {
               "type": "string",
-              "description": "The credential's id; for a deployment workload, its name."
+              "description": "The credential's id; for a deployment workload, its name; for an app token, the app's client id."
             }
           },
           "required": [
@@ -213,12 +215,14 @@
                 "cliSession",
                 "personalKey",
                 "serviceUserKey",
-                "federated"
-              ]
+                "federated",
+                "oauthApp"
+              ],
+              "description": "`oauthApp` is a token an organization app obtained when the person signed in to it."
             },
             "id": {
               "type": "string",
-              "description": "The credential's id; for a deployment workload, its name."
+              "description": "The credential's id; for a deployment workload, its name; for an app token, the app's client id."
             }
           },
           "required": [
@@ -1622,6 +1626,977 @@
       },
       "required": [
         "revoked"
+      ],
+      "additionalProperties": false
+    },
+    "PlatformOrganizationsAppsPutParams": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "redirectUris": {
+          "minItems": 1,
+          "maxItems": 20,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 2000,
+            "format": "uri"
+          },
+          "description": "Where the Platform may send authorization codes, compared exactly. https, or http on localhost for development."
+        },
+        "universes": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "const": "selected"
+                },
+                "universeIds": {
+                  "maxItems": 1000,
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "format": "uuid",
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                  },
+                  "description": "Runtime universe ids in the organization."
+                }
+              },
+              "required": [
+                "kind",
+                "universeIds"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "const": "organization",
+                  "description": "Every universe in the organization, including ones created later."
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "additionalProperties": false
+            }
+          ],
+          "description": "The universes the app's tokens can reach. Inside them, the signed-in person's own current access applies."
+        },
+        "tokenEndpointAuthMethod": {
+          "type": "string",
+          "enum": [
+            "client_secret_basic",
+            "client_secret_post"
+          ],
+          "description": "How the app presents its secret at the token endpoint. Default client_secret_basic."
+        },
+        "organizationId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "handle": {
+          "type": "string",
+          "maxLength": 63,
+          "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+        },
+        "clientSecret": {
+          "type": "string",
+          "pattern": "^lsc_[A-Za-z0-9_-]{32,128}$",
+          "description": "App secret from the installer's secret store, with lsc_ followed by 32 to 128 base64url characters."
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "dryRun": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "redirectUris",
+        "universes",
+        "organizationId",
+        "handle",
+        "clientSecret"
+      ],
+      "additionalProperties": false
+    },
+    "PlatformOrganizationsAppsPutResult": {
+      "type": "object",
+      "properties": {
+        "clientId": {
+          "description": "Null when previewing a new registration.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "create",
+            "update",
+            "unchanged"
+          ]
+        },
+        "updated": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "secretReplaced": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "clientId",
+        "action",
+        "updated",
+        "secretReplaced"
+      ],
+      "additionalProperties": false
+    },
+    "PlatformOrganizationsAppsListParams": {
+      "type": "object",
+      "properties": {
+        "organizationId": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "organizationId"
+      ],
+      "additionalProperties": false
+    },
+    "PlatformOrganizationsAppsListResult": {
+      "type": "object",
+      "properties": {
+        "apps": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "handle": {
+                "description": "Stable organization-local handle for a declaratively provisioned app.",
+                "type": "string"
+              },
+              "clientId": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "organizationId": {
+                "type": "string"
+              },
+              "redirectUris": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "universes": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "const": "selected"
+                      },
+                      "universeIds": {
+                        "maxItems": 1000,
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "format": "uuid",
+                          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                        },
+                        "description": "Runtime universe ids in the organization."
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "universeIds"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "const": "organization",
+                        "description": "Every universe in the organization, including ones created later."
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "additionalProperties": false
+                  }
+                ],
+                "description": "The universes the app's tokens can reach. Inside them, the signed-in person's own current access applies."
+              },
+              "tokenEndpointAuthMethod": {
+                "type": "string",
+                "enum": [
+                  "client_secret_basic",
+                  "client_secret_post"
+                ],
+                "description": "How the app presents its secret at the token endpoint. Default client_secret_basic."
+              },
+              "createdBy": {
+                "type": "string"
+              },
+              "createdAt": {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+              },
+              "updatedAt": {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+              }
+            },
+            "required": [
+              "clientId",
+              "name",
+              "organizationId",
+              "redirectUris",
+              "enabled",
+              "universes",
+              "tokenEndpointAuthMethod",
+              "createdBy",
+              "createdAt",
+              "updatedAt"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "apps"
+      ],
+      "additionalProperties": false
+    },
+    "PlatformOrganizationsAppsCreateParams": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "redirectUris": {
+          "minItems": 1,
+          "maxItems": 20,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 2000,
+            "format": "uri"
+          },
+          "description": "Where the Platform may send authorization codes, compared exactly. https, or http on localhost for development."
+        },
+        "universes": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "const": "selected"
+                },
+                "universeIds": {
+                  "maxItems": 1000,
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "format": "uuid",
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                  },
+                  "description": "Runtime universe ids in the organization."
+                }
+              },
+              "required": [
+                "kind",
+                "universeIds"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "const": "organization",
+                  "description": "Every universe in the organization, including ones created later."
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "additionalProperties": false
+            }
+          ],
+          "description": "The universes the app's tokens can reach. Inside them, the signed-in person's own current access applies."
+        },
+        "tokenEndpointAuthMethod": {
+          "type": "string",
+          "enum": [
+            "client_secret_basic",
+            "client_secret_post"
+          ],
+          "description": "How the app presents its secret at the token endpoint. Default client_secret_basic."
+        },
+        "organizationId": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "name",
+        "redirectUris",
+        "universes",
+        "organizationId"
+      ],
+      "additionalProperties": false
+    },
+    "PlatformOrganizationsAppsCreateResult": {
+      "type": "object",
+      "properties": {
+        "app": {
+          "type": "object",
+          "properties": {
+            "handle": {
+              "description": "Stable organization-local handle for a declaratively provisioned app.",
+              "type": "string"
+            },
+            "clientId": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "organizationId": {
+              "type": "string"
+            },
+            "redirectUris": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "universes": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "const": "selected"
+                    },
+                    "universeIds": {
+                      "maxItems": 1000,
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "format": "uuid",
+                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                      },
+                      "description": "Runtime universe ids in the organization."
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "universeIds"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "const": "organization",
+                      "description": "Every universe in the organization, including ones created later."
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ],
+                  "additionalProperties": false
+                }
+              ],
+              "description": "The universes the app's tokens can reach. Inside them, the signed-in person's own current access applies."
+            },
+            "tokenEndpointAuthMethod": {
+              "type": "string",
+              "enum": [
+                "client_secret_basic",
+                "client_secret_post"
+              ],
+              "description": "How the app presents its secret at the token endpoint. Default client_secret_basic."
+            },
+            "createdBy": {
+              "type": "string"
+            },
+            "createdAt": {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+            },
+            "updatedAt": {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+            }
+          },
+          "required": [
+            "clientId",
+            "name",
+            "organizationId",
+            "redirectUris",
+            "enabled",
+            "universes",
+            "tokenEndpointAuthMethod",
+            "createdBy",
+            "createdAt",
+            "updatedAt"
+          ],
+          "additionalProperties": false
+        },
+        "clientSecret": {
+          "type": "string",
+          "description": "Shown once. Store it in the app's secret store."
+        }
+      },
+      "required": [
+        "app",
+        "clientSecret"
+      ],
+      "additionalProperties": false
+    },
+    "PlatformOrganizationsAppsReadParams": {
+      "type": "object",
+      "properties": {
+        "organizationId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "clientId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "organizationId",
+        "clientId"
+      ],
+      "additionalProperties": false
+    },
+    "PlatformOrganizationsAppsReadResult": {
+      "type": "object",
+      "properties": {
+        "app": {
+          "type": "object",
+          "properties": {
+            "handle": {
+              "description": "Stable organization-local handle for a declaratively provisioned app.",
+              "type": "string"
+            },
+            "clientId": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "organizationId": {
+              "type": "string"
+            },
+            "redirectUris": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "universes": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "const": "selected"
+                    },
+                    "universeIds": {
+                      "maxItems": 1000,
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "format": "uuid",
+                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                      },
+                      "description": "Runtime universe ids in the organization."
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "universeIds"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "const": "organization",
+                      "description": "Every universe in the organization, including ones created later."
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ],
+                  "additionalProperties": false
+                }
+              ],
+              "description": "The universes the app's tokens can reach. Inside them, the signed-in person's own current access applies."
+            },
+            "tokenEndpointAuthMethod": {
+              "type": "string",
+              "enum": [
+                "client_secret_basic",
+                "client_secret_post"
+              ],
+              "description": "How the app presents its secret at the token endpoint. Default client_secret_basic."
+            },
+            "createdBy": {
+              "type": "string"
+            },
+            "createdAt": {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+            },
+            "updatedAt": {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+            }
+          },
+          "required": [
+            "clientId",
+            "name",
+            "organizationId",
+            "redirectUris",
+            "enabled",
+            "universes",
+            "tokenEndpointAuthMethod",
+            "createdBy",
+            "createdAt",
+            "updatedAt"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "app"
+      ],
+      "additionalProperties": false
+    },
+    "PlatformOrganizationsAppsUpdateParams": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "redirectUris": {
+          "minItems": 1,
+          "maxItems": 20,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 2000,
+            "format": "uri"
+          },
+          "description": "Where the Platform may send authorization codes, compared exactly. https, or http on localhost for development."
+        },
+        "universes": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "const": "selected"
+                },
+                "universeIds": {
+                  "maxItems": 1000,
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "format": "uuid",
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                  },
+                  "description": "Runtime universe ids in the organization."
+                }
+              },
+              "required": [
+                "kind",
+                "universeIds"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "const": "organization",
+                  "description": "Every universe in the organization, including ones created later."
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "additionalProperties": false
+            }
+          ],
+          "description": "The universes the app's tokens can reach. Inside them, the signed-in person's own current access applies."
+        },
+        "tokenEndpointAuthMethod": {
+          "type": "string",
+          "enum": [
+            "client_secret_basic",
+            "client_secret_post"
+          ],
+          "description": "How the app presents its secret at the token endpoint. Default client_secret_basic."
+        },
+        "enabled": {
+          "description": "Disabling revokes every token the app holds.",
+          "type": "boolean"
+        },
+        "organizationId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "clientId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "organizationId",
+        "clientId"
+      ],
+      "additionalProperties": false
+    },
+    "PlatformOrganizationsAppsUpdateResult": {
+      "type": "object",
+      "properties": {
+        "app": {
+          "type": "object",
+          "properties": {
+            "handle": {
+              "description": "Stable organization-local handle for a declaratively provisioned app.",
+              "type": "string"
+            },
+            "clientId": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "organizationId": {
+              "type": "string"
+            },
+            "redirectUris": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "universes": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "const": "selected"
+                    },
+                    "universeIds": {
+                      "maxItems": 1000,
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "format": "uuid",
+                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                      },
+                      "description": "Runtime universe ids in the organization."
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "universeIds"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "const": "organization",
+                      "description": "Every universe in the organization, including ones created later."
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ],
+                  "additionalProperties": false
+                }
+              ],
+              "description": "The universes the app's tokens can reach. Inside them, the signed-in person's own current access applies."
+            },
+            "tokenEndpointAuthMethod": {
+              "type": "string",
+              "enum": [
+                "client_secret_basic",
+                "client_secret_post"
+              ],
+              "description": "How the app presents its secret at the token endpoint. Default client_secret_basic."
+            },
+            "createdBy": {
+              "type": "string"
+            },
+            "createdAt": {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+            },
+            "updatedAt": {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+            }
+          },
+          "required": [
+            "clientId",
+            "name",
+            "organizationId",
+            "redirectUris",
+            "enabled",
+            "universes",
+            "tokenEndpointAuthMethod",
+            "createdBy",
+            "createdAt",
+            "updatedAt"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "app"
+      ],
+      "additionalProperties": false
+    },
+    "PlatformOrganizationsAppsRotateSecretParams": {
+      "type": "object",
+      "properties": {
+        "organizationId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "clientId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "organizationId",
+        "clientId"
+      ],
+      "additionalProperties": false
+    },
+    "PlatformOrganizationsAppsRotateSecretResult": {
+      "type": "object",
+      "properties": {
+        "app": {
+          "type": "object",
+          "properties": {
+            "handle": {
+              "description": "Stable organization-local handle for a declaratively provisioned app.",
+              "type": "string"
+            },
+            "clientId": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "organizationId": {
+              "type": "string"
+            },
+            "redirectUris": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "universes": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "const": "selected"
+                    },
+                    "universeIds": {
+                      "maxItems": 1000,
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "format": "uuid",
+                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                      },
+                      "description": "Runtime universe ids in the organization."
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "universeIds"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "const": "organization",
+                      "description": "Every universe in the organization, including ones created later."
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ],
+                  "additionalProperties": false
+                }
+              ],
+              "description": "The universes the app's tokens can reach. Inside them, the signed-in person's own current access applies."
+            },
+            "tokenEndpointAuthMethod": {
+              "type": "string",
+              "enum": [
+                "client_secret_basic",
+                "client_secret_post"
+              ],
+              "description": "How the app presents its secret at the token endpoint. Default client_secret_basic."
+            },
+            "createdBy": {
+              "type": "string"
+            },
+            "createdAt": {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+            },
+            "updatedAt": {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+            }
+          },
+          "required": [
+            "clientId",
+            "name",
+            "organizationId",
+            "redirectUris",
+            "enabled",
+            "universes",
+            "tokenEndpointAuthMethod",
+            "createdBy",
+            "createdAt",
+            "updatedAt"
+          ],
+          "additionalProperties": false
+        },
+        "clientSecret": {
+          "type": "string",
+          "description": "Shown once. Store it in the app's secret store."
+        }
+      },
+      "required": [
+        "app",
+        "clientSecret"
+      ],
+      "additionalProperties": false
+    },
+    "PlatformOrganizationsAppsDeleteParams": {
+      "type": "object",
+      "properties": {
+        "organizationId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "clientId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "organizationId",
+        "clientId"
+      ],
+      "additionalProperties": false
+    },
+    "PlatformOrganizationsAppsDeleteResult": {
+      "type": "object",
+      "properties": {
+        "deleted": {
+          "type": "boolean",
+          "const": true
+        }
+      },
+      "required": [
+        "deleted"
       ],
       "additionalProperties": false
     },

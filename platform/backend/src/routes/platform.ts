@@ -8,6 +8,7 @@ import { administersDeployment, deploymentAllows, enforceRestrictions, getAuth, 
 import { organizationForPrincipal, listOrganizationsForPrincipal, declaredPrincipalRole, refusePersonalOrganization, requireOrganizationAction, withOwnerNames, type OrganizationAccess } from "../organization-access.js";
 import { listDirectoryServiceUsers, listFederatedCredentials, putFederatedCredential, deleteFederatedCredential } from "../federated-credentials.js";
 import { auditAsSubject } from "../identity-audit.js";
+import { createOAuthApp, deleteOAuthApp, listOAuthApps, putOAuthApp, readOAuthApp, rotateOAuthAppSecret, updateOAuthApp } from "../oauth-apps.js";
 import { effectiveUniverseQuota, listPlatformSettings, platformSettings, putPlatformSetting } from "../platform-settings.js";
 import { deploymentClient, GateRefusal } from "../runtime-client.js";
 import { isUniverseHandleViolation, universeHandleTakenMessage } from "../universe-handles.js";
@@ -89,6 +90,9 @@ export function platformRoutes(ctx: AppContext) {
       }
       const parsed = spec.params.safeParse(parameters);
       if (!parsed.success) return problem(c, 400, "invalidRequest", parsed.error.issues.map(issue => `${issue.path.join(".")}: ${issue.message}`).join("; "));
+      // An app token works inside universes. Outside them it may only find
+      // its organizations, not read how they are managed.
+      if (auth.credential.kind === "oauthApp" && !spec.path.includes("{universe}") && operation !== "platform/organizations/list") throw new GateRefusal(403, "app tokens reach universes only");
       if (auth.credential.restrictions.universeIds && operation.startsWith("platform/organizations/") && spec.method !== "GET") throw new GateRefusal(403, "universe-restricted credential cannot mutate organization-wide resources");
       enforceRestrictions(auth, { operation, ...(typeof parameters.organizationId === "string" ? { organizationId: parameters.organizationId } : {}), write: spec.method !== "GET" && typeof parameters.universe !== "string" });
       return c.json(await dispatch(ctx, auth, operation as PlatformOperationId, parsed.data as Record<string, unknown>));
@@ -124,6 +128,19 @@ async function dispatch(ctx: AppContext, auth: AuthContext, operation: PlatformO
     case "platform/service-users/federated-credentials/list": return listFederatedCredentials(ctx, auth, params as PlatformOperationParams<typeof operation>);
     case "platform/service-users/federated-credentials/put": return putFederatedCredential(ctx, auth, params as PlatformOperationParams<typeof operation>);
     case "platform/service-users/federated-credentials/delete": return deleteFederatedCredential(ctx, auth, params as PlatformOperationParams<typeof operation>);
+    case "platform/organizations/apps/put": return putOAuthApp(ctx, auth, params as PlatformOperationParams<"platform/organizations/apps/put">);
+    case "platform/organizations/apps/list": return listOAuthApps(ctx, auth, organizationId);
+    case "platform/organizations/apps/read": return readOAuthApp(ctx, auth, organizationId, params.clientId as string);
+    case "platform/organizations/apps/create": {
+      const { organizationId: _, ...input } = params as PlatformOperationParams<"platform/organizations/apps/create">;
+      return createOAuthApp(ctx, auth, organizationId, input);
+    }
+    case "platform/organizations/apps/update": {
+      const { organizationId: _, clientId, ...input } = params as PlatformOperationParams<"platform/organizations/apps/update">;
+      return updateOAuthApp(ctx, auth, organizationId, clientId, input);
+    }
+    case "platform/organizations/apps/rotate-secret": return rotateOAuthAppSecret(ctx, auth, organizationId, params.clientId as string);
+    case "platform/organizations/apps/delete": return deleteOAuthApp(ctx, auth, organizationId, params.clientId as string);
     case "platform/settings/list": {
       requireDeploymentAuthority(auth, "configureDeployment");
       return { settings: await listPlatformSettings(ctx.db, ctx.env) };

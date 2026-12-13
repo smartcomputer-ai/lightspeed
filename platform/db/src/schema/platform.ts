@@ -1,6 +1,6 @@
 import { relations, sql } from "drizzle-orm";
 import { boolean, check, index, integer, jsonb, pgTable, primaryKey, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
-import { apikey, organization, user } from "./auth.js";
+import { apikey, oauthClient, organization, user } from "./auth.js";
 
 const createdAt = () => timestamp("created_at", { withTimezone: true }).defaultNow().notNull();
 const updatedAt = () =>
@@ -346,3 +346,33 @@ export const universesRelations = relations(universes, ({ one }) => ({
   }),
 }));
 
+
+/// An app an organization registered for "Sign in with Lightspeed": the
+/// organization's side of a Better Auth OAuth client. The client authenticates
+/// with its secret; this row decides what its tokens reach. A token acts as
+/// the signed-in person and never reaches beyond `universeScope`, inside this
+/// organization only; the person's own current access decides the rest.
+/// `selected` names the universes by runtime universe id; `organization`
+/// covers every universe the organization has now or creates later.
+export const oauthApps = pgTable("oauth_apps", {
+  clientId: text("client_id").primaryKey().references(() => oauthClient.clientId, { onDelete: "cascade" }),
+  organizationId: text("organization_id").notNull().references(() => organization.id, { onDelete: "cascade" }),
+  universeScope: text("universe_scope", { enum: ["selected", "organization"] }).notNull(),
+  universeIds: jsonb("universe_ids").$type<string[]>().default([]).notNull(),
+  createdBy: text("created_by").notNull(),
+  createdAt: createdAt(),
+  updatedAt: updatedAt(),
+}, (table) => [index("oauth_apps_organization_idx").on(table.organizationId)]);
+
+/// A person's authorization of an app, written each time the Platform issues
+/// the app an authorization code for them. A token is honoured only while its
+/// grant exists and the person's access version still matches the one the
+/// grant recorded, so signing the person out everywhere, suspending them, or
+/// widening the app's reach requires a fresh authorization.
+export const oauthAppGrants = pgTable("oauth_app_grants", {
+  clientId: text("client_id").notNull().references(() => oauthApps.clientId, { onDelete: "cascade" }),
+  userId: text("user_id").notNull().references(() => user.id, { onDelete: "cascade" }),
+  accessVersion: integer("access_version").notNull(),
+  createdAt: createdAt(),
+  updatedAt: updatedAt(),
+}, (table) => [primaryKey({ columns: [table.clientId, table.userId] }), index("oauth_app_grants_user_idx").on(table.userId)]);

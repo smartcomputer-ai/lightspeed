@@ -9,6 +9,7 @@ import type { AuthContext } from "./auth-context.js";
 import { principalAllowed, sessionAllowed } from "./auth-access.js";
 import { SERVICE_USER_KEY_CONFIG, SERVICE_USER_KEY_PREFIX, PERSONAL_KEY_CONFIG, PERSONAL_KEY_PREFIX } from "./api-key-config.js";
 import { ensurePersonalOrganization } from "./personal-organizations.js";
+import { OAUTH_ACCESS_TOKEN_PREFIX, verifyAppAccessToken } from "./oauth-apps.js";
 
 /** A valid credential exceeding its budget is retryable, not unauthenticated. */
 export class CredentialRateLimit extends Error {
@@ -41,6 +42,10 @@ export async function authenticateRequest(ctx: AppContext, request: Request): Pr
       return binding?.auth ? { auth: binding.auth } : null;
     }
     if (secret.length > 4096) return null;
+    if (secret.startsWith(OAUTH_ACCESS_TOKEN_PREFIX)) {
+      const verified = await verifyAppAccessToken(ctx.db, ctx.env, secret);
+      return verified ? { auth: verified.auth } : null;
+    }
     const configId = secret.startsWith(PERSONAL_KEY_PREFIX) ? PERSONAL_KEY_CONFIG : secret.startsWith(SERVICE_USER_KEY_PREFIX) ? SERVICE_USER_KEY_CONFIG : null;
     if (!configId) {
       // Ignore cookies completely when a bearer is explicit. Better Auth owns

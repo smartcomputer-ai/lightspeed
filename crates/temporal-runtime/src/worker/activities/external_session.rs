@@ -1,7 +1,7 @@
 //! The environment connection and all native frame bytes stay in the activity.
 pub(super) mod import;
 
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 use super::{
     common::{activity_error, non_retryable_activity_error as invalid, session_store_failure},
@@ -306,13 +306,24 @@ pub(super) async fn transport(
     match request.operation {
         ExternalTransportOperation::Start { agent_id, cwd } => {
             require_agent(&client, &agent_id)?;
+            let mut params = StartServerParams::named(
+                ServerDriverId::new(crate::environments::ACP_DRIVER).map_err(invalid)?,
+                ServerName::new(agent_id).map_err(invalid)?,
+                instance_id,
+                Some(EnvironmentPath::new(cwd).map_err(invalid)?),
+            );
+            let deps = state.environment_jobs().ok_or_else(|| {
+                invalid(anyhow::anyhow!("environment activities are unavailable"))
+            })?;
+            let id = environments::EnvironmentId::try_new(request.environment_id.as_str())
+                .map_err(invalid)?;
+            params.secret_env = deps
+                .credentials
+                .resolve_secret_env(&id, &BTreeMap::new())
+                .await
+                .map_err(activity_error)?;
             let result = client
-                .start_server(&StartServerParams::named(
-                    ServerDriverId::new(crate::environments::ACP_DRIVER).map_err(invalid)?,
-                    ServerName::new(agent_id).map_err(invalid)?,
-                    instance_id,
-                    Some(EnvironmentPath::new(cwd).map_err(invalid)?),
-                ))
+                .start_server(&params)
                 .await
                 .map_err(client_activity_error)?;
             match result.state {

@@ -25,6 +25,8 @@ use environment_protocol::{
 };
 use serde::Deserialize;
 
+use crate::exec::same_env_name;
+
 use super::SERVER_CONFIG_FILE_NAME;
 
 const MAX_MESSAGE_BYTES: u64 = 8 * 1024 * 1024;
@@ -224,14 +226,6 @@ fn server(
             env: spec.env,
         },
     ))
-}
-
-#[cfg(windows)]
-use crate::exec::windows::same_env_name;
-
-#[cfg(not(windows))]
-fn same_env_name(left: &str, right: &str) -> bool {
-    left == right
 }
 
 fn is_executable(path: &Path) -> bool {

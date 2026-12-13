@@ -12,7 +12,7 @@ import {
 import { Field, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { beginAutomaticSignIn } from "@/lib/automatic-sign-in";
-import { appReturnUrl, loginReturnPath } from "@/lib/login-return";
+import { appAuthorizationQuery, appReturnUrl, loginReturnPath } from "@/lib/login-return";
 
 export function LoginPage() {
   useDocumentTitle(["Sign in"]);
@@ -23,6 +23,9 @@ export function LoginPage() {
   const [error, setError] = useState<string | null>(() => new URLSearchParams(window.location.search).has("error") ? "Company sign-in failed or access was not granted. Try again or contact your administrator." : null);
   const [busy, setBusy] = useState(false);
   const automaticSignInStarted = useRef(false);
+  // An app's authorization request resumes after sign-in, straight to the app.
+  const [appQuery] = useState(() => appAuthorizationQuery(window.location.search));
+  const resume = appQuery ? { body: { oauth_query: appQuery } } : undefined;
 
   const companySignIn = async () => {
     if (!config.data?.providerId) return;
@@ -32,10 +35,13 @@ export function LoginPage() {
       const errorCallback = new URL(`${import.meta.env.BASE_URL}login`, window.location.origin);
       const returnTo = loginReturnPath(window.location.search);
       if (returnTo !== "/") errorCallback.searchParams.set("returnTo", returnTo);
+      // After a failed attempt the app's request is still here to retry.
+      if (appQuery) for (const [key, value] of new URLSearchParams(appQuery)) errorCallback.searchParams.append(key, value);
       const result = await authClient.signIn.social({
         provider: config.data.providerId,
         callbackURL: appReturnUrl(window.location.search, window.location.origin),
         errorCallbackURL: errorCallback.href,
+        fetchOptions: resume,
       });
       if (result.error) throw new Error("Company sign-in is unavailable. Try again or contact your administrator.");
     } catch (error) {
@@ -46,7 +52,7 @@ export function LoginPage() {
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    if (config.data?.sso && config.data.autoSignIn && config.data.providerId && (params.has("auto") || params.has("expired")) &&
+    if (config.data?.sso && config.data.autoSignIn && config.data.providerId && (params.has("auto") || params.has("expired") || appQuery) &&
         !params.has("error") && !automaticSignInStarted.current && beginAutomaticSignIn()) {
       automaticSignInStarted.current = true;
       void companySignIn();
@@ -58,9 +64,10 @@ export function LoginPage() {
     setBusy(true);
     setError(null);
     try {
-      const result = await authClient.signIn.email({ email, password });
+      const result = await authClient.signIn.email({ email, password, fetchOptions: resume });
       if (result.error) throw new Error(result.error.message ?? "Sign-in failed");
-      window.location.assign(appReturnUrl(window.location.search, window.location.origin));
+      const app = appRedirect(result.data);
+      window.location.assign(app ?? appReturnUrl(window.location.search, window.location.origin));
     } catch (error) {
       setError(error instanceof Error ? error.message : "Sign-in failed");
       setBusy(false);
@@ -73,6 +80,7 @@ export function LoginPage() {
         <CardHeader>
           <CardTitle className="text-lg">Lightspeed Platform</CardTitle>
           <CardDescription>{emergency ? "Local emergency administrator access." : "Sign in to Lightspeed."}</CardDescription>
+          {appQuery && <p className="text-sm text-muted-foreground">Sign in to continue to an app.</p>}
         </CardHeader>
         <CardContent>
           {config.isPending && <p>Loading sign-in settings…</p>}
@@ -120,4 +128,17 @@ export function LoginPage() {
       </Card>
     </div>
   );
+}
+
+/// Where a sign-in that resumed an app's authorization continues: the app's
+/// redirect URI, carrying the authorization code.
+function appRedirect(data: unknown): string | null {
+  if (!data || typeof data !== "object") return null;
+  const { redirect, url } = data as { redirect?: unknown; url?: unknown };
+  if (redirect !== true || typeof url !== "string") return null;
+  try {
+    return ["https:", "http:"].includes(new URL(url).protocol) ? url : null;
+  } catch {
+    return null;
+  }
 }

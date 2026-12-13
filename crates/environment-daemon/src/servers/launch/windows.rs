@@ -3,6 +3,7 @@
 //! off the pool that serves the journal and other daemon services.
 
 use std::{
+    collections::BTreeMap,
     fs::{File, OpenOptions},
     io::{self, Write as _},
     os::windows::fs::OpenOptionsExt as _,
@@ -11,6 +12,7 @@ use std::{
 };
 
 use environment_protocol::{
+    bytes::SecretString,
     data::{exec::ExecInput, server::SERVER_KEY_ENV},
     error::ProtocolError,
     ids::ServerKey,
@@ -87,8 +89,9 @@ pub(in crate::servers) async fn spawn(
     cwd: &Path,
     scrubbed_env: &[String],
     key: Option<&ServerKey>,
+    secret_env: BTreeMap<String, SecretString>,
 ) -> Result<(Child, Group), ProtocolError> {
-    spawn_inner(definition, cwd, scrubbed_env, key)
+    spawn_inner(definition, cwd, scrubbed_env, key, secret_env)
         .await
         .map_err(|error| {
             ProtocolError::process_failed(format!("launch configured server: {error}"))
@@ -100,6 +103,7 @@ async fn spawn_inner(
     cwd: &Path,
     scrubbed_env: &[String],
     key: Option<&ServerKey>,
+    secret_env: BTreeMap<String, SecretString>,
 ) -> io::Result<(Child, Group)> {
     let (child_stdin, stdin) = pipe()?;
     let stdin = Stdin::new(stdin)?;
@@ -109,7 +113,7 @@ async fn spawn_inner(
         argv: definition.argv.clone(),
         cwd: cwd.to_owned(),
         env: definition.env.clone(),
-        secret_env: Default::default(),
+        secret_env,
         scrubbed_env: scrubbed_env.to_vec(),
         input: ExecInput::Pipe {},
         pty: None,

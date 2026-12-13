@@ -35,9 +35,12 @@ export interface PlatformConnectionDetails {
     )[];
   };
   credential: {
-    kind: "session" | "cliSession" | "personalKey" | "serviceUserKey" | "federated";
     /**
-     * The credential's id; for a deployment workload, its name.
+     * `oauthApp` is a token an organization app obtained when the person signed in to it.
+     */
+    kind: "session" | "cliSession" | "personalKey" | "serviceUserKey" | "federated" | "oauthApp";
+    /**
+     * The credential's id; for a deployment workload, its name; for an app token, the app's client id.
      */
     id: string;
   };
@@ -87,9 +90,12 @@ export interface PlatformSessionReadResult {
     email: string | null;
   };
   credential: {
-    kind: "session" | "cliSession" | "personalKey" | "serviceUserKey" | "federated";
     /**
-     * The credential's id; for a deployment workload, its name.
+     * `oauthApp` is a token an organization app obtained when the person signed in to it.
+     */
+    kind: "session" | "cliSession" | "personalKey" | "serviceUserKey" | "federated" | "oauthApp";
+    /**
+     * The credential's id; for a deployment workload, its name; for an app token, the app's client id.
      */
     id: string;
   };
@@ -625,6 +631,799 @@ export interface PlatformServiceUsersCredentialsRevokeParams {
  */
 export interface PlatformServiceUsersCredentialsRevokeResult {
   revoked: true;
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformOrganizationsAppsPutParams".
+ */
+export interface PlatformOrganizationsAppsPutParams {
+  name: string;
+  /**
+   * Where the Platform may send authorization codes, compared exactly. https, or http on localhost for development.
+   *
+   * @minItems 1
+   * @maxItems 20
+   */
+  redirectUris:
+    | [string]
+    | [string, string]
+    | [string, string, string]
+    | [string, string, string, string]
+    | [string, string, string, string, string]
+    | [string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string, string, string, string, string]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ];
+  /**
+   * The universes the app's tokens can reach. Inside them, the signed-in person's own current access applies.
+   */
+  universes:
+    | {
+        kind: "selected";
+        /**
+         * Runtime universe ids in the organization.
+         *
+         * @maxItems 1000
+         */
+        universeIds: string[];
+      }
+    | {
+        /**
+         * Every universe in the organization, including ones created later.
+         */
+        kind: "organization";
+      };
+  /**
+   * How the app presents its secret at the token endpoint. Default client_secret_basic.
+   */
+  tokenEndpointAuthMethod?: "client_secret_basic" | "client_secret_post";
+  organizationId: string;
+  handle: string;
+  /**
+   * App secret from the installer's secret store, with lsc_ followed by 32 to 128 base64url characters.
+   */
+  clientSecret: string;
+  enabled?: boolean;
+  dryRun?: boolean;
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformOrganizationsAppsPutResult".
+ */
+export interface PlatformOrganizationsAppsPutResult {
+  /**
+   * Null when previewing a new registration.
+   */
+  clientId: string | null;
+  action: "create" | "update" | "unchanged";
+  updated: string[];
+  secretReplaced: boolean;
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformOrganizationsAppsListParams".
+ */
+export interface PlatformOrganizationsAppsListParams {
+  organizationId: string;
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformOrganizationsAppsListResult".
+ */
+export interface PlatformOrganizationsAppsListResult {
+  apps: {
+    /**
+     * Stable organization-local handle for a declaratively provisioned app.
+     */
+    handle?: string;
+    clientId: string;
+    name: string;
+    organizationId: string;
+    redirectUris: string[];
+    enabled: boolean;
+    /**
+     * The universes the app's tokens can reach. Inside them, the signed-in person's own current access applies.
+     */
+    universes:
+      | {
+          kind: "selected";
+          /**
+           * Runtime universe ids in the organization.
+           *
+           * @maxItems 1000
+           */
+          universeIds: string[];
+        }
+      | {
+          /**
+           * Every universe in the organization, including ones created later.
+           */
+          kind: "organization";
+        };
+    /**
+     * How the app presents its secret at the token endpoint. Default client_secret_basic.
+     */
+    tokenEndpointAuthMethod: "client_secret_basic" | "client_secret_post";
+    createdBy: string;
+    createdAt: string;
+    updatedAt: string;
+  }[];
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformOrganizationsAppsCreateParams".
+ */
+export interface PlatformOrganizationsAppsCreateParams {
+  name: string;
+  /**
+   * Where the Platform may send authorization codes, compared exactly. https, or http on localhost for development.
+   *
+   * @minItems 1
+   * @maxItems 20
+   */
+  redirectUris:
+    | [string]
+    | [string, string]
+    | [string, string, string]
+    | [string, string, string, string]
+    | [string, string, string, string, string]
+    | [string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string, string, string, string, string]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ];
+  /**
+   * The universes the app's tokens can reach. Inside them, the signed-in person's own current access applies.
+   */
+  universes:
+    | {
+        kind: "selected";
+        /**
+         * Runtime universe ids in the organization.
+         *
+         * @maxItems 1000
+         */
+        universeIds: string[];
+      }
+    | {
+        /**
+         * Every universe in the organization, including ones created later.
+         */
+        kind: "organization";
+      };
+  /**
+   * How the app presents its secret at the token endpoint. Default client_secret_basic.
+   */
+  tokenEndpointAuthMethod?: "client_secret_basic" | "client_secret_post";
+  organizationId: string;
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformOrganizationsAppsCreateResult".
+ */
+export interface PlatformOrganizationsAppsCreateResult {
+  app: {
+    /**
+     * Stable organization-local handle for a declaratively provisioned app.
+     */
+    handle?: string;
+    clientId: string;
+    name: string;
+    organizationId: string;
+    redirectUris: string[];
+    enabled: boolean;
+    /**
+     * The universes the app's tokens can reach. Inside them, the signed-in person's own current access applies.
+     */
+    universes:
+      | {
+          kind: "selected";
+          /**
+           * Runtime universe ids in the organization.
+           *
+           * @maxItems 1000
+           */
+          universeIds: string[];
+        }
+      | {
+          /**
+           * Every universe in the organization, including ones created later.
+           */
+          kind: "organization";
+        };
+    /**
+     * How the app presents its secret at the token endpoint. Default client_secret_basic.
+     */
+    tokenEndpointAuthMethod: "client_secret_basic" | "client_secret_post";
+    createdBy: string;
+    createdAt: string;
+    updatedAt: string;
+  };
+  /**
+   * Shown once. Store it in the app's secret store.
+   */
+  clientSecret: string;
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformOrganizationsAppsReadParams".
+ */
+export interface PlatformOrganizationsAppsReadParams {
+  organizationId: string;
+  clientId: string;
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformOrganizationsAppsReadResult".
+ */
+export interface PlatformOrganizationsAppsReadResult {
+  app: {
+    /**
+     * Stable organization-local handle for a declaratively provisioned app.
+     */
+    handle?: string;
+    clientId: string;
+    name: string;
+    organizationId: string;
+    redirectUris: string[];
+    enabled: boolean;
+    /**
+     * The universes the app's tokens can reach. Inside them, the signed-in person's own current access applies.
+     */
+    universes:
+      | {
+          kind: "selected";
+          /**
+           * Runtime universe ids in the organization.
+           *
+           * @maxItems 1000
+           */
+          universeIds: string[];
+        }
+      | {
+          /**
+           * Every universe in the organization, including ones created later.
+           */
+          kind: "organization";
+        };
+    /**
+     * How the app presents its secret at the token endpoint. Default client_secret_basic.
+     */
+    tokenEndpointAuthMethod: "client_secret_basic" | "client_secret_post";
+    createdBy: string;
+    createdAt: string;
+    updatedAt: string;
+  };
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformOrganizationsAppsUpdateParams".
+ */
+export interface PlatformOrganizationsAppsUpdateParams {
+  name?: string;
+  /**
+   * Where the Platform may send authorization codes, compared exactly. https, or http on localhost for development.
+   *
+   * @minItems 1
+   * @maxItems 20
+   */
+  redirectUris?:
+    | [string]
+    | [string, string]
+    | [string, string, string]
+    | [string, string, string, string]
+    | [string, string, string, string, string]
+    | [string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string, string, string, string]
+    | [string, string, string, string, string, string, string, string, string, string, string, string, string, string]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ]
+    | [
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string,
+        string
+      ];
+  /**
+   * The universes the app's tokens can reach. Inside them, the signed-in person's own current access applies.
+   */
+  universes?:
+    | {
+        kind: "selected";
+        /**
+         * Runtime universe ids in the organization.
+         *
+         * @maxItems 1000
+         */
+        universeIds: string[];
+      }
+    | {
+        /**
+         * Every universe in the organization, including ones created later.
+         */
+        kind: "organization";
+      };
+  /**
+   * How the app presents its secret at the token endpoint. Default client_secret_basic.
+   */
+  tokenEndpointAuthMethod?: "client_secret_basic" | "client_secret_post";
+  /**
+   * Disabling revokes every token the app holds.
+   */
+  enabled?: boolean;
+  organizationId: string;
+  clientId: string;
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformOrganizationsAppsUpdateResult".
+ */
+export interface PlatformOrganizationsAppsUpdateResult {
+  app: {
+    /**
+     * Stable organization-local handle for a declaratively provisioned app.
+     */
+    handle?: string;
+    clientId: string;
+    name: string;
+    organizationId: string;
+    redirectUris: string[];
+    enabled: boolean;
+    /**
+     * The universes the app's tokens can reach. Inside them, the signed-in person's own current access applies.
+     */
+    universes:
+      | {
+          kind: "selected";
+          /**
+           * Runtime universe ids in the organization.
+           *
+           * @maxItems 1000
+           */
+          universeIds: string[];
+        }
+      | {
+          /**
+           * Every universe in the organization, including ones created later.
+           */
+          kind: "organization";
+        };
+    /**
+     * How the app presents its secret at the token endpoint. Default client_secret_basic.
+     */
+    tokenEndpointAuthMethod: "client_secret_basic" | "client_secret_post";
+    createdBy: string;
+    createdAt: string;
+    updatedAt: string;
+  };
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformOrganizationsAppsRotateSecretParams".
+ */
+export interface PlatformOrganizationsAppsRotateSecretParams {
+  organizationId: string;
+  clientId: string;
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformOrganizationsAppsRotateSecretResult".
+ */
+export interface PlatformOrganizationsAppsRotateSecretResult {
+  app: {
+    /**
+     * Stable organization-local handle for a declaratively provisioned app.
+     */
+    handle?: string;
+    clientId: string;
+    name: string;
+    organizationId: string;
+    redirectUris: string[];
+    enabled: boolean;
+    /**
+     * The universes the app's tokens can reach. Inside them, the signed-in person's own current access applies.
+     */
+    universes:
+      | {
+          kind: "selected";
+          /**
+           * Runtime universe ids in the organization.
+           *
+           * @maxItems 1000
+           */
+          universeIds: string[];
+        }
+      | {
+          /**
+           * Every universe in the organization, including ones created later.
+           */
+          kind: "organization";
+        };
+    /**
+     * How the app presents its secret at the token endpoint. Default client_secret_basic.
+     */
+    tokenEndpointAuthMethod: "client_secret_basic" | "client_secret_post";
+    createdBy: string;
+    createdAt: string;
+    updatedAt: string;
+  };
+  /**
+   * Shown once. Store it in the app's secret store.
+   */
+  clientSecret: string;
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformOrganizationsAppsDeleteParams".
+ */
+export interface PlatformOrganizationsAppsDeleteParams {
+  organizationId: string;
+  clientId: string;
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformOrganizationsAppsDeleteResult".
+ */
+export interface PlatformOrganizationsAppsDeleteResult {
+  deleted: true;
 }
 /**
  * This interface was referenced by `PlatformApi`'s JSON-Schema

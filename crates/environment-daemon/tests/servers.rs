@@ -195,6 +195,7 @@ impl Daemon {
     ) -> StartServerResponse {
         let start = StartServerParams {
             instance: ServerInstanceSelection::Key {
+                reuse_only: false,
                 key: ServerKey::new(key).unwrap(),
                 start_id: ServerOperationId::new(start_id).unwrap(),
                 idle_stop_ms,
@@ -296,6 +297,158 @@ fn message(entry: &ServerJournalEntry) -> &[u8] {
         panic!("unexpected journal gap: {entry:?}")
     };
     data.as_bytes()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn server_credentials_are_spawn_only_for_named_and_keyed_instances() {
+    // Use a child shell to verify inheritance. Report a match without
+    // including the credential itself in stdout or stderr.
+    let script = r#"
+        while IFS= read -r line; do
+            if /bin/sh -c 'test "$LS_TEST_TOKEN" = "fixture-initial-token"'; then
+                printf 'matched\n'
+            else
+                printf 'mismatch\n'
+            fi
+        done
+    "#;
+    for keyed in [false, true] {
+        let daemon = if keyed {
+            Daemon::mcp_script(script).await
+        } else {
+            Daemon::script(script, None).await
+        };
+        let mut start = daemon.start_params();
+        if keyed {
+            start.instance = ServerInstanceSelection::Key {
+                reuse_only: false,
+                key: ServerKey::new("session").unwrap(),
+                start_id: ServerOperationId::new("launch").unwrap(),
+                idle_stop_ms: 60_000,
+            };
+            start.release = JournalRelease::Timed;
+        }
+        start
+            .secret_env
+            .insert("LS_TEST_TOKEN".into(), "fixture-initial-token".into());
+        let started = daemon.client.start_server(&start).await.unwrap();
+        assert_eq!(started.state, ServerInstanceState::Running {});
+        let id = started.keyed.as_ref().map_or_else(
+            || ServerInstanceId::new(INSTANCE).unwrap(),
+            |keyed| keyed.instance_id.clone(),
+        );
+
+        start
+            .secret_env
+            .insert("LS_TEST_TOKEN".into(), "fixture-updated-token".into());
+        assert_eq!(daemon.client.start_server(&start).await.unwrap(), started);
+        let (_, reply) = daemon.call(&id, "check-original", b"check").await;
+        assert_eq!(reply.as_deref(), Some(b"matched".as_slice()));
+
+        let database =
+            rusqlite::Connection::open(daemon.directory.path().join("state/envd.sqlite3")).unwrap();
+        let request: String = database
+            .query_row(
+                "SELECT request FROM server_instances WHERE id = ?1",
+                [id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let mut expected = start;
+        expected.secret_env.clear();
+        assert_eq!(
+            serde_json::from_str::<StartServerParams>(&request).unwrap(),
+            expected
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn server_credentials_are_filtered_before_output_is_persisted() {
+    let daemon = Daemon::script(
+        r#"
+        printf '%s\n' 'ready'
+        printf 'diagnostic: %s\n' "$LS_TEST_TOKEN" >&2
+        printf '{"token":"%s"}\n' "$LS_TEST_TOKEN"
+        "#,
+        None,
+    )
+    .await;
+    let mut start = daemon.start_params();
+    start
+        .secret_env
+        .insert("LS_TEST_TOKEN".into(), "fixture-output-token".into());
+    daemon.client.start_server(&start).await.unwrap();
+
+    let mut cursor = 0;
+    let mut entries = Vec::new();
+    let tail = timeout(DEADLINE, async {
+        loop {
+            let page = daemon
+                .client
+                .read_server(&ReadServerParams {
+                    instance_id: ServerInstanceId::new(INSTANCE).unwrap(),
+                    after: cursor,
+                    ack: None,
+                    max_entries: 16,
+                    stderr_tail_bytes: 256,
+                    wait_ms: 1_000,
+                })
+                .await
+                .unwrap();
+            cursor = page.next;
+            entries.extend(page.entries);
+            match page.state {
+                ServerInstanceState::Starting {} | ServerInstanceState::Running {} => {}
+                ServerInstanceState::Failed { error } => {
+                    assert_eq!(
+                        error.kind(),
+                        environment_protocol::error::ProtocolErrorKind::ProcessFailed
+                    );
+                    assert_eq!(error.message, "server stdout contained a launch credential");
+                    break page.stderr.expect("requested diagnostics");
+                }
+                state => panic!("unexpected server state: {state:?}"),
+            }
+        }
+    })
+    .await
+    .expect("credential in stdout fails the instance");
+
+    assert_eq!(entries.len(), 1);
+    assert_eq!(message(&entries[0]), b"ready");
+    assert_eq!(tail.data.as_slice(), b"diagnostic: <redacted>\n");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn server_credentials_cannot_override_configured_or_reserved_variables() {
+    let daemon = Daemon::new(
+        json!({"agentServers": {"peer": {
+            "command": "/bin/sh", "args": ["-c", "read line"],
+            "env": {"LS_CONFIGURED_VALUE": "configured"}
+        }}}),
+        None,
+    )
+    .await;
+    for name in [
+        "LS_CONFIGURED_VALUE",
+        "LIGHTSPEED_SERVER_KEY",
+        "LIGHTSPEED_ENVD_REGISTRATION_KEY",
+    ] {
+        let mut start = daemon.start_params();
+        start.instance = ServerInstanceSelection::Id {
+            instance_id: ServerInstanceId::new(name.to_ascii_lowercase()).unwrap(),
+        };
+        start.secret_env.insert(name.into(), "fixture-token".into());
+        let response = daemon.client.start_server(&start).await.unwrap();
+        let ServerInstanceState::Failed { error } = response.state else {
+            panic!("expected a rejected credential binding for {name}");
+        };
+        assert!(
+            matches!(error.data, ErrorData::InvalidParams { field: Some(ref field), .. } if field == "secretEnv")
+        );
+        assert!(!error.message.contains("fixture-token"));
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]

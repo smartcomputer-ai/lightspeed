@@ -513,12 +513,14 @@ fn keyed_start(key: &str, start_id: &str) -> StartServerParams {
         driver: ServerDriverId::new("mcp").unwrap(),
         name: ServerName::new("browser").unwrap(),
         instance: ServerInstanceSelection::Key {
+            reuse_only: false,
             key: ServerKey::new(key).unwrap(),
             start_id: ServerOperationId::new(start_id).unwrap(),
             idle_stop_ms: 1_000,
         },
         release: JournalRelease::Timed,
         cwd: None,
+        secret_env: Default::default(),
     }
 }
 
@@ -540,6 +542,44 @@ async fn keyed(store: &ServerStore, key: &str, start_id: &str, now_ms: i64) -> (
             assert_eq!(state, ServerInstanceState::Running {});
             (false, reserved)
         }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn reuse_only_never_reserves_a_generation() {
+    let dir = TempDir::new().unwrap();
+    let store = reopen(dir.path(), limits()).unwrap();
+    let mut probe = keyed_start("session", "probe");
+    let ServerInstanceSelection::Key { reuse_only, .. } = &mut probe.instance else {
+        unreachable!()
+    };
+    *reuse_only = true;
+    assert!(matches!(
+        store
+            .reserve_start(&probe, false, 1)
+            .await
+            .unwrap_err()
+            .data,
+        ErrorData::NotFound {
+            reason: Some(NotFoundReason::UnknownServer)
+        }
+    ));
+    for generation in 1..=2 {
+        assert!(matches!(
+            store.reserve_start(&probe, true, 1).await.unwrap_err().data,
+            ErrorData::NotFound { reason: None }
+        ));
+        let (created, live) = keyed(&store, "session", "launch", 2).await;
+        assert!(created);
+        assert_eq!(live.keyed.as_ref().unwrap().generation, generation);
+        assert_eq!(
+            store.reserve_start(&probe, true, 3).await.unwrap(),
+            StartReservation::Existing(live.clone(), ServerInstanceState::Running {})
+        );
+        store
+            .set_state(&live.id, ServerInstanceState::Stopped {})
+            .await
+            .unwrap();
     }
 }
 

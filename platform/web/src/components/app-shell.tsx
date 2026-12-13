@@ -258,7 +258,7 @@ export function AppShell({ user }: { user: SessionUser }) {
           })}
           {mode === "admin" && <>
             {adminAccess.selected && <SidebarGroup><SidebarGroupContent><SidebarMenu>
-              {ORGANIZATION_NAV.filter(item => item.action ? adminAccess.organization(item.action) : adminAccess.universes).map(item => <NavItem key={item.path} to={`${organizationAdminPath(adminAccess.selected!.id)}/${item.path}`} icon={item.icon} label={item.label} />)}
+              {ORGANIZATION_NAV.filter(item => item.actions ? item.actions.some(adminAccess.organization) : adminAccess.universes).map(item => <NavItem key={item.path} to={`${organizationAdminPath(adminAccess.selected!.id)}/${item.path}`} icon={item.icon} label={item.label} />)}
             </SidebarMenu></SidebarGroupContent></SidebarGroup>}
             {platformNav.length > 0 && <><SidebarSeparator /><SidebarGroup><SidebarGroupLabel>Platform</SidebarGroupLabel><SidebarGroupContent><SidebarMenu>
               {platformNav.map(({ action: _action, ...item }) => <NavItem key={item.to} {...item} />)}

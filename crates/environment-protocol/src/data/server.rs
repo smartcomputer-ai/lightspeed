@@ -1,7 +1,7 @@
 //! Supervise a configured server over line-framed stdio. One `instanceId`
 //! identifies one process tree and one journal, including after daemon restart.
-//! The environment supplies the executable, arguments and credentials. The
-//! runtime interprets the messages using the advertised driver.
+//! The environment supplies the executable and arguments. The runtime can
+//! supply bound credentials and interprets messages using the advertised driver.
 //!
 //! envd appends complete stdout lines to the durable journal before publishing
 //! them. At its unacknowledged byte ceiling it applies backpressure. It must
@@ -44,11 +44,13 @@
 //! envd releases each entry `limits.server.timedRetentionMs` after it was
 //! written and accepts no acknowledgement.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use thiserror::Error;
 
 use crate::{
-    bytes::ByteChunk,
+    bytes::{ByteChunk, SecretString},
     data::{
         exec::ExitStatus,
         platform::{ProcessTree, TerminationMode},
@@ -142,6 +144,12 @@ pub struct StartServerParams {
     /// A keyed start that finds a live instance does not change its directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<EnvironmentPath>,
+    /// Credentials supplied only to a newly launched process. Existing
+    /// instances keep their environment. Values are omitted from start receipts.
+    /// Literal nonempty values are masked in stderr. A stdout frame containing
+    /// one fails the instance before journaling rather than rewriting the frame.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secret_env: BTreeMap<String, SecretString>,
 }
 
 impl StartServerParams {
@@ -158,6 +166,7 @@ impl StartServerParams {
             instance: ServerInstanceSelection::Id { instance_id },
             release: JournalRelease::Acknowledged,
             cwd,
+            secret_env: BTreeMap::new(),
         }
     }
 }
@@ -197,6 +206,11 @@ pub enum ServerInstanceSelection {
         /// `limits.server.maxIdleStopMs`. Fixed by the start that creates
         /// the generation.
         idle_stop_ms: u64,
+        /// Return the live instance without starting a new generation. A
+        /// configured server with no live instance returns `notFound` without
+        /// a reason, distinct from an unconfigured server (`unknownServer`).
+        #[serde(default, skip_serializing_if = "is_false")]
+        reuse_only: bool,
     },
 }
 

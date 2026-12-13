@@ -1103,7 +1103,7 @@
       ]
     }
   },
-  "description": "Every wire type of the registration plane, protocol version 6.",
+  "description": "Every wire type of the registration plane, protocol version 7.",
   "title": "Lightspeed environment registration channel",
   "x-lightspeed-bootstrap": {
     "buildFacts": {

@@ -64,6 +64,13 @@
       "when": 1796907836499,
       "tag": "0008_universe_default_profile",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1797068318089,
+      "tag": "0009_oauth_apps",
+      "breakpoints": true
     }
   ]
 }

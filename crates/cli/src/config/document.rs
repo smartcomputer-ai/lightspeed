@@ -80,6 +80,22 @@ pub(crate) struct OrganizationDocument {
     pub membership_policy: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_users: Option<Vec<ServiceUserEntry>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apps: Option<Vec<OrganizationAppEntry>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct OrganizationAppEntry {
+    pub handle: String,
+    pub name: String,
+    pub redirect_uris: Vec<String>,
+    pub universes: Value,
+    pub secret_from: SecretSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_endpoint_auth_method: Option<String>,
 }
 
 /// A service user and its declared credentials, identified by name in the organization.
@@ -837,6 +853,15 @@ fn parse(path: &Path, mut value: Value) -> Result<LoadedDocument> {
                 serde_json::from_value(value).with_context(located)?;
             if document.handle.trim().is_empty() {
                 bail!("handle is empty {}", located());
+            }
+            let mut app_handles = std::collections::BTreeSet::new();
+            for app in document.apps.iter().flatten() {
+                anyhow::ensure!(
+                    app_handles.insert(&app.handle),
+                    "duplicate app handle {} {}",
+                    app.handle,
+                    located()
+                );
             }
             let mut identities = std::collections::BTreeSet::new();
             let mut names = std::collections::BTreeSet::new();

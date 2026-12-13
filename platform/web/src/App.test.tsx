@@ -8,9 +8,10 @@ import { App } from "./App";
 
 const mocks = vi.hoisted(() => ({
   config: { data: { sso: false, autoSignIn: false }, isPending: false },
+  session: { data: null as null | { session: { id: string; expiresAt: string }; user: { id: string } }, isPending: false },
 }));
 vi.mock("./auth.js", () => ({
-  authClient: { useSession: () => ({ data: null, isPending: false }) },
+  authClient: { useSession: () => mocks.session },
   useLoginConfig: () => mocks.config,
   isPlatformAdmin: () => false,
 }));
@@ -23,6 +24,7 @@ beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   mocks.config.data = { sso: false, autoSignIn: false };
   mocks.config.isPending = false;
+  mocks.session = { data: null, isPending: false };
   client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
   container = document.createElement("div");
   document.body.append(container);
@@ -78,4 +80,11 @@ it("waits for runtime configuration before selecting the login URL", async () =>
   mocks.config.isPending = false;
   await render();
   expect(container.querySelector("output")?.textContent).toBe("/login?auto=1");
+});
+
+it("shows the login page to a signed-in person an app asks to sign in again", async () => {
+  mocks.session = { data: { session: { id: "session", expiresAt: new Date(Date.now() + 3_600_000).toISOString() }, user: { id: "user" } }, isPending: false };
+  await render("/app/login?client_id=app&prompt=login&exp=1&sig=abc");
+  expect(container.textContent).toContain("Login page");
+  expect(container.querySelector("output")?.textContent).toBe("/login?client_id=app&prompt=login&exp=1&sig=abc");
 });

@@ -34,7 +34,8 @@ export type Principal = {
 export interface AuthContext {
   principal: Principal;
   credential: {
-    kind: "session" | "cliSession" | "personalKey" | "serviceUserKey" | "federated";
+    /** `oauthApp`: a token an organization app obtained for the signed-in person; `id` is the app's client id. */
+    kind: "session" | "cliSession" | "personalKey" | "serviceUserKey" | "federated" | "oauthApp";
     id: string;
     restrictions: CredentialRestrictions;
     workload?: { issuer: string; subject: string };
@@ -68,6 +69,9 @@ export function enforceRestrictions(auth: AuthContext, target: {
     throw new AuthorizationRefusal(403, "A deployment workload has no organization or universe access");
   }
   if (target.write && limits.universeIds && !target.universeId) throw new AuthorizationRefusal(403, "Universe-limited credentials cannot perform organization-wide operations");
+  // An app acts inside universes only: it never manages its organization,
+  // even when it reaches every universe there.
+  if (target.write && auth.credential.kind === "oauthApp" && !target.universeId) throw new AuthorizationRefusal(403, "App tokens cannot perform organization-wide operations");
   if (target.write && limits.readOnly) throw new AuthorizationRefusal(403, "Credential is read-only");
   if (target.organizationId && ((limits.organizationIds && !limits.organizationIds.includes(target.organizationId)) ||
       (auth.principal.kind === "serviceUser" && auth.principal.organizationId !== target.organizationId))) {

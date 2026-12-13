@@ -23,9 +23,10 @@ use std::{
 use environment_protocol::ids::DaemonInstanceId;
 use environment_protocol::{
     data::server::{
-        JournalRelease, ReadServerParams, ReadServerResponse, SendServerParams, SendServerResponse,
-        ServerInstanceSelection, ServerInstanceState, ServerLimits, ServerSendOutcome,
-        StartServerParams, StartServerResponse, StopServerParams, StopServerResponse,
+        JournalRelease, ReadServerParams, ReadServerResponse, SERVER_KEY_ENV, SendServerParams,
+        SendServerResponse, ServerInstanceSelection, ServerInstanceState, ServerLimits,
+        ServerSendOutcome, StartServerParams, StartServerResponse, StopServerParams,
+        StopServerResponse,
     },
     error::{PreconditionReason, ProtocolError},
     ids::{ServerDriverId, ServerInstanceId, ServerName},
@@ -38,11 +39,12 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     ActivityClock,
-    config::ServerLaunch,
+    config::{ServerLaunch, is_scrubbed_env_name},
     dispatch::RequestContext,
-    exec::outcome::exit_status,
+    exec::{outcome::exit_status, same_env_name, validate_secret_env_entry},
     filesystem::Confinement,
     process_group::{Group, GroupSignal, OUTPUT_DRAIN_GRACE},
+    redaction::redactions_for_secret_env,
 };
 use lease::ReadLease;
 use store::{Reserved, SendReservation, ServerStore, StartReservation};
@@ -243,13 +245,15 @@ impl ServerManager {
     pub(crate) async fn start(
         &self,
         _ctx: &RequestContext,
-        params: StartServerParams,
+        mut params: StartServerParams,
     ) -> Result<StartServerResponse, ProtocolError> {
         let manager = self.inner.clone();
         let definition = manager
             .config
             .definitions
             .get(&(params.driver.clone(), params.name.clone()));
+        // Reservations and their retry identity contain launch metadata only.
+        let secret_env = std::mem::take(&mut params.secret_env);
         let reserved = loop {
             let admission = manager.lifecycle.lock().await;
             if manager.closing.is_cancelled() {
@@ -306,7 +310,38 @@ impl ServerManager {
         } = reserved;
         let definition = definition.expect("new reservations require a configured server");
         // Errors after reservation settle the same durable start identity.
+        let redactions = redactions_for_secret_env(&secret_env);
         let started = async {
+            for (name, value) in &secret_env {
+                validate_secret_env_entry(name, value, "secretEnv")?;
+                if is_scrubbed_env_name(name) || same_env_name(name, SERVER_KEY_ENV) {
+                    return Err(ProtocolError::invalid_field(
+                        "secretEnv",
+                        format!("{name} is reserved by envd"),
+                    ));
+                }
+                if definition
+                    .env
+                    .keys()
+                    .any(|other| same_env_name(name, other))
+                {
+                    return Err(ProtocolError::invalid_field(
+                        "secretEnv",
+                        format!("{name} is also set by the server definition"),
+                    ));
+                }
+                #[cfg(windows)]
+                if secret_env
+                    .keys()
+                    .take_while(|other| *other != name)
+                    .any(|other| same_env_name(name, other))
+                {
+                    return Err(ProtocolError::invalid_field(
+                        "secretEnv",
+                        "Windows environment variable names collide ignoring case",
+                    ));
+                }
+            }
             let key = match &params.instance {
                 ServerInstanceSelection::Key { key, .. } => Some(key),
                 ServerInstanceSelection::Id { .. } => None,
@@ -318,7 +353,14 @@ impl ServerManager {
                     params.cwd.as_ref(),
                     &manager.config.cwd,
                 )?;
-                launch::spawn(definition, cwd.path(), &manager.config.scrubbed_env, key).await
+                launch::spawn(
+                    definition,
+                    cwd.path(),
+                    &manager.config.scrubbed_env,
+                    key,
+                    secret_env,
+                )
+                .await
             }
             #[cfg(not(windows))]
             {
@@ -329,10 +371,10 @@ impl ServerManager {
                 launch::spawn(
                     definition,
                     &cwd,
-                    &manager.config.scrubbed_env,
+                    &manager.config,
                     key,
+                    &secret_env,
                     &id,
-                    &manager.config.instance_id,
                     &manager.store,
                 )
                 .await
@@ -369,7 +411,7 @@ impl ServerManager {
         });
         manager.live().insert(id, instance.clone());
         tokio::spawn(enforce_read_lease(manager.clone(), instance.clone()));
-        tokio::spawn(supervise(manager.clone(), instance, child));
+        tokio::spawn(supervise(manager.clone(), instance, child, redactions));
         Ok(StartServerResponse { state, keyed })
     }
 
@@ -540,7 +582,12 @@ fn is_terminal(state: &ServerInstanceState) -> bool {
     )
 }
 
-async fn supervise(manager: Arc<Manager>, instance: Arc<Instance>, child: launch::Child) {
+async fn supervise(
+    manager: Arc<Manager>,
+    instance: Arc<Instance>,
+    child: launch::Child,
+    redactions: Vec<Vec<u8>>,
+) {
     let launch::Child {
         mut process,
         stdout,
@@ -551,14 +598,14 @@ async fn supervise(manager: Arc<Manager>, instance: Arc<Instance>, child: launch
     let grace = Duration::from_millis(manager.config.limits.stop_grace_ms);
     let failed = CancellationToken::new();
     let capture_stdout = async {
-        let result = capture::stdout(stdout, &manager, &instance).await;
+        let result = capture::stdout(stdout, &manager, &instance, &redactions).await;
         if result.is_err() {
             failed.cancel();
         }
         result
     };
     let capture_stderr = async {
-        let result = capture::stderr(stderr, &manager, &instance).await;
+        let result = capture::stderr(stderr, &manager, &instance, &redactions).await;
         if result.is_err() {
             failed.cancel();
         }

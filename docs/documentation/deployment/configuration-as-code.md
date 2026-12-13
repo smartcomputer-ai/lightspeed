@@ -22,6 +22,7 @@ secret store.
 | --- | --- |
 | Create a shared organization or set its universe quota | Platform Admin |
 | Set organization policy or manage service users and their keys | Organization Admin |
+| Register or update an organization app | Organization Admin using a human session, a service-user API key, or a federated service-user identity |
 | Create a universe in an organization | Organization Creator or Admin |
 | Change universe settings or access | Universe Owner |
 | Choose the offered templates a universe installs | Universe Owner |
@@ -289,6 +290,46 @@ can live in one directory. It replaces the declared organization
 group policy when supplied. Other manually assigned grants and memberships
 stay in place. Leaving out a service user, its key, or its universe grant
 keeps it.
+
+### Register an organization app
+
+Add `apps` to the organization document to provision an OAuth client for a
+server-side application. The handle identifies the registration within this
+organization. Users sign in through Lightspeed and the app can act with their
+current access inside the selected universes.
+
+```yaml
+schemaVersion: 1
+kind: organization
+handle: research-team
+apps:
+  - handle: user-guide
+    name: User Guide
+    redirectUris: [https://guide.example.com/auth/lightspeed/callback]
+    universes:
+      kind: selected
+      universeIds: [11111111-1111-4111-8111-111111111111]
+    tokenEndpointAuthMethod: client_secret_basic
+    secretFrom: { file: /run/secrets/user-guide-client-secret }
+```
+
+Generate the client secret once, for example with
+`python -c 'import secrets; print("lsc_" + secrets.token_urlsafe(48))'`,
+and supply it from your secret store to the pipeline and the app. The
+selected universe IDs must already exist in this organization. Use
+`universes: { kind: organization }` for access across its universes.
+
+Run `lightspeed config diff -f config` and `lightspeed config apply -f config`
+with an organization admin service user's API key or federated workload
+identity. The installer can also call `platform/organizations/apps/put`
+directly with the handle, desired settings, and `clientSecret`. Its response
+includes the client ID for the app's login configuration. The Apps page also
+shows the ID, and `platform/organizations/apps/list` returns managed apps
+with their handles and client IDs. Reapplying the same settings preserves the ID, secret, and
+active grants. Changing the supplied secret replaces it in place. Adding
+a redirect URI, widening the universe scope, or setting `enabled: false`
+revokes existing grants. Keep app declarations in source control. As with
+service-user keys, organization exports omit their secret-backed declarations.
 
 ### Manage a declared service-user key
 

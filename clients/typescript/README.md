@@ -330,6 +330,7 @@ Use `client.platform` for the following helpers.
 | credentials | `listPersonalApiKeys`, `createPersonalApiKey`, `replacePersonalApiKey`, `revokePersonalApiKey` |
 | service-users | `listServiceUserApiKeys`, `createServiceUserApiKey`, `putServiceUserApiKey`, `replaceServiceUserApiKey`, `revokeServiceUserApiKey`, `listFederatedCredentials`, `putFederatedCredential`, `deleteFederatedCredential` |
 | organizations | `listOrganizations`, `enrollOrganization`, `createOrganization`, `readOrganization`, `updateOrganization`, `listOrganizationMembers`, `putOrganizationMember`, `removeOrganizationMember`, `listOrganizationApiKeys`, `listServiceUsers`, `createServiceUser`, `updateServiceUser` |
+| organization apps | `listOrganizationApps`, `readOrganizationApp`, `createOrganizationApp`, `putOrganizationApp`, `updateOrganizationApp`, `rotateOrganizationAppSecret`, `deleteOrganizationApp` |
 | universes | `adoptUniverse`, `createUniverse`, `readPlatformUniverse`, `updateUniverse`, `listUniverseGrants`, `putUniverseGrant`, `removeUniverseGrant`, `readUniverseAccessPolicy`, `putUniverseAccessPolicy`, `readUniverseVaultChoices`, `putUniverseVaultChoices`, `readUniverseTemplates`, `putUniverseTemplates`, `applyUniverseTemplates`, `readUniverseDocument`, `putUniverseDocument`, `deleteUniverseDocument` |
 | vaults | `listVaultRules`, `readVaultRules`, `putVaultRules` |
 | templates | `listTemplates`, `readTemplate`, `putTemplate`, `deleteTemplate`, `applyTemplate` |

@@ -2,6 +2,7 @@
 //! The forked child waits before exec. Losing the parent closes the gate.
 
 use std::{
+    collections::BTreeMap,
     io::{self, Read, Write},
     os::{fd::AsRawFd, unix::net::UnixStream},
     path::Path,
@@ -9,9 +10,10 @@ use std::{
 };
 
 use environment_protocol::{
+    bytes::SecretString,
     data::server::SERVER_KEY_ENV,
     error::ProtocolError,
-    ids::{DaemonInstanceId, ServerInstanceId, ServerKey},
+    ids::{ServerInstanceId, ServerKey},
 };
 use tokio::{io::AsyncWriteExt, process::Command};
 
@@ -21,7 +23,10 @@ use crate::{
     process_group::{self, Group},
 };
 
-use super::{super::store::ServerStore, Child};
+use super::{
+    super::{ServerConfig, store::ServerStore},
+    Child,
+};
 
 /// `key` is the key of a keyed start. The process finds it in its
 /// environment and nowhere else: its command line and working directory are
@@ -29,10 +34,10 @@ use super::{super::store::ServerStore, Child};
 pub(in crate::servers) async fn spawn(
     definition: &ServerLaunch,
     cwd: &Path,
-    scrubbed_env: &[String],
+    config: &ServerConfig,
     key: Option<&ServerKey>,
+    secret_env: &BTreeMap<String, SecretString>,
     instance: &ServerInstanceId,
-    daemon: &DaemonInstanceId,
     store: &ServerStore,
 ) -> Result<(Child, Group), ProtocolError> {
     let (parent, mut child_gate) = UnixStream::pair().map_err(launch_error)?;
@@ -48,10 +53,15 @@ pub(in crate::servers) async fn spawn(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    for name in scrubbed_env {
+    for name in &config.scrubbed_env {
         command.env_remove(name);
     }
     command.envs(&definition.env);
+    command.envs(
+        secret_env
+            .iter()
+            .map(|(name, value)| (name, value.expose())),
+    );
     // Set last, and removed when there is no key, so the value is envd's
     // own and never one the daemon happened to inherit.
     match key {
@@ -126,7 +136,7 @@ pub(in crate::servers) async fn spawn(
     }
     let pid = u32::from_ne_bytes(bytes);
     let group = Group::capture(pid);
-    let record = SpawnRecord::new(group.clone(), daemon);
+    let record = SpawnRecord::new(group.clone(), &config.instance_id);
     if record.boot_id.is_none() || record.leader_start_time.is_none() {
         return Err(ProtocolError::process_failed(
             "cannot establish the server process-group identity",

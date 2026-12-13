@@ -96,6 +96,8 @@ impl Environment {
         let client = self.connect().await;
         let bound = Session {
             channel: Arc::new(client.clone()),
+            credentials: None,
+            environment_id: environments::EnvironmentId::new("environment-a"),
             key: session_key(session),
             cwd: None,
             servers: Vec::new(),
@@ -170,6 +172,79 @@ async fn call(
         .expect("a text result")
         .to_owned();
     Ok((text, called.restarted))
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stdio_mcp_receives_credentials_from_the_active_environment() {
+    use crate::credential_injection::tests::{
+        missing_model_api_key_resolver, model_api_key_resolver,
+    };
+
+    let script = format!(
+        "import os\nassert os.environ.get('OPENAI_API_KEY') == 'environment-token'\n{SERVER}"
+    );
+    let environment = Arc::new(Environment::with_servers(json!({
+        "mcpServers": {"counter": {"command": "python3", "args": ["-u", "-c", script]}},
+    })));
+    let active = active(None);
+    let id = environments::EnvironmentId::try_new(
+        active.active.as_ref().unwrap().environment_id.as_str(),
+    )
+    .unwrap();
+    let mcp = environment
+        .mcp()
+        .with_credentials(model_api_key_resolver(&id).await);
+
+    let listing = mcp
+        .list_tools(&SessionId::new("session-a"), &active)
+        .await
+        .unwrap();
+    assert_eq!(listing.warning, None);
+    assert!(
+        listing
+            .tools
+            .iter()
+            .any(|tool| tool.remote_name == "counter__count")
+    );
+    assert_eq!(
+        call(&mcp, "session-a", "counter__count", "first")
+            .await
+            .unwrap(),
+        ("1".into(), false)
+    );
+
+    // Another worker with no usable key can reuse the live generation, but
+    // must not launch a replacement without resolving credentials again.
+    let unavailable = environment
+        .mcp()
+        .with_credentials(missing_model_api_key_resolver(&id).await);
+    assert_eq!(
+        call(&unavailable, "session-a", "counter__count", "second")
+            .await
+            .unwrap(),
+        ("2".into(), false)
+    );
+    environment
+        .stop(&SessionId::new("session-a"), "counter")
+        .await;
+    let error = call(&unavailable, "session-a", "counter__count", "third")
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("could not resolve environment credentials")
+    );
+    assert_eq!(
+        environment.daemon.idle_report().await.running_server_count,
+        0
+    );
+    assert_eq!(
+        call(&mcp, "session-a", "counter__count", "third")
+            .await
+            .unwrap(),
+        ("1".into(), true)
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]

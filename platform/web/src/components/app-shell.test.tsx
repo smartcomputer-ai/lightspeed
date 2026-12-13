@@ -291,11 +291,11 @@ it("offers a personal organization's owner no administration", async () => {
 
 it("still shows a Platform Admin a personal organization's administration", async () => {
   personalOrganization = true;
-  expect(await sidebarFor("viewer", undefined, true, "/admin/organizations/team/settings", "admin")).toMatchObject({ "": ["Universes", "Members", "API keys", "Settings"] });
+  expect(await sidebarFor("viewer", undefined, true, "/admin/organizations/team/settings", "admin")).toMatchObject({ "": ["Universes", "Members", "API keys & apps", "Settings"] });
 });
 
 it("shows organization administration without deployment controls to an Organization Admin", async () => {
-  expect(await sidebarFor("viewer", undefined, false, "/admin/organizations/team/settings", "admin")).toEqual({ "": ["Universes", "Members", "API keys", "Settings"] });
+  expect(await sidebarFor("viewer", undefined, false, "/admin/organizations/team/settings", "admin")).toEqual({ "": ["Universes", "Members", "API keys & apps", "Settings"] });
   expect(container.querySelector('[data-sidebar="separator"]')).toBeNull();
 });
 

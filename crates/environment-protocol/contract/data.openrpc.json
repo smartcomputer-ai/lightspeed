@@ -3916,6 +3916,10 @@
               "key": {
                 "$ref": "#/components/schemas/ServerKey"
               },
+              "reuseOnly": {
+                "description": "Return the live instance without starting a new generation. A\nconfigured server with no live instance returns `notFound` without\na reason, distinct from an unconfigured server (`unknownServer`).",
+                "type": "boolean"
+              },
               "startId": {
                 "allOf": [
                   {
@@ -4434,6 +4438,13 @@
               }
             ],
             "description": "How the instance's journal is released. A keyed start that finds a\nlive instance must name that instance's mode."
+          },
+          "secretEnv": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/SecretString"
+            },
+            "description": "Credentials supplied only to a newly launched process. Existing\ninstances keep their environment. Values are omitted from start receipts.\nLiteral nonempty values are masked in stderr. A stdout frame containing\none fails the instance before journaling rather than rewriting the frame.",
+            "type": "object"
           }
         },
         "required": [
@@ -5233,9 +5244,9 @@
     }
   },
   "info": {
-    "description": "JSON-RPC 2.0 over WebSocket text frames of at most 16777216 bytes. Exact-match protocolVersion 6. Errors carry code, message and data.kind; see x-lightspeed-error-kinds.",
+    "description": "JSON-RPC 2.0 over WebSocket text frames of at most 16777216 bytes. Exact-match protocolVersion 7. Errors carry code, message and data.kind; see x-lightspeed-error-kinds.",
     "title": "Lightspeed environment data plane",
-    "version": "6"
+    "version": "7"
   },
   "methods": [
     {
@@ -6641,6 +6652,17 @@
               }
             ],
             "description": "How the instance's journal is released. A keyed start that finds a\nlive instance must name that instance's mode."
+          }
+        },
+        {
+          "name": "secretEnv",
+          "required": false,
+          "schema": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/SecretString"
+            },
+            "description": "Credentials supplied only to a newly launched process. Existing\ninstances keep their environment. Values are omitted from start receipts.\nLiteral nonempty values are masked in stderr. A stdout frame containing\none fails the instance before journaling rather than rewriting the frame.",
+            "type": "object"
           }
         }
       ],

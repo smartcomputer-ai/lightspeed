@@ -157,7 +157,13 @@ export function runtimeHttpRoutes(ctx: AppContext) {
         for (const field of spec.pathFields) upstreamPath = upstreamPath.replace(`{${field.parameter}}`, encodeURIComponent(c.req.param(field.parameter)!));
         url.pathname = url.pathname.replace(/\/$/, "") + upstreamPath.replace(/^\/api\/v1/, "");
         url.search = incoming.search;
-        return forward(c.req.raw, url, options.headers, spec, body);
+        const response = await forward(c.req.raw, url, options.headers, spec, body);
+        // The runtime records the person as the actor; the Platform records
+        // which app they acted through, so a change made in an app names both.
+        if (auth.credential.kind === "oauthApp" && spec.method !== "GET" && response.ok) {
+          await auditAsSubject(ctx.db, auth, { action: "app.api", universeId: access.universe.lightspeedUniverseId, details: { operation: spec.operationId } });
+        }
+        return response;
       }
       const required = deploymentActionFor(spec.operationId);
       if (!deploymentAllows(auth, required)) throw new GateRefusal(403, `deployment permission required: ${required}`);

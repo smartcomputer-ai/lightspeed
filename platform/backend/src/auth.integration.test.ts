@@ -325,3 +325,48 @@ it("issues device sessions from fresh company approval without extending the SSO
   await fixture.db.update(schema.user).set({ providerCheckedAt: new Date(Date.now() - (identityEnv.oidc!.sessionMaxAgeSeconds + 1) * 1000) }).where(eq(schema.user.id, user.id));
   expect((await request()).status).toBe(401);
 });
+
+it("resumes an app authorization through company sign-in, for members of the app's organization only", async () => {
+  const redirect = "https://reviews.example.test/callback";
+  const secret = "app-secret-for-company-sign-in";
+  await fixture.db.delete(schema.organization).where(eq(schema.organization.id, "sso-apps"));
+  await fixture.db.insert(schema.organization).values({ id: "sso-apps", name: "SSO apps", slug: "sso-apps", createdAt: new Date(),
+    membershipPolicy: { directoryGroupMappings: [{ issuer, group: "reviewers", role: "member" }] } });
+  await fixture.db.insert(schema.oauthClient).values({ id: crypto.randomUUID(), clientId: "lsapp_sso", clientSecret: createHash("sha256").update(secret).digest("base64url"),
+    name: "Reviews", redirectUris: [redirect], skipConsent: true, scopes: ["openid", "profile", "email", "offline_access"], grantTypes: ["authorization_code", "refresh_token"],
+    responseTypes: ["code"], tokenEndpointAuthMethod: "client_secret_basic", requirePKCE: true, referenceId: "sso-apps" });
+  await fixture.db.insert(schema.oauthApps).values({ clientId: "lsapp_sso", organizationId: "sso-apps", universeScope: "organization", createdBy: "test" });
+  const verifier = "v".repeat(64);
+  const authorize = await fixture.request(`/api/auth/oauth2/authorize?${new URLSearchParams({ response_type: "code", client_id: "lsapp_sso", redirect_uri: redirect,
+    scope: "openid email", state: "app-state", code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256" })}`);
+  const login = new URL(authorize.headers.get("location")!, identityEnv.baseUrl);
+  expect(login.pathname).toBe("/app/login");
+
+  const signIn = async (groups: string[]) => {
+    const start = await fixture.request("/api/auth/sign-in/social", { provider: companyProviderId(fixture.env.oidc!), callbackURL: `${identityEnv.baseUrl}/app/`, oauth_query: login.search.slice(1) });
+    expect(start.status).toBe(200);
+    const url = new URL(((await start.json()) as { url: string }).url);
+    const code = crypto.randomUUID();
+    tokens.set(code, { nonce: url.searchParams.get("nonce")!, challenge: url.searchParams.get("code_challenge")!, claims: { groups: ["lightspeed-users", ...groups] } });
+    const callback = new URL(url.searchParams.get("redirect_uri")!);
+    callback.searchParams.set("code", code); callback.searchParams.set("state", url.searchParams.get("state")!);
+    const response = await fixture.app.request(new Request(new URL(callback.pathname + callback.search, identityEnv.baseUrl), { headers: { cookie: responseCookies(start), "sec-fetch-mode": "navigate", accept: "text/html" } }));
+    return new URL(response.headers.get("location")!, identityEnv.baseUrl);
+  };
+
+  // Without the directory group, the person is not in the organization.
+  const denied = await signIn([]);
+  expect(`${denied.origin}${denied.pathname}`).toBe(redirect);
+  expect(denied.searchParams.get("error")).toBe("access_denied");
+  expect(denied.searchParams.get("state")).toBe("app-state");
+
+  const admitted = await signIn(["reviewers"]);
+  expect(`${admitted.origin}${admitted.pathname}`).toBe(redirect);
+  const token = await fixture.app.request(new Request(new URL("/api/auth/oauth2/token", identityEnv.baseUrl), { method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded", authorization: `Basic ${Buffer.from(`lsapp_sso:lsc_${secret}`).toString("base64")}` },
+    body: new URLSearchParams({ grant_type: "authorization_code", code: admitted.searchParams.get("code")!, redirect_uri: redirect, code_verifier: verifier }).toString() }));
+  expect(token.status, await token.clone().text()).toBe(200);
+  const { access_token } = await token.json() as { access_token: string };
+  const session = await fixture.app.request(new Request(new URL("/api/v1/platform/session", identityEnv.baseUrl), { headers: { authorization: `Bearer ${access_token}` } }));
+  expect(await session.json()).toMatchObject({ principal: { kind: "user", email: "user@example.test" }, credential: { kind: "oauthApp", id: "lsapp_sso" } });
+});

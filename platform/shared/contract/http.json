@@ -121,6 +121,76 @@
       "result": "PlatformServiceUsersCredentialsRevokeResult"
     },
     {
+      "operationId": "platform/organizations/apps/put",
+      "helper": {
+        "name": "putOrganizationApp"
+      },
+      "method": "PUT",
+      "path": "/api/v1/platform/organizations/{organizationId}/apps/by-handle/{handle}",
+      "params": "PlatformOrganizationsAppsPutParams",
+      "result": "PlatformOrganizationsAppsPutResult"
+    },
+    {
+      "operationId": "platform/organizations/apps/list",
+      "helper": {
+        "name": "listOrganizationApps"
+      },
+      "method": "GET",
+      "path": "/api/v1/platform/organizations/{organizationId}/apps",
+      "params": "PlatformOrganizationsAppsListParams",
+      "result": "PlatformOrganizationsAppsListResult"
+    },
+    {
+      "operationId": "platform/organizations/apps/create",
+      "helper": {
+        "name": "createOrganizationApp"
+      },
+      "method": "POST",
+      "path": "/api/v1/platform/organizations/{organizationId}/apps",
+      "params": "PlatformOrganizationsAppsCreateParams",
+      "result": "PlatformOrganizationsAppsCreateResult"
+    },
+    {
+      "operationId": "platform/organizations/apps/read",
+      "helper": {
+        "name": "readOrganizationApp"
+      },
+      "method": "GET",
+      "path": "/api/v1/platform/organizations/{organizationId}/apps/{clientId}",
+      "params": "PlatformOrganizationsAppsReadParams",
+      "result": "PlatformOrganizationsAppsReadResult"
+    },
+    {
+      "operationId": "platform/organizations/apps/update",
+      "helper": {
+        "name": "updateOrganizationApp"
+      },
+      "method": "PATCH",
+      "path": "/api/v1/platform/organizations/{organizationId}/apps/{clientId}",
+      "params": "PlatformOrganizationsAppsUpdateParams",
+      "result": "PlatformOrganizationsAppsUpdateResult"
+    },
+    {
+      "operationId": "platform/organizations/apps/rotate-secret",
+      "helper": {
+        "name": "rotateOrganizationAppSecret"
+      },
+      "method": "POST",
+      "path": "/api/v1/platform/organizations/{organizationId}/apps/{clientId}/rotate-secret",
+      "params": "PlatformOrganizationsAppsRotateSecretParams",
+      "result": "PlatformOrganizationsAppsRotateSecretResult"
+    },
+    {
+      "operationId": "platform/organizations/apps/delete",
+      "helper": {
+        "name": "deleteOrganizationApp"
+      },
+      "method": "DELETE",
+      "path": "/api/v1/platform/organizations/{organizationId}/apps/{clientId}",
+      "params": "PlatformOrganizationsAppsDeleteParams",
+      "result": "PlatformOrganizationsAppsDeleteResult"
+    },
+    {
       "operationId": "platform/settings/list",
       "helper": {
         "name": "listPlatformSettings"

@@ -179,6 +179,11 @@ impl ServerStore {
         configured: bool,
         now_ms: i64,
     ) -> Result<StartReservation, ProtocolError> {
+        if !params.secret_env.is_empty() {
+            return Err(ProtocolError::internal(
+                "server reservation must omit launch secrets",
+            ));
+        }
         let params = params.clone();
         self.transaction(move |tx, limits| match &params.instance {
             ServerInstanceSelection::Id { instance_id } => {
@@ -188,6 +193,7 @@ impl ServerStore {
                 key,
                 start_id,
                 idle_stop_ms,
+                ..
             } => {
                 if *idle_stop_ms == 0 {
                     return Err(ProtocolError::invalid_field(
@@ -580,6 +586,17 @@ fn reserve_keyed(
     }
     if !configured {
         return Err(unconfigured(params));
+    }
+    // Check inside the same transaction as the live lookup, before reserving
+    // an id or advancing the generation. A normal start rechecks for races.
+    if matches!(
+        params.instance,
+        ServerInstanceSelection::Key {
+            reuse_only: true,
+            ..
+        }
+    ) {
+        return Err(ProtocolError::not_found("no live server for this key").into());
     }
     let generation = scope
         .as_ref()

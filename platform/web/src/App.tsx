@@ -33,7 +33,7 @@ import { UniverseTemplatesPage } from "@/pages/UniverseTemplatesPage";
 import { HomeRedirect } from "@/pages/HomeRedirect";
 import { LoginPage } from "@/pages/LoginPage";
 import { DevicePage } from "@/pages/DevicePage";
-import { deviceLoginPath, loginReturnPath } from "@/lib/login-return";
+import { appAuthorizationQuery, deviceLoginPath, loginReturnPath } from "@/lib/login-return";
 import { McpServersPage } from "@/pages/McpServersPage";
 import { UniverseMembersPage } from "@/pages/UniverseMembersPage";
 import { UniverseRedirect } from "@/components/universe-redirect";
@@ -111,6 +111,8 @@ export function App() {
     return <Navigate to={automaticSignIn ? "/login?auto=1" : "/login"} replace />;
   }
 
+  // An app can ask a signed-in person to sign in again before it continues.
+  if (location.pathname === "/login" && appAuthorizationQuery(location.search)) return <LoginPage />;
   if (location.pathname === "/login") return <Navigate to={loginReturnPath(location.search)} replace />;
   if (location.pathname === "/device") return <DevicePage key={location.search} user={session.data.user} />;
 
@@ -182,6 +184,9 @@ export function App() {
             {["people", "service-users"].map((path) => (
               <Route key={path} path={`admin/organizations/:organizationId/${path}`} element={<Navigate to="../members" relative="path" replace />} />
             ))}
+          </Route>
+          <Route element={<AdminGate organizationAction="manageServiceUsers" />}>
+            <Route path="admin/organizations/:organizationId/apps" element={<Navigate to="../api-keys" relative="path" replace />} />
           </Route>
           <Route element={<AdminGate organizationAction="managePolicy" />}>
             <Route path="admin/organizations/:organizationId/settings" element={<OrganizationSettingsPage />} />

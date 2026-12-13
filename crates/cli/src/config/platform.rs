@@ -92,6 +92,10 @@ impl Declared {
 /// A Platform write, carried out when `apply` reaches its step.
 #[derive(Clone, Debug)]
 pub(crate) enum PlatformWork {
+    PutOrganizationApp {
+        organization: String,
+        params: Value,
+    },
     CreateOrganization {
         params: Value,
     },
@@ -592,6 +596,37 @@ pub(crate) async fn plan_organization(
                 steps.push(step);
             }
         }
+    }
+    for app in document.apps.iter().flatten() {
+        let mut params = serde_json::to_value(app)?;
+        params
+            .as_object_mut()
+            .expect("app entry")
+            .remove("secretFrom");
+        params["clientSecret"] = json!(app.secret_from.resolve(directory)?);
+        let mut step = Step::new(subject, "apps", &app.handle, Action::Create);
+        if let Some(id) = live.as_ref().and_then(|org| org["id"].as_str()) {
+            let mut preview = params.clone();
+            preview["organizationId"] = json!(id);
+            preview["dryRun"] = json!(true);
+            let outcome = call(target, "platform/organizations/apps/put", preview).await?;
+            step.action = match outcome["action"].as_str() {
+                Some("unchanged") => Action::Unchanged,
+                Some("update") => Action::Update,
+                Some("create") => Action::Create,
+                _ => bail!("invalid app provisioning response"),
+            };
+            step.fields = serde_json::from_value(outcome["updated"].clone())
+                .context("invalid updated fields in app provisioning response")?;
+            step.secret_replaced = outcome["secretReplaced"] == true;
+        }
+        if step.action != Action::Unchanged {
+            step.work = Some(Work::Platform(PlatformWork::PutOrganizationApp {
+                organization: handle.into(),
+                params,
+            }));
+        }
+        steps.push(step);
     }
     Ok(steps)
 }
@@ -1299,6 +1334,13 @@ pub(crate) async fn run(target: &Target, work: PlatformWork) -> Result<()> {
             )
             .await?;
         }
+        PlatformWork::PutOrganizationApp {
+            organization,
+            mut params,
+        } => {
+            params["organizationId"] = json!(organization_id(target, &organization).await?);
+            call(target, "platform/organizations/apps/put", params).await?;
+        }
         PlatformWork::CreateOrganization { params } => {
             call(target, "platform/organizations/create", params).await?;
         }
@@ -1546,6 +1588,7 @@ pub(crate) async fn export_organization(
         universe_quota: (live["universeQuotaSource"] == "organization")
             .then(|| live["universeQuota"].clone()),
         membership_policy: policy,
+        apps: None,
         service_users: (!service_users.is_empty()).then_some(service_users),
     })
 }

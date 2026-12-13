@@ -10,7 +10,7 @@ export interface OrganizationNavItem {
   path: string;
   icon: ComponentType;
   label: string;
-  action?: OrganizationAction;
+  actions?: OrganizationAction[];
 }
 
 /// An organization's admin pages. Universes has no action of its own: it
@@ -18,9 +18,9 @@ export interface OrganizationNavItem {
 /// universes.
 export const ORGANIZATION_NAV: OrganizationNavItem[] = [
   { path: "universes", icon: UniversesIcon, label: "Universes" },
-  { path: "members", icon: MemberIcon, label: "Members", action: "manageMembers" },
-  { path: "api-keys", icon: ApiKeyIcon, label: "API keys", action: "manageMembers" },
-  { path: "settings", icon: SettingsIcon, label: "Settings", action: "managePolicy" },
+  { path: "members", icon: MemberIcon, label: "Members", actions: ["manageMembers"] },
+  { path: "api-keys", icon: ApiKeyIcon, label: "API keys & apps", actions: ["manageMembers", "manageServiceUsers"] },
+  { path: "settings", icon: SettingsIcon, label: "Settings", actions: ["managePolicy"] },
 ];
 
 /// Where switching to `target` goes from `pathname`: the same admin page of
@@ -33,6 +33,6 @@ export function switchedOrganizationPath(
 ): string {
   const section = matchPath("/admin/organizations/:organizationId/:section/*", pathname)?.params.section;
   const item = ORGANIZATION_NAV.find((candidate) => candidate.path === section);
-  const kept = item?.action && organizationAllows(target, item.action) ? item.path : "universes";
+  const kept = item?.actions?.some(action => organizationAllows(target, action)) ? item.path : "universes";
   return `${organizationAdminPath(target.id)}/${kept}`;
 }

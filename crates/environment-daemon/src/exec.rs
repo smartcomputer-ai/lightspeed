@@ -76,13 +76,7 @@ pub(crate) fn validate_command(spec: &CommandSpec, field: &str) -> Result<(), Pr
         }
     }
     for (name, value) in &spec.secret_env {
-        validate_env_name(name, &format!("{field}.secretEnv"))?;
-        if value.expose().contains('\0') {
-            return Err(ProtocolError::invalid_field(
-                format!("{field}.secretEnv"),
-                format!("value of {name} contains NUL"),
-            ));
-        }
+        validate_secret_env_entry(name, value, &format!("{field}.secretEnv"))?;
         if spec.env.contains_key(name) {
             return Err(ProtocolError::invalid_field(
                 format!("{field}.secretEnv"),
@@ -112,6 +106,29 @@ pub(crate) fn validate_command(spec: &CommandSpec, field: &str) -> Result<(), Pr
         ));
     }
     Ok(())
+}
+
+pub(crate) fn validate_secret_env_entry(
+    name: &str,
+    value: &SecretString,
+    field: &str,
+) -> Result<(), ProtocolError> {
+    validate_env_name(name, field)?;
+    if value.expose().contains('\0') {
+        return Err(ProtocolError::invalid_field(
+            field,
+            format!("value of {name} contains NUL"),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) use windows::same_env_name;
+
+#[cfg(not(windows))]
+pub(crate) fn same_env_name(left: &str, right: &str) -> bool {
+    left == right
 }
 
 fn validate_env_name(name: &str, field: &str) -> Result<(), ProtocolError> {

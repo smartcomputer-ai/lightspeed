@@ -38,6 +38,7 @@ fn tracker_server() -> Value {
 #[derive(Default)]
 struct State {
     organizations: Vec<Value>,
+    apps: std::collections::BTreeMap<(String, String), Value>,
     service_users: Vec<Value>,
     universes: Vec<Value>,
     policies: std::collections::BTreeMap<String, Value>,
@@ -537,6 +538,33 @@ fn stateful(state: &mut State, method: &str, path: &str, body: &Value) -> Option
                 organization[field] = value.clone();
             }
             Some((200, json!({"organization": organization})))
+        }
+        (
+            "PUT",
+            [
+                "platform",
+                "organizations",
+                org,
+                "apps",
+                "by-handle",
+                handle,
+            ],
+        ) => {
+            let key = (org.to_string(), handle.to_string());
+            let mut desired = body.clone();
+            let dry_run = desired.as_object_mut()?.remove("dryRun") == Some(json!(true));
+            let action = match state.apps.get(&key) {
+                None => "create",
+                Some(current) if current == &desired => "unchanged",
+                Some(_) => "update",
+            };
+            if !dry_run {
+                state.apps.insert(key, desired);
+            }
+            Some((
+                200,
+                json!({"action": action, "clientId": "app", "updated": [], "secretReplaced": false}),
+            ))
         }
         ("GET", ["platform", "organizations", id, "service-users"]) => {
             let listed: Vec<&Value> = state
@@ -1999,6 +2027,45 @@ fn an_exported_organization_applies_without_changes() {
         "{}",
         String::from_utf8_lossy(&diff.stdout)
     );
+}
+
+#[test]
+fn an_organization_app_resolves_its_secret_and_reapplies_without_a_write() {
+    let platform = Platform::with_platform_admin(true);
+    let documents = write_documents(
+        &platform,
+        &[(
+            "guide.yaml",
+            "schemaVersion: 1
+kind: organization
+handle: research
+displayName: Research
+apps:
+  - handle: user-guide
+    name: User Guide
+    redirectUris: [https://guide.example/callback]
+    universes: { kind: organization }
+    secretFrom: { file: ./app.key }
+",
+        )],
+    );
+    let secret = format!("lsc_{}", "a".repeat(48));
+    std::fs::write(std::path::Path::new(&documents).join("app.key"), &secret).unwrap();
+    let diff = ["config", "diff", "-f", &documents];
+    assert_eq!(platform.run(&diff).status.code(), Some(2));
+    let args = ["config", "apply", "-f", &documents];
+    assert!(!platform.success(&args).contains(&secret));
+    assert!(platform.run(&diff).status.success());
+    assert!(!platform.success(&args).contains(&secret));
+    let requests = platform.requests.lock().unwrap();
+    let puts: Vec<_> = requests
+        .iter()
+        .filter(|(_, path, _)| path.ends_with("/apps/by-handle/user-guide"))
+        .collect();
+    assert_eq!(puts.len(), 3);
+    assert_eq!(puts[2].2["dryRun"], true);
+    assert_eq!(puts[0].2["clientSecret"], secret);
+    assert_eq!(puts[1].2["dryRun"], true);
 }
 
 #[test]

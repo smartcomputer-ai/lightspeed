@@ -65,6 +65,7 @@ pub(super) async fn stdout(
     stdout: Stdout,
     manager: &Manager,
     live: &Instance,
+    redactions: &[Vec<u8>],
 ) -> Result<(), ProtocolError> {
     let origin = Instant::now();
     let limit = manager.config.limits.max_message_bytes;
@@ -94,6 +95,14 @@ pub(super) async fn stdout(
             }
             body.extend_from_slice(bytes);
             if line_end {
+                if redactions
+                    .iter()
+                    .any(|secret| body.windows(secret.len()).any(|window| window == secret))
+                {
+                    return Err(ProtocolError::process_failed(
+                        "server stdout contained a launch credential",
+                    ));
+                }
                 let message = ServerMessage::new(ByteChunk::from(std::mem::take(&mut body)))
                     .map_err(|e| ProtocolError::internal(e.to_string()))?;
                 let mut space = live.space.subscribe();
@@ -119,19 +128,54 @@ pub(super) async fn stderr(
     stderr: Stderr,
     manager: &Manager,
     live: &Instance,
+    redactions: &[Vec<u8>],
 ) -> Result<(), ProtocolError> {
     let mut pipe = Pipe::new(stderr);
     let mut buffer = [0; 8192];
+    let mut pending = Vec::new();
     loop {
         let n = pipe.read(&mut buffer, &live.swept).await?;
+        pending.extend_from_slice(&buffer[..n]);
+        let output = redact_stderr(&mut pending, redactions, n == 0);
+        if !output.is_empty() {
+            manager.store.append_stderr(&live.id, output).await?;
+        }
         if n == 0 {
             return Ok(());
         }
-        manager
-            .store
-            .append_stderr(&live.id, buffer[..n].to_vec())
-            .await?;
     }
+}
+
+/// Keep a trailing possible match in memory until the next read resolves it.
+fn redact_stderr(pending: &mut Vec<u8>, redactions: &[Vec<u8>], eof: bool) -> Vec<u8> {
+    if redactions.is_empty() {
+        return std::mem::take(pending);
+    }
+    let mut output = Vec::new();
+    let mut consumed = 0;
+    while consumed < pending.len() {
+        let remaining = &pending[consumed..];
+        if !eof
+            && redactions
+                .iter()
+                .any(|secret| secret.starts_with(remaining) && secret.len() > remaining.len())
+        {
+            break;
+        }
+        if let Some(secret) = redactions
+            .iter()
+            .filter(|secret| remaining.starts_with(secret))
+            .max_by_key(|secret| secret.len())
+        {
+            output.extend_from_slice(b"<redacted>");
+            consumed += secret.len();
+        } else {
+            output.push(remaining[0]);
+            consumed += 1;
+        }
+    }
+    pending.drain(..consumed);
+    output
 }
 
 fn capture_error(error: io::Error) -> ProtocolError {
@@ -143,6 +187,24 @@ mod tests {
     use super::*;
     use environment_protocol::error::ProtocolErrorKind;
     use tokio::io::AsyncWriteExt;
+
+    #[test]
+    fn stderr_redaction_holds_possible_matches_across_reads() {
+        let redactions = vec![b"fixture".to_vec(), b"fixture-token".to_vec()];
+        let mut pending = b"before fix".to_vec();
+        assert_eq!(redact_stderr(&mut pending, &redactions, false), b"before ");
+        assert_eq!(pending, b"fix");
+
+        pending.extend_from_slice(b"ture");
+        assert!(redact_stderr(&mut pending, &redactions, false).is_empty());
+        pending.extend_from_slice(b"-token after fix");
+        assert_eq!(
+            redact_stderr(&mut pending, &redactions, false),
+            b"<redacted> after "
+        );
+        assert_eq!(redact_stderr(&mut pending, &redactions, true), b"fix");
+        assert!(pending.is_empty());
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn escaped_pipe_owner_fails_after_group_sweep() {

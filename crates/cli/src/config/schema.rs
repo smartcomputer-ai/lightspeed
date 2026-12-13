@@ -700,6 +700,16 @@ pub(crate) fn document_schema() -> Value {
             .unwrap()
             .retain(|key| key != owner);
     }
+    let mut app = platform["definitions"]["PlatformOrganizationsAppsPutParams"].clone();
+    let properties = app["properties"].as_object_mut().expect("app properties");
+    for key in ["organizationId", "clientSecret", "dryRun"] {
+        properties.remove(key);
+    }
+    properties.insert("secretFrom".into(), reference("SecretSource"));
+    let required = app["required"].as_array_mut().expect("required app fields");
+    required.retain(|field| field != "organizationId" && field != "clientSecret");
+    required.push(json!("secretFrom"));
+    organization_sections.insert("apps".into(), json!({ "type": "array", "items": app }));
     organization_sections.insert("serviceUsers".to_owned(), json!({
         "description": "Service users, by their name in the organization. Credentials are additive. A service user or credential left out is kept.",
         "type": "array",

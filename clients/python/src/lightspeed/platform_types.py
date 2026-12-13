@@ -45,10 +45,20 @@ class Principal(TypedDict):
 
 
 class Credential(TypedDict):
-    kind: Literal['session', 'cliSession', 'personalKey', 'serviceUserKey', 'federated']
+    kind: Literal[
+        'session',
+        'cliSession',
+        'personalKey',
+        'serviceUserKey',
+        'federated',
+        'oauthApp',
+    ]
+    """
+    `oauthApp` is a token an organization app obtained when the person signed in to it.
+    """
     id: str
     """
-    The credential's id; for a deployment workload, its name.
+    The credential's id; for a deployment workload, its name; for an app token, the app's client id.
     """
 
 
@@ -520,6 +530,361 @@ class PlatformServiceUsersCredentialsRevokeParams(TypedDict):
 
 class PlatformServiceUsersCredentialsRevokeResult(TypedDict):
     revoked: Literal[True]
+
+
+RedirectUri: TypeAlias = str
+
+
+class UniversesSelected(TypedDict):
+    """
+    The universes the app's tokens can reach. Inside them, the signed-in person's own current access applies.
+    """
+
+    kind: Literal['selected']
+    universeIds: list[UniverseId]
+    """
+    Runtime universe ids in the organization.
+    """
+
+
+class UniversesOrganization(TypedDict):
+    """
+    The universes the app's tokens can reach. Inside them, the signed-in person's own current access applies.
+    """
+
+    kind: Literal['organization']
+    """
+    Every universe in the organization, including ones created later.
+    """
+
+
+class PlatformOrganizationsAppsPutParams(TypedDict):
+    name: str
+    redirectUris: list[RedirectUri]
+    """
+    Where the Platform may send authorization codes, compared exactly. https, or http on localhost for development.
+    """
+    universes: UniversesSelected | UniversesOrganization
+    """
+    The universes the app's tokens can reach. Inside them, the signed-in person's own current access applies.
+    """
+    tokenEndpointAuthMethod: NotRequired[
+        Literal['client_secret_basic', 'client_secret_post']
+    ]
+    """
+    How the app presents its secret at the token endpoint. Default client_secret_basic.
+    """
+    organizationId: str
+    handle: str
+    clientSecret: str
+    """
+    App secret from the installer's secret store, with lsc_ followed by 32 to 128 base64url characters.
+    """
+    enabled: NotRequired[bool]
+    dryRun: NotRequired[bool]
+
+
+class PlatformOrganizationsAppsPutResult(TypedDict):
+    clientId: str | None
+    """
+    Null when previewing a new registration.
+    """
+    action: Literal['create', 'update', 'unchanged']
+    updated: list[str]
+    secretReplaced: bool
+
+
+class PlatformOrganizationsAppsListParams(TypedDict):
+    organizationId: str
+
+
+class UniversesSelected1(TypedDict):
+    """
+    The universes the app's tokens can reach. Inside them, the signed-in person's own current access applies.
+    """
+
+    kind: Literal['selected']
+    universeIds: list[UniverseId]
+    """
+    Runtime universe ids in the organization.
+    """
+
+
+class App(TypedDict):
+    handle: NotRequired[str]
+    """
+    Stable organization-local handle for a declaratively provisioned app.
+    """
+    clientId: str
+    name: str
+    organizationId: str
+    redirectUris: list[str]
+    enabled: bool
+    universes: UniversesSelected1 | UniversesOrganization
+    """
+    The universes the app's tokens can reach. Inside them, the signed-in person's own current access applies.
+    """
+    tokenEndpointAuthMethod: Literal['client_secret_basic', 'client_secret_post']
+    """
+    How the app presents its secret at the token endpoint. Default client_secret_basic.
+    """
+    createdBy: str
+    createdAt: str
+    updatedAt: str
+
+
+class PlatformOrganizationsAppsListResult(TypedDict):
+    apps: list[App]
+
+
+class UniversesSelected2(TypedDict):
+    """
+    The universes the app's tokens can reach. Inside them, the signed-in person's own current access applies.
+    """
+
+    kind: Literal['selected']
+    universeIds: list[UniverseId]
+    """
+    Runtime universe ids in the organization.
+    """
+
+
+class PlatformOrganizationsAppsCreateParams(TypedDict):
+    name: str
+    redirectUris: list[RedirectUri]
+    """
+    Where the Platform may send authorization codes, compared exactly. https, or http on localhost for development.
+    """
+    universes: UniversesSelected2 | UniversesOrganization
+    """
+    The universes the app's tokens can reach. Inside them, the signed-in person's own current access applies.
+    """
+    tokenEndpointAuthMethod: NotRequired[
+        Literal['client_secret_basic', 'client_secret_post']
+    ]
+    """
+    How the app presents its secret at the token endpoint. Default client_secret_basic.
+    """
+    organizationId: str
+
+
+class UniversesSelected3(TypedDict):
+    """
+    The universes the app's tokens can reach. Inside them, the signed-in person's own current access applies.
+    """
+
+    kind: Literal['selected']
+    universeIds: list[UniverseId]
+    """
+    Runtime universe ids in the organization.
+    """
+
+
+class App1(TypedDict):
+    handle: NotRequired[str]
+    """
+    Stable organization-local handle for a declaratively provisioned app.
+    """
+    clientId: str
+    name: str
+    organizationId: str
+    redirectUris: list[str]
+    enabled: bool
+    universes: UniversesSelected3 | UniversesOrganization
+    """
+    The universes the app's tokens can reach. Inside them, the signed-in person's own current access applies.
+    """
+    tokenEndpointAuthMethod: Literal['client_secret_basic', 'client_secret_post']
+    """
+    How the app presents its secret at the token endpoint. Default client_secret_basic.
+    """
+    createdBy: str
+    createdAt: str
+    updatedAt: str
+
+
+class PlatformOrganizationsAppsCreateResult(TypedDict):
+    app: App1
+    clientSecret: str
+    """
+    Shown once. Store it in the app's secret store.
+    """
+
+
+class PlatformOrganizationsAppsReadParams(TypedDict):
+    organizationId: str
+    clientId: str
+
+
+class UniversesSelected4(TypedDict):
+    """
+    The universes the app's tokens can reach. Inside them, the signed-in person's own current access applies.
+    """
+
+    kind: Literal['selected']
+    universeIds: list[UniverseId]
+    """
+    Runtime universe ids in the organization.
+    """
+
+
+class App2(TypedDict):
+    handle: NotRequired[str]
+    """
+    Stable organization-local handle for a declaratively provisioned app.
+    """
+    clientId: str
+    name: str
+    organizationId: str
+    redirectUris: list[str]
+    enabled: bool
+    universes: UniversesSelected4 | UniversesOrganization
+    """
+    The universes the app's tokens can reach. Inside them, the signed-in person's own current access applies.
+    """
+    tokenEndpointAuthMethod: Literal['client_secret_basic', 'client_secret_post']
+    """
+    How the app presents its secret at the token endpoint. Default client_secret_basic.
+    """
+    createdBy: str
+    createdAt: str
+    updatedAt: str
+
+
+class PlatformOrganizationsAppsReadResult(TypedDict):
+    app: App2
+
+
+class UniversesSelected5(TypedDict):
+    """
+    The universes the app's tokens can reach. Inside them, the signed-in person's own current access applies.
+    """
+
+    kind: Literal['selected']
+    universeIds: list[UniverseId]
+    """
+    Runtime universe ids in the organization.
+    """
+
+
+class PlatformOrganizationsAppsUpdateParams(TypedDict):
+    name: NotRequired[str]
+    redirectUris: NotRequired[list[RedirectUri]]
+    """
+    Where the Platform may send authorization codes, compared exactly. https, or http on localhost for development.
+    """
+    universes: NotRequired[UniversesSelected5 | UniversesOrganization]
+    """
+    The universes the app's tokens can reach. Inside them, the signed-in person's own current access applies.
+    """
+    tokenEndpointAuthMethod: NotRequired[
+        Literal['client_secret_basic', 'client_secret_post']
+    ]
+    """
+    How the app presents its secret at the token endpoint. Default client_secret_basic.
+    """
+    enabled: NotRequired[bool]
+    """
+    Disabling revokes every token the app holds.
+    """
+    organizationId: str
+    clientId: str
+
+
+class UniversesSelected6(TypedDict):
+    """
+    The universes the app's tokens can reach. Inside them, the signed-in person's own current access applies.
+    """
+
+    kind: Literal['selected']
+    universeIds: list[UniverseId]
+    """
+    Runtime universe ids in the organization.
+    """
+
+
+class App3(TypedDict):
+    handle: NotRequired[str]
+    """
+    Stable organization-local handle for a declaratively provisioned app.
+    """
+    clientId: str
+    name: str
+    organizationId: str
+    redirectUris: list[str]
+    enabled: bool
+    universes: UniversesSelected6 | UniversesOrganization
+    """
+    The universes the app's tokens can reach. Inside them, the signed-in person's own current access applies.
+    """
+    tokenEndpointAuthMethod: Literal['client_secret_basic', 'client_secret_post']
+    """
+    How the app presents its secret at the token endpoint. Default client_secret_basic.
+    """
+    createdBy: str
+    createdAt: str
+    updatedAt: str
+
+
+class PlatformOrganizationsAppsUpdateResult(TypedDict):
+    app: App3
+
+
+class PlatformOrganizationsAppsRotateSecretParams(TypedDict):
+    organizationId: str
+    clientId: str
+
+
+class UniversesSelected7(TypedDict):
+    """
+    The universes the app's tokens can reach. Inside them, the signed-in person's own current access applies.
+    """
+
+    kind: Literal['selected']
+    universeIds: list[UniverseId]
+    """
+    Runtime universe ids in the organization.
+    """
+
+
+class App4(TypedDict):
+    handle: NotRequired[str]
+    """
+    Stable organization-local handle for a declaratively provisioned app.
+    """
+    clientId: str
+    name: str
+    organizationId: str
+    redirectUris: list[str]
+    enabled: bool
+    universes: UniversesSelected7 | UniversesOrganization
+    """
+    The universes the app's tokens can reach. Inside them, the signed-in person's own current access applies.
+    """
+    tokenEndpointAuthMethod: Literal['client_secret_basic', 'client_secret_post']
+    """
+    How the app presents its secret at the token endpoint. Default client_secret_basic.
+    """
+    createdBy: str
+    createdAt: str
+    updatedAt: str
+
+
+class PlatformOrganizationsAppsRotateSecretResult(TypedDict):
+    app: App4
+    clientSecret: str
+    """
+    Shown once. Store it in the app's secret store.
+    """
+
+
+class PlatformOrganizationsAppsDeleteParams(TypedDict):
+    organizationId: str
+    clientId: str
+
+
+class PlatformOrganizationsAppsDeleteResult(TypedDict):
+    deleted: Literal[True]
 
 
 class PlatformSettingsListParams(TypedDict):

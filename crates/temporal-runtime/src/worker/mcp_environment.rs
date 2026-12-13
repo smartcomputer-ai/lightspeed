@@ -28,7 +28,7 @@
 //! one MCP server whose tools say which installed server they run on.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -46,6 +46,7 @@ use environment_protocol::{
             StartServerResponse,
         },
     },
+    error::ErrorData,
     ids::{ServerDriverId, ServerInstanceId, ServerKey, ServerName, ServerOperationId},
     paths::EnvironmentPath,
 };
@@ -57,6 +58,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
 use crate::{
+    credential_injection::EnvironmentCredentialResolver,
     environments::{gateway::EnvironmentGatewayClientConfig, resolver::EnvironmentResolver},
     gateway::service::mcp_discovery::project_tool,
 };
@@ -221,6 +223,7 @@ struct CachedTools {
 /// MCP over the servers of sessions' environments.
 pub(crate) struct EnvironmentMcp {
     dialer: Arc<dyn EnvironmentDialer>,
+    credentials: Option<EnvironmentCredentialResolver>,
     /// Tool lists by environment, daemon instance and server. A restarted
     /// daemon may run other definitions, so it is listed again.
     tool_lists: Mutex<HashMap<ToolListKey, CachedTools>>,
@@ -229,6 +232,8 @@ pub(crate) struct EnvironmentMcp {
 /// One session's use of the active environment's servers.
 struct Session {
     channel: Arc<dyn ServerChannel>,
+    credentials: Option<EnvironmentCredentialResolver>,
+    environment_id: environments::EnvironmentId,
     key: ServerKey,
     cwd: Option<EnvironmentPath>,
     /// The advertised MCP servers this session may use.
@@ -248,8 +253,14 @@ impl EnvironmentMcp {
     pub(crate) fn new(dialer: Arc<dyn EnvironmentDialer>) -> Self {
         Self {
             dialer,
+            credentials: None,
             tool_lists: Mutex::default(),
         }
+    }
+
+    pub(crate) fn with_credentials(mut self, credentials: EnvironmentCredentialResolver) -> Self {
+        self.credentials = Some(credentials);
+        self
     }
 
     async fn session(
@@ -290,6 +301,11 @@ impl EnvironmentMcp {
         Ok((
             Session {
                 channel,
+                credentials: self.credentials.clone(),
+                environment_id: environments::EnvironmentId::try_new(
+                    active.environment_id.as_str(),
+                )
+                .map_err(|_| EnvironmentMcpError::new("the active environment id is invalid"))?,
                 key: session_key(session),
                 cwd,
                 servers,
@@ -473,24 +489,49 @@ impl Session {
         let idle_stop_ms = u64::try_from(IDLE_STOP.as_millis())
             .unwrap_or(u64::MAX)
             .min(limits.max_idle_stop_ms);
-        let params = StartServerParams {
+        // A live generation keeps its launch environment. Ask envd to reuse
+        // it without consulting the vault or risking a credential-less spawn.
+        let start = |reuse_only, secret_env| StartServerParams {
             driver: ServerDriverId::new(MCP_DRIVER).expect("the MCP driver is a valid id"),
             name: server.clone(),
             instance: ServerInstanceSelection::Key {
+                reuse_only,
                 key: self.key.clone(),
                 start_id: start_id.clone(),
                 idle_stop_ms,
             },
             release: JournalRelease::Timed,
             cwd: self.cwd.clone(),
+            secret_env,
         };
-        let deadline = Instant::now() + START_WAIT;
+        let mut resolver = self.credentials.as_ref();
+        let mut params = start(resolver.is_some(), BTreeMap::new());
+        let mut deadline = Instant::now() + START_WAIT;
         let instance = loop {
-            let started = self
-                .channel
-                .start(&params)
-                .await
-                .map_err(|error| channel_error(server, "start", &error))?;
+            let started = match self.channel.start(&params).await {
+                Ok(started) => started,
+                Err(error) => {
+                    // Only a reuse miss permits a launch. Unknown servers and
+                    // transport errors must not trigger credential resolution.
+                    let Some(credentials) = resolver.take().filter(|_| {
+                        matches!(
+                            error.protocol_error().map(|e| &e.data),
+                            Some(ErrorData::NotFound { reason: None })
+                        )
+                    }) else {
+                        return Err(channel_error(server, "start", &error));
+                    };
+                    let secret_env = credentials
+                        .resolve_secret_env(&self.environment_id, &BTreeMap::new())
+                        .await
+                        .map_err(|error| EnvironmentMcpError::new(format!(
+                            "could not resolve environment credentials for MCP server {server}: {error}"
+                        )))?;
+                    params = start(false, secret_env);
+                    deadline = Instant::now() + START_WAIT;
+                    continue;
+                }
+            };
             let keyed = started.keyed.ok_or_else(|| {
                 EnvironmentMcpError::new(
                     "the environment answered a keyed start without its instance",

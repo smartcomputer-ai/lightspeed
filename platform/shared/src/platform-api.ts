@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { CREDENTIAL_OPERATIONS, credentialRestrictionsSchema } from "./credential-api.js";
 import { SESSION_OPERATIONS, platformSessionViewSchema } from "./session-api.js";
+import { OAUTH_APP_OPERATIONS } from "./oauth-app-api.js";
 import { baseUniverseRoleSchema, deploymentActionSchema, organizationActionSchema, organizationRoleSchema, universeRoleSchema } from "./access.js";
 import { MAX_TEMPLATE_PATH_LENGTH, normaliseTemplatePath, pathsOverlap, TEMPLATE_TEXT_NUL_MESSAGE, templateFileBytes, templateFileCount, templateTextStorable } from "./template-files.js";
 import { workspaceIdSchema } from "./workspace-transfers.js";
@@ -469,6 +470,7 @@ const universePath = { universe: id };
 export const PLATFORM_OPERATIONS = {
   ...SESSION_OPERATIONS,
   ...CREDENTIAL_OPERATIONS,
+  ...OAUTH_APP_OPERATIONS,
   "platform/settings/list": { helper: { name: "listPlatformSettings" }, method: "GET", path: "/api/v1/platform/settings", params: z.object({}).strict(), result: z.object({ settings: z.array(platformSettingViewSchema) }) },
   "platform/settings/put": { helper: { name: "putPlatformSetting" }, method: "PUT", path: "/api/v1/platform/settings/{key}", params: platformSettingPutSchema, result: z.object({ setting: platformSettingViewSchema }) },
   "platform/organizations/list": { helper: { name: "listOrganizations" }, method: "GET", path: "/api/v1/platform/organizations", params: z.object({}).strict(), result: z.object({ organizations: z.array(z.union([organizationViewSchema, organizationReferenceSchema])).describe("The organizations the caller holds a role in, or administers. A deployment workload that manages vaults or templates gets every organization as its id, handle and name only."), canCreate: z.boolean() }) },
