@@ -116,6 +116,7 @@ import { collectRoleUsage, iconRoles, libraryGlyphs, type IconRole, type RoleGly
 import { MetaBotExample, MetaModesExample, MetaSessionListExample, MetaSessionPageExample } from "./meta-toolbar-examples";
 import { ExpandableBotListExample, ExpandableSessionListExample, ExpandSwitch } from "./list-expander-examples";
 import { MetaDetailsInToolbarExample, MetaDetailsLongListExample, MetaDetailsPartsExample, MetaDetailsUsagesExample } from "./meta-details-examples";
+import { BotSettingsExample, EnvironmentTabsExample, HelpGuidance, SingleTopicExample, ToolApprovalsExample } from "./help-examples";
 
 /// Every shared UI component and its variations, one page per category,
 /// for reviewing the design system in both themes: the overview's tiles
@@ -140,6 +141,7 @@ const CATEGORIES = [
   { id: "forms", title: "Forms", summary: "Field layouts, field sets and settings disclosures." },
   { id: "menus", title: "Menus", summary: "Dropdown menus." },
   { id: "overlays", title: "Dialogs & overlays", summary: "Dialogs, sheets, popovers and tooltips." },
+  { id: "help", title: "Help & documentation", summary: "Inline help topics, read as a page manual or a guided tour." },
   { id: "navigation", title: "Navigation", summary: "Tabs and progress steps." },
   { id: "lists", title: "Lists", summary: "List panes with nested rows, status dots and selection; the file list." },
   { id: "cards", title: "Cards & layout", summary: "Cards, empty states, separators and collapsibles." },
@@ -167,6 +169,7 @@ const SECTIONS: Record<CategoryId, () => ReactNode> = {
   forms: FormsSection,
   menus: MenusSection,
   overlays: OverlaysSection,
+  help: HelpSection,
   navigation: NavigationSection,
   lists: ListsSection,
   cards: CardsSection,
@@ -1386,6 +1389,39 @@ function OverlaysSection() {
             <TooltipContent side={side}>Tooltip on the {side}</TooltipContent>
           </Tooltip>
         ))}
+      </Specimen>
+    </Category>
+  );
+}
+
+function HelpSection() {
+  return (
+    <Category
+      id="help"
+      description="A screen documents itself where each feature is used: helpTarget (ui/help-target) attaches a topic to the element it explains, and the screen's HelpMenu (ui/help-menu) reads the visible topics as a page manual or a guided tour. Open Help on each example."
+    >
+      <Specimen
+        title="A documented screen"
+        note="Help in the card's header; topics on the card, the table and each action. Approve or reject a call, and Reset joins the help."
+        className="block"
+      >
+        <ToolApprovalsExample />
+      </Specimen>
+      <Specimen
+        title="Help in a page header"
+        note="variant ghost among the header's tools. One topic per field set, a prerequisite first by priority, a disabled Save that explains itself; open Customize limits and its topic joins."
+        className="block"
+      >
+        <BotSettingsExample />
+      </Specimen>
+      <Specimen title="Topics follow what is shown" note="Only the open tab's topics are read; switch tabs during the tour and it follows." className="block">
+        <EnvironmentTabsExample />
+      </Specimen>
+      <Specimen title="A single topic" note="Nothing to tour: the menu offers the manual alone.">
+        <SingleTopicExample />
+      </Specimen>
+      <Specimen title="Writing help" className="block">
+        <HelpGuidance />
       </Specimen>
     </Category>
   );

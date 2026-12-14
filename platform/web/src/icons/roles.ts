@@ -272,6 +272,17 @@ export interface IconSet {
   ChipRemoveIcon: IconComponent;
   SidebarToggleIcon: IconComponent;
   ScrollToBottomIcon: IconComponent;
+  /** Help for the screen: opens its manual and guided tour (ui/help-menu). */
+  HelpIcon: IconComponent;
+  /** A screen's manual: every help topic on it, to read in one place. */
+  HelpManualIcon: IconComponent;
+  /** Start a guided tour through a screen's help topics. */
+  HelpTourIcon: IconComponent;
+  /** From a manual topic, point out the feature it explains on the screen. */
+  HelpShowMeIcon: IconComponent;
+  /** Step back or forward through a sequence, such as a guided tour. */
+  PreviousStepIcon: IconComponent;
+  NextStepIcon: IconComponent;
 
   // Developer tools (debug mode and the UI overview).
   DebugIcon: IconComponent;
